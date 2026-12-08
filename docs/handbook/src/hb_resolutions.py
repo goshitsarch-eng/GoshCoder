@@ -50,7 +50,7 @@ RESOLUTIONS = {
     "F-42": ("kept", "pi's current Anthropic login still sends the verifier as <code>state</code> and echoes it into the token exchange; changing it risks breaking the provider's flow."),
     "F-43": ("fixed", "An in-interface <code>/login meta-muse</code> refreshes the model list at once, and the <code>/login</code> picker decides “configured” without refreshing tokens or running <code>!command</code> keys."),
     "F-44": ("fixed", "Images without a session go to <code>grok-cli/images</code> in the agent directory; directories are created 0700 and images 0600; a symlinked or foreign-owned directory is refused."),
-    "F-45": ("kept", "The release workflow was removed from the repository after the audit, so there is nothing to harden until CI is rebuilt; the recommendations stand for that rebuild."),
+    "F-45": ("fixed", "The rebuilt workflows follow the recommendations: only the publishing job has <code>contents: write</code>, checkouts use <code>persist-credentials: false</code>, every action is pinned by commit SHA, the tag is validated before any shell sees it, and a tag with a <code>-</code> suffix is published as a pre-release."),
     "F-46": ("fixed", "Version bumped to 0.7.0 in <code>Cargo.toml</code>, <code>Cargo.lock</code>, the Makefile and both installers."),
     "F-47": ("fixed", "A <code>GOSHCODER_MODEL</code> that names no available model is skipped with a startup notice."),
     "F-48": ("fixed", "Without <code>HOME</code>, <code>USERPROFILE</code> or <code>GOSHCODER_AGENT_DIR</code>, every command except help and version refuses to start."),
