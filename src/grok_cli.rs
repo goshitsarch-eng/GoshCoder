@@ -53,7 +53,7 @@ pub const VERSION_URL_ENV: &str = "PI_GROK_CLI_VERSION_URL";
 /// Grok CLI release sent when the latest stable release cannot be looked up.
 /// Upstream keeps it at a current official release so it stays above the
 /// endpoint's minimum.
-pub const FALLBACK_VERSION: &str = "1.0.46";
+pub const FALLBACK_VERSION: &str = "1.0.106";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Session custom entry holding the conversation-id generation; the latest
 /// valid one on the current branch wins.
@@ -1975,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn prices_follow_xai_including_the_doubled_long_prompt_rates() {
+    fn prices_follow_xai_including_the_long_prompt_rates() {
         let close = |left: f64, right: f64| (left - right).abs() < 1e-9;
         assert_eq!(model("grok-4.5").cost.rates.cache_read, 0.3);
         let usage = |input: u64, cache_read: u64| llm::Usage {
@@ -1990,7 +1990,6 @@ mod tests {
             "grok-4.5",
             "grok-4.6",
             "grok-4.7",
-            "grok-4.7-build-fast",
             "grok-4.20-0309-reasoning",
             "grok-4.20-0309-non-reasoning",
             "grok-4.20-multi-agent-0309",
@@ -2007,6 +2006,25 @@ mod tests {
             let short = crate::stream::usage_cost(&model, &usage(150_000, 49_999));
             assert!(close(long.output, model.cost.rates.output * 2.0), "{id}");
             assert!(close(short.output, model.cost.rates.output), "{id}");
+        }
+        // Grok 4.7 Fast is twice Grok 4.7, but only 1.5 times its long
+        // prompt rate (docs.grok.com/developers/pricing, 2026-12-08), where
+        // upstream doubles that too.
+        let fast = model("grok-4.7-build-fast");
+        let standard = model("grok-4.7");
+        assert_eq!(fast.cost.rates.input, standard.cost.rates.input * 2.0);
+        assert_eq!(fast.cost.tiers.len(), 1);
+        let (fast_long, standard_long) = (&fast.cost.tiers[0], &standard.cost.tiers[0]);
+        assert_eq!(
+            fast_long.input_tokens_above,
+            standard_long.input_tokens_above
+        );
+        for (fast_rate, standard_rate) in [
+            (fast_long.rates.input, standard_long.rates.input),
+            (fast_long.rates.output, standard_long.rates.output),
+            (fast_long.rates.cache_read, standard_long.rates.cache_read),
+        ] {
+            assert!(close(fast_rate, standard_rate * 1.5));
         }
         // Composer is billed flat, as upstream leaves it.
         let composer = model("grok-composer-2.5-fast");

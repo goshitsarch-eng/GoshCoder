@@ -605,7 +605,12 @@ pub fn optional_default_chat_model_reference(
 pub const CURATED_MODELS: &[(&str, &str)] = &[
     // pi's `defaultModelPerProvider` (coding-agent/src/core/model-resolver.ts)
     // as of pi 1.8.0, for every provider both carry; grok-cli and meta-muse are
-    // GoshCoder's own, and github-copilot is unchanged because it is unwanted.
+    // GoshCoder's own. Where the provider has since deprecated or scheduled
+    // the shutdown of pi's pick, the 2026-12-08 catalog check replaced it
+    // (google, zai, moonshotai, minimax, mistral; sources in
+    // data/catalog_sources.md). A provider may have several rows: the first
+    // one its listing offers wins, which matters for Copilot, whose plans
+    // differ in what they allow.
     ("openai-codex", "gpt-6.2-sol"),
     ("anthropic", "claude-opus-5-5"),
     ("kimi-coding", "kimi-for-coding"),
@@ -616,16 +621,18 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     ("xai", "grok-4.7"),
     ("meta", "muse-spark-1.3"),
     ("meta-muse", "muse-spark-1.3"),
-    ("google", "gemini-4-argon"),
+    ("google", "gemini-4-carbon"),
     ("google-vertex", "gemini-4-argon"),
-    ("zai", "glm-5.3"),
-    ("zai-coding-cn", "glm-5.3"),
-    ("moonshotai", "kimi-k2.7-code"),
-    ("moonshotai-cn", "kimi-k2.7-code"),
-    ("minimax", "MiniMax-M3"),
-    ("minimax-cn", "MiniMax-M3"),
-    ("mistral", "mistral-medium-latest"),
+    ("zai", "glm-5.4"),
+    ("zai-coding-cn", "glm-5.4"),
+    ("moonshotai", "kimi-k3.1-pro"),
+    ("moonshotai-cn", "kimi-k3.1-pro"),
+    ("minimax", "MiniMax-M4"),
+    ("minimax-cn", "MiniMax-M4"),
+    ("mistral", "mistral-large-latest"),
     ("xiaomi", "mimo-v2.6-pro"),
+    // Copilot CLI's default, then pi's.
+    ("github-copilot", "claude-sonnet-5.5"),
     ("github-copilot", "claude-sonnet-5"),
     ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
@@ -639,8 +646,12 @@ pub fn curated_model_reference(catalog: &Catalog, configured: &[String]) -> Opti
     CURATED_MODELS
         .iter()
         .find(|(provider, model)| {
+            // Listed, not merely known: a Copilot plan lists only the models
+            // it allows.
             configured.iter().any(|configured| configured == provider)
-                && catalog.model(provider, model).is_some()
+                && catalog
+                    .provider(provider)
+                    .is_some_and(|listed| listed.model(model).is_some())
         })
         .map(|(provider, model)| format!("{provider}/{model}"))
 }

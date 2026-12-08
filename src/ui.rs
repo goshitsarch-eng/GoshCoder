@@ -21,7 +21,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     markdown::{MarkdownRenderer, MarkdownRole},
-    state::{App, FileStatus, Message, MessageRole, SidebarKind, SidebarLine},
+    state::{App, FileStatus, Message, MessageRole, SidebarKind, SidebarLine, TranscriptLayout},
 };
 
 const BACKGROUND: Color = Color::Rgb(10, 10, 10);
@@ -203,9 +203,11 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
     let width = area.width.min(MAX_READING_WIDTH);
+    let layout = (width, app.tools_expanded, app.hide_thinking);
     // Every line is pre-wrapped to the area, so one line is one row and the
     // scroll arithmetic below cannot push the newest content out of view.
-    let lines = transcript_lines(&app.messages, width, app.tools_expanded, app.hide_thinking);
+    let mut cache = app.transcript_cache.borrow_mut();
+    let lines = cache.rows(&app.messages, layout);
     let height = usize::from(area.height);
     app.last_transcript_height.set(area.height);
     let max_scroll = lines.len().saturating_sub(height);
@@ -214,7 +216,9 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
 
     // The offset counts rows from the bottom; while the user reads older
     // output, rows arriving below are added to it so the view stays put.
-    let layout = (width, app.tools_expanded, app.hide_thinking);
+    // A streaming reply can also lose rows as its markdown settles (a code
+    // fence closing, say), and those come off again, or the view would
+    // creep upwards.
     let previous = app
         .last_transcript_rows
         .replace(Some((lines.len(), layout)));
@@ -223,16 +227,23 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
         app.unseen_output.set(false);
     } else if let Some((rows, previous_layout)) = previous
         && previous_layout == layout
-        && lines.len() > rows
     {
+        let change = lines.len() as isize - rows as isize;
         app.scroll_growth
-            .set(app.scroll_growth.get() + lines.len() - rows);
-        app.unseen_output.set(true);
+            .set(app.scroll_growth.get().saturating_add(change));
+        if change > 0 {
+            app.unseen_output.set(true);
+        }
     }
     let scroll = app.scroll_offset().min(max_scroll);
     let start = max_scroll.saturating_sub(scroll);
     let end = (start + height).min(lines.len());
-    let mut visible = lines[start..end].to_vec();
+    // Only the rows on screen are copied out of the cache.
+    let mut visible = lines[start..end]
+        .iter()
+        .map(|line| (*line).clone())
+        .collect::<Vec<_>>();
+    drop(cache);
     // Short transcripts sit on the composer, like a chat, not under the
     // header.
     if visible.len() < height {
@@ -627,8 +638,25 @@ fn sidebar_line(line: &SidebarLine, width: usize) -> Line<'static> {
     }
 }
 
+/// Every message's rows at once, as the cache assembles them.
+#[cfg(test)]
 fn transcript_lines(
     messages: &[Message],
+    width: u16,
+    tools_expanded: bool,
+    hide_thinking: bool,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for message in messages {
+        lines.extend(message_rows(message, width, tools_expanded, hide_thinking));
+    }
+    lines
+}
+
+/// One transcript message's rows, pre-wrapped to `width`, ending with the
+/// blank row that separates it from the next.
+fn message_rows(
+    message: &Message,
     width: u16,
     tools_expanded: bool,
     hide_thinking: bool,
@@ -637,7 +665,7 @@ fn transcript_lines(
     // Two cells of margin on each side of prose.
     let inner = full.saturating_sub(4).max(1);
     let mut lines = Vec::new();
-    for message in messages {
+    {
         match message.role {
             MessageRole::User => {
                 let style = Style::default().fg(TEXT).bg(USER_BACKGROUND);
@@ -719,6 +747,48 @@ fn transcript_lines(
         lines.push(Line::from(""));
     }
     lines
+}
+
+/// Rendered rows per transcript message from earlier frames. Rendering the
+/// markdown of a whole long conversation every frame made streaming and
+/// scrolling stutter; with this a frame re-renders only the messages that
+/// changed, which while a reply streams is that reply alone.
+#[derive(Debug, Default)]
+pub struct TranscriptCache {
+    layout: Option<TranscriptLayout>,
+    entries: Vec<(Message, Vec<Line<'static>>)>,
+}
+
+impl TranscriptCache {
+    /// Brings the cache up to date with `messages` under `layout` and
+    /// returns every row, by reference, in transcript order.
+    fn rows(&mut self, messages: &[Message], layout: TranscriptLayout) -> Vec<&Line<'static>> {
+        if self.layout != Some(layout) {
+            self.entries.clear();
+            self.layout = Some(layout);
+        }
+        let (width, tools_expanded, hide_thinking) = layout;
+        self.entries.truncate(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            match self.entries.get_mut(index) {
+                Some((cached, _)) if cached == message => {}
+                Some(entry) => {
+                    *entry = (
+                        message.clone(),
+                        message_rows(message, width, tools_expanded, hide_thinking),
+                    );
+                }
+                None => self.entries.push((
+                    message.clone(),
+                    message_rows(message, width, tools_expanded, hide_thinking),
+                )),
+            }
+        }
+        self.entries
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .collect()
+    }
 }
 
 /// A full-width tool card: a bold title with a status icon, then the output
@@ -1536,6 +1606,118 @@ mod tests {
         let bottom = rows(&render(&app, 90, 24)).join("\n");
         assert!(bottom.contains("line 44"));
         assert!(!bottom.contains("new output below"));
+    }
+
+    #[test]
+    fn a_streamed_reply_that_loses_rows_does_not_drift_a_scrolled_up_view() {
+        let mut app = quiet_app();
+        let mut messages = (0..40)
+            .map(|index| message(MessageRole::Assistant, &format!("line {index}")))
+            .collect::<Vec<_>>();
+        let mut reply = message(MessageRole::Assistant, "a\n\nb\n\nc\n\nd");
+        reply.streaming = true;
+        messages.push(reply.clone());
+        app.replace_messages(messages.clone());
+        render(&app, 90, 24);
+        app.scroll_up(20);
+        let top_line = |app: &App| {
+            rows(&render(app, 90, 24))
+                .into_iter()
+                .find(|row| row.contains("line "))
+        };
+        let before = top_line(&app);
+        // The reply's markdown settles into fewer rows, then grows again.
+        reply.text = "a b c d".to_owned();
+        *messages.last_mut().expect("reply") = reply.clone();
+        app.replace_messages(messages.clone());
+        assert_eq!(top_line(&app), before, "shrinking must not move the view");
+        reply.text = "a\n\nb\n\nc\n\nd\n\ne".to_owned();
+        *messages.last_mut().expect("reply") = reply;
+        app.replace_messages(messages);
+        assert_eq!(top_line(&app), before, "growing must not move the view");
+    }
+
+    /// `cargo test frame_cost -- --ignored --nocapture`: what a streaming
+    /// frame costs on a long conversation, with and without the row cache.
+    #[test]
+    #[ignore = "timing report, not a check"]
+    fn frame_cost_on_a_long_conversation() {
+        let body = (0..6)
+            .map(|index| {
+                format!(
+                    "## Part {index}\n\nSome **bold** prose with `code` that wraps across the \
+                     transcript width more than once, as replies do.\n\n- one\n- two\n\n\
+                     ```rust\nfn part_{index}() -> u32 {{\n    {index}\n}}\n```\n"
+                )
+            })
+            .collect::<String>();
+        let mut messages = (0..300)
+            .map(|index| {
+                if index % 2 == 0 {
+                    message(MessageRole::User, "next step please")
+                } else {
+                    message(MessageRole::Assistant, &body)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut reply = message(MessageRole::Assistant, "");
+        reply.streaming = true;
+        messages.push(reply);
+        let mut app = quiet_app();
+        let frames = 30;
+        let started = std::time::Instant::now();
+        for frame in 0..frames {
+            messages
+                .last_mut()
+                .expect("reply")
+                .text
+                .push_str(&format!("word{frame} "));
+            app.replace_messages(messages.clone());
+            render(&app, 120, 40);
+        }
+        let cached = started.elapsed() / frames;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            std::hint::black_box(transcript_lines(&messages, 120, false, false));
+        }
+        let uncached = started.elapsed() / frames;
+        println!("per frame: cached draw {cached:?}, full re-render alone {uncached:?}");
+    }
+
+    #[test]
+    fn the_row_cache_matches_a_full_render_and_follows_every_change() {
+        let mut messages = vec![
+            message(MessageRole::User, "what is in **src**?"),
+            message(
+                MessageRole::Assistant,
+                "Two files:\n\n```rust\nfn main() {}\n```",
+            ),
+            message(MessageRole::Thinking, "the user wants a listing"),
+        ];
+        let mut cache = TranscriptCache::default();
+        let owned = |rows: Vec<&Line<'static>>| rows.into_iter().cloned().collect::<Vec<_>>();
+        let layout = (80, false, false);
+        assert_eq!(
+            owned(cache.rows(&messages, layout)),
+            transcript_lines(&messages, 80, false, false)
+        );
+        // An edited message, an added one and a removed one.
+        messages[1].text.push_str("\n\nand a README.");
+        messages.push(message(MessageRole::Assistant, "done"));
+        assert_eq!(
+            owned(cache.rows(&messages, layout)),
+            transcript_lines(&messages, 80, false, false)
+        );
+        messages.remove(0);
+        assert_eq!(
+            owned(cache.rows(&messages, layout)),
+            transcript_lines(&messages, 80, false, false)
+        );
+        // A new width or hidden thinking renders everything afresh.
+        assert_eq!(
+            owned(cache.rows(&messages, (50, false, true))),
+            transcript_lines(&messages, 50, false, true)
+        );
     }
 
     #[test]

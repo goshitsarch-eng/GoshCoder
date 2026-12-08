@@ -49,7 +49,7 @@ use crate::{
         Auth, AuthHeaders, CatalogError, Credential, CredentialKind, CredentialStore,
         EnvironmentLookup,
     },
-    meta_muse,
+    copilot, meta_muse,
 };
 
 /// A token request is bounded independently from a model request.
@@ -528,13 +528,14 @@ const PROVIDER_METADATA: &[ProviderMetadata] = &[
         display_name: "Grok CLI",
         flow_support: OAuthFlowSupport::Implemented,
     },
-    // These are also `oauth: true` in Go provider metadata, but Go has no
-    // oauth*.go implementations for them.
+    // pi's `auth/oauth/github-copilot.ts`: GitHub's device login, then a
+    // Copilot token minted from the Copilot subscription.
     ProviderMetadata {
         id: OAuthProviderId::GithubCopilot,
         display_name: "GitHub Copilot",
-        flow_support: OAuthFlowSupport::MetadataOnly,
+        flow_support: OAuthFlowSupport::Implemented,
     },
+    // Also `oauth: true` in Go provider metadata, with no flow to port.
     ProviderMetadata {
         id: OAuthProviderId::Radius,
         display_name: "Radius",
@@ -645,12 +646,20 @@ pub fn auth_from_credential(
             base_url = Some(sanctioned);
             Some(api_key)
         }
+        // pi's `toAuth`: the endpoint is derived from each token, since
+        // Business and Enterprise plans are served from their own hosts.
+        OAuthProviderId::GithubCopilot => {
+            base_url = Some(copilot::base_url(
+                access,
+                copilot::enterprise_domain(credential).as_deref(),
+            ));
+            Some(access.to_owned())
+        }
         OAuthProviderId::Anthropic
         | OAuthProviderId::OpenAiCodex
         | OAuthProviderId::OpenRouter
         | OAuthProviderId::Xai
         | OAuthProviderId::GrokCli
-        | OAuthProviderId::GithubCopilot
         | OAuthProviderId::Radius => Some(access.to_owned()),
     };
     Ok(OAuthAuth {
@@ -2152,6 +2161,12 @@ pub struct OAuthEndpoints {
     pub meta_api_base_url: Url,
     pub openrouter_authorize_url: Url,
     pub openrouter_key_url: Url,
+    /// github.com, where Copilot's device login runs.
+    pub github_url: Url,
+    /// api.github.com, which exchanges the GitHub token for a Copilot one.
+    pub github_api_url: Url,
+    /// Replaces the Copilot API host a token names; only tests set it.
+    pub github_copilot_api_url: Option<Url>,
 }
 
 impl Default for OAuthEndpoints {
@@ -2174,6 +2189,9 @@ impl Default for OAuthEndpoints {
             meta_api_base_url: fixed_url("https://api.meta.ai"),
             openrouter_authorize_url: fixed_url("https://openrouter.ai/auth"),
             openrouter_key_url: fixed_url("https://openrouter.ai/api/v1/auth/keys"),
+            github_url: fixed_url("https://github.com"),
+            github_api_url: fixed_url("https://api.github.com"),
+            github_copilot_api_url: None,
         }
     }
 }
@@ -2285,11 +2303,10 @@ impl OAuthClient {
             OAuthProviderId::OpenRouter => {
                 self.login_openrouter(interaction, environment, cancellation)
             }
-            OAuthProviderId::GithubCopilot | OAuthProviderId::Radius => {
-                Err(OAuthError::UnsupportedFlow {
-                    provider: provider.as_str().to_owned(),
-                })
-            }
+            OAuthProviderId::GithubCopilot => self.login_copilot(interaction, cancellation),
+            OAuthProviderId::Radius => Err(OAuthError::UnsupportedFlow {
+                provider: provider.as_str().to_owned(),
+            }),
         }
     }
 
@@ -2328,11 +2345,10 @@ impl OAuthClient {
             OAuthProviderId::GrokCli => self.refresh_grok_cli(current, environment, cancellation),
             // The minted key does not expire; pi's refresh returns it as is.
             OAuthProviderId::OpenRouter => Ok(current.clone()),
-            OAuthProviderId::GithubCopilot | OAuthProviderId::Radius => {
-                Err(OAuthError::UnsupportedFlow {
-                    provider: provider.as_str().to_owned(),
-                })
-            }
+            OAuthProviderId::GithubCopilot => self.refresh_copilot(current, cancellation),
+            OAuthProviderId::Radius => Err(OAuthError::UnsupportedFlow {
+                provider: provider.as_str().to_owned(),
+            }),
         }
     }
 
@@ -2413,6 +2429,17 @@ impl OAuthClient {
         fields: BTreeMap<String, String>,
         cancellation: &CancellationToken,
     ) -> Result<OAuthResponse> {
+        self.post_form_as(url, fields, OAUTH_USER_AGENT, cancellation)
+    }
+
+    /// A form post naming its own client, for providers that expect one.
+    fn post_form_as(
+        &self,
+        url: &Url,
+        fields: BTreeMap<String, String>,
+        user_agent: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<OAuthResponse> {
         let mut encoder = url::form_urlencoded::Serializer::new(String::new());
         for (name, value) in fields {
             encoder.append_pair(&name, &value);
@@ -2427,7 +2454,7 @@ impl OAuthClient {
                         "application/x-www-form-urlencoded".to_owned(),
                     ),
                     ("Accept".to_owned(), "application/json".to_owned()),
-                    ("User-Agent".to_owned(), OAUTH_USER_AGENT.to_owned()),
+                    ("User-Agent".to_owned(), user_agent.to_owned()),
                 ]),
                 body: encoder.finish().into_bytes(),
                 timeout: self.token_request_timeout,
@@ -3015,6 +3042,521 @@ fn operation_failure(
         status: response.status,
         detail: truncate_response(&response.body, 300),
     }
+}
+
+/// The Copilot client headers plus a bearer token.
+fn copilot_headers(token: &str) -> BTreeMap<String, String> {
+    let mut headers = copilot::HEADERS
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect::<BTreeMap<_, _>>();
+    headers.insert("Accept".to_owned(), "application/json".to_owned());
+    headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+    headers
+}
+
+/// pi's retry policy for Copilot's `/models` calls: back off on 429 only.
+#[derive(Clone, Copy)]
+struct RateLimitRetry {
+    max_retries: u32,
+    max_elapsed: Duration,
+}
+
+const COPILOT_LOGIN_RETRY: RateLimitRetry = RateLimitRetry {
+    max_retries: 2,
+    max_elapsed: Duration::from_secs(5),
+};
+const COPILOT_NO_RETRY: RateLimitRetry = RateLimitRetry {
+    max_retries: 0,
+    max_elapsed: Duration::ZERO,
+};
+
+impl OAuthClient {
+    // -- GitHub Copilot (pi's auth/oauth/github-copilot.ts) -------------------
+
+    fn login_copilot(
+        &self,
+        interaction: Arc<dyn OAuthInteraction>,
+        cancellation: &CancellationToken,
+    ) -> Result<Credential> {
+        let provider = OAuthProviderId::GithubCopilot.display_name();
+        let account = interaction.prompt(OAuthPrompt {
+            kind: OAuthPromptKind::Select,
+            message: "Where is your GitHub Copilot subscription?".to_owned(),
+            placeholder: String::new(),
+            options: vec![
+                OAuthPromptOption {
+                    id: "github".to_owned(),
+                    label: "github.com (default)".to_owned(),
+                    description: "Copilot Free, Pro, Pro+, Business or Enterprise".to_owned(),
+                },
+                OAuthPromptOption {
+                    id: "enterprise".to_owned(),
+                    label: "GitHub Enterprise".to_owned(),
+                    description: "a company domain, such as company.ghe.com".to_owned(),
+                },
+            ],
+            cancellation: cancellation.clone(),
+        })?;
+        cancellation.check()?;
+        let enterprise = match account.trim() {
+            "" | "github" => None,
+            "enterprise" => {
+                let answer = interaction.prompt(OAuthPrompt {
+                    kind: OAuthPromptKind::ManualCode,
+                    message: "GitHub Enterprise URL or domain:".to_owned(),
+                    placeholder: "company.ghe.com".to_owned(),
+                    options: Vec::new(),
+                    cancellation: cancellation.clone(),
+                })?;
+                Some(copilot::normalize_domain(&answer).ok_or_else(|| {
+                    OAuthError::InvalidConfiguration(
+                        "invalid GitHub Enterprise URL or domain".to_owned(),
+                    )
+                })?)
+            }
+            other => {
+                return Err(OAuthError::InvalidConfiguration(format!(
+                    "unknown GitHub account choice {other:?}"
+                )));
+            }
+        };
+        let (github, github_api) = self.copilot_github_urls(enterprise.as_deref())?;
+
+        let response = self.post_form_as(
+            &endpoint(&github, "/login/device/code")?,
+            fields([
+                ("client_id", copilot::CLIENT_ID.to_owned()),
+                ("scope", copilot::SCOPE.to_owned()),
+            ]),
+            copilot::USER_AGENT,
+            cancellation,
+        )?;
+        if !(200..300).contains(&response.status) {
+            return Err(operation_failure(
+                provider,
+                "device authorization",
+                &response,
+            ));
+        }
+        let device: DeviceAuthorization = serde_json::from_slice(&response.body).map_err(|_| {
+            OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "device authorization",
+            }
+        })?;
+        let Some(verification) = trusted_http_url(&device.verification_uri) else {
+            return Err(OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "device authorization",
+            });
+        };
+        if device.device_code.is_empty() || device.user_code.is_empty() {
+            return Err(OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "device authorization",
+            });
+        }
+        let interval = reported_device_interval(device.interval, DEFAULT_DEVICE_INTERVAL);
+        let timeout = reported_device_timeout(device.expires_in, DEFAULT_DEVICE_TIMEOUT);
+        interaction.notify(OAuthEvent::device_code(
+            device.user_code.clone(),
+            verification.to_string(),
+            interval,
+            timeout,
+        ));
+        let github_token = self.poll_copilot_device_token(
+            &github,
+            &device.device_code,
+            interval,
+            timeout,
+            cancellation,
+        )?;
+
+        let (token, expires_at_ms) =
+            self.exchange_copilot_token(&github_api, &github_token, cancellation)?;
+        let models = self.fetch_copilot_models(
+            &token,
+            enterprise.as_deref(),
+            COPILOT_LOGIN_RETRY,
+            cancellation,
+        )?;
+        let mut available = models.available;
+        if !models.needs_policy.is_empty() {
+            interaction.notify(OAuthEvent::progress("Enabling models..."));
+            for id in self.enable_copilot_models(
+                &token,
+                enterprise.as_deref(),
+                &models.needs_policy,
+                cancellation,
+            )? {
+                if !available.contains(&id) {
+                    available.push(id);
+                }
+            }
+        }
+        copilot_credential(
+            token,
+            github_token,
+            expires_at_ms,
+            enterprise,
+            Some(available),
+            Some(models.classifiers),
+        )
+    }
+
+    /// Mints a new Copilot token from the stored GitHub token and re-reads the
+    /// account's model list. pi fails the whole refresh when that list cannot
+    /// be read; the new token is good regardless, so this keeps the lists the
+    /// last login or refresh recorded instead.
+    fn refresh_copilot(
+        &self,
+        current: &Credential,
+        cancellation: &CancellationToken,
+    ) -> Result<Credential> {
+        let github_token = current.refresh();
+        if github_token.is_empty() {
+            return Err(OAuthError::Unauthorized {
+                provider: OAuthProviderId::GithubCopilot.display_name(),
+                operation: "refresh",
+                detail: Some("no GitHub token is stored; run /login github-copilot".to_owned()),
+            });
+        }
+        let enterprise = copilot::enterprise_domain(current);
+        let (_, github_api) = self.copilot_github_urls(enterprise.as_deref())?;
+        let (token, expires_at_ms) =
+            self.exchange_copilot_token(&github_api, github_token, cancellation)?;
+        let (available, classifiers) = match self.fetch_copilot_models(
+            &token,
+            enterprise.as_deref(),
+            COPILOT_NO_RETRY,
+            cancellation,
+        ) {
+            Ok(models) => (Some(models.available), Some(models.classifiers)),
+            Err(OAuthError::Cancelled) => return Err(OAuthError::Cancelled),
+            Err(_) => (
+                copilot::available_model_ids(current).map(|ids| ids.into_iter().collect()),
+                current
+                    .extra(copilot::CLASSIFIER_MODELS_EXTRA)
+                    .and_then(Value::as_array)
+                    .and_then(|ids| {
+                        ids.iter()
+                            .map(|id| id.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    }),
+            ),
+        };
+        copilot_credential(
+            token,
+            github_token.to_owned(),
+            expires_at_ms,
+            enterprise,
+            available,
+            classifiers,
+        )
+    }
+
+    /// github.com and api.github.com, or the Enterprise domain's equivalents.
+    fn copilot_github_urls(&self, enterprise: Option<&str>) -> Result<(Url, Url)> {
+        let Some(domain) = enterprise else {
+            return Ok((
+                self.endpoints.github_url.clone(),
+                self.endpoints.github_api_url.clone(),
+            ));
+        };
+        let parse = |value: String| {
+            Url::parse(&value).map_err(|_| {
+                OAuthError::InvalidUrl(format!("invalid GitHub Enterprise address {value:?}"))
+            })
+        };
+        Ok((
+            parse(format!("https://{domain}"))?,
+            parse(format!("https://api.{domain}"))?,
+        ))
+    }
+
+    /// The Copilot API host for a token, which may name its plan's own host.
+    fn copilot_api_base(&self, token: &str, enterprise: Option<&str>) -> Result<Url> {
+        if let Some(url) = &self.endpoints.github_copilot_api_url {
+            return Ok(url.clone());
+        }
+        let base = copilot::base_url(token, enterprise);
+        Url::parse(&base)
+            .map_err(|_| OAuthError::InvalidUrl(format!("invalid Copilot API address {base:?}")))
+    }
+
+    fn poll_copilot_device_token(
+        &self,
+        github: &Url,
+        device_code: &str,
+        interval: Duration,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<String> {
+        let provider = OAuthProviderId::GithubCopilot.display_name();
+        let token_url = endpoint(github, "/login/oauth/access_token")?;
+        poll_device_code(
+            self.clock.as_ref(),
+            cancellation,
+            DevicePollingPolicy::new(interval, timeout).wait_before_first_poll(),
+            || {
+                let response = self.post_form_as(
+                    &token_url,
+                    fields([
+                        ("client_id", copilot::CLIENT_ID.to_owned()),
+                        ("device_code", device_code.to_owned()),
+                        (
+                            "grant_type",
+                            "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
+                        ),
+                    ]),
+                    copilot::USER_AGENT,
+                    cancellation,
+                )?;
+                if !(200..300).contains(&response.status) {
+                    return Err(operation_failure(
+                        provider,
+                        "device token request",
+                        &response,
+                    ));
+                }
+                let body: Value = serde_json::from_slice(&response.body).map_err(|_| {
+                    OAuthError::InvalidTokenResponse {
+                        provider,
+                        operation: "device poll",
+                    }
+                })?;
+                if let Some(token) = body
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .filter(|token| !token.is_empty())
+                {
+                    return Ok(DevicePoll::Complete(token.to_owned()));
+                }
+                // GitHub answers a pending poll with 200 and an error code.
+                match body.get("error").and_then(Value::as_str) {
+                    Some("authorization_pending") => Ok(DevicePoll::Pending),
+                    Some("slow_down") => Ok(DevicePoll::SlowDown(
+                        body.get("interval")
+                            .and_then(Value::as_f64)
+                            .and_then(duration_from_seconds)
+                            .map(|interval| interval.max(DEVICE_MIN_INTERVAL)),
+                    )),
+                    Some("expired_token") => Err(OAuthError::DeviceExpired { provider }),
+                    Some("access_denied") => Err(OAuthError::DeviceDenied { provider }),
+                    Some(error) => {
+                        let description = body
+                            .get("error_description")
+                            .and_then(Value::as_str)
+                            .map(|description| format!(": {description}"))
+                            .unwrap_or_default();
+                        Err(OAuthError::Message {
+                            message: format!("Device flow failed: {error}{description}"),
+                            unauthorized: false,
+                        })
+                    }
+                    None => Err(OAuthError::InvalidTokenResponse {
+                        provider,
+                        operation: "device poll",
+                    }),
+                }
+            },
+        )
+    }
+
+    /// Exchanges the GitHub token for a Copilot token. Its expiry is stored
+    /// five minutes early, as pi stores it.
+    fn exchange_copilot_token(
+        &self,
+        github_api: &Url,
+        github_token: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(String, i64)> {
+        let provider = OAuthProviderId::GithubCopilot.display_name();
+        let response = self.transport.execute(
+            OAuthRequest {
+                method: Method::GET,
+                url: endpoint(github_api, "/copilot_internal/v2/token")?,
+                headers: copilot_headers(github_token),
+                body: Vec::new(),
+                timeout: self.token_request_timeout,
+            },
+            cancellation,
+        )?;
+        if !(200..300).contains(&response.status) {
+            return Err(token_error(provider, "Copilot token request", &response));
+        }
+        let body: Value = serde_json::from_slice(&response.body).map_err(|_| {
+            OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "Copilot token request",
+            }
+        })?;
+        let token = body
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let expires_at = body.get("expires_at").and_then(Value::as_f64);
+        let (false, Some(expires_at)) = (token.is_empty(), expires_at) else {
+            return Err(OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "Copilot token request",
+            });
+        };
+        let expires_at_ms = (expires_at * 1_000.0) as i64 - 5 * 60 * 1_000;
+        Ok((token.to_owned(), expires_at_ms))
+    }
+
+    fn fetch_copilot_models(
+        &self,
+        token: &str,
+        enterprise: Option<&str>,
+        retry: RateLimitRetry,
+        cancellation: &CancellationToken,
+    ) -> Result<copilot::AccountModels> {
+        let provider = OAuthProviderId::GithubCopilot.display_name();
+        let base = self.copilot_api_base(token, enterprise)?;
+        // pi limits the picker fallback to the individual plan's endpoint.
+        let allow_policy_fallback =
+            copilot::base_url(token, enterprise) == copilot::DEFAULT_BASE_URL;
+        let url = endpoint(&base, "/models")?;
+        let mut headers = copilot_headers(token);
+        headers.insert(
+            "X-GitHub-Api-Version".to_owned(),
+            copilot::API_VERSION.to_owned(),
+        );
+        let response = self.execute_with_rate_limit_retry(
+            || OAuthRequest {
+                method: Method::GET,
+                url: url.clone(),
+                headers: headers.clone(),
+                body: Vec::new(),
+                timeout: self.token_request_timeout,
+            },
+            retry,
+            cancellation,
+        )?;
+        if !(200..300).contains(&response.status) {
+            return Err(operation_failure(provider, "model list", &response));
+        }
+        let raw: Value = serde_json::from_slice(&response.body).map_err(|_| {
+            OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "model list",
+            }
+        })?;
+        let known = crate::catalog::builtin_model_ids(copilot::PROVIDER_ID);
+        copilot::parse_account_models(&raw, allow_policy_fallback, &known).ok_or(
+            OAuthError::InvalidTokenResponse {
+                provider,
+                operation: "model list",
+            },
+        )
+    }
+
+    /// Turns on the models whose policy the user has not set (Claude and
+    /// Grok need this before first use) and returns those that succeeded.
+    /// Best effort, as in pi: a refusal skips the model, and a rate limit
+    /// that outlasts its retries stops the batch.
+    fn enable_copilot_models(
+        &self,
+        token: &str,
+        enterprise: Option<&str>,
+        ids: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        let base = self.copilot_api_base(token, enterprise)?;
+        let mut headers = copilot_headers(token);
+        headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+        headers.insert("openai-intent".to_owned(), "chat-policy".to_owned());
+        headers.insert("x-interaction-type".to_owned(), "chat-policy".to_owned());
+        let body = serde_json::to_vec(&json!({"state": "enabled"})).map_err(|_| {
+            OAuthError::InvalidConfiguration("could not encode a Copilot policy request".to_owned())
+        })?;
+        let mut enabled = Vec::new();
+        for id in ids {
+            let mut url = endpoint(&base, "/models")?;
+            url.path_segments_mut()
+                .map_err(|_| OAuthError::InvalidUrl("invalid Copilot API address".to_owned()))?
+                .push(id)
+                .push("policy");
+            let result = self.execute_with_rate_limit_retry(
+                || OAuthRequest {
+                    method: Method::POST,
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    body: body.clone(),
+                    timeout: self.token_request_timeout,
+                },
+                COPILOT_LOGIN_RETRY,
+                cancellation,
+            );
+            match result {
+                Ok(response) if response.status == 429 => break,
+                Ok(response) if (200..300).contains(&response.status) => enabled.push(id.clone()),
+                Ok(_) => {}
+                Err(OAuthError::Cancelled) => return Err(OAuthError::Cancelled),
+                Err(error) if cancellation.check().is_err() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(enabled)
+    }
+
+    /// pi's `fetchWithRateLimitRetry`: on 429, wait (doubling from 500 ms)
+    /// and retry while the retry count and the elapsed budget allow.
+    fn execute_with_rate_limit_retry(
+        &self,
+        request: impl Fn() -> OAuthRequest,
+        retry: RateLimitRetry,
+        cancellation: &CancellationToken,
+    ) -> Result<OAuthResponse> {
+        let deadline = self
+            .clock
+            .now_ms()
+            .saturating_add(duration_millis(retry.max_elapsed));
+        let mut attempt = 0;
+        loop {
+            let response = self.transport.execute(request(), cancellation)?;
+            if response.status != 429 || attempt >= retry.max_retries {
+                return Ok(response);
+            }
+            let delay = Duration::from_millis(500u64 << attempt.min(16));
+            if self.clock.now_ms().saturating_add(duration_millis(delay)) >= deadline {
+                return Ok(response);
+            }
+            self.clock.sleep(delay, cancellation)?;
+            attempt += 1;
+        }
+    }
+}
+
+/// The stored credential, in pi's `auth.json` shape.
+fn copilot_credential(
+    token: String,
+    github_token: String,
+    expires_at_ms: i64,
+    enterprise: Option<String>,
+    available: Option<Vec<String>>,
+    classifiers: Option<Vec<String>>,
+) -> Result<Credential> {
+    let mut credential = Credential::oauth(token, github_token, expires_at_ms);
+    if let Some(domain) = enterprise {
+        credential
+            .set_extra(copilot::ENTERPRISE_EXTRA, json!(domain))
+            .map_err(OAuthError::Storage)?;
+    }
+    if let Some(ids) = available {
+        credential
+            .set_extra(copilot::AVAILABLE_MODELS_EXTRA, json!(ids))
+            .map_err(OAuthError::Storage)?;
+    }
+    if let Some(ids) = classifiers {
+        credential
+            .set_extra(copilot::CLASSIFIER_MODELS_EXTRA, json!(ids))
+            .map_err(OAuthError::Storage)?;
+    }
+    Ok(credential)
 }
 
 /// pi stores OpenRouter's permanent key with `Number.MAX_SAFE_INTEGER` as its
@@ -4858,7 +5400,8 @@ mod tests {
                 "openai-codex",
                 "openrouter",
                 "xai",
-                "grok-cli"
+                "grok-cli",
+                "github-copilot"
             ]
         );
         let openrouter = metadata_for(OAuthProviderId::OpenRouter);
@@ -5619,6 +6162,315 @@ mod tests {
         fn notify(&self, event: OAuthEvent) {
             lock_unpoisoned(&self.events).push(event);
         }
+    }
+
+    const COPILOT_TOKEN: &str =
+        "tid=t1;exp=2000000000;sku=copilot_pro;proxy-ep=proxy.individual.githubcopilot.com";
+
+    fn copilot_models_body() -> Vec<u8> {
+        json!({"data": [
+            {"id": "gpt-6-sol", "model_picker_enabled": true, "policy": {"state": "enabled"}},
+            {"id": "claude-sonnet-5", "model_picker_enabled": true,
+             "policy": {"state": "unconfigured"}},
+            {"id": "grok-4.7", "model_picker_enabled": true, "policy": {"state": "disabled"}}
+        ]})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn copilot_device_login_mints_a_copilot_token_and_records_the_accounts_models() {
+        let transport = Arc::new(FakeTransport::with_responses([
+            response(
+                200,
+                br#"{"device_code":"dev-1","user_code":"WDJB-MJHT",
+                     "verification_uri":"https://github.com/login/device",
+                     "interval":5,"expires_in":899}"#
+                    .to_vec(),
+            ),
+            response(200, br#"{"error":"authorization_pending"}"#.to_vec()),
+            response(
+                200,
+                br#"{"access_token":"gho_github","token_type":"bearer","scope":"read:user"}"#
+                    .to_vec(),
+            ),
+            response(
+                200,
+                json!({"token": COPILOT_TOKEN, "expires_at": 2_000_000_000_i64, "refresh_in": 1500})
+                    .to_string(),
+            ),
+            // One rate limit on the model list, then the list.
+            response(429, b"slow down".to_vec()),
+            response(200, copilot_models_body()),
+            // Enabling the model whose policy was never set.
+            response(200, b"{}".to_vec()),
+        ]));
+        let clock = Arc::new(FakeClock::new(0));
+        let client = test_client(transport.clone(), clock.clone(), OAuthEndpoints::default());
+        let interaction = Arc::new(PromptInteraction::answers(["github"]));
+        let credential = client
+            .login(
+                OAuthProviderId::GithubCopilot,
+                interaction.clone(),
+                &BTreeMap::new(),
+                &CancellationToken::new(),
+            )
+            .expect("Copilot device login");
+
+        // pi's auth.json shape: the Copilot token, the GitHub token that
+        // mints the next one, an expiry five minutes early, the model lists.
+        assert_eq!(credential.access(), COPILOT_TOKEN);
+        assert_eq!(credential.refresh(), "gho_github");
+        assert_eq!(credential.expires_at_ms(), 2_000_000_000_000 - 300_000);
+        assert_eq!(
+            credential.extra(copilot::AVAILABLE_MODELS_EXTRA),
+            Some(&json!(["gpt-6-sol", "claude-sonnet-5"]))
+        );
+        assert_eq!(
+            credential.extra(copilot::CLASSIFIER_MODELS_EXTRA),
+            Some(&json!([]))
+        );
+        assert_eq!(credential.extra(copilot::ENTERPRISE_EXTRA), None);
+        assert_eq!(
+            interaction.event_kinds(),
+            vec![OAuthEventKind::DeviceCode, OAuthEventKind::Progress]
+        );
+        // Five seconds before the first poll, five after the pending one,
+        // half a second before retrying the rate-limited model list.
+        assert_eq!(
+            clock.sleeps(),
+            vec![
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_millis(500)
+            ]
+        );
+
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(
+            requests[0].url().as_str(),
+            "https://github.com/login/device/code"
+        );
+        assert_eq!(
+            form(&requests[0]),
+            BTreeMap::from([
+                ("client_id".to_owned(), copilot::CLIENT_ID.to_owned()),
+                ("scope".to_owned(), "read:user".to_owned()),
+            ])
+        );
+        assert_eq!(
+            requests[0].headers().get("User-Agent").map(String::as_str),
+            Some(copilot::USER_AGENT)
+        );
+        assert_eq!(
+            requests[2].url().as_str(),
+            "https://github.com/login/oauth/access_token"
+        );
+        assert_eq!(
+            form(&requests[2]).get("grant_type").map(String::as_str),
+            Some("urn:ietf:params:oauth:grant-type:device_code")
+        );
+        let exchange = &requests[3];
+        assert_eq!(exchange.method(), &Method::GET);
+        assert_eq!(
+            exchange.url().as_str(),
+            "https://api.github.com/copilot_internal/v2/token"
+        );
+        assert_eq!(
+            exchange.headers().get("Authorization").map(String::as_str),
+            Some("Bearer gho_github")
+        );
+        assert_eq!(
+            exchange
+                .headers()
+                .get("Copilot-Integration-Id")
+                .map(String::as_str),
+            Some("vscode-chat")
+        );
+        // The model list and the policy call go to the host the token names.
+        let models = &requests[5];
+        assert_eq!(
+            models.url().as_str(),
+            "https://api.individual.githubcopilot.com/models"
+        );
+        assert_eq!(
+            models.headers().get("Authorization").map(String::as_str),
+            Some(format!("Bearer {COPILOT_TOKEN}").as_str())
+        );
+        assert_eq!(
+            models
+                .headers()
+                .get("X-GitHub-Api-Version")
+                .map(String::as_str),
+            Some(copilot::API_VERSION)
+        );
+        let policy = &requests[6];
+        assert_eq!(policy.method(), &Method::POST);
+        assert_eq!(
+            policy.url().as_str(),
+            "https://api.individual.githubcopilot.com/models/claude-sonnet-5/policy"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(policy.body()).expect("policy JSON"),
+            json!({"state": "enabled"})
+        );
+        assert_eq!(
+            policy.headers().get("openai-intent").map(String::as_str),
+            Some("chat-policy")
+        );
+
+        // Requests use the Copilot token against the account's own host.
+        let auth = auth_from_credential(OAuthProviderId::GithubCopilot, &credential)
+            .expect("Copilot request auth");
+        assert_eq!(
+            auth.base_url(),
+            Some("https://api.individual.githubcopilot.com")
+        );
+        let (api_key, _, _) = auth.into_parts();
+        assert_eq!(api_key.as_deref(), Some(COPILOT_TOKEN));
+    }
+
+    #[test]
+    fn copilot_enterprise_login_uses_the_company_domain_throughout() {
+        let transport = Arc::new(FakeTransport::with_responses([
+            response(
+                200,
+                br#"{"device_code":"dev-1","user_code":"ABCD-1234",
+                     "verification_uri":"https://company.ghe.com/login/device",
+                     "interval":1,"expires_in":900}"#
+                    .to_vec(),
+            ),
+            response(200, br#"{"access_token":"ghu_enterprise"}"#.to_vec()),
+            // A token without proxy-ep: the domain's Copilot API serves it.
+            response(
+                200,
+                json!({"token": "tid=t2;exp=1", "expires_at": 1_900_000_000_i64}).to_string(),
+            ),
+            response(200, json!({"data": []}).to_string()),
+        ]));
+        let clock = Arc::new(FakeClock::new(0));
+        let client = test_client(transport.clone(), clock, OAuthEndpoints::default());
+        let interaction = Arc::new(PromptInteraction::answers([
+            "enterprise",
+            " https://company.ghe.com/ ",
+        ]));
+        let credential = client
+            .login(
+                OAuthProviderId::GithubCopilot,
+                interaction,
+                &BTreeMap::new(),
+                &CancellationToken::new(),
+            )
+            .expect("Copilot Enterprise login");
+        assert_eq!(
+            credential.extra(copilot::ENTERPRISE_EXTRA),
+            Some(&json!("company.ghe.com"))
+        );
+        let urls = transport
+            .requests()
+            .iter()
+            .map(|request| request.url().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "https://company.ghe.com/login/device/code",
+                "https://company.ghe.com/login/oauth/access_token",
+                "https://api.company.ghe.com/copilot_internal/v2/token",
+                "https://copilot-api.company.ghe.com/models",
+            ]
+        );
+        let auth = auth_from_credential(OAuthProviderId::GithubCopilot, &credential)
+            .expect("Copilot request auth");
+        assert_eq!(auth.base_url(), Some("https://copilot-api.company.ghe.com"));
+
+        // A domain that is not one is refused before anything is sent.
+        let transport = Arc::new(FakeTransport::with_responses([]));
+        let client = test_client(
+            transport.clone(),
+            Arc::new(FakeClock::new(0)),
+            OAuthEndpoints::default(),
+        );
+        let refused = client.login(
+            OAuthProviderId::GithubCopilot,
+            Arc::new(PromptInteraction::answers(["enterprise", "https://"])),
+            &BTreeMap::new(),
+            &CancellationToken::new(),
+        );
+        assert!(matches!(refused, Err(OAuthError::InvalidConfiguration(_))));
+        assert!(transport.requests().is_empty());
+    }
+
+    #[test]
+    fn copilot_refresh_mints_a_new_token_and_keeps_the_lists_if_the_model_list_fails() {
+        let mut current = copilot_credential(
+            "tid=old;proxy-ep=proxy.business.githubcopilot.com".to_owned(),
+            "gho_github".to_owned(),
+            1,
+            None,
+            Some(vec!["gpt-6-sol".to_owned()]),
+            Some(vec!["decider".to_owned()]),
+        )
+        .expect("credential");
+        current.set_extra("unrelated", json!(true)).expect("extra");
+        let fresh = "tid=new;exp=3;proxy-ep=proxy.business.githubcopilot.com";
+        let transport = Arc::new(FakeTransport::with_responses([
+            response(
+                200,
+                json!({"token": fresh, "expires_at": 2_100_000_000_i64}).to_string(),
+            ),
+            // A refresh does not retry a rate-limited model list.
+            response(429, b"".to_vec()),
+        ]));
+        let client = test_client(
+            transport.clone(),
+            Arc::new(FakeClock::new(0)),
+            OAuthEndpoints::default(),
+        );
+        let refreshed = client
+            .refresh(
+                OAuthProviderId::GithubCopilot,
+                &current,
+                &BTreeMap::new(),
+                &CancellationToken::new(),
+            )
+            .expect("Copilot refresh");
+        assert_eq!(refreshed.access(), fresh);
+        assert_eq!(refreshed.refresh(), "gho_github");
+        assert_eq!(refreshed.expires_at_ms(), 2_100_000_000_000 - 300_000);
+        assert_eq!(
+            refreshed.extra(copilot::AVAILABLE_MODELS_EXTRA),
+            Some(&json!(["gpt-6-sol"]))
+        );
+        assert_eq!(
+            refreshed.extra(copilot::CLASSIFIER_MODELS_EXTRA),
+            Some(&json!(["decider"]))
+        );
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].url().as_str(),
+            "https://api.business.githubcopilot.com/models"
+        );
+
+        // A revoked GitHub token needs a new login, not a retry.
+        let transport = Arc::new(FakeTransport::with_responses([response(
+            401,
+            br#"{"message":"Bad credentials"}"#.to_vec(),
+        )]));
+        let client = test_client(
+            transport,
+            Arc::new(FakeClock::new(0)),
+            OAuthEndpoints::default(),
+        );
+        let revoked = client.refresh(
+            OAuthProviderId::GithubCopilot,
+            &current,
+            &BTreeMap::new(),
+            &CancellationToken::new(),
+        );
+        assert!(matches!(revoked, Err(error) if error.is_unauthorized()));
     }
 
     #[test]

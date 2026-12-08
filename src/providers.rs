@@ -47,7 +47,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::{
-    agent, aperture, bedrock, catalog, google_auth, grok_cli, llm, mistral, oauth,
+    agent, aperture, bedrock, catalog, copilot, google_auth, grok_cli, llm, mistral, oauth,
     omni_prompt_tools, omniroute, stream,
 };
 
@@ -839,6 +839,19 @@ impl ProviderResponderFactory {
         let anthropic_beta = (protocol == ProviderProtocol::AnthropicMessages)
             .then(|| anthropic_beta_features(model, context, &anthropic_shape).join(","))
             .filter(|features| !features.is_empty());
+        // pi's `buildCopilotDynamicHeaders`: Copilot wants to know who started
+        // each request and whether it carries images, on every API it serves.
+        let copilot_model;
+        let model = if model.provider == copilot::PROVIDER_ID {
+            let mut with_headers = model.clone();
+            with_headers
+                .headers
+                .extend(copilot::dynamic_headers(context));
+            copilot_model = with_headers;
+            &copilot_model
+        } else {
+            model
+        };
         let response = self.send_streaming_request(
             protocol,
             model,
@@ -1993,7 +2006,16 @@ fn build_request_headers(
                 );
             }
             ProviderProtocol::AnthropicMessages => {
-                if anthropic_is_oauth_token(api_key) {
+                if model.provider == copilot::PROVIDER_ID {
+                    // Copilot's Claude endpoint takes its token as a bearer
+                    // credential, without Claude Code's identity (pi's
+                    // `createClient`).
+                    set_header_override(
+                        &mut overrides,
+                        "authorization".to_owned(),
+                        Some(format!("Bearer {api_key}")),
+                    );
+                } else if anthropic_is_oauth_token(api_key) {
                     // pi sends an OAuth token as a bearer credential under
                     // the Claude Code client identity.
                     set_header_override(
@@ -11158,6 +11180,142 @@ mod tests {
         default_compat.compat = None;
         let input = openai_responses_input(&default_compat, &text_context()).expect("input");
         assert_eq!(input[0]["role"], "developer");
+    }
+
+    const RESPONSES_TEXT_BODY: &str = concat!(
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"sunny\"}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"sunny\",\"annotations\":[]}]}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1,\"total_tokens\":6}}}\n\n"
+    );
+
+    #[test]
+    fn a_pasted_meta_model_api_key_is_sent_as_a_bearer_token() {
+        let (base_url, requests, server) = test_server(vec![
+            http_response(200, RESPONSES_TEXT_BODY),
+            http_response(200, RESPONSES_TEXT_BODY),
+        ]);
+        // A key stored by `/login meta key`, no Meta account sign-in.
+        let store = Arc::new(catalog::CredentialStore::in_memory());
+        store
+            .put("meta", catalog::Credential::api_key("meta-pasted-key"))
+            .expect("store");
+        let stored = catalog::Catalog::with_environment(Some(store), Arc::new(|_| None))
+            .expect("catalog")
+            .with_dynamic_paths(catalog::DynamicPaths::disabled());
+        // The same key from META_API_KEY.
+        let from_environment = catalog::Catalog::with_environment(
+            Some(Arc::new(catalog::CredentialStore::in_memory())),
+            Arc::new(|name: &str| (name == "META_API_KEY").then(|| "meta-env-key".to_owned())),
+        )
+        .expect("catalog")
+        .with_dynamic_paths(catalog::DynamicPaths::disabled());
+
+        for (catalog, key) in [
+            (&stored, "meta-pasted-key"),
+            (&from_environment, "meta-env-key"),
+        ] {
+            assert!(catalog.has_credential("meta"));
+            let resolved = catalog
+                .resolve_model("meta/muse-spark-1.3")
+                .expect("meta model resolves with only a key");
+            assert_eq!(resolved.model.base_url, "https://api.meta.ai/v1");
+            let mut request_model = resolved.model.clone();
+            request_model.base_url = format!("{base_url}/v1");
+            let response =
+                factory_with_credentials(0, ProviderCredentials::from_resolved_model(&resolved))
+                    .respond(
+                        &request_model,
+                        &text_context(),
+                        options(agent::CancellationToken::default()),
+                    )
+                    .expect("Meta response");
+            assert_eq!(response.stop_reason, stream::STOP_STOP);
+            let request = requests.recv().expect("captured Meta request");
+            assert_eq!(request.target, "/v1/responses");
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some(format!("Bearer {key}").as_str())
+            );
+            assert!(!request.headers.contains_key("x-api-key"));
+        }
+        server.join().expect("Meta test server finishes");
+    }
+
+    #[test]
+    fn copilot_subscription_requests_carry_copilots_headers_and_its_token() {
+        let token = "tid=t1;exp=4000000000;proxy-ep=proxy.individual.githubcopilot.com";
+        let anthropic_body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"sunny\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (base_url, requests, server) = test_server(vec![
+            http_response(200, anthropic_body),
+            http_response(200, RESPONSES_TEXT_BODY),
+        ]);
+        let store = Arc::new(catalog::CredentialStore::in_memory());
+        let mut credential = catalog::Credential::oauth(token, "gho_github", i64::MAX);
+        credential
+            .set_extra(
+                copilot::AVAILABLE_MODELS_EXTRA,
+                json!(["claude-sonnet-5", "gpt-6-sol"]),
+            )
+            .expect("extra");
+        store.put("github-copilot", credential).expect("store");
+        let catalog = catalog::Catalog::with_environment(Some(store), Arc::new(|_| None))
+            .expect("catalog")
+            .with_dynamic_paths(catalog::DynamicPaths::disabled());
+
+        // The picker lists only what the account allows.
+        let mut listed = catalog
+            .provider("github-copilot")
+            .expect("Copilot provider")
+            .models()
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, ["claude-sonnet-5", "gpt-6-sol"]);
+
+        for (model_id, target) in [
+            ("claude-sonnet-5", "/v1/messages"),
+            ("gpt-6-sol", "/responses"),
+        ] {
+            let resolved = catalog
+                .resolve_model(&format!("github-copilot/{model_id}"))
+                .expect("Copilot model resolves");
+            assert_eq!(
+                resolved.model.base_url,
+                "https://api.individual.githubcopilot.com"
+            );
+            let mut request_model = resolved.model.clone();
+            request_model.base_url = base_url.clone();
+            factory_with_credentials(0, ProviderCredentials::from_resolved_model(&resolved))
+                .respond(
+                    &request_model,
+                    &text_context(),
+                    options(agent::CancellationToken::default()),
+                )
+                .expect("Copilot response");
+            let request = requests.recv().expect("captured Copilot request");
+            assert_eq!(request.target, target, "{model_id}");
+            let header = |name: &str| request.headers.get(name).map(String::as_str);
+            assert_eq!(
+                header("authorization"),
+                Some(format!("Bearer {token}").as_str())
+            );
+            assert!(!request.headers.contains_key("x-api-key"), "{model_id}");
+            assert_eq!(header("x-initiator"), Some("user"));
+            assert_eq!(header("openai-intent"), Some("conversation-edits"));
+            assert_eq!(header("copilot-integration-id"), Some("vscode-chat"));
+            assert_eq!(header("editor-version"), Some("vscode/1.107.0"));
+            assert!(!request.headers.contains_key("copilot-vision-request"));
+        }
+        server.join().expect("Copilot test server finishes");
     }
 
     // -- Grok CLI (pi-grok-cli) on the wire ------------------------------------

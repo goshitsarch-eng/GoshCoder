@@ -2512,14 +2512,17 @@ fn is_same_origin_or_no_origin(origin: Option<&str>, host: &str, fetch_site: Opt
     if matches!(site.as_deref(), Some("cross-site" | "same-site")) {
         return false;
     }
+    // The browser's own verdict comes before `Origin: null`: under a
+    // `no-referrer` policy a browser sends `Origin: null` with the review
+    // page's own form POST, and refusing that refused every decision.
+    if site.as_deref() == Some("same-origin") {
+        return true;
+    }
     let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) else {
         return true;
     };
     if origin == "null" {
         return false;
-    }
-    if site.as_deref() == Some("same-origin") {
-        return true;
     }
     let Ok(origin) = Url::parse(origin) else {
         return false;
@@ -2584,7 +2587,7 @@ fn write_review_headers(
 ) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
         status,
         status_text(status)
     )
@@ -5509,6 +5512,9 @@ mod tests {
             "",
             "Origin: http://127.0.0.1:4321\r\n",
             "Origin: http://evil.test\r\nSec-Fetch-Site: same-origin\r\n",
+            // What a browser sends for the page's own form under a
+            // no-referrer policy: the Approve that 0.7.0 refused.
+            "Origin: null\r\nSec-Fetch-Site: same-origin\r\n",
         ] {
             let (decision, response) = post(accepted);
             assert!(

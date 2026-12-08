@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     time::{Duration, Instant},
 };
 
@@ -165,11 +165,12 @@ pub struct App {
     /// writes it so key handling can clamp instead of letting the offset
     /// run past the top of the transcript.
     pub last_max_scroll: Cell<u16>,
-    /// Rows that arrived below the viewport while it was scrolled up. The
-    /// offset is measured from the bottom, so without this the view would
-    /// drift down with every streamed line; the renderer adds the growth so
-    /// the same content stays on screen.
-    pub scroll_growth: Cell<usize>,
+    /// Rows that arrived below the viewport while it was scrolled up (less
+    /// any a streaming reply gave back as its markdown settled). The offset
+    /// is measured from the bottom, so without this the view would drift
+    /// with every streamed line; the renderer adds it so the same content
+    /// stays on screen.
+    pub scroll_growth: Cell<isize>,
     /// Whether new rows arrived below a scrolled-up viewport.
     pub unseen_output: Cell<bool>,
     /// Transcript row count at the last draw and the layout it was measured
@@ -178,6 +179,8 @@ pub struct App {
     pub last_transcript_rows: Cell<Option<(usize, TranscriptLayout)>>,
     /// Transcript viewport height at the last draw, for page scrolling.
     pub last_transcript_height: Cell<u16>,
+    /// Rendered transcript rows kept between frames by the renderer.
+    pub transcript_cache: RefCell<crate::ui::TranscriptCache>,
     history_index: Option<usize>,
     draft: String,
     quit_armed_at: Option<Instant>,
@@ -261,6 +264,7 @@ impl App {
             unseen_output: Cell::new(false),
             last_transcript_rows: Cell::new(None),
             last_transcript_height: Cell::new(0),
+            transcript_cache: RefCell::new(crate::ui::TranscriptCache::default()),
             history_index: None,
             draft: String::new(),
             quit_armed_at: None,
@@ -317,7 +321,7 @@ impl App {
         if self.scroll == 0 {
             0
         } else {
-            usize::from(self.scroll) + self.scroll_growth.get()
+            usize::from(self.scroll).saturating_add_signed(self.scroll_growth.get())
         }
     }
 
