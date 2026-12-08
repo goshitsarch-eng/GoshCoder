@@ -29,8 +29,9 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 0.7.0 (2026-12-07): see **0.7.0 overhaul** below. The handbook's
-**Audit findings** chapter now ends every finding with its resolution.
+State for 0.8.0 (2026-12-08): see **0.8.0** and **0.7.0 overhaul** below.
+The handbook is still the 0.7.0 edition; its **Audit findings** chapter ends
+every finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -81,8 +82,10 @@ from these when catching up again; clone it under `reference/` first.
 
 ## Goal
 
-User's priorities, in their words: **Codex, the Chinese models, and Anthropic.
-GitHub Copilot explicitly not wanted.** Everything under that is done: Chinese
+User's priorities, in their words: **Codex, the Chinese models, and Anthropic.**
+GitHub Copilot was out of scope until 0.8.0, when the user asked for their
+Copilot subscription to work; it is ported from pi's `github-copilot.ts`.
+Everything under that is done: Chinese
 providers are plain API-key providers on ported protocols (Kimi additionally
 has OAuth), Anthropic has PKCE/loopback and copy-code logins and Codex
 PKCE/loopback and device-code logins, all with refresh, and `openai-codex-responses` is ported end to end. The same is true of
@@ -147,12 +150,23 @@ renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
   model object whose top-level keys replace the generated ones wholesale; `id`
   and `provider` are refused. Tests fail on an override whose target pi does
   not carry, and on one that restates what pi already says.
+- `data/catalog_retired.json` hides models a provider has retired, or still
+  serves but not through the API or base URL the entry uses (`{"provider":
+  {"model": "reason"}}`). Retiring a model pi or the extras do not carry fails
+  the build, so a typo cannot silently keep one listed.
+
+All three were reconciled against every provider's own current sources on
+2026-12-08 (0.8.0: 78 extras, 281 overridden models, 53 hidden); the evidence,
+one URL per fact, is in `data/catalog_sources.md`. Things that check found but
+did not change are listed there too: prices it could not confirm, Vercel AI
+Gateway `off: null` maps taken from the gateway's listing alone, and models
+retiring soon that still work (OpenAI's gpt-5/o3 family on 2026-12-11, several
+Copilot models on 2026-12-14, Kimi K2.6/K2.7 at the end of December).
 
 `xhigh` and `max` need an explicit `thinkingLevelMap` entry to be offered at
 all, so a model that gains one stays silently capped until its entry says so.
-Two corrected prices are promotional and need revisiting: GPT-5.6 Sol's
-$4/$20 (at least through 2026-11-21) and the Gemini 3.6/3.7 Flash introductory
-rate (through 2026-12-31).
+One corrected price is promotional and needs revisiting: the Gemini 3.6/3.7/3.8
+Flash introductory rate (through 2026-12-31; about double after).
 
 ## Gateway integrations
 
@@ -399,6 +413,37 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 0.8.0, 2026-12
+
+- **GitHub Copilot** (`src/copilot.rs`, `oauth.rs`): pi's device login for
+  github.com or an Enterprise domain, Copilot token minting and refresh, the
+  account's `/models` list filtering the picker, policy enabling, and pi's
+  per-request headers. Refresh keeps the previous model list when `/models`
+  fails (pi fails the refresh). Curated default `claude-sonnet-5.5`, then
+  pi's `claude-sonnet-5`.
+- **Meta by API key**: `/login` lists each provider's key row directly under
+  its sign-in row, so "Meta · API key · META_API_KEY" is easy to find; a wire
+  test proves a pasted key and `META_API_KEY` both reach `/v1/responses` as a
+  bearer token. Meta Muse Code is unchanged apart from accepting the Muse
+  Ember and Muse Wonder families and dropping `max` from Contributor variants.
+- **Planner**: approving in the browser failed with "cross-origin request
+  refused" because the page's `Referrer-Policy: no-referrer` made the browser
+  send `Origin: null`. The page now uses `same-origin`, and
+  `Sec-Fetch-Site: same-origin` is accepted beside a matching `Origin`.
+- **Scrolling while streaming**: `ui::TranscriptCache` re-renders only
+  messages that changed (300-message debug bench: 20 ms per frame against
+  278 ms), streaming frames are drawn at about 60 fps and the spinner at
+  10 fps, and a view scrolled up stays put when a streamed reply loses rows.
+- **Catalog**: every provider and model checked against vendor sources (see
+  the catalog files above), stale curated defaults replaced, and the Grok CLI
+  fallback version raised to 1.0.106.
+- **xhigh/max**: offered wherever a model's map names them; the check added
+  them where vendors document them (GPT-6, Kimi K3 on Bedrock, Grok 4.20
+  multi-agent, Muse Ember/Wonder, several hosts) and removed them where
+  vendors reject them. OmniRoute models still offer neither (no map), and
+  Vercel AI Gateway's non-Claude models cannot carry them on the Anthropic
+  Messages shape the gateway entries use.
 
 ### 0.7.0 overhaul, 2026-12
 

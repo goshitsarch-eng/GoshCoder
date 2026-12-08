@@ -2222,22 +2222,32 @@ fn estimate_tools_tokens(tools: &[llm::Tool]) -> u64 {
 /// Estimates the context size, preferring the most recent valid provider usage
 /// report and estimating only messages/tools added after it.
 pub fn estimate_context_tokens(context: &llm::Context) -> ContextUsageEstimate {
-    if let Some((usage, usage_index)) = last_assistant_usage(&context.messages) {
+    estimate_context_tokens_from(&context.system_prompt, &context.messages, &context.tools)
+}
+
+/// [`estimate_context_tokens`] over borrowed parts, for a caller (the
+/// interface, every frame) that would otherwise clone a whole transcript
+/// into a context just to count it.
+pub fn estimate_context_tokens_from(
+    system_prompt: &str,
+    messages: &[llm::Message],
+    tools: &[llm::Tool],
+) -> ContextUsageEstimate {
+    if let Some((usage, usage_index)) = last_assistant_usage(messages) {
         let usage_tokens = calculate_context_tokens(usage);
-        let mut trailing_tokens = context.messages[usage_index + 1..]
+        let mut trailing_tokens = messages[usage_index + 1..]
             .iter()
             .fold(0u64, |total, message| {
                 total.saturating_add(estimate_message_tokens(message))
             });
 
         let mut added_tool_names = BTreeSet::new();
-        for message in &context.messages[usage_index + 1..] {
+        for message in &messages[usage_index + 1..] {
             if let llm::Message::ToolResult(result) = message {
                 added_tool_names.extend(result.added_tool_names.iter().map(String::as_str));
             }
         }
-        let added_tools: Vec<_> = context
-            .tools
+        let added_tools: Vec<_> = tools
             .iter()
             .filter(|tool| added_tool_names.contains(tool.name.as_str()))
             .collect();
@@ -2254,12 +2264,12 @@ pub fn estimate_context_tokens(context: &llm::Context) -> ContextUsageEstimate {
         };
     }
 
-    let message_tokens = context.messages.iter().fold(0u64, |total, message| {
+    let message_tokens = messages.iter().fold(0u64, |total, message| {
         total.saturating_add(estimate_message_tokens(message))
     });
-    let mut prefix_tokens = estimate_tools_tokens(&context.tools);
-    if !context.system_prompt.is_empty() {
-        prefix_tokens = prefix_tokens.saturating_add(estimate_text_tokens(&context.system_prompt));
+    let mut prefix_tokens = estimate_tools_tokens(tools);
+    if !system_prompt.is_empty() {
+        prefix_tokens = prefix_tokens.saturating_add(estimate_text_tokens(system_prompt));
     }
     ContextUsageEstimate {
         tokens: message_tokens.saturating_add(prefix_tokens),

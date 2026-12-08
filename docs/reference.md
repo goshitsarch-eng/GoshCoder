@@ -181,17 +181,19 @@ goshcoder grok-cli usage      # its weekly usage; `grok-cli accounts` for more l
 goshcoder auth login xai      # Grok subscription against api.x.ai
 goshcoder auth login meta     # Meta account; mints a Model API key
 goshcoder auth login meta-muse  # Muse Code subscription; then meta-muse/muse-spark-1.3
+goshcoder auth login github-copilot # Copilot subscription (github.com or Enterprise)
 goshcoder auth login openrouter # mints an OpenRouter key: hundreds of models, one login
 
 # The same providers by API key, for a developer account
 goshcoder auth set xai        # then select xai/grok-4.6 or grok-build-0.1
-goshcoder auth set meta       # then select meta/muse-spark-1.2
+goshcoder auth set meta       # a Meta Model API key (or META_API_KEY); no Meta sign-in
 goshcoder auth set anthropic  # an Anthropic API key instead of Claude Pro/Max
 ```
 
 Inside chat, `/login` opens a provider picker. A provider that has both a
-subscription login and an API key gets a row for each; `/login <provider> key`
-asks for the key directly. OAuth subscriptions and API-key providers are added
+subscription login and an API key gets a row for each, the key row right under
+the sign-in row (Meta's "API key · META_API_KEY", for example); `/login
+<provider> key` asks for the key directly. OAuth subscriptions and API-key providers are added
 to `auth.json` independently, so signing in to one does not
 remove existing logins. A session that has no model yet switches to the new
 provider's default model as soon as the login finishes; otherwise use `/model`
@@ -265,7 +267,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 
 ## Provider coverage
 
-The built-in catalog has 46 providers and 1,686 bundled models. 1,646 of them
+The built-in catalog has 46 providers and 1,691 bundled models. 1,651 of them
 use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
@@ -286,9 +288,14 @@ converted to GoshCoder's shape; the current data is pi 1.8.0's pin
 that pi renamed to `azure`. Two hand-maintained files sit beside it:
 `catalog_extra.json` adds models the reference does not carry yet, and
 `catalog_overrides.json` corrects fields it carries wrongly -- a context window,
-a price, or the reasoning-effort levels a model accepts. Tests fail once the
-regenerated data catches up with either, so neither file quietly outlives the
-gap it was written for, and a test fails on any catalog `compat` key the
+a price, or the reasoning-effort levels a model accepts -- and
+`catalog_retired.json` hides models a provider has retired or does not serve
+through the entry's API, each with its reason. All three were checked against
+every provider's own current sources on 2026-12-08; `data/catalog_sources.md`
+cites a source for each change. Tests fail once the
+regenerated data catches up with an extra or an override, so neither quietly
+outlives the gap it was written for; retiring a model the catalog does not
+carry fails the build; and a test fails on any catalog `compat` key the
 request code neither reads nor lists as deliberately unread.
 
 The request shapes follow pi 1.8.0's `packages/ai`: per-API compat flags
@@ -629,7 +636,7 @@ is recorded in [`NOTICE`](../NOTICE).
     `x-xai-token-auth` and `x-grok-model-override`, plus the client version as
     `x-grok-client-version` and in the user agent. The version is the latest
     stable release read once per process from `https://x.ai/cli/stable`
-    (`PI_GROK_CLI_VERSION_URL`), with 1.0.46 as the fallback; an HTTP 426 from
+    (`PI_GROK_CLI_VERSION_URL`), with 1.0.106 (the stable release on 2026-12-08) as the fallback; an HTTP 426 from
     the version gate looks it up again and retries once. `x-grok-conv-id` is
     the session id, then `<id>:<n>` after the proxy answers 401, 502 or 520
     before streaming: the conversation is rotated (at most twice per request)
@@ -944,7 +951,8 @@ Documented at the top of each ported file. The notable ones:
 - **No SDKs.** Provider requests are hand-rolled blocking HTTP plus an SSE reader
   rather than the OpenAI, Anthropic, Google, and AWS SDKs.
 - **OAuth.** Login and refresh are ported for Anthropic, OpenAI Codex, Kimi
-  Code, xAI, Grok CLI, Meta, Meta Muse Code, and OpenRouter. Every one of them
+  Code, xAI, Grok CLI, Meta, Meta Muse Code, GitHub Copilot, and OpenRouter.
+  Every one of them
   except the pure subscriptions (OpenAI Codex, Grok CLI and Meta Muse Code,
   whose API-key counterparts are `openai`, `xai` and `meta`) also accepts an API
   key, so a developer account never has to go through a subscription login.
@@ -972,7 +980,24 @@ Documented at the top of each ported file. The notable ones:
     Meta re-mints it about once a day, which the stored expiry accounts for.
     Meta's Model API is served on the OpenAI Responses shape at
     `api.meta.ai/v1`, as in pi's catalog, and the key travels as an
-    `Authorization` header.
+    `Authorization` header. A key you paste yourself (`/login meta key`,
+    `goshcoder auth set meta`, or `META_API_KEY`) is sent the same way and
+    needs no Meta sign-in at all.
+  - **GitHub Copilot** is pi's `github-copilot.ts`: GitHub's device-code
+    login (github.com, or a GitHub Enterprise domain you name), then a
+    short-lived Copilot token minted from the subscription at
+    `api.<domain>/copilot_internal/v2/token` and re-minted from the stored
+    GitHub token whenever it nears expiry. Requests go to the host the token
+    names (`api.individual.githubcopilot.com`, or the Business and
+    Enterprise plans' own hosts) with Copilot's editor headers and pi's
+    `X-Initiator`/`Openai-Intent` headers, and the Claude models on Copilot
+    take the token as a bearer credential. The login reads the account's
+    `/models` list, so `/model` offers only what the plan allows, and turns on
+    models whose policy was never set, as Copilot's own clients do. pi fails a
+    refresh when that list cannot be read; GoshCoder keeps the previous list
+    and the fresh token instead. As in pi, a token in `COPILOT_GITHUB_TOKEN`
+    is sent as-is in place of a minted Copilot token, with no refresh and no
+    per-account model filtering; the device login is the tested path.
   - **Meta Muse Code** (`meta-muse`, from the `pi-meta-muse-auth` extension)
     uses the same device sign-in but mints the key with the Muse Code
     subscription request and stores it only when Meta confirms an active

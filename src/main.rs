@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod compaction;
 pub mod computeruse;
 pub mod config;
+pub mod copilot;
 pub mod export_html;
 pub mod google_auth;
 pub mod grok_accounts;
@@ -1563,10 +1564,13 @@ fn event_loop(
         app.set_input("/login ");
     }
 
-    // Rebuilding the view means cloning the agent transcript and re-rendering
-    // it, so it happens only when something changed or a spinner is running,
-    // not on every poll timeout of an idle session.
+    // Rebuilding the view means cloning the agent transcript, so it happens
+    // only when something changed or a spinner is due, not on every poll
+    // timeout of an idle session. While a reply streams, the loop wakes at
+    // display pace so new text lands as it arrives instead of in bursts of a
+    // tenth of a second.
     let mut dirty = true;
+    let mut last_draw = Instant::now();
     loop {
         if termination::requested().is_some() {
             leave_chat(prepared, &view, &turn_results);
@@ -1584,13 +1588,15 @@ fn event_loop(
             dirty = true;
         }
         let animating = app.streaming || view.turn_pending || view.background.is_some();
-        if dirty || animating {
+        if dirty || (animating && last_draw.elapsed() >= SPINNER_FRAME) {
             refresh_runtime_app(&mut app, prepared, catalog, &mut view);
             terminal.draw(|frame| ui::draw(frame, &app))?;
             dirty = false;
+            last_draw = Instant::now();
         }
 
-        if !event::poll(Duration::from_millis(100))? {
+        let wait = if animating { STREAM_FRAME } else { IDLE_POLL };
+        if !event::poll(wait)? {
             continue;
         }
         // Every event already queued (a key-repeat burst, a large paste) is
@@ -4889,6 +4895,7 @@ const FEATURED_PROVIDERS: &[&str] = &[
     "xai",
     "meta",
     "meta-muse",
+    "github-copilot",
     "kimi-coding",
     "openai",
     "google",
@@ -4902,7 +4909,7 @@ const FEATURED_PROVIDERS: &[&str] = &[
 ];
 
 /// The `/login` picker: one row per way in. A provider with a browser or
-/// device login and an API key gets a second, key row further down, so a
+/// device login and an API key gets a second, key row right under it, so a
 /// developer key is never hidden behind a subscription flow.
 fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
     let mut providers = catalog
@@ -4925,7 +4932,6 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
         )
     });
     let mut primary = Vec::new();
-    let mut key_rows = Vec::new();
     for provider in providers {
         let configured = catalog.has_credential(&provider.id);
         let mark = |description: String| {
@@ -4956,12 +4962,15 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
                 label: provider.id.clone(),
                 execute: true,
             });
+            // The key row sits right under the sign-in row, so a provider
+            // that also takes a pasted key (Meta's Model API, say) shows
+            // both ways in together instead of the key at the list's foot.
             if api_key_login_available(catalog, &provider.id) {
                 let api_key = match provider.id.as_str() {
                     "anthropic" => "API key · ANTHROPIC_API_KEY".to_owned(),
                     _ => api_key,
                 };
-                key_rows.push(state::Suggestion {
+                primary.push(state::Suggestion {
                     description: mark(api_key),
                     value: format!("/login {} key", provider.id),
                     label: provider.id,
@@ -4977,7 +4986,6 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
             execute: true,
         });
     }
-    primary.extend(key_rows);
     primary
 }
 
@@ -5003,12 +5011,19 @@ fn oauth_login_description(id: &str, name: &str) -> String {
         "meta-muse" => "Muse Code subscription · OAuth".to_owned(),
         "openrouter" => "OpenRouter account · OAuth".to_owned(),
         "kimi-coding" => "Kimi Code · OAuth".to_owned(),
+        "github-copilot" => "Copilot subscription · device code".to_owned(),
         _ if name.is_empty() => "Browser sign-in · OAuth".to_owned(),
         _ => format!("{} · OAuth", name),
     }
 }
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+/// How often a spinner advances with nothing else on screen changing.
+const SPINNER_FRAME: Duration = Duration::from_millis(100);
+/// The longest a streamed delta waits to be drawn: about 60 frames a second.
+const STREAM_FRAME: Duration = Duration::from_millis(16);
+/// How long an idle loop waits for a key before looking at the agent again.
+const IDLE_POLL: Duration = Duration::from_millis(100);
 
 /// "12s" under a minute, "1:05" after.
 fn format_elapsed(elapsed: Duration) -> String {
@@ -5388,17 +5403,18 @@ struct ContextUsage {
 }
 
 fn context_usage(state: &agent::State) -> ContextUsage {
-    let context = llm::Context {
-        system_prompt: state.system_prompt.clone(),
-        messages: state.messages.clone(),
-        tools: state.tools.iter().map(agent::Tool::llm_tool).collect(),
-    };
     // Before the first message nothing has been sent; the system prompt
-    // alone is not "context used" to anyone reading the bar.
+    // alone is not "context used" to anyone reading the bar. This runs every
+    // frame, so it counts the transcript in place instead of cloning it.
     let tokens = if state.messages.is_empty() {
         0
     } else {
-        stream::estimate_context_tokens(&context).tokens
+        let tools = state
+            .tools
+            .iter()
+            .map(agent::Tool::llm_tool)
+            .collect::<Vec<_>>();
+        stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &tools).tokens
     };
     let limit = state.model.context_window;
     let percent = if limit == 0 {
@@ -5424,11 +5440,22 @@ struct ActivitySummary {
     files: Vec<(String, state::FileStatus)>,
 }
 
+#[cfg(test)]
 fn activity_summary(messages: &[llm::Message]) -> ActivitySummary {
+    activity_summary_with(messages, None)
+}
+
+/// [`activity_summary`] of a transcript plus the reply still streaming,
+/// read in place: the sidebar asks every frame.
+fn activity_summary_with(
+    messages: &[llm::Message],
+    streaming: Option<&llm::Message>,
+) -> ActivitySummary {
+    let messages = messages.iter().chain(streaming).collect::<Vec<_>>();
     let mut summary = ActivitySummary::default();
-    let pairing = llm::ToolPairing::new(messages.iter().map(Some));
+    let pairing = llm::ToolPairing::new(messages.iter().copied().map(Some));
     let mut seen_paths = BTreeSet::new();
-    for (index, message) in messages.iter().enumerate() {
+    for (index, message) in messages.iter().copied().enumerate() {
         match message {
             llm::Message::User(user) => {
                 if !compaction::is_summary_message(message)
@@ -5445,7 +5472,7 @@ fn activity_summary(messages: &[llm::Message]) -> ActivitySummary {
                     summary.tools += 1;
                     summary.last_tool = Some(tool_title(call));
                     let failed = pairing.result_for(index, block).is_some_and(|answer| {
-                        matches!(&messages[answer], llm::Message::ToolResult(result) if result.is_error)
+                        matches!(messages[answer], llm::Message::ToolResult(result) if result.is_error)
                     });
                     if failed {
                         summary.failed += 1;
@@ -5572,11 +5599,7 @@ fn runtime_sidebar(
     ];
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
-    let mut transcript = state.messages.clone();
-    if let Some(message) = state.streaming_message.as_ref() {
-        transcript.push(message.clone());
-    }
-    let summary = activity_summary(&transcript);
+    let summary = activity_summary_with(&state.messages, state.streaming_message.as_ref());
     if busy || summary.tools > 0 {
         lines.extend([
             state::SidebarLine::blank(),
@@ -5930,12 +5953,13 @@ mod tests {
             .expect("Muse Code sign-in row");
         assert_eq!(muse.description, "Muse Code subscription · OAuth");
         assert!(!values.contains(&"/login meta-muse key"));
-        // The Meta Model API keeps both ways in: its sign-in row comes just
-        // before Muse Code, its key row with the other key rows below.
+        // The Meta Model API keeps both ways in, together: its sign-in row,
+        // then its pasted-key row, then Muse Code.
         let position = |value: &str| values.iter().position(|candidate| *candidate == value);
         let meta = position("/login meta").expect("Meta sign-in row");
-        assert_eq!(values[meta + 1], "/login meta-muse");
-        assert!(position("/login meta key").expect("Meta API-key row") > meta + 1);
+        assert_eq!(values[meta + 1], "/login meta key");
+        assert_eq!(choices[meta + 1].description, "API key · META_API_KEY");
+        assert_eq!(values[meta + 2], "/login meta-muse");
         assert!(!api_key_login_available(&catalog, "meta-muse"));
         assert!(api_key_login_available(&catalog, "meta"));
         assert_eq!(api_key_alternative("meta-muse"), ("meta", "Meta Model API"));

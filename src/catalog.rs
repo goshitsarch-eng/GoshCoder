@@ -10,7 +10,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     ffi::OsStr,
@@ -35,7 +35,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeErr
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{aperture, bedrock, config, grok_cli, llm, meta_muse, oauth, omniroute};
+use crate::{aperture, bedrock, config, copilot, grok_cli, llm, meta_muse, oauth, omniroute};
 
 const CATALOG_JSON: &str = include_str!("../data/catalog.json");
 const CATALOG_EXTRA_JSON: &str = include_str!("../data/catalog_extra.json");
@@ -47,6 +47,11 @@ const CATALOG_EXTRA_JSON: &str = include_str!("../data/catalog_extra.json");
 //   OpenAI serves; pi 1.8.0 lists 272,000 while pricing a long-context tier
 //   above that size.
 const CATALOG_OVERRIDES_JSON: &str = include_str!("../data/catalog_overrides.json");
+// Models the provider has shut down, or that cannot work through the API and
+// base URL the catalog gives them, each with why and the source: hidden from
+// the picker and from resolution. `data/catalog_sources.md` lists where every
+// override and retirement comes from.
+const CATALOG_RETIRED_JSON: &str = include_str!("../data/catalog_retired.json");
 
 const MAX_AUTH_FILE_BYTES: usize = 10 * 1024 * 1024;
 const COMMAND_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -765,12 +770,27 @@ static BUILTIN_DATA: OnceLock<Result<BuiltinData, String>> = OnceLock::new();
 
 fn builtin_data() -> Result<&'static BuiltinData, CatalogError> {
     let cached = BUILTIN_DATA.get_or_init(|| {
-        merge_catalog_documents(CATALOG_JSON, CATALOG_EXTRA_JSON, CATALOG_OVERRIDES_JSON)
-            .map_err(|error| error.to_string())
+        merge_catalog_documents(
+            CATALOG_JSON,
+            CATALOG_EXTRA_JSON,
+            CATALOG_OVERRIDES_JSON,
+            CATALOG_RETIRED_JSON,
+        )
+        .map_err(|error| error.to_string())
     });
     cached
         .as_ref()
         .map_err(|message| CatalogError::EmbeddedCatalog(message.clone()))
+}
+
+/// The ids of a provider's built-in models (the embedded catalog with its
+/// extras and overrides), empty when the provider has none.
+pub fn builtin_model_ids(provider_id: &str) -> BTreeSet<String> {
+    builtin_data()
+        .ok()
+        .and_then(|data| data.models.get(provider_id))
+        .map(|models| models.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn parse_raw_catalog(document: &str, description: &str) -> Result<RawCatalog, CatalogError> {
@@ -789,6 +809,7 @@ fn merge_catalog_documents(
     generated_json: &str,
     extras_json: &str,
     overrides_json: &str,
+    retired_json: &str,
 ) -> Result<BuiltinData, CatalogError> {
     let mut generated = parse_raw_catalog(generated_json, "catalog.json")?;
     let overrides = parse_raw_catalog(overrides_json, "catalog_overrides.json")?;
@@ -827,6 +848,26 @@ fn merge_catalog_documents(
             // Extras exist only for models absent from the generated source.
             // `or_insert` deliberately makes generated data authoritative.
             target.entry(model_id).or_insert(model);
+        }
+    }
+
+    // A retirement must name a model that exists, so a stale entry (pi
+    // dropped the model, an id was mistyped) fails the build's tests rather
+    // than silently doing nothing.
+    let retired: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(retired_json)
+        .map_err(|_| {
+            CatalogError::EmbeddedCatalog("could not parse catalog_retired.json".to_owned())
+        })?;
+    for (provider_id, models) in retired {
+        for model_id in models.keys() {
+            let removed = generated
+                .get_mut(&provider_id)
+                .and_then(|provider_models| provider_models.remove(model_id));
+            if removed.is_none() {
+                return Err(CatalogError::EmbeddedCatalog(format!(
+                    "catalog_retired.json names unknown model {provider_id}/{model_id}"
+                )));
+            }
         }
     }
 
@@ -2540,6 +2581,13 @@ impl Catalog {
                 .filter_map(|model| aperture::apply_proxy_route(model, route))
                 .collect();
         }
+        // pi's `filterModels`: a Copilot login lists only the models the
+        // account's plan and policies allow; a pasted token lists them all.
+        if id == copilot::PROVIDER_ID
+            && let Some(available) = self.copilot_account_models()
+        {
+            models.retain(|model| available.contains(&model.id));
+        }
         let raw_compat = self.data.raw_compat.get(id).cloned().unwrap_or_default();
         Some(Provider {
             id: definition.id.to_owned(),
@@ -2627,6 +2675,18 @@ impl Catalog {
             Some(route) => aperture::apply_proxy_route(model, route),
             None => Some(model.clone()),
         }
+    }
+
+    /// The chat models a stored Copilot login recorded, if it recorded any.
+    fn copilot_account_models(&self) -> Option<BTreeSet<String>> {
+        let stored = self
+            .credentials
+            .as_ref()?
+            .read_raw(copilot::PROVIDER_ID)
+            .ok()??;
+        (*stored.kind() == CredentialKind::OAuth)
+            .then(|| copilot::available_model_ids(&stored))
+            .flatten()
     }
 
     /// The Grok CLI models as the environment configures them: every model
@@ -4103,7 +4163,7 @@ mod tests {
         .to_string();
 
         let merged =
-            merge_catalog_documents(&generated, &extras, &overrides).expect("merge catalog");
+            merge_catalog_documents(&generated, &extras, &overrides, "{}").expect("merge catalog");
         let models = merged.models.get("example").expect("provider");
         assert_eq!(
             models.keys().cloned().collect::<Vec<_>>(),
@@ -4122,7 +4182,19 @@ mod tests {
         );
 
         let forbidden = json!({"example": {"model": {"id": "replacement"}}}).to_string();
-        assert!(merge_catalog_documents(&generated, &extras, &forbidden).is_err());
+        assert!(merge_catalog_documents(&generated, &extras, &forbidden, "{}").is_err());
+
+        // A retired model leaves the catalog; retiring one that is not there
+        // is an error, not a silent no-op.
+        let retired = json!({"example": {"extra": "shut down 2026-12-01 (provider page)"}});
+        let merged = merge_catalog_documents(&generated, &extras, &overrides, &retired.to_string())
+            .expect("merge catalog");
+        assert_eq!(
+            merged.models["example"].keys().cloned().collect::<Vec<_>>(),
+            vec!["model"]
+        );
+        let unknown = json!({"example": {"no-such-model": "typo"}}).to_string();
+        assert!(merge_catalog_documents(&generated, &extras, &overrides, &unknown).is_err());
     }
 
     #[test]
@@ -4132,7 +4204,9 @@ mod tests {
             .model("openai", "gpt-5.6-sol")
             .expect("overridden OpenAI model");
         assert_eq!(sol.context_window, 1_050_000);
-        assert_eq!(sol.cost.rates.input, 4.0);
+        // OpenAI's standard price (developers.openai.com pricing,
+        // 2026-12-08); pi's table still has 4.
+        assert_eq!(sol.cost.rates.input, 5.0);
 
         let provider = catalog.provider("openai").expect("OpenAI provider");
         let mut models = provider.models();
@@ -5011,11 +5085,13 @@ mod tests {
         assert_eq!(
             muse_model_ids(&catalog),
             [
+                "muse-ember-1.0",
                 "muse-spark-1.1",
                 "muse-spark-1.2",
                 "muse-spark-1.2-contributor",
                 "muse-spark-1.3",
-                "muse-spark-1.3-contributor"
+                "muse-spark-1.3-contributor",
+                "muse-wonder-1.0"
             ]
         );
         let resolved = catalog
@@ -5035,11 +5111,16 @@ mod tests {
         fs::create_dir_all(cache.parent().expect("extensions dir")).expect("create dir");
         fs::write(
             &cache,
-            r#"{"data":[{"id":"muse-spark-2.0"},{"id":"muse-voice-1"}]}"#,
+            r#"{"data":[{"id":"muse-spark-2.0"},{"id":"muse-voice-1"},{"id":"muse-ember-1.1"}]}"#,
         )
         .expect("write cache");
         catalog.refresh_dynamic();
-        assert_eq!(muse_model_ids(&catalog), ["muse-spark-2.0"]);
+        // Chat families only (Spark, Ember and Wonder, never voice), in
+        // Meta's order.
+        assert_eq!(
+            muse_model_ids(&catalog),
+            ["muse-spark-2.0", "muse-ember-1.1"]
+        );
         assert!(catalog.model("meta-muse", "muse-spark-1.3").is_none());
         let live = catalog
             .resolve_model("meta-muse/muse-spark-2.0")
@@ -5051,7 +5132,10 @@ mod tests {
         // An unusable cache falls back to the bundled list.
         fs::write(&cache, r#"{"data":[]}"#).expect("rewrite cache");
         catalog.refresh_dynamic();
-        assert_eq!(muse_model_ids(&catalog).len(), 5);
+        assert_eq!(
+            muse_model_ids(&catalog).len(),
+            meta_muse::FALLBACK_MODEL_IDS.len()
+        );
         let _ = fs::remove_dir_all(agent_dir);
     }
 
@@ -5176,7 +5260,9 @@ mod tests {
                 .model("grok-cli", "grok-4.20-0309-reasoning")
                 .expect("4.20")
                 .context_window,
-            2_000_000
+            // xAI's maxPromptLength (docs.grok.com/developers/models,
+            // 2026-12-08); upstream still says 2,000,000.
+            1_000_000
         );
     }
 

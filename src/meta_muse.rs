@@ -53,13 +53,20 @@ pub const MODELS_URL: &str = "https://api.meta.ai/v1/models";
 pub const LAUNCHER_USER_AGENT: &str = "muse-code/launcher-2";
 /// The client identity Meta requires before it honours the `max` effort.
 pub const MUSE_USER_AGENT: &str = "muse-build/pi-meta-muse-auth";
-pub const FALLBACK_MODEL_IDS: [&str; 5] = [
+/// The extension's five Spark models, plus Muse Ember and Muse Wonder,
+/// which Meta's docs list on every Muse Code plan (2026-12-08).
+pub const FALLBACK_MODEL_IDS: [&str; 7] = [
     "muse-spark-1.3-contributor",
     "muse-spark-1.3",
     "muse-spark-1.2-contributor",
     "muse-spark-1.2",
     "muse-spark-1.1",
+    "muse-ember-1.0",
+    "muse-wonder-1.0",
 ];
+/// Chat model families; the live list's other models (voice, say) stay out
+/// of the picker.
+const CHAT_FAMILIES: [&str; 3] = ["muse-spark-", "muse-ember-", "muse-wonder-"];
 
 /// Extra `auth.json` fields of a `meta-muse` credential, named as pi stores
 /// them.
@@ -79,8 +86,12 @@ const DEFAULT_DEVICE_EXPIRY_SECONDS: f64 = 15.0 * 60.0;
 const MIN_DEVICE_EXPIRY_SECONDS: f64 = 60.0;
 const MAX_DEVICE_EXPIRY_SECONDS: f64 = 1_800.0;
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
-const DEFAULT_CONTEXT_WINDOW: u64 = 1_007_997;
+/// Meta's documented window for every Muse model, as pi's `meta` catalog
+/// carries it; the extension's 1,007,997 is a little short of it.
+const DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
 const DEFAULT_MAX_TOKENS: u64 = 128_000;
+/// Muse Ember's documented output limit; Meta states none for the others.
+const EMBER_MAX_TOKENS: u64 = 524_288;
 /// `Number.MAX_SAFE_INTEGER`: the extension accepts only safe integers.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 /// A cached catalog larger than this is ignored rather than parsed at every
@@ -473,32 +484,34 @@ impl Flow<'_> {
 // Models (`src/models.ts`)
 
 /// `displayName`: `muse-spark-1.3-contributor` reads "Muse Spark 1.3
-/// Contributor".
+/// Contributor", `muse-ember-1.0` "Muse Ember 1.0".
 fn display_name(id: &str) -> String {
-    let suffix = id.get("muse-spark-".len()..).unwrap_or_default();
-    let words = suffix
+    let words = id
         .split('-')
         .map(|part| {
-            if part == "contributor" {
-                "Contributor"
-            } else {
-                part
+            let mut characters = part.chars();
+            match characters.next() {
+                Some(first) if first.is_ascii_alphabetic() => {
+                    first.to_ascii_uppercase().to_string() + characters.as_str()
+                }
+                _ => part.to_owned(),
             }
         })
         .collect::<Vec<_>>();
-    format!("Muse Spark {}", words.join(" "))
+    words.join(" ")
 }
 
-/// The id pattern `/^muse-spark-[a-z0-9][a-z0-9._-]*$/i`, which keeps voice
-/// and other non-chat models out of the picker.
-fn is_muse_spark_id(id: &str) -> bool {
-    let Some(prefix) = id.get(.."muse-spark-".len()) else {
+/// The extension's id pattern `/^muse-spark-[a-z0-9][a-z0-9._-]*$/i`,
+/// widened to the Ember and Wonder families, which keeps voice and other
+/// non-chat models out of the picker.
+fn is_muse_chat_id(id: &str) -> bool {
+    let Some(family) = CHAT_FAMILIES.iter().find(|family| {
+        id.get(..family.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+    }) else {
         return false;
     };
-    if !prefix.eq_ignore_ascii_case("muse-spark-") {
-        return false;
-    }
-    let mut rest = id["muse-spark-".len()..].chars();
+    let mut rest = id[family.len()..].chars();
     rest.next()
         .is_some_and(|first| first.is_ascii_alphanumeric())
         && rest.all(|character| {
@@ -514,12 +527,17 @@ fn muse_code_metadata(source: Option<&Map<String, Value>>) -> Option<&Map<String
         .as_object()
 }
 
-/// `fallbackThinkingLevelMap`: thinking cannot be switched off, and only the
-/// 1.3 family offers `max`.
+/// `fallbackThinkingLevelMap`: thinking cannot be switched off, and `max` is
+/// offered by Spark 1.3, Ember and Wonder but by no Contributor variant
+/// (Meta's docs; the extension still offers it on 1.3 Contributor).
 fn fallback_thinking_level_map(id: &str) -> llm::ThinkingLevelMap {
-    let supports_max = id
-        .strip_prefix("muse-spark-1.3")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    let contributor = id.to_ascii_lowercase().contains("-contributor");
+    let supports_max = !contributor
+        && (id
+            .strip_prefix("muse-spark-1.3")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            || id.starts_with("muse-ember-")
+            || id.starts_with("muse-wonder-"));
     let mut map = llm::ThinkingLevelMap::new();
     map.insert(llm::THINKING_OFF.to_owned(), None);
     for level in &THINKING_LEVELS[..5] {
@@ -635,7 +653,11 @@ pub fn create_muse_model(id: &str, source: Option<&Map<String, Value>>) -> llm::
                 limits.and_then(|limits| limits.get("output")),
                 source.and_then(|source| source.get("max_output_tokens")),
             ],
-            DEFAULT_MAX_TOKENS,
+            if id.starts_with("muse-ember-") {
+                EMBER_MAX_TOKENS
+            } else {
+                DEFAULT_MAX_TOKENS
+            },
         ),
         sampling_params: None,
         headers: BTreeMap::from([("User-Agent".to_owned(), MUSE_USER_AGENT.to_owned())]),
@@ -679,7 +701,7 @@ pub fn parse_muse_models(payload: &Value) -> Result<Vec<llm::Model>> {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
-        if !is_muse_spark_id(id) || seen.contains(&id) {
+        if !is_muse_chat_id(id) || seen.contains(&id) {
             continue;
         }
         seen.push(id);
@@ -916,7 +938,7 @@ mod tests {
             ["minimal", "low", "medium", "high", "xhigh"]
         );
         assert_eq!(spark12.thinking_level_map.get("off"), Some(&None));
-        assert_eq!(spark12.context_window, 1_007_997);
+        assert_eq!(spark12.context_window, 1_048_576);
         assert_eq!(spark12.max_tokens, 128_000);
         assert_eq!(
             spark12.headers.get("User-Agent").map(String::as_str),

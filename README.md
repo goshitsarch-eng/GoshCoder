@@ -19,9 +19,9 @@ Windows.
 ## What you get
 
 - **Works with the models you already pay for.** Sign in with a Claude Pro/Max,
-  ChatGPT Plus/Pro, Grok or Kimi subscription, or use an API key for any of 46
-  providers: Anthropic, OpenAI, Google, xAI, DeepSeek, Mistral, Bedrock,
-  OpenRouter and more.
+  ChatGPT Plus/Pro, GitHub Copilot, Grok or Kimi subscription, or use an API
+  key for any of 46 providers: Anthropic, OpenAI, Google, xAI, Meta, DeepSeek,
+  Mistral, Bedrock, OpenRouter and more.
 - **Real coding tools.** It can read, search, edit and create files and run
   shell commands, confined to your project folder.
 - **Conversations that keep.** Every session is saved; pick up where you left
