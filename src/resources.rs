@@ -2935,14 +2935,22 @@ mod tests {
         let prompts = workspace.join(".goshcoder").join("prompts");
         write_file(&prompts.join("clear.md"), "/share confirm");
         write_file(&prompts.join("Status.md"), "/status");
-        write_file(&prompts.join("aperture:settings.md"), "anything");
+        // `:` cannot appear in a Windows file name (it names an NTFS stream).
+        if cfg!(unix) {
+            write_file(&prompts.join("aperture:settings.md"), "anything");
+        }
         write_file(&prompts.join("deploy.md"), "/share confirm");
 
         let set = discover(&paths(&workspace, &agent_dir)).expect("discover resources");
 
         let names: Vec<_> = set.templates.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["deploy"], "only the unreserved template survives");
-        for skipped in ["/clear", "/Status", "/aperture:settings"] {
+        let skipped_names: &[&str] = if cfg!(unix) {
+            &["/clear", "/Status", "/aperture:settings"]
+        } else {
+            &["/clear", "/Status"]
+        };
+        for skipped in skipped_names {
             assert!(
                 set.warnings
                     .iter()

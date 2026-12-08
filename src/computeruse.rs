@@ -2055,6 +2055,9 @@ mod tests {
         fs::remove_dir_all(root).expect("clean test directory");
     }
 
+    // Unix path rules (`/` roots, `:` separators): computer-use-linux runs
+    // only on Linux, and Windows spells both differently.
+    #[cfg(unix)]
     #[test]
     fn discovery_ignores_relative_path_entries_and_overrides() {
         let root = test_dir("relative");
@@ -2144,6 +2147,9 @@ mod tests {
         fs::remove_dir_all(root).expect("clean test directory");
     }
 
+    // Unix path rules (`/` roots, `:` separators): computer-use-linux runs
+    // only on Linux, and Windows spells both differently.
+    #[cfg(unix)]
     #[test]
     fn forwarded_environment_keeps_only_desktop_variables_and_absolute_path_entries() {
         let variables = [
@@ -2841,9 +2847,12 @@ mod tests {
         assert!(names.iter().any(|name| name == "PATH"));
         assert!(names.iter().any(|name| name == HELPER_ENV));
         for name in &names {
+            // macOS adds `__CF_USER_TEXT_ENCODING` to every process that
+            // loads CoreFoundation, whatever environment it was given.
             assert!(
                 name == HELPER_ENV
                     || name.starts_with("LC_")
+                    || (cfg!(target_os = "macos") && name == "__CF_USER_TEXT_ENCODING")
                     || FORWARDED_ENVIRONMENT.contains(&name.as_str()),
                 "{name} leaked into the server environment"
             );
