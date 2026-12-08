@@ -922,9 +922,9 @@ the reason. What remains worth knowing:
   are hidden.
 - Bedrock cannot use SSO, assume-role or web-identity profiles (see
   **Provider coverage**).
-- The Windows-specific code (Git Bash discovery, console Ctrl-C, AltGr input,
-  the PowerShell installer) was not built or run for 0.7.0, and `make dist`
-  was not run: no Windows machine, cross C compiler or `zig` was available.
+- The Windows-specific code (Git Bash discovery, console Ctrl-C, AltGr input)
+  builds and passes the test suite on Windows in CI, but the interactive
+  parts were not tried by hand; `install.ps1` is only parse-checked.
 - `/btw` side questions use the default Grok CLI account rather than the one
   the session chose.
 - `/tree` still records a synthetic branch summary where pi writes one only

@@ -378,7 +378,7 @@ footer.foot{border-top:1px solid var(--border);margin-top:3rem;padding-top:1rem;
 <li>No plugin host, package manager, LSP, MCP server management or custom <code>models.json</code> loading (pi has these).</li>
 <li>Radius models (pi's <code>pi-messages</code> protocol) are in the catalog but hidden: that protocol is not ported.</li>
 <li>Amazon Bedrock uses static keys, the Bedrock bearer token, container credentials and <code>credential_process</code>; SSO, assume-role and web-identity profiles are not supported (and are not reported as configured).</li>
-<li>Windows support is built but was not run for this update: no Windows machine or cross-compiler was available.</li>
+<li>On Windows, CI builds GoshCoder and runs its tests, but the interactive behaviour (AltGr input, Ctrl-C in line mode) and <code>install.ps1</code> have not been tried by hand.</li>
 <li>Screenshots in this handbook come from the 0.6.0 audit.</li>
 </ul>
 
@@ -1744,7 +1744,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Errors such as a checksum mismatch close the window before the message can be read.</dd>
 <dt>Reproduction</dt><dd>Not run (no PowerShell in the audit environment).</dd>
 <dt>Recommendation</dt><dd><code>throw</code> instead of <code>exit</code>, or wrap the body in a scriptblock.</dd>
-<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>Stop-WithError</code> throws instead of calling <code>exit</code>, so <code>irm | iex</code> leaves the window open. Not run: no PowerShell was available.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>Stop-WithError</code> throws instead of calling <code>exit</code>, so <code>irm | iex</code> leaves the window open. CI parse-checks the script; it has not been run end to end.</dd>
 </dl>
 <p><a href="#F-26">Permalink</a></p>
 </div>
@@ -1759,7 +1759,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>On German, French and similar layouts <code>@ { } [ ] \ | ~</code> cannot be typed (pasting works). Ctrl-C during a line-mode reply terminates the process without closing the session.</dd>
 <dt>Reproduction</dt><dd>Not run (no Windows machine).</dd>
 <dt>Recommendation</dt><dd>Treat Ctrl+Alt+character as text when it is not a letter; install a console control handler on Windows.</dd>
-<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both editors type a Ctrl+Alt character that is not an ASCII letter or digit (AltGr on Windows); line mode installs a console control handler so Ctrl-C aborts the reply. Not run on Windows.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both editors type a Ctrl+Alt character that is not an ASCII letter or digit (AltGr on Windows); line mode installs a console control handler so Ctrl-C aborts the reply. Builds and passes the tests on Windows in CI; not tried by hand.</dd>
 </dl>
 <p><a href="#F-27">Permalink</a></p>
 </div>

@@ -32,7 +32,7 @@ def overview():
 <li>No plugin host, package manager, LSP, MCP server management or custom <code>models.json</code> loading (pi has these).</li>
 <li>Radius models (pi's <code>pi-messages</code> protocol) are in the catalog but hidden: that protocol is not ported.</li>
 <li>Amazon Bedrock uses static keys, the Bedrock bearer token, container credentials and <code>credential_process</code>; SSO, assume-role and web-identity profiles are not supported (and are not reported as configured).</li>
-<li>Windows support is built but was not run for this update: no Windows machine or cross-compiler was available.</li>
+<li>On Windows, CI builds GoshCoder and runs its tests, but the interactive behaviour (AltGr input, Ctrl-C in line mode) and <code>install.ps1</code> have not been tried by hand.</li>
 <li>Screenshots in this handbook come from the 0.6.0 audit.</li>
 </ul>
 """, audience="user", topic="overview", status="source"))
