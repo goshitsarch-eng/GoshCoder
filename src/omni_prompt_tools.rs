@@ -1,14 +1,15 @@
 //! Chat-only tool fallback for OmniRoute models that cannot emit native tool
 //! calls.
 //!
-//! Native port of omniroute-pi-ext-integration's prompt-tools adapter (via
-//! `internal/llm/omni_prompt_tools.go`). Some web-synchronized OmniRoute
-//! models return prose but cannot produce OpenAI `tool_calls`. This adapter
-//! renders the tool schemas into a text protocol, flattens the transcript into
-//! plain user/assistant text, and parses literal `<tool_call>` blocks out of
-//! the reply so the agent loop sees ordinary tool events. The streaming glue
-//! lives in [`crate::providers`]; this module holds the protocol itself so it
-//! can be tested without a transport.
+//! Native port of the prompt-tools adapter of omniroute-agent-extension 2.0.1
+//! (`index.ts` at 10c2ace; upstream dropped the layer in 3.1.0). Some
+//! web-synchronized OmniRoute models return prose but cannot produce OpenAI
+//! `tool_calls`. This adapter renders the tool schemas into a compact text
+//! protocol, flattens the transcript into plain user/assistant text, and
+//! parses literal `<tool_call>` blocks out of a reply that consists of nothing
+//! else, so the agent loop sees ordinary tool events. The streaming glue lives
+//! in [`crate::providers`]; this module holds the protocol itself so it can be
+//! tested without a transport.
 
 use std::{
     collections::BTreeMap,
@@ -25,6 +26,9 @@ pub use crate::omniroute::PROMPT_TOOLS_API as API;
 const OPEN_TAG: &str = "<tool_call>";
 const CLOSE_TAG: &str = "</tool_call>";
 const PROBLEM_PREVIEW_CHARS: usize = 200;
+/// Tool descriptions are cut to this many characters in the protocol, as in
+/// upstream's `compactToolDescription`.
+const TOOL_DESCRIPTION_CHARS: usize = 180;
 
 static TOOL_CALL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,73 +85,83 @@ pub fn inner_context(context: &llm::Context) -> llm::Context {
     }
 }
 
-/// Renders the tool-calling protocol the model must follow, with every tool's
-/// JSON Schema inline.
+/// Renders the tool-calling protocol the model must follow: upstream 2.0.1's
+/// compact wording, one line per tool with its JSON Schema inline.
 pub fn render_tool_protocol(tools: &[llm::Tool]) -> String {
     let mut lines: Vec<String> = [
-        "# Tool calling protocol",
-        "",
-        "You are connected to GoshCoder through a chat-only adapter. Native/internal tool calling is NOT available.",
-        "The only valid way to call tools is to write literal text <tool_call> blocks in your assistant message.",
-        "If you need a tool, write any reasoning first, then end your message with one or more blocks exactly like:",
-        "",
-        "<tool_call>",
-        "{\"name\":\"<tool_name>\",\"arguments\":{}}",
-        "</tool_call>",
-        "",
-        "Rules:",
-        "- Use only this literal <tool_call> text protocol.",
-        "- JSON must be valid; arguments must be an object matching the schema.",
-        "- Do not wrap the JSON in Markdown fences.",
-        "- Emit multiple blocks for multiple tools, then stop and wait for <tool_result> messages.",
-        "- Never claim a tool ran unless a corresponding result was returned.",
-        "- Never invent command output, file contents, or tool results.",
-        "- If no tool is needed, answer normally with no <tool_call> block.",
-        "",
-        "## Available tools",
-        "",
+        "# GoshCoder prompt tools",
+        "Native/internal tool calls are unavailable for this chat-only model.",
+        "To call tools, the entire assistant message must be only <tool_call> block(s), no prose/markdown/extra text.",
+        "If any extra text appears beside <tool_call>, it is normal text and no tool executes.",
+        "Format: <tool_call>{\"name\":\"tool_name\",\"arguments\":{}}</tool_call>",
+        "Use valid JSON. arguments must be an object. After tool calls, stop and wait for <tool_result>.",
+        "Never invent tool output. If no tool is needed, answer normally without <tool_call>.",
+        "Available tools:",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
     for tool in tools {
-        lines.push(format!("### {}", tool.name));
-        lines.push(tool.description.clone());
-        lines.push("Parameters (JSON Schema):".to_owned());
-        lines.push(tool.parameters.to_string());
-        lines.push(String::new());
+        let description = compact_description(&tool.description);
+        let separator = if description.is_empty() { "" } else { ": " };
+        lines.push(format!(
+            "- {}{separator}{description}; parameters={}",
+            tool.name, tool.parameters
+        ));
     }
     lines.join("\n")
 }
 
-/// Extracts every `<tool_call>…</tool_call>` block from a reply. Text outside
-/// the blocks is the prose; a block that is not a JSON object with a string
-/// `name` becomes a problem report instead of a call.
+/// Collapses whitespace and keeps the first [`TOOL_DESCRIPTION_CHARS`]
+/// characters, so long tool manuals do not swamp a chat-only model.
+fn compact_description(description: &str) -> String {
+    description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(TOOL_DESCRIPTION_CHARS)
+        .collect()
+}
+
+/// Extracts the `<tool_call>…</tool_call>` blocks of a reply. As in upstream
+/// 2.0.1 (40c0218), calls run only when the reply is nothing but blocks and
+/// whitespace: any other text, an unterminated block included, makes the
+/// whole reply prose, so an example or a stray snippet never executes. A
+/// block that is not a JSON object with a string `name` becomes a problem
+/// report instead of a call.
 pub fn parse_tool_calls(text: &str) -> ParsedReply {
-    let mut reply = ParsedReply::default();
-    let mut prose = String::new();
+    let original = text.trim();
+    let mut bodies = Vec::new();
+    let mut outside = String::new();
     let mut rest = text;
     loop {
         let Some(open) = rest.find(OPEN_TAG) else {
-            prose.push_str(rest);
+            outside.push_str(rest);
             break;
         };
         let after_open = &rest[open + OPEN_TAG.len()..];
         let Some(close) = after_open.find(CLOSE_TAG) else {
-            // An unterminated block stays in the prose, as the original's
-            // non-greedy pattern leaves it unmatched.
-            prose.push_str(rest);
+            outside.push_str(rest);
             break;
         };
-        prose.push_str(&rest[..open]);
-        let body = strip_fences(after_open[..close].trim());
-        match parse_call(body) {
+        outside.push_str(&rest[..open]);
+        bodies.push(after_open[..close].trim());
+        rest = &after_open[close + CLOSE_TAG.len()..];
+    }
+    if bodies.is_empty() || !outside.trim().is_empty() {
+        return ParsedReply {
+            prose: original.to_owned(),
+            ..ParsedReply::default()
+        };
+    }
+    let mut reply = ParsedReply::default();
+    for body in bodies {
+        match parse_call(strip_fences(body)) {
             Ok(call) => reply.calls.push(call),
             Err(problem) => reply.problems.push(problem),
         }
-        rest = &after_open[close + CLOSE_TAG.len()..];
     }
-    reply.prose = prose.trim().to_owned();
     reply
 }
 
@@ -333,12 +347,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_blocks_and_keeps_the_prose() {
+    fn a_reply_of_only_blocks_runs_every_call() {
         let reply = parse_tool_calls(
-            "Let me look.\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}\n</tool_call>\n\
-<tool_call>```json\n{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}\n```</tool_call>\nDone.",
+            "\n<tool_call>\n{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}\n</tool_call>\n\
+<tool_call>```json\n{\"name\":\"ls\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}\n```</tool_call>\n",
         );
-        assert_eq!(reply.prose, "Let me look.\n\n\nDone.");
+        assert_eq!(reply.prose, "");
         assert_eq!(reply.calls.len(), 2);
         assert_eq!(reply.calls[0].name, "read");
         assert_eq!(reply.calls[0].arguments["path"], json!("a.rs"));
@@ -352,18 +366,43 @@ mod tests {
     }
 
     #[test]
+    fn a_block_beside_other_text_is_prose_and_never_runs() {
+        for text in [
+            "Let me look.\n<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"rm -rf build\"}}</tool_call>",
+            "<tool_call>{\"name\":\"read\",\"arguments\":{}}</tool_call>\nDone.",
+            "For example: <tool_call>{\"name\":\"read\",\"arguments\":{}}</tool_call> calls read.",
+        ] {
+            let reply = parse_tool_calls(text);
+            assert!(reply.calls.is_empty(), "{text:?} must not execute");
+            assert!(reply.problems.is_empty(), "{text:?} is plain prose");
+            assert_eq!(reply.prose, text.trim());
+        }
+        let plain = parse_tool_calls("  No tools needed.  ");
+        assert_eq!(plain.prose, "No tools needed.");
+        assert!(plain.calls.is_empty());
+    }
+
+    #[test]
     fn malformed_blocks_are_reported_not_dropped() {
         let reply = parse_tool_calls(
-            "<tool_call>{not json}</tool_call><tool_call>{\"arguments\":{}}</tool_call><tool_call>unterminated",
+            "<tool_call>{not json}</tool_call>\n<tool_call>{\"arguments\":{}}</tool_call>",
         );
         assert!(reply.calls.is_empty());
         assert_eq!(reply.problems.len(), 2);
         assert!(reply.problems[0].starts_with("invalid JSON in <tool_call> ("));
         assert!(reply.problems[1].starts_with("tool_call missing a string \"name\": "));
-        assert_eq!(reply.prose, "<tool_call>unterminated");
+        assert_eq!(reply.prose, "");
         let prose = reply.prose_with_problems();
-        assert!(prose.contains("[omni-prompt-tools] Could not parse tool call(s)."));
+        assert!(prose.starts_with("[omni-prompt-tools] Could not parse tool call(s)."));
         assert!(prose.contains("\n- invalid JSON"));
+
+        let unterminated = parse_tool_calls(
+            "<tool_call>{\"name\":\"read\",\"arguments\":{}}</tool_call><tool_call>{",
+        );
+        assert!(
+            unterminated.calls.is_empty() && unterminated.problems.is_empty(),
+            "an unterminated block is extra text, so nothing runs"
+        );
     }
 
     #[test]
@@ -439,11 +478,11 @@ mod tests {
         assert!(
             inner
                 .system_prompt
-                .starts_with("Be brief.\n\n# Tool calling protocol")
+                .starts_with("Be brief.\n\n# GoshCoder prompt tools\n")
         );
         assert!(
-            inner.system_prompt.contains(
-                "### read\nRead a file\nParameters (JSON Schema):\n{\"type\":\"object\"}"
+            inner.system_prompt.ends_with(
+                "Available tools:\n- read: Read a file; parameters={\"type\":\"object\"}"
             )
         );
         assert_eq!(inner.messages.len(), 1);
@@ -453,6 +492,39 @@ mod tests {
             ..context
         });
         assert_eq!(no_tools.system_prompt, "Be brief.");
+    }
+
+    #[test]
+    fn tool_descriptions_are_collapsed_and_cut_to_180_characters() {
+        let tools = [
+            llm::Tool {
+                name: "long".to_owned(),
+                description: format!("Reads\n\n  files.\t{}", "é".repeat(400)),
+                parameters: json!({}),
+                constrained_sampling: None,
+            },
+            llm::Tool {
+                name: "bare".to_owned(),
+                description: "  ".to_owned(),
+                parameters: json!({"type": "object"}),
+                constrained_sampling: None,
+            },
+        ];
+        let protocol = render_tool_protocol(&tools);
+        let long = protocol
+            .lines()
+            .find(|line| line.starts_with("- long: "))
+            .expect("long tool line");
+        let description = long
+            .strip_prefix("- long: ")
+            .and_then(|rest| rest.strip_suffix("; parameters={}"))
+            .expect("description between name and parameters");
+        assert!(description.starts_with("Reads files. éé"));
+        assert_eq!(description.chars().count(), TOOL_DESCRIPTION_CHARS);
+        assert!(
+            protocol.contains("\n- bare; parameters={\"type\":\"object\"}"),
+            "a tool without a description gets no separator: {protocol}"
+        );
     }
 
     #[test]

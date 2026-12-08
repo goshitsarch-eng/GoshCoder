@@ -92,39 +92,42 @@ fn mistral_tool_choice(choice: Option<&Value>) -> Option<Value> {
 }
 
 pub(crate) fn should_cache_prompt(options: &agent::RequestOptions) -> bool {
-    options.cache_retention != agent::CacheRetention::None && !options.session_id.is_empty()
+    options.cache_retention.unwrap_or_default() != agent::CacheRetention::None
+        && !options.session_id.is_empty()
 }
 
+/// pi's Mistral reasoning (mistral-conversations.ts `streamSimple`): a
+/// reasoning model with a `thinkingLevelMap` sends `reasoning_effort` (the
+/// mapped level, `high` when unmapped, and the `off` mapping, usually
+/// `"none"`, when thinking is off); one without a map sends
+/// `prompt_mode: "reasoning"` while thinking is on.
 fn mistral_reasoning_option(
     model: &llm::Model,
     options: &agent::RequestOptions,
 ) -> Option<(&'static str, String)> {
-    if !model.reasoning || options.thinking_level.is_empty() {
+    if !model.reasoning {
         return None;
     }
-    let level = stream::clamp_thinking_level(model, &options.thinking_level);
-    if level == llm::THINKING_OFF {
-        return None;
-    }
-    if mistral_uses_reasoning_effort(model) {
-        let effort = model
-            .thinking_level_map
-            .get(&level)
-            .and_then(|mapped| mapped.as_deref())
-            .filter(|mapped| !mapped.is_empty())
-            .unwrap_or("high")
-            .to_owned();
-        Some(("reasoning_effort", effort))
+    let level = if options.thinking_level.is_empty() {
+        llm::THINKING_OFF.to_owned()
     } else {
-        Some(("prompt_mode", "reasoning".to_owned()))
+        stream::clamp_thinking_level(model, &options.thinking_level)
+    };
+    let thinking = level != llm::THINKING_OFF;
+    if model.thinking_level_map.is_empty() {
+        return thinking.then(|| ("prompt_mode", "reasoning".to_owned()));
     }
-}
-
-fn mistral_uses_reasoning_effort(model: &llm::Model) -> bool {
-    matches!(
-        model.id.as_str(),
-        "mistral-small-2603" | "mistral-small-latest" | "mistral-medium-3.5"
-    )
+    let mapped = model
+        .thinking_level_map
+        .get(&level)
+        .and_then(|mapped| mapped.as_deref())
+        .filter(|mapped| !mapped.is_empty());
+    let effort = if thinking {
+        Some(mapped.unwrap_or("high"))
+    } else {
+        mapped
+    };
+    effort.map(|effort| ("reasoning_effort", effort.to_owned()))
 }
 
 fn mistral_tools(tools: &[llm::Tool]) -> Result<Vec<Value>> {
@@ -644,6 +647,13 @@ fn append_mistral_text(
     thinking_index: &mut Option<usize>,
     delta: &str,
 ) -> Result<()> {
+    // GLM models on Mistral send empty content parts around thinking and
+    // tool calls; opening a block for one splits the thinking, and Mistral
+    // then rejects the replay with "Expected at most one leading
+    // ThinkChunk" (pi #9674).
+    if delta.is_empty() {
+        return Ok(());
+    }
     let index = match *text_index {
         Some(index) => index,
         None => {
@@ -769,7 +779,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             tool_choice: None,
-            cache_retention: agent::CacheRetention::Short,
+            cache_retention: None,
             session_id: "session-1".to_owned(),
             assistant_event_listener: None,
         }
@@ -780,6 +790,7 @@ mod tests {
         let mut request_model = model();
         request_model.id = "mistral-small-latest".to_owned();
         request_model.reasoning = true;
+        request_model.thinking_level_map = mistral_small_levels();
         request_model.sampling_params = Some(json!({
             "max_tokens": 2_048,
             "top_p": 0.25,
@@ -815,7 +826,7 @@ mod tests {
         assert_eq!(request["messages"][0]["role"], "system");
         assert_eq!(request["tools"][0]["function"]["strict"], true);
 
-        request_options.cache_retention = agent::CacheRetention::None;
+        request_options.cache_retention = Some(agent::CacheRetention::None);
         request_options.tool_choice = Some(json!("unsupported"));
         let without_cache =
             build_mistral_request(&request_model, &context, &request_options).expect("request");
@@ -871,10 +882,8 @@ mod tests {
                 .all(|character| character.is_ascii_alphanumeric())
         );
         assert_eq!(request["messages"][1]["tool_call_id"], tool_call_id);
-        assert_eq!(
-            request["messages"][0]["content"][0],
-            json!({"type": "text", "text": "consider options"})
-        );
+        // Another model's thinking is dropped on replay (pi #10995).
+        assert!(!request.to_string().contains("consider options"));
     }
 
     #[test]
@@ -942,5 +951,60 @@ mod tests {
         assert_eq!(usage.input, 0);
         assert_eq!(usage.cache_read, 10);
         assert_eq!(usage.cache_write, 0);
+    }
+
+    /// The catalog's `mistral-small-latest` levels: high, or off as "none".
+    fn mistral_small_levels() -> llm::ThinkingLevelMap {
+        [
+            (llm::THINKING_OFF, Some("none")),
+            (llm::THINKING_MINIMAL, None),
+            (llm::THINKING_LOW, None),
+            (llm::THINKING_MEDIUM, None),
+            (llm::THINKING_HIGH, Some("high")),
+        ]
+        .into_iter()
+        .map(|(level, mapped)| (level.to_owned(), mapped.map(str::to_owned)))
+        .collect()
+    }
+
+    #[test]
+    fn reasoning_effort_follows_the_thinking_level_map() {
+        let context = llm::Context {
+            messages: vec![llm::Message::User(llm::UserMessage::text("hi", 1))],
+            ..llm::Context::default()
+        };
+        let mut small = model();
+        small.reasoning = true;
+        small.thinking_level_map = mistral_small_levels();
+        let mut request_options = options();
+        let request = build_mistral_request(&small, &context, &request_options).expect("request");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request.get("prompt_mode").is_none());
+        request_options.thinking_level = llm::THINKING_OFF.to_owned();
+        let request = build_mistral_request(&small, &context, &request_options).expect("request");
+        assert_eq!(request["reasoning_effort"], "none");
+
+        // GLM 5.3 cannot turn thinking off: nothing is sent for off.
+        let mut glm = small.clone();
+        glm.id = "zai-glm-5-3".to_owned();
+        glm.thinking_level_map = BTreeMap::from([
+            (llm::THINKING_OFF.to_owned(), None),
+            (llm::THINKING_LOW.to_owned(), Some("low".to_owned())),
+            (llm::THINKING_HIGH.to_owned(), Some("high".to_owned())),
+        ]);
+        request_options.thinking_level = llm::THINKING_LOW.to_owned();
+        let request = build_mistral_request(&glm, &context, &request_options).expect("request");
+        assert_eq!(request["reasoning_effort"], "low");
+
+        // A reasoning model without a map keeps `prompt_mode`.
+        let mut legacy = small.clone();
+        legacy.thinking_level_map.clear();
+        request_options.thinking_level = llm::THINKING_HIGH.to_owned();
+        let request = build_mistral_request(&legacy, &context, &request_options).expect("request");
+        assert_eq!(request["prompt_mode"], "reasoning");
+        assert!(request.get("reasoning_effort").is_none());
+        request_options.thinking_level = llm::THINKING_OFF.to_owned();
+        let request = build_mistral_request(&legacy, &context, &request_options).expect("request");
+        assert!(request.get("prompt_mode").is_none());
     }
 }

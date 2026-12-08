@@ -7,10 +7,13 @@
 //! [`agent::AssistantResponder`], so dispatching a side question cannot append
 //! to or otherwise mutate the main agent transcript.
 //!
-//! Threads live in memory. An optional [`Options::persist`] hook receives the
-//! complete snapshot after every durable change, and [`Options::restored`]
-//! seeds a new runtime with threads decoded from an earlier [`CUSTOM_TYPE`]
-//! session entry, so a session owner can make them outlive one window.
+//! Threads live in memory and belong to one session at a time. pi-btw keeps
+//! them per session lifetime and drops them on `/new`, `/resume`, `/fork` and
+//! reload (session-lifetime.ts). GoshCoder additionally saves them with the
+//! session: an optional [`Options::persist`] hook receives one
+//! [`PersistEvent`] per durable change, [`restore_session_threads`] decodes
+//! what a session saved, and [`Runtime::replace_threads`] and
+//! [`Runtime::discard_threads`] follow the session when it changes.
 
 use std::{
     collections::BTreeMap,
@@ -40,41 +43,84 @@ pub type ModelResolver =
 /// The effective side-thread model, thinking level, and non-fatal warnings.
 pub type Selection = btw::ResolvedSelection;
 
-/// pi-compatible custom entry type used for one session's side threads.
+/// Session custom entry type holding the discard marker (since version 2)
+/// or, in sessions written before that, a full snapshot of every thread.
 pub const CUSTOM_TYPE: &str = "goshcoder.btw";
-/// Schema version written under [`CUSTOM_TYPE`].
-pub const PAYLOAD_VERSION: u64 = 1;
-/// Most recently updated threads kept in a persisted payload.
+/// Prefix of the per-thread entry types: `goshcoder.btw/<thread-id>`.
+pub const THREAD_CUSTOM_TYPE_PREFIX: &str = "goshcoder.btw/";
+/// Schema version written in every entry.
+pub const PAYLOAD_VERSION: u64 = 2;
+/// The full-snapshot schema written before per-thread entries.
+const SNAPSHOT_PAYLOAD_VERSION: u64 = 1;
+/// Most recently updated threads restored from a session.
 pub const MAX_PERSISTED_THREADS: usize = 50;
 /// Newest turns kept per persisted thread.
 pub const MAX_PERSISTED_TURNS: usize = 200;
-/// Upper bound for the encoded payload; the oldest threads are dropped first.
-pub const MAX_PAYLOAD_BYTES: usize = 4 << 20;
+/// Upper bound for one encoded thread; its oldest turns are dropped first.
+pub const MAX_THREAD_PAYLOAD_BYTES: usize = 256 << 10;
 
-/// Generous allowance for `{"version":N,"threads":[]}` around the threads.
-const PAYLOAD_ENVELOPE_BYTES: usize = 64;
+/// The session custom entry type for one thread.
+#[must_use]
+pub fn thread_custom_type(thread_id: &str) -> String {
+    format!("{THREAD_CUSTOM_TYPE_PREFIX}{thread_id}")
+}
 
-/// Receives the complete thread snapshot, most recently updated first, after
-/// every durable change.
-pub type PersistHook = Arc<dyn Fn(Vec<btw::Thread>) + Send + Sync + 'static>;
+/// A durable change for the session that owns the threads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PersistEvent {
+    /// A thread recorded a turn or changed its thinking level. Only this
+    /// thread is written: rewriting every thread on every answer made the
+    /// session file grow with the square of the side questions asked.
+    Thread { thread: btw::Thread, epoch: u64 },
+    /// Every earlier thread was discarded (`/new`, `/clear`). Entries from
+    /// an older epoch are ignored when the session is restored.
+    Discard { epoch: u64 },
+}
+
+impl PersistEvent {
+    /// The custom entry type and payload to record.
+    pub fn encode(&self) -> std::result::Result<(String, Value), String> {
+        match self {
+            Self::Thread { thread, epoch } => encode_thread(thread, *epoch)
+                .map(|payload| (thread_custom_type(&thread.id), payload)),
+            Self::Discard { epoch } => Ok((
+                CUSTOM_TYPE.to_owned(),
+                serde_json::json!({"version": PAYLOAD_VERSION, "epoch": epoch}),
+            )),
+        }
+    }
+}
+
+/// Receives each durable change. It runs while the runtime holds its
+/// scheduling lock, so a session change cannot slip between the decision to
+/// save and the write; it must not call back into the runtime.
+pub type PersistHook = Arc<dyn Fn(PersistEvent) + Send + Sync + 'static>;
+
+/// Threads a session saved, and the discard epoch new saves continue from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RestoredThreads {
+    pub threads: Vec<btw::Thread>,
+    pub epoch: u64,
+    /// Entries that could not be read and were skipped.
+    pub warnings: Vec<String>,
+}
 
 /// Construction settings for a [`Runtime`].
 #[derive(Clone)]
 pub struct Options {
     /// Location of the independently managed `pi-btw.json` file.
     pub settings_path: PathBuf,
-    /// Prefix used to distinguish provider-side side-thread request IDs.
-    ///
-    /// A request for `btw-4` uses `<side_session_id_prefix>:btw-4`. An empty
-    /// prefix falls back to `btw`.
+    /// Prefix of every provider-side request ID: a thread's requests use
+    /// `<side_session_id_prefix>:<routing id>`. An empty prefix falls back to
+    /// `btw`.
     pub side_session_id_prefix: String,
-    /// Called with every thread after a thread is created, a turn completes or
-    /// fails, or a thread-local thinking level changes. `None` keeps threads
-    /// in memory only.
+    /// Called after a thread records a turn or a thread-local thinking level
+    /// changes, and when threads are discarded. `None` keeps threads in
+    /// memory only.
     pub persist: Option<PersistHook>,
     /// Threads saved by an earlier runtime, inserted before any new thread is
     /// created so their IDs are never reused.
-    pub restored: Vec<btw::Thread>,
+    pub restored: RestoredThreads,
 }
 
 impl Default for Options {
@@ -83,7 +129,7 @@ impl Default for Options {
             settings_path: config::btw_path(),
             side_session_id_prefix: "btw".to_owned(),
             persist: None,
-            restored: Vec::new(),
+            restored: RestoredThreads::default(),
         }
     }
 }
@@ -100,51 +146,131 @@ impl fmt::Debug for Options {
     }
 }
 
-/// Document stored under [`CUSTOM_TYPE`].
+/// One thread's entry.
 #[derive(Deserialize, Serialize)]
-struct Payload {
+struct ThreadPayload {
     version: u64,
+    #[serde(default)]
+    epoch: u64,
+    thread: btw::Thread,
+}
+
+/// The legacy full snapshot and, since version 2, the discard marker.
+#[derive(Deserialize)]
+struct SnapshotPayload {
+    version: u64,
+    #[serde(default)]
+    epoch: u64,
+    #[serde(default)]
     threads: Vec<btw::Thread>,
 }
 
-/// Encodes a snapshot from [`btw::Manager::snapshot_threads`], ordered most
-/// recently updated first, into the [`CUSTOM_TYPE`] payload.
+/// Encodes one thread for [`thread_custom_type`].
 ///
-/// Only the newest [`MAX_PERSISTED_THREADS`] threads and the newest
-/// [`MAX_PERSISTED_TURNS`] turns of each are kept, and the oldest remaining
-/// threads are dropped until the encoded document fits [`MAX_PAYLOAD_BYTES`].
-pub fn encode_threads(
-    mut threads: Vec<btw::Thread>,
-) -> std::result::Result<Value, serde_json::Error> {
-    threads.truncate(MAX_PERSISTED_THREADS);
-    let mut sizes = Vec::with_capacity(threads.len());
-    for thread in &mut threads {
-        let excess = thread.turns.len().saturating_sub(MAX_PERSISTED_TURNS);
+/// Only the newest [`MAX_PERSISTED_TURNS`] turns are kept, and older turns
+/// are dropped until the entry fits [`MAX_THREAD_PAYLOAD_BYTES`]. A thread
+/// whose single newest turn is still too large is not saved.
+pub fn encode_thread(thread: &btw::Thread, epoch: u64) -> std::result::Result<Value, String> {
+    let mut thread = thread.clone();
+    let excess = thread.turns.len().saturating_sub(MAX_PERSISTED_TURNS);
+    thread.turns.drain(..excess);
+    loop {
+        let payload = ThreadPayload {
+            version: PAYLOAD_VERSION,
+            epoch,
+            thread,
+        };
+        let size = serde_json::to_vec(&payload)
+            .map_err(|error| error.to_string())?
+            .len();
+        if size <= MAX_THREAD_PAYLOAD_BYTES {
+            return serde_json::to_value(payload).map_err(|error| error.to_string());
+        }
+        thread = payload.thread;
+        if thread.turns.len() <= 1 {
+            return Err(format!(
+                "side thread {} is larger than {} KiB",
+                thread.id,
+                MAX_THREAD_PAYLOAD_BYTES >> 10
+            ));
+        }
+        // Halving keeps a long thread's trimming logarithmic in its turns.
+        let excess = thread.turns.len().div_ceil(2).min(thread.turns.len() - 1);
         thread.turns.drain(..excess);
-        sizes.push(serde_json::to_vec(thread)?.len());
     }
-    // One separating comma per thread on top of the envelope.
-    let mut total = PAYLOAD_ENVELOPE_BYTES + sizes.iter().sum::<usize>() + sizes.len();
-    while total > MAX_PAYLOAD_BYTES && !threads.is_empty() {
-        threads.pop();
-        total -= sizes.pop().unwrap_or(0) + 1;
-    }
-    serde_json::to_value(Payload {
-        version: PAYLOAD_VERSION,
-        threads,
-    })
 }
 
-/// Decodes a [`CUSTOM_TYPE`] payload into threads for [`Options::restored`].
-pub fn decode_threads(payload: &Value) -> std::result::Result<Vec<btw::Thread>, String> {
-    let payload = Payload::deserialize(payload).map_err(|error| error.to_string())?;
-    if payload.version != PAYLOAD_VERSION {
-        return Err(format!(
-            "unsupported BTW payload version {}",
-            payload.version
-        ));
+/// Decodes the BTW entries among a session's latest custom payloads (one per
+/// custom type, as [`crate::session::RestoredSession::custom`] holds them).
+///
+/// A version-1 snapshot under [`CUSTOM_TYPE`] is read for sessions saved
+/// before per-thread entries; a per-thread entry of the same thread wins
+/// unless it is older. Threads that never recorded a turn are skipped, and
+/// only the [`MAX_PERSISTED_THREADS`] most recently updated are returned.
+pub fn restore_session_threads<'a>(
+    custom: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> RestoredThreads {
+    let mut restored = RestoredThreads::default();
+    let mut snapshot = Vec::new();
+    let mut entries = Vec::new();
+    for (custom_type, payload) in custom {
+        if custom_type == CUSTOM_TYPE {
+            match SnapshotPayload::deserialize(payload) {
+                Ok(decoded) if decoded.version == SNAPSHOT_PAYLOAD_VERSION => {
+                    snapshot = decoded.threads;
+                }
+                Ok(decoded) if decoded.version == PAYLOAD_VERSION => restored.epoch = decoded.epoch,
+                Ok(decoded) => restored.warnings.push(format!(
+                    "ignoring unreadable saved side threads: unsupported BTW payload version {}",
+                    decoded.version
+                )),
+                Err(error) => restored
+                    .warnings
+                    .push(format!("ignoring unreadable saved side threads: {error}")),
+            }
+        } else if let Some(id) = custom_type.strip_prefix(THREAD_CUSTOM_TYPE_PREFIX) {
+            match ThreadPayload::deserialize(payload) {
+                Ok(decoded) if decoded.version == PAYLOAD_VERSION && decoded.thread.id == id => {
+                    entries.push(decoded);
+                }
+                Ok(_) => restored
+                    .warnings
+                    .push(format!("ignoring unreadable saved side thread {id}")),
+                Err(error) => restored.warnings.push(format!(
+                    "ignoring unreadable saved side thread {id}: {error}"
+                )),
+            }
+        }
     }
-    Ok(payload.threads)
+
+    let mut threads = BTreeMap::<String, btw::Thread>::new();
+    for thread in snapshot {
+        threads.insert(thread.id.clone(), thread);
+    }
+    for entry in entries {
+        if entry.epoch < restored.epoch {
+            continue;
+        }
+        let newer = threads
+            .get(&entry.thread.id)
+            .is_none_or(|existing| existing.updated_at <= entry.thread.updated_at);
+        if newer {
+            threads.insert(entry.thread.id.clone(), entry.thread);
+        }
+    }
+    let mut threads = threads
+        .into_values()
+        .filter(|thread| !thread.turns.is_empty())
+        .collect::<Vec<_>>();
+    threads.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    threads.truncate(MAX_PERSISTED_THREADS);
+    restored.threads = threads;
+    restored
 }
 
 /// A new thread and the settings selection used to initialize it.
@@ -278,18 +404,27 @@ struct RuntimeInner {
     settings_path: PathBuf,
     side_session_id_prefix: String,
     persist: Option<PersistHook>,
-    thread_state: Mutex<BTreeMap<String, ThreadRuntimeState>>,
+    scheduling: Mutex<Scheduling>,
+}
+
+/// Per-thread queues plus the binding to the session that owns the threads.
+/// Recording a turn, saving it, and detaching from a session all happen under
+/// this one lock, which orders them.
+#[derive(Default)]
+struct Scheduling {
+    /// Bumped whenever the threads stop belonging to the open session, so a
+    /// request started before that records and saves nothing.
+    generation: u64,
+    /// Discard epoch written with every saved thread.
+    epoch: u64,
+    threads: BTreeMap<String, ThreadRuntimeState>,
 }
 
 #[derive(Default)]
 struct ThreadRuntimeState {
     queue: btw::QuestionQueue,
-    activity: Option<Activity>,
-}
-
-enum Activity {
-    Running(agent::CancellationToken),
-    Completing,
+    /// Cancellation for the request in flight, if any.
+    running: Option<agent::CancellationToken>,
 }
 
 enum ResponderOutcome {
@@ -314,7 +449,7 @@ impl Runtime {
         options: Options,
     ) -> Self {
         let manager = btw::Manager::new();
-        manager.restore_threads(options.restored);
+        manager.restore_threads(options.restored.threads);
         Self {
             inner: Arc::new(RuntimeInner {
                 manager,
@@ -323,7 +458,10 @@ impl Runtime {
                 settings_path: options.settings_path,
                 side_session_id_prefix: options.side_session_id_prefix,
                 persist: options.persist,
-                thread_state: Mutex::new(BTreeMap::new()),
+                scheduling: Mutex::new(Scheduling {
+                    epoch: options.restored.epoch,
+                    ..Scheduling::default()
+                }),
             }),
         }
     }
@@ -387,7 +525,8 @@ impl Runtime {
     }
 
     /// Starts a new in-memory side thread with a bounded, read-only snapshot
-    /// of the durable main transcript.
+    /// of the durable main transcript. It is saved only once it records a
+    /// turn.
     #[must_use]
     pub fn create_thread(&self, main_state: &agent::State) -> CreateOutcome {
         let selection = self.resolve_selection(main_state);
@@ -396,10 +535,10 @@ impl Runtime {
             .inner
             .manager
             .new_thread(conversation_context, selection.thinking_level.clone());
-        lock(&self.inner.thread_state)
+        lock(&self.inner.scheduling)
+            .threads
             .entry(thread.id.clone())
             .or_default();
-        self.persist();
         CreateOutcome { thread, selection }
     }
 
@@ -407,11 +546,11 @@ impl Runtime {
     ///
     /// This does not read anything from disk; it returns a fresh immutable
     /// snapshot of a thread created by this runtime or supplied through
-    /// [`Options::restored`].
+    /// [`Options::restored`] or [`replace_threads`](Self::replace_threads).
     pub fn resume_thread(&self, thread: impl AsRef<str>) -> Result<btw::Thread> {
         let id = thread.as_ref().to_owned();
         let snapshot = self.require_thread(&id)?;
-        lock(&self.inner.thread_state).entry(id).or_default();
+        lock(&self.inner.scheduling).threads.entry(id).or_default();
         Ok(snapshot)
     }
 
@@ -458,12 +597,12 @@ impl Runtime {
     pub fn queue_status(&self, thread: impl AsRef<str>) -> Result<QueueStatus> {
         let id = thread.as_ref().to_owned();
         self.require_thread(&id)?;
-        let state = lock(&self.inner.thread_state);
-        let thread_state = state.get(&id);
+        let scheduling = lock(&self.inner.scheduling);
+        let thread_state = scheduling.threads.get(&id);
         Ok(QueueStatus {
             thread_id: id,
             queued: thread_state.map_or(0, |state| state.queue.len()),
-            running: thread_state.is_some_and(|state| state.activity.is_some()),
+            running: thread_state.is_some_and(|state| state.running.is_some()),
         })
     }
 
@@ -471,8 +610,8 @@ impl Runtime {
     pub fn clear_queue(&self, thread: impl AsRef<str>) -> Result<usize> {
         let id = thread.as_ref().to_owned();
         self.require_thread(&id)?;
-        let mut states = lock(&self.inner.thread_state);
-        let state = states.entry(id).or_default();
+        let mut scheduling = lock(&self.inner.scheduling);
+        let state = scheduling.threads.entry(id).or_default();
         let removed = state.queue.len();
         state.queue.clear();
         Ok(removed)
@@ -485,15 +624,64 @@ impl Runtime {
     pub fn cancel(&self, thread: impl AsRef<str>) -> Result<bool> {
         let id = thread.as_ref().to_owned();
         self.require_thread(&id)?;
-        let states = lock(&self.inner.thread_state);
-        let Some(state) = states.get(&id) else {
-            return Ok(false);
-        };
-        let Some(Activity::Running(cancellation)) = state.activity.as_ref() else {
+        let scheduling = lock(&self.inner.scheduling);
+        let Some(cancellation) = scheduling
+            .threads
+            .get(&id)
+            .and_then(|state| state.running.as_ref())
+        else {
             return Ok(false);
         };
         cancellation.cancel();
         Ok(true)
+    }
+
+    /// Cancels every running request and drops every queued question, which
+    /// is what Ctrl-C means in pi-btw ("Ctrl+C cancels the response and
+    /// discards ... queued questions"). Completed turns stay. Returns how
+    /// many requests were running.
+    pub fn cancel_all(&self) -> usize {
+        cancel_all_locked(&mut lock(&self.inner.scheduling))
+    }
+
+    /// Detaches the threads from the open session before it changes.
+    ///
+    /// Running requests are cancelled, queues are dropped, and nothing
+    /// started earlier records or saves afterwards, so an answer can never
+    /// land in the session switched to. The threads themselves stay, so a
+    /// change that fails keeps them; a successful one follows with
+    /// [`replace_threads`](Self::replace_threads) or
+    /// [`discard_threads`](Self::discard_threads).
+    pub fn detach(&self) {
+        detach_locked(&mut lock(&self.inner.scheduling));
+    }
+
+    /// Makes `restored` the threads of the session that is now open, as
+    /// after `/resume`, `/fork`, `/import`, or `/clone`.
+    pub fn replace_threads(&self, restored: RestoredThreads) {
+        let mut scheduling = lock(&self.inner.scheduling);
+        detach_locked(&mut scheduling);
+        scheduling.epoch = restored.epoch;
+        self.inner.manager.replace_threads(restored.threads);
+    }
+
+    /// Discards every thread, as pi-btw does when the conversation starts
+    /// over ("`/new`, `/resume`, `/fork`, `/reload`, and restart discard
+    /// retained threads"), and records that so reopening the session does
+    /// not bring them back.
+    pub fn discard_threads(&self) {
+        let mut scheduling = lock(&self.inner.scheduling);
+        detach_locked(&mut scheduling);
+        let started = self.inner.manager.has_started_threads();
+        self.inner.manager.replace_threads(Vec::new());
+        if started {
+            scheduling.epoch = scheduling.epoch.saturating_add(1);
+            if let Some(persist) = &self.inner.persist {
+                persist(PersistEvent::Discard {
+                    epoch: scheduling.epoch,
+                });
+            }
+        }
     }
 
     /// Runs exactly one queued question for a thread.
@@ -510,47 +698,65 @@ impl Runtime {
     ) -> Result<Option<DispatchOutcome>> {
         let id = thread.as_ref().to_owned();
         self.require_thread(&id)?;
-        let Some((queued_question, cancellation)) = self.start_next(&id)? else {
+        let Some((queued_question, cancellation, generation)) = self.start_next(&id)? else {
             return Ok(None);
         };
 
-        let thread_before = match self.inner.manager.snapshot(&id) {
-            Some(thread) => thread,
-            None => {
-                self.finish_activity(&id);
-                return Err(RuntimeError::UnknownThread(id));
-            }
-        };
         let mut selection = self.resolve_selection(main_state);
-        let thinking_level =
-            btw::clamp_thinking_level(&selection.model, &thread_before.thinking_level);
-        selection.thinking_level = thinking_level.clone();
-        if let Err(error) = self.inner.manager.set_thinking_level(&id, thinking_level) {
-            self.finish_activity(&id);
-            return Err(runtime_thread_error(error));
-        }
-        let thread_for_request = match self.inner.manager.snapshot(&id) {
-            Some(thread) => thread,
-            None => {
-                self.finish_activity(&id);
-                return Err(RuntimeError::UnknownThread(id));
+        let prepared = {
+            let scheduling = lock(&self.inner.scheduling);
+            if scheduling.generation == generation {
+                self.inner.manager.snapshot(&id).map(|thread| {
+                    let level = btw::clamp_thinking_level(&selection.model, &thread.thinking_level);
+                    // Holds by construction: the thread exists under this lock.
+                    let _ = self.inner.manager.set_thinking_level(&id, level.clone());
+                    (thread, level)
+                })
+            } else {
+                None
             }
         };
+        let Some((mut thread_for_request, thinking_level)) = prepared else {
+            self.abandon(&id, generation);
+            return Err(RuntimeError::UnknownThread(id));
+        };
+        thread_for_request.thinking_level = thinking_level.clone();
+        selection.thinking_level = thinking_level;
         let context = btw::build_request_context(&thread_for_request, &queued_question.question);
         let responder_outcome = self.respond(
             &selection.model,
             &context,
             selection.thinking_level.clone(),
-            self.request_session_id(&id),
+            self.request_session_id(&thread_for_request),
             cancellation,
         );
 
-        // This lock is the linearization point between cancel and a completed
-        // response. Once the request enters Completing, cancellation returns
-        // false and the side turn is durably recorded exactly once.
-        let cancelled = self.enter_completion(&id);
-        let status_result = if cancelled {
-            Ok(DispatchStatus::Cancelled)
+        // This lock is the linearization point between cancel, a session
+        // change, and a completed response: the turn is recorded and saved
+        // exactly once, or not at all.
+        let mut scheduling = lock(&self.inner.scheduling);
+        if scheduling.generation != generation {
+            // The threads now belong to another session; this request's
+            // thread and queue are no longer its to touch.
+            return Ok(Some(DispatchOutcome {
+                thread: thread_for_request,
+                question: queued_question.question,
+                question_kind: queued_question.kind,
+                status: DispatchStatus::Cancelled,
+                selection,
+                queued: 0,
+            }));
+        }
+        let (cancelled, queued) = {
+            let state = scheduling.threads.entry(id.clone()).or_default();
+            let cancelled = state
+                .running
+                .take()
+                .is_none_or(|cancellation| cancellation.is_cancelled());
+            (cancelled, state.queue.len())
+        };
+        let status = if cancelled {
+            DispatchStatus::Cancelled
         } else {
             match responder_outcome {
                 ResponderOutcome::Answered(response) => self
@@ -558,24 +764,27 @@ impl Runtime {
                     .manager
                     .record_answered(&id, queued_question.question.clone(), *response)
                     .map(|answer| DispatchStatus::Answered { answer })
-                    .map_err(runtime_thread_error),
+                    .map_err(runtime_thread_error)?,
                 ResponderOutcome::Failed(message) => self
                     .inner
                     .manager
                     .record_error(&id, queued_question.question.clone(), message.clone())
                     .map(|()| DispatchStatus::Failed { message })
-                    .map_err(runtime_thread_error),
-                ResponderOutcome::Cancelled => Ok(DispatchStatus::Cancelled),
+                    .map_err(runtime_thread_error)?,
+                ResponderOutcome::Cancelled => DispatchStatus::Cancelled,
             }
         };
-        let snapshot_result = self.require_thread(&id);
-        let queued = self.finish_activity(&id);
-        let status = status_result?;
-        let thread = snapshot_result?;
-        // A cancelled request recorded no turn, so there is nothing new to save.
+        let thread = self.require_thread(&id)?;
         if status != DispatchStatus::Cancelled {
-            self.persist();
+            self.persist_locked(&scheduling, &thread);
+        } else if thread.turns.is_empty() && queued == 0 {
+            // pi-btw retains a thread only once it has a result (btw.ts keeps
+            // a state with a title and turns); a cancelled first question
+            // leaves nothing to resume.
+            self.inner.manager.remove(&id);
+            scheduling.threads.remove(&id);
         }
+        drop(scheduling);
 
         Ok(Some(DispatchOutcome {
             thread,
@@ -607,11 +816,15 @@ impl Runtime {
 
         let mut selection = self.resolve_selection(main_state);
         let thinking_level = btw::clamp_thinking_level(&selection.model, requested);
-        self.inner
-            .manager
-            .set_thinking_level(&id, thinking_level.clone())
-            .map_err(runtime_thread_error)?;
-        self.persist();
+        {
+            let scheduling = lock(&self.inner.scheduling);
+            self.inner
+                .manager
+                .set_thinking_level(&id, thinking_level.clone())
+                .map_err(runtime_thread_error)?;
+            let thread = self.require_thread(&id)?;
+            self.persist_locked(&scheduling, &thread);
+        }
         selection.thinking_level = thinking_level.clone();
 
         let mut remembered = false;
@@ -680,8 +893,8 @@ impl Runtime {
             return Err(RuntimeError::EmptyQuestion);
         }
 
-        let mut states = lock(&self.inner.thread_state);
-        let state = states.entry(id.clone()).or_default();
+        let mut scheduling = lock(&self.inner.scheduling);
+        let state = scheduling.threads.entry(id.clone()).or_default();
         match kind {
             btw::QueuedQuestionKind::Prompt => state.queue.enqueue_prompt(question),
             btw::QueuedQuestionKind::FollowUp => state.queue.enqueue_follow_up(question),
@@ -689,25 +902,26 @@ impl Runtime {
         Ok(QueueStatus {
             thread_id: id,
             queued: state.queue.len(),
-            running: state.activity.is_some(),
+            running: state.running.is_some(),
         })
     }
 
     fn start_next(
         &self,
         thread_id: &str,
-    ) -> Result<Option<(btw::QueuedQuestion, agent::CancellationToken)>> {
-        let mut states = lock(&self.inner.thread_state);
-        let state = states.entry(thread_id.to_owned()).or_default();
-        if state.activity.is_some() {
+    ) -> Result<Option<(btw::QueuedQuestion, agent::CancellationToken, u64)>> {
+        let mut scheduling = lock(&self.inner.scheduling);
+        let generation = scheduling.generation;
+        let state = scheduling.threads.entry(thread_id.to_owned()).or_default();
+        if state.running.is_some() {
             return Err(RuntimeError::ThreadBusy(thread_id.to_owned()));
         }
         let Some(question) = state.queue.dequeue() else {
             return Ok(None);
         };
         let cancellation = agent::CancellationToken::default();
-        state.activity = Some(Activity::Running(cancellation.clone()));
-        Ok(Some((question, cancellation)))
+        state.running = Some(cancellation.clone());
+        Ok(Some((question, cancellation, generation)))
     }
 
     fn respond(
@@ -732,7 +946,7 @@ impl Runtime {
                     temperature: None,
                     max_tokens: None,
                     tool_choice: None,
-                    cache_retention: agent::CacheRetention::Short,
+                    cache_retention: None,
                     session_id,
                     assistant_event_listener: None,
                 },
@@ -752,26 +966,15 @@ impl Runtime {
         }
     }
 
-    fn enter_completion(&self, thread_id: &str) -> bool {
-        let mut states = lock(&self.inner.thread_state);
-        let Some(state) = states.get_mut(thread_id) else {
-            return true;
-        };
-        let cancelled = match state.activity.take() {
-            Some(Activity::Running(cancellation)) => cancellation.is_cancelled(),
-            Some(Activity::Completing) | None => true,
-        };
-        state.activity = Some(Activity::Completing);
-        cancelled
-    }
-
-    fn finish_activity(&self, thread_id: &str) -> usize {
-        let mut states = lock(&self.inner.thread_state);
-        let Some(state) = states.get_mut(thread_id) else {
-            return 0;
-        };
-        state.activity = None;
-        state.queue.len()
+    /// Releases a request that could not be sent, unless the session changed
+    /// meanwhile and its state is no longer this request's.
+    fn abandon(&self, thread_id: &str, generation: u64) {
+        let mut scheduling = lock(&self.inner.scheduling);
+        if scheduling.generation == generation
+            && let Some(state) = scheduling.threads.get_mut(thread_id)
+        {
+            state.running = None;
+        }
     }
 
     fn require_thread(&self, thread_id: &str) -> Result<btw::Thread> {
@@ -781,19 +984,44 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::UnknownThread(thread_id.to_owned()))
     }
 
-    fn request_session_id(&self, thread_id: &str) -> String {
+    fn request_session_id(&self, thread: &btw::Thread) -> String {
         let prefix = self.inner.side_session_id_prefix.trim();
         let prefix = if prefix.is_empty() { "btw" } else { prefix };
-        format!("{prefix}:{thread_id}")
+        format!("{prefix}:{}", thread.routing_id)
     }
 
-    /// Hands the complete thread snapshot to the persistence hook, if any.
-    /// No runtime lock is held while the hook runs.
-    fn persist(&self) {
+    /// Hands one started thread to the persistence hook. The caller holds the
+    /// scheduling lock, so a session change cannot happen between the check
+    /// that the thread still belongs to the open session and the write.
+    fn persist_locked(&self, scheduling: &Scheduling, thread: &btw::Thread) {
+        if thread.turns.is_empty() {
+            return;
+        }
         if let Some(persist) = &self.inner.persist {
-            persist(self.inner.manager.snapshot_threads());
+            persist(PersistEvent::Thread {
+                thread: thread.clone(),
+                epoch: scheduling.epoch,
+            });
         }
     }
+}
+
+fn cancel_all_locked(scheduling: &mut Scheduling) -> usize {
+    let mut running = 0;
+    for state in scheduling.threads.values_mut() {
+        state.queue.clear();
+        if let Some(cancellation) = &state.running {
+            cancellation.cancel();
+            running += 1;
+        }
+    }
+    running
+}
+
+fn detach_locked(scheduling: &mut Scheduling) {
+    cancel_all_locked(scheduling);
+    scheduling.threads.clear();
+    scheduling.generation = scheduling.generation.wrapping_add(1);
 }
 
 fn runtime_thread_error(error: btw::ThreadError) -> RuntimeError {
@@ -1041,7 +1269,7 @@ mod tests {
                 "side".to_owned(),
                 "fast".to_owned(),
                 llm::THINKING_LOW.to_owned(),
-                "test-side:btw-1".to_owned()
+                format!("test-side:{}", created.thread.routing_id)
             )]
         );
         assert!(
@@ -1384,17 +1612,49 @@ mod tests {
         fs::remove_dir_all(directory).expect("remove test directory");
     }
 
+    /// Records every persistence event and, like a session, keeps the latest
+    /// payload per custom type.
+    #[derive(Clone, Default)]
+    struct FakeSession {
+        events: Arc<Mutex<Vec<PersistEvent>>>,
+        custom: Arc<Mutex<BTreeMap<String, Value>>>,
+    }
+
+    impl FakeSession {
+        fn hook(&self) -> PersistHook {
+            let session = self.clone();
+            Arc::new(move |event: PersistEvent| {
+                let (custom_type, payload) = event.encode().expect("encode event");
+                lock(&session.custom).insert(custom_type, payload);
+                lock(&session.events).push(event);
+            })
+        }
+
+        fn events(&self) -> Vec<PersistEvent> {
+            lock(&self.events).clone()
+        }
+
+        fn restore(&self) -> RestoredThreads {
+            restore_session_threads(lock(&self.custom).iter())
+        }
+    }
+
+    fn saved_thread(event: &PersistEvent) -> &btw::Thread {
+        match event {
+            PersistEvent::Thread { thread, .. } => thread,
+            PersistEvent::Discard { .. } => panic!("expected a thread event"),
+        }
+    }
+
     #[test]
-    fn persistence_hook_receives_snapshots_after_durable_changes() {
+    fn persistence_saves_only_the_changed_started_thread() {
         let directory = test_directory("persist");
-        let snapshots = Arc::new(Mutex::new(Vec::<Vec<btw::Thread>>::new()));
-        let recorded = Arc::clone(&snapshots);
         let calls = Arc::new(AtomicUsize::new(0));
         let call_count = Arc::clone(&calls);
         let responder: agent::AssistantResponder =
             Arc::new(
                 move |_, _, _| match call_count.fetch_add(1, Ordering::Relaxed) {
-                    0 => Ok(assistant("saved answer")),
+                    0 | 3 => Ok(assistant("saved answer")),
                     1 => Err("provider unavailable".to_owned()),
                     _ => Ok(llm::AssistantMessage {
                         stop_reason: "aborted".to_owned(),
@@ -1402,24 +1662,23 @@ mod tests {
                     }),
                 },
             );
+        let session = FakeSession::default();
         let runtime = Runtime::new(
             responder,
             |_| Err("no configured side model".to_owned()),
             Options {
-                persist: Some(Arc::new(move |threads| lock(&recorded).push(threads))),
+                persist: Some(session.hook()),
                 ..options(btw::settings_path(&directory))
             },
         );
         let state = main_state(vec![user("main task")]);
 
         let created = runtime.create_thread(&state);
-        {
-            let snapshots = lock(&snapshots);
-            assert_eq!(snapshots.len(), 1, "creating a thread persists");
-            assert_eq!(snapshots[0].len(), 1);
-            assert_eq!(snapshots[0][0].id, created.thread.id);
-            assert!(snapshots[0][0].turns.is_empty());
-        }
+        let other = runtime.create_thread(&state);
+        assert!(
+            session.events().is_empty(),
+            "a thread without a turn is not saved"
+        );
 
         runtime
             .enqueue_prompt(&created.thread, "first")
@@ -1429,18 +1688,25 @@ mod tests {
             .expect("dispatch")
             .expect("prompt");
         assert!(matches!(answered.status, DispatchStatus::Answered { .. }));
-        assert_eq!(lock(&snapshots).len(), 2, "a completed turn persists");
-        assert_eq!(lock(&snapshots)[1][0].turns.len(), 1);
+        let events = session.events();
+        assert_eq!(events.len(), 1, "a completed turn saves its thread");
+        assert_eq!(saved_thread(&events[0]).id, created.thread.id);
+        assert_eq!(saved_thread(&events[0]).turns.len(), 1);
 
         runtime
             .set_thread_thinking_level(&state, &created.thread, "low")
             .expect("change thinking level");
+        let events = session.events();
+        assert_eq!(events.len(), 2, "a thinking-level change saves the thread");
+        assert_eq!(saved_thread(&events[1]).thinking_level, llm::THINKING_LOW);
+        runtime
+            .set_thread_thinking_level(&state, &other.thread, "low")
+            .expect("change an unstarted thread");
         assert_eq!(
-            lock(&snapshots).len(),
-            3,
-            "a thinking-level change persists"
+            session.events().len(),
+            2,
+            "an unstarted thread stays unsaved"
         );
-        assert_eq!(lock(&snapshots)[2][0].thinking_level, llm::THINKING_LOW);
 
         runtime
             .enqueue_follow_up(&created.thread, "second")
@@ -1450,8 +1716,7 @@ mod tests {
             .expect("dispatch")
             .expect("follow-up");
         assert!(matches!(failed.status, DispatchStatus::Failed { .. }));
-        assert_eq!(lock(&snapshots).len(), 4, "a failed turn persists");
-        assert_eq!(lock(&snapshots)[3][0].turns.len(), 2);
+        assert_eq!(session.events().len(), 3, "a failed turn saves the thread");
 
         runtime
             .enqueue_follow_up(&created.thread, "third")
@@ -1462,10 +1727,345 @@ mod tests {
             .expect("follow-up");
         assert_eq!(cancelled.status, DispatchStatus::Cancelled);
         assert_eq!(
-            lock(&snapshots).len(),
-            4,
-            "a cancelled request records no turn and persists nothing"
+            session.events().len(),
+            3,
+            "a cancelled request records no turn and saves nothing"
         );
+
+        // A second thread's answer writes that thread alone: the first
+        // thread's entry is not rewritten.
+        runtime
+            .enqueue_prompt(&other.thread, "other")
+            .expect("queue other");
+        runtime
+            .run_next(&state, &other.thread)
+            .expect("dispatch")
+            .expect("other");
+        let events = session.events();
+        assert_eq!(events.len(), 4);
+        assert_eq!(saved_thread(&events[3]).id, other.thread.id);
+        let custom = lock(&session.custom).clone();
+        assert_eq!(
+            custom.keys().cloned().collect::<Vec<_>>(),
+            [
+                thread_custom_type(&created.thread.id),
+                thread_custom_type(&other.thread.id)
+            ]
+        );
+        let saved = &custom[&thread_custom_type(&created.thread.id)];
+        assert_eq!(saved["version"], PAYLOAD_VERSION);
+        assert_eq!(saved["thread"]["turns"][0]["answer"], "saved answer");
+        assert!(
+            saved["thread"]["turns"][0].get("response").is_none(),
+            "only the answer text is saved, not the provider response"
+        );
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn a_cancelled_first_question_leaves_no_thread() {
+        let directory = test_directory("cancel-first");
+        let (started_sender, started_receiver) = mpsc::channel();
+        let responder: agent::AssistantResponder = Arc::new(move |_, _, options| {
+            started_sender.send(()).expect("notify request start");
+            while !options.cancellation.is_cancelled() {
+                thread::yield_now();
+            }
+            Err("cancelled".to_owned())
+        });
+        let session = FakeSession::default();
+        let runtime = Runtime::new(
+            responder,
+            |_| Err("no configured side model".to_owned()),
+            Options {
+                persist: Some(session.hook()),
+                ..options(btw::settings_path(&directory))
+            },
+        );
+        let state = main_state(vec![user("main task")]);
+        let created = runtime.create_thread(&state);
+        runtime
+            .enqueue_prompt(&created.thread, "never mind")
+            .expect("queue prompt");
+        let worker_runtime = runtime.clone();
+        let worker_state = state.clone();
+        let id = created.thread.id.clone();
+        let worker = thread::spawn(move || worker_runtime.run_next(&worker_state, id));
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("responder should start");
+        assert!(runtime.cancel(&created.thread).expect("cancel"));
+        let outcome = worker
+            .join()
+            .expect("worker should not panic")
+            .expect("runtime result")
+            .expect("queued question");
+        assert_eq!(outcome.status, DispatchStatus::Cancelled);
+        assert!(matches!(
+            runtime.thread(&created.thread),
+            Err(RuntimeError::UnknownThread(_))
+        ));
+        assert!(session.events().is_empty());
+        assert!(session.restore().threads.is_empty());
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn cancel_all_stops_running_requests_and_drops_queued_questions() {
+        let directory = test_directory("cancel-all");
+        let (started_sender, started_receiver) = mpsc::channel();
+        let responder: agent::AssistantResponder = Arc::new(move |_, _, options| {
+            started_sender.send(()).expect("notify request start");
+            while !options.cancellation.is_cancelled() {
+                thread::yield_now();
+            }
+            Err("cancelled".to_owned())
+        });
+        let runtime = runtime_without_configured_model(responder, btw::settings_path(&directory));
+        let state = main_state(vec![user("main task")]);
+        let created = runtime.create_thread(&state);
+        runtime
+            .enqueue_prompt(&created.thread, "slow")
+            .expect("queue prompt");
+        runtime
+            .enqueue_follow_up(&created.thread, "queued")
+            .expect("queue follow-up");
+        assert_eq!(runtime.cancel_all(), 0, "nothing is running yet");
+        assert_eq!(
+            runtime
+                .queue_status(&created.thread)
+                .expect("status")
+                .queued,
+            0,
+            "queued questions are dropped even when nothing runs"
+        );
+        runtime
+            .enqueue_prompt(&created.thread, "slow")
+            .expect("queue prompt");
+        runtime
+            .enqueue_follow_up(&created.thread, "queued")
+            .expect("queue follow-up");
+
+        let worker_runtime = runtime.clone();
+        let worker_state = state.clone();
+        let id = created.thread.id.clone();
+        let worker = thread::spawn(move || worker_runtime.run_next(&worker_state, id));
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("responder should start");
+        assert_eq!(runtime.cancel_all(), 1);
+        let outcome = worker
+            .join()
+            .expect("worker should not panic")
+            .expect("runtime result")
+            .expect("queued question");
+        assert_eq!(outcome.status, DispatchStatus::Cancelled);
+        assert_eq!(outcome.queued, 0);
+        assert!(
+            runtime.thread(&created.thread).is_err(),
+            "with its queue dropped, the cancelled first question leaves no thread"
+        );
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn replacing_threads_drops_a_late_answer_instead_of_saving_it_elsewhere() {
+        let directory = test_directory("replace");
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let release_receiver = Mutex::new(release_receiver);
+        let responder: agent::AssistantResponder = Arc::new(move |_, _, _| {
+            started_sender.send(()).expect("notify request start");
+            // Ignores cancellation, like a provider that answers anyway.
+            lock(&release_receiver)
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release");
+            Ok(assistant("late answer"))
+        });
+        let session = FakeSession::default();
+        let runtime = Runtime::new(
+            responder,
+            |_| Err("no configured side model".to_owned()),
+            Options {
+                persist: Some(session.hook()),
+                ..options(btw::settings_path(&directory))
+            },
+        );
+        let state = main_state(vec![user("main task")]);
+        let created = runtime.create_thread(&state);
+        runtime
+            .enqueue_prompt(&created.thread, "slow question")
+            .expect("queue prompt");
+        let worker_runtime = runtime.clone();
+        let worker_state = state.clone();
+        let id = created.thread.id.clone();
+        let worker = thread::spawn(move || worker_runtime.run_next(&worker_state, id));
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("responder should start");
+
+        // The other session has its own btw-1.
+        let mut theirs = btw::Manager::new().new_thread("their context", llm::THINKING_OFF);
+        theirs.turns.push(btw::Turn::answered(
+            "their question",
+            "their answer",
+            assistant("their answer"),
+        ));
+        runtime.replace_threads(RestoredThreads {
+            threads: vec![theirs.clone()],
+            epoch: 3,
+            warnings: Vec::new(),
+        });
+        release_sender.send(()).expect("release responder");
+        let outcome = worker
+            .join()
+            .expect("worker should not panic")
+            .expect("runtime result")
+            .expect("queued question");
+        assert_eq!(outcome.status, DispatchStatus::Cancelled);
+        assert!(
+            session.events().is_empty(),
+            "nothing is saved for a detached request"
+        );
+        let kept = runtime.thread(&theirs.id).expect("replacement thread");
+        assert_eq!(kept.turns.len(), 1);
+        assert_eq!(kept.turns[0].answer, "their answer");
+
+        // The replacement is usable at once, and saves under its own epoch.
+        runtime
+            .enqueue_follow_up(&theirs.id, "next")
+            .expect("queue on replacement");
+        release_sender.send(()).expect("release responder");
+        let next = runtime
+            .run_next(&state, &theirs.id)
+            .expect("dispatch")
+            .expect("question");
+        assert!(matches!(next.status, DispatchStatus::Answered { .. }));
+        assert!(matches!(
+            session.events().as_slice(),
+            [PersistEvent::Thread { epoch: 3, .. }]
+        ));
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn detaching_keeps_threads_but_stops_work_started_before() {
+        let directory = test_directory("detach");
+        let responder: agent::AssistantResponder = Arc::new(|_, _, _| Ok(assistant("answer")));
+        let runtime = runtime_without_configured_model(responder, btw::settings_path(&directory));
+        let state = main_state(vec![user("main task")]);
+        let created = runtime.create_thread(&state);
+        runtime
+            .enqueue_prompt(&created.thread, "first")
+            .expect("queue prompt");
+        runtime
+            .run_next(&state, &created.thread)
+            .expect("dispatch")
+            .expect("question");
+        runtime
+            .enqueue_follow_up(&created.thread, "dropped")
+            .expect("queue follow-up");
+        runtime.detach();
+        assert_eq!(
+            runtime.list_threads().len(),
+            1,
+            "a failed switch keeps threads"
+        );
+        assert!(
+            runtime
+                .run_next(&state, &created.thread)
+                .expect("dispatch")
+                .is_none(),
+            "questions queued before detaching are dropped"
+        );
+
+        fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn discarding_threads_records_an_epoch_that_hides_them_on_restore() {
+        let directory = test_directory("discard");
+        let responder: agent::AssistantResponder = Arc::new(|_, _, _| Ok(assistant("answer")));
+        let session = FakeSession::default();
+        let runtime = Runtime::new(
+            Arc::clone(&responder),
+            |_| Err("no configured side model".to_owned()),
+            Options {
+                persist: Some(session.hook()),
+                ..options(btw::settings_path(&directory))
+            },
+        );
+        let state = main_state(vec![user("main task")]);
+        runtime.discard_threads();
+        assert!(
+            session.events().is_empty(),
+            "with nothing started there is nothing to discard"
+        );
+
+        let old = runtime.create_thread(&state);
+        runtime
+            .enqueue_prompt(&old.thread, "old question")
+            .expect("queue");
+        runtime
+            .run_next(&state, &old.thread)
+            .expect("dispatch")
+            .expect("question");
+        runtime.discard_threads();
+        assert!(runtime.list_threads().is_empty());
+        assert!(matches!(
+            session.events().last(),
+            Some(PersistEvent::Discard { epoch: 1 })
+        ));
+
+        let new = runtime.create_thread(&state);
+        assert_ne!(
+            new.thread.id, old.thread.id,
+            "IDs are not reused in-process"
+        );
+        runtime
+            .enqueue_prompt(&new.thread, "new question")
+            .expect("queue");
+        runtime
+            .run_next(&state, &new.thread)
+            .expect("dispatch")
+            .expect("question");
+
+        let restored = session.restore();
+        assert_eq!(restored.epoch, 1);
+        assert_eq!(
+            restored
+                .threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            [new.thread.id.as_str()],
+            "the discarded thread's entry is still on the path but ignored"
+        );
+        let reopened = Runtime::new(
+            responder,
+            |_| Err("no configured side model".to_owned()),
+            Options {
+                persist: Some(session.hook()),
+                restored,
+                ..options(btw::settings_path(&directory))
+            },
+        );
+        let again = reopened.create_thread(&state);
+        reopened
+            .enqueue_prompt(&again.thread, "after reopening")
+            .expect("queue");
+        reopened
+            .run_next(&state, &again.thread)
+            .expect("dispatch")
+            .expect("question");
+        assert!(matches!(
+            session.events().last(),
+            Some(PersistEvent::Thread { epoch: 1, .. })
+        ));
 
         fs::remove_dir_all(directory).expect("remove test directory");
     }
@@ -1473,14 +2073,18 @@ mod tests {
     #[test]
     fn persisted_threads_restore_into_a_new_runtime_with_id_continuity() {
         let directory = test_directory("restore");
-        let latest = Arc::new(Mutex::new(Vec::<btw::Thread>::new()));
-        let recorded = Arc::clone(&latest);
-        let responder: agent::AssistantResponder = Arc::new(|_, _, _| Ok(assistant("answer")));
+        let session = FakeSession::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let request_log = Arc::clone(&requests);
+        let responder: agent::AssistantResponder = Arc::new(move |_, context, options| {
+            lock(&request_log).push((context.clone(), options.session_id));
+            Ok(assistant("answer"))
+        });
         let runtime = Runtime::new(
             Arc::clone(&responder),
             |_| Err("no configured side model".to_owned()),
             Options {
-                persist: Some(Arc::new(move |threads| *lock(&recorded) = threads)),
+                persist: Some(session.hook()),
                 ..options(btw::settings_path(&directory))
             },
         );
@@ -1496,13 +2100,8 @@ mod tests {
             .expect("prompt");
         let original = runtime.thread(&answered.thread).expect("thread");
 
-        let payload = encode_threads(lock(&latest).clone()).expect("encode");
-        assert_eq!(payload["version"], PAYLOAD_VERSION);
-        assert_eq!(payload["threads"].as_array().map(Vec::len), Some(2));
-        let restored = decode_threads(&payload).expect("decode");
-        assert!(decode_threads(&serde_json::json!({"version": 99, "threads": []})).is_err());
-        assert!(decode_threads(&serde_json::json!("not a payload")).is_err());
-
+        let restored = session.restore();
+        assert!(restored.warnings.is_empty());
         let reopened = Runtime::new(
             responder,
             |_| Err("no configured side model".to_owned()),
@@ -1515,33 +2114,174 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].id, answered.thread.id);
         assert_eq!(summaries[0].questions, 1);
-        assert!(reopened.thread(&empty.thread).is_ok());
+        assert!(
+            reopened.thread(&empty.thread).is_err(),
+            "a thread that never recorded a turn is not saved"
+        );
         let resumed = reopened
             .resume_thread(&answered.thread)
             .expect("resume restored thread");
-        assert_eq!(resumed.turns, original.turns);
+        assert_eq!(resumed.turns.len(), 1);
+        assert_eq!(resumed.turns[0].question, "saved question");
+        assert_eq!(resumed.turns[0].answer, "answer");
         assert_eq!(resumed.conversation_context, original.conversation_context);
         assert_eq!(resumed.thinking_level, original.thinking_level);
+        assert_eq!(resumed.routing_id, original.routing_id);
         assert_eq!(reopened.create_thread(&state).thread.id, "btw-3");
+
+        // A follow-up replays the restored text answer and keeps the
+        // thread's routing id, so the provider sees one conversation.
+        reopened
+            .enqueue_follow_up(&answered.thread, "follow-up")
+            .expect("queue follow-up");
+        reopened
+            .run_next(&state, &answered.thread)
+            .expect("dispatch")
+            .expect("follow-up");
+        let requests = lock(&requests);
+        assert_eq!(requests[0].1, requests[1].1);
+        assert_eq!(requests[1].0.messages.len(), 3);
+        assert_eq!(requests[1].0.messages[1].text_preview(), "answer");
 
         fs::remove_dir_all(directory).expect("remove test directory");
     }
 
     #[test]
-    fn encoding_caps_threads_and_turns_and_drops_the_oldest_past_the_size_limit() {
-        let manager = btw::Manager::new();
-        for index in 0..MAX_PERSISTED_THREADS + 10 {
-            let thread = manager.new_thread("context", llm::THINKING_OFF);
-            manager
-                .record_answered(&thread, format!("question {index}"), assistant("answer"))
-                .expect("record");
+    fn routing_ids_differ_between_threads_and_runtimes() {
+        let directory = test_directory("routing");
+        let session_ids = Arc::new(Mutex::new(Vec::new()));
+        let session_log = Arc::clone(&session_ids);
+        let responder: agent::AssistantResponder = Arc::new(move |_, _, options| {
+            lock(&session_log).push(options.session_id);
+            Ok(assistant("answer"))
+        });
+        let state = main_state(vec![user("main task")]);
+        for _ in 0..2 {
+            // Every process starts numbering at btw-1.
+            let runtime = runtime_without_configured_model(
+                Arc::clone(&responder),
+                btw::settings_path(&directory),
+            );
+            let created = runtime.create_thread(&state);
+            assert_eq!(created.thread.id, "btw-1");
+            runtime
+                .enqueue_prompt(&created.thread, "question")
+                .expect("queue");
+            runtime
+                .run_next(&state, &created.thread)
+                .expect("dispatch")
+                .expect("question");
         }
-        let threads = decode_threads(&encode_threads(manager.snapshot_threads()).expect("encode"))
-            .expect("decode");
-        assert_eq!(threads.len(), MAX_PERSISTED_THREADS);
-        assert_eq!(threads[0].id, format!("btw-{}", MAX_PERSISTED_THREADS + 10));
-        assert_eq!(threads[MAX_PERSISTED_THREADS - 1].id, "btw-11");
+        let session_ids = lock(&session_ids);
+        assert_eq!(session_ids.len(), 2);
+        assert_ne!(session_ids[0], session_ids[1]);
+        assert!(session_ids.iter().all(|id| id.starts_with("test-side:")));
+        assert!(!session_ids[0].ends_with("btw-1"));
 
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn legacy_snapshots_restore_and_newer_per_thread_entries_win() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let manager = btw::Manager::new();
+        let first = manager.new_thread("context", llm::THINKING_OFF);
+        manager
+            .record_answered(&first, "legacy question", assistant("legacy answer"))
+            .expect("record");
+        let second = manager.new_thread("context", llm::THINKING_OFF);
+        manager
+            .record_answered(&second, "second question", assistant("second answer"))
+            .expect("record");
+        let unstarted = manager.new_thread("context", llm::THINKING_OFF);
+        let mut legacy = manager.snapshot_threads();
+        for thread in &mut legacy {
+            thread.updated_at = base;
+        }
+        // The version-1 shape: every thread, full responses included.
+        let snapshot = serde_json::json!({
+            "version": 1,
+            "threads": legacy
+                .iter()
+                .map(|thread| {
+                    let mut value = serde_json::to_value(thread).expect("thread");
+                    if let Some(turn) = thread.turns.first() {
+                        value["turns"][0]["response"] =
+                            serde_json::to_value(&turn.response).expect("response");
+                    }
+                    value
+                })
+                .collect::<Vec<_>>(),
+        });
+
+        let mut newer = manager.snapshot(&first).expect("first");
+        newer.updated_at = base + Duration::from_secs(5);
+        newer.turns.push(btw::Turn::answered(
+            "newer question",
+            "newer answer",
+            assistant("newer answer"),
+        ));
+        let mut older = manager.snapshot(&second).expect("second");
+        older.updated_at = base - Duration::from_secs(5);
+        older.turns.clear();
+        older
+            .turns
+            .push(btw::Turn::error("older question", "older"));
+
+        let mut custom = BTreeMap::new();
+        custom.insert(CUSTOM_TYPE.to_owned(), snapshot);
+        for thread in [&newer, &older] {
+            let (custom_type, payload) = PersistEvent::Thread {
+                thread: thread.clone(),
+                epoch: 0,
+            }
+            .encode()
+            .expect("encode");
+            custom.insert(custom_type, payload);
+        }
+        custom.insert(
+            thread_custom_type("btw-99"),
+            serde_json::json!({"version": 2, "thread": {"id": "btw-98"}}),
+        );
+        custom.insert("goshcoder.other".to_owned(), serde_json::json!({"x": 1}));
+
+        let restored = restore_session_threads(custom.iter());
+        let by_id = restored
+            .threads
+            .iter()
+            .map(|thread| (thread.id.as_str(), thread))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(by_id.len(), 2, "the unstarted legacy thread is dropped");
+        assert!(!by_id.contains_key(unstarted.id.as_str()));
+        assert_eq!(by_id[first.id.as_str()].turns.len(), 2, "newer entry wins");
+        assert_eq!(
+            by_id[second.id.as_str()].turns[0].question,
+            "second question",
+            "an older per-thread entry does not replace the snapshot"
+        );
+        assert_eq!(
+            by_id[second.id.as_str()].turns[0].response.content,
+            assistant("second answer").content,
+            "legacy responses are read back as saved"
+        );
+        assert_eq!(restored.warnings.len(), 1, "a mismatched entry is reported");
+        assert!(restored.warnings[0].contains("btw-99"));
+
+        custom.insert(
+            CUSTOM_TYPE.to_owned(),
+            serde_json::json!({"version": 99, "threads": []}),
+        );
+        let unsupported = restore_session_threads(custom.iter());
+        assert!(
+            unsupported
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unsupported BTW payload version 99"))
+        );
+    }
+
+    #[test]
+    fn encoding_caps_turns_and_size_and_restoring_caps_threads() {
         let manager = btw::Manager::new();
         let thread = manager.new_thread("context", llm::THINKING_OFF);
         for index in 0..MAX_PERSISTED_TURNS + 25 {
@@ -1549,29 +2289,63 @@ mod tests {
                 .record_answered(&thread, format!("turn {index}"), assistant("answer"))
                 .expect("record");
         }
-        let threads = decode_threads(&encode_threads(manager.snapshot_threads()).expect("encode"))
-            .expect("decode");
-        assert_eq!(threads[0].turns.len(), MAX_PERSISTED_TURNS);
-        assert_eq!(threads[0].turns[0].question, "turn 25");
+        let payload =
+            encode_thread(&manager.snapshot(&thread).expect("thread"), 0).expect("encode");
+        let turns = payload["thread"]["turns"].as_array().expect("turns");
+        assert_eq!(turns.len(), MAX_PERSISTED_TURNS);
+        assert_eq!(turns[0]["question"], "turn 25");
+
+        let manager = btw::Manager::new();
+        let thread = manager.new_thread("context", llm::THINKING_OFF);
+        for index in 0..8 {
+            manager
+                .record_answered(
+                    &thread,
+                    format!("large {index}"),
+                    assistant(&"y".repeat(64 << 10)),
+                )
+                .expect("record");
+        }
+        let payload =
+            encode_thread(&manager.snapshot(&thread).expect("thread"), 0).expect("encode");
+        assert!(serde_json::to_vec(&payload).expect("bytes").len() <= MAX_THREAD_PAYLOAD_BYTES);
+        let turns = payload["thread"]["turns"].as_array().expect("turns");
+        assert!(!turns.is_empty() && turns.len() < 8);
         assert_eq!(
-            threads[0].turns[MAX_PERSISTED_TURNS - 1].question,
-            format!("turn {}", MAX_PERSISTED_TURNS + 24)
+            turns.last().expect("newest")["question"],
+            "large 7",
+            "the oldest turns are dropped first"
         );
 
         let manager = btw::Manager::new();
-        for _ in 0..6 {
-            let thread = manager.new_thread("x".repeat(1 << 20), llm::THINKING_OFF);
+        let thread = manager.new_thread("context", llm::THINKING_OFF);
+        manager
+            .record_answered(&thread, "huge", assistant(&"z".repeat(300 << 10)))
+            .expect("record");
+        let error = encode_thread(&manager.snapshot(&thread).expect("thread"), 0)
+            .expect_err("one oversized turn cannot be saved");
+        assert!(error.contains("larger than 256 KiB"));
+
+        let manager = btw::Manager::new();
+        let mut custom = BTreeMap::new();
+        for index in 0..MAX_PERSISTED_THREADS + 10 {
+            let thread = manager.new_thread("context", llm::THINKING_OFF);
             manager
-                .record_answered(&thread, "large", assistant("answer"))
+                .record_answered(&thread, format!("question {index}"), assistant("answer"))
                 .expect("record");
+            let mut thread = manager.snapshot(&thread).expect("thread");
+            thread.updated_at = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64);
+            let (custom_type, payload) = PersistEvent::Thread { thread, epoch: 0 }
+                .encode()
+                .expect("encode");
+            custom.insert(custom_type, payload);
         }
-        let payload = encode_threads(manager.snapshot_threads()).expect("encode");
-        assert!(serde_json::to_vec(&payload).expect("bytes").len() <= MAX_PAYLOAD_BYTES);
-        let ids = decode_threads(&payload)
-            .expect("decode")
-            .into_iter()
-            .map(|thread| thread.id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["btw-6", "btw-5", "btw-4"]);
+        let restored = restore_session_threads(custom.iter());
+        assert_eq!(restored.threads.len(), MAX_PERSISTED_THREADS);
+        assert_eq!(
+            restored.threads[0].id,
+            format!("btw-{}", MAX_PERSISTED_THREADS + 10)
+        );
+        assert_eq!(restored.threads[MAX_PERSISTED_THREADS - 1].id, "btw-11");
     }
 }

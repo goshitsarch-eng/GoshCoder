@@ -8,12 +8,17 @@
 use std::{
     cmp::{max, min},
     fmt,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::to_string;
 
-use crate::{agent, llm, stream};
+use crate::{agent, llm, stream, turns};
 
 /// Default context budget retained verbatim after a compaction.
 pub const DEFAULT_KEEP_TOKENS: u64 = 20_000;
@@ -32,7 +37,6 @@ pub struct Outcome {
     pub messages_before: usize,
     pub retained_messages: usize,
     pub tokens_before: u64,
-    pub dropped_queued_messages: usize,
 }
 
 /// Failures that leave the original transcript unchanged.
@@ -42,6 +46,8 @@ pub enum CompactionError {
     InsufficientHistory,
     EmptyHistory,
     Summary(String),
+    /// [`agent::Agent::abort`] was called on the agent being compacted.
+    Cancelled,
     Agent(agent::AgentError),
 }
 
@@ -58,6 +64,7 @@ impl fmt::Display for CompactionError {
             Self::Summary(message) => {
                 write!(formatter, "context compaction summary failed: {message}")
             }
+            Self::Cancelled => formatter.write_str("context compaction was cancelled"),
             Self::Agent(error) => error.fmt(formatter),
         }
     }
@@ -67,7 +74,11 @@ impl std::error::Error for CompactionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Agent(error) => Some(error),
-            Self::Busy | Self::InsufficientHistory | Self::EmptyHistory | Self::Summary(_) => None,
+            Self::Busy
+            | Self::InsufficientHistory
+            | Self::EmptyHistory
+            | Self::Summary(_)
+            | Self::Cancelled => None,
         }
     }
 }
@@ -119,7 +130,6 @@ pub fn compact_with_summaries(
     let summary = generate_summary(agent, &state.model, &source, instructions)?;
     let tokens_before = estimate_messages_tokens(&state.messages);
     let marker = summary_message(&summary, now_millis());
-    let dropped_queued_messages = agent.queued_message_count();
     // The summary request took a while; a turn that landed meanwhile would
     // be silently discarded by applying the cut computed from the old state.
     agent.compact_if_unchanged(
@@ -134,12 +144,13 @@ pub fn compact_with_summaries(
             timestamp: now_millis(),
         },
     )?;
-    agent.clear_all_queues();
+    // Steering and follow-ups typed while the summary was written stay
+    // queued and run next, as in pi, where compaction leaves the queues alone
+    // and continues once to deliver them.
     Ok(Outcome {
         messages_before: state.messages.len(),
         retained_messages: retained.len(),
         tokens_before,
-        dropped_queued_messages,
     })
 }
 
@@ -196,31 +207,31 @@ pub fn estimate_messages_tokens(messages: &[llm::Message]) -> u64 {
 /// used for the byte estimate cannot see.
 pub const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 
-/// Estimates a single message at four UTF-8 bytes per token, plus a flat
-/// charge per image block.
+/// pi's `estimateTokens` (`core/compaction/compaction.ts`): four bytes of
+/// text, thinking and tool-call arguments per token, rounded up, plus a flat
+/// charge per image. Unlike the summary source, nothing is clipped: a 40 KB
+/// tool result must weigh 40 KB when deciding whether the next request fits.
 pub fn estimate_message_tokens(message: &llm::Message) -> u64 {
-    let serialized = serialize_message(message);
-    let text_tokens = if serialized.is_empty() {
-        0
-    } else {
-        ((serialized.len() as u64).saturating_add(3) / 4).max(1)
-    };
-    text_tokens.saturating_add(image_blocks(message).saturating_mul(ESTIMATED_IMAGE_CHARS / 4))
-}
-
-fn image_blocks(message: &llm::Message) -> u64 {
     let blocks = match message {
         llm::Message::User(message) => match &message.content {
-            llm::UserContent::Text(_) => return 0,
-            llm::UserContent::Blocks(blocks) => blocks,
+            llm::UserContent::Text(text) => return (text.len() as u64).div_ceil(4),
+            llm::UserContent::Blocks(blocks) => blocks.as_slice(),
         },
-        llm::Message::Assistant(message) => &message.content,
-        llm::Message::ToolResult(message) => &message.content,
+        llm::Message::Assistant(message) => message.content.as_slice(),
+        llm::Message::ToolResult(message) => message.content.as_slice(),
     };
-    blocks
-        .iter()
-        .filter(|block| matches!(block, llm::ContentBlock::Image(_)))
-        .count() as u64
+    let characters = blocks.iter().fold(0_u64, |total, block| {
+        let size = match block {
+            llm::ContentBlock::Text(content) => content.text.len() as u64,
+            llm::ContentBlock::Thinking(content) => content.thinking.len() as u64,
+            llm::ContentBlock::ToolCall(call) => {
+                (call.name.len() + to_string(&call.arguments).map_or(0, |json| json.len())) as u64
+            }
+            llm::ContentBlock::Image(_) => ESTIMATED_IMAGE_CHARS,
+        };
+        total.saturating_add(size)
+    });
+    characters.div_ceil(4)
 }
 
 /// Produces the model-facing summary marker.
@@ -295,14 +306,13 @@ pub fn serialize_message(message: &llm::Message) -> String {
 }
 
 fn serialize_assistant(message: &llm::AssistantMessage) -> String {
-    let mut thinking = Vec::new();
+    // Thinking is left out, as in pi's `serializeConversation`: replayed
+    // reasoning is often not in the live context, and including it can make
+    // the summary request larger than the context it summarizes.
     let mut text = Vec::new();
     let mut calls = Vec::new();
     for block in &message.content {
         match block {
-            llm::ContentBlock::Thinking(content) if !content.thinking.trim().is_empty() => {
-                thinking.push(content.thinking.as_str());
-            }
             llm::ContentBlock::Text(content) if !content.text.trim().is_empty() => {
                 text.push(content.text.as_str());
             }
@@ -316,9 +326,6 @@ fn serialize_assistant(message: &llm::AssistantMessage) -> String {
         }
     }
     let mut parts = Vec::new();
-    if !thinking.is_empty() {
-        parts.push(format!("[Assistant thinking]: {}", thinking.join("\n")));
-    }
     if !text.is_empty() {
         parts.push(format!("[Assistant]: {}", text.join("\n")));
     }
@@ -347,15 +354,28 @@ fn serialize_tool_result(message: &llm::ToolResultMessage) -> String {
     format!("[Tool result {}]: {content}", message.tool_name)
 }
 
+/// pi's `estimateContextTokens`: the last usable reported usage plus an
+/// estimate of everything after it. The trailing estimate matters between
+/// turns of a run, where large tool results follow the last reply and must
+/// count before the next request is sent (pi #6879, #9740).
 fn measured_context_tokens(messages: &[llm::Message]) -> u64 {
     if messages.iter().any(is_summary_message) {
         return estimate_messages_tokens(messages);
     }
-    for message in messages.iter().rev() {
+    for (index, message) in messages.iter().enumerate().rev() {
         if let llm::Message::Assistant(message) = message
-            && message.usage.total_tokens > 0
+            && message.stop_reason != stream::STOP_ERROR
+            && message.stop_reason != stream::STOP_ABORTED
         {
-            return message.usage.total_tokens;
+            let usage = &message.usage;
+            let reported = if usage.total_tokens > 0 {
+                usage.total_tokens
+            } else {
+                usage.input + usage.output + usage.cache_read + usage.cache_write
+            };
+            if reported > 0 {
+                return reported.saturating_add(estimate_messages_tokens(&messages[index + 1..]));
+            }
         }
     }
     estimate_messages_tokens(messages)
@@ -414,25 +434,18 @@ fn user_text(message: &llm::UserMessage) -> String {
     }
 }
 
+/// The summary request, as pi's `generateSummaryWithUsage` and
+/// `completeSummarization` (`core/compaction/compaction.ts`): transient
+/// provider errors are retried with the turn retry policy, an abort of the
+/// agent being compacted cancels it, and a reply cut off at the output limit
+/// or calling a tool is refused, so a partial summary never replaces history
+/// (pi #7048).
 fn generate_summary(
     source_agent: &agent::Agent,
     model: &llm::Model,
     source: &str,
     instructions: &str,
 ) -> Result<String> {
-    let thinking_level = stream::clamp_thinking_level(model, llm::THINKING_LOW);
-    let summarizer = agent::Agent::new(agent::AgentOptions {
-        initial_state: agent::InitialState {
-            system_prompt: "You are a context compactor. Produce a precise continuity summary, not a reply to the conversation. Preserve requirements, decisions, progress, unresolved work, exact paths/symbols, and file operations. Use the requested structured headings. Never invent completion.".to_owned(),
-            model: model.clone(),
-            thinking_level,
-            tools: Vec::new(),
-            messages: Vec::new(),
-            compactions: Vec::new(),
-        },
-        responder: Some(source_agent.responder()),
-        ..agent::AgentOptions::default()
-    });
     let focus = if instructions.trim().is_empty() {
         String::new()
     } else {
@@ -444,29 +457,59 @@ fn generate_summary(
     let prompt = format!(
         "Summarize the serialized conversation below for another coding agent using exactly this structure:\n\n## Goal\n## Constraints & Preferences\n## Progress\n### Done\n### In Progress\n### Blocked\n## Key Decisions\n## Next Steps\n## Critical Context\n<read-files>\n</read-files>\n<modified-files>\n</modified-files>\n{focus}\n<conversation>\n{source}\n</conversation>"
     );
-    summarizer.prompt(prompt).map_err(CompactionError::Agent)?;
-    let state = summarizer.state();
-    if !state.error_message.is_empty() {
-        return Err(CompactionError::Summary(state.error_message));
+
+    let policy = summary_retry_policy();
+    let aborts = source_agent.abort_count();
+    let mut attempt = 0;
+    let reply = loop {
+        let reply = summary_attempt(source_agent, model, &prompt, aborts)?;
+        if reply.stop_reason == stream::STOP_ABORTED || source_agent.abort_count() != aborts {
+            return Err(CompactionError::Cancelled);
+        }
+        if policy.enabled
+            && attempt < policy.max_retries
+            && stream::is_retryable_assistant_error(&reply)
+            && !turns::is_context_overflow(&reply, model.context_window)
+        {
+            attempt += 1;
+            source_agent.pause(policy.delay(attempt));
+            if source_agent.abort_count() != aborts {
+                return Err(CompactionError::Cancelled);
+            }
+            continue;
+        }
+        break reply;
+    };
+
+    if reply.stop_reason == stream::STOP_ERROR {
+        let message = reply.error_message.trim();
+        return Err(CompactionError::Summary(if message.is_empty() {
+            "Unknown error".to_owned()
+        } else {
+            message.to_owned()
+        }));
     }
-    let summary = state
-        .messages
+    if reply.stop_reason == stream::STOP_LENGTH {
+        return Err(CompactionError::Summary(
+            "generation hit the token cap and the summary is incomplete".to_owned(),
+        ));
+    }
+    if reply
+        .content
         .iter()
-        .rev()
-        .find_map(|message| {
-            let llm::Message::Assistant(message) = message else {
-                return None;
-            };
-            let text = message
-                .content
-                .iter()
-                .filter_map(llm::ContentBlock::plain_text)
-                .filter(|text| !text.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!text.trim().is_empty()).then_some(text)
-        })
-        .unwrap_or_default();
+        .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)))
+    {
+        return Err(CompactionError::Summary(
+            "summarization attempted to call a tool".to_owned(),
+        ));
+    }
+    let summary = reply
+        .content
+        .iter()
+        .filter_map(llm::ContentBlock::plain_text)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     if summary.trim().is_empty() {
         Err(CompactionError::Summary(
             "compaction model returned no summary".to_owned(),
@@ -474,6 +517,91 @@ fn generate_summary(
     } else {
         Ok(summary)
     }
+}
+
+/// pi's `settings.retry`, which summaries share with turns.
+fn summary_retry_policy() -> turns::RetryPolicy {
+    let policy = turns::RetryPolicy::default();
+    // Tests exercise the retries without waiting out the real backoff.
+    #[cfg(test)]
+    let policy = turns::RetryPolicy {
+        base_delay: Duration::from_millis(1),
+        ..policy
+    };
+    policy
+}
+
+/// One summary request, sent straight to the agent's responder: exactly one
+/// request, as pi's `completeSummarization`, so a model that answers with a
+/// tool call is refused instead of driving a tool loop. Nothing is recorded
+/// in the conversation. While it runs, a watcher turns an abort of
+/// `source_agent` (counted past `aborts`) into cancelling the request, so Esc
+/// stops a slow summary.
+fn summary_attempt(
+    source_agent: &agent::Agent,
+    model: &llm::Model,
+    prompt: &str,
+    aborts: u64,
+) -> Result<llm::AssistantMessage> {
+    if source_agent.abort_count() != aborts {
+        return Err(CompactionError::Cancelled);
+    }
+    let context = llm::Context {
+        system_prompt: "You are a context compactor. Produce a precise continuity summary, not a reply to the conversation. Preserve requirements, decisions, progress, unresolved work, exact paths/symbols, and file operations. Use the requested structured headings. Never invent completion.".to_owned(),
+        messages: vec![llm::Message::User(llm::UserMessage::text(
+            prompt,
+            now_millis(),
+        ))],
+        tools: Vec::new(),
+    };
+    let cancellation = agent::CancellationToken::default();
+    let finished = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let source = source_agent.clone();
+        let cancellation = cancellation.clone();
+        let finished = Arc::clone(&finished);
+        thread::spawn(move || {
+            while !finished.load(Ordering::Acquire) {
+                if source.abort_count() != aborts {
+                    cancellation.cancel();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    let responder = source_agent.responder();
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        responder(
+            model,
+            &context,
+            agent::RequestOptions {
+                cancellation,
+                thinking_level: stream::clamp_thinking_level(model, llm::THINKING_LOW),
+                thinking_budgets: None,
+                temperature: None,
+                max_tokens: None,
+                tool_choice: None,
+                // pi's compaction sends `cacheRetention: "none"`: a summary
+                // is never continued, so nothing it sends is worth caching.
+                cache_retention: Some(agent::CacheRetention::None),
+                session_id: source_agent.session_id(),
+                assistant_event_listener: None,
+            },
+        )
+    }))
+    .unwrap_or_else(|_| Err("provider streamer panicked".to_owned()));
+    finished.store(true, Ordering::Release);
+    let _ = watcher.join();
+    Ok(reply.unwrap_or_else(|error| {
+        llm::AssistantMessage::error(
+            model.api.clone(),
+            model.provider.clone(),
+            model.id.clone(),
+            error,
+            now_millis(),
+        )
+    }))
 }
 
 fn now_millis() -> i64 {
@@ -573,14 +701,14 @@ mod tests {
         });
         let _subscription =
             agent.subscribe(move |event| event_log.lock().expect("lock").push(event.clone()));
-        agent.follow_up(user("discarded follow-up"));
+        agent.follow_up(user("queued follow-up"));
 
         let outcome = compact(&agent, "preserve test details").expect("compact");
 
         assert_eq!(outcome.messages_before, 4);
         assert_eq!(outcome.retained_messages, 2);
-        assert_eq!(outcome.dropped_queued_messages, 1);
-        assert_eq!(agent.queued_message_count(), 0);
+        // pi leaves the queues alone; a follow-up typed meanwhile still runs.
+        assert_eq!(agent.queued_message_count(), 1);
         let state = agent.state();
         assert_eq!(state.messages.len(), 3);
         assert!(is_summary_message(&state.messages[0]));
@@ -649,6 +777,172 @@ mod tests {
             ..llm::ToolResultMessage::default()
         }));
         assert!(estimate_message_tokens(&tool_images) >= 2 * (ESTIMATED_IMAGE_CHARS / 4));
+    }
+
+    fn reply(
+        stop_reason: &str,
+        content: Vec<llm::ContentBlock>,
+        error: &str,
+    ) -> llm::AssistantMessage {
+        llm::AssistantMessage {
+            content,
+            api: "test".to_owned(),
+            provider: "test".to_owned(),
+            model: "test".to_owned(),
+            stop_reason: stop_reason.to_owned(),
+            error_message: error.to_owned(),
+            timestamp: 2,
+            ..llm::AssistantMessage::default()
+        }
+    }
+
+    fn history_agent(responder: agent::AssistantResponder) -> agent::Agent {
+        agent::Agent::new(agent::AgentOptions {
+            initial_state: agent::InitialState {
+                model: model(),
+                messages: vec![
+                    user("first request"),
+                    assistant("first response"),
+                    user("latest request"),
+                    assistant("latest response"),
+                ],
+                ..agent::InitialState::default()
+            },
+            responder: Some(responder),
+            ..agent::AgentOptions::default()
+        })
+    }
+
+    #[test]
+    fn summaries_cut_off_or_calling_tools_never_replace_history() {
+        // pi #7048: a `length` stop is a partial summary.
+        for (stop_reason, content, expected) in [
+            (
+                stream::STOP_LENGTH,
+                vec![llm::ContentBlock::text("## Goal\nKeep par")],
+                "token cap",
+            ),
+            (
+                stream::STOP_TOOL_USE,
+                vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "x".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: std::collections::BTreeMap::new(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })],
+                "call a tool",
+            ),
+        ] {
+            let agent = history_agent(Arc::new(move |_, _, _| {
+                Ok(reply(stop_reason, content.clone(), ""))
+            }));
+            let error = compact(&agent, "").expect_err("refused summary");
+            assert!(error.to_string().contains(expected), "{error}");
+            let state = agent.state();
+            assert_eq!(state.messages.len(), 4, "history is untouched");
+            assert!(!state.messages.iter().any(is_summary_message));
+        }
+    }
+
+    #[test]
+    fn summary_requests_retry_transient_errors() {
+        let calls = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&calls);
+        let agent = history_agent(Arc::new(move |_, _, _| {
+            let mut calls = counter.lock().expect("lock");
+            *calls += 1;
+            Ok(if *calls == 1 {
+                reply(stream::STOP_ERROR, Vec::new(), "503 Service Unavailable")
+            } else {
+                reply(
+                    stream::STOP_STOP,
+                    vec![llm::ContentBlock::text("## Goal\nKeep parity")],
+                    "",
+                )
+            })
+        }));
+        compact(&agent, "").expect("compaction after one retry");
+        assert_eq!(*calls.lock().expect("lock"), 2);
+        assert!(is_summary_message(&agent.state().messages[0]));
+
+        // A deterministic failure is not retried.
+        let calls = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&calls);
+        let agent = history_agent(Arc::new(move |_, _, _| {
+            *counter.lock().expect("lock") += 1;
+            Ok(reply(
+                stream::STOP_ERROR,
+                Vec::new(),
+                "invalid request: bad schema",
+            ))
+        }));
+        let error = compact(&agent, "").expect_err("deterministic failure");
+        assert!(error.to_string().contains("bad schema"));
+        assert_eq!(*calls.lock().expect("lock"), 1);
+    }
+
+    #[test]
+    fn aborting_the_agent_cancels_a_running_summary() {
+        let agent = history_agent(Arc::new(|_, _, options| {
+            // A slow summary that ends only when its request is cancelled.
+            let started = std::time::Instant::now();
+            while !options.cancellation.is_cancelled() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "never cancelled"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(reply(
+                stream::STOP_ABORTED,
+                Vec::new(),
+                "Request was aborted",
+            ))
+        }));
+        let aborter = agent.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            aborter.abort();
+        });
+        let error = compact(&agent, "").expect_err("cancelled");
+        handle.join().expect("aborter");
+        assert!(matches!(error, CompactionError::Cancelled), "{error}");
+        assert_eq!(agent.state().messages.len(), 4);
+    }
+
+    #[test]
+    fn summary_source_leaves_thinking_out() {
+        let message = llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![
+                llm::ContentBlock::Thinking(llm::ThinkingContent {
+                    thinking: "private reasoning".to_owned(),
+                    ..llm::ThinkingContent::default()
+                }),
+                llm::ContentBlock::text("visible answer"),
+            ],
+            ..llm::AssistantMessage::default()
+        }));
+        let serialized = serialize_message(&message);
+        assert_eq!(serialized, "[Assistant]: visible answer");
+    }
+
+    #[test]
+    fn trailing_tool_results_count_toward_the_threshold() {
+        let mut tool_turn = assistant("calling");
+        if let llm::Message::Assistant(message) = &mut tool_turn {
+            message.usage.total_tokens = 1_000;
+        }
+        let result = llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
+            tool_name: "bash".to_owned(),
+            content: vec![llm::ContentBlock::text("x".repeat(40_000))],
+            ..llm::ToolResultMessage::default()
+        }));
+        let measured = measured_context_tokens(&[user("go"), tool_turn, result]);
+        assert!(
+            measured >= 11_000,
+            "usage plus the result after it: {measured}"
+        );
     }
 
     #[test]

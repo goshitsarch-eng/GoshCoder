@@ -22,6 +22,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -34,10 +35,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeErr
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{aperture, config, grok_cli, llm, meta_muse, oauth, omniroute};
+use crate::{aperture, bedrock, config, grok_cli, llm, meta_muse, oauth, omniroute};
 
 const CATALOG_JSON: &str = include_str!("../data/catalog.json");
 const CATALOG_EXTRA_JSON: &str = include_str!("../data/catalog_extra.json");
+// Why each catalog_overrides.json entry exists (JSON carries no comments):
+// - deepseek/deepseek-v4-pro.thinkingLevelMap: offers `low`, which GoshCoder's
+//   earlier correction found DeepSeek accepting on V4 Pro as on Flash; pi
+//   1.8.0 still maps `low` only for Flash. Revisit when pi changes it.
+// - openai/gpt-5.6-{luna,sol,terra}.contextWindow: 1,050,000, the window
+//   OpenAI serves; pi 1.8.0 lists 272,000 while pricing a long-context tier
+//   above that size.
 const CATALOG_OVERRIDES_JSON: &str = include_str!("../data/catalog_overrides.json");
 
 const MAX_AUTH_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -433,7 +441,7 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
     ProviderDefinition {
         id: "kimi-coding",
         name: "Kimi For Coding",
-        base_url: "https://api.kimi.com/coding",
+        base_url: "https://api.kimi.com/coding/v1",
         key_name: "Kimi API key",
         env_keys: &["KIMI_API_KEY"],
         auth_kind: AuthKind::EnvKey,
@@ -442,7 +450,7 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
     ProviderDefinition {
         id: "meta",
         name: "Meta",
-        base_url: "https://api.meta.ai",
+        base_url: "https://api.meta.ai/v1",
         key_name: "Meta Model API key",
         env_keys: &["META_API_KEY"],
         auth_kind: AuthKind::MetaBearer,
@@ -569,28 +577,48 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
     },
     ProviderDefinition {
         id: "qwen-token-plan",
-        name: "Qwen Token Plan",
-        base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-        key_name: "Qwen Token Plan API key",
-        env_keys: &["QWEN_TOKEN_PLAN_API_KEY"],
+        name: "Qwen Token Plan Team",
+        base_url: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+        key_name: "Qwen Token Plan Team API key",
+        // pi's per-plan variable first, then the region variable both plans
+        // used to share (env-api-keys.ts).
+        env_keys: &["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
         auth_kind: AuthKind::EnvKey,
         supports_oauth: false,
     },
     ProviderDefinition {
         id: "qwen-token-plan-cn",
-        name: "Qwen Token Plan CN",
-        base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
-        key_name: "Qwen Token Plan CN API key",
-        env_keys: &["QWEN_TOKEN_PLAN_CN_API_KEY"],
+        name: "Qwen Token Plan Team CN",
+        base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+        key_name: "Qwen Token Plan Team CN API key",
+        env_keys: &[
+            "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ],
         auth_kind: AuthKind::EnvKey,
         supports_oauth: false,
     },
     ProviderDefinition {
         id: "qwen-token-plan-individual",
         name: "Qwen Token Plan Individual",
-        base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        base_url: "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
         key_name: "Qwen Token Plan Individual API key",
-        env_keys: &["QWEN_TOKEN_PLAN_API_KEY"],
+        env_keys: &[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            "QWEN_TOKEN_PLAN_API_KEY",
+        ],
+        auth_kind: AuthKind::EnvKey,
+        supports_oauth: false,
+    },
+    ProviderDefinition {
+        id: "qwen-token-plan-individual-cn",
+        name: "Qwen Token Plan Individual CN",
+        base_url: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+        key_name: "Qwen Token Plan Individual CN API key",
+        env_keys: &[
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+            "QWEN_TOKEN_PLAN_CN_API_KEY",
+        ],
         auth_kind: AuthKind::EnvKey,
         supports_oauth: false,
     },
@@ -1595,11 +1623,23 @@ fn atomic_private_write(path: &Path, bytes: &[u8]) -> Result<(), CatalogError> {
     write_result
 }
 
-/// An exclusive OS lock on the sibling `auth.json.lock` file, released on drop
-/// or when the process dies. The lock file itself is never removed: unlinking
-/// a locked file lets a waiter that opened the old inode and a newcomer that
-/// creates a fresh one both believe they hold the lock.
+/// The two cross-process locks a writer holds on auth.json.
+///
+/// `file` is GoshCoder's own exclusive OS lock on `auth.json.goshcoder-lock`,
+/// released by the kernel if the process dies. The lock file is never
+/// removed: unlinking a locked file lets a waiter that opened the old inode
+/// and a newcomer that creates a fresh one both believe they hold the lock.
+///
+/// `pi` is pi's lock, taken the way its proper-lockfile dependency takes it,
+/// so the two tools can share one agent directory: a `auth.json.lock`
+/// *directory* created with `mkdir`, whose modification time is refreshed
+/// while it is held and which counts as abandoned once that time is more than
+/// 30 seconds old (pi's `stale`). Earlier GoshCoder releases used a regular
+/// file of that name, which made every pi write fail; one found there is
+/// removed.
 struct AuthFileLock {
+    /// Held for its `Drop`, which releases pi's lock first.
+    _pi: PiDirectoryLock,
     file: File,
 }
 
@@ -1607,7 +1647,29 @@ impl Drop for AuthFileLock {
     fn drop(&mut self) {
         // Closing also releases the lock, but unlock explicitly so a held file
         // descriptor never keeps a lock after this guard's logical lifetime.
+        // The pi lock goes first (field order), then this one.
         let _ = self.file.unlock();
+    }
+}
+
+/// pi's `stale` for auth.json, and how often a holder refreshes the lock's
+/// modification time (proper-lockfile's default `update` is `stale / 2`).
+const PI_LOCK_STALE: Duration = Duration::from_secs(30);
+const PI_LOCK_HEARTBEAT: Duration = Duration::from_secs(10);
+
+struct PiDirectoryLock {
+    path: PathBuf,
+    stop: Option<mpsc::Sender<()>>,
+    heartbeat: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for PiDirectoryLock {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(heartbeat) = self.heartbeat.take() {
+            let _ = heartbeat.join();
+        }
+        let _ = fs::remove_dir(&self.path);
     }
 }
 
@@ -1620,7 +1682,7 @@ fn acquire_auth_file_lock(
     let file_name = path.file_name().ok_or_else(|| {
         CatalogError::EmbeddedCatalog("auth.json path has no file name".to_owned())
     })?;
-    let lock_path = parent.join(format!("{}.lock", file_name.to_string_lossy()));
+    let lock_path = parent.join(format!("{}.goshcoder-lock", file_name.to_string_lossy()));
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1641,7 +1703,7 @@ fn acquire_auth_file_lock(
 
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(AuthFileLock { file }),
+            Ok(()) => break,
             Err(TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
                     return Err(CatalogError::CredentialLockTimeout { wait });
@@ -1655,6 +1717,89 @@ fn acquire_auth_file_lock(
                 });
             }
         }
+    }
+    let pi = acquire_pi_directory_lock(path, deadline, wait)?;
+    Ok(AuthFileLock { _pi: pi, file })
+}
+
+fn acquire_pi_directory_lock(
+    path: &Path,
+    deadline: Instant,
+    wait: Duration,
+) -> Result<PiDirectoryLock, CatalogError> {
+    // proper-lockfile locks the resolved file, so a symlinked auth.json and
+    // its target share one lock.
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut lock_path = resolved.into_os_string();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    loop {
+        match fs::create_dir(&lock_path) {
+            Ok(()) => break,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&lock_path).ok();
+                if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
+                    // An earlier GoshCoder's lock file: never pi's, never
+                    // held by this release.
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                let stale = metadata
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age > PI_LOCK_STALE);
+                if stale {
+                    let _ = fs::remove_dir(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(CatalogError::CredentialLockTimeout { wait });
+                }
+                thread::sleep(AUTH_LOCK_RETRY.max(Duration::from_millis(50)));
+            }
+            Err(source) => {
+                return Err(CatalogError::Io {
+                    operation: "lock auth.json for pi",
+                    source,
+                });
+            }
+        }
+    }
+    let (stop, stopped) = mpsc::channel::<()>();
+    let heartbeat_path = lock_path.clone();
+    let heartbeat = thread::Builder::new()
+        .name("auth-lock-heartbeat".to_owned())
+        .spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(PI_LOCK_HEARTBEAT)
+            {
+                touch_directory(&heartbeat_path);
+            }
+        })
+        .ok();
+    Ok(PiDirectoryLock {
+        path: lock_path,
+        stop: Some(stop),
+        heartbeat,
+    })
+}
+
+/// Marks a held pi lock as alive by moving its modification time to now.
+fn touch_directory(path: &Path) {
+    #[cfg(unix)]
+    let directory = File::open(path);
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_BACKUP_SEMANTICS: required to open a directory handle.
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0200_0000)
+            .open(path)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let directory: io::Result<File> = Err(io::ErrorKind::Unsupported.into());
+    if let Ok(directory) = directory {
+        let _ = directory.set_modified(SystemTime::now());
     }
 }
 
@@ -1844,6 +1989,26 @@ pub fn is_config_value_configured(
 /// `None` indicates a missing template variable, empty command output,
 /// non-zero command exit, non-UTF-8 command output, timeout, or output over
 /// 1 MiB. Command failures deliberately do not include command text in errors.
+/// What a stored API key will be read as, when that is not simply itself.
+///
+/// pi's `auth.json` treats a value starting with `!` as a command whose
+/// output is the key, and `$NAME`/`${NAME}` as environment variables; a key
+/// pasted at a prompt is stored verbatim, so a literal `$` or leading `!`
+/// would be misread. Both commands say so when that happens.
+pub fn interpreted_key_note(key: &str) -> Option<&'static str> {
+    if key.starts_with('!') {
+        Some(
+            "this key starts with `!`, so it is run as a command and its output is used; store `$!` instead of the `!` for a literal one",
+        )
+    } else if key.contains('$') {
+        Some(
+            "`$NAME` and `${NAME}` in this key are read from the environment; write `$$` for a literal `$`",
+        )
+    } else {
+        None
+    }
+}
+
 pub fn resolve_config_value(
     config: &str,
     scoped_environment: &BTreeMap<String, String>,
@@ -2286,6 +2451,7 @@ impl Catalog {
             self.data,
             &self.dynamic_paths,
             fingerprint,
+            environment_value(&self.environment, aperture::BASE_URL_ENV),
         ));
         *cached = Some(Arc::clone(&layer));
         layer
@@ -2425,10 +2591,19 @@ impl Catalog {
         if provider_id == aperture::DEDICATED_PROVIDER_ID
             && let Some(dedicated) = &layer.dedicated
         {
+            // Before catalog ids were always provider-qualified, a model on a
+            // path-embedding API (Gemini, Vertex, Bedrock) was stored under
+            // its bare id; a session or default saved then still resolves.
             return dedicated
                 .models
                 .iter()
                 .find(|model| model.id == model_id)
+                .or_else(|| {
+                    dedicated.models.iter().find(|model| {
+                        aperture::embeds_model_id_in_path(&model.api)
+                            && aperture::strip_catalog_prefix(&model.api, &model.id) == model_id
+                    })
+                })
                 .cloned();
         }
         if provider_id == grok_cli::PROVIDER_ID {
@@ -2551,10 +2726,13 @@ impl Catalog {
         }
         // A proxied non-passthrough provider replaces its api-key auth with
         // the gateway placeholder so it stays in the model picker without a
-        // local key. A stored OAuth credential still takes precedence, as the
-        // extension only replaces the api-key resolver on the wrapped
-        // provider; a refresh failure falls back to the placeholder rather
-        // than surfacing, because the gateway can still serve the request.
+        // local key. A stored OAuth credential is still sent: upstream only
+        // replaces the api-key resolver on the wrapped provider
+        // (`proxy/runtime.ts`), and some adapters need the real token to
+        // build their request (Codex reads its account id from the JWT), so
+        // a placeholder would fail them before the gateway sees anything. A
+        // refresh failure falls back to the placeholder rather than
+        // surfacing, because the gateway can still serve the request.
         if let Some(route) = layer.aperture.routes.get(provider_id)
             && !route.passthrough
         {
@@ -2881,12 +3059,43 @@ impl Catalog {
                 key_source,
             ));
         }
+        // pi lists AWS_PROFILE, container credentials and
+        // AWS_WEB_IDENTITY_TOKEN_FILE too, and reaches them all through the
+        // AWS SDK's default chain. GoshCoder signs with static keys (from the
+        // environment or a profile), a profile's credential_process, or
+        // container credentials, so only those count: an SSO, assume-role or
+        // web-identity setup is not reported as configured, because every
+        // request would fail with "no AWS credentials found".
+        let profile = scoped
+            .get("AWS_PROFILE")
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .map(|profile| (profile, source))
+            .or_else(|| {
+                environment_value(&self.environment, "AWS_PROFILE")
+                    .map(|profile| (profile, "AWS_PROFILE"))
+            });
+        if let Some((profile, profile_source)) = profile {
+            let lookup = |name: &str| {
+                scoped
+                    .get(name)
+                    .filter(|value| !value.is_empty())
+                    .cloned()
+                    .or_else(|| environment_value(&self.environment, name))
+            };
+            if bedrock::profile_has_supported_credentials(&profile, &lookup) {
+                return Some(Auth::with_api_key(
+                    AUTHENTICATED_SENTINEL.to_owned(),
+                    scoped.clone(),
+                    BTreeMap::new(),
+                    profile_source,
+                ));
+            }
+        }
         for environment_name in [
-            "AWS_PROFILE",
             "AWS_BEARER_TOKEN_BEDROCK",
             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
             "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
         ] {
             if let Some(found_source) = found(environment_name) {
                 return Some(Auth::with_api_key(
@@ -3059,6 +3268,30 @@ impl Catalog {
         }
     }
 
+    /// Whether a provider has a credential, decided without refreshing an
+    /// OAuth token or running a `!command` key. [`Self::is_configured`] can do
+    /// both, which is too slow for the interface thread: the `/login` picker
+    /// asks about every provider at once, and each refresh may wait up to its
+    /// whole timeout. A stored login counts even when its access token has
+    /// expired, since using it refreshes it.
+    pub fn has_credential(&self, provider_id: &str) -> bool {
+        let Some(definition) = provider_definition(provider_id) else {
+            return false;
+        };
+        if let Some(store) = &self.credentials
+            && let Ok(Some(stored)) = store.read_raw(provider_id)
+        {
+            return match stored.kind() {
+                CredentialKind::ApiKey => definition.auth_kind != AuthKind::OAuthOnly,
+                CredentialKind::OAuth => true,
+                CredentialKind::Other(_) => false,
+            };
+        }
+        // Without a stored entry, resolution only consults the environment
+        // and the gateway files: nothing that blocks.
+        self.is_configured(provider_id).unwrap_or(false)
+    }
+
     /// Returns configured providers in lexical ID order.
     pub fn configured_provider_ids(&self) -> Result<Vec<String>, CatalogError> {
         let mut configured = Vec::new();
@@ -3159,6 +3392,9 @@ pub struct DynamicPaths {
     /// `OMNIROUTE_URL`: overrides the server in `omniroute.json`, and stands
     /// in for the file when there is none, as in the upstream extension.
     pub omniroute_url: Option<String>,
+    /// `OMNIROUTE_INCLUDE_MODELS`/`OMNIROUTE_EXCLUDE_MODELS`: replace the
+    /// file's model globs for this process without being written to it.
+    pub omniroute_filters: omniroute::FilterOverrides,
     pub aperture: Option<PathBuf>,
     pub aperture_cache: Option<PathBuf>,
     /// Meta Muse Code's last fetched model list, which replaces the bundled
@@ -3178,6 +3414,7 @@ impl DynamicPaths {
             agent_dir: Some(agent_dir.to_path_buf()),
             omniroute: Some(config::omni_route_path_in(agent_dir)),
             omniroute_url: None,
+            omniroute_filters: omniroute::FilterOverrides::default(),
             aperture: Some(config::aperture_path_in(agent_dir)),
             aperture_cache: Some(config::aperture_cache_path_in(agent_dir)),
             meta_muse_models: Some(config::meta_muse_models_path_in(agent_dir)),
@@ -3193,17 +3430,23 @@ impl DynamicPaths {
 
     fn from_environment(environment: &EnvironmentLookup) -> Self {
         let omniroute_url = environment_value(environment, omniroute::ENV_SERVER_URL);
+        let omniroute_filters =
+            omniroute::FilterOverrides::from_lookup(|name| environment_value(environment, name));
         let override_dir = environment_value(environment, config::ENV_AGENT_DIR);
         let home = environment_value(environment, "HOME")
             .or_else(|| environment_value(environment, "USERPROFILE"));
-        if override_dir.is_none() && home.is_none() {
-            return Self::disabled().with_omniroute_url(omniroute_url);
+        let paths = if override_dir.is_none() && home.is_none() {
+            Self::disabled()
+        } else {
+            Self::for_agent_dir(&config::agent_dir_from(
+                override_dir.as_deref().map(OsStr::new),
+                home.as_deref().map(Path::new),
+            ))
+        };
+        Self {
+            omniroute_filters,
+            ..paths.with_omniroute_url(omniroute_url)
         }
-        let agent_dir = config::agent_dir_from(
-            override_dir.as_deref().map(OsStr::new),
-            home.as_deref().map(Path::new),
-        );
-        Self::for_agent_dir(&agent_dir).with_omniroute_url(omniroute_url)
     }
 
     fn fingerprint(&self) -> DynamicFingerprint {
@@ -3263,6 +3506,7 @@ fn build_dynamic_layer(
     data: &BuiltinData,
     paths: &DynamicPaths,
     fingerprint: DynamicFingerprint,
+    aperture_base_url: Option<String>,
 ) -> DynamicLayer {
     // Unconfigured and malformed both leave the catalog untouched; the
     // `/omni` and `/aperture` commands surface malformed files explicitly.
@@ -3274,7 +3518,7 @@ fn build_dynamic_layer(
     .map(|config| GatewayModels {
         base_url: config.api_base_url(),
         models: config
-            .live_catalog()
+            .live_catalog_with(&paths.omniroute_filters)
             .models
             .iter()
             .map(omni_live_model)
@@ -3284,7 +3528,8 @@ fn build_dynamic_layer(
         .aperture
         .as_deref()
         .and_then(|path| aperture::load_config(path).ok())
-        .map(|config| {
+        .map(|mut config| {
+            config.apply_base_url_override(aperture_base_url.as_deref());
             let cache = paths
                 .aperture_cache
                 .as_deref()
@@ -3433,6 +3678,27 @@ mod tests {
             onboarding_done: Some(true),
             ..aperture::Config::default()
         }
+    }
+
+    #[test]
+    fn keys_that_will_be_interpreted_are_flagged() {
+        assert!(interpreted_key_note("sk-ant-api03-abc_DEF-123").is_none());
+        assert!(
+            interpreted_key_note("!op read op://vault/key")
+                .is_some_and(|note| note.contains("command"))
+        );
+        assert!(interpreted_key_note("abc$def").is_some_and(|note| note.contains("$$")));
+        // The documented escapes resolve to the literal characters.
+        let none = BTreeMap::new();
+        let lookup: EnvironmentLookup = Arc::new(|_| None);
+        assert_eq!(
+            resolve_config_value_uncached("abc$$def", &none, &lookup).as_deref(),
+            Some("abc$def")
+        );
+        assert_eq!(
+            resolve_config_value_uncached("$!bang", &none, &lookup).as_deref(),
+            Some("!bang")
+        );
     }
 
     #[test]
@@ -3719,6 +3985,53 @@ mod tests {
                 Cow::Borrowed(_)
             ));
         }
+        fs::remove_dir_all(&agent_dir).ok();
+    }
+
+    #[test]
+    fn aperture_base_url_env_overrides_the_gateway_and_legacy_bare_ids_resolve() {
+        let agent_dir = test_directory("aperture-env");
+        fs::create_dir_all(&agent_dir).expect("agent dir");
+        let configuration = aperture_gateway_config();
+        aperture::save_config(config::aperture_path_in(&agent_dir), &configuration)
+            .expect("write aperture.json");
+        let mut overridden = configuration.clone();
+        overridden.apply_base_url_override(Some("127.0.0.1:20997"));
+        let resolved = overridden.resolve();
+        let gateway = aperture::gateway_url(&resolved.base_url);
+        assert_eq!(gateway, "http://127.0.0.1:20997");
+        let gemini = llm::Model {
+            id: "google/gemini-2.5-pro".to_owned(),
+            api: "google-generative-ai".to_owned(),
+            provider: aperture::DEDICATED_PROVIDER_ID.to_owned(),
+            base_url: format!("{gateway}/v1beta"),
+            ..llm::Model::default()
+        };
+        let cache = aperture::new_cache(
+            aperture::build_catalog_key(&gateway, &resolved),
+            std::slice::from_ref(&gemini),
+            &[],
+        );
+        aperture::save_cache(config::aperture_cache_path_in(&agent_dir), &cache)
+            .expect("write cache");
+
+        let catalog = gateway_catalog(&agent_dir, &[("APERTURE_BASE_URL", "127.0.0.1:20997")]);
+        let provider = catalog.provider("aperture").expect("aperture provider");
+        assert_eq!(provider.base_url, "http://127.0.0.1:20997/v1");
+        assert_eq!(provider.models().len(), 1);
+        // A session saved while path-API catalog ids were bare still resolves.
+        let legacy = catalog
+            .model("aperture", "gemini-2.5-pro")
+            .expect("bare legacy id");
+        assert_eq!(legacy.id, "google/gemini-2.5-pro");
+        assert!(catalog.model("aperture", "gemini-unknown").is_none());
+
+        // Without the override the configured gateway is used, whose catalog
+        // key this cache does not match.
+        let configured = gateway_catalog(&agent_dir, &[]);
+        let provider = configured.provider("aperture").expect("aperture provider");
+        assert_eq!(provider.base_url, "http://127.0.0.1:20998/v1");
+        assert!(provider.models().is_empty());
         fs::remove_dir_all(&agent_dir).ok();
     }
 
@@ -4054,7 +4367,19 @@ mod tests {
         );
         assert_eq!(auth.header("Authorization"), Some(None));
 
-        let bedrock = test_catalog(&[("AWS_PROFILE", "default")]);
+        let profiles = test_directory("bedrock-profile");
+        fs::create_dir_all(&profiles).expect("profile directory");
+        let credentials_file = profiles.join("credentials");
+        fs::write(
+            &credentials_file,
+            "[default]\naws_access_key_id = AKIDTEST\naws_secret_access_key = secret\n",
+        )
+        .expect("credentials file");
+        let credentials_path = credentials_file.display().to_string();
+        let bedrock = test_catalog(&[
+            ("AWS_PROFILE", "default"),
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials_path.as_str()),
+        ]);
         assert!(
             bedrock
                 .resolve_auth("amazon-bedrock")
@@ -4062,6 +4387,7 @@ mod tests {
                 .expect("ambient Bedrock auth")
                 .is_ambient()
         );
+        fs::remove_dir_all(&profiles).ok();
 
         let vertex = Catalog::with_environment_and_file_exists(
             None,
@@ -4349,6 +4675,52 @@ mod tests {
         assert!(lock_unpoisoned(&catalog.oauth_refresh_failures).is_empty());
     }
 
+    // Ageing the lock opens a directory as a file, which Windows refuses.
+    #[cfg(unix)]
+    #[test]
+    fn writers_honour_pis_directory_lock_and_release_it() {
+        let directory = test_directory("pi-lock");
+        fs::create_dir_all(&directory).expect("create temp directory");
+        let path = directory.join("auth.json");
+        let pi_lock = directory.join("auth.json.lock");
+        let wait = Duration::from_millis(300);
+        let store = CredentialStore::file(&path).with_lock_wait(wait);
+
+        // An earlier GoshCoder left a regular file where pi wants its
+        // directory: it is cleared, and nothing is left behind afterwards.
+        fs::write(&pi_lock, b"").expect("old lock file");
+        store
+            .put("openai", Credential::api_key("one"))
+            .expect("write despite the old lock file");
+        assert!(!pi_lock.exists(), "pi's lock is released after the write");
+
+        // pi holds its lock (a fresh directory): GoshCoder waits, then gives up.
+        fs::create_dir(&pi_lock).expect("pi takes its lock");
+        match store.put("openai", Credential::api_key("two")) {
+            Err(CatalogError::CredentialLockTimeout { .. }) => {}
+            _ => panic!("a held pi lock must be waited for"),
+        }
+        assert!(pi_lock.is_dir(), "a live pi lock is never taken away");
+
+        // A pi lock whose holder stopped refreshing it is stale and reclaimed.
+        File::open(&pi_lock)
+            .and_then(|lock| lock.set_modified(SystemTime::now() - Duration::from_secs(120)))
+            .expect("age the lock");
+        store
+            .put("openai", Credential::api_key("three"))
+            .expect("a stale pi lock is reclaimed");
+        assert!(!pi_lock.exists());
+        assert_eq!(
+            store
+                .read_raw("openai")
+                .expect("read")
+                .map(|c| c.key().to_owned())
+                .as_deref(),
+            Some("three")
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
     #[test]
     fn credential_store_bounds_writer_waits_without_blocking_readers() {
         let directory = test_directory("auth-lock");
@@ -4439,6 +4811,15 @@ mod tests {
 
     #[test]
     fn stored_bedrock_profile_credential_configures_ambient_auth() {
+        let profiles = test_directory("stored-bedrock-profile");
+        fs::create_dir_all(&profiles).expect("profile directory");
+        let config_file = profiles.join("config");
+        fs::write(
+            &config_file,
+            "[profile work]\ncredential_process = /usr/bin/false\n",
+        )
+        .expect("config file");
+        let config_path = config_file.display().to_string();
         let store = Arc::new(CredentialStore::in_memory());
         let mut credential = Credential::api_key("");
         credential.set_environment("AWS_PROFILE", "work");
@@ -4447,7 +4828,7 @@ mod tests {
             .expect("store profile credential");
         let catalog = Catalog::with_environment_and_file_exists(
             Some(store),
-            test_environment(&[]),
+            test_environment(&[("AWS_CONFIG_FILE", config_path.as_str())]),
             Arc::new(|_| false),
         )
         .expect("catalog");
@@ -4465,6 +4846,7 @@ mod tests {
             catalog.configured_provider_ids().expect("configured"),
             vec!["amazon-bedrock"]
         );
+        fs::remove_dir_all(&profiles).ok();
     }
 
     #[test]
@@ -4911,5 +5293,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// pi reaches SSO, assume-role and web-identity credentials through the
+    /// AWS SDK; GoshCoder cannot sign with them, so they do not make Bedrock
+    /// look configured. Keys, credential_process and container credentials do.
+    #[test]
+    fn bedrock_is_configured_only_by_credentials_goshcoder_can_use() {
+        let profiles = test_directory("bedrock-detection");
+        fs::create_dir_all(&profiles).expect("profile directory");
+        let config_file = profiles.join("config");
+        fs::write(
+            &config_file,
+            "[profile sso]\nsso_session = corp\nsso_account_id = 1\n[profile role]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = sso\n",
+        )
+        .expect("config file");
+        let config_path = config_file.display().to_string();
+        let configured = |values: &[(&str, &str)]| {
+            test_catalog(values)
+                .resolve_auth("amazon-bedrock")
+                .expect("resolve")
+                .is_some()
+        };
+        assert!(!configured(&[
+            ("AWS_PROFILE", "sso"),
+            ("AWS_CONFIG_FILE", config_path.as_str()),
+        ]));
+        assert!(!configured(&[
+            ("AWS_PROFILE", "role"),
+            ("AWS_CONFIG_FILE", config_path.as_str()),
+        ]));
+        assert!(!configured(&[(
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "/var/run/token"
+        )]));
+        assert!(configured(&[(
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "/v2/credentials/abc"
+        )]));
+        assert!(configured(&[("AWS_BEARER_TOKEN_BEDROCK", "bedrock-token")]));
+        assert!(configured(&[
+            ("AWS_ACCESS_KEY_ID", "AKID"),
+            ("AWS_SECRET_ACCESS_KEY", "secret"),
+        ]));
+        fs::remove_dir_all(&profiles).ok();
+    }
+
+    #[test]
+    fn qwen_token_plan_keys_prefer_the_per_plan_variable() {
+        for (provider, specific, shared) in [
+            (
+                "qwen-token-plan",
+                "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+                "QWEN_TOKEN_PLAN_API_KEY",
+            ),
+            (
+                "qwen-token-plan-cn",
+                "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+                "QWEN_TOKEN_PLAN_CN_API_KEY",
+            ),
+            (
+                "qwen-token-plan-individual",
+                "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+                "QWEN_TOKEN_PLAN_API_KEY",
+            ),
+            (
+                "qwen-token-plan-individual-cn",
+                "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+                "QWEN_TOKEN_PLAN_CN_API_KEY",
+            ),
+        ] {
+            let both = test_catalog(&[(specific, "plan-key"), (shared, "shared-key")]);
+            let auth = both
+                .resolve_auth(provider)
+                .expect("resolve")
+                .expect("configured");
+            assert_eq!(auth.api_key(), Some("plan-key"), "{provider}");
+            let shared_only = test_catalog(&[(shared, "shared-key")]);
+            let auth = shared_only
+                .resolve_auth(provider)
+                .expect("resolve")
+                .expect("configured");
+            assert_eq!(auth.api_key(), Some("shared-key"), "{provider}");
+        }
+        let catalog = test_catalog(&[]);
+        assert!(
+            catalog
+                .model("qwen-token-plan-individual-cn", "qwen3.8-max")
+                .is_some()
+        );
     }
 }

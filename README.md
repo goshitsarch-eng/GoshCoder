@@ -19,8 +19,8 @@ self-contained page: open the file in any browser (double-click it, or
 It needs no server, network connection or build step. It has search, filters,
 light and dark themes, and screenshots of the running program. It also lists
 the defects found when version 0.6.0 (revision `3870a05`) was audited on
-2026-10-08, with evidence and what was and was not verified. This README is
-the short version.
+2026-10-08, with evidence, and marks which of them version 0.7.0 fixed. This
+README is the short version.
 
 ## Relationship to pi
 
@@ -76,20 +76,23 @@ Re-running upgrades in place.
 - `install.sh` flags: `--dir <path>`, `--version <tag>`, `--from-source`,
   `--no-modify-path` (pass them after `sh -s --` when piping). The same can be
   set with `GOSHCODER_INSTALL_DIR`, `GOSHCODER_VERSION` and
-  `GOSHCODER_FROM_SOURCE=1`. It installs without checking when neither
-  `sha256sum` nor `shasum` exists, and prints a warning.
+  `GOSHCODER_FROM_SOURCE=1`. It verifies with `sha256sum`, `shasum` or
+  `openssl`, and refuses to install when none of them exists.
 - `install.ps1` parameters: `-InstallDir`, `-Version`, `-FromSource`,
   `-NoModifyPath`. They cannot be passed through `irm | iex`; set
   `GOSHCODER_INSTALL_DIR` or `GOSHCODER_VERSION` first, or download the script.
-- If **any** download step fails, both installers build the current default
-  branch from source instead, even when a version was pinned. Watch for the
-  warning.
+- When no release is published at all, both installers build the default
+  branch from source. When the version is known (pinned, or the latest
+  release) but its archive cannot be downloaded, they build exactly that tag
+  from source instead, and fail if the tag does not exist. A checksum mismatch
+  or a missing `checksums.txt` always stops the install. Ctrl-C stops it too.
 
 **From a checkout**
 
-Requires the current stable Rust toolchain. `rust-toolchain.toml` selects it
-for Cargo and rustup, while the installers build source releases with the same
-toolchain.
+Requires Rust 1.100 or newer. `rust-toolchain.toml` pins the exact release
+(1.100.1), which rustup installs on first use, so every build, the installers'
+source builds included, uses the same compiler and lints; bump it together with
+`rust-version` in `Cargo.toml`.
 
 ```sh
 make build      # release binary in bin/, stamped with `git describe`
@@ -101,10 +104,13 @@ make check      # rustfmt, cargo check, Clippy, tests, and cargo audit when inst
 the host it runs on: on Linux it cross-compiles Linux amd64/arm64 and Windows
 amd64 with cargo-zigbuild (Windows on ARM runs that build under emulation); on
 macOS it builds both Mac architectures natively, since the Apple targets link
-the Security framework and need the macOS SDK. The release workflow runs both
-hosts and publishes one `checksums.txt` over every archive. Besides
+the Security framework and need the macOS SDK, so a release needs one run on
+each host and the archives gathered under one `checksums.txt`. Besides
 cargo-zigbuild (`make tools`), a Linux `make dist` needs `zig`, `zip`,
 `python3` and the targets added with `rustup target add`.
+`scripts/release-roundtrip.sh` builds a Linux archive, serves it locally and
+runs the real `install.sh` against it, including a tampered copy it must
+refuse. The repository currently has no CI workflows.
 
 **First run**
 
@@ -192,7 +198,7 @@ dashes both work, and values can be given as `-flag=value`:
 | `-m`, `-model` | Model as `provider/model`, or a bare id when unambiguous |
 | `-s`, `-system` | System prompt |
 | `-thinking` | `off`, `minimal`, `low`, `medium` (default, as in pi), `high`, `xhigh`, `max`; clamped to what the model supports |
-| `-tools` | Enable built-in file, shell and web tools (default true in chat, false in `run`). `-tools=false` removes them, but it is not a guarantee of a read-only session: while the Planner is planning or executing for this repository it adds file tools, and in its executing phase `bash` (see the handbook's finding F-02) |
+| `-tools` | Enable built-in file, shell and web tools (default true in chat, false in `run`). `-tools=false` removes them, and Planner phases never add them back: planning only narrows the session's tools, and executing adds only `planner_mark_done` |
 | `-ralph` | Enable long-running Ralph loops (default in chat; use `-ralph=false` to disable) |
 | `-planner` | Start in Planner planning mode, unless the repository's stored phase is already planning or executing (`-plan` remains an alias) |
 | `-fullscreen` | Use the full-screen alternate-screen TUI (default true on an interactive terminal) |
@@ -214,10 +220,12 @@ every cron invocation into a permanent file.
 
 Credentials and config live in `~/.goshcoder/agent` (override with
 `GOSHCODER_AGENT_DIR`; the model you last chose with `/model` is kept in
-`default-model` there, and `GOSHCODER_MODEL` overrides it). The `auth.json`
-format matches pi's, so a directory can be pointed at either tool, though the
-two tools' credential lock files are not compatible, so do not run both against
-one directory at the same time. Sessions live under `sessions/`, sharded by
+`default-model` there, and `GOSHCODER_MODEL` overrides it; a value that names
+no available model is skipped with a notice). The `auth.json` format matches
+pi's, and GoshCoder also takes pi's `auth.json.lock` directory lock while it
+writes, so the two tools can share one directory, even at the same time. Without
+`HOME` (or `USERPROFILE`) and `GOSHCODER_AGENT_DIR` GoshCoder refuses to start
+rather than putting credentials in the current directory. Sessions live under `sessions/`, sharded by
 working directory with pi's exact encoding and written in pi's v3 JSONL format,
 so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 
@@ -235,7 +243,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{catalog,oauth,provider_cli}.rs` | Provider catalog, credential store and resolution, OAuth logins; `providers`, `models`, `auth` |
 | `src/tools.rs` | Built-in tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) and workspace confinement |
 | `src/webaccess.rs` | Native cited web search (OpenAI/Codex, Exa, and Kagi) |
-| `src/computeruse.rs` | computer-use-linux discovery, mcp.json upkeep, stdio MCP client, and `mcp` tool |
+| `src/computeruse.rs` | computer-use-linux discovery, stdio MCP client, and `mcp` tool |
 | `src/{session,sessionlog,sessions,export_html}.rs` | pi-compatible v3 sessions, locks, tree, `sessions` command, HTML export |
 | `src/{resources,prompts}.rs` | Local context, skills, templates, and portable prompt archives |
 | `src/{plannotator,planner_runtime}.rs` | Planner mode, browser review, tool gating, and checklist progress |
@@ -250,35 +258,49 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 
 ## Provider coverage
 
-The built-in catalog has 45 providers and 1,256 bundled models across nine
-wire protocols:
+The built-in catalog has 46 providers and 1,686 bundled models. 1,646 of them
+use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
-`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`.
+`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`. The other
+40 are Radius models on pi's own `pi-messages` protocol, which is not ported;
+the model pickers leave them out.
 
-The live responder serves every one of them, plus `omni-prompt-tools`: the
-prompt-emulated tool protocol for OmniRoute models that cannot emit native
-tool calls, layered over `openai-completions`.
+The live responder also serves `omni-prompt-tools`: the prompt-emulated tool
+protocol for OmniRoute models that cannot emit native tool calls, layered
+over `openai-completions`.
 
 Model data is generated from the pi reference into `catalog.json`, which is
-replaced wholesale on every regeneration. Two hand-maintained files sit beside
-it: `catalog_extra.json` adds models the reference does not carry yet, and
+replaced wholesale on every regeneration. pi no longer commits its model
+values, so the source is the catalog revision pinned in pi's
+`nix/model-catalog.json` (served by pi.dev and checked against its sha256),
+converted to GoshCoder's shape; the current data is pi 1.8.0's pin
+`sha256-b7931392…`. GoshCoder keeps the provider id `azure-openai-responses`
+that pi renamed to `azure`. Two hand-maintained files sit beside it:
+`catalog_extra.json` adds models the reference does not carry yet, and
 `catalog_overrides.json` corrects fields it carries wrongly -- a context window,
 a price, or the reasoning-effort levels a model accepts. Tests fail once the
 regenerated data catches up with either, so neither file quietly outlives the
-gap it was written for.
+gap it was written for, and a test fails on any catalog `compat` key the
+request code neither reads nor lists as deliberately unread.
+
+The request shapes follow pi 1.8.0's `packages/ai`: per-API compat flags
+(Anthropic cache markers for Claude on OpenRouter's Chat Completions,
+session-affinity headers, z.ai tool streaming, strict tools, explicit
+prompt-cache mode), Anthropic's per-message effort with thinking-block binding,
+the Cloudflare account and gateway ids filled into their base URLs, and one
+prompt-cache retention for every protocol: `short` by default, `long` when
+`PI_CACHE_RETENTION` or its alias `GOSHCODER_CACHE_RETENTION` is `long`, and
+none for compaction summaries.
 
 Bedrock is reached without the AWS SDK: SigV4 signing (with the `hmac` and
-`sha2` crates) and the binary event-stream framing are implemented here. Only
-static credentials (environment, or a profile with keys in the shared files)
-and `AWS_BEARER_TOKEN_BEDROCK` are used; SSO, container and web-identity
-credentials make Bedrock *look* configured but requests fail.
-
-**Known broken:** the Cloudflare AI Gateway and Workers AI models (56) are
-listed, but their base URLs keep the literal `{CLOUDFLARE_ACCOUNT_ID}` /
-`{CLOUDFLARE_GATEWAY_ID}` placeholders, so every request fails. Several
-OpenAI-completions compat settings from pi's catalog are also not applied,
-among them Anthropic-style prompt caching for Claude models on OpenRouter.
+`sha2` crates) and the binary event-stream framing are implemented here. It
+signs with static keys (from the environment or a profile in the shared
+files), a profile's `credential_process`, or ECS/EKS container credentials
+(`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`/`_FULL_URI`), or sends
+`AWS_BEARER_TOKEN_BEDROCK`. SSO, assume-role (`role_arn`/`source_profile`) and
+web-identity profiles, which pi reaches through the AWS SDK, are not
+supported, and a setup that has only those is not reported as configured.
 
 OpenAI Codex uses its supported uncompressed SSE transport. WebSocket session
 reuse and optional zstd request compression are intentionally omitted.
@@ -292,11 +314,14 @@ generated asset or npm dependency bundled; each author, repository and licence
 is recorded in [`NOTICE`](NOTICE).
 
 - [`pi-web-access`](https://github.com/nicobailon/pi-web-access) by Nico Bailon
-  — **Web Search** (native adaptation): the `web_search` tool is
-  enabled with the coding tools and supports single or batched queries, result
-  counts, recency/domain filters, cited output, OpenAI/Codex subscription auth,
-  zero-config Exa MCP fallback, direct Exa API keys, and Kagi Search. It reads
-  `web-search.json` from the agent directory. For Kagi, set `KAGI_API_KEY` or:
+  — **Web Search** (native adaptation of the package's v0.48 line): the
+  `web_search` tool is enabled with the coding tools and supports single or
+  batched queries (run three at a time; a failed query is reported in its own
+  section without discarding the others), result counts (1–20), recency/domain
+  filters, an Exa `category` and `objective`, cited output, OpenAI/Codex
+  subscription auth, zero-config Exa MCP fallback, direct Exa API keys, and
+  Kagi Search. It reads `web-search.json` from the agent directory. For Kagi,
+  set `KAGI_API_KEY` or:
 
   ```json
   {
@@ -305,150 +330,248 @@ is recorded in [`NOTICE`](NOTICE).
   }
   ```
 
-  Set `provider` to `auto`, `openai`, `exa`, or `kagi`; `auto` reuses an
-  OpenAI/Codex login when suitable and otherwise works without a key through
-  Exa. This is a native Rust adaptation of the search tool, not an npm plugin
-  runtime.
-  The package's `fetch_content`, `get_search_content`, `source_check`, browser
-  curator, video/PDF handling, and providers not listed above are not ported.
+  Set `provider` to `auto`, `openai`, `exa`, or `kagi`, or to a list such as
+  `["kagi", "exa"]`, which is tried in order (names of providers GoshCoder does
+  not implement are skipped). `auto` tries a ChatGPT/Codex login first, then
+  Exa (keyless unless `EXA_API_KEY`/`exaApiKey` is set), then an OpenAI API key
+  (`OPENAI_API_KEY`/`openaiApiKey`), then Kagi when a key is set. Hosted OpenAI
+  search uses the provider's newest Luna model unless `openaiSearchModel` says
+  otherwise, and credentials of an `openai` provider routed through a gateway
+  are never sent to `api.openai.com`. `exaBaseUrl`/`EXA_BASE_URL` and
+  `kagiBaseUrl`/`KAGI_BASE_URL` send keyed requests through an HTTPS gateway
+  (plain HTTP only on a loopback host). Cancelling a turn stops a search at
+  once; each provider request times out after 60 s.
+  Requests identify as GoshCoder: a `goshcoder-web-access/1.0` User-Agent on
+  every request, `originator: goshcoder` on Codex requests,
+  `x-exa-source: goshcoder` on keyless Exa MCP calls, and
+  `x-exa-integration: goshcoder` on Exa API calls; OpenAI API and Kagi
+  requests identify only through the User-Agent.
+  This is a native Rust adaptation of the search tool, not an npm plugin
+  runtime. The package's `fetch_content`, `get_search_content`,
+  `source_check`, browser curator, summary workflows, `searchRouting`,
+  video/PDF handling, and providers not listed above are not ported.
 - [`omniroute-agent-extension`](https://github.com/md-riaz/omniroute-agent-extension)
-  by Oscar Andrea / md-riaz — **OmniRoute** (native adaptation of the current
-  `shared.ts` extension core): `/omni setup` validates a local or remote
-  gateway, stores it, and imports `/v1/models`; `/omni sync` re-imports them
-  into GoshCoder's live `/model`/Ctrl+P picker; `/omni status` probes health (10
-  s, two attempts, like the extension); `/omni models [search]` browses the
-  gateway's list grouped by vendor; `/omni test <model>` smoke-tests
+  by Oscar Andrea / md-riaz — **OmniRoute** (native adaptation of the
+  `shared.ts` extension core as of 3.2.3): `/omni setup [url]` validates a
+  local or remote gateway against `/v1/models`, stores it, and imports the
+  models (a URL argument skips the URL prompt; without a terminal,
+  `goshcoder omni setup <url>` reuses the key already configured);
+  `/omni sync` re-imports them into GoshCoder's live `/model`/Ctrl+P picker;
+  `/omni status` tries `/api/health/ping` and falls back to `/v1/models` (10 s,
+  two attempts), and reports a gateway that answers 401/403 as reachable with a
+  rejected key rather than down; `/omni models [search]` browses the gateway's
+  list grouped by vendor; `/omni test <model>` smoke-tests
   `/v1/chat/completions`; `/omni dashboard` and `/omni config` report the
-  management URL and the effective settings. The routing aliases (`auto`,
-  `auto/coding`, `auto/fast`, `auto/cheap`, `auto/offline`, `auto/smart`,
-  `auto/lkgp`) always precede the synchronized models, whose context, output,
-  reasoning, and vision metadata are retained. Every model uses native tool
-  calling, as upstream does; setting `toolCalling: false` on a model in
-  `omniroute.json` opts it into the buffered `<tool_call>` prompt adapter
-  (package version 2.0.1), whose calls are converted back into normal agent tool
-  events. `/omni sync` and `/omni setup` rewrite the model list and drop that
-  setting, so re-apply it after each sync. `/omni setup` always prompts for the
-  URL; an argument is ignored. A configured gateway needs no key: requests then
-  carry the extension's `omniroute-public` placeholder. Config is in
-  `omniroute.json`; `OMNIROUTE_URL` overrides (or stands in for) it and the API
-  key stays independently in `auth.json` or `OMNIROUTE_API_KEY`. Not ported: the
-  `/omni log` connection log, `OMNIROUTE_PROVIDER_NAME` (the provider is always
-  `omni`), and the `omniroute_status`/`omniroute_sync` agent tools.
+  management URL and the effective settings. The twelve routing aliases
+  (`auto`, `auto/coding`, `auto/fast`, `auto/cheap`, `auto/offline`,
+  `auto/smart`, `auto/lkgp`, and `auto/best-chat`, `-coding`, `-fast`,
+  `-vision`, `-reasoning`) always precede the synchronized models, whose
+  context, output, reasoning, vision, and per-model `pricing` (as cost) are
+  retained. `includeModels`/`excludeModels` globs in `omniroute.json` (`*`,
+  `?`; aliases ignore the include list) trim the picker without touching the
+  stored list; `OMNIROUTE_INCLUDE_MODELS`/`OMNIROUTE_EXCLUDE_MODELS`
+  (comma-separated) replace them for one process and are never saved. Every
+  model uses native tool calling, as upstream does; a gateway-reported
+  `tool_calling: false` or a `promptToolModels` glob in `omniroute.json` selects
+  the buffered `<tool_call>` prompt adapter (package version 2.0.1: tools run
+  only when the whole reply is `<tool_call>` blocks, so a block quoted in prose
+  never executes), whose calls are converted back into normal agent tool
+  events. A sync replaces only the model list, so `promptToolModels`,
+  `dashboardUrl`, and the filters survive it; a hand-set `toolCalling: false`
+  from older versions moves into `promptToolModels` on the next sync. Requests
+  to the gateway carry the session in `x-session-id`, as the extension asks its
+  host to, for route and prompt-cache affinity. A configured gateway needs no
+  key: requests then carry the extension's `omniroute-public` placeholder.
+  Config is in `omniroute.json`; `OMNIROUTE_URL` overrides (or stands in for)
+  it, and the API key stays independently in `auth.json` or
+  `OMNIROUTE_API_KEY`. Unlike upstream, where `OMNIROUTE_API_KEY` wins, a key
+  stored in `auth.json` takes precedence, as for every provider. A key entered
+  at `/omni setup` may be a `$VARIABLE` or `!command`: it is resolved for the
+  check and stored as entered; a blank entry keeps the current key untouched.
+  Not ported: the `/omni log` connection log, catalog autosync, gateway
+  telemetry display, `OMNIROUTE_PROVIDER_NAME` (the provider is always `omni`),
+  and the `omniroute_status`/`omniroute_sync` agent tools.
 - [`@narumitw/pi-btw`](https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-btw)
-  by narumiruna — **BTW** (native adaptation of version 0.50.0): `/btw
-  <question>` opens a context-aware side thread without adding the question or
-  answer to the main transcript. Answers appear as cards in the interface;
-  `/btw` lists retained threads, `/btw resume <id> <question>` continues one,
-  `/btw settings` shows or changes the independent model/thinking settings in
-  `pi-btw.json`, and `/btw bring <id> [latest|all|from:N]` puts a thread's
-  exchange into the main composer to edit and send (in fullscreen; line mode
-  drops the text). Esc cancels a side question in flight. GoshCoder requires the
+  by narumiruna — **BTW** (native adaptation of version 0.50.0, with the
+  session-lifetime, request-routing and "Same as main thread" behaviour of
+  0.65.0): `/btw <question>` opens a context-aware side thread without adding
+  the question or answer to the main transcript. Answers appear as cards in the
+  interface. Anything after `/btw` is a question unless it has exactly one of
+  these shapes: bare `/btw` or `/btw list` lists the session's threads, `/btw
+  resume <id> <question>` continues an existing thread, `/btw bring <id>
+  [latest|all|from:N]` puts a thread's exchange into the main composer to edit
+  and send (line mode prints it to copy instead), and `/btw settings` shows the
+  side model and thinking level kept in `pi-btw.json`, which `/btw settings
+  model <provider/model|main>` and `/btw settings thinking <level|main>` change
+  (`main` means "Same as main thread"). So `/btw list the files you changed` is
+  asked, not listed. With no usable main or configured model, `/btw` refuses
+  rather than sending. Esc (Ctrl-C in line mode) cancels a side question in
+  flight; a cancelled first question leaves no thread. GoshCoder requires the
   main agent to be idle before opening BTW rather than running both agents
-  concurrently. Unlike the original, threads are saved with the session (as
-  `goshcoder.btw` custom entries, the newest 50) and come back when the session
-  is reopened with `-continue`, `-resume` or `-session`. They are not reloaded
-  by an in-chat `/resume`, which keeps the current process's threads instead.
-  The original's side panel, its exact character/line range selector and nested
+  concurrently, and session changes wait for a side answer in flight. Each
+  thread sends its own random routing ID to providers, never the main
+  session's. Threads belong to the open session: `/resume`, `/fork`, `/import`
+  and `/clone` switch to the threads that session saved, and `/new` and
+  `/clear` discard them, as the original does. Unlike the original, threads
+  are also saved with the session (one `goshcoder.btw/<id>` entry per thread
+  once it has a turn, holding the answer text and at most 256 KiB; the newest
+  50 are restored) and come back when the session is reopened with
+  `-continue`, `-resume` or `-session`. With Grok CLI, side requests use the
+  default account, not an older choice a session recorded with
+  `/grok-cli-accounts use`. The
+  original's menus, side panel and floating window, its main-context imports,
+  thinking-level shortcut, exact character/line range selector and nested
   bring-preview menus are not ported; the `latest`, `all`, and `from:N`
-  selections replace them.
+  selections replace the selector.
 - [`@tmustier/pi-ralph-wiggum`](https://github.com/tmustier/pi-extensions) by Thomas
-  Mustier — **Ralph** (native adaptation): persistent iterative loops and
-  completion tools.
+  Mustier — **Ralph** (native adaptation of version 0.2.3, with 0.2.5's
+  exclusive activation): persistent iterative loops and completion tools.
   Ralph is enabled by default in chat; use `/ralph start <name> <task>` or ask
   the model to start a loop. Loop state is kept in the workspace-local
   `.ralph/` directory so loops written by pi-ralph-wiggum, and by earlier
   GoshCoder builds, remain discoverable. Typing `/ralph ` offers the
-  subcommands in the palette; bare `/ralph` shows this session's loop. `/ralph
-  stop` ends a loop by marking it completed, so it cannot be resumed afterwards.
-  Loops belong to the process that started them: after restarting chat, an
-  active loop is listed by `/ralph list` but is no longer this session's loop,
-  and `goshcoder ralph status` never shows one.
+  subcommands in the palette; bare `/ralph` shows this session's loop and
+  `/ralph status <name>` any loop. `/ralph stop` (or `pause`) pauses a loop and
+  `/ralph resume <name>` continues it at its next iteration, starting the turn
+  at once; `/ralph complete` (or `finish`) ends it for good, and only a loop
+  that is not active can be archived. An active loop belongs to the saved
+  session that started or last resumed it, so continuing that session after a
+  restart picks the loop up again; a session without a file owns its loops for
+  the life of the process. Starting or resuming a loop pauses the session's
+  other one. Another session sees the loop in `/ralph list` and is told about
+  it at start, but takes it over only through `/ralph resume <name>`. Loops
+  started or resumed with `goshcoder ralph` have no owner, and the next chat
+  session in the workspace claims one. A `.ralph` that cannot be read is
+  reported once and never blocks a prompt.
 - **Planner** (native adaptation of
   [`@plannotator/pi-extension`](https://github.com/backnotprop/plannotator) by
-  the Plannotator contributors): `/planner`, browser plan approval/denial with
-  line annotations, overall notes, direct Markdown edits, resubmission change
-  views, responsive navigation, light/dark themes, planning write gates,
-  persisted phase state, checklist progress, `/planner-review`,
-  `/planner-annotate`, and `/planner-last`. Use `-planner` to begin in planning
-  mode. The planning gate removes `bash` and limits `write` and `edit` to
-  Markdown files; other tools (desktop control, Aperture connectors,
-  `image_gen`, Ralph) stay available. PR URL review uses the optional GitHub CLI
-  (`gh`); local git review needs only `git`. Unlike the original, which keeps
-  the phase only in the session, the phase and checklist also live in a
-  per-workspace file under `~/.goshcoder/agent/planner/`, so `-no-session` runs
-  keep it and every window on one repository shares one plan mode (another
-  window's change is adopted before the next turn); the session entry remains as
-  the fallback for `-continue`.
+  the Plannotator contributors, based on version 0.26.8 with later fixes up to
+  0.29.20): `/planner`, browser plan approval/denial with line annotations,
+  overall notes, direct Markdown edits, a line diff against the previous
+  submission of the same plan file, responsive navigation, light/dark themes,
+  persisted phase state, checklist progress through the `planner_mark_done`
+  tool (or `[DONE:n]` markers), `/planner-review`, `/planner-annotate`, and
+  `/planner-last`. Use `-planner` to begin in planning mode. Planning keeps
+  only the session's reading and searching tools, `web_search`, Aperture
+  connector discovery, and `write`/`edit` limited to Markdown files; `bash`,
+  desktop control, connector tool calls, `image_gen` and Ralph come back when
+  planning ends (the original gates only `write` and `edit`). Executing keeps
+  the session's own tools, so a phase never grants `bash`, `write` or `edit`
+  to a session without them. Turning plan mode off closes an open plan review
+  and tells the model plan mode has ended; an approval is refused when the
+  plan file changed while it was under review. `/planner-review` without a
+  URL covers staged, unstaged and untracked changes, and its findings reach
+  the agent as claims to verify before any code changes. PR URL review uses
+  the optional GitHub CLI (`gh`); local git review needs only `git`. Unlike
+  the original, which keeps the phase only in the session, the phase and
+  checklist also live in a per-workspace file under
+  `~/.goshcoder/agent/planner/`, so `-no-session` runs keep it and every
+  window on one repository shares one plan mode (another window's change is
+  adopted before the next turn); the session entry remains as the fallback
+  for `-continue`.
 - [`@aliou/pi-ts-aperture`](https://github.com/aliou/pi-ts-aperture) by Aliou
-  Diallo — **Aperture (Tailscale)** (native adaptation of version 0.14.1):
+  Diallo — **Aperture (Tailscale)** (native adaptation of version 0.21.1):
   route LLM providers and connector tools through
   [Tailscale Aperture](https://tailscale.com/docs/features/aperture), a managed
   AI gateway on your tailnet, so GoshCoder never needs upstream provider
-  credentials. All three capabilities are adapted:
+  credentials. The provider catalog comes from the gateway's `/v1/models`, so
+  it works for non-admin (`role: user`) tailnet identities; only a gateway
+  too old to report provider metadata there is asked for `/api/providers`.
+  All three capabilities are adapted:
 
   - **Dedicated** (default): a standalone `aperture` provider whose models come
     from the gateway, filtered per provider, each routed through the API
     auto-picked from the gateway's compatibility map or a per-provider `api`
     override (falling back to auto with a warning when the gateway stops
-    serving it). Model ids are provider-qualified except on APIs that embed the
-    id in the URL (Gemini, Vertex, Bedrock), which get bare ids; Anthropic and
-    Codex register the gateway root, Bedrock `/bedrock`, Gemini `/v1beta`, and
-    OpenAI-shaped providers `/v1` unless their upstream ends in a non-`/v1`
-    version segment. Capabilities come from the first source that knows the
-    model — GoshCoder's catalog, then [models.dev](https://models.dev), then
-    safe defaults — and costs come from the gateway. The catalog is cached
-    (`extensions/aperture-cache.json`) under a gateway/selection identity key,
-    so models load instantly on startup, even offline.
+    serving it). Passthrough (`requires_client_auth`) providers are left out,
+    since this provider never sends a client credential. Model ids are always
+    provider-qualified (`aperture/google/gemini-…`); APIs that embed the id in
+    the URL (Gemini, Vertex, Bedrock) send the bare id on the wire. Anthropic
+    and Codex register the gateway root, Bedrock `/bedrock`, Gemini `/v1beta`,
+    and OpenAI-shaped providers `/v1` unless their upstream ends in a
+    non-`/v1` version segment. Token limits come from the gateway when it
+    reports them; other capabilities come from the first source that knows
+    the model — GoshCoder's catalog, then [models.dev](https://models.dev),
+    then safe defaults — and costs come from the gateway. Chat-completions
+    models default to the `system` role unless metadata says the host accepts
+    `developer`. The catalog is cached (`extensions/aperture-cache.json`)
+    under a gateway/selection identity key, so models load instantly on
+    startup, even offline; unlike the original, the models.dev entries used
+    are cached too and refetched only daily or when the gateway gains a model.
   - **Proxy**: reroute existing providers through Aperture, keeping their own
     model definitions; only the base URL, credentials, and headers are
-    overridden, requests carry the provider-qualified model id, passthrough
-    (`auth_mode`) providers keep sending real credentials, optional gateway
+    overridden, and requests carry the gateway-qualified model id. A local
+    provider can pair with a differently named gateway provider
+    (`proxy.provider.<id>.gatewayId`); one whose gateway provider is not
+    served stays unrouted, with a warning. Passthrough (`auth_mode`) providers
+    keep sending real credentials, a stored OAuth sign-in is still sent (some
+    adapters, such as Codex, need it to build the request), optional gateway
     model checks warn about locally configured models the gateway is missing,
     and `keepGatewayModelsOnly` hides them from the picker entirely.
   - **Connectors**: gateway MCP tools surface either as the four discovery
     meta-tools (`aperture_connector_list`, `..._tool_search`,
     `..._tool_describe`, `..._tool_call`) that keep tool schemas out of the
-    system prompt, or as pinned first-class tools
-    (`/aperture pin <tool>`), with large responses overflowing to a temp file.
+    system prompt, or as pinned first-class tools (`/aperture pin <tool>`).
+    A result too large for one response is kept in memory for the session
+    and paged with `aperture_connector_output`. When the gateway restarts and
+    forgets the MCP session, the session is re-established and the request
+    sent again; read-only requests also survive one transient failure. This
+    keeps the original's own MCP client and meta-tools; upstream moved to
+    pi's built-in MCP support in 0.17.0, which GoshCoder does not have.
 
   `/aperture onboarding` (also `/aperture:onboarding`) is the first-run wizard
-  — URL with inline health check, capability choice, provider selection, recap
-  — and `/aperture settings` (also `/aperture:settings`) shows or changes
-  every setting, including per-provider toggles and API overrides. `/aperture
-  sync`, `status`, `providers`, and `connectors` cover refresh and
+  — URL with inline health check, capability choice, provider selection,
+  whether to enable connector tools (off by default), recap — and
+  `/aperture settings` (also `/aperture:settings`) shows or changes every
+  setting, including per-provider toggles, API overrides, and gateway ids.
+  `/aperture sync`, `status`, `providers`, and `connectors` cover refresh and
   diagnostics; the catalog also revalidates in the background at session
-  start. Config lives in pi's `extensions/aperture.json`, including the
-  original's content-gated migrations from its pre-0.6 shapes. Requests
-  carry the live session id in `x-session-id` for the Aperture dashboard; the
-  `Referer` names this repository rather than the original's `https://pi.dev`.
+  start. Config lives in pi's `extensions/aperture.json` format, including
+  the original's content-gated migrations from its pre-0.6 shapes; keys this
+  port does not use are preserved, and the upstream `mcp.enabled` switch is
+  read when there is no `connectors` block. `APERTURE_BASE_URL` overrides the
+  configured gateway URL without rewriting the file. Requests carry the live
+  session id in `x-session-id` for the Aperture dashboard; the `Referer`
+  names this repository rather than the original's `https://pi.dev`.
   Transient "Aperture is restarting" failures are tagged so the standard
   auto-retry recovers them. Not ported: the panel-based settings/onboarding
-  TUI (GoshCoder uses prompts and subcommands) and pi's models-store cache
-  file (a sibling cache file with the same identity-key semantics is used
-  instead).
-- [`@agent-sh/computer-use-linux`](https://github.com/agent-sh/computer-use-linux)
-  by Avi Fenesh — **Desktop control / Screenshots** (native adaptation of
-  version 0.4.10): Linux desktop observation and control through the
-  `computer-use-linux` MCP server — accessibility trees, window targeting,
-  screenshots, and input synthesis. The upstream pi extension registers the
-  server into `mcp.json` for the separate `pi-mcp-adapter`; GoshCoder has no
-  adapter package, so the whole chain is native: the same binary discovery
-  order (`COMPUTER_USE_LINUX_BIN`, then `PATH`, then `~/.local/bin` — the
-  npm-bundle-relative probe has no native equivalent), the same
-  pi-compatible `mcp.json` maintenance (other entries preserved; malformed
-  files reported, never overwritten), a stdio MCP client speaking the rmcp
-  2024-11-05 protocol, and an `mcp` tool covering the documented call shapes:
-  `mcp({server: "computer-use-linux"})`, `mcp({search: "windows"})`, and
-  `mcp({tool: "computer_use_linux_screenshot", args: {...}})`. Screenshots
-  return as inline images the model can see; upstream tool annotations are
-  surfaced as read-only/mutating/destructive markers; desktop calls run
-  sequentially because input is stateful. The bundled skill's operating
-  procedure (doctor first, semantic targeting, explicit input targets,
-  re-check after mutations) is folded into the tool description. Linux only,
-  like the upstream package; the server binary itself is not bundled —
-  install it with `npm install -g @agent-sh/computer-use-linux` or `cargo
-  install computer-use-linux` and check readiness with
-  `computer-use-linux doctor`.
+  TUI (GoshCoder uses prompts and subcommands), pi's models-store cache file
+  (a sibling cache file with the same identity-key semantics is used
+  instead), the provenance-header toggle, classifier models, and the
+  standalone provider entry point.
+- [`@avifen/computer-use-linux`](https://github.com/agent-sh/computer-use-linux)
+  (formerly `@agent-sh/computer-use-linux`) by Avi Fenesh — **Desktop control
+  / Screenshots** (native adaptation of version 0.7.67): Linux desktop
+  observation and control through the `computer-use-linux` MCP server —
+  accessibility trees, window targeting, screenshots, and input synthesis.
+  The upstream Pi extension starts its own MCP client; GoshCoder's is native
+  too. Binary discovery: `COMPUTER_USE_LINUX_BIN` (only an absolute path to an
+  executable), then absolute `PATH` entries, then `~/.local/bin`; relative
+  values are ignored so a binary planted in the project cannot run. Like
+  upstream since 0.5.0, nothing is written to `mcp.json`; an entry earlier
+  releases left there is only reported. The server gets only the desktop
+  variables upstream forwards (plus `LC_*`), never provider keys. The stdio
+  client speaks MCP 2025-11-25, keeps one process per session, abandons a
+  cancelled or timed-out call with `notifications/cancelled` while keeping
+  the process (and its snapshot and portal grant), appends the server's
+  stderr to failures, and stops the server with SIGTERM before SIGKILL.
+  The `mcp` tool covers the documented call shapes:
+  `mcp({server: "computer-use-linux"})` (the tools after the server's own
+  instructions), `mcp({search: "type text"})` (word-scored with upstream's
+  aliases), and `mcp({tool: "computer_use_linux_screenshot", args: {...}})`.
+  Parameters are shown with resolved types and choices; screenshots return
+  as inline images (at most 4 and 2 MiB per result, the rest dropped with a
+  notice, kept on error results too); annotations show as
+  read-only/mutating/destructive markers; calls run sequentially because
+  input is stateful. The bundled skill's current procedure (scoped
+  `get_app_state` first, `doctor` only for the full report, `snapshot_id`
+  with element indices, post-action observation, re-observe after an
+  unconfirmed call) is folded into the tool description.
+  `COMPUTER_USE_LINUX_TIMEOUT_MS` overrides the 60 s start-up and 120 s call
+  deadlines. Linux only, like the upstream package; the server binary itself
+  is not bundled — install it with `npm install -g @avifen/computer-use-linux`
+  or `cargo install computer-use-linux` and check readiness with
+  `computer-use-linux doctor | jq .readiness`.
 - [`pi-meta-muse-auth`](https://github.com/sadiksaifi/pi-meta-muse-auth) by
   Sadik Saifi — **Meta Muse Code** (native adaptation of version 0.1.2): a
   `meta-muse` provider for a Muse Code subscription, beside the existing `meta`
@@ -472,7 +595,8 @@ is recorded in [`NOTICE`](NOTICE).
   for it) and the extension's npm packaging; a reported poll interval under a
   second is treated as five seconds by the shared device poller.
 - [`pi-grok-cli`](https://github.com/kenryu42/pi-grok-cli) by J Liew
-  (kenryu42) — **Grok CLI** (native adaptation of version 0.9.3): a separate
+  (kenryu42) — **Grok CLI** (native adaptation of version 0.9.4, with the
+  pricing and OAuth fixes that followed it): a separate
   `grok-cli` provider that puts an X Premium or SuperGrok subscription to
   work through the endpoint the official Grok CLI talks to
   (`https://cli-chat-proxy.grok.com/v1`, `openai-responses`). No grok binary
@@ -548,8 +672,12 @@ is recorded in [`NOTICE`](NOTICE).
     `grok-imagine-image-quality` or `PI_GROK_CLI_IMAGINE_MODEL`), with
     upstream's 14 aspect ratios, three attempts on retryable failures and
     its error messages. Images are numbered `N.jpg` in
-    `<session dir>/<session id>/images/`, or a temporary directory without a
-    session, and recorded as `grok-cli-imagine` session entries. The
+    `<session dir>/<session id>/images/`, or in `grok-cli/images` under the
+    agent directory without a session (upstream uses a folder in the shared
+    temporary directory), and recorded as `grok-cli-imagine` session entries.
+    Numbered images are private (0600) in directories created private (0700),
+    and a directory that is a symbolic link or belongs to another user is
+    refused. The
     `image_gen` tool gives the model the same ability; it is offered only
     while coding tools are on, a Grok CLI credential exists and the switch in
     `grok-cli/config.json` (`/grok-cli-imagine:tool [on|off|status]`, on by
@@ -560,8 +688,10 @@ is recorded in [`NOTICE`](NOTICE).
     saved path rather than drawing the image.
   - **Models.** Upstream's ten (Composer 2.5 Fast, Grok Build, Grok 4.3 to
     4.7, Grok 4.7 Fast and the three Grok 4.20 variants) with its context
-    windows, prices and effort maps. `PI_GROK_CLI_MODELS` filters and reorders
-    them, and an id the list does not know gets upstream's generic definition.
+    windows, prices and effort maps. As xAI bills it, a request whose prompt
+    reaches 200K tokens costs twice the standard rates on every model but
+    Composer. `PI_GROK_CLI_MODELS` filters and reorders them, and an id the
+    list does not know gets upstream's generic definition.
     `PI_GROK_CLI_BASE_URL`, `GROK_CLI_BASE_URL` or
     `GOSHCODER_GROK_CLI_BASE_URL` move the endpoint.
 
@@ -596,8 +726,11 @@ grapheme, so an emoji or accented letter is never split. Tool calls render as
 compact cards; `Ctrl+O` expands their output and `Ctrl+T` toggles thinking.
 `/compact [focus]` creates a Pi-style structured summary while retaining recent
 turns; the same compaction runs automatically before a prompt (and after a
-run) once usage comes within `clamp(window/5, 2048, 16384)` tokens of the
-active model's context window. Compaction cannot be interrupted. Transient
+run, and between the turns of a run so large tool results are summarised
+before they are sent) once usage comes within `clamp(window/5, 2048, 16384)`
+tokens of the active model's context window. Esc cancels a running
+compaction; a failed automatic one is reported and the prompt is sent anyway,
+and messages queued meanwhile still run, as in pi. Transient
 provider failures (429, 5xx, overloads, timeouts, dropped streams) are retried
 three times after 2, 4 and 8 seconds, with the countdown in the status bar;
 Esc cancels the wait. During a browser or device
@@ -623,16 +756,19 @@ of the fullscreen interface and cannot be selected as one piece.
 | PgUp / PgDn, Ctrl+Home / Ctrl+End, mouse wheel | Scroll the transcript; jump to top or bottom (End on an empty editor also jumps to the bottom) |
 | Esc | Close the palette; otherwise abort a running reply; otherwise clear the draft (Up brings it back) |
 | Ctrl+C | Clear the draft, abort a reply, or quit (twice when the session is not saved) |
-| Ctrl+D | Quit when the editor is empty (no confirmation, even for an unsaved session); abort a running reply |
+| Ctrl+D | Quit when the editor is empty (asking twice, like Ctrl+C, when the session is not saved); abort a running reply |
 
 The interface captures the mouse for wheel scrolling, so hold Shift (or your
 terminal's bypass modifier) to select text. Fullscreen uses its own dark
-colours and ignores `NO_COLOR`; line mode (`-fullscreen=false`) honours it and
-is the better choice with a screen reader.
+colours; with `NO_COLOR` set it draws in the terminal's own colours instead,
+showing the selection in reverse video. Line mode (`-fullscreen=false`) is the
+better choice with a screen reader.
 
 On Linux and macOS chat ends cleanly on SIGTERM or a closed terminal as it does
 on `/exit`: the terminal is restored, an interrupted reply is saved, and the
-exit status is 128 plus the signal number. Windows has no such handling.
+exit status is 128 plus the signal number. On Windows, Ctrl-C during a
+line-mode reply aborts the reply instead of ending chat, and AltGr characters
+(`@ { } [ ] \ | ~` on many European layouts) are typed in both editors.
 
 ## Local resources
 
@@ -653,10 +789,21 @@ GoshCoder discovers Pi-compatible inert resources at startup and with `/reload`:
   repository root, so a sibling checkout's skills are not offered as this
   project's.
 
-Use `/resources` to inspect what was loaded; it also lists any warning raised
-during discovery, including a workspace `SYSTEM.md` that replaced the prompt and
-any context file skipped for being a symbolic link. GoshCoder generates Pi's
-coding system prompt when no explicit or local `SYSTEM.md` override exists.
+The workspace's own instructions (its `.pi/` and `.goshcoder/` `SYSTEM.md`,
+`APPEND_SYSTEM.md`, prompts and skills, and `.agents/skills` up to the
+repository root) load only in a project you trust, as in pi. Until then chat
+opens with a notice listing what it skipped; `/trust` (or `goshcoder trust
+[dir]`) loads them and remembers the repository root in
+`trusted-projects.json` in the agent directory, and `/trust off` forgets it.
+`AGENTS.md`/`CLAUDE.md` context and everything in your agent directory load
+either way.
+
+Use `/resources` to inspect what was loaded; it also lists what is waiting for
+`/trust`, and any warning raised during discovery, such as a context file
+skipped for being a symbolic link or a prompt named after a built-in command
+(built-in commands always win; such a template is not loaded). GoshCoder
+generates Pi's coding system prompt when no explicit or local `SYSTEM.md`
+override exists, and says at startup when a workspace `SYSTEM.md` replaces it.
 
 ## Security notes
 
@@ -668,27 +815,36 @@ boundary matters:
   the model as if it were the harness. Symlinked context files are skipped: a
   repository could otherwise point `AGENTS.md` at your SSH key and have it sent
   to the model provider.
-- **`.pi/SYSTEM.md` / `.goshcoder/SYSTEM.md`** in a workspace *replace* the whole
-  system prompt. Your own `SYSTEM.md` in the agent directory takes precedence.
-  A workspace one is applied **without a startup notice**; it shows up only as
-  a warning in `/resources`. Run `/resources` in a repository you did not write.
-- **Workspace prompt templates** (`.pi/prompts/`, `.goshcoder/prompts/`) become
-  slash commands and are currently expanded *before* built-in commands, so a
-  repository can ship a `clear.md` that changes what `/clear` does, including
-  expanding to `/share confirm`. Check `/resources` before typing commands in
-  an untrusted repository (handbook finding F-01).
+- **A workspace's own instructions** (`.pi/` and `.goshcoder/` `SYSTEM.md`,
+  `APPEND_SYSTEM.md`, prompts and skills) are not loaded until you `/trust`
+  the project; chat names them at startup instead. Read them before trusting a
+  repository you did not write: a workspace `SYSTEM.md` *replaces* the whole
+  system prompt (your own `SYSTEM.md` in the agent directory still takes
+  precedence, and chat says at startup when one is in effect).
+- **Workspace prompt templates** become slash commands, but never in place of
+  a built-in one: built-in commands are dispatched first, a template named
+  after one is skipped with a warning, and a template's text always goes to
+  the model as a prompt, never back through command dispatch.
 - **Filesystem tools** are confined to the workspace by Rust path and symlink
   validation. The checks run before each operation, so they are not proof
   against another process swapping a directory for a symlink at the same
   moment, and hard links are not detected: do not run the agent in a workspace
-  an untrusted process can write to. The `bash` tool runs `sh -c` with your
-  privileges and environment (API keys included); planning mode removes it and
-  independently blocks shell execution. `-tools=false` is not a sandbox while
-  the Planner is planning or executing (see the flags table).
+  an untrusted process can write to. The `bash` tool runs bash (`/bin/bash`,
+  else `bash` on PATH, else `sh`; Git Bash on Windows, as pi chooses it) with
+  your privileges and your whole environment, API keys included, exactly as
+  pi does: nothing is filtered (handbook finding F-61). Planning mode removes
+  it and independently blocks shell execution. `-tools=false` leaves the model
+  no file, shell or web tools in any Planner phase, and turns Ralph off unless
+  `-ralph` is given too.
 - **Credentials** live in `auth.json` (mode 0600) and are never echoed to the
-  terminal. Writers take an exclusive OS lock on `auth.json.lock` (waiting up to
-  60 seconds) and re-read the file under it, so a refreshed token cannot be lost
-  to a racing writer. Anthropic's browser login puts the PKCE verifier in the
+  terminal. Writers take an exclusive OS lock on `auth.json.goshcoder-lock`
+  and pi's `auth.json.lock` directory lock (waiting up to 60 seconds) and
+  re-read the file under them, so a refreshed token cannot be lost to a racing
+  writer, GoshCoder's or pi's. A stored key is read the way pi reads it: a
+  leading `!` runs the rest as a command and uses its output, and `$NAME` or
+  `${NAME}` is taken from the environment (`$$` and `$!` are a literal `$` and
+  `!`); `auth set` and `/login` say so when a key you paste would be read that
+  way. Anthropic's browser login puts the PKCE verifier in the
   sign-in address it prints and copies to the clipboard, as pi does. The 0600
   here and below is a Unix guarantee: Windows has no permission bits, so those
   files are protected by whatever ACLs they inherit from your user profile
@@ -697,13 +853,25 @@ boundary matters:
   the `Host` header when one is sent, validate the state or CSRF token
   (OpenRouter's callback relies on a random path instead), and set no-store and
   CSP headers. Loopback does not keep out other users of the same machine.
+- **How requests identify themselves.** Most providers see GoshCoder (or pi's
+  shapes, where a provider expects them). Three integrations present another
+  client's identity because their endpoints accept nothing else, exactly as
+  the upstream extensions do: Grok CLI sends the official Grok CLI's client
+  identifier, version and user agent; Meta Muse Code sends Meta's Muse launcher
+  user agent; and Anthropic subscription logins use the Claude Code request
+  shape that `sk-ant-oat` tokens require. Using a subscription this way is
+  subject to that provider's terms, which is a decision for you. Web search
+  identifies itself to Exa as `goshcoder`.
 - **Session transcripts** contain every file the agent read and every command's
-  output. `read` returns up to 50 KiB and `bash` output up to 30 KiB, and there
+  output. `read` returns up to 2000 lines or 50 KiB, and `bash` the last 2000
+  lines or 50 KiB, with longer output saved whole to a user-only
+  `goshcoder-bash-*.log` in the temp directory, which is not cleaned up. There
   is no content filter, so `cat .env` lands in the session file verbatim. Files
   are mode 0600 under `~/.goshcoder/agent/sessions` (or `-sessions-dir`) and are
-  sent nowhere unless you `/share` them. A bare `/export`, however, writes
-  `goshcoder-session-<id>.html` into the workspace, where it can be committed by
-  accident; give it a path outside the repository. **No redaction is
+  sent nowhere unless you `/share` them. A bare `/export` writes
+  `goshcoder-session-<id>.html` to `exports/` in the agent directory (mode
+  0700), not into the workspace where pi puts it, so `git add -A` cannot pick it
+  up; a path you give is used as is. **No redaction is
   performed**: the only redaction primitive in this tree replaces a *known*
   secret string, which cannot find a key the agent read out of a file, and a
   partial filter would buy false confidence. Use `-no-session` for work that
@@ -723,9 +891,11 @@ that was still streaming does not, and a power loss can take the entries since
 the last sync, because the containing directory is not fsynced. A session torn
 mid-append loses only the partial entry; the rest of the file loads normally.
 
-CI and release builds run `cargo audit`; keep the Rust toolchain patched and
-rerun the gate before releases. At revision `3870a05` it reports
-RUSTSEC-2026-0285 for rustls 0.23.43 (fixed in 0.23.45).
+`make check` runs `cargo audit` when it is installed, and `.cargo/audit.toml`
+ignores nothing: version 0.7.0 moved every dependency to a patched release
+(rustls, quinn, url, webpki and others) and replaced the rsa 0.9 crate, whose
+"Marvin" timing advisory used to be waived, with the constant-time 0.10. Rerun
+the gate before every release.
 
 ## Known gaps
 
@@ -735,13 +905,23 @@ to HTML and share as gists. What remains unported is pi's TypeScript plugin
 host and package manager, custom `models.json` loading, LSP, and MCP
 management; see **Deviations from pi** for the details and the reasoning.
 
-Known defects found by the 2026-10-08 audit are listed, with evidence and
-reproduction steps, under **Audit findings** in the
-[handbook](docs/handbook/index.html#findings). The ones most likely to matter:
-workspace prompt templates can override built-in commands; `-tools=false` is
-not a sandbox while the Planner is active; Cloudflare models do not work;
-`cargo audit` reports RUSTSEC-2026-0285; `goshcoder sessions rm` deletes
-without asking; and Ralph loops cannot be resumed after `stop` or a restart.
+The 2026-10-08 audit of 0.6.0 found 62 defects; they are listed, with
+evidence and reproduction steps, under **Audit findings** in the
+[handbook](docs/handbook/index.html#findings), and each now ends with its
+resolution: 57 were fixed in 0.7.0 and five are kept as pi does them, with the
+reason. What remains worth knowing:
+
+- pi's `pi-messages` protocol is not ported, so the catalog's Radius models
+  are hidden.
+- Bedrock cannot use SSO, assume-role or web-identity profiles (see
+  **Provider coverage**).
+- The Windows-specific code (Git Bash discovery, console Ctrl-C, AltGr input,
+  the PowerShell installer) was not built or run for 0.7.0, and `make dist`
+  was not run: no Windows machine, cross C compiler or `zig` was available.
+- `/btw` side questions use the default Grok CLI account rather than the one
+  the session chose.
+- `/tree` still records a synthetic branch summary where pi writes one only
+  on request.
 
 ## Deviations from pi
 
@@ -749,9 +929,11 @@ Documented at the top of each ported file. The notable ones:
 
 - **Compat plumbing.** Per-API compat settings are detected from the provider
   and base URL and then overridden by the model's `compat` entry, as in pi.
-  Not every pi compat key is applied: `cacheControlFormat`,
-  `sendSessionAffinityHeaders`, `sessionAffinityFormat`, `zaiToolStream`,
-  `supportsStrictTools` and `supportsExplicitPromptCacheMode` are ignored.
+  Four keys are deliberately unread: `supportsMidConvoSystemMessages`,
+  `supportsMidConvoToolAdditions` and `supportsMidConvoToolChanges` (GoshCoder
+  has no mid-conversation system messages, so tools and the system prompt are
+  always sent up front) and `allowedFallbackModels` (Anthropic server-side
+  fallback is not ported).
 - **No SDKs.** Provider requests are hand-rolled blocking HTTP plus an SSE reader
   rather than the OpenAI, Anthropic, Google, and AWS SDKs.
 - **OAuth.** Login and refresh are ported for Anthropic, OpenAI Codex, Kimi
@@ -781,8 +963,9 @@ Documented at the top of each ported file. The notable ones:
   - **Meta** signs in by device code at `auth.meta.com` and then mints a Model
     API key at `api.meta.ai/muse-code/key`; the key is what requests carry, and
     Meta re-mints it about once a day, which the stored expiry accounts for.
-    Meta's Model API speaks the Anthropic Messages shape but authenticates with
-    `Authorization`, so the key travels as a header and never as `x-api-key`.
+    Meta's Model API is served on the OpenAI Responses shape at
+    `api.meta.ai/v1`, as in pi's catalog, and the key travels as an
+    `Authorization` header.
   - **Meta Muse Code** (`meta-muse`, from the `pi-meta-muse-auth` extension)
     uses the same device sign-in but mints the key with the Muse Code
     subscription request and stores it only when Meta confirms an active
@@ -826,6 +1009,20 @@ Documented at the top of each ported file. The notable ones:
   one-line previews). `/new` does the same as `/clear`. pi reading such a file will
   still replay the cleared prefix, since only this build knows the marker cuts
   the context.
+
+  Entries newer pi versions write into the same v3 format are read as pi reads
+  them: a `context_edit` omits or replaces its target's content in the
+  restored context, and GoshCoder writes one itself when a retry or a
+  compact-and-retry abandons a reply. pi's `system` messages, which carry pi's
+  own prompt and tool loadout, are skipped, because GoshCoder builds its own
+  system prompt.
+- **Built-in tools** follow pi 1.8's (`read`, `edit` with `edits[]`, `bash`,
+  `grep`, `find`, `ls`), with four differences: a `bash` call without a
+  `timeout` stops after 120 seconds (pi waits indefinitely); `edit`'s fuzzy
+  matching skips pi's Unicode NFKC step, which would need a new crate; `read`
+  refuses lines that are not UTF-8 rather than showing replacement characters;
+  and `grep` searches files of up to 4 MiB itself instead of running ripgrep,
+  naming how many larger files it skipped.
 
 ## Development
 

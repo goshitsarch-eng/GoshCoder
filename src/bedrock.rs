@@ -54,6 +54,7 @@ pub const BEDROCK_DATA_RETENTION_DOCS_URL: &str =
     "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html";
 /// The Anthropic beta identifier needed for non-adaptive interleaved thinking.
 pub const ANTHROPIC_INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+pub const ANTHROPIC_THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// pi's stand-in text for reasoning a provider returned only in encrypted form.
 pub const REDACTED_THINKING_PLACEHOLDER: &str = "[Reasoning redacted]";
 /// The catalog's marker that ambient credentials exist. It is never a real
@@ -75,6 +76,11 @@ const BEDROCK_EXCEPTION_PREFIXES: [(&str, &str); 5] = [
 pub struct BedrockCompat {
     #[serde(rename = "supportsStrictMode", default)]
     pub supports_strict_mode: Option<bool>,
+    /// pi's `supportsReasoningReplay`: `false` leaves earlier replies'
+    /// reasoning out of the request. AWS documents Kimi K3 multi-turn
+    /// requests that send reasoning back as failing on Converse.
+    #[serde(rename = "supportsReasoningReplay", default)]
+    pub supports_reasoning_replay: Option<bool>,
 }
 
 /// Prompt-cache retention accepted by Bedrock cache points.
@@ -985,10 +991,223 @@ pub fn resolve_aws_credentials(
     if let Ok(credentials) = credentials_from_profile("default", environment) {
         return Ok(credentials);
     }
+    // ECS task roles and EKS Pod Identity: the AWS SDK default chain pi relies
+    // on reads these after the shared files.
+    if let Some(credentials) = container_credentials(environment)? {
+        return Ok(credentials);
+    }
     Err(BedrockError::Message(
-        "no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, configure a profile, or set AWS_BEARER_TOKEN_BEDROCK"
+        "no AWS credentials found. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, configure a profile with keys or credential_process, run with container credentials, or set AWS_BEARER_TOKEN_BEDROCK (SSO, assume-role and web-identity profiles are not supported)"
             .to_owned(),
     ))
+}
+
+/// Whether a named profile holds credentials GoshCoder can sign with: static
+/// keys or a `credential_process`, in the shared credentials or config file.
+/// SSO, assume-role (`role_arn`/`source_profile`) and web-identity profiles,
+/// which pi reaches through the AWS SDK's default chain, are not supported,
+/// so they do not count. Paths come from `lookup` alone (the catalog's
+/// environment), so an injected environment never reads the user's files.
+pub fn profile_has_supported_credentials(
+    profile: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let value = |name: &str| lookup(name).filter(|value| !value.is_empty());
+    let home = value("HOME")
+        .or_else(|| value("USERPROFILE"))
+        .map(PathBuf::from);
+    let credentials_path = value("AWS_SHARED_CREDENTIALS_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.as_ref()
+                .map(|home| home.join(".aws").join("credentials"))
+        });
+    let config_path = value("AWS_CONFIG_FILE")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".aws").join("config")));
+    let mut candidates = Vec::new();
+    if let Some(path) = credentials_path {
+        candidates.push((path, profile.to_owned()));
+    }
+    if let Some(path) = config_path {
+        candidates.push((path.clone(), profile.to_owned()));
+        candidates.push((path, format!("profile {profile}")));
+    }
+    candidates.into_iter().any(|(path, section)| {
+        read_aws_ini_section(&path, &section).is_ok_and(|values| {
+            let has = |key: &str| values.get(key).is_some_and(|value| !value.is_empty());
+            (has("aws_access_key_id") && has("aws_secret_access_key")) || has("credential_process")
+        })
+    })
+}
+
+/// The container-credential endpoint from the environment, if any: the
+/// relative URI against the ECS agent's link-local address, or a full URI.
+/// A full URI must be HTTPS or a loopback or the ECS/EKS link-local address,
+/// as the AWS SDKs require, so a credential token never leaves the host.
+fn container_credentials_endpoint(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<Url>, BedrockError> {
+    let relative = provider_env_value(environment, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+    if !relative.is_empty() {
+        return Url::parse(&format!("http://169.254.170.2{relative}"))
+            .map(Some)
+            .map_err(|_| {
+                BedrockError::Message("invalid AWS_CONTAINER_CREDENTIALS_RELATIVE_URI".to_owned())
+            });
+    }
+    let full = provider_env_value(environment, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    if full.is_empty() {
+        return Ok(None);
+    }
+    let url = Url::parse(&full).map_err(|_| {
+        BedrockError::Message("invalid AWS_CONTAINER_CREDENTIALS_FULL_URI".to_owned())
+    })?;
+    let allowed_host = match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(address)) => {
+            address.is_loopback()
+                || address == std::net::Ipv4Addr::new(169, 254, 170, 2)
+                || address == std::net::Ipv4Addr::new(169, 254, 170, 23)
+        }
+        Some(Host::Ipv6(address)) => {
+            address.is_loopback()
+                || address
+                    == "fd00:ec2::23"
+                        .parse::<std::net::Ipv6Addr>()
+                        .expect("literal")
+        }
+        None => false,
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && allowed_host) {
+        return Err(BedrockError::Message(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a loopback or ECS/EKS link-local host"
+                .to_owned(),
+        ));
+    }
+    Ok(Some(url))
+}
+
+/// ECS/EKS container credentials (`AWS_CONTAINER_CREDENTIALS_*`), fetched
+/// from the agent's endpoint with the optional authorization token. pi gets
+/// these through the AWS SDK's default credential chain.
+fn container_credentials(
+    environment: &BTreeMap<String, String>,
+) -> Result<Option<AwsCredentials>, BedrockError> {
+    let Some(endpoint) = container_credentials_endpoint(environment)? else {
+        return Ok(None);
+    };
+    let mut token = provider_env_value(environment, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
+    if token.is_empty() {
+        let path = provider_env_value(environment, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+        if !path.is_empty() {
+            token = fs::read_to_string(&path)
+                .map_err(|error| {
+                    BedrockError::Message(format!(
+                        "could not read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: {error}"
+                    ))
+                })?
+                .trim()
+                .to_owned();
+        }
+    }
+    // The agent is local, so no proxy and a short deadline, as in the SDKs.
+    let client = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| BedrockError::Message(format!("container credentials: {error}")))?;
+    let mut request = client.get(endpoint);
+    if !token.is_empty() {
+        request = request.header("Authorization", token);
+    }
+    let response = request
+        .send()
+        .map_err(|error| BedrockError::Message(format!("container credentials: {error}")))?;
+    if !response.status().is_success() {
+        return Err(BedrockError::Message(format!(
+            "container credentials endpoint answered HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let body: Value = response
+        .json()
+        .map_err(|error| BedrockError::Message(format!("container credentials: {error}")))?;
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    match (field("AccessKeyId"), field("SecretAccessKey")) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(Some(AwsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token: field("Token").unwrap_or_default(),
+            source: "container credentials".to_owned(),
+        })),
+        _ => Err(BedrockError::Message(
+            "container credentials response lacked AccessKeyId or SecretAccessKey".to_owned(),
+        )),
+    }
+}
+
+/// Runs a profile's `credential_process` and reads the AWS process
+/// credential JSON (`Version: 1`, `AccessKeyId`, `SecretAccessKey`, optional
+/// `SessionToken`). The command runs through the platform shell, as the AWS
+/// CLI and SDKs run it.
+fn process_credentials(command: &str, profile: &str) -> Result<AwsCredentials, BedrockError> {
+    let output = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", command])
+            .stdin(std::process::Stdio::null())
+            .output()
+    } else {
+        std::process::Command::new("sh")
+            .args(["-c", command])
+            .stdin(std::process::Stdio::null())
+            .output()
+    }
+    .map_err(|error| {
+        BedrockError::Message(format!(
+            "credential_process for AWS profile {profile:?} could not start: {error}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(BedrockError::Message(format!(
+            "credential_process for AWS profile {profile:?} failed with {}",
+            output.status
+        )));
+    }
+    let body: Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        BedrockError::Message(format!(
+            "credential_process for AWS profile {profile:?} printed no credential JSON"
+        ))
+    })?;
+    if body.get("Version").and_then(Value::as_u64) != Some(1) {
+        return Err(BedrockError::Message(format!(
+            "credential_process for AWS profile {profile:?} must print Version 1 credentials"
+        )));
+    }
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    match (field("AccessKeyId"), field("SecretAccessKey")) {
+        (Some(access_key_id), Some(secret_access_key)) => Ok(AwsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token: field("SessionToken").unwrap_or_default(),
+            source: format!("profile {profile} credential_process"),
+        }),
+        _ => Err(BedrockError::Message(format!(
+            "credential_process for AWS profile {profile:?} printed no AccessKeyId or SecretAccessKey"
+        ))),
+    }
 }
 
 fn credentials_from_profile(
@@ -1004,10 +1223,17 @@ fn credentials_from_profile(
         candidates.push((path, format!("profile {profile}")));
     }
 
+    let mut credential_process = None;
     for (path, section) in candidates {
         let Ok(values) = read_aws_ini_section(&path, &section) else {
             continue;
         };
+        if credential_process.is_none() {
+            credential_process = values
+                .get("credential_process")
+                .filter(|value| !value.is_empty())
+                .cloned();
+        }
         let Some(access_key_id) = values
             .get("aws_access_key_id")
             .filter(|value| !value.is_empty())
@@ -1028,6 +1254,11 @@ fn credentials_from_profile(
             session_token: values.get("aws_session_token").cloned().unwrap_or_default(),
             source: format!("profile {profile}"),
         });
+    }
+    // Static keys win over a credential_process in the same profile, as in
+    // the AWS SDKs' shared-file provider.
+    if let Some(command) = credential_process {
+        return process_credentials(&command, profile);
     }
     Err(BedrockError::Message(format!(
         "no credentials for AWS profile {profile:?}"
@@ -1424,6 +1655,7 @@ pub fn bedrock_supports_adaptive_thinking(model: &llm::Model) -> bool {
             "opus-5",
             "sonnet-4-6",
             "sonnet-5",
+            "haiku-5",
             "fable-5",
         ],
     )
@@ -1431,10 +1663,19 @@ pub fn bedrock_supports_adaptive_thinking(model: &llm::Model) -> bool {
 
 /// Returns whether `xhigh` is a native Bedrock effort level for a model.
 pub fn bedrock_supports_native_xhigh(model: &llm::Model) -> bool {
-    model_candidates_contain(
-        model,
-        &["opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "fable-5"],
-    )
+    model_candidates_contain(model, CLAUDE_BLOCK_BINDING_FAMILIES)
+}
+
+/// Claude families that take xhigh natively and accept
+/// `thinking.block_binding`; Opus 4.6 and Sonnet 4.6 reject the field with
+/// "Extra inputs are not permitted".
+const CLAUDE_BLOCK_BINDING_FAMILIES: &[&str] = &[
+    "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
+];
+
+/// pi's `supportsThinkingBlockBinding` (bedrock-converse-stream.ts).
+pub fn bedrock_supports_thinking_block_binding(model: &llm::Model) -> bool {
+    model_candidates_contain(model, CLAUDE_BLOCK_BINDING_FAMILIES)
 }
 
 /// Returns whether explicit prompt cache points are supported.
@@ -1445,7 +1686,7 @@ pub fn bedrock_supports_prompt_caching(
     if !model_candidates_contain(model, &["claude"]) {
         return provider_env_value(environment, "AWS_BEDROCK_FORCE_CACHE") == "1";
     }
-    model_candidates_contain(model, &["fable-5", "opus-5", "sonnet-5"])
+    model_candidates_contain(model, &["fable-5", "opus-5", "sonnet-5", "haiku-5"])
         || model_candidates_contain(model, &["-4-"])
         || model_candidates_contain(model, &["claude-3-7-sonnet"])
         || model_candidates_contain(model, &["claude-3-5-haiku"])
@@ -1477,7 +1718,20 @@ pub fn build_bedrock_params(
     options: &BedrockOptions,
 ) -> Result<Map<String, Value>, BedrockError> {
     let cache_retention = resolve_cache_retention(options);
-    let messages = convert_bedrock_messages(model, context, cache_retention, &options.environment)?;
+    let compat = options.compat.clone().unwrap_or_else(|| {
+        model
+            .compat
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default()
+    });
+    let messages = convert_bedrock_messages(
+        model,
+        context,
+        cache_retention,
+        &options.environment,
+        compat.supports_reasoning_replay != Some(false),
+    )?;
     let mut params = Map::new();
     params.insert("messages".to_owned(), Value::Array(messages));
 
@@ -1506,13 +1760,6 @@ pub fn build_bedrock_params(
         params.insert("inferenceConfig".to_owned(), Value::Object(inference));
     }
 
-    let compat = options.compat.clone().unwrap_or_else(|| {
-        model
-            .compat
-            .as_ref()
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default()
-    });
     let tool_config = convert_bedrock_tool_config(
         &context.tools,
         &options.tool_choice,
@@ -1583,6 +1830,7 @@ fn convert_bedrock_messages(
     context: &llm::Context,
     cache_retention: CacheRetention,
     environment: &BTreeMap<String, String>,
+    replay_reasoning: bool,
 ) -> Result<Vec<Value>, BedrockError> {
     let transformed = transform_bedrock_messages(&context.messages, model);
     let mut result = Vec::new();
@@ -1645,6 +1893,7 @@ fn convert_bedrock_messages(
                                 }
                             }));
                         }
+                        llm::ContentBlock::Thinking(_) if !replay_reasoning => {}
                         llm::ContentBlock::Thinking(thinking) => {
                             if thinking.redacted {
                                 // Encrypted reasoning is opaque: replay the stored
@@ -1692,14 +1941,31 @@ fn convert_bedrock_messages(
             }
             llm::Message::ToolResult(_) => {
                 let mut results = Vec::new();
+                // Claude rejects error tool results holding anything but
+                // text, so for Claude their images follow the turn's tool
+                // results (pi #10794); other models keep them in place.
+                let mut error_images = Vec::new();
+                let claude = is_anthropic_claude_bedrock_model(model);
                 while let llm::Message::ToolResult(next) = &transformed[index] {
+                    let split = claude
+                        .then(|| crate::providers::split_error_tool_result_images(next, true))
+                        .flatten();
+                    let content = split
+                        .as_ref()
+                        .map_or(next.content.as_slice(), |split| split.content.as_slice());
                     results.push(json!({
                         "toolResult": {
                             "toolUseId": next.tool_call_id,
-                            "content": bedrock_tool_result_content(&next.content)?,
+                            "content": bedrock_tool_result_content(content)?,
                             "status": if next.is_error { "error" } else { "success" },
                         }
                     }));
+                    if let Some(split) = split {
+                        error_images.push(json!({"text": split.caption}));
+                        for image in &split.images {
+                            error_images.push(bedrock_image_block(&image.mime_type, &image.data)?);
+                        }
+                    }
                     index += 1;
                     if index == transformed.len()
                         || !matches!(&transformed[index], llm::Message::ToolResult(_))
@@ -1707,6 +1973,7 @@ fn convert_bedrock_messages(
                         break;
                     }
                 }
+                results.extend(error_images);
                 result.push(json!({"role": "user", "content": results}));
                 continue;
             }
@@ -1762,20 +2029,17 @@ pub fn transform_bedrock_messages(
                     .into_iter()
                     .filter_map(|block| match block {
                         llm::ContentBlock::Thinking(thinking) => {
-                            if thinking.redacted {
-                                return same_model.then_some(llm::ContentBlock::Thinking(thinking));
-                            }
-                            if same_model && !thinking.thinking_signature.is_empty() {
-                                return Some(llm::ContentBlock::Thinking(thinking));
-                            }
-                            if thinking.thinking.trim().is_empty() {
+                            // Another model's thinking is dropped, not sent
+                            // as text the new model would read as its own
+                            // reply (pi #10995).
+                            if !same_model {
                                 return None;
                             }
-                            if same_model {
-                                Some(llm::ContentBlock::Thinking(thinking))
-                            } else {
-                                Some(llm::ContentBlock::text(thinking.thinking))
+                            if thinking.redacted || !thinking.thinking_signature.is_empty() {
+                                return Some(llm::ContentBlock::Thinking(thinking));
                             }
+                            (!thinking.thinking.trim().is_empty())
+                                .then_some(llm::ContentBlock::Thinking(thinking))
                         }
                         llm::ContentBlock::ToolCall(mut tool_call) => {
                             if !same_model {
@@ -2103,12 +2367,54 @@ fn bedrock_additional_model_request_fields(
     model: &llm::Model,
     options: &BedrockOptions,
 ) -> Option<Map<String, Value>> {
+    if !model.reasoning {
+        return None;
+    }
     let reasoning = options
         .reasoning
         .as_deref()
-        .filter(|reasoning| !reasoning.is_empty())?;
-    if !model.reasoning || !is_anthropic_claude_bedrock_model(model) {
-        return None;
+        .filter(|reasoning| !reasoning.is_empty() && *reasoning != llm::THINKING_OFF);
+    let claude = is_anthropic_claude_bedrock_model(model);
+    let gpt = model_candidates_contain(model, &["gpt-"]);
+    if !claude && !gpt {
+        // Other families (Kimi K3, GLM 5.3) take a flat `reasoning_effort`.
+        // Converse forwards it unvalidated, so only values the model's
+        // `thinkingLevelMap` lists are sent, off included: without one Kimi
+        // K3.1 reasons at max. Nova and Grok have no map and send nothing.
+        let level = reasoning.unwrap_or(llm::THINKING_OFF);
+        let Some(Some(effort)) = model.thinking_level_map.get(level) else {
+            return None;
+        };
+        return Some(Map::from_iter([(
+            "reasoning_effort".to_owned(),
+            Value::String(effort.clone()),
+        )]));
+    }
+    let reasoning = reasoning?;
+    if gpt && !claude {
+        // OpenAI on Bedrock: gpt-oss takes a flat `reasoning_effort` of
+        // low/medium/high; the GPT-5/6 models a nested effort that rejects
+        // `minimal`.
+        if model_candidates_contain(model, &["gpt-oss"]) {
+            let effort = match reasoning {
+                llm::THINKING_MEDIUM => "medium",
+                llm::THINKING_MINIMAL | llm::THINKING_LOW => "low",
+                _ => "high",
+            };
+            return Some(Map::from_iter([(
+                "reasoning_effort".to_owned(),
+                Value::String(effort.to_owned()),
+            )]));
+        }
+        let effort = match model.thinking_level_map.get(reasoning) {
+            Some(Some(mapped)) => mapped.clone(),
+            _ if reasoning == llm::THINKING_MINIMAL => "low".to_owned(),
+            _ => reasoning.to_owned(),
+        };
+        return Some(Map::from_iter([(
+            "reasoning".to_owned(),
+            json!({"effort": effort}),
+        )]));
     }
 
     let mut display = options
@@ -2117,22 +2423,40 @@ fn bedrock_additional_model_request_fields(
         .filter(|display| !display.is_empty())
         .unwrap_or("summarized")
         .to_owned();
-    if is_govcloud_bedrock_target(model, options) {
+    let govcloud = is_govcloud_bedrock_target(model, options);
+    if govcloud {
         display.clear();
     }
 
     let mut result = Map::new();
     if bedrock_supports_adaptive_thinking(model) {
+        // Replayed signed thinking is bound to the system prompt and tools it
+        // was produced with; without block binding Bedrock answers every
+        // replay after either changes with 400 "Invalid `signature`".
+        // GovCloud rejects the field, as it rejects `display`.
+        let block_binding = !govcloud && bedrock_supports_thinking_block_binding(model);
         let mut thinking =
             Map::from_iter([("type".to_owned(), Value::String("adaptive".to_owned()))]);
         if !display.is_empty() {
             thinking.insert("display".to_owned(), Value::String(display));
+        }
+        if block_binding {
+            thinking.insert(
+                "block_binding".to_owned(),
+                json!({"prefix_mismatch_behavior": "drop_block"}),
+            );
         }
         result.insert("thinking".to_owned(), Value::Object(thinking));
         result.insert(
             "output_config".to_owned(),
             json!({"effort": map_bedrock_thinking_level_to_effort(model, reasoning)}),
         );
+        if block_binding {
+            result.insert(
+                "anthropic_beta".to_owned(),
+                json!([ANTHROPIC_THINKING_BINDING_CONTROLS_BETA]),
+            );
+        }
         return Some(result);
     }
 
@@ -3692,6 +4016,7 @@ mod tests {
         options.tool_choice = BedrockToolChoice::Any;
         options.compat = Some(BedrockCompat {
             supports_strict_mode: Some(true),
+            ..BedrockCompat::default()
         });
         options.reasoning = Some(llm::THINKING_MEDIUM.to_owned());
         options.request_metadata = BTreeMap::from([("cost-center".to_owned(), "test".to_owned())]);
@@ -3817,10 +4142,11 @@ mod tests {
             params["additionalModelRequestFields"]["output_config"]["effort"],
             "xhigh"
         );
-        assert!(
-            params["additionalModelRequestFields"]
-                .get("anthropic_beta")
-                .is_none()
+        // Opus 4.7 binds replayed thinking to its prefix (pi f76c1db66); the
+        // interleaved-thinking beta is still not sent for adaptive thinking.
+        assert_eq!(
+            params["additionalModelRequestFields"]["anthropic_beta"],
+            json!([ANTHROPIC_THINKING_BINDING_CONTROLS_BETA])
         );
 
         let mut budget = test_model("");
@@ -4152,11 +4478,9 @@ mod tests {
         }
         match &transformed[1] {
             llm::Message::Assistant(assistant) => {
-                assert_eq!(
-                    assistant.content[0].plain_text(),
-                    Some("cross-model thought")
-                );
-                match &assistant.content[1] {
+                // Another model's thinking is dropped, not replayed as text.
+                assert_eq!(assistant.content.len(), 1, "{:?}", assistant.content);
+                match &assistant.content[0] {
                     llm::ContentBlock::ToolCall(tool_call) => {
                         assert_eq!(tool_call.id, "call_with_spaces_");
                         assert!(tool_call.thought_signature.is_empty());
@@ -4932,5 +5256,323 @@ mod tests {
         // as "no configured profile". Remove the empty parent immediately.
         fs::remove_dir_all(directory).expect("remove isolated directory");
         environment
+    }
+
+    // ---- pi-ai 1.8.0 port ----
+
+    fn reasoning_model(id: &str) -> llm::Model {
+        llm::Model {
+            id: id.to_owned(),
+            name: String::new(),
+            reasoning: true,
+            ..test_model("https://bedrock-runtime.us-east-1.amazonaws.com")
+        }
+    }
+
+    fn user_context() -> llm::Context {
+        llm::Context {
+            messages: vec![llm::Message::User(llm::UserMessage::text("hi", 1))],
+            ..llm::Context::default()
+        }
+    }
+
+    fn params_with(
+        model: &llm::Model,
+        context: &llm::Context,
+        reasoning: Option<&str>,
+    ) -> Map<String, Value> {
+        let mut options = test_options();
+        options.reasoning = reasoning.map(str::to_owned);
+        build_bedrock_params(model, context, &options).expect("params")
+    }
+
+    #[test]
+    fn claude_five_and_haiku_five_bind_thinking_blocks_outside_govcloud() {
+        let sonnet = reasoning_model("us.anthropic.claude-sonnet-5");
+        let fields = &params_with(&sonnet, &user_context(), Some(llm::THINKING_HIGH))["additionalModelRequestFields"];
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert_eq!(
+            fields["thinking"]["block_binding"],
+            json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+        assert_eq!(
+            fields["anthropic_beta"],
+            json!([ANTHROPIC_THINKING_BINDING_CONTROLS_BETA])
+        );
+
+        // Opus 4.6 rejects the field.
+        let opus = reasoning_model("global.anthropic.claude-opus-4-6-v1");
+        let fields = &params_with(&opus, &user_context(), Some(llm::THINKING_HIGH))["additionalModelRequestFields"];
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert!(fields["thinking"].get("block_binding").is_none());
+        assert!(fields.get("anthropic_beta").is_none());
+        // GovCloud rejects it as it rejects `display`.
+        let gov = reasoning_model("us-gov.anthropic.claude-sonnet-5");
+        let fields = &params_with(&gov, &user_context(), Some(llm::THINKING_HIGH))["additionalModelRequestFields"];
+        assert!(fields["thinking"].get("block_binding").is_none());
+
+        let haiku = reasoning_model("us.anthropic.claude-haiku-5-5");
+        let params = params_with(&haiku, &user_context(), Some(llm::THINKING_XHIGH));
+        let fields = &params["additionalModelRequestFields"];
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert_eq!(fields["output_config"]["effort"], "xhigh");
+        assert!(
+            params["messages"][0]["content"]
+                .as_array()
+                .expect("content")
+                .iter()
+                .any(|block| block.get("cachePoint").is_some())
+        );
+    }
+
+    #[test]
+    fn other_families_send_the_mapped_reasoning_effort() {
+        let mut kimi = reasoning_model("moonshotai.kimi-k3.1");
+        kimi.thinking_level_map = BTreeMap::from([
+            (llm::THINKING_OFF.to_owned(), Some("none".to_owned())),
+            (llm::THINKING_MINIMAL.to_owned(), None),
+            (llm::THINKING_HIGH.to_owned(), Some("high".to_owned())),
+        ]);
+        let off = params_with(&kimi, &user_context(), None);
+        assert_eq!(
+            off["additionalModelRequestFields"],
+            json!({"reasoning_effort": "none"})
+        );
+        let high = params_with(&kimi, &user_context(), Some(llm::THINKING_HIGH));
+        assert_eq!(
+            high["additionalModelRequestFields"],
+            json!({"reasoning_effort": "high"})
+        );
+        // An unmapped level sends nothing: Converse forwards it unvalidated.
+        let minimal = params_with(&kimi, &user_context(), Some(llm::THINKING_MINIMAL));
+        assert!(minimal.get("additionalModelRequestFields").is_none());
+        // A model without a map (Nova, Grok) sends nothing at all.
+        let nova = reasoning_model("amazon.nova-2-lite-v1:0");
+        assert!(
+            params_with(&nova, &user_context(), None)
+                .get("additionalModelRequestFields")
+                .is_none()
+        );
+
+        let oss = reasoning_model("openai.gpt-oss-120b-1:0");
+        let params = params_with(&oss, &user_context(), Some(llm::THINKING_XHIGH));
+        assert_eq!(
+            params["additionalModelRequestFields"],
+            json!({"reasoning_effort": "high"})
+        );
+        let gpt = reasoning_model("openai.gpt-6-sol");
+        let params = params_with(&gpt, &user_context(), Some(llm::THINKING_MINIMAL));
+        assert_eq!(
+            params["additionalModelRequestFields"],
+            json!({"reasoning": {"effort": "low"}})
+        );
+        assert!(
+            params_with(&gpt, &user_context(), None)
+                .get("additionalModelRequestFields")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_opt_out_and_claude_error_images() {
+        let mut kimi = reasoning_model("moonshotai.kimi-k3");
+        kimi.compat = Some(json!({"supportsReasoningReplay": false}));
+        let earlier = llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            api: kimi.api.clone(),
+            provider: kimi.provider.clone(),
+            model: kimi.id.clone(),
+            stop_reason: "stop".to_owned(),
+            content: vec![
+                llm::ContentBlock::Thinking(llm::ThinkingContent {
+                    thinking: "plan".to_owned(),
+                    ..llm::ThinkingContent::default()
+                }),
+                llm::ContentBlock::text("answer"),
+            ],
+            timestamp: 2,
+            ..llm::AssistantMessage::default()
+        }));
+        let mut context = user_context();
+        context.messages.push(earlier);
+        context
+            .messages
+            .push(llm::Message::User(llm::UserMessage::text("again", 3)));
+        let params = params_with(&kimi, &context, None);
+        assert!(
+            !Value::Object(params.clone())
+                .to_string()
+                .contains("reasoningContent")
+        );
+        kimi.compat = None;
+        let params = params_with(&kimi, &context, None);
+        assert!(
+            Value::Object(params)
+                .to_string()
+                .contains("reasoningContent")
+        );
+
+        let mut claude = reasoning_model("us.anthropic.claude-sonnet-5");
+        claude.input = vec!["text".to_owned(), "image".to_owned()];
+        let mut context = user_context();
+        context
+            .messages
+            .push(llm::Message::Assistant(Box::new(llm::AssistantMessage {
+                api: claude.api.clone(),
+                provider: claude.provider.clone(),
+                model: claude.id.clone(),
+                stop_reason: "toolUse".to_owned(),
+                content: vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "tool_1".to_owned(),
+                    name: "screenshot".to_owned(),
+                    ..llm::ToolCall::default()
+                })],
+                timestamp: 2,
+                ..llm::AssistantMessage::default()
+            })));
+        context
+            .messages
+            .push(llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
+                tool_call_id: "tool_1".to_owned(),
+                tool_name: "screenshot".to_owned(),
+                content: vec![llm::ContentBlock::Image(llm::ImageContent {
+                    data: "aW1n".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                })],
+                is_error: true,
+                timestamp: 3,
+                ..llm::ToolResultMessage::default()
+            })));
+        let params = params_with(&claude, &context, None);
+        let turn = &params["messages"][2]["content"];
+        assert_eq!(
+            turn[0]["toolResult"]["content"],
+            json!([{"text": "(image attached after the tool results)"}])
+        );
+        assert_eq!(
+            turn[1]["text"],
+            "Images from the error result of tool call tool_1 (screenshot):"
+        );
+        assert!(turn[2].get("image").is_some());
+    }
+
+    fn container_server(
+        body: &'static str,
+    ) -> (String, std::sync::mpsc::Receiver<String>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).expect("read");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            sender
+                .send(String::from_utf8_lossy(&request).into_owned())
+                .expect("send request");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write");
+        });
+        (format!("http://{address}"), receiver, handle)
+    }
+
+    #[test]
+    fn container_credentials_are_fetched_with_the_authorization_token() {
+        let (base, requests, server) = container_server(
+            r#"{"AccessKeyId":"ASIACONTAINER","SecretAccessKey":"container-secret","Token":"container-token","Expiration":"2099-01-01T00:00:00Z"}"#,
+        );
+        let mut environment = isolated_environment();
+        environment.insert(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_owned(),
+            format!("{base}/v2/credentials"),
+        );
+        environment.insert(
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN".to_owned(),
+            "agent-token".to_owned(),
+        );
+        // The container source itself, not the whole chain: the chain reads
+        // the process environment under the injected one (an auth.json
+        // credential's variables overlay it), so ambient `AWS_*` keys, which
+        // `make test-hermetic` sets on purpose, would win and the server
+        // would wait forever for a request that never comes.
+        let credentials = container_credentials(&environment)
+            .expect("container credentials")
+            .expect("a container source is configured");
+        server.join().expect("server");
+        assert_eq!(credentials.access_key_id, "ASIACONTAINER");
+        assert_eq!(credentials.session_token, "container-token");
+        let request = requests.recv().expect("request").to_ascii_lowercase();
+        assert!(request.starts_with("get /v2/credentials "), "{request}");
+        assert!(request.contains("authorization: agent-token"), "{request}");
+
+        // A full URI to another host over plain HTTP is refused before any request.
+        let mut remote = isolated_environment();
+        remote.insert(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_owned(),
+            "http://credentials.example.test/creds".to_owned(),
+        );
+        let Err(error) = container_credentials(&remote) else {
+            panic!("a plain-HTTP remote credential URI must be refused");
+        };
+        assert!(error.to_string().contains("HTTPS"), "{error}");
+        // Without any source, the error names what is supported. Only
+        // checkable when the process itself carries no AWS keys.
+        let isolated = isolated_environment();
+        if provider_env_value(&isolated, "AWS_ACCESS_KEY_ID").is_empty() {
+            let Err(error) = resolve_aws_credentials(None, &isolated) else {
+                panic!("no credential source");
+            };
+            assert!(error.to_string().contains("credential_process"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_process_profiles_are_supported_and_detected() {
+        let directory = temporary_directory("bedrock-credential-process");
+        let config = directory.join("config");
+        fs::write(
+            &config,
+            concat!(
+                "[profile proc]\n",
+                "credential_process = printf '{\"Version\":1,\"AccessKeyId\":\"AKIDPROC\",\"SecretAccessKey\":\"proc-secret\",\"SessionToken\":\"proc-token\"}'\n",
+                "[profile sso]\n",
+                "sso_session = corp\n",
+                "sso_account_id = 123456789012\n",
+                "[profile keys]\n",
+                "aws_access_key_id = AKIDKEYS\n",
+                "aws_secret_access_key = keys-secret\n",
+            ),
+        )
+        .expect("write config");
+        let environment = BTreeMap::from([
+            (
+                "AWS_SHARED_CREDENTIALS_FILE".to_owned(),
+                directory.join("missing").display().to_string(),
+            ),
+            ("AWS_CONFIG_FILE".to_owned(), config.display().to_string()),
+        ]);
+        let credentials =
+            resolve_aws_credentials(Some("proc"), &environment).expect("process credentials");
+        assert_eq!(credentials.access_key_id, "AKIDPROC");
+        assert_eq!(credentials.session_token, "proc-token");
+
+        let lookup = |name: &str| environment.get(name).cloned();
+        assert!(profile_has_supported_credentials("proc", &lookup));
+        assert!(profile_has_supported_credentials("keys", &lookup));
+        assert!(!profile_has_supported_credentials("sso", &lookup));
+        assert!(!profile_has_supported_credentials("missing", &lookup));
+        // No paths in the lookup means no files are read at all.
+        assert!(!profile_has_supported_credentials("keys", &|_| None));
+        fs::remove_dir_all(directory).expect("remove temporary directory");
     }
 }

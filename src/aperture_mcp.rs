@@ -3,9 +3,13 @@
 //! The Aperture configuration module deliberately only models connector
 //! metadata. This module owns the live `/v1/mcp` JSON-RPC session used to
 //! discover and invoke connector tools. It mirrors the Go implementation's
-//! protocol version, deadlines, bounded response handling, SSE compatibility,
-//! and best-effort `notifications/initialized` behavior without requiring a
-//! runtime integration point.
+//! deadlines, bounded response handling, SSE compatibility, and best-effort
+//! `notifications/initialized` behavior without requiring a runtime
+//! integration point. Upstream replaced its own client with pi's built-in MCP
+//! support in 0.17.0; GoshCoder keeps this client and adopts that runtime's
+//! recovery rules instead: an expired session is re-established, read-only
+//! requests survive one transient failure, and newer protocol revisions and
+//! stateless servers are accepted.
 //!
 //! `reqwest::blocking` cannot interrupt a socket read from another thread.
 //! Cancellation is therefore checked before dispatch, after headers arrive,
@@ -13,18 +17,16 @@
 //! remains the hard upper bound while a read is blocked in the transport.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error as StdError,
     fmt,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
-    path::PathBuf,
-    process,
+    io::{self, Read},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use reqwest::{
@@ -37,8 +39,22 @@ use url::Url;
 
 use crate::agent;
 
-/// The Streamable HTTP MCP protocol version supported by Aperture.
+/// The Streamable HTTP MCP protocol version requested from Aperture, the one
+/// its `/v1/mcp` handshake is known to accept.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Protocol versions accepted in the `initialize` reply. The gateway may
+/// negotiate a newer revision than requested; these are the revisions pi's
+/// own MCP client accepts (`packages/mcp/src/protocol/types.ts`), and this
+/// client's request/reply handling is compatible with each of them.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    MCP_PROTOCOL_VERSION,
+];
+/// Pause before the single retry of a read-only request after a transient
+/// failure; pi's MCP runtime uses the same first delay.
+pub const MCP_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Maximum time allotted to the `initialize` request.
 pub const MCP_INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum time allotted to ordinary MCP requests.
@@ -49,8 +65,13 @@ pub const MCP_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_RESPONSE_BYTES: usize = 16 << 20;
 /// Maximum encoded JSON-RPC request size accepted from an agent tool call.
 pub const MAX_REQUEST_BYTES: usize = 8 << 20;
-/// Maximum connector output included directly in an agent tool result.
+/// Maximum connector output included directly in an agent tool result, and
+/// the largest page `aperture_connector_output` returns.
 pub const MAX_CONNECTOR_OUTPUT_BYTES: usize = 50 << 10;
+/// Total bytes of oversized connector results kept for paging per session.
+pub const MAX_RETAINED_OUTPUT_BYTES: usize = 8 << 20;
+/// Number of oversized connector results kept for paging per session.
+pub const MAX_RETAINED_OUTPUTS: usize = 8;
 /// Maximum accepted connector tool-name size. Together with the
 /// `[A-Za-z0-9_-]` charset this is the grammar every provider accepts; a
 /// longer or stranger name would be rejected on each later model request.
@@ -67,9 +88,6 @@ const CLIENT_NAME: &str = "goshcoder-aperture";
 const CLIENT_VERSION: &str = "1";
 const MAX_JSON_DIAGNOSTIC_BYTES: usize = 4 << 10;
 const MAX_INVALID_JSON_PREVIEW_BYTES: usize = 200;
-const MAX_OVERFLOW_FILE_ATTEMPTS: u64 = 32;
-
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The state-only gateway tool representation shared with `crate::aperture`.
 ///
@@ -145,6 +163,8 @@ pub struct McpTimeouts {
     pub initialization: Duration,
     pub call: Duration,
     pub initialized_notification: Duration,
+    /// Pause before retrying a read-only request after a transient failure.
+    pub transient_retry_delay: Duration,
 }
 
 impl Default for McpTimeouts {
@@ -153,6 +173,7 @@ impl Default for McpTimeouts {
             initialization: MCP_INITIALIZATION_TIMEOUT,
             call: MCP_CALL_TIMEOUT,
             initialized_notification: MCP_NOTIFICATION_TIMEOUT,
+            transient_retry_delay: MCP_TRANSIENT_RETRY_DELAY,
         }
     }
 }
@@ -323,6 +344,23 @@ impl McpClient {
         &self,
         cancellation: &C,
     ) -> Result<McpSession> {
+        let state = self.open_session(cancellation)?;
+        Ok(McpSession {
+            client: self.clone(),
+            state: Arc::new(RwLock::new(state)),
+            // The initialize request used id 1. The Go client stores 1 and
+            // uses atomic Add for later calls, so the first normal call is 2.
+            next_id: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    /// Runs the `initialize` handshake and returns the negotiated state.
+    ///
+    /// A server that issues no `Mcp-Session-Id` runs stateless and is used
+    /// without one, and any protocol revision in
+    /// [`SUPPORTED_PROTOCOL_VERSIONS`] is accepted, as pi's own MCP client
+    /// does; a gateway upgrade then does not take every connector down.
+    fn open_session<C: Cancellation + ?Sized>(&self, cancellation: &C) -> Result<SessionState> {
         self.timeouts.validate()?;
         ensure_not_cancelled(cancellation)?;
 
@@ -344,39 +382,37 @@ impl McpClient {
             self.timeouts.initialization,
         )?;
 
-        let session_id = reply.session_id.ok_or_else(|| {
-            McpError::Protocol("MCP initialize response missing Mcp-Session-Id header".to_owned())
-        })?;
-        validate_session_id(&session_id)?;
-
-        let protocol_version = reply.result.get("protocolVersion").and_then(Value::as_str);
-        if protocol_version != Some(MCP_PROTOCOL_VERSION) {
-            return Err(McpError::Protocol(format!(
-                "MCP initialize returned unexpected result: {}",
-                json_diagnostic(&reply.result)
-            )));
+        if let Some(session_id) = &reply.session_id {
+            validate_session_id(session_id)?;
         }
-
-        let session = McpSession {
-            client: self.clone(),
-            session_id,
-            // The initialize request used id 1. The Go client stores 1 and
-            // uses atomic Add for later calls, so the first normal call is 2.
-            next_id: Arc::new(AtomicU64::new(1)),
+        let protocol_version = reply
+            .result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
+            .ok_or_else(|| {
+                McpError::Protocol(format!(
+                    "MCP initialize returned unexpected result: {}",
+                    json_diagnostic(&reply.result)
+                ))
+            })?;
+        let state = SessionState {
+            id: reply.session_id,
+            protocol_version: protocol_version.to_owned(),
         };
 
         // The notification is intentionally fire-and-forget: a gateway that
         // accepts initialization remains usable if it declines or times out
         // while receiving this optional notification.
-        session.send_initialized_notification(cancellation);
-        Ok(session)
+        self.send_initialized_notification(cancellation, &state);
+        Ok(state)
     }
 
     fn post_json_rpc<C: Cancellation + ?Sized>(
         &self,
         cancellation: &C,
         body: JsonRpcRequest,
-        session_id: Option<&str>,
+        session: Option<&SessionState>,
         timeout: Duration,
     ) -> Result<JsonRpcReply> {
         ensure_not_cancelled(cancellation)?;
@@ -402,8 +438,8 @@ impl McpClient {
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
             .body(encoded);
-        if let Some(session_id) = session_id {
-            request = request.header("Mcp-Session-Id", session_id);
+        if let Some(session) = session {
+            request = session.apply_headers(request);
         }
 
         let mut response = match request.send() {
@@ -434,16 +470,74 @@ impl McpClient {
             session_id: response_session_id,
         })
     }
+
+    fn send_initialized_notification<C: Cancellation + ?Sized>(
+        &self,
+        cancellation: &C,
+        session: &SessionState,
+    ) {
+        if cancellation.is_cancelled() {
+            return;
+        }
+        let body = JsonRpcRequest::notification("notifications/initialized");
+        let encoded = match serde_json::to_vec(&body) {
+            Ok(encoded) if encoded.len() <= MAX_REQUEST_BYTES => encoded,
+            _ => return,
+        };
+        let request = self
+            .client
+            .post(self.endpoint.clone())
+            .timeout(self.timeouts.initialized_notification)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .body(encoded);
+        let Ok(mut response) = session.apply_headers(request).send() else {
+            return;
+        };
+
+        // Match the Go client's bounded drain and intentionally ignore every
+        // HTTP/read error from this best-effort notification.
+        let mut limited = (&mut response).take(1 << 20);
+        let mut buffer = [0_u8; 8 << 10];
+        while limited.read(&mut buffer).is_ok_and(|read| read > 0) {}
+    }
+}
+
+/// What the `initialize` handshake negotiated. It is replaced as a whole
+/// when an expired session is re-established.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SessionState {
+    /// `None` for a stateless server, which issues no session id.
+    id: Option<String>,
+    protocol_version: String,
+}
+
+impl SessionState {
+    /// Every request after `initialize` names the session and, as the
+    /// Streamable HTTP transport requires from revision 2025-06-18 on, the
+    /// negotiated protocol version.
+    fn apply_headers(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        let request = request.header("MCP-Protocol-Version", &self.protocol_version);
+        match &self.id {
+            Some(id) => request.header("Mcp-Session-Id", id),
+            None => request,
+        }
+    }
 }
 
 /// An initialized, cloneable Aperture MCP session.
 ///
-/// Clones share the monotonically increasing JSON-RPC request-id counter but
-/// may issue independent blocking HTTP requests concurrently.
+/// Clones share the session state and the monotonically increasing JSON-RPC
+/// request-id counter, so a session re-established by one clone after the
+/// gateway restarted is the session every other clone uses next. They may
+/// issue independent blocking HTTP requests concurrently.
 #[derive(Clone)]
 pub struct McpSession {
     client: McpClient,
-    session_id: String,
+    state: Arc<RwLock<SessionState>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -452,7 +546,7 @@ impl fmt::Debug for McpSession {
         formatter
             .debug_struct("McpSession")
             .field("endpoint", self.client.endpoint())
-            .field("session_id_present", &!self.session_id.is_empty())
+            .field("session_id_present", &self.current_state().id.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -469,7 +563,10 @@ impl McpSession {
     pub(crate) fn from_parts_for_tests(base_url: &str) -> Self {
         Self {
             client: McpClient::new(base_url).expect("valid test endpoint"),
-            session_id: "test-session".to_owned(),
+            state: Arc::new(RwLock::new(SessionState {
+                id: Some("test-session".to_owned()),
+                protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
+            })),
             next_id: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -497,9 +594,15 @@ impl McpSession {
         self.client.endpoint()
     }
 
-    /// Returns the opaque session ID issued during initialization.
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    /// Returns the opaque session ID the gateway issued, or `None` for a
+    /// stateless server.
+    pub fn session_id(&self) -> Option<String> {
+        self.current_state().id
+    }
+
+    /// Returns the negotiated protocol revision.
+    pub fn protocol_version(&self) -> String {
+        self.current_state().protocol_version
     }
 
     /// Lists connector tools without caller-provided cancellation.
@@ -517,7 +620,7 @@ impl McpSession {
         &self,
         cancellation: &C,
     ) -> Result<Vec<GatewayTool>> {
-        let result = self.call_with(cancellation, "tools/list", None)?;
+        let result = self.call_with(cancellation, "tools/list", None, true)?;
         let decoded: ToolsListResponse = serde_json::from_value(result)
             .map_err(|error| McpError::Protocol(format!("decode MCP tools/list: {error}")))?;
         Ok(decoded
@@ -545,6 +648,7 @@ impl McpSession {
             cancellation,
             "tools/call",
             Some(json!({"name": name, "arguments": arguments})),
+            false,
         )?;
         if result.is_null() {
             return Err(McpError::Protocol(format!(
@@ -593,7 +697,7 @@ impl McpSession {
         &self,
         cancellation: &C,
     ) -> Result<Vec<McpResource>> {
-        let result = self.call_with(cancellation, "resources/list", None)?;
+        let result = self.call_with(cancellation, "resources/list", None, true)?;
         let decoded: ResourcesListResponse = serde_json::from_value(result)
             .map_err(|error| McpError::Protocol(format!("decode MCP resources/list: {error}")))?;
         Ok(decoded.resources.unwrap_or_default())
@@ -609,7 +713,7 @@ impl McpSession {
         &self,
         cancellation: &C,
     ) -> Result<Vec<McpResourceTemplate>> {
-        let result = self.call_with(cancellation, "resources/templates/list", None)?;
+        let result = self.call_with(cancellation, "resources/templates/list", None, true)?;
         let decoded: ResourceTemplatesListResponse =
             serde_json::from_value(result).map_err(|error| {
                 McpError::Protocol(format!("decode MCP resources/templates/list: {error}"))
@@ -629,7 +733,12 @@ impl McpSession {
         uri: &str,
     ) -> Result<Vec<McpResourceContent>> {
         validate_resource_uri(uri)?;
-        let result = self.call_with(cancellation, "resources/read", Some(json!({"uri": uri})))?;
+        let result = self.call_with(
+            cancellation,
+            "resources/read",
+            Some(json!({"uri": uri})),
+            true,
+        )?;
         if result.is_null() {
             return Err(McpError::Protocol(format!(
                 "MCP resources/read returned empty result for {uri}"
@@ -640,67 +749,121 @@ impl McpSession {
         Ok(decoded.contents.unwrap_or_default())
     }
 
+    /// Sends one request, recovering the way pi's MCP runtime does
+    /// (`packages/coding-agent/src/extensions/mcp/runtime.ts` `withClient`):
+    ///
+    /// - A 404 for a request that named a session means the gateway no longer
+    ///   knows it (a restart or deploy), so it did not run the request. The
+    ///   session is re-established once and the request, tool calls
+    ///   included, is sent again.
+    /// - A `read_only` request is retried once after a transient failure.
+    ///   A tool call is not, because it may already have run.
     fn call_with<C: Cancellation + ?Sized>(
         &self,
         cancellation: &C,
         method: &'static str,
         params: Option<Value>,
+        read_only: bool,
     ) -> Result<Value> {
-        ensure_not_cancelled(cancellation)?;
-        let id = self.next_request_id()?;
-        self.client
-            .post_json_rpc(
+        let mut reinitialized = false;
+        let mut retried = false;
+        loop {
+            ensure_not_cancelled(cancellation)?;
+            let state = self.current_state();
+            let id = self.next_request_id()?;
+            match self.client.post_json_rpc(
                 cancellation,
-                JsonRpcRequest::request(id, method, params),
-                Some(&self.session_id),
+                JsonRpcRequest::request(id, method, params.clone()),
+                Some(&state),
                 self.client.timeouts.call,
-            )
-            .map(|reply| reply.result)
+            ) {
+                Err(McpError::HttpStatus { status: 404, .. })
+                    if state.id.is_some() && !reinitialized =>
+                {
+                    reinitialized = true;
+                    self.reinitialize(cancellation, &state)?;
+                }
+                Err(error) if read_only && !retried && is_transient_error(&error) => {
+                    retried = true;
+                    sleep_unless_cancelled(
+                        self.client.timeouts.transient_retry_delay,
+                        cancellation,
+                    )?;
+                }
+                outcome => return outcome.map(|reply| reply.result),
+            }
+        }
+    }
+
+    fn current_state(&self) -> SessionState {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces an expired session. When another clone already replaced the
+    /// one `stale` names, its fresh session is reused instead of opening a
+    /// second one.
+    fn reinitialize<C: Cancellation + ?Sized>(
+        &self,
+        cancellation: &C,
+        stale: &SessionState,
+    ) -> Result<()> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if *state != *stale {
+            return Ok(());
+        }
+        *state = self.client.open_session(cancellation)?;
+        Ok(())
     }
 
     fn next_request_id(&self) -> Result<u64> {
         self.next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(|previous| previous + 1)
             .map_err(|_| McpError::Protocol("MCP JSON-RPC request id overflowed".to_owned()))
     }
+}
 
-    fn send_initialized_notification<C: Cancellation + ?Sized>(&self, cancellation: &C) {
-        if cancellation.is_cancelled() {
-            return;
+/// Overloaded, restarting, or unreachable servers are worth one more attempt
+/// (pi's `isTransientError`): 408, 429 and 5xx except 501, or no connection.
+fn is_transient_error(error: &McpError) -> bool {
+    match error {
+        McpError::HttpStatus { status, .. } => {
+            matches!(*status, 408 | 429) || (*status >= 500 && *status != 501)
         }
-        let body = JsonRpcRequest::notification("notifications/initialized");
-        let encoded = match serde_json::to_vec(&body) {
-            Ok(encoded) if encoded.len() <= MAX_REQUEST_BYTES => encoded,
-            _ => return,
-        };
-        let request = self
-            .client
-            .client
-            .post(self.client.endpoint.clone())
-            .timeout(self.client.timeouts.initialized_notification)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json, text/event-stream")
-            .header("Mcp-Session-Id", &self.session_id)
-            .body(encoded);
-        let Ok(mut response) = request.send() else {
-            return;
-        };
+        McpError::Request(error) => error.is_connect(),
+        _ => false,
+    }
+}
 
-        // Match the Go client's bounded drain and intentionally ignore every
-        // HTTP/read error from this best-effort notification.
-        let mut limited = (&mut response).take(1 << 20);
-        let mut buffer = [0_u8; 8 << 10];
-        while limited.read(&mut buffer).is_ok_and(|read| read > 0) {}
+fn sleep_unless_cancelled<C: Cancellation + ?Sized>(
+    duration: Duration,
+    cancellation: &C,
+) -> Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        ensure_not_cancelled(cancellation)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
 /// Validates and turns one gateway tool into an executable current
 /// [`agent::Tool`]. Unknown or malformed input schemas become an empty object
-/// schema, matching the original connector adapter's safe fallback.
-pub fn gateway_tool_to_agent_tool(session: McpSession, tool: GatewayTool) -> Result<agent::Tool> {
+/// schema, matching the original connector adapter's safe fallback. An
+/// oversized result is kept in `outputs` for paging.
+pub fn gateway_tool_to_agent_tool(
+    session: McpSession,
+    tool: GatewayTool,
+    outputs: ConnectorOutputs,
+) -> Result<agent::Tool> {
     validate_gateway_tool(&tool)?;
     let schema_bytes = serde_json::to_vec(&tool.input_schema)
         .map(|encoded| encoded.len())
@@ -740,16 +903,22 @@ pub fn gateway_tool_to_agent_tool(session: McpSession, tool: GatewayTool) -> Res
             let result = session_for_execute
                 .call_tool_with(&cancellation, &execute_name, arguments)
                 .map_err(|error| error.to_string())?;
-            call_result_to_agent_result(&execute_name, result).map_err(|error| error.to_string())
+            call_result_to_agent_result(&execute_name, result, &outputs)
+                .map_err(|error| error.to_string())
         },
     ))
 }
 
-/// Converts a gateway tool list to first-class agent tools.
+/// Converts a gateway tool list to first-class agent tools sharing one
+/// output store.
 ///
 /// Duplicate names are discarded after their first occurrence, preserving
 /// gateway order like the Go connector registration path.
-pub fn gateway_tools_to_agent_tools<I>(session: McpSession, tools: I) -> Result<Vec<agent::Tool>>
+pub fn gateway_tools_to_agent_tools<I>(
+    session: McpSession,
+    tools: I,
+    outputs: &ConnectorOutputs,
+) -> Result<Vec<agent::Tool>>
 where
     I: IntoIterator<Item = GatewayTool>,
 {
@@ -758,7 +927,11 @@ where
     for tool in tools {
         validate_gateway_tool(&tool)?;
         if names.insert(tool.name.clone()) {
-            agent_tools.push(gateway_tool_to_agent_tool(session.clone(), tool)?);
+            agent_tools.push(gateway_tool_to_agent_tool(
+                session.clone(),
+                tool,
+                outputs.clone(),
+            )?);
         }
     }
     Ok(agent_tools)
@@ -766,11 +939,14 @@ where
 
 /// Converts a tool call result to the current agent result shape.
 ///
-/// Text is capped at 50 KiB. When possible, the complete output is retained
-/// in a user-private temporary file, as the Go connector proxy does.
+/// The text is capped at [`MAX_CONNECTOR_OUTPUT_BYTES`]. A longer result is
+/// kept in `outputs` and the model is told how to page through it with
+/// [`OUTPUT_TOOL_NAME`]. The original writes the full text to a temp file
+/// instead, which the workspace-confined `read` tool cannot open.
 pub fn call_result_to_agent_result(
     tool_name: &str,
     result: McpCallResult,
+    outputs: &ConnectorOutputs,
 ) -> Result<agent::ToolResult> {
     validate_tool_name(tool_name)?;
     let full_text = result
@@ -779,7 +955,7 @@ pub fn call_result_to_agent_result(
         .filter_map(|item| (!item.text.is_empty()).then_some(item.text.as_str()))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut output = truncate_connector_output(&full_text);
+    let mut output = outputs.first_page(&full_text);
     if output.is_empty() {
         output = "(no text output)".to_owned();
     }
@@ -791,6 +967,154 @@ pub fn call_result_to_agent_result(
         details: Some(json!({"toolName": tool_name})),
         ..agent::ToolResult::default()
     })
+}
+
+/// The tool that pages through an oversized connector result.
+pub const OUTPUT_TOOL_NAME: &str = "aperture_connector_output";
+
+/// Oversized connector results kept in memory for one session so the model
+/// can page through them with [`OUTPUT_TOOL_NAME`].
+///
+/// Bounded to [`MAX_RETAINED_OUTPUTS`] results and
+/// [`MAX_RETAINED_OUTPUT_BYTES`] in total; the oldest result goes first, and
+/// a single result larger than the whole budget keeps only its head.
+#[derive(Clone, Default)]
+pub struct ConnectorOutputs {
+    inner: Arc<Mutex<RetainedOutputs>>,
+}
+
+#[derive(Default)]
+struct RetainedOutputs {
+    next_id: u64,
+    entries: VecDeque<RetainedOutput>,
+    bytes: usize,
+}
+
+struct RetainedOutput {
+    id: String,
+    text: String,
+    original_len: usize,
+}
+
+/// One page of a retained connector result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputPage {
+    pub text: String,
+    /// Byte offset of the page within the retained text.
+    pub start: usize,
+    /// Byte offset just past the page; the next page starts here.
+    pub end: usize,
+    /// Retained bytes, which is less than `original_len` only when the
+    /// result alone exceeded the retention budget.
+    pub retained_len: usize,
+    pub original_len: usize,
+}
+
+impl fmt::Debug for ConnectorOutputs {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.lock();
+        formatter
+            .debug_struct("ConnectorOutputs")
+            .field("retained", &inner.entries.len())
+            .field("bytes", &inner.bytes)
+            .finish()
+    }
+}
+
+impl ConnectorOutputs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RetainedOutputs> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns `full_text` when it fits in one result; otherwise keeps it and
+    /// returns its first page plus the paging instructions.
+    pub fn first_page(&self, full_text: &str) -> String {
+        if full_text.len() <= MAX_CONNECTOR_OUTPUT_BYTES {
+            return full_text.to_owned();
+        }
+        let id = self.retain(full_text);
+        let page = self
+            .page(&id, 0, MAX_CONNECTOR_OUTPUT_BYTES)
+            .expect("a just-retained output is present");
+        format!("{}{}", page.text, page_footer(&id, &page))
+    }
+
+    /// Keeps a result and returns its id, evicting the oldest results past
+    /// the count or byte budget.
+    pub fn retain(&self, full_text: &str) -> String {
+        let kept = clip_utf8(full_text, MAX_RETAINED_OUTPUT_BYTES).to_owned();
+        let mut inner = self.lock();
+        inner.next_id += 1;
+        let id = format!("out-{}", inner.next_id);
+        while !inner.entries.is_empty()
+            && (inner.entries.len() >= MAX_RETAINED_OUTPUTS
+                || inner.bytes + kept.len() > MAX_RETAINED_OUTPUT_BYTES)
+        {
+            if let Some(evicted) = inner.entries.pop_front() {
+                inner.bytes -= evicted.text.len();
+            }
+        }
+        inner.bytes += kept.len();
+        inner.entries.push_back(RetainedOutput {
+            id: id.clone(),
+            text: kept,
+            original_len: full_text.len(),
+        });
+        id
+    }
+
+    /// Returns up to `limit` bytes of a retained result from byte `offset`,
+    /// both moved back to a UTF-8 boundary, or `None` once the result has
+    /// been evicted. A limit too small for one character still returns it.
+    pub fn page(&self, id: &str, offset: usize, limit: usize) -> Option<OutputPage> {
+        let inner = self.lock();
+        let entry = inner.entries.iter().find(|entry| entry.id == id)?;
+        let text = entry.text.as_str();
+        let start = floor_char_boundary(text, offset.min(text.len()));
+        let limit = limit.clamp(1, MAX_CONNECTOR_OUTPUT_BYTES);
+        let mut end = floor_char_boundary(text, start.saturating_add(limit).min(text.len()));
+        if end == start && start < text.len() {
+            end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+        }
+        Some(OutputPage {
+            text: text[start..end].to_owned(),
+            start,
+            end,
+            retained_len: text.len(),
+            original_len: entry.original_len,
+        })
+    }
+}
+
+/// The note appended to a page saying where it sits and how to continue.
+pub fn page_footer(id: &str, page: &OutputPage) -> String {
+    let mut note = format!(
+        "\n\n[Showing bytes {}-{} of {}",
+        page.start, page.end, page.original_len
+    );
+    if page.retained_len < page.original_len {
+        note.push_str(&format!(
+            "; only the first {} bytes are kept",
+            page.retained_len
+        ));
+    }
+    if page.end < page.retained_len {
+        note.push_str(&format!(
+            ". Read more with {OUTPUT_TOOL_NAME} {{\"id\": \"{id}\", \"offset\": {}}}",
+            page.end
+        ));
+    } else {
+        note.push_str(". End of output");
+    }
+    note.push(']');
+    note
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// Retains only recognizable JSON object schemas for model-facing tools.
@@ -974,69 +1298,6 @@ fn read_limited<R: Read, C: Cancellation + ?Sized>(
         return Err(McpError::ResponseTooLarge { limit });
     }
     Ok(bytes)
-}
-
-fn truncate_connector_output(full_text: &str) -> String {
-    if full_text.len() <= MAX_CONNECTOR_OUTPUT_BYTES {
-        return full_text.to_owned();
-    }
-    let mut end = MAX_CONNECTOR_OUTPUT_BYTES;
-    while end > 0 && !full_text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let clipped = &full_text[..end];
-    let mut note = format!(
-        "\n\n[Showing the first {} of {} bytes",
-        clipped.len(),
-        full_text.len()
-    );
-    if let Ok(path) = write_overflow(full_text) {
-        note.push_str(". Full output: ");
-        note.push_str(&path.display().to_string());
-    }
-    note.push(']');
-    format!("{clipped}{note}")
-}
-
-fn write_overflow(contents: &str) -> io::Result<PathBuf> {
-    let directory = std::env::temp_dir();
-    for _ in 0..MAX_OVERFLOW_FILE_ATTEMPTS {
-        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!(
-            "goshcoder-aperture-connector-{}-{sequence}.json",
-            process::id()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let result = (|| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            }
-            file.write_all(contents.as_bytes())?;
-            file.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&path);
-            return Err(error);
-        }
-        return Ok(path);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate connector output overflow file",
-    ))
 }
 
 fn json_diagnostic(value: &Value) -> String {
@@ -1241,7 +1502,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{BufRead, BufReader},
+        io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
         sync::mpsc::{self, Receiver},
         thread::{self, JoinHandle},
@@ -1374,7 +1635,7 @@ mod tests {
 
             let session = McpSession::new(&base_url).expect("initialize session");
             assert_eq!(session.endpoint().path(), "/v1/mcp");
-            assert_eq!(session.session_id(), "session-123");
+            assert_eq!(session.session_id().as_deref(), Some("session-123"));
             let tools = session.list_tools().expect("list tools");
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, "github_list_repos");
@@ -1405,6 +1666,17 @@ mod tests {
                 captured[2].headers.get("mcp-session-id"),
                 Some(&"session-123".to_owned())
             );
+            assert!(
+                !captured[0].headers.contains_key("mcp-protocol-version"),
+                "initialize precedes any negotiated version"
+            );
+            for request in &captured[1..] {
+                assert_eq!(
+                    request.headers.get("mcp-protocol-version"),
+                    Some(&MCP_PROTOCOL_VERSION.to_owned()),
+                    "every request after initialize names the negotiated version"
+                );
+            }
             assert_eq!(
                 captured[3].body["params"]["arguments"]["org"],
                 Value::String("acme".to_owned())
@@ -1413,20 +1685,173 @@ mod tests {
     }
 
     #[test]
-    fn initialize_requires_a_session_header() {
+    fn a_stateless_server_on_a_newer_revision_is_used_without_a_session_id() {
+        let (base_url, requests, worker) = test_server(vec![
+            rpc_response(1, json!({"protocolVersion": "2025-06-18"}), false, None),
+            response(202, "", &[]),
+            rpc_response(2, json!({"tools": []}), false, None),
+        ]);
+        let session = McpSession::new(&base_url).expect("stateless initialize");
+        assert_eq!(session.session_id(), None);
+        assert_eq!(session.protocol_version(), "2025-06-18");
+        session.list_tools().expect("list tools");
+        let captured = (0..3)
+            .map(|_| requests.recv().expect("captured request"))
+            .collect::<Vec<_>>();
+        worker.join().expect("server worker");
+        assert!(
+            captured
+                .iter()
+                .all(|request| !request.headers.contains_key("mcp-session-id")),
+            "a stateless server is never sent a session id"
+        );
+        assert_eq!(
+            captured[2].headers.get("mcp-protocol-version"),
+            Some(&"2025-06-18".to_owned())
+        );
+
+        // Negative control: a revision this client does not speak is refused.
         let (base_url, requests, worker) = test_server(vec![rpc_response(
             1,
-            json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+            json!({"protocolVersion": "1999-01-01"}),
             false,
-            None,
+            Some("session-old"),
         )]);
-        let error = McpSession::new(&base_url).expect_err("session header must be required");
+        let error = McpSession::new(&base_url).expect_err("unknown revision");
         assert!(
-            error.to_string().contains("Mcp-Session-Id"),
+            error.to_string().contains("unexpected result"),
             "unexpected error: {error}"
         );
         requests.recv().expect("initialize request");
         worker.join().expect("server worker");
+    }
+
+    #[test]
+    fn an_expired_session_is_reinitialized_once_and_the_call_resent() {
+        let (base_url, requests, worker) = test_server(vec![
+            rpc_response(
+                1,
+                json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                false,
+                Some("session-a"),
+            ),
+            response(202, "", &[]),
+            // The gateway restarted and forgot session A.
+            response(404, "unknown session", &[]),
+            rpc_response(
+                1,
+                json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                false,
+                Some("session-b"),
+            ),
+            response(202, "", &[]),
+            rpc_response(
+                3,
+                json!({"content": [{"type": "text", "text": "created"}]}),
+                false,
+                None,
+            ),
+        ]);
+        let session = McpSession::new(&base_url).expect("initialize session");
+        let clone = session.clone();
+        let result = session
+            .call_tool("github_create_issue", Map::new())
+            .expect("the call succeeds on the new session");
+        assert_eq!(result.content[0].text, "created");
+        assert_eq!(
+            clone.session_id().as_deref(),
+            Some("session-b"),
+            "clones share the re-established session"
+        );
+        let captured = (0..6)
+            .map(|_| requests.recv().expect("captured request"))
+            .collect::<Vec<_>>();
+        worker.join().expect("server worker");
+        assert_eq!(captured[2].body["method"], "tools/call");
+        assert_eq!(
+            captured[2].headers.get("mcp-session-id"),
+            Some(&"session-a".to_owned())
+        );
+        assert_eq!(captured[3].body["method"], "initialize");
+        assert!(!captured[3].headers.contains_key("mcp-session-id"));
+        assert_eq!(captured[5].body["method"], "tools/call");
+        assert_eq!(
+            captured[5].headers.get("mcp-session-id"),
+            Some(&"session-b".to_owned())
+        );
+
+        // Negative control: a second 404 on the fresh session is reported,
+        // not retried forever.
+        let (base_url, requests, worker) = test_server(vec![
+            rpc_response(
+                1,
+                json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                false,
+                Some("session-a"),
+            ),
+            response(202, "", &[]),
+            response(404, "", &[]),
+            rpc_response(
+                1,
+                json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                false,
+                Some("session-b"),
+            ),
+            response(202, "", &[]),
+            response(404, "", &[]),
+        ]);
+        let session = McpSession::new(&base_url).expect("initialize session");
+        let error = session
+            .call_tool("github_create_issue", Map::new())
+            .expect_err("a persistent 404 surfaces");
+        assert!(matches!(error, McpError::HttpStatus { status: 404, .. }));
+        for _ in 0..6 {
+            requests.recv().expect("captured request");
+        }
+        worker.join().expect("server worker");
+    }
+
+    #[test]
+    fn only_read_only_requests_are_retried_after_a_transient_failure() {
+        let timeouts = McpTimeouts {
+            transient_retry_delay: Duration::from_millis(1),
+            ..McpTimeouts::default()
+        };
+        let (base_url, requests, worker) = test_server(vec![
+            rpc_response(
+                1,
+                json!({"protocolVersion": MCP_PROTOCOL_VERSION}),
+                false,
+                Some("session-r"),
+            ),
+            response(202, "", &[]),
+            response(503, "restarting", &[]),
+            rpc_response(
+                3,
+                json!({"tools": [{"name": "github_list_repos"}]}),
+                false,
+                None,
+            ),
+            response(503, "restarting", &[]),
+        ]);
+        let session = McpClient::new(&base_url)
+            .expect("client")
+            .with_timeouts(timeouts)
+            .initialize()
+            .expect("initialize session");
+        let tools = session.list_tools().expect("tools/list is retried once");
+        assert_eq!(tools.len(), 1);
+        let error = session
+            .call_tool("github_create_issue", Map::new())
+            .expect_err("a tool call may have run, so it is not retried");
+        assert!(matches!(error, McpError::HttpStatus { status: 503, .. }));
+        let captured = (0..5)
+            .map(|_| requests.recv().expect("captured request"))
+            .collect::<Vec<_>>();
+        worker.join().expect("server worker");
+        assert_eq!(captured[2].body["method"], "tools/list");
+        assert_eq!(captured[3].body["method"], "tools/list");
+        assert_eq!(captured[4].body["method"], "tools/call");
     }
 
     #[test]
@@ -1483,7 +1908,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_result_is_utf8_bounded_and_preserves_overflow() {
+    fn an_oversized_result_is_paged_from_memory_without_temp_files() {
+        let outputs = ConnectorOutputs::default();
         let complete = "é".repeat(MAX_CONNECTOR_OUTPUT_BYTES);
         let result = call_result_to_agent_result(
             "github_large",
@@ -1494,22 +1920,64 @@ mod tests {
                 }],
                 ..McpCallResult::default()
             },
+            &outputs,
         )
         .expect("convert result");
         let text = result.content[0].plain_text().expect("text result");
         assert!(text.len() <= MAX_CONNECTOR_OUTPUT_BYTES + 256);
-        assert!(text.contains("Showing the first"));
-        let path = text
-            .split("Full output: ")
-            .nth(1)
-            .expect("overflow path")
-            .trim_end_matches(']')
-            .trim();
-        assert_eq!(
-            fs::read_to_string(path).expect("overflow content"),
-            complete
+        assert!(
+            text.contains(&format!(
+                "Read more with {OUTPUT_TOOL_NAME} {{\"id\": \"out-1\", \"offset\": {MAX_CONNECTOR_OUTPUT_BYTES}}}"
+            )),
+            "{}",
+            &text[text.len() - 200..]
         );
-        fs::remove_file(path).expect("remove overflow file");
+        assert!(!text.contains("Full output: /"), "no temp file path");
+
+        // Paging from an odd offset lands on a character boundary and the
+        // pages reassemble the complete text.
+        let mut rebuilt = String::new();
+        let mut offset = 0;
+        while let Some(page) = outputs.page("out-1", offset, MAX_CONNECTOR_OUTPUT_BYTES - 1) {
+            assert!(page.start <= offset);
+            rebuilt.push_str(&page.text);
+            if page.end >= page.retained_len {
+                break;
+            }
+            offset = page.end;
+        }
+        assert_eq!(rebuilt, complete);
+        let odd = outputs.page("out-1", 1, 1).expect("page");
+        assert_eq!(odd.text, "é", "a mid-character offset moves back");
+
+        // A small result is returned as is and nothing is retained.
+        let small = outputs.first_page("short");
+        assert_eq!(small, "short");
+        assert!(outputs.page("out-2", 0, 10).is_none());
+    }
+
+    #[test]
+    fn retained_outputs_are_bounded_by_count_and_bytes() {
+        let outputs = ConnectorOutputs::default();
+        let first = outputs.retain("first");
+        for _ in 0..MAX_RETAINED_OUTPUTS {
+            outputs.retain("more");
+        }
+        assert!(
+            outputs.page(&first, 0, 10).is_none(),
+            "the oldest result goes first"
+        );
+
+        let huge = "x".repeat(MAX_RETAINED_OUTPUT_BYTES + 10);
+        let id = outputs.retain(&huge);
+        let page = outputs.page(&id, 0, 10).expect("head is kept");
+        assert_eq!(page.retained_len, MAX_RETAINED_OUTPUT_BYTES);
+        assert_eq!(page.original_len, huge.len());
+        assert!(page_footer(&id, &page).contains("only the first"));
+        assert!(
+            format!("{outputs:?}").contains("retained: 1"),
+            "everything else was evicted to fit the budget"
+        );
     }
 
     #[test]
@@ -1537,6 +2005,7 @@ mod tests {
                 description: String::new(),
                 input_schema: json!({"type": "array"}),
             },
+            ConnectorOutputs::default(),
         )
         .expect("create agent tool");
         assert_eq!(
@@ -1627,7 +2096,7 @@ mod tests {
             response(202, "", &[]),
         ]);
         let session = McpSession::new(&base_url).expect("initialize through a noisy stream");
-        assert_eq!(session.session_id(), "session-sse");
+        assert_eq!(session.session_id().as_deref(), Some("session-sse"));
         for _ in 0..2 {
             requests.recv().expect("captured request");
         }
@@ -1722,6 +2191,7 @@ mod tests {
                 description: String::new(),
                 input_schema: oversized,
             },
+            ConnectorOutputs::default(),
         )
         .expect_err("an oversized schema must not reach the model");
         assert!(

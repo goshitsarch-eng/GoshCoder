@@ -56,9 +56,9 @@ omniroute-agent-extension — OmniRoute
   Oscar Andrea / md-riaz —
   https://github.com/md-riaz/omniroute-agent-extension
   Copyright (c) 2026 Oscar Andrea — MIT License
-  Upstream was named omniroute-pi-ext-integration when this adaptation was
-  written, and is the name the code comments still cite. The URL above is the
-  current one; the old path survives only as a GitHub rename redirect.
+  Adapted from version 3.2.3 (the prompt-tool adapter from its 2.0.1). The
+  repository was named omniroute-pi-ext-integration when the adaptation was
+  first written; the old path survives only as a GitHub rename redirect.
 
 @narumitw/pi-btw — BTW side threads
   narumiruna —
@@ -67,21 +67,23 @@ omniroute-agent-extension — OmniRoute
 
 @aliou/pi-ts-aperture — Aperture (Tailscale)
   Aliou Diallo — https://github.com/aliou/pi-ts-aperture
-  MIT License, declared in the package manifest (version 0.14.1); the
-  repository publishes no separate licence file, so the MIT text below
-  applies per that declaration.
+  MIT License, declared in the package manifest of version 0.21.1, the
+  version adapted; the repository publishes no separate licence file, so
+  the MIT text below applies per that declaration.
   Tailscale and Aperture are products of Tailscale Inc.; the adaptation
   talks to a user-operated Aperture gateway and bundles nothing of
   Tailscale's.
 
-@agent-sh/computer-use-linux — Desktop control / Screenshots
+@avifen/computer-use-linux (formerly @agent-sh/computer-use-linux) — Desktop control / Screenshots
   Avi Fenesh (agent-sh) — https://github.com/agent-sh/computer-use-linux
   Copyright (c) 2026 Avi Fenesh — MIT License
-  The adaptation covers the package's pi extension, its mcp.json
-  registration, and an MCP client for the computer-use-linux server. The
-  Rust MCP server binary itself is NOT bundled: users install it from the
-  upstream npm package, crates.io, or its release binaries, under its own
-  licence.
+  Adapted from version 0.7.67 (first adapted from 0.4.10). The adaptation
+  covers the package's Pi extension (binary discovery, the forwarded
+  environment, result conversion, tool search), the MCP client it bundles,
+  and the bundled skill's operating procedure, for the computer-use-linux
+  server. The Rust MCP server binary itself is NOT bundled: users install it
+  from the upstream npm package, crates.io, or its release binaries, under
+  its own licence.
 
 pi-meta-muse-auth — Meta Muse Code subscription provider
   Sadik Saifi — https://github.com/sadiksaifi/pi-meta-muse-auth
@@ -92,9 +94,10 @@ pi-meta-muse-auth — Meta Muse Code subscription provider
 pi-grok-cli — Grok CLI provider
   J Liew (kenryu42) — https://github.com/kenryu42/pi-grok-cli
   Copyright (c) 2026 kenryu42 — MIT License
-  The adaptation (version 0.9.3) reimplements the extension's provider,
-  OAuth flow, payload sanitisation, usage command, Grok Imagine feature,
-  and multiple-account support with exhaustion rotation. It bundles none of the package's code or its browser dashboard
+  The adaptation (version 0.9.4 and the fixes after it) reimplements the
+  extension's provider, OAuth flow, payload sanitisation, usage command,
+  Grok Imagine feature, and multiple-account support with exhaustion
+  rotation. It bundles none of the package's code or its browser dashboard
   assets, and no part of the official Grok CLI. Grok, X Premium and
   SuperGrok are products of xAI / X Corp.; GoshCoder is not affiliated
   with them.

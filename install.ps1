@@ -5,8 +5,11 @@
 .DESCRIPTION
     Downloads the latest published release for this machine's architecture and
     verifies its SHA-256 against the published checksums file before installing.
-    When no release is published it falls back to building from source with the
-    stable Rust toolchain. Re-running upgrades an existing installation.
+    When no release is published at all it builds the default branch from
+    source; when a release exists (or was asked for) but its archive cannot be
+    downloaded it builds exactly that release's tag. Re-running upgrades an
+    existing installation. GOSHCODER_DOWNLOAD_BASE replaces the GitHub release
+    download URL for testing, and needs -Version.
 
 .PARAMETER InstallDir
     Where to place goshcoder.exe. Defaults to %LOCALAPPDATA%\Programs\goshcoder.
@@ -43,7 +46,14 @@ $Binary = 'goshcoder'
 function Write-Step { param([string] $Message) Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Ok   { param([string] $Message) Write-Host "[ok] $Message" -ForegroundColor Green }
 function Write-Warn { param([string] $Message) Write-Host "warning: $Message" -ForegroundColor Yellow }
-function Stop-WithError { param([string] $Message) Write-Host "error: $Message" -ForegroundColor Red; exit 1 }
+# `throw`, not `exit`: under `irm ... | iex` the script runs inside the user's
+# own PowerShell session, and `exit` would close that window before the
+# message could be read.
+function Stop-WithError {
+    param([string] $Message)
+    Write-Host "error: $Message" -ForegroundColor Red
+    throw "GoshCoder was not installed: $Message"
+}
 
 function Test-Command { param([string] $Name) [bool] (Get-Command $Name -ErrorAction SilentlyContinue) }
 
@@ -89,18 +99,29 @@ function Resolve-LatestVersion {
 
 function Get-FileHashHex { param([string] $Path) (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant() }
 
+# Returns the extracted binary, or $null. $script:ReleaseKnown says why it is
+# $null: false when no release is published at all, true when the version is
+# known but its archive could not be downloaded. A checksum problem stops.
+$script:ReleaseKnown = $false
+
 function Install-FromRelease {
     param([string] $Arch, [string] $Workdir)
 
+    $downloadBase = $env:GOSHCODER_DOWNLOAD_BASE
+    if ($downloadBase -and $Version -eq 'latest') {
+        Stop-WithError 'GOSHCODER_DOWNLOAD_BASE needs -Version'
+    }
     if ($Version -eq 'latest') {
         $resolved = Resolve-LatestVersion
         if (-not $resolved) { return $null }
         $script:Version = $resolved
     }
+    $script:ReleaseKnown = $true
 
     $stripped = $Version -replace '^v', ''
     $archive  = "${Binary}_${stripped}_windows_${Arch}.zip"
-    $base     = "https://github.com/$Repo/releases/download/$Version"
+    if (-not $downloadBase) { $downloadBase = "https://github.com/$Repo/releases/download" }
+    $base     = "$($downloadBase.TrimEnd('/'))/$Version"
     $zipPath  = Join-Path $Workdir $archive
     $sumPath  = Join-Path $Workdir 'checksums.txt'
 
@@ -146,15 +167,17 @@ function Install-FromRelease {
 # source build
 # ---------------------------------------------------------------------------
 
+# Builds -Tag when given, else the default branch (or the checkout the script
+# runs in).
 function Install-FromSource {
-    param([string] $Workdir)
+    param([string] $Workdir, [string] $Tag = '')
 
     if (-not (Test-Command 'cargo')) {
         Stop-WithError 'building from source needs Rust stable; install it from https://rustup.rs/'
     }
 
     $srcDir = $null
-    if ((Test-Path './Cargo.toml') -and (Select-String -Path './Cargo.toml' -Pattern '^name\s*=\s*"goshcoder"' -Quiet)) {
+    if (-not $Tag -and (Test-Path './Cargo.toml') -and (Select-String -Path './Cargo.toml' -Pattern '^name\s*=\s*"goshcoder"' -Quiet)) {
         $srcDir = (Get-Location).Path
         Write-Step "building from the checkout in $srcDir"
     } else {
@@ -162,9 +185,17 @@ function Install-FromSource {
             Stop-WithError 'building from source needs git (or run this script from a checkout)'
         }
         $srcDir = Join-Path $Workdir 'src'
-        Write-Step "cloning $Repo"
-        & git clone --depth 1 "https://github.com/$Repo.git" $srcDir 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { Stop-WithError "could not clone https://github.com/$Repo.git" }
+        if ($Tag) {
+            Write-Step "cloning $Repo at $Tag"
+            & git clone --depth 1 --branch $Tag "https://github.com/$Repo.git" $srcDir 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Stop-WithError "could not clone $Tag from https://github.com/$Repo.git; check the version (releases: https://github.com/$Repo/releases)"
+            }
+        } else {
+            Write-Step "cloning $Repo"
+            & git clone --depth 1 "https://github.com/$Repo.git" $srcDir 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Stop-WithError "could not clone https://github.com/$Repo.git" }
+        }
     }
 
     Write-Step 'compiling (this takes a minute)'
@@ -174,7 +205,7 @@ function Install-FromSource {
         if ($LASTEXITCODE -ne 0 -or -not $ver) {
             $short = & git rev-parse --short HEAD 2>$null
             if (-not $short) { $short = 'unknown' }
-            $ver = "0.6.0-dev+$short"
+            $ver = "0.7.0-dev+$short"
         }
         $oldTarget = $env:CARGO_TARGET_DIR
         $oldVersion = $env:GOSHCODER_VERSION
@@ -184,7 +215,7 @@ function Install-FromSource {
             $env:GOSHCODER_VERSION = $ver
             & cargo build --release --locked --bin $Binary
             if ($LASTEXITCODE -ne 0) {
-                Stop-WithError 'build failed; ensure the stable Rust toolchain selected by rust-toolchain.toml is installed'
+                Stop-WithError 'build failed; rustup installs the toolchain rust-toolchain.toml pins on first use'
             }
             $out = Join-Path $target "release\$Binary.exe"
             if (-not (Test-Path $out)) {
@@ -245,12 +276,20 @@ New-Item -ItemType Directory -Path $workdir -Force | Out-Null
 try {
     $source = $null
     if ($FromSource) {
-        $source = Install-FromSource -Workdir $workdir
+        $tag = if ($Version -eq 'latest') { '' } else { $Version }
+        $source = Install-FromSource -Workdir $workdir -Tag $tag
     } else {
         $source = Install-FromRelease -Arch $arch -Workdir $workdir
         if (-not $source) {
-            Write-Warn "no published release found for windows/$arch; falling back to a source build"
-            $source = Install-FromSource -Workdir $workdir
+            if ($script:ReleaseKnown) {
+                # The version is known, so build exactly that tag, never the
+                # moving default branch.
+                Write-Warn "could not download the $Version archive for windows/$arch; building $Version from source instead"
+                $source = Install-FromSource -Workdir $workdir -Tag $Version
+            } else {
+                Write-Warn 'no published release found; building the default branch from source instead'
+                $source = Install-FromSource -Workdir $workdir
+            }
         }
     }
     if (-not $source) { Stop-WithError 'internal error: nothing was built or downloaded' }

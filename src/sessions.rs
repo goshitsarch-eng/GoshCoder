@@ -8,7 +8,7 @@ use std::{
     error::Error,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
@@ -31,10 +31,30 @@ pub fn command(args: &[String]) -> Result<(), Box<dyn Error>> {
     let store = Store::new(config::sessions_dir());
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run(&store, &cwd, args, &mut stdout, &mut stderr)
+    let mut confirm = terminal_confirmation;
+    run_with_confirmation(&store, &cwd, args, &mut stdout, &mut stderr, &mut confirm)
 }
 
-/// Runs a session command against an explicit store. Keeping the command
+/// Asks on the terminal; anything but y/yes declines, and so does a stdin
+/// that is not a terminal, where `--yes` is the way to confirm.
+fn terminal_confirmation(question: &str) -> io::Result<bool> {
+    use std::io::{BufRead, IsTerminal};
+    if !io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    let mut stderr = io::stderr();
+    write!(stderr, "{question} [y/N] ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Runs a session command against an explicit store, declining every
+/// confirmation (destructive commands then need `--yes`). Keeping the command
 /// dependency-injected makes its data-loss protections directly testable.
 pub fn run(
     store: &Store,
@@ -43,12 +63,24 @@ pub fn run(
     output: &mut dyn Write,
     diagnostics: &mut dyn Write,
 ) -> Result<(), Box<dyn Error>> {
+    run_with_confirmation(store, cwd, args, output, diagnostics, &mut |_| Ok(false))
+}
+
+/// [`run`] with the question destructive commands ask before acting.
+pub fn run_with_confirmation(
+    store: &Store,
+    cwd: &Path,
+    args: &[String],
+    output: &mut dyn Write,
+    diagnostics: &mut dyn Write,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
+) -> Result<(), Box<dyn Error>> {
     match args.split_first() {
         None => list(store, cwd, &[], output, diagnostics),
         Some((subcommand, rest)) => match subcommand.as_str() {
             "list" => list(store, cwd, rest, output, diagnostics),
             "show" => show(store, cwd, rest, output, diagnostics),
-            "rm" | "remove" | "delete" => remove(store, cwd, rest, diagnostics),
+            "rm" | "remove" | "delete" => remove(store, cwd, rest, diagnostics, confirm),
             "gc" => gc(store, cwd, rest, output, diagnostics),
             "export" => export(store, cwd, rest, output, diagnostics),
             "import" => import(store, cwd, rest, output, diagnostics),
@@ -106,9 +138,9 @@ fn list(
         if info.cleared > 0 {
             write!(output, " (+{} cleared)", info.cleared)?;
         }
-        writeln!(output, "  {}", info.title())?;
+        writeln!(output, "  {}", clean(info.title()))?;
         if all_workspaces {
-            writeln!(output, "     {}", info.cwd)?;
+            writeln!(output, "     {}", clean(&info.cwd))?;
         }
     }
     if sessions.iter().any(|info| info.locked) {
@@ -140,9 +172,9 @@ fn show(
 
     writeln!(output, "id        {}", info.id)?;
     writeln!(output, "path      {}", info.path.display())?;
-    writeln!(output, "workspace {}", header.cwd)?;
+    writeln!(output, "workspace {}", clean(&header.cwd))?;
     if !info.name.is_empty() {
-        writeln!(output, "name      {}", info.name)?;
+        writeln!(output, "name      {}", clean(&info.name))?;
     }
     if let Some(parent) = header.parent_session.filter(|parent| !parent.is_empty()) {
         writeln!(output, "forked    {parent}")?;
@@ -192,18 +224,68 @@ fn remove(
     cwd: &Path,
     args: &[String],
     diagnostics: &mut dyn Write,
+    confirm: &mut dyn FnMut(&str) -> io::Result<bool>,
 ) -> Result<(), Box<dyn Error>> {
-    if args.is_empty() {
+    let yes = args
+        .iter()
+        .any(|argument| matches!(argument.as_str(), "--yes" | "-yes" | "-y"));
+    let references = args
+        .iter()
+        .filter(|argument| !matches!(argument.as_str(), "--yes" | "-yes" | "-y"))
+        .collect::<Vec<_>>();
+    if references.is_empty() {
         return Err("sessions rm needs at least one session id, prefix, or path".into());
     }
+    // Everything is resolved before anything is deleted, so a typo in the
+    // third reference cannot leave the first two half-done.
+    let workspace = sessionlog::try_absolute_path(cwd)?;
+    let mut doomed = Vec::new();
     let mut failures = Vec::new();
-    for reference in args {
-        match store.resolve(cwd, reference).and_then(|info| {
-            store.remove(&info)?;
+    for reference in references {
+        match store.resolve(cwd, reference) {
+            // `resolve` retries a prefix across every workspace when this one
+            // has no match. Deleting is not the place for that: a short or
+            // mistyped prefix could remove another project's session. A full
+            // id or a path still reaches any workspace.
             Ok(info)
-        }) {
-            Ok(info) => writeln!(diagnostics, "removed {}  {}", info.short_id(), info.title())?,
+                if info.id != *reference
+                    && !reference.ends_with(".jsonl")
+                    && !reference.contains(['/', '\\'])
+                    && Path::new(&info.cwd) != workspace =>
+            {
+                failures.push(format!(
+                    "{reference}: only matches {} in another workspace ({}); pass its full id or path to delete it",
+                    info.short_id(),
+                    info.cwd
+                ));
+            }
+            Ok(info) => doomed.push(info),
             Err(error) => failures.push(format!("{reference}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    if !yes {
+        for info in &doomed {
+            writeln!(diagnostics, "{}  {}", info.short_id(), clean(info.title()))?;
+        }
+        if !confirm(&format!(
+            "Delete {} session(s)? This cannot be undone.",
+            doomed.len()
+        ))? {
+            return Err("nothing was deleted; confirm at the prompt or pass --yes".into());
+        }
+    }
+    for info in doomed {
+        match store.remove(&info) {
+            Ok(()) => writeln!(
+                diagnostics,
+                "removed {}  {}",
+                info.short_id(),
+                clean(info.title())
+            )?,
+            Err(error) => failures.push(format!("{}: {error}", info.short_id())),
         }
     }
     if failures.is_empty() {
@@ -250,7 +332,7 @@ fn export(
         Some(destination) => {
             // The export carries the whole transcript, so it gets the same
             // owner-only mode as the session log.
-            sessionlog::write_private(destination, &content)?;
+            write_export(Path::new(destination), &content)?;
             writeln!(diagnostics, "exported {} to {destination}", info.short_id())?;
         }
     }
@@ -289,9 +371,11 @@ fn gc(
     let mut older_than = None;
     let mut keep_named = false;
     let mut apply = false;
+    let mut all_workspaces = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--all" | "-all" | "-a" => all_workspaces = true,
             "--older-than" | "-older-than" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
@@ -308,11 +392,12 @@ fn gc(
     let older_than = older_than
         .ok_or_else(|| "sessions gc needs --older-than, e.g. --older-than 30d".to_owned())?;
     let cutoff = age_cutoff(older_than)?;
+    // This workspace only, like `sessions list`; `--all` widens it.
     let doomed = store
         .list(
             cwd,
             ListOptions {
-                all_workspaces: true,
+                all_workspaces,
                 ..ListOptions::default()
             },
         )?
@@ -331,14 +416,19 @@ fn gc(
             "{}  {}  {}",
             info.short_id(),
             format_time(info.modified, false),
-            info.title()
+            clean(info.title())
         )?;
     }
     writeln!(
         diagnostics,
-        "{} session(s), {}",
+        "{} session(s), {}, {}",
         doomed.len(),
-        human_bytes(freed)
+        human_bytes(freed),
+        if all_workspaces {
+            "across all workspaces"
+        } else {
+            "in this workspace (--all for every workspace)"
+        }
     )?;
     if !apply {
         writeln!(
@@ -416,8 +506,46 @@ pub fn export_to_file(
     destination: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let content = export_content(store, info, format)?;
-    sessionlog::write_private(destination, &content)?;
+    write_export(destination, &content)
+}
+
+/// Writes an export with the session log's owner-only mode, naming a missing
+/// directory instead of reporting a bare "No such file or directory".
+fn write_export(destination: &Path, content: &[u8]) -> Result<(), Box<dyn Error>> {
+    if let Some(parent) = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "cannot export to {}: the directory {} does not exist",
+            destination.display(),
+            parent.display()
+        )
+        .into());
+    }
+    sessionlog::write_private(destination, content)?;
     Ok(())
+}
+
+/// Where a bare `/export` writes: `<agent dir>/exports/`, created owner-only.
+///
+/// pi writes into the working directory, but an export carries every file
+/// the agent read and every command's output, and a workspace is exactly
+/// where `git add -A` would pick it up.
+pub fn default_export_directory(agent_dir: &Path) -> io::Result<PathBuf> {
+    let directory = agent_dir.join("exports");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&directory)?;
+    Ok(directory)
 }
 
 /// pi names its exports `pi-session-<id>.html`; this follows suit.
@@ -729,7 +857,15 @@ fn short_id(id: &str) -> &str {
     sessionlog::short_id(id)
 }
 
+/// Text from a session file on its way to the terminal. Transcripts hold
+/// whatever a model or a tool produced, so escape sequences (clipboard
+/// writes, title changes, cursor movement) are removed first.
+fn clean(value: &str) -> String {
+    crate::markdown::sanitize_terminal_text(value)
+}
+
 fn one_line(value: &str, limit: usize) -> String {
+    let value = clean(value);
     let value = value.split(['\r', '\n']).next().unwrap_or_default().trim();
     let mut characters = value.chars();
     let short = characters.by_ref().take(limit).collect::<String>();
@@ -883,6 +1019,122 @@ mod tests {
                 .contains("completed work")
         );
         fs::remove_dir_all(root).expect("clean test root");
+    }
+
+    #[test]
+    fn rm_asks_first_and_never_deletes_another_workspace_by_prefix() {
+        let root = temp_root("rm");
+        let here = root.join("here");
+        let there = root.join("there");
+        let store = Store::new(root.join("sessions"));
+        for (workspace, id) in [(&here, "alpha-session-1"), (&there, "beta-session-1")] {
+            let mut writer = store.create_with_id(workspace, None, id).expect("create");
+            writer.append(assistant("work")).expect("append");
+            writer.close().expect("close");
+        }
+        let exists = |id: &str| store.resolve(&here, id).is_ok();
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        // A prefix that only matches elsewhere is refused, even with --yes.
+        let error = run(
+            &store,
+            &here,
+            &args(&["rm", "beta", "--yes"]),
+            &mut output,
+            &mut diagnostics,
+        )
+        .expect_err("cross-workspace prefix")
+        .to_string();
+        assert!(error.contains("another workspace"), "{error}");
+        assert!(exists("beta-session-1"));
+
+        // Declined (non-interactive `run`), then confirmed.
+        let error = run(
+            &store,
+            &here,
+            &args(&["rm", "alpha"]),
+            &mut output,
+            &mut diagnostics,
+        )
+        .expect_err("unconfirmed")
+        .to_string();
+        assert!(error.contains("nothing was deleted"), "{error}");
+        assert!(exists("alpha-session-1"));
+        let mut asked = Vec::new();
+        run_with_confirmation(
+            &store,
+            &here,
+            &args(&["rm", "alpha"]),
+            &mut output,
+            &mut diagnostics,
+            &mut |question| {
+                asked.push(question.to_owned());
+                Ok(true)
+            },
+        )
+        .expect("confirmed rm");
+        assert_eq!(asked.len(), 1);
+        assert!(!exists("alpha-session-1"));
+
+        // A full id still reaches another workspace.
+        run(
+            &store,
+            &here,
+            &args(&["rm", "beta-session-1", "--yes"]),
+            &mut output,
+            &mut diagnostics,
+        )
+        .expect("full id");
+        assert!(!exists("beta-session-1"));
+        fs::remove_dir_all(root).expect("clean test root");
+    }
+
+    #[test]
+    fn gc_covers_this_workspace_unless_asked_for_all() {
+        let root = temp_root("gc");
+        let here = root.join("here");
+        let there = root.join("there");
+        let store = Store::new(root.join("sessions"));
+        for (workspace, id) in [(&here, "gc-here"), (&there, "gc-there")] {
+            let mut writer = store.create_with_id(workspace, None, id).expect("create");
+            writer.append(assistant("work")).expect("append");
+            writer.close().expect("close");
+        }
+        let gc = |workspace: &Path, all: bool| {
+            let mut args = vec!["gc", "--older-than", "0d", "--yes"];
+            if all {
+                args.push("--all");
+            }
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            run(&store, workspace, &args, &mut Vec::new(), &mut Vec::new()).expect("gc");
+        };
+        gc(&here, false);
+        assert!(store.resolve(&here, "gc-here").is_err());
+        assert!(
+            store.resolve(&there, "gc-there").is_ok(),
+            "other workspace kept"
+        );
+        gc(&here, true);
+        assert!(store.resolve(&there, "gc-there").is_err());
+        fs::remove_dir_all(root).expect("clean test root");
+    }
+
+    #[test]
+    fn exporting_into_a_missing_directory_names_it() {
+        let root = temp_root("export-missing");
+        let missing = root.join("no-such-dir").join("out.html");
+        let error = write_export(&missing, b"x")
+            .expect_err("missing directory")
+            .to_string();
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(error.contains("no-such-dir"), "{error}");
     }
 
     #[test]

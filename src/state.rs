@@ -10,6 +10,25 @@ use unicode_segmentation::UnicodeSegmentation;
 pub type TranscriptLayout = (u16, bool, bool);
 
 /// How long the second Ctrl-C of an unsaved session has to arrive.
+/// Whether a key press types `character` rather than being a shortcut.
+///
+/// Windows reports AltGr as Ctrl+Alt, so on German, French and similar
+/// layouts `@ { } [ ] \ | ~` arrive with both modifiers. A character that is
+/// not an ASCII letter or digit cannot be a Ctrl or Alt shortcut here, so with
+/// both modifiers it is text; Ctrl+Alt+letter stays a chord.
+pub(crate) fn is_text_input(character: char, modifiers: KeyModifiers) -> bool {
+    let control = modifiers.contains(KeyModifiers::CONTROL);
+    let alt = modifiers.contains(KeyModifiers::ALT);
+    match (control, alt) {
+        (false, false) => true,
+        (true, true) => !character.is_ascii_alphanumeric() && !character.is_control(),
+        _ => false,
+    }
+}
+
+/// The status-bar line while a second Ctrl+C or Ctrl+D would quit.
+pub(crate) const QUIT_PROMPT: &str =
+    "Press Ctrl+C or Ctrl+D again to exit (this session is not being saved)";
 const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 
 /// A paste longer than this is summarized in the transcript.
@@ -202,12 +221,9 @@ impl App {
     pub fn new() -> Self {
         Self {
             title: "interactive session".to_owned(),
-            messages: vec![Message {
-                role: MessageRole::Notice,
-                text: "Rust/Ratatui migration is initializing. The terminal UI is active while runtime features are ported."
-                    .to_owned(),
-                ..Message::default()
-            }],
+            // The interface fills the transcript from the session on its
+            // first refresh; there is nothing to say before that.
+            messages: Vec::new(),
             sidebar: vec![
                 SidebarLine::title("New Session"),
                 SidebarLine::accent("goshcoder"),
@@ -365,7 +381,11 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         let modifiers = key.modifiers;
-        if key.code != KeyCode::Char('c') || !modifiers.contains(KeyModifiers::CONTROL) {
+        // Any other key ends a pending "press again to exit"; Ctrl+C and
+        // Ctrl+D are the two keys that confirm it.
+        if !matches!(key.code, KeyCode::Char('c' | 'd'))
+            || !modifiers.contains(KeyModifiers::CONTROL)
+        {
             self.clear_quit_arm();
         }
 
@@ -421,7 +441,9 @@ impl App {
                         self.status = "Aborting".to_owned();
                         Action::Abort
                     } else {
-                        Action::Quit
+                        // Same confirmation as Ctrl+C: one key must not lose
+                        // a conversation that is not being saved.
+                        self.request_quit()
                     }
                 } else {
                     self.delete_at_cursor();
@@ -600,9 +622,7 @@ impl App {
                 Action::None
             }
             (KeyCode::Enter, _) => self.handle_enter(),
-            (KeyCode::Char(character), modifiers)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            (KeyCode::Char(character), modifiers) if is_text_input(character, modifiers) => {
                 self.insert(&character.to_string());
                 Action::None
             }
@@ -644,6 +664,12 @@ impl App {
             self.status = "Aborting".to_owned();
             return Action::Abort;
         }
+        self.request_quit()
+    }
+
+    /// Quits at once when the session is recorded; otherwise asks for a
+    /// second Ctrl+C or Ctrl+D within [`QUIT_CONFIRM_WINDOW`].
+    fn request_quit(&mut self) -> Action {
         if self.recording_active {
             return Action::Quit;
         }
@@ -654,7 +680,7 @@ impl App {
             return Action::Quit;
         }
         self.quit_armed_at = Some(Instant::now());
-        self.status = "Press Ctrl+C again to exit (this session is not being saved)".to_owned();
+        self.status = QUIT_PROMPT.to_owned();
         Action::None
     }
 
@@ -755,7 +781,7 @@ impl App {
 
     fn clear_quit_arm(&mut self) {
         self.quit_armed_at = None;
-        if self.status.starts_with("Press Ctrl+C again") {
+        if self.status == QUIT_PROMPT {
             self.status = "Ready".to_owned();
         }
     }
@@ -1005,85 +1031,94 @@ const REQUIRES_ARGUMENT: &[&str] = &[
     "/grok-cli-imagine",
 ];
 
-fn suggestions_for(input: &str) -> Vec<Suggestion> {
-    const COMMANDS: &[(&str, &str, bool)] = &[
-        ("/help", "Show all commands", true),
-        ("/model", "Open the model picker", false),
-        ("/login", "Open the provider picker and log in", false),
-        ("/omni", "Manage an OmniRoute gateway", false),
-        (
-            "/aperture",
-            "Route providers through Tailscale Aperture",
-            false,
-        ),
-        ("/btw", "Open an ephemeral side-question thread", false),
-        ("/thinking", "Choose reasoning effort for this model", false),
-        ("/tools", "List active tools", true),
-        ("/status", "Show session information", true),
-        ("/session", "Show session information", true),
-        ("/sidebar", "Show session information", true),
-        ("/hotkeys", "Show keyboard shortcuts", true),
-        ("/messages", "Show transcript summary", true),
-        ("/name", "Name this session", true),
-        ("/resume", "Switch to a saved session", false),
-        ("/sessions", "List saved sessions", true),
-        ("/prompt", "Save, list, back up, or restore prompts", false),
-        ("/tree", "Show rewind points in this session", true),
-        ("/fork", "Rewind to an earlier point", false),
-        ("/label", "Name a rewind point", false),
-        ("/clone", "Duplicate this session", true),
-        (
-            "/export",
-            "Save this session as HTML, Markdown, or JSONL",
-            false,
-        ),
-        ("/import", "Adopt a session file", false),
-        ("/share", "Upload this session as a secret gist", true),
-        ("/steer", "Guide the active response", false),
-        ("/followup", "Queue the next message", false),
-        ("/queue", "Show queued messages", true),
-        ("/clear", "Clear the transcript", true),
-        ("/new", "Start a fresh conversation", true),
-        ("/compact", "Summarize older context", false),
-        ("/reload", "Reload local resources", true),
-        ("/resources", "Show loaded resources", true),
-        ("/planner", "Toggle planning mode", true),
-        ("/planner-review", "Review code changes", false),
-        ("/planner-annotate", "Annotate a target", false),
-        ("/planner-last", "Annotate last response", true),
-        ("/ralph", "Manage Ralph loops", false),
-        ("/system", "Show or replace system prompt", false),
-        // Provider-specific commands come after the general ones, so the
-        // palette opens on the commands everyone uses.
-        (
-            "/grok-cli-imagine",
-            "Generate or edit an image with Grok Imagine",
-            false,
-        ),
-        (
-            "/grok-cli-imagine:tool",
-            "Turn the image_gen tool on or off",
-            false,
-        ),
-        (
-            "/grok-cli-usage",
-            "Show the Grok CLI subscription's usage",
-            true,
-        ),
-        (
-            "/grok-cli-accounts",
-            "List, add, or switch Grok CLI accounts",
-            false,
-        ),
-        (
-            "/grok-cli-conv",
-            "Show or rotate the Grok CLI conversation ID",
-            false,
-        ),
-        ("/exit", "Exit GoshCoder", true),
-        ("/quit", "Exit GoshCoder", true),
-    ];
+/// The built-in commands the palette offers: name, description, and whether
+/// accepting the entry runs it at once rather than waiting for arguments.
+/// Every name is also reserved against prompt templates
+/// (`resources::RESERVED_COMMAND_NAMES`), which a test checks.
+pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
+    ("/help", "Show all commands", true),
+    ("/model", "Open the model picker", false),
+    ("/login", "Open the provider picker and log in", false),
+    ("/omni", "Manage an OmniRoute gateway", false),
+    (
+        "/aperture",
+        "Route providers through Tailscale Aperture",
+        false,
+    ),
+    ("/btw", "Open an ephemeral side-question thread", false),
+    ("/thinking", "Choose reasoning effort for this model", false),
+    ("/tools", "List active tools", true),
+    ("/status", "Show session information", true),
+    ("/session", "Show session information", true),
+    ("/sidebar", "Show session information", true),
+    ("/hotkeys", "Show keyboard shortcuts", true),
+    ("/messages", "Show transcript summary", true),
+    ("/name", "Name this session", true),
+    ("/resume", "Switch to a saved session", false),
+    ("/sessions", "List saved sessions", true),
+    ("/prompt", "Save, list, back up, or restore prompts", false),
+    ("/tree", "Show rewind points in this session", true),
+    ("/fork", "Rewind to an earlier point", false),
+    ("/label", "Name a rewind point", false),
+    ("/clone", "Duplicate this session", true),
+    (
+        "/export",
+        "Save this session as HTML, Markdown, or JSONL",
+        false,
+    ),
+    ("/import", "Adopt a session file", false),
+    ("/share", "Upload this session as a secret gist", true),
+    ("/steer", "Guide the active response", false),
+    ("/followup", "Queue the next message", false),
+    ("/queue", "Show queued messages", true),
+    ("/clear", "Clear the transcript", true),
+    ("/new", "Start a fresh conversation", true),
+    ("/compact", "Summarize older context", false),
+    ("/reload", "Reload local resources", true),
+    ("/resources", "Show loaded resources", true),
+    (
+        "/trust",
+        "Load this workspace's own prompts and skills",
+        false,
+    ),
+    ("/planner", "Toggle planning mode", true),
+    ("/planner-review", "Review code changes", false),
+    ("/planner-annotate", "Annotate a target", false),
+    ("/planner-last", "Annotate last response", true),
+    ("/ralph", "Manage Ralph loops", false),
+    ("/system", "Show or replace system prompt", false),
+    // Provider-specific commands come after the general ones, so the
+    // palette opens on the commands everyone uses.
+    (
+        "/grok-cli-imagine",
+        "Generate or edit an image with Grok Imagine",
+        false,
+    ),
+    (
+        "/grok-cli-imagine:tool",
+        "Turn the image_gen tool on or off",
+        false,
+    ),
+    (
+        "/grok-cli-usage",
+        "Show the Grok CLI subscription's usage",
+        true,
+    ),
+    (
+        "/grok-cli-accounts",
+        "List, add, or switch Grok CLI accounts",
+        false,
+    ),
+    (
+        "/grok-cli-conv",
+        "Show or rotate the Grok CLI conversation ID",
+        false,
+    ),
+    ("/exit", "Exit GoshCoder", true),
+    ("/quit", "Exit GoshCoder", true),
+];
 
+fn suggestions_for(input: &str) -> Vec<Suggestion> {
     if let Some(suggestions) = subcommand_suggestions(input) {
         return suggestions;
     }
@@ -1091,7 +1126,7 @@ fn suggestions_for(input: &str) -> Vec<Suggestion> {
         return Vec::new();
     }
     let query = input.to_lowercase();
-    COMMANDS
+    PALETTE_COMMANDS
         .iter()
         .filter(|(name, _, _)| name.starts_with(&query))
         .map(|(name, description, execute)| Suggestion {
@@ -1145,11 +1180,12 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
             "/ralph ",
             &[
                 ("status", "Show loop progress and iteration count", true),
-                ("resume", "Continue a stopped loop", false),
+                ("resume", "Continue a paused loop", false),
                 ("list", "Loops in .ralph/", true),
-                ("stop", "End the loop", true),
+                ("stop", "Pause the loop; resume continues it", true),
+                ("complete", "Mark the loop finished", true),
                 ("start", "Start a loop: <name> <task>", false),
-                ("archive", "Move a finished loop out of the list", false),
+                ("archive", "Move an inactive loop out of the list", false),
                 ("delete", "Remove a loop and its state", false),
             ],
         ),
@@ -1190,6 +1226,20 @@ mod tests {
     }
 
     #[test]
+    fn altgr_characters_are_typed_and_ctrl_alt_letters_are_not() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut app = App::new();
+        for character in ['@', '{', '}', '[', ']', '\\', '|', '~', 'ą', '€'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), altgr));
+        }
+        assert_eq!(app.input, "@{}[]\\|~ą€");
+        assert!(!is_text_input('q', altgr));
+        assert!(!is_text_input('@', KeyModifiers::CONTROL));
+        assert!(!is_text_input('x', KeyModifiers::ALT));
+        assert!(is_text_input('x', KeyModifiers::SHIFT));
+    }
+
+    #[test]
     fn a_cleared_draft_comes_back_with_up() {
         let mut app = App::new();
         app.record_submission("sent earlier");
@@ -1221,7 +1271,7 @@ mod tests {
     fn a_lapsed_quit_confirmation_leaves_the_status_bar() {
         let mut app = App::new();
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(app.status.starts_with("Press Ctrl+C again"));
+        assert_eq!(app.status, QUIT_PROMPT);
         assert!(!app.expire_quit_arm(), "still inside the window");
         app.quit_armed_at = Some(Instant::now() - QUIT_CONFIRM_WINDOW);
         assert!(app.expire_quit_arm());
@@ -1578,6 +1628,19 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Action::Quit
         );
+    }
+
+    #[test]
+    fn idle_ctrl_d_asks_before_dropping_an_unsaved_session() {
+        let ctrl_d = || KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let mut app = App::new();
+        assert_eq!(app.handle_key(ctrl_d()), Action::None);
+        assert!(app.status.contains("again"));
+        assert_eq!(app.handle_key(ctrl_d()), Action::Quit);
+
+        let mut recorded = App::new();
+        recorded.set_recording_active(true);
+        assert_eq!(recorded.handle_key(ctrl_d()), Action::Quit);
     }
 
     #[test]

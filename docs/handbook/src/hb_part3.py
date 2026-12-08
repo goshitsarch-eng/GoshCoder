@@ -169,7 +169,7 @@ def architecture():
 
     u.append(unit("security-model", "Security and privacy boundaries", f"""
 <ul>
-<li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its <code>SYSTEM.md</code> replaces the system prompt; its prompt templates become commands (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
+<li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its own <code>SYSTEM.md</code>, prompts and skills load only after <code>/trust</code>, and then the <code>SYSTEM.md</code> replaces the system prompt while its prompt templates become commands that can never shadow a built-in (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
 <li><strong>File tools</strong> refuse paths and symlinks leading outside the workspace, best-effort (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and environment.</li>
 <li><strong>Network:</strong> requests go to the configured provider, plus: OAuth endpoints during login; Exa/OpenAI/Kagi for web search; <code>x.ai/cli/stable</code> for the Grok CLI version; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
 <li><strong>Local servers</strong> (OAuth callbacks, Planner review) bind to 127.0.0.1, check the Host header, use no-store and CSP headers, and validate state or a CSRF token (OpenRouter's callback uses a random path instead). Any local user can reach them (<a href="#F-54">F-54</a>).</li>
@@ -189,9 +189,9 @@ make test           # cargo test --workspace --all-targets --locked
 make lint           # Clippy with -D warnings
 make tools          # cargo-audit, cargo-llvm-cov, cargo-zigbuild
 make cover          # coverage when cargo-llvm-cov is installed''')}
-<p>Verified on {META['audit_date']}: <code>make check</code> passed (689 unit tests and 25 integration tests, twice), with <code>vuln</code> skipped because cargo-audit was not installed at the time; installing it and running <code>cargo audit</code> then failed on RUSTSEC-2026-0285 (<a href="#F-04">F-04</a>). <code>make test-hermetic</code> re-runs the suite with dummy <code>AWS_*</code> values so a test that reads the developer's real AWS environment fails.</p>
-<p>Ports are written against a local clone of pi at <code>reference/pi</code> (gitignored):</p>
-{code("git clone https://github.com/earendil-works/pi reference/pi")}
+<p>At the 0.7.0 update ({META['current_date']}) <code>make check</code> is clean with cargo-audit installed: rustfmt, Clippy under <code>-D warnings</code> and the whole suite pass, and <code>.cargo/audit.toml</code> ignores nothing. The toolchain is pinned to {META['current_toolchain']}.</p>
+<p>Ports are written against local clones of pi and of each adapted extension under <code>reference/</code> (gitignored); <code>CONTINUE.md</code> lists the upstream version each adaptation follows.</p>
+{code("git clone https://github.com/earendil-works/pi reference/earendil-works_pi")}
 <p>Conventions (from <code>CONTINUE.md</code>): name the pi source file at the top of a ported file; comments explain why; tests assert observable behaviour with injected environments, temporary agent directories and loopback fake servers; no new crate without a reason that survives <code>cargo audit</code> and the licence collection.</p>
 """, audience="developer", topic="development", status="runtime"))
 
@@ -231,25 +231,19 @@ def build_release():
 """, audience="developer maintainer", topic="build", status="runtime"))
 
     u.append(unit("ci", "Continuous integration", f"""
-<p>{src('.github/workflows/ci.yml')} runs on every push and pull request:</p>
-<ul>
-<li><strong>build &amp; test</strong> on Ubuntu, macOS and Windows: <code>cargo build</code>, <code>cargo test</code>, and the tests again with dummy AWS credentials.</li>
-<li><strong>rustfmt, clippy, cargo-audit</strong> on Ubuntu only.</li>
-<li><strong>release targets</strong>: <code>make dist</code> on Ubuntu and macOS.</li>
-<li><strong>installer scripts</strong>: ShellCheck on <code>install.sh</code>, a PowerShell parse check of <code>install.ps1</code>, a from-source install, and <code>scripts/release-roundtrip.sh</code> (which builds and serves an archive but does not run an installer, <a href="#F-24">F-24</a>).</li>
-</ul>
+<p>There is no CI at present: the workflows were deleted on purpose after the audit so the automation can be rebuilt from scratch. Until then <code>make check</code> on a developer machine is the gate, and <code>scripts/release-roundtrip.sh</code> is the release check: it builds a Linux archive with <code>make dist</code>, serves it locally, runs the real <code>install.sh</code> against it, and checks that a tampered copy is refused. It needs <code>zig</code>.</p>
 """, audience="developer maintainer", topic="build", status="source"))
 
     u.append(unit("release", "Cutting a release", f"""
-<p>{src('.github/workflows/release.yml')} has three triggers that share one path: pushing a <code>v*</code> tag; pushing a <code>release/v*</code> branch (the workflow creates the tag); or a manual run naming the tag and ref. The tag must match <code>v1.2.3</code> or <code>v1.2.3-rc.1</code>. The Linux job runs <code>make check</code> and <code>cargo audit</code>, both hosts run <code>make dist VERSION=&lt;tag&gt;</code>, and a final job merges the archives, writes one <code>checksums.txt</code> and publishes the GitHub release.</p>
 <ol class="steps">
-<li>Make sure <code>cargo audit</code> is clean (it is not at this revision, <a href="#F-04">F-04</a>).</li>
-<li>Push the tag or <code>release/vX.Y.Z</code> branch.</li>
-<li>After publishing, merge any release branch back and bump the version in <code>Cargo.toml</code>, <code>Cargo.lock</code>, the Makefile and both installers (not done after v0.6.0, <a href="#F-46">F-46</a>).</li>
+<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers.</li>
+<li><code>make check</code>, then <code>sh scripts/release-roundtrip.sh</code>.</li>
+<li><code>make dist VERSION=vX.Y.Z</code> on Linux and on macOS, gather the archives into one <code>dist/</code> and run <code>make checksums</code>.</li>
+<li>Tag and publish the archives and <code>checksums.txt</code> as a GitHub release; mark <code>-rc</code> tags as pre-releases, because both installers follow <code>releases/latest</code>.</li>
 </ol>
-<p>Release candidates are published as normal releases, so <code>releases/latest</code> can point at one (<a href="#F-45">F-45</a>).</p>
+<p>When CI is rebuilt, the audit's advice for the old release workflow still applies (<a href="#F-45">F-45</a>).</p>
 """, audience="maintainer", topic="build", status="source"))
-    return chapter("build-release", "Build and release", '<p class="lead">Packaging, CI and the release workflow.</p>', "\n".join(u))
+    return chapter("build-release", "Build and release", '<p class="lead">Packaging, the release check and releasing by hand.</p>', "\n".join(u))
 
 
 def troubleshooting():
@@ -259,7 +253,7 @@ def troubleshooting():
         ("ts-tool-not-found", "✗ ls: Tool ls not found (in <code>run</code>)", "<code>run</code> has no tools by default.", "Add <code>-tools</code>.", "runtime"),
         ("ts-unknown-command", "unknown command /x; /help lists the available commands", "A typo, or a documented command that does not exist (<code>/use-default-tui</code>, <code>/logout</code>).", "Use <code>/help</code>. To remove a credential use <code>goshcoder auth logout &lt;provider&gt;</code>.", "runtime"),
         ("ts-ralph-sync", "error: synchronize Ralph loop: refusing Ralph path … because it is a symlink or escapes the workspace directory", "The workspace's <code>.ralph</code> is a symlink or a file.", "Start with <code>-ralph=false</code>, or remove/replace <code>.ralph</code> with a real directory.", "runtime"),
-        ("ts-retrying", "provider request failed with status 500 … Retrying in 2s (attempt 2 of 4)", "A transient provider error.", "Wait, or press <kbd>Esc</kbd> to stop retrying. Persistent errors: check the provider's status page.", "runtime"),
+        ("ts-retrying", "provider request failed with status 500 … Retrying in 2s (retry 1 of 3)", "A transient provider error.", "Wait, or press <kbd>Esc</kbd> to stop retrying. Persistent errors: check the provider's status page.", "runtime"),
         ("ts-400", "provider request failed with status 400: …", "The provider rejected the request (bad parameter, model unavailable for your account, context too long).", "Read the provider's message; try another model; <code>/compact</code> if the context is large.", "runtime"),
         ("ts-oauth-expired", "OAuth credential for \"…\" is no longer authorized; run `goshcoder auth login …`", "The refresh token was revoked or expired.", "Log in again. A transient refresh failure (“could not be refreshed right now”) is retried after 30 s.", "source"),
         ("ts-auth-lock", "timed out after 60s waiting for another process to release auth.json", "Another GoshCoder process holds the credential lock, or pi left a lock directory (F-20).", "Close other sessions; if pi is involved, remove a stale <code>auth.json.lock</code> directory.", "source"),
@@ -382,7 +376,7 @@ def coverage():
     for i, (area, item, st, note) in enumerate(COVERAGE, 1):
         rows.append(f'<tr class="unit" id="cov-{i}" data-audience="developer maintainer" data-topic="coverage" data-platform="all" data-status="{st}"><td>{area}</td><td>{item}</td><td>{badge(st)}</td><td>{note}</td></tr>')
     mods = "".join(f"<tr><td>{', '.join('<code>'+esc(x.strip())+'</code>' for x in a.split(','))}</td><td>{badge(s)}</td></tr>" for a, s in MODULE_COVERAGE)
-    body = f"""<p class="lead">What was exercised for this handbook. {c.get(T,0)} of {total} items were verified at runtime, {c.get(I,0)} by source inspection only, and {c.get(B,0)} were blocked.</p>
+    body = f"""<p class="lead">What the 2026-10-08 audit of 0.6.0 exercised for this handbook. {c.get(T,0)} of {total} items were verified at runtime, {c.get(I,0)} by source inspection only, and {c.get(B,0)} were blocked. The build rows describe that revision; for 0.7.0 see <a href="#dev-setup">Working on GoshCoder</a>, and each finding's resolution in <a href="#findings">Audit findings</a>.</p>
 <section class="unit" id="coverage-method" data-audience="developer maintainer user" data-topic="coverage" data-platform="all" data-status="docs">
 <h3><a class="anchor" href="#coverage-method">#</a>Method {badge('docs')}</h3>
 <p>All 49 modules in <code>src/</code>, the integration test, the model data, the Makefile, both installers, the scripts and both workflows were read by six parallel source reviews (agent and tools; providers and catalog; authentication; sessions and resources; extensions and gateways; interface and packaging), whose top findings were then checked against the code. The release binary and a debug build were run on Linux in an isolated agent directory, driven through tmux against a scripted local gateway that logged every request. Screenshots are captures of the real terminal rendered to PNG, and of the real pages in Chromium. Generated files (<code>target/</code>), third-party crates, and the gitignored <code>reference/pi</code> clone are excluded.</p>

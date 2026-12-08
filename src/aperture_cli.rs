@@ -202,7 +202,11 @@ Compatibility aliases: /aperture:onboarding and /aperture:settings.
 
 fn load_configuration_at(path: &Path) -> CliResult<(aperture::Config, bool)> {
     match aperture::load_config(path) {
-        Ok(configuration) => Ok((configuration, true)),
+        Ok(mut configuration) => {
+            configuration
+                .apply_base_url_override(std::env::var(aperture::BASE_URL_ENV).ok().as_deref());
+            Ok((configuration, true))
+        }
         Err(aperture::ApertureError::Io { source, .. })
             if source.kind() == io::ErrorKind::NotFound =>
         {
@@ -254,7 +258,7 @@ fn status_at(configuration_path: &Path, cache_path: &Path) -> CliResult<String> 
         let providers = resolved
             .enabled_upstream_providers()
             .into_iter()
-            .map(|provider| provider.id);
+            .map(|provider| proxy_provider_label(&provider));
         lines.push(format!(
             "  Upstream providers: {}",
             display_join(providers, "provider")
@@ -271,8 +275,26 @@ fn status_at(configuration_path: &Path, cache_path: &Path) -> CliResult<String> 
             enabled_word(resolved.discovery_tools),
             resolved.pinned_tools.len()
         ));
+    } else if !resolved.pinned_tools.is_empty() {
+        lines.push(format!(
+            "  {} pinned tool(s) stay inactive until connectors are enabled: {CONNECTORS_ENABLE_HINT}",
+            resolved.pinned_tools.len()
+        ));
     }
     Ok(lines.join("\n"))
+}
+
+/// The command that turns connector tools on, quoted wherever a pin or the
+/// status would otherwise suggest they are live.
+const CONNECTORS_ENABLE_HINT: &str = "`goshcoder aperture settings connectors.enabled enabled`";
+
+/// `local` or `local → gateway` when the proxy pairs differently named ids.
+fn proxy_provider_label(provider: &aperture::ProxiedProviderConfig) -> String {
+    if provider.gateway_id() == provider.id {
+        provider.id.clone()
+    } else {
+        format!("{} → {}", provider.id, provider.gateway_id())
+    }
 }
 
 fn onboarding_command(interactive: bool) -> CliResult<String> {
@@ -289,14 +311,20 @@ fn onboarding_command(interactive: bool) -> CliResult<String> {
         &config::aperture_cache_path(),
         &mut stdin.lock(),
         &mut stderr.lock(),
+        &sync_configuration,
     )
 }
+
+/// The catalog refresh onboarding runs after saving; injected so tests stay
+/// off the network.
+type SyncFn<'a> = dyn Fn(&aperture::Config, &Path) -> CliResult<SyncResult> + 'a;
 
 fn onboarding_at<R: BufRead, W: Write>(
     configuration_path: &Path,
     cache_path: &Path,
     input: &mut R,
     output: &mut W,
+    sync: &SyncFn<'_>,
 ) -> CliResult<String> {
     let (existing, _) = load_configuration_at(configuration_path)?;
     let resolved = existing.resolve();
@@ -313,6 +341,10 @@ fn onboarding_at<R: BufRead, W: Write>(
     writeln!(
         output,
         "  - Proxy: reroute existing providers (for example anthropic and openai) through Aperture"
+    )?;
+    writeln!(
+        output,
+        "It can also register your gateway's connector (MCP) tools for the agent."
     )?;
     writeln!(
         output,
@@ -460,6 +492,7 @@ fn onboarding_at<R: BufRead, W: Write>(
                 if checked.get(&provider.id).copied().unwrap_or(false) {
                     upstream_providers.push(aperture::ProxiedProviderConfig {
                         id: provider.id,
+                        gateway_id: provider.gateway_id,
                         should_check_gateway_models,
                         ..aperture::ProxiedProviderConfig::default()
                     });
@@ -467,6 +500,31 @@ fn onboarding_at<R: BufRead, W: Write>(
             }
         }
     }
+
+    // Upstream 0.18.0 added this step (`onboarding/onboarding.ts` McpStep):
+    // off unless already enabled, because every registered tool costs
+    // context and the gateway's connectors may not suit every session.
+    writeln!(
+        output,
+        "\nRegister the gateway's connector tools? Discovery tools let the model search and call them; you can also pin individual tools later with `goshcoder aperture pin <tool>`."
+    )?;
+    let connectors_prompt = if resolved.connectors_enabled {
+        "Enable connector tools? [Y/n]: "
+    } else {
+        "Enable connector tools? [y/N]: "
+    };
+    let connectors_answer = prompt_line(input, output, connectors_prompt)?;
+    let connectors_enabled = match connectors_answer.trim().to_ascii_lowercase().as_str() {
+        "" => resolved.connectors_enabled,
+        "y" | "yes" => true,
+        "n" | "no" => false,
+        other => {
+            return Err(command_error(format!(
+                "unknown choice {:?}",
+                display_value(other, 64)
+            )));
+        }
+    };
 
     writeln!(output, "\nRecap:")?;
     writeln!(output, "  URL: {gateway}")?;
@@ -477,10 +535,13 @@ fn onboarding_at<R: BufRead, W: Write>(
         (false, false) => "None",
     };
     writeln!(output, "  Capabilities: {capabilities}")?;
+    writeln!(
+        output,
+        "  Connector tools: {}",
+        enabled_word(connectors_enabled)
+    )?;
     if proxy_enabled {
-        let selected = upstream_providers
-            .iter()
-            .map(|provider| provider.id.clone());
+        let selected = upstream_providers.iter().map(proxy_provider_label);
         writeln!(
             output,
             "  Upstream providers: {}",
@@ -516,9 +577,10 @@ fn onboarding_at<R: BufRead, W: Write>(
     });
     set_proxy_config(&mut updated, proxy_enabled, upstream_providers);
     set_dedicated_config(&mut updated, dedicated_enabled, dedicated_providers);
+    updated.set_connectors_enabled(connectors_enabled);
     aperture::save_config(configuration_path, &updated)?;
 
-    match sync_configuration(&updated, cache_path) {
+    match sync(&updated, cache_path) {
         Ok(result) => Ok(format!(
             "Aperture onboarding completed. {}",
             render_sync_result(&result)
@@ -655,12 +717,18 @@ fn settings_at(
 
 fn settings_summary(configuration: &aperture::Config) -> String {
     let resolved = configuration.resolve();
+    let base_url = match &configuration.base_url_override {
+        Some(_) => format!(
+            "{} (from {}; configured: {})",
+            or_unset(&resolved.base_url),
+            aperture::BASE_URL_ENV,
+            or_unset(&configuration.base_url)
+        ),
+        None => or_unset(&resolved.base_url),
+    };
     let mut lines = vec![
         "Aperture settings (change with `goshcoder aperture settings <key> <value>`):".to_owned(),
-        format!(
-            "  baseUrl                     = {}",
-            or_unset(&resolved.base_url)
-        ),
+        format!("  baseUrl                     = {base_url}"),
         format!(
             "  onboardingDone              = {}",
             resolved.onboarding_done
@@ -686,7 +754,8 @@ fn settings_summary(configuration: &aperture::Config) -> String {
 
     if !resolved.upstream_providers.is_empty() {
         lines.push(
-            "Proxy providers (proxy.provider.<id>.enabled|check|gatewayModelsOnly|api):".to_owned(),
+            "Proxy providers (proxy.provider.<id>.enabled|check|gatewayModelsOnly|api|gatewayId):"
+                .to_owned(),
         );
         for provider in resolved.upstream_providers.iter().take(MAX_RENDERED_ITEMS) {
             let api = if provider.api.is_empty() {
@@ -695,12 +764,13 @@ fn settings_summary(configuration: &aperture::Config) -> String {
                 provider.api.as_str()
             };
             lines.push(format!(
-                "  {:<16} enabled={} check={} gatewayModelsOnly={} api={}",
+                "  {:<16} enabled={} check={} gatewayModelsOnly={} api={} gatewayId={}",
                 display_value(&provider.id, 64),
                 provider.is_enabled(),
                 provider.should_check_gateway_models,
                 provider.keep_gateway_models_only,
                 display_value(api, 64),
+                display_value(provider.gateway_id(), 64),
             ));
         }
         append_omitted(
@@ -790,11 +860,9 @@ fn apply_setting(configuration: &mut aperture::Config, key: &str, value: &str) -
             );
             return Ok(());
         }
-        "connectors.enabled" => {
-            configuration
-                .connectors
-                .get_or_insert_with(aperture::ConnectorsConfig::default)
-                .enabled = parse_setting_bool(value)?;
+        // `mcp.enabled` is upstream's name for the same switch since 0.18.
+        "connectors.enabled" | "mcp.enabled" => {
+            configuration.set_connectors_enabled(parse_setting_bool(value)?);
             return Ok(());
         }
         "connectors.discoveryTools" => {
@@ -829,9 +897,20 @@ fn apply_setting(configuration: &mut aperture::Config, key: &str, value: &str) -
                 providers[index].keep_gateway_models_only = parse_setting_bool(value)?;
             }
             "api" => providers[index].api = parse_setting_api(value)?,
+            "gatewayId" | "gateway" => {
+                let gateway_id = value.trim();
+                // The same id as the local provider is the default; storing
+                // it would only add noise to the file.
+                providers[index].gateway_id = if gateway_id == id || gateway_id == "auto" {
+                    String::new()
+                } else {
+                    validate_provider_id(gateway_id)?;
+                    gateway_id.to_owned()
+                };
+            }
             _ => {
                 return Err(command_error(format!(
-                    "unknown proxy provider setting {:?} (enabled, check, gatewayModelsOnly, api)",
+                    "unknown proxy provider setting {:?} (enabled, check, gatewayModelsOnly, api, gatewayId)",
                     display_value(field, 64)
                 )));
             }
@@ -882,6 +961,23 @@ fn parse_setting_bool(value: &str) -> CliResult<bool> {
             display_value(value, 64)
         ))),
     }
+}
+
+/// A gateway provider id as the gateway reports it: non-empty, printable,
+/// without whitespace or a `/`, which would split the qualified model id.
+fn validate_provider_id(value: &str) -> CliResult<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == '/'
+        })
+    {
+        return Err(command_error(format!(
+            "invalid gateway provider id {:?}",
+            display_value(value, 64)
+        )));
+    }
+    Ok(())
 }
 
 fn parse_setting_api(value: &str) -> CliResult<aperture::RoutableApi> {
@@ -961,36 +1057,49 @@ pub(crate) fn sync_configuration_with_models(
     cache_path: &Path,
     local_models: &[llm::Model],
 ) -> CliResult<SyncResult> {
-    let resolved = configuration.resolve();
-    let gateway = gateway_from_resolved(&resolved)?;
-    let gateway_providers = fetch_gateway_providers(&gateway)?;
-    // The public metadata fetch is best-effort and deliberately occurs only
-    // after the configured gateway has answered. An offline gateway therefore
-    // fails fast without an unrelated external request.
-    let models_dev = resolved
-        .dedicated_enabled
-        .then(fetch_models_dev_catalog)
-        .flatten();
-    finish_sync(
+    sync_with_models_dev(
         configuration,
         cache_path,
         local_models,
-        &gateway,
-        &gateway_providers,
-        models_dev.as_ref(),
+        &fetch_models_dev_catalog,
     )
 }
 
-#[cfg(test)]
-fn sync_configuration_with_metadata(
+/// The refresh with an injectable models.dev download.
+///
+/// The public metadata fetch is best-effort and deliberately occurs only
+/// after the configured gateway has answered, so an offline gateway fails
+/// fast without an unrelated external request. It is also skipped while the
+/// cached subset is younger than a day and covers every dedicated model; a
+/// failed download falls back to the older subset rather than to nothing.
+fn sync_with_models_dev(
     configuration: &aperture::Config,
     cache_path: &Path,
     local_models: &[llm::Model],
-    models_dev: Option<&aperture::ModelsDevCatalog>,
+    fetch_models_dev: &dyn Fn() -> Option<aperture::ModelsDevCatalog>,
 ) -> CliResult<SyncResult> {
     let resolved = configuration.resolve();
     let gateway = gateway_from_resolved(&resolved)?;
     let gateway_providers = fetch_gateway_providers(&gateway)?;
+    let models_dev = if resolved.dedicated_enabled {
+        let model_ids = aperture::filter_dedicated_providers(&gateway_providers, &resolved)
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .collect::<BTreeSet<_>>();
+        let previous = aperture::load_cache(cache_path)
+            .ok()
+            .and_then(|cache| cache.models_dev);
+        let now = aperture::now_millis();
+        match previous {
+            Some(snapshot) if snapshot.covers(&model_ids, now) => Some(snapshot),
+            previous => match fetch_models_dev() {
+                Some(catalog) => Some(aperture::ModelsDevSnapshot::new(&catalog, model_ids, now)),
+                None => previous,
+            },
+        }
+    } else {
+        None
+    };
     finish_sync(
         configuration,
         cache_path,
@@ -1007,7 +1116,7 @@ fn finish_sync(
     local_models: &[llm::Model],
     gateway: &str,
     gateway_providers: &[aperture::GatewayProvider],
-    models_dev: Option<&aperture::ModelsDevCatalog>,
+    models_dev: Option<aperture::ModelsDevSnapshot>,
 ) -> CliResult<SyncResult> {
     let resolved = configuration.resolve();
     let mut result = SyncResult {
@@ -1027,7 +1136,7 @@ fn finish_sync(
             gateway,
             &aperture::provider_base_url(&resolved.base_url),
             local_models,
-            models_dev,
+            models_dev.as_ref().map(|snapshot| &snapshot.catalog),
             &overrides,
         );
         result.models = built.models;
@@ -1035,6 +1144,10 @@ fn finish_sync(
     }
 
     if resolved.proxy_enabled {
+        result.warnings.extend(aperture::proxy_target_warnings(
+            &resolved,
+            gateway_providers,
+        ));
         result.warnings.extend(aperture::proxy_override_warnings(
             &resolved,
             gateway_providers,
@@ -1045,11 +1158,12 @@ fn finish_sync(
         }
     }
 
-    let cache = aperture::new_cache(
+    let mut cache = aperture::new_cache(
         aperture::build_catalog_key(gateway, &resolved),
         &result.models,
         gateway_providers,
     );
+    cache.models_dev = models_dev;
     aperture::save_cache(cache_path, &cache).map_err(|error| {
         command_error(format!(
             "save Aperture cache: {}",
@@ -1219,6 +1333,7 @@ fn list_connector_tools(gateway: &str) -> CliResult<Vec<aperture::GatewayTool>> 
         initialization: CONNECTOR_INITIALIZATION_TIMEOUT,
         call: CONNECTOR_CALL_TIMEOUT,
         initialized_notification: CONNECTOR_NOTIFICATION_TIMEOUT,
+        ..aperture_mcp::McpTimeouts::default()
     };
     let session = aperture_mcp::McpClient::new(gateway)
         .map_err(|error| mcp_command_error("connector session failed", &error))?
@@ -1243,10 +1358,12 @@ fn pin_command(tool_name: &str) -> CliResult<String> {
         .iter()
         .any(|pin| pin.tool_name == tool_name)
     {
-        return Ok(format!(
+        let mut message = format!(
             "{} is already pinned.",
             display_value(tool_name, MAX_DISPLAY_BYTES)
-        ));
+        );
+        message.push_str(&connectors_disabled_note(&resolved));
+        return Ok(message);
     }
 
     let gateway = gateway_from_resolved(&resolved)?;
@@ -1267,7 +1384,14 @@ fn pin_command(tool_name: &str) -> CliResult<String> {
         }
     };
     aperture::save_config(&configuration_path, &configuration)?;
+    Ok(pin_message(tool_name, &change, &resolved))
+}
 
+fn pin_message(
+    tool_name: &str,
+    change: &aperture::PinChange,
+    resolved: &aperture::Resolved,
+) -> String {
     let mut message = format!(
         "Pinned {} ({} pinned). Pin changes take effect on the next session.",
         display_value(tool_name, MAX_DISPLAY_BYTES),
@@ -1278,7 +1402,21 @@ fn pin_command(tool_name: &str) -> CliResult<String> {
             " Each pinned tool adds its full schema to the system prompt; prefer pinning only the few tools you use every session.",
         );
     }
-    Ok(message)
+    message.push_str(&connectors_disabled_note(resolved));
+    message
+}
+
+/// A pin is stored even while connectors are off, so the user can prepare
+/// it, but it registers nothing until they are on; saying so avoids a pin
+/// that silently never appears.
+fn connectors_disabled_note(resolved: &aperture::Resolved) -> String {
+    if resolved.connectors_enabled {
+        String::new()
+    } else {
+        format!(
+            " Connector tools are disabled, so pinned tools are not registered; enable them with {CONNECTORS_ENABLE_HINT}."
+        )
+    }
 }
 
 fn unpin_command(tool_name: &str) -> CliResult<String> {
@@ -1675,13 +1813,14 @@ mod tests {
         assert_eq!(provider_setting_key("other.key", "proxy.provider."), None);
     }
 
-    #[test]
-    fn sync_builds_and_persists_a_bounded_gateway_snapshot() {
-        let (gateway, server) = gateway_server();
-        let directory = temporary_directory("sync");
-        let cache_path = directory.join("extensions").join("aperture-cache.json");
-        let configuration = aperture::Config {
-            base_url: gateway.clone(),
+    const CATALOG: &str = r#"{"data":[
+        {"id":"claude","metadata":{"provider":{"id":"anthropic","name":"Anthropic"}},
+         "supported_endpoints":["/v1/messages"]}
+    ]}"#;
+
+    fn dedicated_configuration(gateway: &str) -> aperture::Config {
+        aperture::Config {
+            base_url: gateway.to_owned(),
             dedicated: Some(aperture::DedicatedConfig {
                 enabled: Some(true),
                 providers: Some(Vec::new()),
@@ -1692,15 +1831,45 @@ mod tests {
                 upstream_providers: Some(Vec::new()),
             }),
             ..aperture::Config::default()
-        };
+        }
+    }
 
-        let result = sync_configuration_with_metadata(&configuration, &cache_path, &[], None)
+    fn models_dev_catalog() -> aperture::ModelsDevCatalog {
+        BTreeMap::from([(
+            "anthropic".to_owned(),
+            aperture::ModelsDevProvider {
+                models: BTreeMap::from([
+                    (
+                        "claude".to_owned(),
+                        aperture::ModelsDevModel {
+                            name: "Claude From models.dev".to_owned(),
+                            ..aperture::ModelsDevModel::default()
+                        },
+                    ),
+                    ("unrelated".to_owned(), aperture::ModelsDevModel::default()),
+                ]),
+            },
+        )])
+    }
+
+    #[test]
+    fn sync_builds_and_persists_a_bounded_gateway_snapshot() {
+        let (gateway, server) = gateway_server(vec![CATALOG.to_owned()]);
+        let directory = temporary_directory("sync");
+        let cache_path = directory.join("extensions").join("aperture-cache.json");
+        let configuration = dedicated_configuration(&gateway);
+
+        let result = sync_with_models_dev(&configuration, &cache_path, &[], &|| None)
             .expect("synchronize gateway");
         assert_eq!(result.gateway.len(), 1);
         assert_eq!(result.models.len(), 1);
         assert_eq!(result.models[0].id, "anthropic/claude");
         let cache = aperture::load_cache(&cache_path).expect("read saved cache");
         assert_eq!(cache.gateway.len(), 1);
+        assert!(
+            cache.models_dev.is_none(),
+            "nothing fetched, nothing cached"
+        );
         assert_eq!(
             cache
                 .catalog_models(&aperture::build_catalog_key(
@@ -1711,8 +1880,187 @@ mod tests {
                 .len(),
             1
         );
+        let paths = server.join().expect("gateway server");
+        assert_eq!(
+            paths,
+            ["/v1/models"],
+            "role: user gateways need nothing else"
+        );
+        fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn models_dev_is_fetched_once_per_day_unless_the_gateway_gains_a_model() {
+        let grown = r#"{"data":[
+            {"id":"claude","metadata":{"provider":{"id":"anthropic"}},"supported_endpoints":["/v1/messages"]},
+            {"id":"claude-next","metadata":{"provider":{"id":"anthropic"}},"supported_endpoints":["/v1/messages"]}
+        ]}"#;
+        let (gateway, server) = gateway_server(vec![
+            CATALOG.to_owned(),
+            CATALOG.to_owned(),
+            grown.to_owned(),
+            grown.to_owned(),
+        ]);
+        let directory = temporary_directory("models-dev");
+        let cache_path = directory.join("aperture-cache.json");
+        let configuration = dedicated_configuration(&gateway);
+        let fetches = std::cell::Cell::new(0);
+        let fetch = || {
+            fetches.set(fetches.get() + 1);
+            Some(models_dev_catalog())
+        };
+
+        let first = sync_with_models_dev(&configuration, &cache_path, &[], &fetch).expect("sync");
+        assert_eq!(first.models[0].name, "Claude From models.dev");
+        let cached = aperture::load_cache(&cache_path)
+            .expect("cache")
+            .models_dev
+            .expect("models.dev subset cached");
+        assert!(
+            !cached.catalog["anthropic"].models.contains_key("unrelated"),
+            "only the entries the gateway's models need are kept"
+        );
+
+        let second = sync_with_models_dev(&configuration, &cache_path, &[], &fetch).expect("sync");
+        assert_eq!(fetches.get(), 1, "a fresh covering subset is reused");
+        assert_eq!(
+            second.models[0].name, "Claude From models.dev",
+            "the cached subset still enriches the catalog"
+        );
+
+        sync_with_models_dev(&configuration, &cache_path, &[], &fetch).expect("sync");
+        assert_eq!(fetches.get(), 2, "a new gateway model triggers a refetch");
+
+        // An expired subset is refetched; a failed refetch keeps the old one.
+        let mut cache = aperture::load_cache(&cache_path).expect("cache");
+        if let Some(snapshot) = cache.models_dev.as_mut() {
+            snapshot.checked_at -= aperture::MODELS_DEV_TTL_MILLIS + 1;
+        }
+        aperture::save_cache(&cache_path, &cache).expect("age cache");
+        let fetch_fails = || {
+            fetches.set(fetches.get() + 1);
+            None
+        };
+        let stale =
+            sync_with_models_dev(&configuration, &cache_path, &[], &fetch_fails).expect("sync");
+        assert_eq!(fetches.get(), 3);
+        assert_eq!(stale.models[0].name, "Claude From models.dev");
         server.join().expect("gateway server");
         fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn onboarding_offers_connector_tools_and_saves_the_choice() {
+        let (gateway, server) = gateway_server(vec![CATALOG.to_owned(), CATALOG.to_owned()]);
+        let directory = temporary_directory("onboarding");
+        let configuration_path = directory.join("aperture.json");
+        let cache_path = directory.join("aperture-cache.json");
+        // URL, dedicated only, keep every provider, enable connectors, save.
+        let mut input = io::Cursor::new(format!("{gateway}\n1\n\ny\n\n"));
+        let mut output = Vec::new();
+        let synced = std::cell::Cell::new(false);
+        let message = onboarding_at(
+            &configuration_path,
+            &cache_path,
+            &mut input,
+            &mut output,
+            &|_, _| {
+                synced.set(true);
+                Ok(SyncResult::default())
+            },
+        )
+        .expect("onboarding completes");
+        assert!(message.starts_with("Aperture onboarding completed."));
+        assert!(synced.get());
+        let transcript = String::from_utf8(output).expect("UTF-8 transcript");
+        assert!(
+            transcript.contains("Enable connector tools? [y/N]"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("  Connector tools: enabled"),
+            "{transcript}"
+        );
+        let saved = aperture::load_config(&configuration_path).expect("saved config");
+        assert!(saved.resolve().connectors_enabled);
+        assert!(saved.resolve().dedicated_enabled);
+        server.join().expect("gateway server");
+
+        // Negative control: an empty answer keeps connectors off.
+        let (gateway, server) = gateway_server(vec![CATALOG.to_owned(), CATALOG.to_owned()]);
+        let other = directory.join("second.json");
+        let mut input = io::Cursor::new(format!("{gateway}\n1\n\n\n\n"));
+        onboarding_at(&other, &cache_path, &mut input, &mut Vec::new(), &|_, _| {
+            Ok(SyncResult::default())
+        })
+        .expect("onboarding completes");
+        assert!(
+            !aperture::load_config(&other)
+                .expect("saved config")
+                .resolve()
+                .connectors_enabled
+        );
+        server.join().expect("gateway server");
+        fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn pinning_with_connectors_disabled_says_the_pin_is_inactive() {
+        let change = aperture::PinChange {
+            connector_id: "github".to_owned(),
+            pin_count: 1,
+            context_cost_warning: false,
+        };
+        let disabled = pin_message("github_list_repos", &change, &aperture::Resolved::default());
+        assert!(
+            disabled.contains("Connector tools are disabled")
+                && disabled.contains("connectors.enabled enabled"),
+            "{disabled}"
+        );
+        let enabled = pin_message(
+            "github_list_repos",
+            &change,
+            &aperture::Resolved {
+                connectors_enabled: true,
+                ..aperture::Resolved::default()
+            },
+        );
+        assert!(!enabled.contains("disabled"), "{enabled}");
+    }
+
+    #[test]
+    fn settings_pair_a_gateway_id_and_accept_the_upstream_mcp_key() {
+        let mut configuration = aperture::Config::default();
+        apply_setting(
+            &mut configuration,
+            "proxy.provider.zai-coding.gatewayId",
+            "zai",
+        )
+        .expect("pair gateway id");
+        apply_setting(&mut configuration, "mcp.enabled", "enabled").expect("mcp alias");
+        let resolved = configuration.resolve();
+        assert_eq!(resolved.upstream_providers[0].gateway_id(), "zai");
+        assert!(resolved.connectors_enabled);
+        assert!(settings_summary(&configuration).contains("gatewayId=zai"));
+        apply_setting(
+            &mut configuration,
+            "proxy.provider.zai-coding.gatewayId",
+            "zai-coding",
+        )
+        .expect("reset to the local id");
+        assert!(
+            configuration.resolve().upstream_providers[0]
+                .gateway_id
+                .is_empty()
+        );
+        assert!(
+            apply_setting(
+                &mut configuration,
+                "proxy.provider.zai-coding.gatewayId",
+                "a/b"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1725,11 +2073,14 @@ mod tests {
         assert_eq!(display_value("line\nnext", 32), "line next");
     }
 
-    fn gateway_server() -> (String, thread::JoinHandle<()>) {
+    /// Serves `/v1/models` once per body, in order, and returns the paths
+    /// it was asked for; any other path fails the test.
+    fn gateway_server(bodies: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind gateway stub");
         let address = listener.local_addr().expect("gateway address");
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            let mut paths = Vec::new();
+            for body in bodies {
                 let (mut stream, _) = listener.accept().expect("accept request");
                 let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
                 let mut request = String::new();
@@ -1742,13 +2093,8 @@ mod tests {
                     }
                 }
                 let path = request.split_whitespace().nth(1).expect("request path");
-                let body = match path {
-                    "/api/providers" => {
-                        r#"[{"id":"anthropic","name":"Anthropic","models":["claude"],"compatibility":{"anthropic_messages":true}}]"#
-                    }
-                    "/v1/models" => r#"{"data":[{"id":"claude"}]}"#,
-                    _ => panic!("unexpected request path {path}"),
-                };
+                assert_eq!(path, "/v1/models", "unexpected request path {path}");
+                paths.push(path.to_owned());
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1757,6 +2103,7 @@ mod tests {
                 .expect("write response");
                 stream.flush().expect("flush response");
             }
+            paths
         });
         (format!("http://{address}"), server)
     }

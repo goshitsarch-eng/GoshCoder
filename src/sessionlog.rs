@@ -44,7 +44,6 @@ use crate::llm;
 pub const FORMAT_VERSION: u32 = 3;
 pub const MAX_ENTRY_BYTES: usize = 16 << 20;
 pub const MAX_SESSION_BYTES: u64 = 256 << 20;
-pub const WARN_SESSION_BYTES: u64 = 32 << 20;
 
 const HEADER_TYPE: &str = "session";
 const TIMESTAMP_FORMAT: &[FormatItem<'static>] =
@@ -60,6 +59,10 @@ pub const TYPE_CUSTOM_MESSAGE: &str = "custom_message";
 pub const TYPE_LABEL: &str = "label";
 pub const TYPE_SESSION_INFO: &str = "session_info";
 pub const TYPE_TRANSCRIPT_RESET: &str = "transcript_reset";
+/// pi's append-only edit of one earlier entry's model context (session
+/// format v3, pi 0.87): `replacement` null omits the target, an object's
+/// `content` replaces the target's content.
+pub const TYPE_CONTEXT_EDIT: &str = "context_edit";
 
 const LOCK_HEARTBEAT: Duration = Duration::from_secs(2);
 const LOCK_STALE: Duration = Duration::from_secs(20);
@@ -324,12 +327,27 @@ pub struct Entry {
 
     #[serde(rename = "targetId", default, skip_serializing_if = "String::is_empty")]
     pub target_id: String,
+    /// A `context_edit`'s replacement. A present key, `null` included, is
+    /// `Some`, so an omission round-trips as `"replacement": null`.
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replacement: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+}
+
+fn present_value<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 impl Entry {

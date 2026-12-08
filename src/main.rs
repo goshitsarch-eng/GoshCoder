@@ -75,8 +75,8 @@ const SESSION_FLAGS: &str = r#"Flags:
   -m, -model <ref>      Model as provider/model, or a bare id when unambiguous
   -s, -system <text>    System prompt
   -thinking <level>     off, minimal, low, medium (default), high, xhigh, max
-  -tools[=false]        Built-in file and shell tools (on in chat)
-  -ralph[=false]        Long-running Ralph loops (on in chat)
+  -tools[=false]        Built-in file, shell and web tools (on in chat)
+  -ralph[=false]        Long-running Ralph loops (on in chat unless -tools=false)
   -planner              Start in Planner review mode (-plan is an alias)
   -C <dir>              Workspace directory for tools
   -continue             Reopen the most recent session for this workspace
@@ -87,7 +87,6 @@ const SESSION_FLAGS: &str = r#"Flags:
   -read-only            Open a session without claiming it
   -sessions-dir <dir>   Session storage root
   -fullscreen[=false]   Full-screen interface (chat; default on a terminal)
-  -claude-tui[=false]   pi-claude-code-tui look in line mode (chat)
   -quiet                Suppress session notices
 "#;
 
@@ -118,9 +117,11 @@ fn subcommand_help(args: &[String]) -> Option<String> {
                                without a path, JSONL goes to stdout
   import <path>                Adopt a session file
   share <id> --yes             Upload as a secret GitHub gist (needs gh)
-  rm <id>                      Delete a session
-  gc --older-than 30d [--keep-named] [--yes]
-                               Delete old sessions (a dry run without --yes)
+  rm <id>... [--yes]           Delete sessions of this workspace (asks first;
+                               another workspace's needs its full id or path)
+  gc --older-than 30d [--keep-named] [--all] [--yes]
+                               Delete old sessions of this workspace, or of
+                               every workspace with --all (a dry run without --yes)
 "
         .to_owned(),
         "prompts" => "Usage: goshcoder prompts <subcommand>
@@ -132,15 +133,17 @@ fn subcommand_help(args: &[String]) -> Option<String> {
         .to_owned(),
         "ralph" => "Usage: goshcoder ralph <subcommand>
 
-  start <name> <task>  Start a loop
-  list                 Loops in this workspace
-  status [name]        Progress of a loop
-  resume <name>        Resume a paused loop
-  stop <name>          Stop a loop
-  archive <name>       Archive a finished loop
+  start <name> <task>  Start a loop; the next chat session here picks it up
+  list [--archived]    Loops in this workspace
+  status [name]        Progress of a loop (the active one without a name)
+  resume <name>        Resume a paused loop at its next iteration
+  stop [name]          Pause a loop (alias: pause)
+  complete [name]      Mark a loop finished (alias: finish)
+  archive <name>       Archive a loop that is not active
   delete <name>        Delete a loop
 "
         .to_owned(),
+        "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. Trust is kept per repository root in the agent directory.\n".to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
         "auth" => return None,
@@ -165,6 +168,7 @@ Usage:
   goshcoder ralph <subcommand>       Manage Ralph loops
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
+  goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
   goshcoder version                  Print the version
 
 `run` and `chat` speak `openai-completions`, `openai-responses`,
@@ -403,6 +407,11 @@ fn main() {
         interrupt::reset_default();
     }
     if let Err(error) = run() {
+        // `goshcoder sessions show … | head`: the reader went away, which is
+        // not a failure worth reporting.
+        if is_broken_pipe(error.as_ref()) {
+            std::process::exit(0);
+        }
         if !error.is::<AlreadyReported>() {
             eprintln!("error: {error}");
         }
@@ -413,11 +422,85 @@ fn main() {
     }
 }
 
+/// `goshcoder trust [off|status] [dir]`: the CLI form of `/trust`, for
+/// workspaces that `run` should treat as trusted.
+fn trust_command(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut trusted = Some(true);
+    let mut directory = None;
+    for argument in args {
+        match argument.as_str() {
+            "on" | "--on" => trusted = Some(true),
+            "off" | "--off" | "revoke" | "--revoke" => trusted = Some(false),
+            "status" | "--status" => trusted = None,
+            other if directory.is_none() && !other.starts_with('-') => directory = Some(other),
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?}; usage: goshcoder trust [off|status] [dir]"
+                )
+                .into());
+            }
+        }
+    }
+    let workspace = match directory {
+        Some(directory) => std::path::PathBuf::from(directory),
+        None => std::env::current_dir()?,
+    };
+    let root = resources::ResourcePaths::new(&workspace, config::agent_dir())?.project_root();
+    match trusted {
+        None => {
+            let state = if config::is_project_trusted(&root) {
+                "trusted"
+            } else {
+                "not trusted"
+            };
+            println!("{} is {state}", root.display());
+        }
+        Some(trusted) => {
+            config::ensure_agent_dir()?;
+            config::set_project_trusted(&root, trusted)?;
+            let verb = if trusted {
+                "Trusted"
+            } else {
+                "No longer trusting"
+            };
+            println!(
+                "{verb} {}: its own SYSTEM.md, prompts and skills {} load.",
+                root.display(),
+                if trusted { "now" } else { "no longer" }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether `error`, or anything in its source chain, is a write to a closed
+/// pipe.
+fn is_broken_pipe(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(help) = subcommand_help(&args) {
         print!("{help}");
         return Ok(());
+    }
+    let informational = matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "-v" | "version" | "--help" | "-h" | "help")
+    );
+    if !informational {
+        config::require_agent_dir()?;
     }
     match args.first().map(String::as_str) {
         Some("--version" | "-v" | "version") => {
@@ -445,6 +528,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("grok-cli") => provider_cli::grok_cli_command(&args[1..]),
         Some("sessions") => sessions::command(&args[1..]),
         Some("prompts") => prompts::command(&args[1..]),
+        Some("trust") => trust_command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
@@ -533,6 +617,9 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     let render_lock = Arc::new(Mutex::new(()));
     let color = color_enabled();
+    // A pipe gets the model's text byte for byte; a terminal never gets its
+    // escape sequences.
+    let sanitize_stdout = io::stdout().is_terminal();
     let agent = prepared.runtime.agent().clone();
     let _render_subscription = agent.subscribe({
         let render_lock = Arc::clone(&render_lock);
@@ -542,7 +629,7 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut stdout = io::stdout().lock();
             let mut stderr = io::stderr().lock();
-            let _ = render_run_event(event, &mut stdout, &mut stderr, color);
+            let _ = render_run_event(event, &mut stdout, &mut stderr, color, sanitize_stdout);
         }
     });
 
@@ -556,21 +643,26 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     prepared.runtime.sync()?;
     // Notices were printed as they arrived (`live_notices`); only clear them.
     let _ = runtime::drain_session_notices(&prepared.runtime);
-    // pi's print mode exits 1 when the final turn failed or was aborted, so
-    // scripts can tell a provider error from an answer.
-    let failed = agent
+    // pi's print mode exits 1 when the final turn failed, was aborted, or
+    // stopped at the output token limit (pi #10799), so scripts can tell a
+    // provider error or a cut-off answer from a complete one.
+    let last_stop = agent
         .state()
         .messages
         .iter()
         .rev()
         .find_map(|message| match message {
-            llm::Message::Assistant(message) => Some(
-                message.stop_reason == stream::STOP_ERROR
-                    || message.stop_reason == stream::STOP_ABORTED,
-            ),
+            llm::Message::Assistant(message) => Some(message.stop_reason.clone()),
             _ => None,
         });
-    if failed == Some(true) {
+    if last_stop.as_deref() == Some(stream::STOP_LENGTH) {
+        eprintln!("Response was truncated: the model reached its output token limit.");
+        return Err(Box::new(AlreadyReported));
+    }
+    if last_stop
+        .as_deref()
+        .is_some_and(|stop| stop == stream::STOP_ERROR || stop == stream::STOP_ABORTED)
+    {
         return Err(Box::new(AlreadyReported));
     }
     Ok(())
@@ -579,19 +671,36 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 /// Renders an agent lifecycle event using the original command's stdout/stderr
 /// separation. It is intentionally independent of terminal state so tests and
 /// future line-mode chat can reuse it.
+/// Prints one agent event for `run` and line-mode chat.
+///
+/// Model text, thinking, errors and tool output are untrusted: a
+/// prompt-injected model or a file a tool printed could carry escape
+/// sequences (OSC 52 clipboard writes, title changes, cursor movement).
+/// stderr is always a human's terminal and is always sanitised; stdout is
+/// sanitised when `sanitize_stdout` says it is a terminal too. The fullscreen
+/// interface sanitises everything it draws in the same way.
 fn render_run_event<Out: Write, Err: Write>(
     event: &agent::Event,
     stdout: &mut Out,
     stderr: &mut Err,
     color: bool,
+    sanitize_stdout: bool,
 ) -> io::Result<()> {
+    let clean = markdown::sanitize_terminal_text;
+    let out = |text: &str| -> String {
+        if sanitize_stdout {
+            clean(text)
+        } else {
+            text.to_owned()
+        }
+    };
     match event.kind {
         agent::EventKind::MessageUpdate => {
             if let Some(update) = event.assistant_event.as_ref() {
                 match update.event_type.as_str() {
-                    stream::EVENT_TEXT_DELTA => write!(stdout, "{}", update.delta)?,
+                    stream::EVENT_TEXT_DELTA => write!(stdout, "{}", out(&update.delta))?,
                     stream::EVENT_THINKING_DELTA => {
-                        write!(stderr, "{}", dim(&update.delta, color))?;
+                        write!(stderr, "{}", dim(&clean(&update.delta), color))?;
                     }
                     stream::EVENT_THINKING_END => writeln!(stderr)?,
                     _ => {}
@@ -603,9 +712,11 @@ fn render_run_event<Out: Write, Err: Write>(
                 if !event.assistant_was_streamed {
                     for content in &message.content {
                         match content {
-                            llm::ContentBlock::Text(text) => write!(stdout, "{}", text.text)?,
+                            llm::ContentBlock::Text(text) => {
+                                write!(stdout, "{}", out(&text.text))?;
+                            }
                             llm::ContentBlock::Thinking(thinking) => {
-                                write!(stderr, "{}", dim(&thinking.thinking, color))?;
+                                write!(stderr, "{}", dim(&clean(&thinking.thinking), color))?;
                             }
                             llm::ContentBlock::Image(_) | llm::ContentBlock::ToolCall(_) => {}
                         }
@@ -616,7 +727,12 @@ fn render_run_event<Out: Write, Err: Write>(
                     // says the same with its "Interrupted" line.
                     writeln!(stderr, "\n{}", dim("(interrupted)", color))?;
                 } else if !message.error_message.is_empty() {
-                    writeln!(stderr, "{} {}", dim("error:", color), message.error_message)?;
+                    writeln!(
+                        stderr,
+                        "{} {}",
+                        dim("error:", color),
+                        clean(&message.error_message)
+                    )?;
                 }
             }
         }
@@ -627,7 +743,12 @@ fn render_run_event<Out: Write, Err: Write>(
             } else {
                 format!("{} {arguments}", event.tool_name)
             };
-            writeln!(stderr, "\n{} {}", dim("→", color), bold(&activity, color))?;
+            writeln!(
+                stderr,
+                "\n{} {}",
+                dim("→", color),
+                bold(&clean(&activity), color)
+            )?;
         }
         agent::EventKind::ToolExecutionEnd => {
             let status = if event.is_error { "✗" } else { "✓" };
@@ -636,8 +757,11 @@ fn render_run_event<Out: Write, Err: Write>(
             writeln!(
                 stderr,
                 "{} {}",
-                dim(&format!("{status} {}:", event.tool_name), color),
-                dim(&first_line(&tool_result_text(event.result.as_ref())), color)
+                dim(&format!("{status} {}:", clean(&event.tool_name)), color),
+                dim(
+                    &first_line(&clean(&tool_result_text(event.result.as_ref()))),
+                    color
+                )
             )?;
         }
         agent::EventKind::TurnEnd => writeln!(stdout)?,
@@ -679,7 +803,8 @@ fn render_run_event<Out: Write, Err: Write>(
         | agent::EventKind::ToolExecutionUpdate
         | agent::EventKind::ModelChange
         | agent::EventKind::ThinkingLevelChange
-        | agent::EventKind::TranscriptReset => {}
+        | agent::EventKind::TranscriptReset
+        | agent::EventKind::ContextOmitted => {}
     }
     stdout.flush()?;
     stderr.flush()
@@ -793,12 +918,18 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         let _ = agent_event_sender.send(event.clone());
     });
 
-    // A panic anywhere on the UI thread must not leave the shell in raw mode
-    // on the alternate screen; the hook restores the terminal before the
-    // default hook prints the message.
+    // A panic on the UI thread must not leave the shell in raw mode on the
+    // alternate screen; the hook restores the terminal before the default
+    // hook prints the message. Only that thread: workers' panics are caught
+    // and reported where they happen (a tool's error, a failed turn) while
+    // the interface keeps running, and leaving raw mode under it would
+    // garble every frame drawn afterwards.
+    let ui_thread = thread::current().id();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal_modes();
+        if thread::current().id() == ui_thread {
+            restore_terminal_modes();
+        }
         previous_hook(info);
     }));
 
@@ -1035,6 +1166,7 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
     let agent = prepared.runtime.agent().clone();
     let render_lock = Arc::new(Mutex::new(()));
     let color = color_enabled();
+    let sanitize_stdout = io::stdout().is_terminal();
     let _render_subscription = agent.subscribe({
         let render_lock = Arc::clone(&render_lock);
         move |event| {
@@ -1043,7 +1175,7 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut stdout = io::stdout().lock();
             let mut stderr = io::stderr().lock();
-            let _ = render_run_event(event, &mut stdout, &mut stderr, color);
+            let _ = render_run_event(event, &mut stdout, &mut stderr, color, sanitize_stdout);
         }
     });
 
@@ -1103,6 +1235,9 @@ fn line_interactive_loop(
         line_editor::install_interrupt_handler();
         termination::install();
         let agent = prepared.runtime.agent().clone();
+        // A `/btw` question waits here as a main reply does, but on its own
+        // cancellation: pi-btw's Ctrl+C cancels the side response too.
+        let side_threads = prepared.btw.clone();
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(50));
@@ -1112,11 +1247,13 @@ fn line_interactive_loop(
                 if termination::requested().is_some() {
                     let _ = agent.take_queued_messages();
                     agent.abort();
+                    side_threads.cancel_all();
                 }
                 if line_editor::take_interrupts() > 0 {
                     eprintln!("\n^C aborting the response");
                     let _ = agent.take_queued_messages();
                     agent.abort();
+                    side_threads.cancel_all();
                 }
             }
         });
@@ -1142,16 +1279,22 @@ fn line_interactive_loop(
         if input.is_empty() {
             continue;
         }
-        let input = match prepared.expand_resource_input(input) {
-            Ok(Some(expanded)) => expanded,
-            Ok(None) => input.to_owned(),
-            Err(error) => {
-                eprintln!("error: {error}");
-                continue;
+        // Built-ins before templates and skills, and expanded text is a
+        // prompt, never a command (see `is_builtin_command`).
+        let (input, expanded) = if is_builtin_command(input) {
+            (input.to_owned(), false)
+        } else {
+            match prepared.expand_resource_input(input) {
+                Ok(Some(expanded)) => (expanded, true),
+                Ok(None) => (input.to_owned(), false),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    continue;
+                }
             }
         };
 
-        if input.starts_with('/') {
+        if !expanded && input.starts_with('/') {
             let mut app = App::new();
             app.streaming = prepared.runtime.agent().state().is_streaming;
             let mut view = InteractiveView::default();
@@ -1334,9 +1477,10 @@ struct AnchoredNotice {
 }
 
 /// The retry `turns::run_prompt` announced and is sleeping before.
+/// A retry the agent is waiting to send: the `retry`th of `retries`.
 struct RetryWait {
-    attempt: u32,
-    attempts: u32,
+    retry: u32,
+    retries: u32,
     fires_at: Instant,
 }
 
@@ -1429,7 +1573,7 @@ fn event_loop(
             return Ok(());
         }
         if app.expire_quit_arm() {
-            if view.activity.starts_with("Press Ctrl+C again") {
+            if view.activity == state::QUIT_PROMPT {
                 view.activity = "Ready".to_owned();
             }
             dirty = true;
@@ -1452,20 +1596,36 @@ fn event_loop(
         // Every event already queued (a key-repeat burst, a large paste) is
         // applied before the next draw instead of costing one frame each.
         loop {
-            dirty = true;
             let status_before = app.status.clone();
             let action = match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    dirty = true;
+                    app.handle_key(key)
+                }
                 Event::Paste(text) => {
+                    dirty = true;
                     app.paste(&text);
                     Action::None
                 }
+                // Mouse capture reports every pointer movement, and only the
+                // wheel does anything here: a move or a click must not cost
+                // a full rebuild of a long transcript.
                 Event::Mouse(mouse) => {
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => app.scroll_up(3),
-                        MouseEventKind::ScrollDown => app.scroll_down(3),
+                        MouseEventKind::ScrollUp => {
+                            dirty = true;
+                            app.scroll_up(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            dirty = true;
+                            app.scroll_down(3);
+                        }
                         _ => {}
                     }
+                    Action::None
+                }
+                Event::Resize(..) | Event::FocusGained | Event::FocusLost => {
+                    dirty = true;
                     Action::None
                 }
                 _ => Action::None,
@@ -1709,7 +1869,8 @@ fn drain_interactive_events(
             | agent::EventKind::ToolExecutionUpdate
             | agent::EventKind::ModelChange
             | agent::EventKind::ThinkingLevelChange
-            | agent::EventKind::TranscriptReset => {}
+            | agent::EventKind::TranscriptReset
+            | agent::EventKind::ContextOmitted => {}
         }
     }
     while let Ok(result) = turn_results.try_recv() {
@@ -1770,20 +1931,32 @@ fn drain_interactive_events(
         if notice.kind == "retry"
             && let Some((retry, summary)) = parse_retry_notice(&notice.text)
         {
+            // Anchored where the failed reply is: the retry takes that reply
+            // out of the transcript and its answer takes the same place, so
+            // anchoring after it would leave the notice below the answer.
+            let anchor = view.message_count;
+            let failed_last = matches!(
+                prepared.runtime.agent().state().messages.last(),
+                Some(llm::Message::Assistant(message)) if !message.error_message.is_empty()
+            );
+            if failed_last {
+                view.message_count = anchor.saturating_sub(1);
+            }
             append_view_message(
                 view,
                 MessageRole::Notice,
                 format!(
-                    "{summary}. Retrying in {}s (attempt {} of {}).",
+                    "{summary}. Retrying in {}s (retry {} of {}).",
                     retry
                         .fires_at
                         .saturating_duration_since(Instant::now())
                         .as_secs_f64()
                         .round(),
-                    retry.attempt,
-                    retry.attempts
+                    retry.retry,
+                    retry.retries
                 ),
             );
+            view.message_count = anchor;
             view.retry = Some(retry);
             // The failed attempt ended the agent run, but the turn is still
             // going until the retry succeeds or gives up.
@@ -1800,11 +1973,11 @@ fn drain_interactive_events(
     changed
 }
 
-/// Reads `turns`' retry notice ("attempt 1 of 3 in 2s: <error>") into the
-/// countdown the status bar shows. `turns` numbers retries; the interface
-/// numbers attempts, the first request being attempt 1.
+/// Reads `turns`' retry notice ("retry 1 of 3 in 2s: <error>") into the
+/// countdown the status bar shows. Every surface counts retries the same way
+/// (`run` prints the notice itself), so the first resend is "retry 1 of 3".
 fn parse_retry_notice(text: &str) -> Option<(RetryWait, String)> {
-    let rest = text.strip_prefix("attempt ")?;
+    let rest = text.strip_prefix("retry ")?;
     let (retry, rest) = rest.split_once(" of ")?;
     let (retries, rest) = rest.split_once(" in ")?;
     let (seconds, summary) = rest.split_once("s: ")?;
@@ -1813,8 +1986,8 @@ fn parse_retry_notice(text: &str) -> Option<(RetryWait, String)> {
     let seconds = seconds.trim().parse::<f64>().ok()?;
     Some((
         RetryWait {
-            attempt: retry + 1,
-            attempts: retries + 1,
+            retry,
+            retries,
             fires_at: Instant::now() + Duration::from_secs_f64(seconds.max(0.0)),
         },
         summary.trim().trim_end_matches('.').to_owned(),
@@ -1841,9 +2014,15 @@ fn finish_pending_btw(
             append_view_message(view, MessageRole::Error, error);
         }
         Ok(()) => match prepared.btw.thread(&thread_id) {
-            Err(error) => {
-                view.activity = "BTW side thread failed".to_owned();
-                append_view_message(view, MessageRole::Error, error.to_string());
+            // A first question cancelled before any answer takes its empty
+            // thread with it, as in pi-btw.
+            Err(_) => {
+                view.activity = "BTW side thread cancelled".to_owned();
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("BTW · {thread_id} was cancelled."),
+                );
             }
             Ok(thread) => match turn_index.and_then(|index| thread.turns.get(index)) {
                 Some(turn) if turn.kind == btw::TurnKind::Answered => {
@@ -1990,11 +2169,22 @@ fn finish_login(
     match result {
         Ok(()) => {
             catalog.clear_oauth_refresh_failure(provider);
+            // What the line-mode login path already does: a Grok CLI login
+            // makes `image_gen` available, and a Muse login has a live model
+            // list to fetch. Both check for the credential themselves.
+            prepared.sync_image_tool();
+            prepared.refresh_meta_muse_models();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
                 format!("Logged in to {provider}. Credentials saved to {saved} (mode 0600).")
             } else {
-                format!("Stored an API key for {provider} in {saved} (mode 0600).")
+                let note = catalog
+                    .credentials()
+                    .and_then(|store| store.read_raw(provider).ok().flatten())
+                    .and_then(|credential| catalog::interpreted_key_note(credential.key()))
+                    .map(|note| format!("\nNote: {note}."))
+                    .unwrap_or_default();
+                format!("Stored an API key for {provider} in {saved} (mode 0600).{note}")
             };
             append_view_message(
                 view,
@@ -2080,15 +2270,22 @@ fn submit_interactive_input<'a>(
         view.activity = "Ready".to_owned();
     }
     let typed = input.clone();
-    let input = match prepared.expand_resource_input(&input) {
-        Ok(Some(expanded)) => expanded,
-        Ok(None) => input,
-        Err(error) => {
-            append_view_message(view, MessageRole::Error, error.to_string());
-            return CommandDispatch::Handled;
+    // Built-in commands first; a template or skill expands into a prompt for
+    // the model and is never dispatched again as a command, even when its
+    // text starts with `/`.
+    let (input, expanded) = if is_builtin_command(&input) {
+        (input, false)
+    } else {
+        match prepared.expand_resource_input(&input) {
+            Ok(Some(expanded)) => (expanded, true),
+            Ok(None) => (input, false),
+            Err(error) => {
+                append_view_message(view, MessageRole::Error, error.to_string());
+                return CommandDispatch::Handled;
+            }
         }
     };
-    if input.starts_with('/') {
+    if !expanded && input.starts_with('/') {
         if echoes_command(&input) {
             echo_command(view, &typed);
         }
@@ -2107,6 +2304,18 @@ fn submit_interactive_input<'a>(
         return CommandDispatch::Handled;
     }
     let agent = prepared.runtime.agent().clone();
+    // A side answer in flight makes the view busy while the main agent is
+    // idle, so steering or a follow-up would wait in a queue nothing runs.
+    // pi-btw fixed the same trap for main submissions with BTW open.
+    if view.pending_btw_thread.is_some() && !agent.state().is_streaming {
+        app.set_input(&typed);
+        append_view_message(
+            view,
+            MessageRole::Error,
+            "Wait for the BTW side answer before sending to the main conversation; your message is back in the editor.",
+        );
+        return CommandDispatch::Handled;
+    }
     if follow_up {
         agent.follow_up(llm::Message::User(llm::UserMessage::text(
             input,
@@ -2191,7 +2400,7 @@ fn hotkeys_text(fullscreen: bool) -> String {
         "Ctrl-J      insert a newline (Shift-Enter needs a terminal with the kitty keyboard protocol)"
     };
     format!(
-        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nPgUp/PgDn   scroll the transcript; Ctrl-Home/Ctrl-End jump to top/bottom\nEsc         close the palette, clear input (Up brings it back), or abort a response\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty"
+        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nPgUp/PgDn   scroll the transcript; Ctrl-Home/Ctrl-End jump to top/bottom\nEsc         close the palette, clear input (Up brings it back), or abort a response\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty (also asks twice when not saved)"
     )
 }
 
@@ -2261,7 +2470,7 @@ fn dispatch_ralph_slash_command<'a>(
     };
 
     let mut command = match if rest.is_empty() {
-        Ok(ralph::RalphCommand::Status)
+        Ok(ralph::RalphCommand::Status { name: None })
     } else {
         ralph::parse_command(rest)
     } {
@@ -2278,7 +2487,7 @@ fn dispatch_ralph_slash_command<'a>(
     }
     let mutates = !matches!(
         &command,
-        ralph::RalphCommand::List { .. } | ralph::RalphCommand::Status
+        ralph::RalphCommand::List { .. } | ralph::RalphCommand::Status { .. }
     );
     if mutates
         && (app.streaming || view.turn_pending || prepared.runtime.agent().state().is_streaming)
@@ -2335,18 +2544,45 @@ fn dispatch_ralph_slash_command<'a>(
         Ok(ralph::CommandResult::Status(None)) => {
             append_view_message(view, MessageRole::Command, "No active loop.");
         }
+        // Upstream's resume queues the iteration prompt; starting the turn
+        // here does the same without waiting for the user to type.
         Ok(ralph::CommandResult::Resumed(state)) => {
+            let task = match ralph_runtime.store().read_task(&state) {
+                Ok(task) => task,
+                Err(error) => {
+                    append_view_message(view, MessageRole::Error, error.to_string());
+                    return CommandDispatch::Handled;
+                }
+            };
             append_view_message(
                 view,
                 MessageRole::Notice,
                 format!("resumed {} at iteration {}", state.name, state.iteration),
             );
+            begin_interactive_turn(
+                view,
+                prepared.runtime.agent().clone(),
+                prepared.runtime.notice_sender(),
+                turn_sender,
+                ralph::build_prompt(&state, &task, ralph::is_reflection_iteration(&state)),
+                "Resuming Ralph iteration",
+            );
         }
-        Ok(ralph::CommandResult::Stopped(state)) => {
+        Ok(ralph::CommandResult::Paused(state)) => {
             append_view_message(
                 view,
                 MessageRole::Notice,
-                format!("stopped {} at iteration {}", state.name, state.iteration),
+                format!(
+                    "paused {} at iteration {}; /ralph resume {} continues it",
+                    state.name, state.iteration, state.name
+                ),
+            );
+        }
+        Ok(ralph::CommandResult::Completed(state)) => {
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                format!("completed {} at iteration {}", state.name, state.iteration),
             );
         }
         Ok(ralph::CommandResult::Archived(name)) => {
@@ -2360,6 +2596,21 @@ fn dispatch_ralph_slash_command<'a>(
     CommandDispatch::Handled
 }
 
+/// Session changes wait for a side answer in flight: it belongs to the
+/// session it was asked in, which pi-btw enforces by ending the side flow
+/// with its session.
+fn btw_blocks_session_change(view: &mut InteractiveView) -> bool {
+    if view.pending_btw_thread.is_none() {
+        return false;
+    }
+    append_view_message(
+        view,
+        MessageRole::Error,
+        "Wait for the BTW side answer, or press Esc to cancel it, before changing sessions.",
+    );
+    true
+}
+
 /// Handles independent, in-memory side discussions without adding their turns
 /// to the main session transcript.
 fn dispatch_btw_slash_command<'a>(
@@ -2368,89 +2619,130 @@ fn dispatch_btw_slash_command<'a>(
     prepared: &'a runtime::PreparedSession,
     turn_sender: Sender<Result<(), String>>,
     rest: &str,
+    fullscreen: bool,
 ) -> CommandDispatch<'a> {
-    let (action, argument) = split_prompt_action(rest);
-    match action.to_ascii_lowercase().as_str() {
-        "" | "list" => {
+    match btw::parse_command(rest, |id| prepared.btw.thread(id).is_ok()) {
+        btw::Command::List => {
             append_view_message(view, MessageRole::Command, list_btw_threads(prepared));
         }
-        "resume" => {
-            let (thread_id, question) = split_prompt_action(argument);
-            if thread_id.is_empty() || question.is_empty() {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "usage: /btw resume <thread-id> <question>",
-                );
-            } else if let Err(error) = prepared.btw.resume_thread(thread_id) {
-                append_view_message(view, MessageRole::Error, error.to_string());
-            } else {
-                report_btw_selection_warnings(view, prepared);
+        btw::Command::Resume { thread, question } => {
+            if btw_ready(app, view, prepared) {
+                match prepared.btw.resume_thread(thread) {
+                    Ok(_) => start_btw_question(
+                        app,
+                        view,
+                        prepared,
+                        turn_sender,
+                        thread.to_owned(),
+                        question.to_owned(),
+                    ),
+                    Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
+                }
+            }
+        }
+        btw::Command::Bring { thread, scope } => {
+            bring_btw_context(app, view, prepared, thread, scope, fullscreen);
+        }
+        btw::Command::Settings(command) => dispatch_btw_settings(view, prepared, command),
+        btw::Command::Question(question) => {
+            if btw_ready(app, view, prepared) {
+                let state = prepared.runtime.agent().state();
+                let created = prepared.btw.create_thread(&state);
                 start_btw_question(
                     app,
                     view,
                     prepared,
                     turn_sender,
-                    thread_id.to_owned(),
+                    created.thread.id,
                     question.to_owned(),
                 );
             }
         }
-        "bring" => {
-            let (thread_id, scope) = split_prompt_action(argument);
-            if thread_id.is_empty() {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "usage: /btw bring <thread-id> [latest|all|from:N]",
-                );
-            } else {
-                match btw::parse_bring_selection(scope)
-                    .map_err(|error| error.to_string())
-                    .and_then(|scope| {
-                        prepared
-                            .btw
-                            .bring_to_main(thread_id, scope)
-                            .map_err(|error| error.to_string())
-                    }) {
-                    // "Bring to main" means into the main conversation: the
-                    // context goes into the composer to edit and send, as
-                    // the original extension does.
-                    Ok(output) => {
-                        app.set_input(&output.text);
-                        append_view_message(
-                            view,
-                            MessageRole::Notice,
-                            format!(
-                                "Brought {} from {} (about {} tokens) into the editor. Edit it, then press Enter to send it to the main conversation.",
-                                plural(output.segments.len(), "message", "messages"),
-                                output.thread_id,
-                                output.estimated_tokens
-                            ),
-                        );
-                    }
-                    Err(error) => append_view_message(view, MessageRole::Error, error),
-                }
-            }
-        }
-        "settings" => dispatch_btw_settings(view, prepared, argument),
-        _ => {
-            let state = prepared.runtime.agent().state();
-            let created = prepared.btw.create_thread(&state);
-            for warning in &created.selection.warnings {
-                append_view_message(view, MessageRole::Notice, warning.clone());
-            }
-            start_btw_question(
-                app,
-                view,
-                prepared,
-                turn_sender,
-                created.thread.id,
-                rest.trim().to_owned(),
-            );
-        }
     }
     CommandDispatch::Handled
+}
+
+/// Whether a side question may start: nothing else is running and a side
+/// model is available. Says why not, along with any settings warnings.
+fn btw_ready(app: &App, view: &mut InteractiveView, prepared: &runtime::PreparedSession) -> bool {
+    let state = prepared.runtime.agent().state();
+    if app.streaming || view.turn_pending || state.is_streaming {
+        append_view_message(
+            view,
+            MessageRole::Error,
+            "Wait for the active response before opening /btw.",
+        );
+        return false;
+    }
+    let selection = prepared.btw.resolve_selection(&state);
+    for warning in selection.warnings {
+        append_view_message(view, MessageRole::Notice, warning);
+    }
+    // pi-btw stops with "No available model for /btw" (btw.ts) rather than
+    // creating a thread whose request cannot go anywhere.
+    if !runtime::model_is_selected(&selection.model) {
+        append_view_message(
+            view,
+            MessageRole::Error,
+            "No available model for /btw. Choose one with /login or /model, or set a side model with /btw settings model <provider/model>.",
+        );
+        return false;
+    }
+    true
+}
+
+/// `/btw bring`: hands a thread's exchange to the main conversation.
+fn bring_btw_context(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    thread: &str,
+    scope: &str,
+    fullscreen: bool,
+) {
+    let output = match btw::parse_bring_selection(scope)
+        .map_err(|error| error.to_string())
+        .and_then(|scope| {
+            prepared
+                .btw
+                .bring_to_main(thread, scope)
+                .map_err(|error| error.to_string())
+        }) {
+        Ok(output) => output,
+        Err(error) => {
+            append_view_message(view, MessageRole::Error, error);
+            return;
+        }
+    };
+    let what = format!(
+        "{} from {} (about {} tokens)",
+        plural(output.segments.len(), "message", "messages"),
+        output.thread_id,
+        output.estimated_tokens
+    );
+    if fullscreen {
+        // "Bring to main" means into the main conversation: the context goes
+        // into the composer to edit and send, as the original extension does.
+        app.set_input(&output.text);
+        append_view_message(
+            view,
+            MessageRole::Notice,
+            format!(
+                "Brought {what} into the editor. Edit it, then press Enter to send it to the main conversation."
+            ),
+        );
+    } else {
+        // Line mode has no editor to fill (each prompt reads a fresh line),
+        // so the text is shown to copy rather than silently dropped.
+        append_view_message(view, MessageRole::Command, output.text);
+        append_view_message(
+            view,
+            MessageRole::Notice,
+            format!(
+                "Above: {what}. Paste it into your next prompt to send it to the main conversation."
+            ),
+        );
+    }
 }
 
 fn list_btw_threads(prepared: &runtime::PreparedSession) -> String {
@@ -2463,10 +2755,12 @@ fn list_btw_threads(prepared: &runtime::PreparedSession) -> String {
     };
     let mut lines = vec![
         format!("BTW side threads ({storage}):"),
-        "  /btw <question>                       start a fresh side thread".to_owned(),
-        "  /btw resume <id> <question>           continue one".to_owned(),
-        "  /btw bring <id> [latest|all|from:N]   show side context".to_owned(),
-        "  /btw settings [level|remember]        view/change preferences".to_owned(),
+        "  /btw <question>                           start a fresh side thread".to_owned(),
+        "  /btw resume <id> <question>               continue one".to_owned(),
+        "  /btw bring <id> [latest|all|from:N]       bring its exchange to the main conversation"
+            .to_owned(),
+        "  /btw settings [model|thinking <value>]    view or change the side model and thinking"
+            .to_owned(),
     ];
     let threads = prepared.btw.list_threads();
     if threads.is_empty() {
@@ -2483,85 +2777,62 @@ fn list_btw_threads(prepared: &runtime::PreparedSession) -> String {
     lines.join("\n")
 }
 
+/// `/btw settings`: shows or changes the side model and thinking level in
+/// `pi-btw.json`. `main` restores pi-btw's "Same as main thread" choice by
+/// removing the override.
 fn dispatch_btw_settings(
     view: &mut InteractiveView,
     prepared: &runtime::PreparedSession,
-    argument: &str,
+    command: btw::SettingsCommand<'_>,
 ) {
-    let (setting, value) = split_prompt_action(argument);
-    if setting.is_empty() {
-        let settings = prepared.btw.read_settings();
-        if settings.kind == btw::SettingsKind::Invalid {
-            append_view_message(view, MessageRole::Error, settings.reason);
-            return;
-        }
-        let model = if settings.settings.model.is_empty() {
-            "current session model"
-        } else {
-            &settings.settings.model
-        };
-        let thinking = if settings.settings.thinking_level.is_empty() {
-            "current session level"
-        } else {
-            &settings.settings.thinking_level
-        };
-        append_view_message(
-            view,
-            MessageRole::Command,
-            format!(
-                "pi-btw settings ({})\n  model: {model}\n  thinking: {thinking}\n  remember changes: {}",
-                prepared.btw.settings_path().display(),
-                settings.settings.effective_remember()
-            ),
-        );
-        return;
-    }
-
-    let patch = match setting.to_ascii_lowercase().as_str() {
-        "remember" => match value.to_ascii_lowercase().as_str() {
-            "on" | "true" => btw::SettingsPatch {
-                remember_thinking_level_changes: btw::SettingChange::Set(true),
-                ..btw::SettingsPatch::default()
-            },
-            "off" | "false" => btw::SettingsPatch {
-                remember_thinking_level_changes: btw::SettingChange::Set(false),
-                ..btw::SettingsPatch::default()
-            },
-            _ => {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "usage: /btw settings remember <on|off>",
-                );
+    let same_as_main = |value: &str| value.eq_ignore_ascii_case("main");
+    let patch = match command {
+        btw::SettingsCommand::Show => {
+            let settings = prepared.btw.read_settings();
+            if settings.kind == btw::SettingsKind::Invalid {
+                append_view_message(view, MessageRole::Error, settings.reason);
                 return;
             }
-        },
-        "model" => {
-            if value.is_empty() {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "usage: /btw settings model <provider/model>",
-                );
-                return;
-            }
-            btw::SettingsPatch {
-                model: btw::SettingChange::Set(value.to_owned()),
-                ..btw::SettingsPatch::default()
-            }
-        }
-        level if value.is_empty() => btw::SettingsPatch {
-            thinking_level: btw::SettingChange::Set(level.to_owned()),
-            ..btw::SettingsPatch::default()
-        },
-        _ => {
+            let state = prepared.runtime.agent().state();
+            let model = if settings.settings.model.is_empty() {
+                format!(
+                    "Same as main thread (currently {})",
+                    model_label(&state.model)
+                )
+            } else {
+                settings.settings.model.clone()
+            };
+            let thinking = if settings.settings.thinking_level.is_empty() {
+                format!("Same as main thread (currently {})", state.thinking_level)
+            } else {
+                settings.settings.thinking_level.clone()
+            };
             append_view_message(
                 view,
-                MessageRole::Error,
-                "usage: /btw settings [level|remember <on|off>|model <provider/model>]",
+                MessageRole::Command,
+                format!(
+                    "pi-btw settings ({})\n  model: {model}\n  thinking: {thinking}\nChange them with /btw settings model <provider/model|main> or /btw settings thinking <level|main>.",
+                    prepared.btw.settings_path().display(),
+                ),
             );
             return;
         }
+        btw::SettingsCommand::Model(value) => btw::SettingsPatch {
+            model: if same_as_main(value) {
+                btw::SettingChange::Clear
+            } else {
+                btw::SettingChange::Set(value.to_owned())
+            },
+            ..btw::SettingsPatch::default()
+        },
+        btw::SettingsCommand::Thinking(value) => btw::SettingsPatch {
+            thinking_level: if same_as_main(value) {
+                btw::SettingChange::Clear
+            } else {
+                btw::SettingChange::Set(value.to_ascii_lowercase())
+            },
+            ..btw::SettingsPatch::default()
+        },
     };
     match prepared.btw.update_settings(patch) {
         Ok(_) => {
@@ -2569,13 +2840,6 @@ fn dispatch_btw_settings(
             append_view_message(view, MessageRole::Notice, "BTW settings saved.");
         }
         Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
-    }
-}
-
-fn report_btw_selection_warnings(view: &mut InteractiveView, prepared: &runtime::PreparedSession) {
-    let state = prepared.runtime.agent().state();
-    for warning in prepared.btw.resolve_selection(&state).warnings {
-        append_view_message(view, MessageRole::Notice, warning);
     }
 }
 
@@ -2871,7 +3135,7 @@ fn login_flow_available(provider_id: &str) -> bool {
     })
 }
 
-/// `/omni [status|setup|sync|models|test|dashboard|config|help]`. Setup prompts for a URL and key,
+/// `/omni [status|setup [url]|sync|models|test|dashboard|config|help]`. Setup prompts for a URL and key,
 /// so it owns the terminal; the rest talk to the gateway off the UI thread.
 fn dispatch_omni_command<'a>(
     view: &mut InteractiveView,
@@ -2888,7 +3152,11 @@ fn dispatch_omni_command<'a>(
     }
     if omni_cli::needs_terminal(&arguments) {
         return CommandDispatch::Suspended(Box::new(move || {
-            run_self_subprocess(&["omni", "setup"])?;
+            // The arguments travel with it: `/omni setup <url>` skips the
+            // URL prompt.
+            let mut child_arguments = vec!["omni"];
+            child_arguments.extend(arguments.iter().map(String::as_str));
+            run_self_subprocess(&child_arguments)?;
             catalog.refresh_dynamic();
             Ok("OmniRoute setup finished; its models are available under /model. Use /omni status to verify the gateway.".to_owned())
         }));
@@ -2974,7 +3242,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -2984,14 +3252,19 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/clear" | "/new" => {
-            match prepared
-                .runtime
-                .agent()
-                .reset_with_reason(if command == "/new" {
-                    "new session"
-                } else {
-                    "clear"
-                }) {
+            if btw_blocks_session_change(view) {
+                return CommandDispatch::Handled;
+            }
+            match prepared.start_over_with_btw(|| {
+                prepared
+                    .runtime
+                    .agent()
+                    .reset_with_reason(if command == "/new" {
+                        "new session"
+                    } else {
+                        "clear"
+                    })
+            }) {
                 Ok(()) => {
                     // The old conversation's notices go with it, so the
                     // screen really is empty apart from this line.
@@ -3220,10 +3493,12 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/fork" => {
+            if btw_blocks_session_change(view) {
+                return CommandDispatch::Handled;
+            }
             match parse_branch_index(rest).and_then(|index| {
                 prepared
-                    .runtime
-                    .fork_to(index)
+                    .change_session_with_btw(|| prepared.runtime.fork_to(index))
                     .map_err(|error| error.to_string())
             }) {
                 Ok(point) => {
@@ -3260,19 +3535,31 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/label" => {
-            let Some((index, label)) = rest.split_once(char::is_whitespace) else {
-                append_view_message(view, MessageRole::Error, "usage: /label <point> <name>");
+            // `/label <point> <name>` names a rewind point; `/label <point>`
+            // alone removes its name again.
+            let (index, label) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(index, label)| (index, label.trim()));
+            if index.is_empty() {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    "usage: /label <point> [name] (no name removes the label)",
+                );
                 return CommandDispatch::Handled;
-            };
+            }
             match index
                 .parse::<usize>()
                 .map_err(|_| "branch point must be a positive number".to_owned())
                 .and_then(|index| {
-                    prepared
-                        .runtime
-                        .label(index, label)
-                        .map_err(|error| error.to_string())
+                    let result = if label.is_empty() {
+                        prepared.runtime.clear_label(index)
+                    } else {
+                        prepared.runtime.label(index, label)
+                    };
+                    result.map_err(|error| error.to_string())
                 }) {
+                Ok(()) if label.is_empty() => view.activity = "Branch label removed".to_owned(),
                 Ok(()) => view.activity = "Branch label saved".to_owned(),
                 Err(error) => append_view_message(view, MessageRole::Error, error),
             }
@@ -3282,7 +3569,10 @@ fn dispatch_runtime_slash_command<'a>(
         "/import" => dispatch_import_command(app, view, prepared, rest),
         "/share" => dispatch_share_command(view, prepared, rest),
         "/clone" => {
-            match prepared.runtime.clone_session() {
+            if btw_blocks_session_change(view) {
+                return CommandDispatch::Handled;
+            }
+            match prepared.change_session_with_btw(|| prepared.runtime.clone_session()) {
                 Ok(handle) => {
                     // The runtime reports "cloned as <id>" itself.
                     view.activity = format!("Cloned session {}", short_id(&handle.id));
@@ -3296,8 +3586,49 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                resources.report(&prepared.resource_paths).render(),
+                resources.report(&prepared.resource_paths()).render(),
             );
+            CommandDispatch::Handled
+        }
+        "/trust" => {
+            let (trusted, verb) = match rest {
+                "" | "on" | "yes" => (true, "Trusted"),
+                "off" | "no" | "revoke" => (false, "No longer trusting"),
+                "status" => {
+                    let paths = prepared.resource_paths();
+                    let state = if paths.trust_project {
+                        "is trusted: its SYSTEM.md, prompts and skills load"
+                    } else {
+                        "is not trusted: its SYSTEM.md, prompts and skills are not loaded"
+                    };
+                    append_view_message(
+                        view,
+                        MessageRole::Command,
+                        format!("{} {state}.", paths.project_root().display()),
+                    );
+                    return CommandDispatch::Handled;
+                }
+                _ => {
+                    append_view_message(view, MessageRole::Error, "usage: /trust [off|status]");
+                    return CommandDispatch::Handled;
+                }
+            };
+            match prepared.set_project_trust(trusted) {
+                Ok(resources) => {
+                    let paths = prepared.resource_paths();
+                    view.activity = "Project trust updated".to_owned();
+                    append_view_message(
+                        view,
+                        MessageRole::Notice,
+                        format!(
+                            "{verb} {}. Its own instructions apply to future turns.\n\n{}",
+                            paths.project_root().display(),
+                            resources.report(&paths).render()
+                        ),
+                    );
+                }
+                Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
+            }
             CommandDispatch::Handled
         }
         "/reload" => {
@@ -3309,7 +3640,7 @@ fn dispatch_runtime_slash_command<'a>(
                         MessageRole::Notice,
                         format!(
                             "Reloaded local resources. They apply to future turns.\n\n{}",
-                            resources.report(&prepared.resource_paths).render()
+                            resources.report(&prepared.resource_paths()).render()
                         ),
                     );
                 }
@@ -3336,7 +3667,10 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/resume" => {
-            match prepared.runtime.switch_to(rest) {
+            if btw_blocks_session_change(view) {
+                return CommandDispatch::Handled;
+            }
+            match prepared.change_session_with_btw(|| prepared.runtime.switch_to(rest)) {
                 Ok(handle) => {
                     // The previous session's notices stay with it; the
                     // runtime's own "switched to" notice is the one
@@ -3349,7 +3683,7 @@ fn dispatch_runtime_slash_command<'a>(
             }
             CommandDispatch::Handled
         }
-        "/btw" => dispatch_btw_slash_command(app, view, prepared, turn_sender, rest),
+        "/btw" => dispatch_btw_slash_command(app, view, prepared, turn_sender, rest, fullscreen),
         "/prompt" | "/prompts" => dispatch_prompt_slash_command(view, prepared, rest, fullscreen),
         "/ralph" => dispatch_ralph_slash_command(app, view, prepared, turn_sender, rest),
         "/planner" | "/plannator" | "/plannotator" => {
@@ -3375,6 +3709,7 @@ fn dispatch_runtime_slash_command<'a>(
                 view,
                 prepared,
                 turn_sender,
+                plannotator::ReviewKind::Code,
                 "Loading code review",
                 move || {
                     planner_runtime::load_diff_review(workspace, &target)
@@ -3406,6 +3741,7 @@ fn dispatch_runtime_slash_command<'a>(
                 view,
                 prepared,
                 turn_sender,
+                plannotator::ReviewKind::Annotation,
                 "Collecting annotation",
                 move || {
                     let collector = plannotator::TextCollector::new(&workspace)
@@ -3425,6 +3761,7 @@ fn dispatch_runtime_slash_command<'a>(
                 view,
                 prepared,
                 turn_sender,
+                plannotator::ReviewKind::Annotation,
                 "Opening annotation",
                 move || {
                     let collected = plannotator::collect_last_assistant_response(&messages)
@@ -3444,7 +3781,6 @@ fn dispatch_runtime_slash_command<'a>(
                 return CommandDispatch::Handled;
             }
             let agent = prepared.runtime.agent().clone();
-            let notices = prepared.runtime.notice_sender();
             let instructions = rest.to_owned();
             view.turn_pending = true;
             view.activity = "Compacting context".to_owned();
@@ -3452,7 +3788,7 @@ fn dispatch_runtime_slash_command<'a>(
             thread::spawn(move || {
                 let completion = TurnCompletion::new(turn_sender);
                 let result = compaction::compact(&agent, &instructions)
-                    .map(|outcome| turns::report_dropped_queue(Some(&notices), Some(&outcome)))
+                    .map(|_| ())
                     .map_err(|error| error.to_string());
                 completion.finish(result);
             });
@@ -3664,7 +4000,7 @@ fn prompt_save(prepared: &runtime::PreparedSession, argument: &str) -> Result<St
     };
     let resources = prepared.resources();
     let save = resources::save_template(
-        &prepared.resource_paths,
+        &prepared.resource_paths(),
         name,
         &body,
         resources::SaveTemplateOptions {
@@ -3705,7 +4041,7 @@ fn prompt_remove(prepared: &runtime::PreparedSession, argument: &str) -> Result<
     if name.is_empty() {
         return Err("/prompt rm needs a name".to_owned());
     }
-    let removed = resources::remove_template(&prepared.resource_paths, &name, scope)
+    let removed = resources::remove_template(&prepared.resource_paths(), &name, scope)
         .map_err(|error| error.to_string())?;
     prepared.reload_templates().map_err(|error| {
         format!(
@@ -3774,8 +4110,8 @@ fn prompt_edit<'a>(
 
 fn prompt_backup(prepared: &runtime::PreparedSession, argument: &str) -> Result<String, String> {
     let output = (!argument.trim().is_empty()).then(|| std::path::Path::new(argument.trim()));
-    let (path, warnings) =
-        prompts::backup_at(&prepared.resource_paths, output).map_err(|error| error.to_string())?;
+    let (path, warnings) = prompts::backup_at(&prepared.resource_paths(), output)
+        .map_err(|error| error.to_string())?;
     let mut lines = warnings
         .into_iter()
         .map(|warning| format!("warning: {warning}"))
@@ -3800,7 +4136,7 @@ fn prompt_restore(prepared: &runtime::PreparedSession, argument: &str) -> Result
         ..resources::RestoreOptions::default()
     };
     let (archive, outcomes) = prompts::restore_at(
-        &prepared.resource_paths,
+        &prepared.resource_paths(),
         std::path::Path::new(archive_path),
         &options,
     )
@@ -3839,68 +4175,12 @@ fn parse_prompt_scope(argument: &str) -> (String, resources::PromptScope) {
 }
 
 fn reserved_prompt_names(resources: &resources::ResourceSet) -> Vec<String> {
-    let mut names = [
-        "exit",
-        "quit",
-        "help",
-        "?",
-        "model",
-        "login",
-        "logout",
-        "omni",
-        "aperture",
-        "aperture:onboarding",
-        "aperture:settings",
-        "grok-cli-accounts",
-        "grok-cli-conv",
-        "grok-cli-imagine",
-        "grok-cli-imagine:tool",
-        "grok-cli-usage",
-        "btw",
-        "thinking",
-        "system",
-        "tools",
-        "messages",
-        "status",
-        "sidebar",
-        "session",
-        "tree",
-        "fork",
-        "label",
-        "clone",
-        "export",
-        "import",
-        "share",
-        "prompt",
-        "prompts",
-        "sessions",
-        "resume",
-        "name",
-        "hotkeys",
-        "steer",
-        "followup",
-        "queue",
-        "clear",
-        "new",
-        "compact",
-        "reload",
-        "resources",
-        "ralph",
-        "planner",
-        "plannator",
-        "plannotator",
-        "planner-review",
-        "plannotator-review",
-        "planner-annotate",
-        "plannotator-annotate",
-        "planner-last",
-        "plannotator-last",
-        "use-claude-code-tui",
-        "use-default-tui",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<BTreeSet<_>>();
+    let mut names = resources::RESERVED_COMMAND_NAMES
+        .iter()
+        .copied()
+        .chain(["aperture:onboarding", "aperture:settings"])
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
     names.extend(
         resources
             .skills
@@ -3908,6 +4188,19 @@ fn reserved_prompt_names(resources: &resources::ResourceSet) -> Vec<String> {
             .map(|skill| format!("skill:{}", skill.name)),
     );
     names.into_iter().collect()
+}
+
+/// Whether `input` invokes one of chat's own slash commands. These are
+/// dispatched before prompt templates and skills are expanded, as pi does,
+/// so a repository's prompt files cannot change what a built-in does.
+fn is_builtin_command(input: &str) -> bool {
+    input
+        .split_whitespace()
+        .next()
+        .and_then(|command| command.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.starts_with("skill:") && resources::is_reserved_command_name(name)
+        })
 }
 
 fn last_user_prompt(messages: &[llm::Message]) -> Option<String> {
@@ -3961,8 +4254,9 @@ fn current_session_info(
 }
 
 /// `/export [path]`: `.jsonl` keeps the lossless log, `.md` writes Markdown,
-/// anything else (and no path at all) writes the self-contained HTML page
-/// into the workspace, as pi's `/export` does.
+/// anything else writes the self-contained HTML page. Without a path the page
+/// goes to `<agent dir>/exports/` rather than into the workspace as pi's
+/// `/export` does (see `sessions::default_export_directory`).
 fn dispatch_export_command<'a>(
     view: &mut InteractiveView,
     prepared: &'a runtime::PreparedSession,
@@ -3970,10 +4264,12 @@ fn dispatch_export_command<'a>(
 ) -> CommandDispatch<'a> {
     let outcome = current_session_info(prepared).and_then(|(store, cwd, info)| {
         let destination = if rest.trim().is_empty() {
-            cwd.join(sessions::default_export_name(
-                &info,
-                sessions::ExportFormat::Html,
-            ))
+            sessions::default_export_directory(&config::agent_dir())
+                .map_err(|error| format!("create the exports directory: {error}"))?
+                .join(sessions::default_export_name(
+                    &info,
+                    sessions::ExportFormat::Html,
+                ))
         } else {
             let requested = config::expand_tilde(rest.trim());
             if requested.is_absolute() {
@@ -4014,6 +4310,9 @@ fn dispatch_import_command<'a>(
         append_view_message(view, MessageRole::Error, "usage: /import <path.jsonl>");
         return CommandDispatch::Handled;
     }
+    if btw_blocks_session_change(view) {
+        return CommandDispatch::Handled;
+    }
     let outcome = interactive_session_store(prepared).and_then(|(store, cwd)| {
         let requested = config::expand_tilde(source);
         let requested = if requested.is_absolute() {
@@ -4029,12 +4328,14 @@ fn dispatch_import_command<'a>(
             .map_err(|error| error.to_string())?;
         let id = writer.id().to_owned();
         writer.close().map_err(|error| error.to_string())?;
-        prepared.runtime.switch_to(&id).map_err(|error| {
-            format!(
-                "imported as {} but could not switch: {error}",
-                short_id(&id)
-            )
-        })
+        prepared
+            .change_session_with_btw(|| prepared.runtime.switch_to(&id))
+            .map_err(|error| {
+                format!(
+                    "imported as {} but could not switch: {error}",
+                    short_id(&id)
+                )
+            })
     });
     match outcome {
         Ok(handle) => {
@@ -4189,6 +4490,7 @@ fn start_planner_review<'a, F>(
     view: &mut InteractiveView,
     prepared: &'a runtime::PreparedSession,
     turn_sender: Sender<Result<(), String>>,
+    kind: plannotator::ReviewKind,
     activity: &str,
     request: F,
 ) -> CommandDispatch<'a>
@@ -4220,10 +4522,15 @@ where
         let completion = TurnCompletion::new(turn_sender);
         let result = request().and_then(|(subject, request)| {
             let decision = review.review(&request).map_err(|error| error.to_string())?;
-            if let Some(feedback) = plannotator::review_feedback_prompt(&subject, &decision) {
+            if let Some(feedback) = plannotator::review_feedback_prompt(kind, &subject, &decision) {
                 agent.prompt(feedback).map_err(|error| error.to_string())
             } else {
-                review.notify(format!("{subject} approved"));
+                // Nothing for the agent to act on: say so without a turn.
+                review.notify(if decision.approved {
+                    format!("{subject} approved")
+                } else {
+                    format!("review of {subject} closed without feedback")
+                });
                 Ok(())
             }
         });
@@ -4620,7 +4927,7 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
     let mut primary = Vec::new();
     let mut key_rows = Vec::new();
     for provider in providers {
-        let configured = catalog.is_configured(&provider.id).unwrap_or(false);
+        let configured = catalog.has_credential(&provider.id);
         let mark = |description: String| {
             if configured {
                 format!("{description} · ✓ configured")
@@ -4728,10 +5035,10 @@ fn interactive_status(view: &InteractiveView, state: &agent::State, busy: bool) 
         let remaining = retry.fires_at.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             return format!(
-                "{spinner} Retrying in {}s · attempt {}/{}",
+                "{spinner} Retrying in {}s · retry {}/{}",
                 remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
-                retry.attempt,
-                retry.attempts
+                retry.retry,
+                retry.retries
             );
         }
     }
@@ -4969,6 +5276,17 @@ fn tool_view_message(call: &llm::ToolCall, result: Option<&llm::ToolResultMessag
 /// details), then the removed and added lines with the unchanged lines at
 /// either end left out.
 fn edit_diff(call: &llm::ToolCall, result: &llm::ToolResultMessage) -> Option<String> {
+    // The edit tool reports its own diff, which covers every `edits[]`
+    // entry; the arguments are only read for results recorded before it did.
+    if let Some(diff) = result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("diff"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|diff| !diff.is_empty())
+    {
+        return Some(diff.to_owned());
+    }
     let text = |name: &str| call.arguments.get(name).and_then(serde_json::Value::as_str);
     let old_text = text("old_text").or_else(|| text("oldText"))?;
     let new_text = text("new_text").or_else(|| text("newText"))?;
@@ -5379,13 +5697,12 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
         None => "Ralph: disabled".to_owned(),
     };
     format!(
-        "Session: {}\nModel: {}/{}\nThinking: {}\n{planner}\n{ralph}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
+        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
         prepared
             .runtime
             .id()
             .map_or_else(|| "temporary".to_owned(), |id| short_id(&id).to_owned()),
-        state.model.provider,
-        state.model.id,
+        model_label(&state.model),
         state.thinking_level,
     )
 }
@@ -5454,9 +5771,7 @@ fn cycle_interactive_model(
 ) -> Result<String, String> {
     let models = interactive_models(catalog)?;
     if models.is_empty() {
-        return Err(
-            "No authenticated model with a migrated provider protocol is available.".to_owned(),
-        );
+        return Err(NO_MODEL_PICKER_EMPTY.to_owned());
     }
     let state = runtime.agent().state();
     let current = models
@@ -5745,6 +6060,32 @@ mod tests {
     }
 
     #[test]
+    fn built_in_commands_are_recognised_before_templates() {
+        for input in [
+            "/clear",
+            "/share confirm",
+            "/aperture:settings",
+            "/Status",
+            " /model x",
+        ] {
+            assert!(is_builtin_command(input), "{input}");
+        }
+        for input in ["/deploy", "/skill:deploy", "clear", "hello /clear", "/"] {
+            assert!(!is_builtin_command(input), "{input}");
+        }
+    }
+
+    #[test]
+    fn every_palette_command_is_reserved_against_templates() {
+        for (name, _, _) in state::PALETTE_COMMANDS {
+            assert!(
+                resources::is_reserved_command_name(name),
+                "{name} is offered by the palette but a template could shadow it"
+            );
+        }
+    }
+
+    #[test]
     fn live_submission_updates_history_without_placeholder_messages() {
         let mut app = App::new();
         let prior_messages = app.messages.clone();
@@ -5804,20 +6145,23 @@ mod tests {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        render_run_event(&thinking_delta, &mut stdout, &mut stderr, false)
+        render_run_event(&thinking_delta, &mut stdout, &mut stderr, false, false)
             .expect("render thinking delta");
-        render_run_event(&thinking_end, &mut stdout, &mut stderr, false)
+        render_run_event(&thinking_end, &mut stdout, &mut stderr, false, false)
             .expect("render thinking end");
-        render_run_event(&text_delta, &mut stdout, &mut stderr, false).expect("render text delta");
-        render_run_event(&completed, &mut stdout, &mut stderr, false).expect("render message");
+        render_run_event(&text_delta, &mut stdout, &mut stderr, false, false)
+            .expect("render text delta");
+        render_run_event(&completed, &mut stdout, &mut stderr, false, false)
+            .expect("render message");
         render_run_event(
             &event(agent::EventKind::TurnEnd),
             &mut stdout,
             &mut stderr,
             false,
+            false,
         )
         .expect("render turn end");
-        render_run_event(&ended, &mut stdout, &mut stderr, false).expect("render agent end");
+        render_run_event(&ended, &mut stdout, &mut stderr, false, false).expect("render agent end");
 
         assert_eq!(String::from_utf8(stdout).expect("stdout"), "answer\n");
         let stderr = String::from_utf8(stderr).expect("stderr");
@@ -5833,12 +6177,48 @@ mod tests {
         })));
         aborted.assistant_was_streamed = true;
         let mut stderr = Vec::new();
-        render_run_event(&aborted, &mut Vec::new(), &mut stderr, false).expect("render abort");
+        render_run_event(&aborted, &mut Vec::new(), &mut stderr, false, false)
+            .expect("render abort");
         let stderr = String::from_utf8(stderr).expect("stderr");
         assert!(
             stderr.contains("(interrupted)") && !stderr.contains("error"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    fn run_output_never_passes_escape_sequences_to_a_terminal() {
+        let hostile = "ok\u{1b}]52;c;cHduZWQ=\u{7}\u{1b}[2J done";
+        let mut delta = event(agent::EventKind::MessageUpdate);
+        delta.assistant_event = Some(stream::AssistantMessageEvent {
+            event_type: stream::EVENT_TEXT_DELTA.to_owned(),
+            delta: hostile.to_owned(),
+            ..stream::AssistantMessageEvent::default()
+        });
+        let mut tool_end = event(agent::EventKind::ToolExecutionEnd);
+        tool_end.tool_name = "bash".to_owned();
+        tool_end.result = Some(agent::ToolResult::text(hostile));
+
+        // A terminal on stdout: sanitised everywhere.
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        render_run_event(&delta, &mut stdout, &mut stderr, false, true).expect("delta");
+        render_run_event(&tool_end, &mut stdout, &mut stderr, false, true).expect("tool end");
+        let (stdout, stderr) = (
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        );
+        assert!(!stdout.contains('\u{1b}') && stdout.contains("ok") && stdout.contains("done"));
+        assert!(
+            !stderr.contains('\u{1b}') && stderr.contains("bash"),
+            "{stderr:?}"
+        );
+
+        // A pipe on stdout gets the bytes unchanged; stderr is still clean.
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        render_run_event(&delta, &mut stdout, &mut stderr, false, false).expect("delta");
+        render_run_event(&tool_end, &mut stdout, &mut stderr, false, false).expect("tool end");
+        assert_eq!(String::from_utf8(stdout).unwrap(), hostile);
+        assert!(!String::from_utf8(stderr).unwrap().contains('\u{1b}'));
     }
 
     fn notice(anchor: usize, text: &str) -> AnchoredNotice {
@@ -5941,11 +6321,11 @@ mod tests {
     }
 
     #[test]
-    fn retry_notices_become_a_countdown_with_attempt_numbers() {
+    fn retry_notices_become_a_countdown_with_retry_numbers() {
         let (retry, summary) =
-            parse_retry_notice("attempt 1 of 3 in 2s: anthropic returned 529 overloaded")
+            parse_retry_notice("retry 1 of 3 in 2s: anthropic returned 529 overloaded")
                 .expect("parsed");
-        assert_eq!((retry.attempt, retry.attempts), (2, 4));
+        assert_eq!((retry.retry, retry.retries), (1, 3));
         assert_eq!(summary, "anthropic returned 529 overloaded");
         let remaining = retry.fires_at.saturating_duration_since(Instant::now());
         assert!(remaining <= Duration::from_secs(2) && remaining > Duration::from_secs(1));

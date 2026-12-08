@@ -5,14 +5,18 @@
 #
 # By default this downloads the latest published release for your platform and
 # verifies its SHA-256 against the published checksums file before installing. If
-# no release is published yet it falls back to building from source with the
-# stable Rust toolchain. Re-running the script upgrades an existing installation.
+# no release is published at all it builds the default branch from source; if a
+# release exists but its archive cannot be used it builds that release's tag
+# instead, never something else. Re-running the script upgrades in place.
 #
 # Options (also settable as environment variables):
 #   --dir <path>       install location            (GOSHCODER_INSTALL_DIR)
 #   --version <tag>    release tag to install      (GOSHCODER_VERSION)
 #   --from-source      always build from source    (GOSHCODER_FROM_SOURCE=1)
 #   --no-modify-path   do not offer to edit shell profiles
+#
+# GOSHCODER_DOWNLOAD_BASE replaces https://github.com/<repo>/releases/download
+# (it needs --version); the release round-trip test serves archives locally.
 set -eu
 
 REPO="goshitsarch-eng/goshcoder"
@@ -24,8 +28,13 @@ FROM_SOURCE="${GOSHCODER_FROM_SOURCE:-0}"
 MODIFY_PATH=1
 
 TMPDIR_CREATED=""
-cleanup() { [ -n "$TMPDIR_CREATED" ] && rm -rf "$TMPDIR_CREATED"; }
-trap cleanup EXIT INT TERM
+cleanup() { [ -n "$TMPDIR_CREATED" ] && rm -rf "$TMPDIR_CREATED"; TMPDIR_CREATED=""; }
+# An interrupted install stops: the EXIT trap alone would clean up and let the
+# script carry on into a fallback build in a deleted directory.
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # output helpers
@@ -57,7 +66,7 @@ while [ $# -gt 0 ]; do
 		--version=*) VERSION="${1#--version=}"; shift ;;
 		--from-source) FROM_SOURCE=1; shift ;;
 		--no-modify-path) MODIFY_PATH=0; shift ;;
-		-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h|--help) sed -n '2,/^set -eu/{/^#/p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) die "unknown option: $1 (try --help)" ;;
 	esac
 done
@@ -156,9 +165,10 @@ verify_checksum() { # verify_checksum <file> <expected-sha256>
 		actual=$(sha256sum "$1" | cut -d' ' -f1)
 	elif have shasum; then
 		actual=$(shasum -a 256 "$1" | cut -d' ' -f1)
+	elif have openssl; then
+		actual=$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)
 	else
-		warn "no sha256sum or shasum available; skipping integrity verification"
-		return 0
+		die "no sha256sum, shasum or openssl to verify the download with; install one, or use --from-source"
 	fi
 	[ "$actual" = "$2" ] || die "checksum mismatch for $(basename "$1")
   expected $2
@@ -167,14 +177,21 @@ Refusing to install a binary that does not match the published checksum."
 	ok "checksum verified"
 }
 
+# Returns 1 when no release is published at all, 2 when the release exists
+# (or was asked for) but its archive could not be downloaded. Anything that
+# could mean tampering (a checksum mismatch, a missing checksums file) stops
+# the install instead.
 install_from_release() {
+	if [ -n "${GOSHCODER_DOWNLOAD_BASE:-}" ] && [ "$VERSION" = "latest" ]; then
+		die "GOSHCODER_DOWNLOAD_BASE needs --version"
+	fi
 	resolve_version || return 1
 	stripped="${VERSION#v}"
 	archive="${BINARY}_${stripped}_${OS}_${ARCH}.tar.gz"
-	base="https://github.com/$REPO/releases/download/$VERSION"
+	base="${GOSHCODER_DOWNLOAD_BASE:-https://github.com/$REPO/releases/download}/$VERSION"
 
 	info "downloading $BINARY $VERSION for $OS/$ARCH"
-	fetch "$base/$archive" "$TMPDIR_CREATED/$archive" 2>/dev/null || return 1
+	fetch "$base/$archive" "$TMPDIR_CREATED/$archive" 2>/dev/null || return 2
 
 	# The checksums file is what makes the download trustworthy over a plain
 	# redirect chain; refuse to install if it is missing or does not list us.
@@ -200,27 +217,36 @@ install_from_release() {
 # source build
 # ---------------------------------------------------------------------------
 
+# install_from_source [tag]: builds the given tag, or the default branch (or
+# the checkout the script runs in) when there is none.
 install_from_source() {
-	have cargo || die "building from source needs Rust stable; install it from https://rustup.rs/"
+	tag="${1:-}"
+	have cargo || die "building from source needs Rust; install it from https://rustup.rs/"
 
 	srcdir=""
-	if [ -f "./Cargo.toml" ] && grep -q '^name = "goshcoder"' ./Cargo.toml 2>/dev/null; then
+	if [ -z "$tag" ] && [ -f "./Cargo.toml" ] && grep -q '^name = "goshcoder"' ./Cargo.toml 2>/dev/null; then
 		srcdir="$(pwd)"
 		info "building from the checkout in $srcdir"
 	else
 		have git || die "building from source needs git (or run this script from a checkout)"
 		srcdir="$TMPDIR_CREATED/src"
-		info "cloning $REPO"
-		git clone --depth 1 "https://github.com/$REPO.git" "$srcdir" >/dev/null 2>&1 ||
-			die "could not clone https://github.com/$REPO.git"
+		if [ -n "$tag" ]; then
+			info "cloning $REPO at $tag"
+			git clone --depth 1 --branch "$tag" "https://github.com/$REPO.git" "$srcdir" >/dev/null 2>&1 ||
+				die "could not clone $tag from https://github.com/$REPO.git; check the version (releases: https://github.com/$REPO/releases)"
+		else
+			info "cloning $REPO"
+			git clone --depth 1 "https://github.com/$REPO.git" "$srcdir" >/dev/null 2>&1 ||
+				die "could not clone https://github.com/$REPO.git"
+		fi
 	fi
 
 	info "compiling (this takes a minute)"
 	ver=$(cd "$srcdir" && git describe --tags --dirty --match 'v*' 2>/dev/null ||
-		printf '0.6.0-dev+%s' "$(cd "$srcdir" && git rev-parse --short HEAD 2>/dev/null || echo unknown)")
+		printf '0.7.0-dev+%s' "$(cd "$srcdir" && git rev-parse --short HEAD 2>/dev/null || echo unknown)")
 	if ! ( cd "$srcdir" && CARGO_TARGET_DIR="$TMPDIR_CREATED/cargo-target" \
 		GOSHCODER_VERSION="$ver" cargo build --release --locked --bin "$BINARY" ); then
-		die "build failed; ensure the stable Rust toolchain selected by rust-toolchain.toml is installed"
+		die "build failed; rustup installs the toolchain rust-toolchain.toml pins on first use"
 	fi
 	SOURCE_BINARY="$TMPDIR_CREATED/cargo-target/release/$BINARY"
 }
@@ -269,12 +295,21 @@ TMPDIR_CREATED=$(mktemp -d 2>/dev/null || mktemp -d -t goshcoder)
 
 SOURCE_BINARY=""
 if [ "$FROM_SOURCE" = "1" ]; then
-	install_from_source
+	if [ "$VERSION" = "latest" ]; then install_from_source; else install_from_source "$VERSION"; fi
 else
-	if ! install_from_release; then
-		warn "no published release found for $OS/$ARCH; falling back to a source build"
-		install_from_source
-	fi
+	status=0
+	install_from_release || status=$?
+	case "$status" in
+		0) ;;
+		1)
+			warn "no published release found; building the default branch from source instead"
+			install_from_source ;;
+		*)
+			# The version is known (asked for, or the latest release), so the
+			# fallback builds exactly that tag, never the moving default branch.
+			warn "could not download the $VERSION archive for $OS/$ARCH; building $VERSION from source instead"
+			install_from_source "$VERSION" ;;
+	esac
 fi
 
 [ -n "$SOURCE_BINARY" ] || die "internal error: nothing was built or downloaded"

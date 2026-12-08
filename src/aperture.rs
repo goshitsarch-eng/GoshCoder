@@ -1,9 +1,12 @@
 //! Tailscale Aperture configuration and routing primitives.
 //!
-//! This is a standalone port of the non-UI Aperture core.  It intentionally
-//! depends only on the crate's LLM model representation so a later runtime
-//! integration can load configuration, build a catalog, apply proxy routes,
-//! and rewrite requests without reimplementing the compatibility rules.
+//! The non-UI core of the `@aliou/pi-ts-aperture` adaptation (0.21.1): it
+//! loads configuration, builds the dedicated catalog, plans proxy routes and
+//! rewrites requests. It depends only on the crate's LLM model types; the
+//! catalog (`catalog.rs`), the request path (`providers.rs`) and session
+//! start (`runtime.rs`) call into it, and `aperture_cli.rs`,
+//! `aperture_mcp.rs` and `aperture_tools.rs` hold the commands, the
+//! connector MCP client and the connector tools.
 
 use std::{
     borrow::Cow,
@@ -37,6 +40,14 @@ pub const MAX_CONFIG_BYTES: usize = 4 << 20;
 pub const MAX_RESPONSE_BYTES: usize = 16 << 20;
 /// Pinned connector tools become expensive in the system prompt past this count.
 pub const CONTEXT_COST_WARNING_THRESHOLD: usize = 10;
+/// Environment variable that overrides the configured gateway URL without
+/// rewriting `aperture.json` (upstream `extensions/shared/config/loader.ts`).
+pub const BASE_URL_ENV: &str = "APERTURE_BASE_URL";
+/// How long a cached models.dev subset stays fresh. Upstream refetches the
+/// whole catalog on every networked refresh; caching it is a GoshCoder
+/// deviation so a session start costs one gateway request, not a multi-MiB
+/// download as well.
+pub const MODELS_DEV_TTL_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -172,7 +183,13 @@ pub type Result<T> = std::result::Result<T, ApertureError>;
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct ProxiedProviderConfig {
+    /// The local provider whose models are rerouted.
     pub id: String,
+    /// The gateway provider the requests target, when it is named differently
+    /// from the local one (upstream 0.16 `gatewayId`). Empty means `id`, which
+    /// is what upstream's migration 004 writes, so the key stays optional.
+    #[serde(rename = "gatewayId", skip_serializing_if = "String::is_empty")]
+    pub gateway_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,12 +200,24 @@ pub struct ProxiedProviderConfig {
     pub keep_gateway_models_only: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub api: RoutableApi,
+    /// Keys a newer extension wrote, kept so a save never drops them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ProxiedProviderConfig {
     /// Providers are enabled unless their persisted optional boolean is false.
     pub fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+
+    /// The gateway provider this local provider routes to.
+    pub fn gateway_id(&self) -> &str {
+        if self.gateway_id.is_empty() {
+            &self.id
+        } else {
+            &self.gateway_id
+        }
     }
 }
 
@@ -202,6 +231,9 @@ pub struct DedicatedProviderConfig {
     pub enabled: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub api: RoutableApi,
+    /// Keys a newer extension wrote, kept so a save never drops them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// A connector tool selected to register as a first-class tool.
@@ -224,6 +256,19 @@ pub struct ConnectorsConfig {
     pub pinned_tools: Option<Vec<PinnedConnectorTool>>,
     #[serde(rename = "discoveryTools", skip_serializing_if = "Option::is_none")]
     pub discovery_tools: Option<bool>,
+}
+
+/// Upstream 0.18 renamed `connectors` to `mcp` (migration 006). GoshCoder
+/// keeps its own connector client and the `connectors` key, and reads `mcp`
+/// only as an alias when a config written by the newer extension has no
+/// `connectors` block.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct McpConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Onboarding state retained in `aperture.json`.
@@ -281,6 +326,16 @@ pub struct Config {
     pub dedicated: Option<DedicatedConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connectors: Option<ConnectorsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpConfig>,
+    /// A gateway URL from [`BASE_URL_ENV`]. It wins over `baseUrl` when the
+    /// configuration resolves and is never written back to the file.
+    #[serde(skip)]
+    pub base_url_override: Option<String>,
+    /// Keys this port does not model (for example upstream's
+    /// `shouldSendProvenanceHeaders`), kept so a save never drops them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 
     #[serde(rename = "mode", skip_serializing)]
     pub legacy_mode: String,
@@ -418,7 +473,10 @@ impl Config {
     /// discovery tools on, and onboarding on until it is explicitly complete.
     pub fn resolve(&self) -> Resolved {
         let mut resolved = Resolved {
-            base_url: self.base_url.clone(),
+            base_url: self
+                .base_url_override
+                .clone()
+                .unwrap_or_else(|| self.base_url.clone()),
             dedicated_enabled: true,
             discovery_tools: true,
             ..Resolved::default()
@@ -446,8 +504,30 @@ impl Config {
             resolved.connectors_enabled = connectors.enabled;
             resolved.pinned_tools = connectors.pinned_tools.clone().unwrap_or_default();
             resolved.discovery_tools = connectors.discovery_tools.unwrap_or(true);
+        } else if let Some(mcp) = &self.mcp {
+            resolved.connectors_enabled = mcp.enabled.unwrap_or(false);
         }
         resolved
+    }
+
+    /// Applies the [`BASE_URL_ENV`] override, normalized like typed input.
+    /// A blank value leaves the configured URL in effect.
+    pub fn apply_base_url_override(&mut self, value: Option<&str>) {
+        self.base_url_override = value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(normalize_input_url);
+    }
+
+    /// Sets the connector switch, mirroring it into an upstream-style `mcp`
+    /// block when the file has one so both extensions read the same value.
+    pub fn set_connectors_enabled(&mut self, enabled: bool) {
+        self.connectors
+            .get_or_insert_with(ConnectorsConfig::default)
+            .enabled = enabled;
+        if let Some(mcp) = &mut self.mcp {
+            mcp.enabled = Some(enabled);
+        }
     }
 }
 
@@ -667,12 +747,16 @@ pub fn normalize_input_url(raw: &str) -> String {
     }
 }
 
-/// Returns the configured gateway root, without a trailing slash or `/v1`.
+/// Returns the configured gateway root: the origin of `base_url`, without a
+/// trailing slash or `/v1`. Every writer stores an origin already; normalizing
+/// here too means a hand-edited `aperture.json` (a bare host, a trailing
+/// slash, a pasted `/v1/models` URL) still yields usable endpoints, as
+/// upstream's `toGatewayUrl` (`src/url.ts`) does.
 pub fn gateway_url(base_url: &str) -> String {
-    if base_url.is_empty() {
+    if base_url.trim().is_empty() {
         String::new()
     } else {
-        trim_gateway_suffix(base_url)
+        trim_gateway_suffix(&normalize_input_url(base_url))
     }
 }
 
@@ -852,16 +936,26 @@ pub struct ModelPricing {
     pub web_search: String,
 }
 
-/// The price metadata attached to an enabled gateway model.
+/// The per-model facts `/v1/models` reports for an enabled gateway model.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct ModelInfo {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
+    /// The input limit the gateway advertises for this route.
+    #[serde(
+        rename = "context_window_tokens",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_window_tokens: Option<u64>,
+    /// The output limit the gateway advertises for this route.
+    #[serde(rename = "max_output_tokens", skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
-/// A provider returned by `/api/providers`, enriched with enabled model data.
+/// A gateway provider with its enabled models, as derived from `/v1/models`
+/// (or, on older gateways, from `/api/providers`).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct GatewayProvider {
@@ -965,9 +1059,9 @@ fn decode_gateway_provider(value: &Value, fallback_id: Option<&str>) -> Option<G
     Some(provider)
 }
 
-/// Parses the `data` array from `/v1/models`. A malformed body intentionally
-/// becomes an empty map; callers then preserve the providers response
-/// unfiltered as a fail-open fallback.
+/// Parses the `data` array from `/v1/models` into enabled-model facts. A
+/// malformed body becomes an empty map, which callers treat as "no filter";
+/// a single malformed entry is skipped rather than discarding the rest.
 pub fn parse_enabled_models_json(payload: &[u8]) -> BTreeMap<String, ModelInfo> {
     let Ok(root) = serde_json::from_slice::<Value>(payload) else {
         return BTreeMap::new();
@@ -975,16 +1069,125 @@ pub fn parse_enabled_models_json(payload: &[u8]) -> BTreeMap<String, ModelInfo> 
     let Some(entries) = root.get("data").and_then(Value::as_array) else {
         return BTreeMap::new();
     };
-    let mut models = BTreeMap::new();
-    for entry in entries {
-        let Ok(model) = serde_json::from_value::<ModelInfo>(entry.clone()) else {
-            return BTreeMap::new();
-        };
-        if !model.id.is_empty() {
-            models.insert(model.id.clone(), model);
-        }
+    entries
+        .iter()
+        .filter_map(|entry| serde_json::from_value::<ModelInfo>(entry.clone()).ok())
+        .filter(|model| !model.id.is_empty())
+        .map(|model| (model.id.clone(), model))
+        .collect()
+}
+
+/// One `/v1/models` entry, validated like upstream's `ApertureModelEntrySchema`
+/// (`src/api/types.ts`): a wrongly typed field invalidates only its entry.
+#[derive(Deserialize)]
+struct ModelsEntry {
+    id: String,
+    metadata: ModelsEntryMetadata,
+    #[serde(default)]
+    supported_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pricing: Option<ModelPricing>,
+    #[serde(default)]
+    context_window_tokens: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ModelsEntryMetadata {
+    provider: ModelsEntryProvider,
+}
+
+#[derive(Deserialize)]
+struct ModelsEntryProvider {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    requires_client_auth: Option<bool>,
+}
+
+/// Maps a `supported_endpoints` path to its compatibility flag, as upstream's
+/// `compatibilityFlag` (`src/api/client.ts`) does. `/v1/models` cannot express
+/// the Vertex or Bedrock surfaces; an older gateway's `/api/providers` can.
+fn compatibility_flag(endpoint: &str) -> Option<&'static str> {
+    match endpoint {
+        "/v1/chat/completions" => Some("openai_chat"),
+        "/v1/responses" => Some("openai_responses"),
+        "/v1/messages" => Some("anthropic_messages"),
+        _ if endpoint.contains("generateContent") => Some("gemini_generate_content"),
+        _ => None,
     }
-    models
+}
+
+/// Derives the provider catalog from `/v1/models`, grouping entries by
+/// `metadata.provider` and unioning each entry's `supported_endpoints` into
+/// its provider's compatibility map (upstream 0.14.3, `src/api/client.ts`).
+/// Unlike `/api/providers` it needs no admin role, so `role: user` tailnet
+/// identities can use every Aperture capability.
+///
+/// Returns `None` when the body is not such a catalog (no `data` array, or
+/// entries without provider metadata): an older gateway, whose providers
+/// must come from `/api/providers` instead.
+pub fn parse_models_catalog_json(payload: &[u8]) -> Option<Vec<GatewayProvider>> {
+    let root = serde_json::from_slice::<Value>(payload).ok()?;
+    let entries = root.get("data")?.as_array()?;
+    let has_provider_metadata = entries.iter().any(|entry| {
+        entry
+            .pointer("/metadata/provider/id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    });
+    if !entries.is_empty() && !has_provider_metadata {
+        return None;
+    }
+
+    let mut providers: Vec<GatewayProvider> = Vec::new();
+    let mut index_by_id = BTreeMap::<String, usize>::new();
+    for raw in entries {
+        let Ok(entry) = serde_json::from_value::<ModelsEntry>(raw.clone()) else {
+            continue;
+        };
+        let metadata = entry.metadata.provider;
+        if entry.id.is_empty() || metadata.id.is_empty() {
+            continue;
+        }
+        let index = *index_by_id.entry(metadata.id.clone()).or_insert_with(|| {
+            providers.push(GatewayProvider {
+                name: metadata
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| metadata.id.clone()),
+                description: metadata.description.clone().unwrap_or_default(),
+                requires_client_auth: metadata.requires_client_auth.unwrap_or(false),
+                id: metadata.id.clone(),
+                ..GatewayProvider::default()
+            });
+            providers.len() - 1
+        });
+        let provider = &mut providers[index];
+        for endpoint in entry.supported_endpoints.iter().flatten() {
+            if let Some(flag) = compatibility_flag(endpoint) {
+                provider.compatibility.insert(flag.to_owned(), true);
+            }
+        }
+        if !provider.models.contains(&entry.id) {
+            provider.models.push(entry.id.clone());
+        }
+        provider.model_info_by_id.insert(
+            entry.id.clone(),
+            ModelInfo {
+                id: entry.id,
+                pricing: entry.pricing,
+                context_window_tokens: entry.context_window_tokens,
+                max_output_tokens: entry.max_output_tokens,
+            },
+        );
+    }
+    Some(providers)
 }
 
 /// Applies `/v1/models` as the source of truth for enabled models. An empty
@@ -1108,16 +1311,19 @@ impl GatewayClient {
         )
     }
 
-    /// Returns gateway providers, filtering models through `/v1/models` when
-    /// that endpoint succeeds and decodes. Secondary endpoint failure is
-    /// deliberately fail-open.
+    /// Returns gateway providers from `/v1/models`. Only a gateway whose
+    /// `/v1/models` lacks provider metadata is asked for the admin-only
+    /// `/api/providers`, filtered through the models already fetched.
     pub fn providers(&self) -> Result<Vec<GatewayProvider>> {
+        let models = self.fetch("/v1/models")?;
+        if let Some(providers) = parse_models_catalog_json(&models) {
+            return Ok(providers);
+        }
         let providers = parse_gateway_providers_json(&self.fetch("/api/providers")?);
-        let enabled = self
-            .fetch("/v1/models")
-            .map(|payload| parse_enabled_models_json(&payload))
-            .unwrap_or_default();
-        Ok(filter_providers_by_enabled_models(providers, &enabled))
+        Ok(filter_providers_by_enabled_models(
+            providers,
+            &parse_enabled_models_json(&models),
+        ))
     }
 
     /// Returns usable connector metadata from `/api/connectors`.
@@ -1168,6 +1374,55 @@ pub struct Cache {
     pub models: Vec<CachedModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gateway: Vec<GatewaySnapshot>,
+    /// The models.dev entries the last catalog build consulted.
+    #[serde(rename = "modelsDev", skip_serializing_if = "Option::is_none")]
+    pub models_dev: Option<ModelsDevSnapshot>,
+}
+
+/// The part of models.dev a dedicated catalog build needs, kept so later
+/// session starts can rebuild without downloading the whole catalog again.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ModelsDevSnapshot {
+    #[serde(rename = "checkedAt")]
+    pub checked_at: i64,
+    /// Every gateway model id the subset was taken for, including ids
+    /// models.dev does not know, so a new gateway model triggers a refetch.
+    #[serde(rename = "modelIds")]
+    pub model_ids: BTreeSet<String>,
+    pub catalog: ModelsDevCatalog,
+}
+
+impl ModelsDevSnapshot {
+    /// Keeps, for each model id, that id's entry under every models.dev
+    /// provider. That is exactly what [`resolve_model_metadata`] reads: the
+    /// provider-exact entry plus the cross-provider uniqueness check.
+    pub fn new(catalog: &ModelsDevCatalog, model_ids: BTreeSet<String>, checked_at: i64) -> Self {
+        let pruned = catalog
+            .iter()
+            .filter_map(|(provider_id, provider)| {
+                let models = provider
+                    .models
+                    .iter()
+                    .filter(|(model_id, _)| model_ids.contains(*model_id))
+                    .map(|(model_id, model)| (model_id.clone(), model.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                (!models.is_empty()).then(|| (provider_id.clone(), ModelsDevProvider { models }))
+            })
+            .collect();
+        Self {
+            checked_at,
+            model_ids,
+            catalog: pruned,
+        }
+    }
+
+    /// Whether this snapshot can stand in for a fresh download: it is younger
+    /// than [`MODELS_DEV_TTL_MILLIS`] and was taken for every wanted id.
+    pub fn covers(&self, model_ids: &BTreeSet<String>, now_millis: i64) -> bool {
+        let age = now_millis.saturating_sub(self.checked_at);
+        (0..MODELS_DEV_TTL_MILLIS).contains(&age) && model_ids.is_subset(&self.model_ids)
+    }
 }
 
 impl Cache {
@@ -1219,6 +1474,7 @@ pub fn new_cache(
                 requires_client_auth: provider.requires_client_auth,
             })
             .collect(),
+        models_dev: None,
     }
 }
 
@@ -1253,7 +1509,8 @@ pub fn save_cache(path: impl AsRef<Path>, cache: &Cache) -> Result<()> {
     atomic_private_write(path.as_ref(), &bytes, "write aperture cache")
 }
 
-fn now_millis() -> i64 {
+/// The current wall-clock time in Unix milliseconds.
+pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
@@ -1261,7 +1518,9 @@ fn now_millis() -> i64 {
 }
 
 /// Stable catalog identity: gateway origin, selected dedicated providers and
-/// their API overrides, plus the catalog version.
+/// their API overrides, plus the catalog version. `v3` marks catalogs built
+/// from `/v1/models` with always provider-qualified ids, gateway token limits
+/// and passthrough providers excluded; an older cache is never replayed.
 pub fn build_catalog_key(gateway: &str, resolved: &Resolved) -> String {
     let origin = Url::parse(gateway)
         .ok()
@@ -1286,18 +1545,18 @@ pub fn build_catalog_key(gateway: &str, resolved: &Resolved) -> String {
     } else {
         selected.join(",")
     };
-    format!("{origin} {selection} v2")
+    format!("{origin} {selection} v3")
 }
 
 /// Filters gateway providers according to the dedicated provider selection.
-/// An empty selection means all providers.
+/// An empty selection means all providers. Passthrough providers
+/// (`requires_client_auth`) are always excluded: the dedicated provider never
+/// sends a client credential, so their models could never be called
+/// (upstream 0.15.0, `src/provider/catalog.ts` `filterProviders`).
 pub fn filter_dedicated_providers(
     providers: &[GatewayProvider],
     resolved: &Resolved,
 ) -> Vec<GatewayProvider> {
-    if resolved.dedicated_providers.is_empty() {
-        return providers.to_vec();
-    }
     let enabled = resolved
         .dedicated_providers
         .iter()
@@ -1306,7 +1565,10 @@ pub fn filter_dedicated_providers(
         .collect::<BTreeSet<_>>();
     providers
         .iter()
-        .filter(|provider| enabled.contains(provider.id.as_str()))
+        .filter(|provider| !provider.requires_client_auth)
+        .filter(|provider| {
+            resolved.dedicated_providers.is_empty() || enabled.contains(provider.id.as_str())
+        })
         .cloned()
         .collect()
 }
@@ -1454,10 +1716,16 @@ fn apply_models_dev_metadata(
     }
 }
 
+// Compat fields that describe the model itself rather than the endpoint
+// serving it, so they carry over on a model-id-only match. Upstream 0.19.1
+// added `forceAdaptiveThinking` (`src/model-metadata/pi-registry.ts`): models
+// that only accept adaptive thinking reject `thinking.type: enabled` with a
+// 400 when served under a custom gateway provider id.
 const INTRINSIC_COMPAT_KEYS: &[&str] = &[
     "supportsDeveloperRole",
     "maxTokensField",
     "requiresReasoningContentOnAssistantMessages",
+    "forceAdaptiveThinking",
 ];
 
 fn apply_catalog_metadata(
@@ -1611,10 +1879,6 @@ pub fn build_dedicated_models(
                 .unwrap_or_default();
             let metadata =
                 resolve_model_metadata(&provider.id, model_id, &metadata_catalog, models_dev);
-            let pricing = provider
-                .model_info_by_id
-                .get(model_id)
-                .and_then(|info| info.pricing.as_ref());
             result.models.push(build_default_model(
                 provider,
                 model_id,
@@ -1622,7 +1886,7 @@ pub fn build_dedicated_models(
                 gateway,
                 openai_base,
                 upstream,
-                pricing,
+                provider.model_info_by_id.get(model_id),
                 metadata,
             ));
         }
@@ -1638,7 +1902,7 @@ fn build_default_model(
     gateway: &str,
     openai_base: &str,
     upstream_base_url: &str,
-    pricing: Option<&ModelPricing>,
+    info: Option<&ModelInfo>,
     metadata: ModelMetadata,
 ) -> llm::Model {
     let ModelMetadata {
@@ -1661,14 +1925,23 @@ fn build_default_model(
     } else {
         input
     };
-    let context_window = if context_window == 0 {
-        128_000
-    } else {
-        context_window
-    };
-    let max_tokens = if max_tokens == 0 { 8_192 } else { max_tokens };
+    // The gateway's own limits describe the route the request takes, which
+    // may cap a model below its native capacity, so they outrank catalog
+    // metadata; zero means "not reported" (upstream 0.18.1,
+    // `src/model-defaults.ts`).
+    let reported = |limit: Option<u64>| limit.filter(|limit| *limit > 0);
+    let context_window = reported(info.and_then(|info| info.context_window_tokens))
+        .or((context_window > 0).then_some(context_window))
+        .unwrap_or(128_000);
+    let max_tokens = reported(info.and_then(|info| info.max_output_tokens))
+        .or((max_tokens > 0).then_some(max_tokens))
+        .unwrap_or(8_192);
     llm::Model {
-        id: qualify_model_id(&provider.id, api, model_id),
+        // Always provider-qualified, as upstream's catalog ids are
+        // (`src/provider/catalog.ts`): the path-embedding APIs get their bare
+        // id only at dispatch ([`rewrite_request_model`]), so two gateway
+        // providers serving the same model stay distinct in the picker.
+        id: format!("{}/{model_id}", provider.id),
         name,
         api: api.to_owned(),
         provider: DEDICATED_PROVIDER_ID.to_owned(),
@@ -1676,11 +1949,31 @@ fn build_default_model(
         reasoning: reasoning.unwrap_or(false),
         thinking_level_map,
         input,
-        cost: merge_cost(pricing, cost.as_ref()),
+        cost: merge_cost(info.and_then(|info| info.pricing.as_ref()), cost.as_ref()),
         context_window,
         max_tokens,
-        compat,
+        compat: chat_completions_compat(api, compat),
         ..llm::Model::default()
+    }
+}
+
+/// Chat-completions clients otherwise assume an unknown host accepts the
+/// `developer` role, which hosts that only take `system` reject. Default it
+/// off unless metadata says otherwise (upstream 0.20.1,
+/// `src/provider/catalog.ts`).
+fn chat_completions_compat(api: &str, compat: Option<Value>) -> Option<Value> {
+    if api != "openai-completions" {
+        return compat;
+    }
+    match compat {
+        None | Some(Value::Null) => Some(serde_json::json!({"supportsDeveloperRole": false})),
+        Some(Value::Object(mut fields)) => {
+            fields
+                .entry("supportsDeveloperRole")
+                .or_insert(Value::Bool(false));
+            Some(Value::Object(fields))
+        }
+        other => other,
     }
 }
 
@@ -1696,6 +1989,8 @@ pub struct NativeProviderInfo {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProxyRoute {
     pub provider_id: String,
+    /// The gateway provider the route targets; it prefixes request model ids.
+    pub gateway_id: String,
     pub api: RoutableApi,
     pub api_overridden: bool,
     pub base_url: String,
@@ -1709,6 +2004,12 @@ pub struct ProxyRoute {
 
 /// Plans every active proxy route. `native_info` must describe the immutable
 /// local catalog, before a prior Aperture rewrite can influence URL inference.
+///
+/// A provider whose gateway target is absent from a known gateway snapshot
+/// stays unrouted, as upstream 0.16 leaves it (`proxy/runtime.ts`): routing
+/// it would replace its own key with the placeholder only for the gateway to
+/// answer "no route found". Without a snapshot (first run, offline) the
+/// route is planned provisionally, matching upstream's pre-catalog pass.
 pub fn plan_proxy_routes<F>(
     resolved: &Resolved,
     gateway: &[GatewaySnapshot],
@@ -1731,7 +2032,8 @@ where
         .collect::<BTreeMap<_, _>>();
     let mut routes = BTreeMap::new();
     for configured in resolved.enabled_upstream_providers() {
-        if configured.id == DEDICATED_PROVIDER_ID {
+        let gateway_id = configured.gateway_id().to_owned();
+        if configured.id == DEDICATED_PROVIDER_ID || gateway_id == DEDICATED_PROVIDER_ID {
             continue;
         }
         let Some(native) = native_info(&configured.id) else {
@@ -1740,7 +2042,10 @@ where
         if native.model_ids.is_empty() {
             continue;
         }
-        let snapshot = snapshots.get(configured.id.as_str()).copied();
+        let snapshot = snapshots.get(gateway_id.as_str()).copied();
+        if snapshot.is_none() && !snapshots.is_empty() {
+            continue;
+        }
         let mut api = native.api.clone();
         let mut api_overridden = false;
         if !configured.api.is_empty()
@@ -1766,6 +2071,7 @@ where
             configured.id.clone(),
             ProxyRoute {
                 provider_id: configured.id,
+                gateway_id,
                 api: api.clone(),
                 api_overridden,
                 base_url: base_url_for_api(&api, &gateway_root, &openai_base, &native.base_url),
@@ -1808,7 +2114,7 @@ pub fn proxy_override_warnings(resolved: &Resolved, gateway: &[GatewayProvider])
         .filter(|configured| !configured.api.is_empty())
         .filter_map(|configured| {
             compatibility
-                .get(configured.id.as_str())
+                .get(configured.gateway_id())
                 .filter(|compatibility| !is_selectable_api(&configured.api, compatibility))
                 .map(|_| {
                     format!(
@@ -1816,6 +2122,37 @@ pub fn proxy_override_warnings(resolved: &Resolved, gateway: &[GatewayProvider])
                         configured.api, configured.id
                     )
                 })
+        })
+        .collect()
+}
+
+/// Reports enabled proxy providers whose gateway target the gateway does not
+/// serve; [`plan_proxy_routes`] leaves them unrouted. Worded like upstream's
+/// once-per-sync warning (`proxy/runtime.ts`).
+pub fn proxy_target_warnings(resolved: &Resolved, gateway: &[GatewayProvider]) -> Vec<String> {
+    if gateway.is_empty() {
+        return Vec::new();
+    }
+    let served = gateway
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut warned = BTreeSet::new();
+    resolved
+        .enabled_upstream_providers()
+        .into_iter()
+        .filter(|configured| configured.id != DEDICATED_PROVIDER_ID)
+        .filter(|configured| {
+            configured.gateway_id() == DEDICATED_PROVIDER_ID
+                || !served.contains(configured.gateway_id())
+        })
+        .filter(|configured| warned.insert(configured.gateway_id().to_owned()))
+        .map(|configured| {
+            format!(
+                "[aperture] gateway provider {:?} not found; provider {:?} left unrouted.",
+                configured.gateway_id(),
+                configured.id
+            )
         })
         .collect()
 }
@@ -1831,8 +2168,8 @@ pub fn missing_models_summary(
         .enabled_upstream_providers()
         .into_iter()
         .filter(|provider| provider.should_check_gateway_models)
-        .map(|provider| provider.id)
-        .collect::<BTreeSet<_>>();
+        .map(|provider| (provider.id.clone(), provider.gateway_id().to_owned()))
+        .collect::<BTreeMap<_, _>>();
     if checked.is_empty() || gateway.is_empty() {
         return String::new();
     }
@@ -1851,11 +2188,15 @@ pub fn missing_models_summary(
         .collect::<BTreeMap<_, _>>();
     let mut missing = BTreeMap::<String, Vec<String>>::new();
     for model in local_models {
-        if !checked.contains(&model.provider)
-            || served
-                .get(model.provider.as_str())
-                .is_some_and(|models| models.contains(model.id.as_str()))
-        {
+        // An unknown gateway target is reported by `proxy_target_warnings`
+        // instead; listing all its models as missing would only add noise.
+        let Some(served_models) = checked
+            .get(&model.provider)
+            .and_then(|gateway_id| served.get(gateway_id.as_str()))
+        else {
+            continue;
+        };
+        if served_models.contains(model.id.as_str()) {
             continue;
         }
         missing
@@ -1889,6 +2230,8 @@ pub fn missing_models_summary(
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MappedProxyProvider {
     pub id: String,
+    /// The gateway provider this row pairs with; empty means the same id.
+    pub gateway_id: String,
     pub name: String,
     pub enabled: bool,
     pub should_check_gateway_models: bool,
@@ -1897,7 +2240,9 @@ pub struct MappedProxyProvider {
 }
 
 /// Matches locally known providers to grant-scoped gateway providers, retaining
-/// existing per-provider configuration.
+/// existing per-provider configuration. A local provider pairs with the
+/// gateway provider of the same id, or with the `gatewayId` its existing
+/// configuration names.
 pub fn map_proxy_providers(
     local_models: &[llm::Model],
     gateway: &[GatewayProvider],
@@ -1911,19 +2256,31 @@ pub fn map_proxy_providers(
         .iter()
         .map(|provider| (provider.id.as_str(), provider))
         .collect::<BTreeMap<_, _>>();
+    let target = |id: &str| {
+        existing_by_id
+            .get(id)
+            .map_or(id, |provider| provider.gateway_id())
+            .to_owned()
+    };
     let ids = local_models
         .iter()
         .filter_map(|model| {
             (model.provider != DEDICATED_PROVIDER_ID
-                && gateway_by_id.contains_key(model.provider.as_str()))
+                && gateway_by_id.contains_key(target(&model.provider).as_str()))
             .then_some(model.provider.clone())
         })
         .collect::<BTreeSet<_>>();
     ids.into_iter()
         .filter_map(|id| {
-            let gateway = gateway_by_id.get(id.as_str())?;
+            let gateway_id = target(&id);
+            let gateway = gateway_by_id.get(gateway_id.as_str())?;
             let existing = existing_by_id.get(id.as_str()).copied();
             Some(MappedProxyProvider {
+                gateway_id: if gateway_id == id {
+                    String::new()
+                } else {
+                    gateway_id
+                },
                 id,
                 name: gateway.name.clone(),
                 enabled: existing.is_some_and(|provider| provider.is_enabled()),
@@ -1942,6 +2299,8 @@ pub fn map_proxy_providers(
 
 /// Maps current gateway providers to dedicated selection rows. New gateway
 /// providers default enabled; existing settings win by provider ID.
+/// Passthrough providers are left out because the dedicated provider can
+/// never call them (upstream `extensions/shared/provider-mapping.ts`).
 pub fn map_dedicated_providers(
     gateway: &[GatewayProvider],
     existing: &[DedicatedProviderConfig],
@@ -1952,6 +2311,7 @@ pub fn map_dedicated_providers(
         .collect::<BTreeMap<_, _>>();
     gateway
         .iter()
+        .filter(|provider| !provider.requires_client_auth)
         .map(|provider| {
             let existing = existing.get(provider.id.as_str()).copied();
             DedicatedProviderConfig {
@@ -1960,6 +2320,9 @@ pub fn map_dedicated_providers(
                 enabled: existing.map(|provider| provider.enabled).unwrap_or(true),
                 api: existing
                     .map(|provider| provider.api.clone())
+                    .unwrap_or_default(),
+                extra: existing
+                    .map(|provider| provider.extra.clone())
                     .unwrap_or_default(),
             }
         })
@@ -2152,6 +2515,11 @@ where
 /// Rewrites a selected model for a live Aperture request. Unrouted models are
 /// borrowed unchanged; routed models get model-ID normalization and provenance
 /// headers without mutating the catalog entry.
+///
+/// A proxied model also gets the route's gateway URL again: a credential
+/// that names its own base URL replaces the model's before this runs, and
+/// without the re-stamp a gateway-qualified id would reach the vendor and
+/// 404 (upstream 0.17.1, `docs/proxy-routing.md` "Gateway URL").
 pub fn rewrite_request_model<'a>(
     state: Option<&ApertureState>,
     model: &'a llm::Model,
@@ -2164,8 +2532,16 @@ pub fn rewrite_request_model<'a>(
     let routed = if model.provider == DEDICATED_PROVIDER_ID {
         rewritten.id = strip_catalog_prefix(&model.api, &model.id);
         true
-    } else if state.routes.contains_key(&model.provider) {
-        rewritten.id = qualify_model_id(&model.provider, &model.api, &model.id);
+    } else if let Some(route) = state.routes.get(&model.provider) {
+        let gateway_id = if route.gateway_id.is_empty() {
+            model.provider.as_str()
+        } else {
+            route.gateway_id.as_str()
+        };
+        rewritten.id = qualify_model_id(gateway_id, &model.api, &model.id);
+        if !route.base_url.is_empty() {
+            rewritten.base_url = route.base_url.clone();
+        }
         true
     } else {
         false
@@ -2568,6 +2944,14 @@ mod tests {
             "an explicitly configured default port must round-trip"
         );
         assert_eq!(gateway_url("http://gw.example/v1/"), "http://gw.example");
+        // A hand-edited file still yields the gateway origin.
+        assert_eq!(gateway_url("ai.host.ts.net"), "http://ai.host.ts.net");
+        assert_eq!(
+            gateway_url("https://gw.example/v1/models"),
+            "https://gw.example"
+        );
+        assert_eq!(gateway_url("  "), "");
+        assert_eq!(provider_base_url("gw.example/"), "http://gw.example/v1");
         assert_eq!(
             provider_base_url("http://gw.example"),
             "http://gw.example/v1"
@@ -2698,6 +3082,14 @@ mod tests {
         );
         assert_eq!(fail_open.len(), 3);
         assert_eq!(fail_open[0].models.len(), 2);
+        let one_bad_entry = parse_enabled_models_json(
+            br#"{"data":[{"id":"claude"},{"id":"gpt","pricing":{"input":3}}]}"#,
+        );
+        assert_eq!(
+            one_bad_entry.keys().collect::<Vec<_>>(),
+            vec!["claude"],
+            "a malformed entry is skipped, not the whole filter"
+        );
 
         let connectors = parse_connectors_json(
             br#"{"connectors":[
@@ -2747,7 +3139,7 @@ mod tests {
 
         let (base_url, server) = gateway_server(
             BTreeMap::from([(
-                "/api/providers".to_owned(),
+                "/v1/models".to_owned(),
                 (502, "gateway unavailable".to_owned()),
             )]),
             1,
@@ -3005,6 +3397,7 @@ mod tests {
                             output: "0.000015".to_owned(),
                             ..ModelPricing::default()
                         }),
+                        ..ModelInfo::default()
                     },
                 )]),
                 ..GatewayProvider::default()
@@ -3055,7 +3448,10 @@ mod tests {
         assert_eq!(claude.cost.rates.output, 15.0);
         assert!(claude.compat.is_some());
         let gemini = &built.models[1];
-        assert_eq!(gemini.id, "gemini");
+        assert_eq!(
+            gemini.id, "google/gemini",
+            "catalog ids are qualified even where the request id is bare"
+        );
         assert_eq!(gemini.api, "google-generative-ai");
         assert_eq!(gemini.base_url, "http://gw.example/v1beta");
         assert_eq!(gemini.context_window, 128_000);
@@ -3160,7 +3556,7 @@ mod tests {
         let key = build_catalog_key("http://gw.example/path", &resolved);
         assert_eq!(
             key,
-            "http://gw.example anthropic,google@google-generative-ai v2"
+            "http://gw.example anthropic,google@google-generative-ai v3"
         );
         assert_ne!(
             key,
@@ -3206,6 +3602,37 @@ mod tests {
         assert!(mapped[0].enabled, "new providers default enabled");
         assert!(!mapped[1].enabled);
         assert_eq!(mapped[1].api, "google-generative-ai");
+
+        // Passthrough providers need a client credential the dedicated
+        // provider never sends, so neither the catalog nor onboarding lists
+        // them, whatever the selection says.
+        let mut with_passthrough = dedicated_providers();
+        with_passthrough.push(GatewayProvider {
+            id: "openai".to_owned(),
+            models: vec!["gpt".to_owned()],
+            requires_client_auth: true,
+            ..GatewayProvider::default()
+        });
+        let everything = filter_dedicated_providers(&with_passthrough, &Resolved::default());
+        assert_eq!(everything.len(), 2);
+        assert!(everything.iter().all(|provider| provider.id != "openai"));
+        let selected = filter_dedicated_providers(
+            &with_passthrough,
+            &Resolved {
+                dedicated_providers: vec![DedicatedProviderConfig {
+                    id: "openai".to_owned(),
+                    enabled: true,
+                    ..DedicatedProviderConfig::default()
+                }],
+                ..Resolved::default()
+            },
+        );
+        assert!(selected.is_empty());
+        assert!(
+            map_dedicated_providers(&with_passthrough, &[])
+                .iter()
+                .all(|provider| provider.id != "openai")
+        );
 
         let base = llm::ModelCost {
             rates: llm::ModelCostRates {
@@ -3369,6 +3796,10 @@ mod tests {
             panic!("proxied model must be rewritten");
         };
         assert_eq!(rewritten.id, "anthropic/claude");
+        assert_eq!(
+            rewritten.base_url, "http://gw.example",
+            "a credential-supplied base URL never bypasses the gateway"
+        );
         assert_eq!(rewritten.headers["Referer"], APERTURE_REFERER);
         assert_eq!(rewritten.headers["x-session-id"], "session-1");
         assert_eq!(rewritten.headers["anthropic-beta"], "x");
@@ -3464,5 +3895,293 @@ mod tests {
         assert!(state.configured);
         assert_eq!(state.dedicated_models.len(), 1);
         assert!(state.routes.contains_key("anthropic"));
+    }
+
+    #[test]
+    fn v1_models_catalog_groups_providers_and_keeps_route_limits() {
+        let payload = br#"{"object":"list","data":[
+            {"id":"claude-opus","object":"model",
+             "metadata":{"provider":{"id":"anthropic","name":"Anthropic","description":"Claude"}},
+             "supported_endpoints":["/v1/messages"],
+             "pricing":{"input":"0.000005"},
+             "context_window_tokens":1000000,"max_output_tokens":0},
+            {"id":"gpt","metadata":{"provider":{"id":"openai","requires_client_auth":true}},
+             "supported_endpoints":["/v1/chat/completions","/v1/responses"]},
+            {"id":"gpt-mini","metadata":{"provider":{"id":"openai"}},
+             "supported_endpoints":["/v1/chat/completions"]},
+            {"id":"gemini","metadata":{"provider":{"id":"google"}},
+             "supported_endpoints":["/v1beta/models/{model}:generateContent","/v1/systemone"]},
+            {"id":"bad-limit","metadata":{"provider":{"id":"anthropic"}},"context_window_tokens":-1},
+            {"id":"no-provider"}
+        ]}"#;
+        let providers = parse_models_catalog_json(payload).expect("a /v1/models catalog");
+        assert_eq!(
+            providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["anthropic", "openai", "google"]
+        );
+        let anthropic = &providers[0];
+        assert_eq!(anthropic.name, "Anthropic");
+        assert_eq!(anthropic.description, "Claude");
+        assert_eq!(
+            anthropic.models,
+            vec!["claude-opus"],
+            "invalid entries are skipped"
+        );
+        assert_eq!(
+            anthropic.compatibility,
+            compat(&[("anthropic_messages", true)])
+        );
+        let info = &anthropic.model_info_by_id["claude-opus"];
+        assert_eq!(info.context_window_tokens, Some(1_000_000));
+        assert_eq!(info.max_output_tokens, Some(0));
+        assert_eq!(info.pricing.as_ref().expect("pricing").input, "0.000005");
+        let openai = &providers[1];
+        assert!(openai.requires_client_auth);
+        assert_eq!(openai.name, "openai", "a missing name defaults to the id");
+        assert_eq!(openai.models, vec!["gpt", "gpt-mini"]);
+        assert_eq!(
+            openai.compatibility,
+            compat(&[("openai_chat", true), ("openai_responses", true)])
+        );
+        assert_eq!(
+            providers[2].compatibility,
+            compat(&[("gemini_generate_content", true)])
+        );
+
+        // A gateway whose /v1/models predates provider metadata is not a
+        // catalog: the client then falls back to /api/providers.
+        assert!(parse_models_catalog_json(br#"{"data":[{"id":"claude"}]}"#).is_none());
+        assert!(parse_models_catalog_json(br#"{"error":"nope"}"#).is_none());
+        assert_eq!(
+            parse_models_catalog_json(br#"{"data":[]}"#).map(|providers| providers.len()),
+            Some(0)
+        );
+
+        // A role: user gateway answers /v1/models and nothing else.
+        let (base_url, server) = gateway_server(
+            BTreeMap::from([(
+                "/v1/models".to_owned(),
+                (200, String::from_utf8(payload.to_vec()).expect("UTF-8")),
+            )]),
+            1,
+        );
+        let fetched = GatewayClient::new(&base_url)
+            .expect("client")
+            .providers()
+            .expect("providers from /v1/models alone");
+        assert_eq!(fetched, providers);
+        server.join().expect("gateway server");
+    }
+
+    #[test]
+    fn gateway_limits_compat_defaults_and_adaptive_thinking_shape_dedicated_models() {
+        let providers = vec![GatewayProvider {
+            id: "custom-anthropic".to_owned(),
+            models: vec!["claude-opus".to_owned(), "glm".to_owned()],
+            compatibility: compat(&[("anthropic_messages", true)]),
+            model_info_by_id: BTreeMap::from([(
+                "claude-opus".to_owned(),
+                ModelInfo {
+                    id: "claude-opus".to_owned(),
+                    context_window_tokens: Some(1_000_000),
+                    max_output_tokens: Some(0),
+                    ..ModelInfo::default()
+                },
+            )]),
+            ..GatewayProvider::default()
+        }];
+        let mut native = model("anthropic", "claude-opus", "anthropic-messages", "");
+        native.context_window = 200_000;
+        native.max_tokens = 64_000;
+        native.compat = Some(serde_json::json!({
+            "forceAdaptiveThinking": true,
+            "supportsLongCacheRetention": true
+        }));
+        let built = build_dedicated_models(
+            &providers,
+            "http://gw.example",
+            "http://gw.example/v1",
+            &[native],
+            None,
+            &BTreeMap::new(),
+        );
+        let opus = &built.models[0];
+        assert_eq!(opus.context_window, 1_000_000, "the gateway's limit wins");
+        assert_eq!(opus.max_tokens, 64_000, "zero means not reported");
+        assert_eq!(
+            opus.compat,
+            Some(serde_json::json!({"forceAdaptiveThinking": true})),
+            "adaptive thinking carries over on a model-id match; endpoint quirks do not"
+        );
+
+        let chat = vec![GatewayProvider {
+            id: "neuralwatt".to_owned(),
+            models: vec!["glm".to_owned(), "kimi".to_owned()],
+            compatibility: compat(&[("openai_chat", true)]),
+            ..GatewayProvider::default()
+        }];
+        let mut kimi = model("moonshot", "kimi", "openai-completions", "");
+        kimi.compat = Some(serde_json::json!({"supportsDeveloperRole": true}));
+        let built = build_dedicated_models(
+            &chat,
+            "http://gw.example",
+            "http://gw.example/v1",
+            &[kimi],
+            None,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            built.models[0].compat,
+            Some(serde_json::json!({"supportsDeveloperRole": false})),
+            "chat completions default to the system role"
+        );
+        assert_eq!(
+            built.models[1].compat,
+            Some(serde_json::json!({"supportsDeveloperRole": true})),
+            "metadata still wins"
+        );
+    }
+
+    #[test]
+    fn config_keeps_unknown_keys_and_reads_the_upstream_mcp_block() {
+        let path = write_config(
+            r#"{
+                "baseUrl":"http://gw.example",
+                "onboardingDone":true,
+                "shouldSendProvenanceHeaders":false,
+                "mcp":{"enabled":true},
+                "proxy":{"enabled":true,"upstreamProviders":[
+                    {"id":"zai-coding","gatewayId":"zai","futureFlag":1}
+                ]}
+            }"#,
+        );
+        let mut config = load_config(&path).expect("load");
+        let resolved = config.resolve();
+        assert!(
+            resolved.connectors_enabled,
+            "mcp.enabled is read as the switch"
+        );
+        assert_eq!(resolved.upstream_providers[0].gateway_id(), "zai");
+        config.set_connectors_enabled(false);
+        save_config(&path, &config).expect("save");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("JSON");
+        assert_eq!(saved["shouldSendProvenanceHeaders"], false);
+        assert_eq!(saved["proxy"]["upstreamProviders"][0]["gatewayId"], "zai");
+        assert_eq!(saved["proxy"]["upstreamProviders"][0]["futureFlag"], 1);
+        assert_eq!(saved["mcp"]["enabled"], false, "both switches stay in step");
+        assert_eq!(
+            saved["connectors"]["enabled"],
+            Value::Null,
+            "false is omitted"
+        );
+        assert!(
+            !load_config(&path)
+                .expect("reload")
+                .resolve()
+                .connectors_enabled
+        );
+
+        // An explicit connectors block wins over the alias.
+        let both: Config =
+            serde_json::from_str(r#"{"connectors":{},"mcp":{"enabled":true}}"#).expect("decode");
+        assert!(!both.resolve().connectors_enabled);
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn base_url_override_wins_without_being_saved() {
+        let path = write_config(r#"{"baseUrl":"http://configured.example","onboardingDone":true}"#);
+        let mut config = load_config(&path).expect("load");
+        config.apply_base_url_override(Some("  qa.example:8443/v1/models "));
+        assert_eq!(config.resolve().base_url, "http://qa.example:8443");
+        save_config(&path, &config).expect("save");
+        let saved = fs::read_to_string(&path).expect("read");
+        assert!(saved.contains("http://configured.example"), "{saved}");
+        assert!(!saved.contains("qa.example"), "{saved}");
+        config.apply_base_url_override(Some("   "));
+        assert_eq!(config.resolve().base_url, "http://configured.example");
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn proxy_routes_follow_gateway_ids_and_skip_unknown_targets() {
+        let resolved = proxy_resolved(vec![
+            ProxiedProviderConfig {
+                id: "zai".to_owned(),
+                gateway_id: "zai-gateway".to_owned(),
+                should_check_gateway_models: true,
+                ..ProxiedProviderConfig::default()
+            },
+            ProxiedProviderConfig {
+                id: "anthropic".to_owned(),
+                gateway_id: "retired".to_owned(),
+                should_check_gateway_models: true,
+                ..ProxiedProviderConfig::default()
+            },
+        ]);
+        let snapshots = vec![GatewaySnapshot {
+            id: "zai-gateway".to_owned(),
+            models: vec!["glm".to_owned()],
+            compatibility: compat(&[("openai_chat", true)]),
+            ..GatewaySnapshot::default()
+        }];
+        let routes = plan_proxy_routes(&resolved, &snapshots, native_info);
+        assert_eq!(
+            routes.keys().collect::<Vec<_>>(),
+            vec!["zai"],
+            "a target the gateway does not serve stays unrouted"
+        );
+        assert_eq!(routes["zai"].gateway_id, "zai-gateway");
+        // Without any snapshot (first run, offline) both route provisionally.
+        assert_eq!(plan_proxy_routes(&resolved, &[], native_info).len(), 2);
+
+        let gateway = vec![GatewayProvider {
+            id: "zai-gateway".to_owned(),
+            models: vec!["glm".to_owned()],
+            ..GatewayProvider::default()
+        }];
+        assert_eq!(
+            proxy_target_warnings(&resolved, &gateway),
+            vec![
+                "[aperture] gateway provider \"retired\" not found; provider \"anthropic\" left unrouted."
+                    .to_owned()
+            ]
+        );
+        let local = vec![
+            model("zai", "glm", "openai-completions", ""),
+            model("zai", "glm-old", "openai-completions", ""),
+            model("anthropic", "claude", "anthropic-messages", ""),
+        ];
+        let summary = missing_models_summary(&resolved, &gateway, &local);
+        assert!(summary.contains("zai: glm-old"), "{summary}");
+        assert!(
+            !summary.contains("claude"),
+            "an unknown target is not a missing model"
+        );
+
+        let state = ApertureState {
+            configured: true,
+            routes,
+            ..ApertureState::default()
+        };
+        let credential_url = model(
+            "zai",
+            "glm",
+            "openai-completions",
+            "https://credential.example/v4",
+        );
+        let request = rewrite_request_model(Some(&state), &credential_url, "");
+        assert_eq!(request.id, "zai-gateway/glm");
+        assert_eq!(request.base_url, "http://gw.example");
+
+        let mapped = map_proxy_providers(&local, &gateway, &resolved.upstream_providers);
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].id, "zai");
+        assert_eq!(mapped[0].gateway_id, "zai-gateway");
+        assert!(mapped[0].enabled);
     }
 }

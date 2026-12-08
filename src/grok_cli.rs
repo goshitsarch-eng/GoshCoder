@@ -1,8 +1,9 @@
 //! Grok CLI provider: an X Premium / SuperGrok subscription used through the
 //! endpoint the official Grok CLI talks to.
 //!
-//! Native adaptation of the pi extension pi-grok-cli v0.9.3 (J Liew /
-//! kenryu42, MIT, https://github.com/kenryu42/pi-grok-cli), written against
+//! Native adaptation of the pi extension pi-grok-cli v0.9.4, with the pricing
+//! and OAuth fixes that followed it up to 3f5837a (J Liew / kenryu42, MIT,
+//! https://github.com/kenryu42/pi-grok-cli), written against
 //! its `src/provider/register.ts`, `src/provider/stream.ts`,
 //! `src/provider/proxyRetry.ts`, `src/provider/sessionConvId.ts`,
 //! `src/payload/sanitize.ts`, `src/models/catalog.ts` and
@@ -175,6 +176,30 @@ pub fn filter_models(
         .collect()
 }
 
+/// xAI bills every token of a request whose prompt reaches this many tokens
+/// at twice the standard rates (upstream `LONG_CONTEXT_PROMPT_TOKENS`). The
+/// catalog's tiers start one token below it because a tier applies above its
+/// threshold; `catalog_extra.json` carries the same tier for every Grok CLI
+/// model but Composer, as upstream's `withLongContextTier` does.
+pub const LONG_CONTEXT_PROMPT_TOKENS: u64 = 200_000;
+
+/// upstream `withLongContextTier`.
+pub fn with_long_context_tier(rates: llm::ModelCostRates) -> llm::ModelCost {
+    let doubled = llm::ModelCostRates {
+        input: rates.input * 2.0,
+        output: rates.output * 2.0,
+        cache_read: rates.cache_read * 2.0,
+        cache_write: rates.cache_write * 2.0,
+    };
+    llm::ModelCost {
+        rates,
+        tiers: vec![llm::ModelCostTier {
+            rates: doubled,
+            input_tokens_above: LONG_CONTEXT_PROMPT_TOKENS - 1,
+        }],
+    }
+}
+
 fn generic_model(id: &str, base_url: &str) -> llm::Model {
     llm::Model {
         id: id.to_owned(),
@@ -184,15 +209,13 @@ fn generic_model(id: &str, base_url: &str) -> llm::Model {
         base_url: base_url.to_owned(),
         reasoning: true,
         input: vec!["text".to_owned()],
-        cost: llm::ModelCost {
-            rates: llm::ModelCostRates {
-                input: 1.0,
-                output: 2.0,
-                cache_read: 0.2,
-                cache_write: 0.2,
-            },
-            tiers: Vec::new(),
-        },
+        // upstream's generic entry bills as Grok Build (`COST_BUILD`).
+        cost: with_long_context_tier(llm::ModelCostRates {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.2,
+            cache_write: 0.2,
+        }),
         context_window: 1_000_000,
         max_tokens: 30_000,
         headers: model_headers(id),
@@ -1946,8 +1969,52 @@ mod tests {
         assert_eq!(generic.max_tokens, 30_000);
         assert_eq!(generic.base_url, "https://proxy.example/v1");
         assert_eq!(generic.headers["x-grok-model-override"], "brand-new");
+        assert_eq!(generic.cost, model("grok-build").cost);
         assert_eq!(filter_models(models.clone(), Some(" , "), "x").len(), 2);
         assert_eq!(filter_models(models, None, "x").len(), 2);
+    }
+
+    #[test]
+    fn prices_follow_xai_including_the_doubled_long_prompt_rates() {
+        let close = |left: f64, right: f64| (left - right).abs() < 1e-9;
+        assert_eq!(model("grok-4.5").cost.rates.cache_read, 0.3);
+        let usage = |input: u64, cache_read: u64| llm::Usage {
+            input,
+            output: 1_000_000,
+            cache_read,
+            ..llm::Usage::default()
+        };
+        for id in [
+            "grok-build",
+            "grok-4.3",
+            "grok-4.5",
+            "grok-4.6",
+            "grok-4.7",
+            "grok-4.7-build-fast",
+            "grok-4.20-0309-reasoning",
+            "grok-4.20-0309-non-reasoning",
+            "grok-4.20-multi-agent-0309",
+        ] {
+            let model = model(id);
+            assert_eq!(
+                model.cost,
+                with_long_context_tier(model.cost.rates.clone()),
+                "{id}"
+            );
+            // A prompt of exactly 200K tokens, cached reads included,
+            // is a long prompt; one token fewer is not.
+            let long = crate::stream::usage_cost(&model, &usage(150_000, 50_000));
+            let short = crate::stream::usage_cost(&model, &usage(150_000, 49_999));
+            assert!(close(long.output, model.cost.rates.output * 2.0), "{id}");
+            assert!(close(short.output, model.cost.rates.output), "{id}");
+        }
+        // Composer is billed flat, as upstream leaves it.
+        let composer = model("grok-composer-2.5-fast");
+        assert!(composer.cost.tiers.is_empty());
+        assert!(close(
+            crate::stream::usage_cost(&composer, &usage(400_000, 0)).output,
+            composer.cost.rates.output
+        ));
     }
 
     // -- usage --------------------------------------------------------------

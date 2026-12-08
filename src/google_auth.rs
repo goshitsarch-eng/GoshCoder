@@ -19,13 +19,12 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::blocking::Client;
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs1::DecodeRsaPrivateKey,
     pkcs1v15::SigningKey,
     pkcs8::DecodePrivateKey,
-    rand_core::OsRng,
     sha2::Sha256,
-    signature::{RandomizedSigner, SignatureEncoding},
+    signature::{SignatureEncoding, Signer},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -410,9 +409,9 @@ fn post_token_request_blocking(
     })
 }
 
-fn parse_rsa_private_key(value: &str) -> Result<RsaPrivateKey, GoogleAuthError> {
-    RsaPrivateKey::from_pkcs1_pem(value)
-        .or_else(|_| RsaPrivateKey::from_pkcs8_pem(value))
+fn parse_rsa_private_key(value: &str) -> Result<PrivateKey, GoogleAuthError> {
+    PrivateKey::from_pkcs1_pem(value)
+        .or_else(|_| PrivateKey::from_pkcs8_pem(value))
         .map_err(|error| {
             GoogleAuthError::Message(format!(
                 "service account private_key is not a valid RSA PEM key: {error}"
@@ -423,7 +422,7 @@ fn parse_rsa_private_key(value: &str) -> Result<RsaPrivateKey, GoogleAuthError> 
 fn sign_jwt(
     header: &serde_json::Value,
     claims: &serde_json::Value,
-    key: &RsaPrivateKey,
+    key: &PrivateKey,
 ) -> Result<String, GoogleAuthError> {
     let encode = |value: &serde_json::Value| {
         serde_json::to_vec(value)
@@ -434,7 +433,10 @@ fn sign_jwt(
     let claims = encode(claims)?;
     let signing_input = format!("{header}.{claims}");
     let signer = SigningKey::<Sha256>::new(key.clone());
-    let signature = signer.sign_with_rng(&mut OsRng, signing_input.as_bytes());
+    // rsa 0.10 blinds the private-key operation with the operating system's
+    // RNG on this path and computes it in constant time, which is what
+    // retired RUSTSEC-2023-0071 (the Marvin timing attack) for this crate.
+    let signature = signer.sign(signing_input.as_bytes());
     Ok(format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
@@ -494,9 +496,40 @@ mod tests {
         );
     }
 
+    /// SplitMix64, seeded: a reproducible source for a throwaway test key.
+    /// Key generation only needs *a* random source here; the test checks the
+    /// JWT's shape and verifies its signature, not the key's secrecy.
+    struct TestRng(u64);
+
+    impl rsa::rand_core::TryRng for TestRng {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            self.try_next_u64().map(|value| (value >> 32) as u32)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            Ok(z ^ (z >> 31))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in dst.chunks_mut(8) {
+                let bytes = self.try_next_u64()?.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+
+    impl rsa::rand_core::TryCryptoRng for TestRng {}
+
     #[test]
     fn service_account_jwt_has_the_expected_compact_shape() {
-        let key = RsaPrivateKey::new(&mut OsRng, 2_048).expect("generate test RSA key");
+        let key = PrivateKey::new(&mut TestRng(0x5EED), 2_048).expect("generate test RSA key");
         let token = sign_jwt(
             &json!({"alg": "RS256", "typ": "JWT"}),
             &json!({"iss": "service@example.test"}),

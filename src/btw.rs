@@ -1,9 +1,9 @@
 //! Session-independent `/btw` side-thread primitives.
 //!
 //! A side thread receives a read-only summary of the main conversation, keeps
-//! its own turns in memory, and never mutates the main transcript.  This
-//! module intentionally does not depend on the UI or [`crate::agent`], so a
-//! future runtime can choose how and when to dispatch its requests.
+//! its own turns, and never mutates the main transcript. This module does not
+//! depend on the UI or [`crate::agent`]; `btw_runtime.rs` dispatches the
+//! requests and ties threads to the open session.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -30,6 +30,11 @@ use crate::llm;
 
 /// The newest portion of the main transcript made available to a side thread.
 pub const MAX_CONTEXT_CHARS: usize = 40_000;
+/// Upper bound for one summarized tool call in that context. pi-btw bounds
+/// every block of an imported main update the same way
+/// (main-context-snapshot.ts `BLOCK_LIMIT`); without it a single large file
+/// write fills the whole window and pushes out the conversation around it.
+pub const MAX_CONTEXT_TOOL_CALL_CHARS: usize = 8_000;
 /// Upper bound for the small, user-controlled `pi-btw.json` settings file.
 pub const MAX_SETTINGS_BYTES: usize = 64 << 10;
 /// The filename used beneath the caller's agent configuration directory.
@@ -75,7 +80,12 @@ pub struct Turn {
     pub response: llm::AssistantMessage,
 }
 
-/// Wire shape of a persisted [`Turn`].  Error turns carry no response.
+/// Wire shape of a persisted [`Turn`].
+///
+/// Only the displayed answer is written: the full provider response (thinking
+/// blocks, signatures, usage) made every saved thread several times larger
+/// than its text. Entries written before that change still carry `response`,
+/// which is read back as-is.
 #[derive(Deserialize, Serialize)]
 struct TurnRecord {
     kind: TurnKind,
@@ -87,23 +97,35 @@ struct TurnRecord {
 
 impl From<Turn> for TurnRecord {
     fn from(turn: Turn) -> Self {
-        let response = (turn.kind == TurnKind::Answered).then_some(turn.response);
         Self {
             kind: turn.kind,
             question: turn.question,
             answer: turn.answer,
-            response,
+            response: None,
         }
     }
 }
 
 impl From<TurnRecord> for Turn {
     fn from(record: TurnRecord) -> Self {
+        let response = match record.response {
+            Some(response) => response,
+            // A follow-up replays answered turns as assistant messages, so a
+            // text-only answer becomes a text-only assistant message. With no
+            // provider recorded, providers treat it as foreign text and keep
+            // it without any signature.
+            None if record.kind == TurnKind::Answered => llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text(record.answer.clone())],
+                stop_reason: "stop".to_owned(),
+                ..llm::AssistantMessage::default()
+            },
+            None => llm::AssistantMessage::default(),
+        };
         Self {
             kind: record.kind,
             question: record.question,
             answer: record.answer,
-            response: record.response.unwrap_or_default(),
+            response,
         }
     }
 }
@@ -141,6 +163,12 @@ pub struct Thread {
     pub conversation_context: String,
     pub turns: Vec<Turn>,
     pub thinking_level: llm::ThinkingLevel,
+    /// Provider routing ID (`RequestOptions::session_id`) shared by this
+    /// thread's requests. pi-btw mints a random one per thread
+    /// (side-thread.ts `routingSessionId`) so side requests never share the
+    /// main session's cache or affinity lane, nor another thread's: the
+    /// thread ID alone (`btw-1`) repeats in every session.
+    pub routing_id: String,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
     update_sequence: u64,
@@ -164,6 +192,8 @@ struct ThreadRecord {
     conversation_context: String,
     #[serde(default)]
     thinking_level: llm::ThinkingLevel,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    routing_id: String,
     #[serde(default)]
     created_at: i64,
     #[serde(default)]
@@ -179,6 +209,7 @@ impl From<Thread> for ThreadRecord {
             title: thread.title,
             conversation_context: thread.conversation_context,
             thinking_level: thread.thinking_level,
+            routing_id: thread.routing_id,
             created_at: unix_millis(thread.created_at),
             updated_at: unix_millis(thread.updated_at),
             turns: thread.turns,
@@ -188,17 +219,27 @@ impl From<Thread> for ThreadRecord {
 
 impl From<ThreadRecord> for Thread {
     fn from(record: ThreadRecord) -> Self {
+        let routing_id = if record.routing_id.is_empty() {
+            new_routing_id()
+        } else {
+            record.routing_id
+        };
         Self {
             id: record.id,
             title: record.title,
             conversation_context: record.conversation_context,
             turns: record.turns,
             thinking_level: record.thinking_level,
+            routing_id,
             created_at: from_unix_millis(record.created_at),
             updated_at: from_unix_millis(record.updated_at),
             update_sequence: 0,
         }
     }
+}
+
+fn new_routing_id() -> String {
+    uuid::Uuid::now_v7().to_string()
 }
 
 /// Render-friendly metadata for a non-empty side thread.
@@ -277,6 +318,7 @@ impl Manager {
             conversation_context: conversation_context.into(),
             turns: Vec::new(),
             thinking_level: thinking_level.into(),
+            routing_id: new_routing_id(),
             created_at: now,
             updated_at: now,
             update_sequence,
@@ -420,30 +462,55 @@ impl Manager {
     /// their saved `updated_at`, and the ID counter moves past the highest
     /// restored `btw-N` so later [`new_thread`](Self::new_thread) calls cannot
     /// collide with them.
-    pub fn restore_threads(&self, mut threads: Vec<Thread>) {
-        threads.sort_by(|left, right| {
-            left.updated_at
-                .cmp(&right.updated_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
+    pub fn restore_threads(&self, threads: Vec<Thread>) {
+        restore_into(&mut lock(&self.state), threads);
+    }
+
+    /// Replaces every thread with `threads`, as when the session that owns
+    /// them changes. The ID counter never moves backwards, so an ID shown
+    /// before the change is not reused for a different thread.
+    pub fn replace_threads(&self, threads: Vec<Thread>) {
         let mut state = lock(&self.state);
-        for mut thread in threads {
-            if thread.id.is_empty() {
-                continue;
-            }
-            if let Some(number) = thread
-                .id
-                .strip_prefix("btw-")
-                .and_then(|number| number.parse::<u64>().ok())
-            {
-                state.next_id = state.next_id.max(number.saturating_add(1));
-            }
-            if state.threads.contains_key(&thread.id) {
-                continue;
-            }
-            thread.update_sequence = next_update_sequence(&mut state);
-            state.threads.insert(thread.id.clone(), thread);
+        state.threads.clear();
+        restore_into(&mut state, threads);
+    }
+
+    /// Removes a thread, returning whether it existed.
+    pub fn remove(&self, thread: impl AsRef<str>) -> bool {
+        lock(&self.state).threads.remove(thread.as_ref()).is_some()
+    }
+
+    /// Whether any thread has at least one recorded turn.
+    pub fn has_started_threads(&self) -> bool {
+        lock(&self.state)
+            .threads
+            .values()
+            .any(|thread| !thread.turns.is_empty())
+    }
+}
+
+fn restore_into(state: &mut ManagerState, mut threads: Vec<Thread>) {
+    threads.sort_by(|left, right| {
+        left.updated_at
+            .cmp(&right.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    for mut thread in threads {
+        if thread.id.is_empty() {
+            continue;
         }
+        if let Some(number) = thread
+            .id
+            .strip_prefix("btw-")
+            .and_then(|number| number.parse::<u64>().ok())
+        {
+            state.next_id = state.next_id.max(number.saturating_add(1));
+        }
+        if state.threads.contains_key(&thread.id) {
+            continue;
+        }
+        thread.update_sequence = next_update_sequence(state);
+        state.threads.insert(thread.id.clone(), thread);
     }
 }
 
@@ -611,8 +678,9 @@ pub fn assistant_text(message: &llm::AssistantMessage) -> String {
 
 /// Creates a read-only text context from the main LLM transcript.
 ///
-/// User and assistant text are retained.  Assistant tool calls are summarized
-/// while tool-result messages are omitted.  When the context is too large,
+/// User and assistant text are retained.  Assistant tool calls are summarized,
+/// each bounded to [`MAX_CONTEXT_TOOL_CALL_CHARS`], while tool-result messages
+/// are omitted.  When the context is too large,
 /// keeping the newest Unicode scalar values matches pi-btw's behavior.
 pub fn build_conversation_context(messages: &[llm::Message]) -> String {
     let mut sections = Vec::new();
@@ -731,6 +799,85 @@ pub fn parse_bring_selection(value: &str) -> Result<BringSelection, BringSelecti
             }
             Ok(BringSelection::From(number))
         }
+    }
+}
+
+/// One `/btw` invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Command<'a> {
+    /// Bare `/btw`, or exactly `/btw list`.
+    List,
+    /// `/btw resume <existing-thread> <question>`.
+    Resume { thread: &'a str, question: &'a str },
+    /// `/btw bring <existing-thread> [scope]`; the scope is validated later.
+    Bring { thread: &'a str, scope: &'a str },
+    /// `/btw settings` or `/btw settings <model|thinking> <value>`.
+    Settings(SettingsCommand<'a>),
+    /// Anything else: a new side thread with this question.
+    Question(&'a str),
+}
+
+/// The settings forms of [`Command::Settings`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsCommand<'a> {
+    Show,
+    Model(&'a str),
+    Thinking(&'a str),
+}
+
+/// Parses the text after `/btw`.
+///
+/// pi-btw treats every argument as a question (btw.ts: `const question =
+/// args.trim()`; its README: "The literal `/btw settings` remains a side
+/// question") and offers management only through the menu bare `/btw` opens.
+/// Without that menu the management words stay commands, but only when the
+/// whole argument has exactly their shape, with an existing thread where one
+/// is named, so `/btw list the files you changed` or `/btw resume work
+/// tomorrow?` is asked rather than swallowed.
+pub fn parse_command<'a>(argument: &'a str, is_thread: impl Fn(&str) -> bool) -> Command<'a> {
+    let text = argument.trim();
+    if text.is_empty() {
+        return Command::List;
+    }
+    let is_thread = |id: &str| !id.is_empty() && is_thread(id);
+    let single_word = |value: &str| !value.is_empty() && !value.contains(char::is_whitespace);
+    let (keyword, rest) = split_first_word(text);
+    match keyword.to_ascii_lowercase().as_str() {
+        "list" if rest.is_empty() => Command::List,
+        "resume" => {
+            let (thread, question) = split_first_word(rest);
+            if is_thread(thread) && !question.is_empty() {
+                return Command::Resume { thread, question };
+            }
+            Command::Question(text)
+        }
+        "bring" => {
+            let (thread, scope) = split_first_word(rest);
+            if is_thread(thread) && (scope.is_empty() || single_word(scope)) {
+                return Command::Bring { thread, scope };
+            }
+            Command::Question(text)
+        }
+        "settings" if rest.is_empty() => Command::Settings(SettingsCommand::Show),
+        "settings" => {
+            let (key, value) = split_first_word(rest);
+            if single_word(value) {
+                match key.to_ascii_lowercase().as_str() {
+                    "model" => return Command::Settings(SettingsCommand::Model(value)),
+                    "thinking" => return Command::Settings(SettingsCommand::Thinking(value)),
+                    _ => {}
+                }
+            }
+            Command::Question(text)
+        }
+        _ => Command::Question(text),
+    }
+}
+
+fn split_first_word(text: &str) -> (&str, &str) {
+    match text.split_once(char::is_whitespace) {
+        Some((first, rest)) => (first, rest.trim()),
+        None => (text, ""),
     }
 }
 
@@ -1187,7 +1334,12 @@ where
     ResolvedSelection {
         thinking_level: clamp_thinking_level(&model, requested_thinking),
         model,
-        remember_thinking_level_changes: effective_remember(settings),
+        // pi-btw remembers only fixed levels (btw.ts passes
+        // `!sameAsMainThinkingLevel && effectiveRememberThinkingLevelChanges`):
+        // with "same as main thread" a local change must not silently turn
+        // the preference into a fixed level.
+        remember_thinking_level_changes: !settings.thinking_level.is_empty()
+            && effective_remember(settings),
         warnings,
     }
 }
@@ -1214,14 +1366,31 @@ fn content_lines(content: &[llm::ContentBlock]) -> Vec<String> {
         .iter()
         .filter_map(|block| match block {
             llm::ContentBlock::Text(text) => nonempty_trimmed_line(&text.text),
-            llm::ContentBlock::ToolCall(call) => Some(format!(
+            llm::ContentBlock::ToolCall(call) => Some(bound_tool_call(format!(
                 "Tool call: {}({})",
                 call.name,
                 serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".to_owned())
-            )),
+            ))),
             llm::ContentBlock::Thinking(_) | llm::ContentBlock::Image(_) => None,
         })
         .collect()
+}
+
+/// Keeps the start of an oversized tool call, which names the tool and its
+/// first arguments, with pi-btw's explicit omission notice. User and
+/// assistant text stay whole: they are what side questions are about, and the
+/// newest-first window still bounds them.
+fn bound_tool_call(line: String) -> String {
+    const NOTICE: &str = "\n[Remaining content omitted: tool call size limit.]";
+    if line.chars().count() <= MAX_CONTEXT_TOOL_CALL_CHARS {
+        return line;
+    }
+    let keep = MAX_CONTEXT_TOOL_CALL_CHARS - NOTICE.chars().count();
+    let end = line
+        .char_indices()
+        .nth(keep)
+        .map_or(line.len(), |(index, _)| index);
+    format!("{}{NOTICE}", &line[..end])
 }
 
 fn nonempty_trimmed_line(text: &str) -> Option<String> {
@@ -1574,6 +1743,7 @@ mod tests {
             conversation_context: "User: main task".to_owned(),
             turns,
             thinking_level: llm::THINKING_LOW.to_owned(),
+            routing_id: "routing-test".to_owned(),
             created_at: now,
             updated_at: now,
             update_sequence: 1,
@@ -1607,30 +1777,194 @@ mod tests {
         assert_eq!(value["thinkingLevel"], llm::THINKING_LOW);
         assert_eq!(value["createdAt"], 1_700_000_000_123_i64);
         assert_eq!(value["updatedAt"], 1_700_000_000_128_i64);
+        assert_eq!(value["routingId"], "routing-test");
         assert_eq!(value["turns"][0]["kind"], "answered");
         assert_eq!(value["turns"][0]["question"], "first?");
         assert_eq!(value["turns"][0]["answer"], "first answer");
-        assert!(value["turns"][0]["response"].is_object());
+        assert!(
+            value["turns"][0].get("response").is_none(),
+            "only the answer text is written"
+        );
         assert_eq!(value["turns"][1]["kind"], "error");
         assert_eq!(value["turns"][1]["answer"], "provider failed");
-        assert!(
-            value["turns"][1].get("response").is_none(),
-            "error turns omit the placeholder response"
-        );
+        assert!(value["turns"][1].get("response").is_none());
 
-        let restored: Thread = serde_json::from_value(value).expect("deserialize");
-        assert_eq!(restored, thread);
+        let restored: Thread = serde_json::from_value(value.clone()).expect("deserialize");
+        assert_eq!(restored.id, thread.id);
+        assert_eq!(restored.routing_id, thread.routing_id);
+        assert_eq!(restored.created_at, thread.created_at);
+        assert_eq!(restored.updated_at, thread.updated_at);
+        let answered = &restored.turns[0];
+        assert_eq!(
+            (
+                answered.kind.clone(),
+                answered.question.as_str(),
+                answered.answer.as_str()
+            ),
+            (TurnKind::Answered, "first?", "first answer")
+        );
+        assert_eq!(
+            answered.response.content,
+            vec![llm::ContentBlock::text("first answer")],
+            "a text-only answer replays as a text-only assistant message"
+        );
+        assert_eq!(answered.response.stop_reason, "stop");
         assert_eq!(
             restored.turns[1].response,
             llm::AssistantMessage::default(),
-            "an omitted response restores the in-memory placeholder"
+            "an error turn restores the in-memory placeholder"
         );
+
+        // Entries written before text-only turns still carry the response.
+        let mut legacy = value;
+        legacy["turns"][0]["response"] =
+            serde_json::to_value(response("saved response")).expect("response");
+        let legacy: Thread = serde_json::from_value(legacy).expect("legacy turn");
+        assert_eq!(legacy.turns[0].response, response("saved response"));
 
         let minimal: Thread =
             serde_json::from_value(json!({"id": "btw-9"})).expect("optional fields default");
         assert_eq!(minimal.id, "btw-9");
         assert!(minimal.turns.is_empty());
         assert_eq!(minimal.created_at, UNIX_EPOCH);
+        assert!(
+            !minimal.routing_id.is_empty(),
+            "a thread saved without a routing id gets its own"
+        );
+    }
+
+    #[test]
+    fn command_words_are_commands_only_in_their_exact_shape() {
+        let known = |id: &str| id == "btw-1";
+        let parse = |text| parse_command(text, known);
+        assert_eq!(parse(""), Command::List);
+        assert_eq!(parse("  LIST "), Command::List);
+        assert_eq!(
+            parse("list the files you changed"),
+            Command::Question("list the files you changed")
+        );
+        assert_eq!(
+            parse("resume btw-1 and then?"),
+            Command::Resume {
+                thread: "btw-1",
+                question: "and then?"
+            }
+        );
+        assert_eq!(
+            parse("resume work tomorrow?"),
+            Command::Question("resume work tomorrow?")
+        );
+        assert_eq!(parse("resume btw-1"), Command::Question("resume btw-1"));
+        assert_eq!(
+            parse("resume btw-2 what now?"),
+            Command::Question("resume btw-2 what now?"),
+            "an unknown thread makes it a question"
+        );
+        assert_eq!(
+            parse("bring btw-1"),
+            Command::Bring {
+                thread: "btw-1",
+                scope: ""
+            }
+        );
+        assert_eq!(
+            parse("bring btw-1 from:2"),
+            Command::Bring {
+                thread: "btw-1",
+                scope: "from:2"
+            }
+        );
+        assert_eq!(
+            parse("bring btw-1 back to the main thread"),
+            Command::Question("bring btw-1 back to the main thread")
+        );
+        assert_eq!(parse("bring snacks?"), Command::Question("bring snacks?"));
+        assert_eq!(parse("settings"), Command::Settings(SettingsCommand::Show));
+        assert_eq!(
+            parse("settings model openai/gpt-5"),
+            Command::Settings(SettingsCommand::Model("openai/gpt-5"))
+        );
+        assert_eq!(
+            parse("Settings Thinking main"),
+            Command::Settings(SettingsCommand::Thinking("main"))
+        );
+        assert_eq!(
+            parse("settings for X?"),
+            Command::Question("settings for X?")
+        );
+        assert_eq!(
+            parse("settings model which is best?"),
+            Command::Question("settings model which is best?")
+        );
+        assert_eq!(
+            parse("settings remember on"),
+            Command::Question("settings remember on")
+        );
+        assert_eq!(parse("  why? "), Command::Question("why?"));
+    }
+
+    #[test]
+    fn oversized_tool_calls_are_bounded_so_the_conversation_survives() {
+        let huge = "w".repeat(50_000);
+        let context = build_conversation_context(&[
+            llm::Message::User(llm::UserMessage::text("early request", 1)),
+            llm::Message::Assistant(Box::new(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "write".to_owned(),
+                    arguments: BTreeMap::from([("content".to_owned(), json!(huge))]),
+                    ..llm::ToolCall::default()
+                })],
+                stop_reason: "toolUse".to_owned(),
+                ..llm::AssistantMessage::default()
+            })),
+            llm::Message::User(llm::UserMessage::text("later request", 2)),
+        ]);
+        assert!(context.contains("User: early request"));
+        assert!(context.contains("Tool call: write({\"content\":\"www"));
+        assert!(context.contains("[Remaining content omitted: tool call size limit.]"));
+        assert!(context.ends_with("User: later request"));
+        assert!(context.chars().count() < MAX_CONTEXT_CHARS);
+        let tool_line = context
+            .split("\n\n")
+            .find(|section| section.contains("Tool call: write"))
+            .expect("tool call section");
+        assert!(
+            tool_line.chars().count()
+                <= "Assistant (toolUse): ".len() + MAX_CONTEXT_TOOL_CALL_CHARS
+        );
+
+        // A small text answer is not affected, and large user text stays whole.
+        let long_text = "t".repeat(MAX_CONTEXT_TOOL_CALL_CHARS * 2);
+        let context = build_conversation_context(&[llm::Message::User(llm::UserMessage::text(
+            long_text.clone(),
+            1,
+        ))]);
+        assert_eq!(context, format!("User: {long_text}"));
+    }
+
+    #[test]
+    fn only_fixed_thinking_levels_are_remembered() {
+        let fixed = Settings {
+            thinking_level: "high".to_owned(),
+            ..Settings::default()
+        };
+        let same_as_main = Settings::default();
+        let resolve = |settings: &Settings| {
+            resolve_selection(&model(true), "low", settings, |_| Err(String::new()))
+        };
+        assert!(resolve(&fixed).remember_thinking_level_changes);
+        assert!(
+            !resolve(&same_as_main).remember_thinking_level_changes,
+            "same as main thread stays unremembered even with remembering on"
+        );
+        assert!(
+            !resolve(&Settings {
+                remember_thinking_level_changes: Some(false),
+                ..fixed
+            })
+            .remember_thinking_level_changes
+        );
     }
 
     #[test]

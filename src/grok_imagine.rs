@@ -15,6 +15,13 @@
 //!   the user and keeps upstream's behaviour.
 //! - Upstream's migration of its earlier config files is not ported; there
 //!   is nothing in GoshCoder to migrate from.
+//! - Without a session file, images go to `grok-cli/images` under the agent
+//!   directory rather than a folder shared by every user of the system
+//!   temporary directory. Numbered images are private files (0600) in
+//!   directories created private (0700), and a directory that is a symbolic
+//!   link or belongs to another user is refused. Upstream writes with the
+//!   default modes. An explicit `--out` path is the user's own file and keeps
+//!   the usual permissions.
 
 use std::{
     collections::BTreeMap,
@@ -598,16 +605,68 @@ pub fn session_image_dir(session_file: &Path, session_id: &str) -> Option<PathBu
     Some(session_file.parent()?.join(session_id).join("images"))
 }
 
-pub fn fallback_image_dir() -> PathBuf {
-    std::env::temp_dir()
-        .join("goshcoder-grok-cli")
-        .join("images")
+/// Where images go without a session file: `grok-cli/images` under the
+/// agent directory. Upstream uses a shared folder in the system temporary
+/// directory, which other local users can read or plant a link in; the
+/// agent directory belongs to the user alone.
+pub fn fallback_image_dir(agent_dir: &Path) -> PathBuf {
+    grok_cli::state_dir(agent_dir).join("images")
+}
+
+/// Creates the missing parts of an image directory as private (0700) and
+/// refuses one that is a symbolic link or not a directory. A directory that
+/// already exists keeps the mode its owner chose.
+fn prepare_image_dir(directory: &Path) -> io::Result<fs::Metadata> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    let metadata = fs::symlink_metadata(directory)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io::Error::other(format!(
+            "refusing to save images in {}: it is a symbolic link or not a directory",
+            directory.display()
+        )));
+    }
+    Ok(metadata)
+}
+
+/// Opens a new file readable by its owner alone (0600). `create_new` also
+/// refuses a symbolic link planted at the name.
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Whether a file this process just created and the directory holding it
+/// belong to the same user, which a directory someone else made does not.
+#[cfg(unix)]
+fn same_owner(directory: &fs::Metadata, file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.uid() == directory.uid())
+}
+
+#[cfg(not(unix))]
+fn same_owner(_: &fs::Metadata, _: &fs::File) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// Writes `N.jpg`, one past the highest number already there; a name taken
-/// by a concurrent writer moves on to the next.
+/// by a concurrent writer moves on to the next. The file is private, and a
+/// directory owned by another user is refused before any image byte is
+/// written into it.
 fn write_numbered_image(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    fs::create_dir_all(directory)?;
+    let directory_metadata = prepare_image_dir(directory)?;
     loop {
         let highest = fs::read_dir(directory)?
             .filter_map(Result::ok)
@@ -623,8 +682,16 @@ fn write_numbered_image(directory: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
             .max()
             .unwrap_or(0);
         let path = directory.join(format!("{}.jpg", highest + 1));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match create_private_file(&path) {
             Ok(mut file) => {
+                if !same_owner(&directory_metadata, &file)? {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(io::Error::other(format!(
+                        "refusing to save images in {}: it belongs to another user",
+                        directory.display()
+                    )));
+                }
                 file.write_all(bytes)?;
                 return Ok(path);
             }
@@ -783,7 +850,9 @@ pub fn run_command(context: &Context, args: &str) -> Result<Vec<String>, String>
         }
     }
     if saved.used_fallback {
-        lines.push("Session storage unavailable; saved image in temporary storage.".to_owned());
+        lines.push(
+            "Session storage unavailable; saved image in the Grok CLI images folder.".to_owned(),
+        );
     }
     lines.push(format!(
         "Image saved to {} ({})",
@@ -1244,6 +1313,65 @@ mod tests {
             save_image(&STANDARD.encode(png(1, 1)), Some(&images), None, &directory),
             Err("Imagine did not return valid JPEG data".to_owned())
         );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numbered_images_are_private_and_hostile_directories_are_refused() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = temp_dir("private");
+        let b64 = STANDARD.encode(JPEG);
+        let agent = directory.join("agent");
+        let fallback = fallback_image_dir(&agent);
+        assert_eq!(fallback, agent.join("grok-cli").join("images"));
+        let saved = save_image(&b64, None, None, &fallback).expect("save");
+        assert!(saved.used_fallback);
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode(&saved.absolute_path), 0o600);
+        assert_eq!(mode(&fallback), 0o700);
+        assert_eq!(mode(&agent.join("grok-cli")), 0o700);
+
+        // A directory that already exists keeps the mode its owner chose.
+        let shared = directory.join("shared");
+        fs::create_dir(&shared).expect("shared dir");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let kept = save_image(&b64, Some(&shared), None, &fallback).expect("save");
+        assert_eq!(mode(&shared), 0o755);
+        assert_eq!(mode(&kept.absolute_path), 0o600);
+
+        // A directory planted as a link is refused and nothing lands behind it.
+        let elsewhere = directory.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("target");
+        let linked = directory.join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).expect("link");
+        let error = save_image(&b64, Some(&linked), None, &fallback).expect_err("link refused");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert_eq!(fs::read_dir(&elsewhere).expect("read").count(), 0);
+
+        // A directory another user owns is refused before an image byte is
+        // written. The system temporary directory is usually root's; where
+        // it is this user's own, there is nothing foreign to try.
+        let foreign = std::env::temp_dir();
+        let own_uid = fs::metadata(&directory).expect("own").uid();
+        if fs::metadata(&foreign).expect("foreign").uid() != own_uid {
+            let numbered = |path: &Path| {
+                fs::read_dir(path)
+                    .expect("read")
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".jpg"))
+                    .count()
+            };
+            let before = numbered(&foreign);
+            let error = write_numbered_image(&foreign, JPEG).expect_err("foreign owner refused");
+            assert!(
+                error.kind() == io::ErrorKind::PermissionDenied
+                    || error.to_string().contains("another user"),
+                "{error}"
+            );
+            assert_eq!(numbered(&foreign), before, "the probe file is removed");
+        }
         let _ = fs::remove_dir_all(directory);
     }
 

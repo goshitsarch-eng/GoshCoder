@@ -218,6 +218,14 @@ impl SessionNoticeSender {
     pub fn push(&self, kind: impl Into<String>, text: impl Into<String>) {
         self.notices.push(kind, text);
     }
+
+    /// A sender that only collects, for tests of code that reports notices.
+    #[cfg(test)]
+    pub fn collecting() -> (Self, Arc<Mutex<Vec<SessionNotice>>>) {
+        let sink = NoticeSink::new(None);
+        let notices = Arc::clone(&sink.notices);
+        (Self { notices: sink }, notices)
+    }
 }
 
 /// Identifies the current session without leaking its writer.
@@ -431,6 +439,7 @@ impl SessionRuntime {
             follow_up_mode: options.follow_up_mode,
             tool_execution: options.tool_execution,
             session_id,
+            cache_retention: None,
         });
         Self::finish_open(
             agent,
@@ -752,6 +761,7 @@ impl SessionRuntime {
                     ..Entry::default()
                 })?;
             }
+            record_live_settings(writer, &self.agent.state())?;
             writer.sync()
         })?;
         let restored = self.restored();
@@ -1022,15 +1032,41 @@ pub fn restore_from_tree(tree: &Tree, leaf: Option<&str>) -> RestoredSession {
         restored.model_id = model_id;
     }
 
+    // pi's `buildSessionProjection`: the latest `context_edit` on the branch
+    // for each target omits it (null) or replaces its content.
+    let mut edits: HashMap<&str, Option<&Value>> = HashMap::new();
+    for entry in tree.path(leaf) {
+        if entry.kind == sessionlog::TYPE_CONTEXT_EDIT && !entry.target_id.is_empty() {
+            let replacement = entry
+                .replacement
+                .as_ref()
+                .and_then(|value| value.get("content"));
+            edits.insert(entry.target_id.as_str(), replacement);
+        }
+    }
+
     for entry in tree.context_path(leaf) {
+        let edit = edits.get(entry.id.as_str()).copied();
+        if edit == Some(None) {
+            continue;
+        }
         match entry.kind.as_str() {
             sessionlog::TYPE_MESSAGE => {
-                let Some(value) = entry.message.clone() else {
+                let Some(mut value) = entry.message.clone() else {
                     restored
                         .warnings
                         .push(format!("entry {} has no message and was skipped", entry.id));
                     continue;
                 };
+                // pi 0.86+ records the prompt and tool loadout as `system`
+                // messages; GoshCoder builds its own system prompt, so they
+                // are prompt state rather than conversation here.
+                if value.get("role").and_then(Value::as_str) == Some("system") {
+                    continue;
+                }
+                if let Some(Some(content)) = edit {
+                    replace_message_content(&mut value, content);
+                }
                 match serde_json::from_value::<llm::Message>(value) {
                     Ok(message) => restored.messages.push(message),
                     Err(error) => restored.warnings.push(format!(
@@ -1048,7 +1084,7 @@ pub fn restore_from_tree(tree: &Tree, leaf: Option<&str>) -> RestoredSession {
             // (`convertToLlm`), so a session shared between clients must
             // read the same to the model here.
             sessionlog::TYPE_CUSTOM_MESSAGE => {
-                let Some(value) = entry.content.clone() else {
+                let Some(value) = edit.flatten().cloned().or_else(|| entry.content.clone()) else {
                     continue;
                 };
                 match serde_json::from_value::<llm::UserContent>(value) {
@@ -1078,6 +1114,25 @@ pub fn restore_from_tree(tree: &Tree, leaf: Option<&str>) -> RestoredSession {
         }
     }
     restored
+}
+
+/// Applies a `context_edit` replacement to a stored message: only the content
+/// changes, and assistant and tool-result content given as a string becomes
+/// one text block, as those roles require arrays.
+fn replace_message_content(message: &mut Value, content: &Value) {
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let content = match content {
+        Value::String(text) if role == "assistant" || role == "toolResult" => {
+            serde_json::json!([{ "type": "text", "text": text }])
+        }
+        other => other.clone(),
+    };
+    if let Some(fields) = message.as_object_mut() {
+        fields.insert("content".to_owned(), content);
+    }
 }
 
 /// pi's wording from `messages.ts`, so the model sees identical text for a
@@ -1213,6 +1268,11 @@ fn open_selected(store: &Store, cwd: &Path, options: &SessionOptions) -> Result<
         SessionSelection::New => Ok(opened_new(store.create(cwd)?)),
         SessionSelection::Continue => match store.most_recent(cwd)? {
             Some(info) => open_target(store, cwd, info, options.read_only),
+            // Read-only promises not to write; creating a session would.
+            None if options.read_only => Err(SessionRuntimeError::InvalidOptions(
+                "-read-only needs an existing session, and this workspace has none to continue"
+                    .to_owned(),
+            )),
             None => {
                 let mut opened = opened_new(store.create(cwd)?);
                 opened
@@ -1223,8 +1283,19 @@ fn open_selected(store: &Store, cwd: &Path, options: &SessionOptions) -> Result<
         },
         SessionSelection::Session(reference) => match store.resolve(cwd, reference) {
             Ok(info) => open_target(store, cwd, info, options.read_only),
+            Err(SessionError::NotFound(_)) if options.read_only => {
+                Err(SessionRuntimeError::InvalidOptions(format!(
+                    "-read-only needs an existing session, and none matches {reference:?}"
+                )))
+            }
+            // As in pi, naming a session that does not exist creates it under
+            // that id. Said out loud, because it is also what a typo does.
             Err(SessionError::NotFound(_)) if !looks_like_path(reference) => {
-                Ok(opened_new(store.create_with_id(cwd, None, reference)?))
+                let mut opened = opened_new(store.create_with_id(cwd, None, reference)?);
+                opened.notices.push(format!(
+                    "no saved session matches {reference:?}; started a new session with that id"
+                ));
+                Ok(opened)
             }
             Err(error) => Err(error.into()),
         },
@@ -1633,6 +1704,11 @@ fn bridge_agent_event(recorder: &Recorder, event: &agent::Event) {
                 );
             }
         }
+        agent::EventKind::ContextOmitted => {
+            if let Some(message) = event.message.as_ref() {
+                record_context_omission(recorder, message);
+            }
+        }
         agent::EventKind::TranscriptReset => recorder.append_best_effort(Entry {
             kind: sessionlog::TYPE_TRANSCRIPT_RESET.to_owned(),
             reason: if event.reason.is_empty() {
@@ -1651,6 +1727,62 @@ fn bridge_agent_event(recorder: &Recorder, event: &agent::Event) {
         | agent::EventKind::ToolExecutionStart
         | agent::EventKind::ToolExecutionUpdate
         | agent::EventKind::ToolExecutionEnd => {}
+    }
+}
+
+/// Records the live model and thinking level on the current branch where its
+/// latest entries say otherwise. Tree navigation keeps the live settings,
+/// but the branch it lands on may carry other ones, and a resume would then
+/// restore those (pi #11451, fixed by recording before each prompt).
+fn record_live_settings(
+    writer: &mut sessionlog::Writer,
+    state: &agent::State,
+) -> sessionlog::Result<()> {
+    let branch = restore_from_tree(writer.tree(), None);
+    if !state.model.provider.is_empty()
+        && !state.model.id.is_empty()
+        && (branch.provider != state.model.provider || branch.model_id != state.model.id)
+    {
+        writer.append(Entry {
+            kind: sessionlog::TYPE_MODEL_CHANGE.to_owned(),
+            provider: state.model.provider.clone(),
+            model_id: state.model.id.clone(),
+            ..Entry::default()
+        })?;
+    }
+    if !state.thinking_level.is_empty() && branch.thinking_level != state.thinking_level {
+        writer.append(Entry {
+            kind: sessionlog::TYPE_THINKING_LEVEL_CHANGE.to_owned(),
+            thinking_level: state.thinking_level.clone(),
+            ..Entry::default()
+        })?;
+    }
+    Ok(())
+}
+
+/// Appends pi's `context_edit` with a null replacement for the newest message
+/// entry on the current branch that records `message`, so a resumed session,
+/// in GoshCoder or pi, leaves the abandoned attempt out of the context.
+fn record_context_omission(recorder: &Recorder, message: &llm::Message) {
+    let Ok(encoded) = serde_json::to_value(message) else {
+        return;
+    };
+    let target = recorder.with_tree(|tree| {
+        tree.path(tree.leaf())
+            .into_iter()
+            .rev()
+            .find(|entry| {
+                entry.kind == sessionlog::TYPE_MESSAGE && entry.message.as_ref() == Some(&encoded)
+            })
+            .map(|entry| entry.id.clone())
+    });
+    if let Some(Some(target_id)) = target {
+        recorder.append_best_effort(Entry {
+            kind: sessionlog::TYPE_CONTEXT_EDIT.to_owned(),
+            target_id,
+            replacement: Some(Value::Null),
+            ..Entry::default()
+        });
     }
 }
 
@@ -2240,10 +2372,33 @@ mod tests {
         named.selection = SessionSelection::Session("chosen-id".to_owned());
         let mut runtime = SessionRuntime::open(named).expect("create named session");
         assert_eq!(runtime.id().as_deref(), Some("chosen-id"));
+        assert!(
+            runtime
+                .drain_notices()
+                .iter()
+                .any(|notice| notice.text.contains("started a new session with that id")),
+            "a reference that matched nothing is reported"
+        );
         runtime.set_name("chosen title").expect("name");
         assert_eq!(runtime.name().as_deref(), Some("chosen title"));
         assert_eq!(runtime.title().as_deref(), Some("chosen title"));
         close(&mut runtime);
+
+        // Read-only never creates anything.
+        let mut read_only = options(&root, &cwd);
+        read_only.selection = SessionSelection::Session("never-saved".to_owned());
+        read_only.read_only = true;
+        assert!(matches!(
+            SessionRuntime::open(read_only),
+            Err(SessionRuntimeError::InvalidOptions(_))
+        ));
+        let mut read_only = options(&root, &cwd.join("empty"));
+        read_only.selection = SessionSelection::Continue;
+        read_only.read_only = true;
+        assert!(matches!(
+            SessionRuntime::open(read_only),
+            Err(SessionRuntimeError::InvalidOptions(_))
+        ));
 
         let mut missing_path = options(&root, &cwd);
         missing_path.selection = SessionSelection::Session(
@@ -2757,6 +2912,175 @@ mod tests {
             messages[3].text_preview(),
             format!("{BRANCH_SUMMARY_PREFIX}tried a rewrite that failed{BRANCH_SUMMARY_SUFFIX}")
         );
+        close(&mut runtime);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pi_context_edits_and_system_messages_restore_like_pi() {
+        // pi 0.86+ sessions carry `system` messages and `context_edit`
+        // entries (session format v3, `buildSessionProjection`).
+        let root = temp_root("context-edit");
+        let cwd = root.join("workspace");
+        let store = Store::new(root.join("sessions"));
+        let mut writer = store
+            .create_with_id(&cwd, None, "context-edit")
+            .expect("create");
+        let mut system =
+            Entry::message(&llm::Message::User(llm::UserMessage::text("x", 1))).expect("encode");
+        system.message = Some(serde_json::json!({
+            "role": "system",
+            "content": "",
+            "sections": {"preamble": "You are a coding assistant running inside pi"},
+            "timestamp": 1
+        }));
+        writer.append(system).expect("append system");
+        writer
+            .append(
+                Entry::message(&llm::Message::User(llm::UserMessage::text("question", 1)))
+                    .expect("encode user"),
+            )
+            .expect("append user");
+        let dropped = writer
+            .append(
+                Entry::message(&llm::Message::Assistant(Box::new(assistant(
+                    "cut off attempt",
+                    "fallback",
+                    "fallback-model",
+                ))))
+                .expect("encode attempt"),
+            )
+            .expect("append attempt");
+        let edited = writer
+            .append(
+                Entry::message(&llm::Message::Assistant(Box::new(assistant(
+                    "original answer",
+                    "fallback",
+                    "fallback-model",
+                ))))
+                .expect("encode answer"),
+            )
+            .expect("append answer");
+        let mut omission: Entry = serde_json::from_value(serde_json::json!({
+            "type": "context_edit", "id": "e1", "parentId": null,
+            "timestamp": "2026-12-01T00:00:00.000Z",
+            "targetId": dropped, "replacement": null
+        }))
+        .expect("decode omission");
+        omission.id.clear();
+        assert_eq!(omission.replacement, Some(Value::Null), "null is kept");
+        writer.append(omission).expect("append omission");
+        writer
+            .append(Entry {
+                kind: sessionlog::TYPE_CONTEXT_EDIT.to_owned(),
+                target_id: edited,
+                replacement: Some(serde_json::json!({"content": "edited answer"})),
+                ..Entry::default()
+            })
+            .expect("append replacement");
+        writer.close().expect("close");
+
+        let raw = fs::read_to_string(store.resolve(&cwd, "context-edit").expect("resolve").path)
+            .expect("read file");
+        assert!(
+            raw.contains(r#""replacement":null"#),
+            "an omission is written as pi writes it"
+        );
+
+        let mut session_options = options(&root, &cwd);
+        session_options.selection = SessionSelection::Session("context-edit".to_owned());
+        let mut runtime = SessionRuntime::open(session_options).expect("open");
+        let messages = runtime.agent().state().messages;
+        let previews = messages
+            .iter()
+            .map(|message| format!("{}:{}", message.role(), message.text_preview()))
+            .collect::<Vec<_>>();
+        assert_eq!(previews, ["user:question", "assistant:edited answer"]);
+        assert!(
+            runtime
+                .drain_notices()
+                .iter()
+                .all(|notice| !notice.text.contains("unknown message role")),
+            "system messages are prompt state, not a warning"
+        );
+        close(&mut runtime);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_retried_attempt_is_recorded_as_a_context_edit() {
+        let root = temp_root("omit-retry");
+        let cwd = root.join("workspace");
+        let calls = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&calls);
+        let mut session_options = options(&root, &cwd);
+        session_options.responder = Some(Arc::new(move |model, _, _| {
+            let mut calls = counter.lock().expect("calls");
+            *calls += 1;
+            if *calls == 1 {
+                let mut failed = assistant("", &model.provider, &model.id);
+                failed.stop_reason = "error".to_owned();
+                failed.error_message = "503 service unavailable".to_owned();
+                return Ok(failed);
+            }
+            Ok(assistant("recovered", &model.provider, &model.id))
+        }));
+        let mut runtime = SessionRuntime::open(session_options).expect("open");
+        crate::turns::run_prompt(
+            runtime.agent(),
+            "hello",
+            &crate::turns::RetryPolicy {
+                base_delay: std::time::Duration::from_millis(1),
+                ..crate::turns::RetryPolicy::default()
+            },
+            None,
+        )
+        .expect("prompt");
+        runtime.sync().expect("sync");
+        let (failed_id, edit_target) = runtime
+            .with_tree(|tree| {
+                let path = tree.path(tree.leaf());
+                let failed = path
+                    .iter()
+                    .find(|entry| {
+                        entry
+                            .message
+                            .as_ref()
+                            .and_then(|message| message.get("stopReason"))
+                            .and_then(Value::as_str)
+                            == Some("error")
+                    })
+                    .map(|entry| entry.id.clone());
+                let edit = path
+                    .iter()
+                    .find(|entry| entry.kind == sessionlog::TYPE_CONTEXT_EDIT)
+                    .map(|entry| (entry.target_id.clone(), entry.replacement.clone()));
+                (failed, edit)
+            })
+            .expect("tree");
+        let (target, replacement) = edit_target.expect("context_edit written");
+        assert_eq!(Some(target), failed_id);
+        assert_eq!(replacement, Some(Value::Null));
+        close(&mut runtime);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tree_navigation_records_the_live_thinking_level_on_the_new_branch() {
+        // pi #11451: the branch navigated to may end in another level.
+        let root = temp_root("live-thinking");
+        let cwd = root.join("workspace");
+        let mut runtime = SessionRuntime::open(options(&root, &cwd)).expect("open");
+        runtime.agent().prompt("first").expect("first");
+        runtime.agent().set_thinking_level("high");
+        runtime.agent().prompt("second").expect("second");
+        // Back to before "first": the path there last recorded the initial
+        // level, while the live one is "high".
+        runtime.fork_to(1).expect("rewind");
+        let recorded = runtime
+            .with_tree(|tree| restore_from_tree(tree, None).thinking_level)
+            .expect("tree");
+        assert_eq!(recorded, "high");
         close(&mut runtime);
         let _ = fs::remove_dir_all(root);
     }

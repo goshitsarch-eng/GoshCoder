@@ -167,7 +167,7 @@ impl LineBuffer {
                 self.insert("\t");
                 KeyOutcome::Continue
             }
-            KeyCode::Char(character) if !control && !alt => {
+            KeyCode::Char(character) if crate::state::is_text_input(character, key.modifiers) => {
                 self.insert(&character.to_string());
                 KeyOutcome::Continue
             }
@@ -347,6 +347,35 @@ pub fn install_interrupt_handler() {
         // SAFETY: installs a handler that only touches an atomic counter.
         unsafe {
             signal(SIGINT, count as extern "C" fn(c_int) as usize);
+        }
+    }
+    // Windows has no SIGINT for a console program: Ctrl-C is a console
+    // control event whose default handler ends the process, which would kill
+    // chat mid-reply without closing the session.
+    #[cfg(windows)]
+    {
+        const CTRL_C_EVENT: u32 = 0;
+        const CTRL_BREAK_EVENT: u32 = 1;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        unsafe extern "system" fn count(event: u32) -> i32 {
+            if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+                INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+                1
+            } else {
+                // Closing the console, logoff, shutdown: the default action.
+                0
+            }
+        }
+        // SAFETY: registers a handler that only touches an atomic counter;
+        // Windows runs it on its own thread, which an atomic tolerates.
+        unsafe {
+            SetConsoleCtrlHandler(Some(count), 1);
         }
     }
 }

@@ -34,6 +34,22 @@ pub fn expand_tilde(path: impl AsRef<Path>) -> PathBuf {
     expand_tilde_with_home(path.as_ref(), user_home().as_deref())
 }
 
+/// Refuses to run when there is nowhere sensible for the agent directory.
+///
+/// Without `GOSHCODER_AGENT_DIR`, `HOME` or `USERPROFILE`, [`agent_dir`]
+/// would be the relative `.goshcoder/agent`, so credentials and session
+/// transcripts would land in whatever project the process was started in.
+pub fn require_agent_dir() -> Result<PathBuf, String> {
+    let override_dir = env::var_os(ENV_AGENT_DIR);
+    let home = user_home();
+    if !agent_dir_is_anchored(override_dir.as_deref(), home.as_deref()) {
+        return Err(format!(
+            "cannot locate a home directory for credentials and sessions: set HOME (or {ENV_AGENT_DIR})"
+        ));
+    }
+    Ok(agent_dir_from(override_dir.as_deref(), home.as_deref()))
+}
+
 /// Returns the configuration root, respecting `GOSHCODER_AGENT_DIR`.
 pub fn agent_dir() -> PathBuf {
     let override_dir = env::var_os(ENV_AGENT_DIR);
@@ -55,6 +71,54 @@ pub fn omni_route_path() -> PathBuf {
 /// The OmniRoute configuration inside an explicit agent directory.
 pub fn omni_route_path_in(agent_dir: &Path) -> PathBuf {
     agent_dir.join("omniroute.json")
+}
+
+/// The projects whose own instructions the user agreed to load (see
+/// `resources::ResourcePaths::trust_project`): a JSON array of absolute paths.
+pub fn trusted_projects_path() -> PathBuf {
+    agent_dir().join("trusted-projects.json")
+}
+
+/// Whether `project_root` is on the trust list. Anything unreadable counts
+/// as untrusted, which only ever means fewer resources are loaded.
+pub fn is_project_trusted(project_root: &Path) -> bool {
+    is_project_trusted_in(&trusted_projects_path(), project_root)
+}
+
+/// Adds `project_root` to the trust list, or removes it.
+pub fn set_project_trusted(project_root: &Path, trusted: bool) -> io::Result<()> {
+    set_project_trusted_in(&trusted_projects_path(), project_root, trusted)
+}
+
+fn trust_key(project_root: &Path) -> String {
+    fs::canonicalize(project_root)
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn read_trusted_projects(path: &Path) -> Vec<String> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn is_project_trusted_in(list: &Path, project_root: &Path) -> bool {
+    let key = trust_key(project_root);
+    read_trusted_projects(list).contains(&key)
+}
+
+fn set_project_trusted_in(list: &Path, project_root: &Path, trusted: bool) -> io::Result<()> {
+    let key = trust_key(project_root);
+    let mut entries = read_trusted_projects(list);
+    entries.retain(|entry| *entry != key);
+    if trusted {
+        entries.push(key);
+    }
+    entries.sort();
+    let encoded = serde_json::to_vec_pretty(&entries).map_err(io::Error::other)?;
+    atomic_write(list, &encoded, 0o600)
 }
 
 pub fn btw_path() -> PathBuf {
@@ -84,10 +148,6 @@ pub fn aperture_cache_path_in(agent_dir: &Path) -> PathBuf {
 /// plays that part, so the live list survives a restart and works offline.
 pub fn meta_muse_models_path_in(agent_dir: &Path) -> PathBuf {
     agent_dir.join("extensions").join("meta-muse-models.json")
-}
-
-pub fn mcp_config_path() -> PathBuf {
-    agent_dir().join("mcp.json")
 }
 
 pub fn sessions_dir() -> PathBuf {
@@ -198,6 +258,12 @@ fn expand_tilde_with_home(path: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Whether [`agent_dir_from`] has something better than the working
+/// directory to put the agent directory under.
+fn agent_dir_is_anchored(override_dir: Option<&OsStr>, home: Option<&Path>) -> bool {
+    override_dir.is_some_and(|path| !path.is_empty()) || home.is_some()
+}
+
 pub(crate) fn agent_dir_from(override_dir: Option<&OsStr>, home: Option<&Path>) -> PathBuf {
     if let Some(override_dir) = override_dir.filter(|path| !path.is_empty()) {
         return expand_tilde_with_home(Path::new(override_dir), home);
@@ -282,6 +348,53 @@ mod tests {
             .expect("clock after epoch")
             .as_nanos();
         env::temp_dir().join(format!("goshcoder-rust-{label}-{}-{nonce}", process::id()))
+    }
+
+    #[test]
+    fn project_trust_is_recorded_per_resolved_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-trust-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        let project = root.join("project");
+        let other = root.join("other");
+        fs::create_dir_all(&project).expect("project");
+        fs::create_dir_all(&other).expect("other");
+        let list = root.join("agent").join("trusted-projects.json");
+
+        assert!(
+            !is_project_trusted_in(&list, &project),
+            "nothing is trusted by default"
+        );
+        set_project_trusted_in(&list, &project, true).expect("trust");
+        assert!(is_project_trusted_in(&list, &project));
+        assert!(
+            is_project_trusted_in(&list, &project.join(".")),
+            "same directory, other spelling"
+        );
+        assert!(!is_project_trusted_in(&list, &other));
+        set_project_trusted_in(&list, &project, true).expect("trust twice");
+        assert_eq!(read_trusted_projects(&list).len(), 1, "no duplicates");
+        set_project_trusted_in(&list, &project, false).expect("revoke");
+        assert!(!is_project_trusted_in(&list, &project));
+
+        fs::write(&list, b"not json").expect("corrupt");
+        assert!(
+            !is_project_trusted_in(&list, &project),
+            "unreadable means untrusted"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_missing_home_is_refused_rather_than_relative() {
+        assert!(!agent_dir_is_anchored(None, None));
+        assert!(!agent_dir_is_anchored(Some(OsStr::new("")), None));
+        assert!(agent_dir_is_anchored(None, Some(Path::new("/home/user"))));
+        assert!(agent_dir_is_anchored(Some(OsStr::new("/srv/agent")), None));
     }
 
     #[test]

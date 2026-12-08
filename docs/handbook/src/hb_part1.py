@@ -16,9 +16,8 @@ def overview():
 
     units.append(unit("audited-version", "Audited version and limits of this handbook", f"""
 <dl class="kv">
-<dt>Application</dt><dd>GoshCoder {m['version']} (<code>Cargo.toml</code>); <code>make build</code> stamps <code>{m['describe']}</code></dd>
-<dt>Revision</dt><dd><code>{m['revision_full']}</code> on branch <code>{m['branch']}</code> (27 commits after tag <code>v0.6.0</code>)</dd>
-<dt>Audit date</dt><dd>{m['audit_date']}</dd>
+<dt>Describes</dt><dd>GoshCoder {m['current_version']} ({m['current_date']}), built with {m['current_toolchain']}. Screenshots are from the 0.6.0 audit and may differ in detail.</dd>
+<dt>Audited</dt><dd>GoshCoder {m['version']}, revision <code>{m['revision_full']}</code> on branch <code>{m['branch']}</code> (27 commits after tag <code>v0.6.0</code>), on {m['audit_date']}; <a href="#findings">Audit findings</a> records what that audit found and how 0.7.0 resolved each item</dd>
 <dt>Test machine</dt><dd>Linux x86_64 container, {m['toolchain']}, tmux 3.4, Chromium (Playwright) for screenshots</dd>
 <dt>Platforms</dt><dd>Release archives for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. Only Linux was run.</dd>
 </dl>
@@ -31,11 +30,10 @@ def overview():
     units.append(unit("limitations", "Current limitations at a glance", f"""
 <ul>
 <li>No plugin host, package manager, LSP, MCP server management or custom <code>models.json</code> loading (pi has these).</li>
-<li>Cloudflare AI Gateway and Workers AI models are listed but every request goes to an unusable URL (finding <a href="#F-03">F-03</a>).</li>
-<li>Amazon Bedrock works with static keys and the Bedrock bearer token only; SSO, container and web-identity credentials are detected but not used (<a href="#F-19">F-19</a>).</li>
-<li><code>-claude-tui</code>, <code>/use-default-tui</code> and <code>/use-claude-code-tui</code> do nothing or do not exist (<a href="#F-14">F-14</a>).</li>
-<li>Fullscreen mode ignores <code>NO_COLOR</code> and always draws a dark theme.</li>
-<li>Windows: no signal handling, and AltGr characters cannot be typed in the editors (inferred, <a href="#F-27">F-27</a>).</li>
+<li>Radius models (pi's <code>pi-messages</code> protocol) are in the catalog but hidden: that protocol is not ported.</li>
+<li>Amazon Bedrock uses static keys, the Bedrock bearer token, container credentials and <code>credential_process</code>; SSO, assume-role and web-identity profiles are not supported (and are not reported as configured).</li>
+<li>Windows support is built but was not run for this update: no Windows machine or cross-compiler was available.</li>
+<li>Screenshots in this handbook come from the 0.6.0 audit.</li>
 </ul>
 """, audience="user", topic="overview", status="source"))
 
@@ -63,23 +61,23 @@ def getting_started():
 <h4>Linux and macOS</h4>
 {code("curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh")}
 <p>Options (pass them with <code>sh -s -- …</code> when piping): <code>--dir &lt;path&gt;</code>, <code>--version &lt;tag&gt;</code>, <code>--from-source</code>, <code>--no-modify-path</code>. The same can be set with <code>GOSHCODER_INSTALL_DIR</code>, <code>GOSHCODER_VERSION</code> and <code>GOSHCODER_FROM_SOURCE=1</code>. The default directory is the first of <code>~/.cargo/bin</code> or <code>~/.local/bin</code> that is already on <code>PATH</code>, else <code>~/.local/bin</code>.</p>
-{code('curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh -s -- --version v0.6.0 --dir "$HOME/bin"')}
+{code('curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh -s -- --version v0.7.0 --dir "$HOME/bin"')}
 <h4>Windows (PowerShell)</h4>
 {code("irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1 | iex", "powershell")}
 <p>The PowerShell installer takes PowerShell-style parameters: <code>-InstallDir</code> (default <code>%LOCALAPPDATA%\\Programs\\goshcoder</code>), <code>-Version</code>, <code>-FromSource</code>, <code>-NoModifyPath</code>. Through <code>irm | iex</code> you cannot pass them; set <code>GOSHCODER_INSTALL_DIR</code> or <code>GOSHCODER_VERSION</code> first, or download the script and run it.</p>
 <h4>What the installers do</h4>
 <ol class="steps">
 <li>Download <code>goshcoder_&lt;version&gt;_&lt;os&gt;_&lt;arch&gt;</code> (<code>.tar.gz</code>, or <code>.zip</code> on Windows) and <code>checksums.txt</code> from the GitHub release.</li>
-<li>Check the SHA-256. The PowerShell installer refuses a missing or mismatched checksum. <code>install.sh</code> also refuses a mismatch, but installs without checking when neither <code>sha256sum</code> nor <code>shasum</code> exists (<a href="#F-38">F-38</a>).</li>
+<li>Check the SHA-256 and refuse a missing or mismatched checksum. <code>install.sh</code> verifies with <code>sha256sum</code>, <code>shasum</code> or <code>openssl</code>, and refuses to install when none exists.</li>
 <li>Replace the binary in place, run <code>goshcoder version</code>, and offer to add the directory to your shell profile (only with a terminal on stdin; <code>curl | sh</code> just prints the line to add).</li>
 </ol>
-<div class="callout warn"><p><strong>Fallback to source.</strong> If <em>any</em> download step fails, both installers build the current default branch from source instead, even if you asked for a specific <code>--version</code> (<a href="#F-23">F-23</a>). Read the warnings it prints.</p></div>
+<div class="callout"><p><strong>Fallback to source.</strong> When no release is published at all, both installers build the default branch from source. When the version is known (pinned, or the latest release) but its archive cannot be downloaded, they build exactly that tag, and fail if it does not exist. A checksum problem always stops the install, and Ctrl-C stops <code>install.sh</code>.</p></div>
 <h4>From a checkout</h4>
 {code('''git clone https://github.com/goshitsarch-eng/goshcoder
 cd goshcoder
 make build      # release binary in bin/goshcoder, stamped with git describe
 make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)''')}
-<p>Verified here: <code>make build</code> produced <code>bin/goshcoder</code> reporting <code>goshcoder v0.6.0-27-g3870a05</code>. A plain <code>cargo build</code> reports <code>0.6.0</code>.</p>
+<p><code>make build</code> stamps the binary with <code>git describe</code> (a tag, or <code>0.7.0-dev+&lt;commit&gt;</code> between releases); a plain <code>cargo build</code> reports the manifest version, <code>0.7.0</code>. rustup installs the pinned toolchain on first use.</p>
 """, audience="user", topic="install", platform="linux macos windows", status="source"))
 
     u.append(unit("first-launch", "First launch", f"""

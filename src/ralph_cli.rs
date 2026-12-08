@@ -1,13 +1,16 @@
 //! Command-line adapter for durable Ralph loop lifecycle operations.
 
-use std::{env, error::Error, process};
+use std::{env, error::Error};
 
 use crate::ralph::{self, CommandResult, Store};
 
 /// Executes `goshcoder ralph …` against the current workspace's loop store.
+///
+/// The CLI has no session to own a loop, so a loop it starts or resumes is
+/// left unowned and the next chat session in the workspace claims it.
 pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let workspace = env::current_dir()?;
-    let store = Store::for_workspace(workspace, format!("cli-{}", process::id()));
+    let store = Store::detached(workspace);
     let command = ralph::parse_command_args(arguments)?;
     let archived_list = matches!(&command, ralph::RalphCommand::List { archived: true });
     let result = store.execute(command)?;
@@ -18,7 +21,10 @@ pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 fn print_result(store: &Store, result: CommandResult, archived_list: bool) -> ralph::Result<()> {
     match result {
         CommandResult::Started(state) => {
-            println!("Started {} at iteration {}.", state.name, state.iteration);
+            println!(
+                "Started {} at iteration {}; a chat session in this workspace picks it up.",
+                state.name, state.iteration
+            );
         }
         CommandResult::Listed(states) => {
             if states.is_empty() {
@@ -44,10 +50,19 @@ fn print_result(store: &Store, result: CommandResult, archived_list: bool) -> ra
             println!("No active loop in this workspace.");
         }
         CommandResult::Resumed(state) => {
-            println!("Resumed {} at iteration {}.", state.name, state.iteration);
+            println!(
+                "Resumed {} at iteration {}; a chat session in this workspace picks it up.",
+                state.name, state.iteration
+            );
         }
-        CommandResult::Stopped(state) => {
-            println!("Stopped {} at iteration {}.", state.name, state.iteration);
+        CommandResult::Paused(state) => {
+            println!(
+                "Paused {} at iteration {}; 'goshcoder ralph resume {}' continues it.",
+                state.name, state.iteration, state.name
+            );
+        }
+        CommandResult::Completed(state) => {
+            println!("Completed {} at iteration {}.", state.name, state.iteration);
         }
         CommandResult::Archived(name) => {
             println!("Archived {name}.");
@@ -66,6 +81,7 @@ mod tests {
     use std::{
         fs,
         path::PathBuf,
+        process,
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -89,7 +105,7 @@ mod tests {
     #[test]
     fn command_results_cover_the_external_lifecycle_messages() {
         let directory = temporary_directory();
-        let store = Store::new(&directory, "test-session");
+        let store = Store::detached(&directory);
         let state = store
             .execute(RalphCommand::Start {
                 name: "migration".to_owned(),
@@ -101,6 +117,7 @@ mod tests {
             panic!("start result");
         };
         assert_eq!(state.name, "migration");
+        assert!(state.owner_session_id.is_empty(), "the CLI owns no loop");
         let listed = store
             .execute(RalphCommand::List { archived: false })
             .expect("list loops");
@@ -113,7 +130,23 @@ mod tests {
                 name: Some("migration".to_owned()),
             })
             .expect("stop loop");
-        assert!(matches!(stopped, CommandResult::Stopped(_)));
+        assert!(
+            matches!(stopped, CommandResult::Paused(state) if state.status == ralph::LoopStatus::Paused)
+        );
+        let resumed = store
+            .execute(RalphCommand::Resume {
+                name: "migration".to_owned(),
+            })
+            .expect("a paused loop resumes");
+        assert!(
+            matches!(resumed, CommandResult::Resumed(state) if state.owner_session_id.is_empty())
+        );
+        let completed = store
+            .execute(RalphCommand::Complete {
+                name: Some("migration".to_owned()),
+            })
+            .expect("complete loop");
+        assert!(matches!(completed, CommandResult::Completed(_)));
         fs::remove_dir_all(directory).expect("remove temporary directory");
     }
 }

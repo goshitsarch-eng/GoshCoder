@@ -17,6 +17,18 @@
 //!
 //! All filesystem access still verifies that the `.ralph` directory and files
 //! are regular entries beneath the canonical workspace root.
+//!
+//! Ownership follows pi-ralph-wiggum 0.2.5 (`index.ts`, `sessionId`,
+//! `isOwnedByCurrentSession`, `activateLoop`): an active loop belongs to the
+//! persisted session that started or last resumed it, so continuing that
+//! session in a new process picks the loop up again, and a session switch
+//! moves the store with it. Deliberate differences: a session without a file
+//! uses a per-process id; the `goshcoder ralph` CLI has no session, so the
+//! loops it starts or resumes are left unowned; and an unowned active loop
+//! (from the CLI, or from a build that predates ownership) is claimed by the
+//! first session that looks for one, which writes itself in as the owner.
+//! Upstream leaves unowned loops alone until `/ralph resume`, which would
+//! strand every loop the CLI starts.
 
 use std::{
     collections::BTreeMap,
@@ -126,6 +138,7 @@ pub enum RalphError {
     PausedLoop { name: String, iteration: u64 },
     CompletedLoop(String),
     NoActiveLoop,
+    ActiveLoop(String),
     InvalidCommand(String),
     FileTooLarge { path: PathBuf, max_bytes: usize },
     UnsafePath(PathBuf),
@@ -150,6 +163,10 @@ impl fmt::Display for RalphError {
             ),
             Self::CompletedLoop(name) => write!(formatter, "loop {name:?} is already completed"),
             Self::NoActiveLoop => formatter.write_str("no active Ralph loop owned by this session"),
+            Self::ActiveLoop(name) => write!(
+                formatter,
+                "loop {name:?} is active; stop or complete it first"
+            ),
             Self::InvalidCommand(reason) => formatter.write_str(reason),
             Self::FileTooLarge { path, max_bytes } => write!(
                 formatter,
@@ -405,24 +422,81 @@ pub enum NextIteration {
     Completed,
 }
 
+/// Who a store acts for when it starts, resumes or claims a loop.
+#[derive(Clone)]
+enum Owner {
+    /// A session id read on every use, so a session switch inside one
+    /// process moves the store with it.
+    Session(Arc<dyn Fn() -> String + Send + Sync>),
+    /// No session at all: loops started or resumed here are left unowned,
+    /// for the next chat session in the workspace to claim.
+    Detached,
+}
+
+impl fmt::Debug for Owner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(id) => formatter.debug_tuple("Session").field(&id()).finish(),
+            Self::Detached => formatter.write_str("Detached"),
+        }
+    }
+}
+
 /// One workspace-scoped loop store beneath `.ralph`.
 #[derive(Clone, Debug)]
 pub struct Store {
     workspace: PathBuf,
-    session_id: String,
+    owner: Owner,
     // Tool closures own a cloned Store. Sharing this cache keeps those
     // closures and direct lifecycle calls scoped to the same current loop.
     current: Arc<Mutex<Option<String>>>,
 }
 
 impl Store {
-    /// Creates a store rooted at an explicit workspace.
+    /// Creates a store rooted at an explicit workspace, acting for a fixed
+    /// session id. An empty id stands for a session without a file.
     pub fn new(workspace: impl AsRef<Path>, session_id: impl Into<String>) -> Self {
-        let workspace = canonical_or_absolute(workspace.as_ref());
-        Self {
+        let session_id = session_id.into();
+        Self::with_owner(
             workspace,
-            session_id: session_id.into(),
+            Owner::Session(Arc::new(move || session_id.clone())),
+        )
+    }
+
+    /// Creates a store that follows a live session: the id is read on every
+    /// call, so `/resume`, `/new` and `/fork` change which loop it owns.
+    pub fn for_session(workspace: impl AsRef<Path>, session: agent::SessionId) -> Self {
+        Self::with_owner(workspace, Owner::Session(Arc::new(move || session.get())))
+    }
+
+    /// Creates a store with no session, for the `goshcoder ralph` CLI. It owns
+    /// nothing; loops it starts or resumes are claimed by a chat session.
+    pub fn detached(workspace: impl AsRef<Path>) -> Self {
+        Self::with_owner(workspace, Owner::Detached)
+    }
+
+    fn with_owner(workspace: impl AsRef<Path>, owner: Owner) -> Self {
+        Self {
+            workspace: canonical_or_absolute(workspace.as_ref()),
+            owner,
             current: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The owner id this store writes, or `None` for a detached store. A
+    /// session without a file (`-no-session`) still needs an id that differs
+    /// from every other process's, so it gets one for this process.
+    pub fn session_id(&self) -> Option<String> {
+        match &self.owner {
+            Owner::Session(id) => {
+                let id = id();
+                Some(if id.trim().is_empty() {
+                    format!("ephemeral-{}", process::id())
+                } else {
+                    id
+                })
+            }
+            Owner::Detached => None,
         }
     }
 
@@ -554,14 +628,32 @@ impl Store {
         atomic_write(&path, content.as_bytes())
     }
 
-    /// Returns the active loop owned by this session, adopting an unowned one
-    /// after a process restart. It never adopts a loop owned by another session.
+    /// Returns the active loop owned by this session.
+    ///
+    /// The state file is read on every call, so a loop another session
+    /// resumed stops being this one's at once (upstream
+    /// `getCurrentOwnedState`). Without a remembered loop, the most recently
+    /// updated active loop this session owns is chosen and any older active
+    /// ones it owns are paused, as upstream's `session_start` does; failing
+    /// that, an unowned active loop is claimed by writing this session in as
+    /// its owner. A loop owned by another session is never taken.
+    ///
+    /// A detached store owns nothing; it reports the workspace's most
+    /// recently updated active loop and changes nothing.
     pub fn current(&self) -> Result<Option<LoopState>> {
+        let Some(session) = self.session_id() else {
+            let active = self
+                .list(false)?
+                .into_iter()
+                .filter(|state| state.status == LoopStatus::Active)
+                .collect();
+            return Ok(self.most_recent(active)?.map(|(state, _)| state));
+        };
         let cached = lock(self.current.as_ref()).clone();
         if let Some(name) = cached {
             match self.load(&name, false)? {
                 Some(state)
-                    if state.status == LoopStatus::Active && self.owned_by_this_session(&state) =>
+                    if state.status == LoopStatus::Active && state.owner_session_id == session =>
                 {
                     return Ok(Some(state));
                 }
@@ -569,10 +661,31 @@ impl Store {
             }
         }
 
-        for state in self.list(false)? {
-            if state.status == LoopStatus::Active && self.owned_by_this_session(&state) {
-                self.set_current(Some(state.name.clone()));
-                return Ok(Some(state));
+        let (owned, unowned): (Vec<_>, Vec<_>) = self
+            .list(false)?
+            .into_iter()
+            .filter(|state| {
+                state.status == LoopStatus::Active
+                    && (state.owner_session_id == session || state.owner_session_id.is_empty())
+            })
+            .partition(|state| state.owner_session_id == session);
+        if let Some((chosen, mut older)) = self.most_recent(owned)? {
+            for state in &mut older {
+                self.pause(state)?;
+            }
+            self.set_current(Some(chosen.name.clone()));
+            return Ok(Some(chosen));
+        }
+        if let Some((mut claimed, _)) = self.most_recent(unowned)? {
+            claimed.owner_session_id = session.clone();
+            self.save(&mut claimed, false)?;
+            // Two sessions may claim in the same instant; the file decides.
+            let kept = self
+                .load(&claimed.name, false)?
+                .is_some_and(|state| state.owner_session_id == session);
+            if kept {
+                self.set_current(Some(claimed.name.clone()));
+                return Ok(Some(claimed));
             }
         }
         Ok(None)
@@ -581,6 +694,78 @@ impl Store {
     /// Alias for command handlers that call the lifecycle action `status`.
     pub fn status(&self) -> Result<Option<LoopState>> {
         self.current()
+    }
+
+    /// The named loop, or this session's current loop without a name.
+    pub fn status_of(&self, name: Option<&str>) -> Result<Option<LoopState>> {
+        match name {
+            Some(name) => self.named(name).map(Some),
+            None => self.current(),
+        }
+    }
+
+    /// Active loops another session owns, which this one leaves alone until
+    /// the user resumes one here.
+    pub fn active_elsewhere(&self) -> Result<Vec<LoopState>> {
+        let session = self.session_id();
+        Ok(self
+            .list(false)?
+            .into_iter()
+            .filter(|state| {
+                state.status == LoopStatus::Active
+                    && !state.owner_session_id.is_empty()
+                    && Some(&state.owner_session_id) != session.as_ref()
+            })
+            .collect())
+    }
+
+    /// Splits `states` into the one whose state file changed last and the
+    /// rest. Equal times fall back to name order, so the choice is stable.
+    fn most_recent(&self, states: Vec<LoopState>) -> Result<Option<(LoopState, Vec<LoopState>)>> {
+        if states.is_empty() {
+            return Ok(None);
+        }
+        let directory = self.lookup_store_dir(false)?;
+        let mut dated = states
+            .into_iter()
+            .map(|state| {
+                let modified = fs::metadata(directory.join(format!("{}.state.json", state.name)))
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                (modified, state)
+            })
+            .collect::<Vec<_>>();
+        dated.sort_by(|(left_time, left), (right_time, right)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let mut states = dated.into_iter().map(|(_, state)| state);
+        let chosen = states.next().expect("checked non-empty");
+        Ok(Some((chosen, states.collect())))
+    }
+
+    fn named(&self, name: &str) -> Result<LoopState> {
+        let name = checked_name(name)?;
+        self.load(&name, false)?.ok_or(RalphError::NotFound(name))
+    }
+
+    /// Pauses the other active loops this session owns, so one session runs
+    /// one loop (upstream `pauseOtherOwnedLoops`). A detached store owns
+    /// none.
+    fn pause_others_owned_here(&self, keep: &str) -> Result<()> {
+        let Some(session) = self.session_id() else {
+            return Ok(());
+        };
+        for mut state in self.list(false)? {
+            if state.name != keep
+                && state.status == LoopStatus::Active
+                && state.owner_session_id == session
+            {
+                self.pause(&mut state)?;
+            }
+        }
+        Ok(())
     }
 
     /// Starts a new active loop and writes its task and state files.
@@ -617,7 +802,7 @@ impl Store {
             started_at: now_timestamp(),
             completed_at: String::new(),
             last_reflection_at: 0,
-            owner_session_id: self.session_id.clone(),
+            owner_session_id: self.session_id().unwrap_or_default(),
         };
         let task_content = if task_content.is_empty() {
             DEFAULT_TEMPLATE
@@ -626,6 +811,7 @@ impl Store {
         };
         self.write_task(&state, task_content)?;
         self.save(&mut state, false)?;
+        self.pause_others_owned_here(&name)?;
         self.set_current(Some(name));
         Ok(state)
     }
@@ -653,8 +839,7 @@ impl Store {
             });
         }
 
-        let reflection = state.reflect_every > 0
-            && (state.iteration - 1).is_multiple_of(state.reflect_every as u64);
+        let reflection = is_reflection_iteration(state);
         if reflection {
             state.last_reflection_at = state.iteration;
         }
@@ -704,46 +889,88 @@ impl Store {
         Ok(())
     }
 
-    /// Reactivates a non-completed loop and gives ownership to this session.
+    /// Reactivates a non-completed loop at its next iteration and gives
+    /// ownership to this session (upstream `resume` and `activateLoop`).
+    ///
+    /// The task is read first, so a missing or empty task leaves every loop
+    /// as it was. The interrupted iteration counts as done, as upstream
+    /// counts it, unless that would pass the limit: the last iteration is
+    /// then run again rather than skipped. A detached store leaves the
+    /// resumed loop unowned, for a chat session to claim.
     pub fn resume(&self, name: &str) -> Result<LoopState> {
-        let name = checked_name(name)?;
-        let mut state = self
-            .load(&name, false)?
-            .ok_or_else(|| RalphError::NotFound(name.clone()))?;
+        let mut state = self.named(name)?;
         if state.status == LoopStatus::Completed {
-            return Err(RalphError::CompletedLoop(name));
+            return Err(RalphError::CompletedLoop(state.name));
+        }
+        if self.read_task(&state)?.trim().is_empty() {
+            return Err(RalphError::InvalidState(format!(
+                "task file {} is empty",
+                state.task_file
+            )));
+        }
+        let next = state
+            .iteration
+            .checked_add(1)
+            .ok_or(RalphError::IterationOverflow)?;
+        if state.max_iterations <= 0 || next <= state.max_iterations as u64 {
+            state.iteration = next;
+        }
+        if is_reflection_iteration(&state) {
+            state.last_reflection_at = state.iteration;
         }
         state.status = LoopStatus::Active;
-        state.owner_session_id = self.session_id.clone();
+        state.owner_session_id = self.session_id().unwrap_or_default();
         self.save(&mut state, false)?;
+        self.pause_others_owned_here(&state.name)?;
         self.set_current(Some(state.name.clone()));
         Ok(state)
     }
 
-    /// Implements the user-facing `stop` lifecycle action.
+    /// Implements the user-facing `stop` action, which pauses a loop so
+    /// `resume` can continue it (upstream `/ralph stop`).
     ///
-    /// With no name, it stops this session's active loop. A supplied name can
-    /// stop any loop in this workspace scope.
+    /// With no name, it pauses this session's active loop. A supplied name
+    /// can pause any loop in this workspace. Pausing a paused loop changes
+    /// nothing; a completed loop cannot be paused.
     pub fn stop(&self, name: Option<&str>) -> Result<LoopState> {
-        let mut state = match name {
-            Some(name) => {
-                let name = checked_name(name)?;
-                self.load(&name, false)?.ok_or(RalphError::NotFound(name))?
+        let mut state = self.named_or_current(name)?;
+        match state.status {
+            LoopStatus::Completed => Err(RalphError::CompletedLoop(state.name)),
+            LoopStatus::Paused => Ok(state),
+            LoopStatus::Active => {
+                self.pause(&mut state)?;
+                Ok(state)
             }
-            None => self.current()?.ok_or(RalphError::NoActiveLoop)?,
-        };
+        }
+    }
+
+    /// Implements the user-facing `complete` action, which ends a loop for
+    /// good (upstream `/ralph-stop`). Names are resolved as for [`Self::stop`].
+    pub fn finish(&self, name: Option<&str>) -> Result<LoopState> {
+        let mut state = self.named_or_current(name)?;
+        if state.status == LoopStatus::Completed {
+            return Err(RalphError::CompletedLoop(state.name));
+        }
         self.complete(&mut state)?;
         Ok(state)
     }
 
+    fn named_or_current(&self, name: Option<&str>) -> Result<LoopState> {
+        match name {
+            Some(name) => self.named(name),
+            None => self.current()?.ok_or(RalphError::NoActiveLoop),
+        }
+    }
+
     /// Moves a loop's task and state into the archive directory. Destination
     /// files are committed before sources are removed, favoring duplicates over
-    /// data loss if an interruption occurs mid-operation.
+    /// data loss if an interruption occurs mid-operation. An active loop is
+    /// refused, as upstream refuses it: a session may still be working on it.
     pub fn archive(&self, name: &str) -> Result<()> {
-        let name = checked_name(name)?;
-        let state = self
-            .load(&name, false)?
-            .ok_or_else(|| RalphError::NotFound(name.clone()))?;
+        let state = self.named(name)?;
+        if state.status == LoopStatus::Active {
+            return Err(RalphError::ActiveLoop(state.name));
+        }
         let task = self.read_task(&state)?;
         let mut archived = state.clone();
         archived.task_file = self.relative_task_file(&archived.name, true);
@@ -816,9 +1043,14 @@ impl Store {
                 .start(&name, &task_content, options)
                 .map(CommandResult::Started),
             RalphCommand::List { archived } => self.list(archived).map(CommandResult::Listed),
-            RalphCommand::Status => self.status().map(CommandResult::Status),
+            RalphCommand::Status { name } => {
+                self.status_of(name.as_deref()).map(CommandResult::Status)
+            }
             RalphCommand::Resume { name } => self.resume(&name).map(CommandResult::Resumed),
-            RalphCommand::Stop { name } => self.stop(name.as_deref()).map(CommandResult::Stopped),
+            RalphCommand::Stop { name } => self.stop(name.as_deref()).map(CommandResult::Paused),
+            RalphCommand::Complete { name } => {
+                self.finish(name.as_deref()).map(CommandResult::Completed)
+            }
             RalphCommand::Archive { name } => {
                 self.archive(&name)?;
                 Ok(CommandResult::Archived(checked_name(&name)?))
@@ -908,10 +1140,6 @@ impl Store {
         }
         self.validate_state_location(state, true)?;
         Ok(true)
-    }
-
-    fn owned_by_this_session(&self, state: &LoopState) -> bool {
-        state.owner_session_id.is_empty() || state.owner_session_id == self.session_id
     }
 
     fn set_current(&self, name: Option<String>) {
@@ -1030,11 +1258,19 @@ pub enum RalphCommand {
     List {
         archived: bool,
     },
-    Status,
+    /// A named loop, or this session's loop without a name.
+    Status {
+        name: Option<String>,
+    },
     Resume {
         name: String,
     },
+    /// Pauses a loop; `resume` continues it.
     Stop {
+        name: Option<String>,
+    },
+    /// Ends a loop for good.
+    Complete {
         name: Option<String>,
     },
     Archive {
@@ -1052,7 +1288,8 @@ pub enum CommandResult {
     Listed(Vec<LoopState>),
     Status(Option<LoopState>),
     Resumed(LoopState),
-    Stopped(LoopState),
+    Paused(LoopState),
+    Completed(LoopState),
     Archived(String),
     Deleted(String),
 }
@@ -1093,28 +1330,26 @@ pub fn parse_command_args(arguments: &[String]) -> Result<RalphCommand> {
             };
             Ok(RalphCommand::List { archived })
         }
-        "status" => {
-            if rest.is_empty() {
-                Ok(RalphCommand::Status)
-            } else {
-                Err(command_usage())
-            }
-        }
+        "status" => parse_optional_name(rest).map(|name| RalphCommand::Status { name }),
         "resume" => parse_required_name(rest).map(|name| RalphCommand::Resume { name }),
-        "stop" => match rest {
-            [] => Ok(RalphCommand::Stop { name: None }),
-            [name] => {
-                let name = checked_name(name)?;
-                Ok(RalphCommand::Stop { name: Some(name) })
-            }
-            _ => Err(command_usage()),
-        },
+        "stop" | "pause" => parse_optional_name(rest).map(|name| RalphCommand::Stop { name }),
+        "complete" | "finish" => {
+            parse_optional_name(rest).map(|name| RalphCommand::Complete { name })
+        }
         "archive" => parse_required_name(rest).map(|name| RalphCommand::Archive { name }),
         "delete" => parse_required_name(rest).map(|name| RalphCommand::Delete { name }),
         other => Err(RalphError::InvalidCommand(format!(
-            "unknown Ralph subcommand {other:?}; use start, list, status, resume, stop, archive, or delete"
+            "unknown Ralph subcommand {other:?}; use start, list, status, resume, stop, complete, archive, or delete"
         ))),
     }
+}
+
+/// Whether `state.iteration` is a reflection checkpoint: every
+/// `reflect_every` iterations after the first.
+pub fn is_reflection_iteration(state: &LoopState) -> bool {
+    state.reflect_every > 0
+        && state.iteration > 1
+        && (state.iteration - 1).is_multiple_of(state.reflect_every as u64)
 }
 
 /// Reduces a loop name to a safe filename stem. Non-ASCII letters and
@@ -1375,6 +1610,13 @@ fn execute_start_tool(
 ) -> std::result::Result<agent::ToolResult, String> {
     let name = required_tool_string(parameters, "name")?;
     let task_content = required_tool_string(parameters, "taskContent")?;
+    // Upstream `ralph_start` refuses an empty task rather than looping on a
+    // placeholder, and a refusal the model can read beats a failed batch.
+    if task_content.trim().is_empty() {
+        return Ok(agent::ToolResult::text(
+            "Cannot start a loop with an empty task.",
+        ));
+    }
     let options = LoopOptions {
         max_iterations: optional_tool_integer(parameters, "maxIterations")?,
         items_per_iteration: optional_tool_integer(parameters, "itemsPerIteration")?,
@@ -1593,9 +1835,17 @@ fn parse_required_name(arguments: &[String]) -> Result<String> {
     checked_name(name)
 }
 
+fn parse_optional_name(arguments: &[String]) -> Result<Option<String>> {
+    match arguments {
+        [] => Ok(None),
+        [name] => checked_name(name).map(Some),
+        _ => Err(command_usage()),
+    }
+}
+
 fn command_usage() -> RalphError {
     RalphError::InvalidCommand(
-        "usage: ralph start|list|status|resume|stop|archive|delete".to_owned(),
+        "usage: ralph start|list|status|resume|stop|complete|archive|delete".to_owned(),
     )
 }
 
@@ -2533,9 +2783,21 @@ mod tests {
         ));
         assert!(matches!(
             store
+                .execute(parse_command("ralph archive loop").expect("parse"))
+                .expect_err("an active loop is not archived"),
+            RalphError::ActiveLoop(name) if name == "loop"
+        ));
+        assert!(matches!(
+            store
                 .execute(parse_command("ralph stop").expect("parse"))
                 .expect("stop"),
-            CommandResult::Stopped(state) if state.status == LoopStatus::Completed
+            CommandResult::Paused(state) if state.status == LoopStatus::Paused
+        ));
+        assert!(matches!(
+            store
+                .execute(parse_command("ralph status loop").expect("parse"))
+                .expect("status of a paused loop"),
+            CommandResult::Status(Some(state)) if state.status == LoopStatus::Paused
         ));
         assert!(matches!(
             store
@@ -2637,6 +2899,7 @@ mod tests {
             0o755,
             "an existing .ralph keeps the mode its owner chose"
         );
+        store.stop(Some("loop")).expect("pause before archiving");
         store.archive("loop").expect("archive");
         assert_eq!(
             mode(&store.archive_dir()),
@@ -2667,5 +2930,340 @@ mod tests {
             .map(|state| state.name)
             .collect();
         assert_eq!(listed, ["real"]);
+    }
+
+    fn loop_names(states: &[LoopState]) -> Vec<&str> {
+        states.iter().map(|state| state.name.as_str()).collect()
+    }
+
+    fn status_of(store: &Store, name: &str) -> LoopStatus {
+        store
+            .load(name, false)
+            .expect("load")
+            .expect("loop exists")
+            .status
+    }
+
+    #[test]
+    fn a_continued_session_keeps_its_loop_and_other_sessions_leave_it_alone() {
+        let (first, _root, _config, workspace) = test_store("restart");
+        first
+            .start("loop", "task", LoopOptions::default())
+            .expect("start");
+
+        // Continuing the session in a new process keeps the session id.
+        let continued = Store::new(&workspace, "session-1");
+        assert_eq!(
+            continued
+                .current()
+                .expect("current")
+                .map(|state| state.name),
+            Some("loop".to_owned())
+        );
+        assert!(continued.active_elsewhere().expect("elsewhere").is_empty());
+
+        let unrelated = Store::new(&workspace, "session-2");
+        assert!(unrelated.current().expect("current").is_none());
+        assert_eq!(
+            loop_names(&unrelated.active_elsewhere().expect("elsewhere")),
+            ["loop"]
+        );
+        assert_eq!(
+            first
+                .load("loop", false)
+                .expect("load")
+                .expect("loop")
+                .owner_session_id,
+            "session-1",
+            "looking must not move ownership"
+        );
+    }
+
+    #[test]
+    fn a_session_switch_moves_the_store_with_it() {
+        let (_store, _root, _config, workspace) = test_store("switch");
+        let agent = agent::Agent::new(agent::AgentOptions::default());
+        agent.set_session_id("first");
+        let store = Store::for_session(&workspace, agent.session_id_source());
+        let started = store
+            .start("loop", "task", LoopOptions::default())
+            .expect("start");
+        assert_eq!(started.owner_session_id, "first");
+
+        agent.set_session_id("second");
+        assert!(
+            store.current().expect("current").is_none(),
+            "another session does not inherit the loop"
+        );
+        assert_eq!(
+            store.resume("loop").expect("resume").owner_session_id,
+            "second"
+        );
+
+        agent.set_session_id("first");
+        assert!(
+            store.current().expect("current").is_none(),
+            "the former owner lets go once the loop moved"
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_file_owns_loops_under_a_process_id() {
+        let (_store, _root, _config, workspace) = test_store("ephemeral");
+        let store = Store::new(&workspace, "");
+        let expected = format!("ephemeral-{}", process::id());
+        assert_eq!(store.session_id().as_deref(), Some(expected.as_str()));
+        let started = store
+            .start("loop", "task", LoopOptions::default())
+            .expect("start");
+        assert_eq!(started.owner_session_id, expected);
+        assert!(store.current().expect("current").is_some());
+    }
+
+    #[test]
+    fn cli_loops_are_unowned_until_one_session_claims_them() {
+        let (_store, _root, _config, workspace) = test_store("claim");
+        let cli = Store::detached(&workspace);
+        assert_eq!(cli.session_id(), None);
+        let started = cli
+            .start("loop", "task", LoopOptions::default())
+            .expect("start");
+        assert!(started.owner_session_id.is_empty());
+        let raw = fs::read(cli.state_path("loop", false).expect("path")).expect("state");
+        let json: Value = serde_json::from_slice(&raw).expect("JSON");
+        assert!(json.get("ownerSessionId").is_none(), "{json}");
+        assert_eq!(
+            cli.current().expect("current").map(|state| state.name),
+            Some("loop".to_owned()),
+            "the CLI reports the workspace's active loop"
+        );
+
+        let claimant = Store::new(&workspace, "session-1");
+        assert!(claimant.current().expect("claim").is_some());
+        assert_eq!(
+            cli.load("loop", false)
+                .expect("load")
+                .expect("loop")
+                .owner_session_id,
+            "session-1",
+            "a claim is written back"
+        );
+        let latecomer = Store::new(&workspace, "session-2");
+        assert!(latecomer.current().expect("current").is_none());
+
+        // Resuming from the CLI releases the loop for the next session.
+        assert_eq!(
+            cli.stop(Some("loop")).expect("pause").status,
+            LoopStatus::Paused
+        );
+        let resumed = cli.resume("loop").expect("resume");
+        assert_eq!(resumed.status, LoopStatus::Active);
+        assert!(resumed.owner_session_id.is_empty());
+        assert!(latecomer.current().expect("claim").is_some());
+    }
+
+    #[test]
+    fn the_newest_owned_loop_wins_and_older_duplicates_pause() {
+        let (store, _root, _config, workspace) = test_store("duplicates");
+        for name in ["older", "newer"] {
+            store
+                .start(name, "task", LoopOptions::default())
+                .expect("start");
+        }
+        // Two active loops for one session, as state from before activation
+        // became exclusive can leave behind.
+        let mut older = store.load("older", false).expect("load").expect("older");
+        older.status = LoopStatus::Active;
+        store.save(&mut older, false).expect("reactivate");
+        for (name, seconds) in [("older", 1_000), ("newer", 2_000)] {
+            fs::File::options()
+                .write(true)
+                .open(store.state_path(name, false).expect("path"))
+                .expect("open state")
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .expect("set time");
+        }
+
+        let continued = Store::new(&workspace, "session-1");
+        assert_eq!(
+            continued
+                .current()
+                .expect("current")
+                .map(|state| state.name),
+            Some("newer".to_owned())
+        );
+        assert_eq!(status_of(&continued, "older"), LoopStatus::Paused);
+        assert_eq!(status_of(&continued, "newer"), LoopStatus::Active);
+    }
+
+    #[test]
+    fn starting_or_resuming_pauses_only_this_sessions_other_loop() {
+        let (store, _root, _config, workspace) = test_store("exclusive");
+        let other = Store::new(&workspace, "session-2");
+        other
+            .start("theirs", "task", LoopOptions::default())
+            .expect("start theirs");
+        for name in ["first", "second"] {
+            store
+                .start(name, "task", LoopOptions::default())
+                .expect("start");
+        }
+        assert_eq!(status_of(&store, "first"), LoopStatus::Paused);
+        assert_eq!(status_of(&store, "second"), LoopStatus::Active);
+        assert_eq!(
+            status_of(&store, "theirs"),
+            LoopStatus::Active,
+            "another session's loop is not touched"
+        );
+
+        store.resume("first").expect("resume");
+        assert_eq!(status_of(&store, "first"), LoopStatus::Active);
+        assert_eq!(status_of(&store, "second"), LoopStatus::Paused);
+        assert_eq!(status_of(&store, "theirs"), LoopStatus::Active);
+    }
+
+    #[test]
+    fn stop_pauses_complete_finishes_and_resume_continues_at_the_next_iteration() {
+        let (store, _root, _config, _workspace) = test_store("lifecycle");
+        store
+            .start(
+                "loop",
+                "task",
+                LoopOptions {
+                    max_iterations: 3,
+                    reflect_every: 2,
+                    ..LoopOptions::default()
+                },
+            )
+            .expect("start");
+
+        let paused = store.stop(None).expect("stop");
+        assert_eq!((paused.status, paused.iteration), (LoopStatus::Paused, 1));
+        assert!(store.current().expect("current").is_none());
+        assert_eq!(
+            store.stop(Some("loop")).expect("pausing again").status,
+            LoopStatus::Paused
+        );
+
+        let resumed = store.resume("loop").expect("resume");
+        assert_eq!((resumed.status, resumed.iteration), (LoopStatus::Active, 2));
+        assert!(!is_reflection_iteration(&resumed));
+        store.stop(None).expect("stop");
+        let resumed = store.resume("loop").expect("resume");
+        assert_eq!(resumed.iteration, 3);
+        assert!(is_reflection_iteration(&resumed));
+        assert_eq!(resumed.last_reflection_at, 3);
+
+        store.stop(None).expect("stop");
+        assert_eq!(
+            store.resume("loop").expect("resume at the limit").iteration,
+            3,
+            "the last iteration is run again rather than skipped"
+        );
+
+        let finished = store.finish(None).expect("complete");
+        assert_eq!(finished.status, LoopStatus::Completed);
+        assert!(!finished.completed_at.is_empty());
+        assert!(matches!(
+            store.resume("loop"),
+            Err(RalphError::CompletedLoop(_))
+        ));
+        assert!(matches!(
+            store.stop(Some("loop")),
+            Err(RalphError::CompletedLoop(_))
+        ));
+        assert!(matches!(
+            store.finish(Some("loop")),
+            Err(RalphError::CompletedLoop(_))
+        ));
+        assert!(matches!(store.stop(None), Err(RalphError::NoActiveLoop)));
+    }
+
+    #[test]
+    fn resume_refuses_a_missing_or_empty_task_and_changes_nothing() {
+        let (store, _root, _config, _workspace) = test_store("resume-task");
+        store
+            .start("target", "task", LoopOptions::default())
+            .expect("start target");
+        store.stop(None).expect("pause target");
+        store
+            .start("running", "task", LoopOptions::default())
+            .expect("start running");
+        let task_path = store.task_path("target", false).expect("task path");
+
+        fs::write(&task_path, "  \n").expect("empty task");
+        assert!(matches!(
+            store.resume("target"),
+            Err(RalphError::InvalidState(message)) if message.contains("empty")
+        ));
+        fs::remove_file(&task_path).expect("remove task");
+        assert!(store.resume("target").is_err());
+
+        let target = store.load("target", false).expect("load").expect("target");
+        assert_eq!((target.status, target.iteration), (LoopStatus::Paused, 1));
+        assert_eq!(status_of(&store, "running"), LoopStatus::Active);
+        assert_eq!(
+            store.current().expect("current").map(|state| state.name),
+            Some("running".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_start_tool_refuses_an_empty_task() {
+        let (store, _root, _config, _workspace) = test_store("empty-task");
+        let queue = Arc::new(TestQueue::default());
+        let queue_handle: SharedQueue = queue.clone();
+        let result = execute_agent_tool(
+            ralph_start(store.clone(), Some(queue_handle)),
+            BTreeMap::from([
+                ("name".to_owned(), Value::String("loop".to_owned())),
+                ("taskContent".to_owned(), Value::String(" \n ".to_owned())),
+            ]),
+        )
+        .expect("a refusal the model can read");
+        assert_eq!(
+            agent_tool_text(&result),
+            "Cannot start a loop with an empty task."
+        );
+        assert!(store.load("loop", false).expect("load").is_none());
+        assert!(queue.prompts().is_empty());
+    }
+
+    #[test]
+    fn status_stop_and_complete_take_an_optional_name() {
+        assert_eq!(
+            parse_command("ralph status").expect("status"),
+            RalphCommand::Status { name: None }
+        );
+        assert_eq!(
+            parse_command(r#"/ralph status "my loop""#).expect("status name"),
+            RalphCommand::Status {
+                name: Some("my_loop".to_owned())
+            }
+        );
+        assert_eq!(
+            parse_command("ralph pause").expect("pause"),
+            RalphCommand::Stop { name: None }
+        );
+        assert_eq!(
+            parse_command("ralph complete loop").expect("complete"),
+            RalphCommand::Complete {
+                name: Some("loop".to_owned())
+            }
+        );
+        assert_eq!(
+            parse_command("ralph finish").expect("finish"),
+            RalphCommand::Complete { name: None }
+        );
+        assert!(parse_command("ralph status a b").is_err());
+        assert!(parse_command("ralph complete a b").is_err());
+
+        let (store, _root, _config, _workspace) = test_store("status-name");
+        assert!(matches!(
+            store.execute(RalphCommand::Status {
+                name: Some("missing".to_owned())
+            }),
+            Err(RalphError::NotFound(_))
+        ));
     }
 }
