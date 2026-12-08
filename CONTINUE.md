@@ -12,27 +12,32 @@ Attribution for pi and for every natively adapted extension is in
 make check
 ```
 
-That runs `fmt-check vet lint test test-hermetic vuln`. CI covers the same
-ground in its own jobs rather than through `make check`: build and tests on
-Linux, macOS and Windows; rustfmt, Clippy and `cargo audit` on Linux only;
-then a build of every release target (Linux and Windows cross-compiled from
-Linux, the Apple targets natively on macOS) and the installer checks. The
-release workflow runs `make check` itself, on Linux. Expected: rustfmt clean,
-`cargo check` clean, Clippy clean under `-D warnings`, every test passing, and
-`cargo audit` quiet when it is installed.
+That runs `fmt-check vet lint test test-hermetic vuln`: rustfmt, `cargo
+check`, Clippy under `-D warnings`, the whole test suite (twice, the second
+time with deliberately wrong `AWS_*` values to catch a test that reads the
+developer's environment), and `cargo audit` when it is installed. Expected:
+all of it clean; `.cargo/audit.toml` ignores nothing.
 
-State at revision `3870a05` (2026-10-08): everything above passes (689 unit
-and 25 integration tests) except `cargo audit`, which reports
-RUSTSEC-2026-0285 for rustls 0.23.43; `cargo update -p rustls` to 0.23.45 or
-later clears it. The audit behind the
-[handbook](docs/handbook/index.html#findings) lists the open defects; read
-**Audit findings** there before starting work.
+There is no CI at present. The workflows were deleted on purpose (commits
+`9b1348e` and `40a614c`) so the automation can be rebuilt from scratch; until
+then `make check` on a developer machine is the gate and
+`scripts/release-roundtrip.sh` the release check (it needs `zig` for `make
+dist`, and runs the real `install.sh` against the archive it builds).
 
-Ports are written against a clone of the upstream source at `reference/pi`,
-which is gitignored because it is pi's code rather than GoshCoder's:
+State for 0.7.0 (2026-12-07): see **0.7.0 overhaul** below. The handbook's
+**Audit findings** chapter now ends every finding with its resolution.
+
+The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
+`rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
+Clippy lints with each bump: 1.100 deprecated `AtomicU64::fetch_update` in
+favour of `try_update`.
+
+Ports are written against clones of the upstream sources under `reference/`,
+which is gitignored because it is other people's code:
 
 ```sh
-git clone https://github.com/earendil-works/pi reference/pi
+git clone https://github.com/earendil-works/pi reference/earendil-works_pi
+# plus one clone per adapted extension; see "Upstream versions" below
 ```
 
 Read the TypeScript before porting anything, and name the file you read at the
@@ -50,6 +55,24 @@ gateway integrations were wired into the catalog and request path, the
 prompt-emulated tool protocol was ported, the in-chat login and gateway
 commands were added, and a module-by-module audit against pi and the Go
 original fixed the defects listed under **Audit** below.
+
+## Upstream versions
+
+What each native adaptation was last brought in line with. Diff the upstream
+from these when catching up again; clone it under `reference/` first.
+
+| Upstream | Adapted to | Notes |
+| --- | --- | --- |
+| pi (`packages/ai`, `packages/coding-agent`) | 1.8.0 (catalog: its pinned revision) | protocols, retry/overflow rules, compat flags, compaction, tools and session interop; `pi-messages` (Radius) and the plugin host are not ported |
+| pi-web-access | 0.48.0 (commit `4427fb2`) | first written against 0.22.0 |
+| @plannotator/pi-extension | 0.26.8, with fixes up to 0.29.20 | blocking browser review kept; planning uses an allow-list upstream does not have |
+| @tmustier/pi-ralph-wiggum | 0.2.3, plus 0.2.5's exclusive activation | unowned loops are still adopted, so CLI-started loops are not stranded |
+| omniroute-agent-extension | 3.2.3 (prompt adapter from 2.0.1) | user settings kept outside the synced `models` list |
+| @narumitw/pi-btw | 0.50.0, plus 0.65.0's session lifetime and routing | threads are saved with the session, which upstream does not do |
+| @aliou/pi-ts-aperture | 0.21.1 | GoshCoder keeps its own connector MCP client instead of pi's built-in MCP |
+| @avifen/computer-use-linux (formerly @agent-sh) | 0.7.67 | GoshCoder no longer writes `mcp.json`, as upstream stopped doing in 0.5.0 |
+| pi-meta-muse-auth | 0.1.2 | no upstream change since |
+| pi-grok-cli | 0.9.4 through `3f5837a` | |
 
 ## Goal
 
@@ -98,10 +121,18 @@ keeps refusing to start without a model because it has nobody to ask.
 
 ## Catalog data
 
-`data/catalog.json` is generated from the pi reference (pi's
-`scripts/generate-models.ts`, run against `reference/pi`) and replaced
-wholesale on every regeneration; a hand edit there is lost. Two hand-maintained
-files sit beside it:
+`data/catalog.json` is generated from pi and replaced wholesale on every
+regeneration; a hand edit there is lost. pi no longer commits model values:
+its checkout hydrates them from the catalog revision pinned in
+`nix/model-catalog.json`, served by pi.dev. Regenerate from that pin with
+`scripts/pi-catalog-to-goshcoder.mjs` (plain Node, no dependencies; its
+header has the exact download and `sha256sum -c` commands). It writes the new
+catalog and a `report.json` to a directory outside `data/`, and prints the
+diff, unknown fields, new compat keys, and which hand-maintained entries pi
+now carries; copy `catalog.json` into `data/` once the report is clean. Pass
+`--rename azure=azure-openai-responses`: GoshCoder keeps the provider id pi
+renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
+(46 providers, 1,686 models). Two hand-maintained files sit beside it:
 
 - `data/catalog_extra.json` adds models pi does not carry yet. The generated
   data wins on a collision and a test fails if pi ever ships the same model, so
@@ -127,14 +158,24 @@ and size (`DynamicPaths`/`DynamicLayer` in `catalog.rs`):
 
 - `omni` takes its base URL and models from `omniroute.json` (or from
   `OMNIROUTE_URL`, which overrides the file and stands in for a missing one);
-  the seven routing aliases are prepended, a configured gateway resolves to
-  the `omniroute-public` placeholder when no key is stored, and a model whose
-  `toolCalling` is false gets the `omni-prompt-tools` API and is served by
-  the prompt-emulated protocol. Session start probes a configured gateway in
-  the background and reports an unreachable one as a notice.
+  the twelve routing aliases (`auto`, `auto/*` and `auto/best-*`) are
+  prepended, a configured gateway resolves to the `omniroute-public`
+  placeholder when no key is stored, and a model the gateway reports with
+  `tool_calling: false`, or that matches a `promptToolModels` glob, gets the
+  `omni-prompt-tools` API and is served by the prompt-emulated protocol
+  (calls run only when the whole reply is `<tool_call>` blocks, upstream
+  2.0.1's rule). The user's own settings (`promptToolModels`,
+  `includeModels`/`excludeModels`) live outside `models`, which a sync
+  replaces wholesale; `OMNIROUTE_INCLUDE_MODELS`/`OMNIROUTE_EXCLUDE_MODELS`
+  replace the filters for one process and are never written. Session start
+  probes a configured gateway in the background (`/api/health/ping` first)
+  and reports an outage or a rejected key (401/403) as a notice.
 - The dedicated `aperture` provider serves the synchronized
-  `extensions/aperture-cache.json`, so models load instantly even offline; a
-  cache built for another gateway or selection is ignored.
+  `extensions/aperture-cache.json` (`/v1/models` grouped by
+  `metadata.provider`, plus the models.dev entries in use, refetched daily), so
+  models load instantly even offline; a cache built for another gateway or
+  selection is ignored. Dedicated ids are always `provider/model`; the older
+  bare ids of path APIs still resolve.
 - `meta-muse` serves `extensions/meta-muse-models.json`, Meta's `/v1/models`
   payload as last fetched, re-parsed on load; a missing or unusable file
   leaves the five bundled models from `catalog_extra.json`. `auth login
@@ -239,8 +280,28 @@ Planner phase and checklist are written to
 authoritative at attach and is re-read (by mtime and size) before each turn
 and on `/planner`, so two windows on one repository share a phase;
 `plannotator::Manager::adopt_state` applies another window's change without
-re-publishing it. BTW threads are `goshcoder.btw` custom entries (newest 50
-threads, 200 turns each, under 4 MiB) restored on `-continue` and `/resume`.
+re-publishing it.
+
+Phase tool sets only ever narrow the session's own tools (a `-tools=false`
+chat never gains `write`, `edit` or `bash`): planning keeps the allow-list in
+`plannotator::PLANNING_TOOLS` plus `planner_submit_plan`, and executing
+restores the session's tools plus `planner_mark_done`, the primary way steps
+are recorded (`[DONE:n]` markers are the fallback). The executing system
+prompt is built once per plan so completing a step does not invalidate the
+provider's prompt cache; progress travels in the tool results instead. An
+ended plan mode puts a one-time notice in the idle prompt. Tests that toggle
+the planner through `prepare_session` write their state under the real agent
+directory (a hashed name for a temporary workspace) and delete it afterwards;
+`config::planner_state_path` is not sandboxed for tests.
+
+BTW threads are saved one per entry as `goshcoder.btw/<thread id>` (answer
+text only, at most 256 KiB and 200 turns each, newest 50 restored), written
+only after a recorded turn. `goshcoder.btw` itself now holds only a discard
+marker (written by `/new` and `/clear`) or a legacy whole-snapshot entry,
+which is still read. The BTW runtime follows the open session: in-chat
+`/resume`, `/fork`, `/import` and `/clone` load the new session's threads
+(`PreparedSession::change_session_with_btw`) and an answer still in flight
+when the session changes is cancelled, never saved elsewhere.
 
 ## Audit
 
@@ -334,41 +395,63 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
+### 0.7.0 overhaul, 2026-12
+
+Worked through the handbook audit's findings (each now ends with its
+resolution in the handbook) and brought every adapted extension and pi itself
+up to date with its upstream (see **Upstream versions**). Rules worth keeping
+from it:
+
+- Built-in slash commands are dispatched before templates and skills, and
+  expanded template text is never dispatched again. A workspace's own
+  `SYSTEM.md`, `APPEND_SYSTEM.md`, prompts and skills load only once the
+  project is trusted (`/trust`, `goshcoder trust`, `trusted-projects.json`),
+  as in pi; `AGENTS.md`/`CLAUDE.md` load either way.
+- Planner phases never add tools a session lacks; `-tools=false` also turns
+  Ralph off unless `-ralph` is explicit.
+- `auth.json` writers take pi's proper-lockfile directory lock
+  (`auth.json.lock`) as well as GoshCoder's own OS lock
+  (`auth.json.goshcoder-lock`), so the two tools can share one directory.
+- Anything printed from a transcript, a model or a tool to a terminal goes
+  through `markdown::sanitize_terminal_text` (line mode, `run`, `sessions`,
+  the resume picker).
+- Destructive session commands resolve every reference first, refuse a
+  prefix that only matches another workspace, and confirm (or need `--yes`).
+- Ralph loops belong to the live session id, not a process id.
+- Lesson from the work itself: several cargo builds at once on a 7.6 GB
+  machine crashed it twice (and left a corrupt incremental cache that made
+  rustc ICE afterwards: delete `target/debug/incremental` if that happens).
+  When several git worktrees share one `CARGO_TARGET_DIR`, their root crates
+  get the same artifact hash and a `cargo test` can run another worktree's
+  binary; `--config 'profile.dev.package.goshcoder.codegen-units=<N>'` with
+  a distinct N per worktree gives each its own.
+
 ## Cutting a release
 
-`.github/workflows/release.yml` publishes the release archives and the
-`checksums.txt` both installers verify against. It resolves the tag once, then
-builds on two hosts -- Linux cross-compiles the Linux and Windows archives with
-cargo-zigbuild, macOS builds both Apple archives natively because reqwest's
-rustls backend links the Security framework, which needs the macOS SDK -- and
-a final job merges the archives, writes one checksums file, and publishes.
-Three ways in, one code path:
+The release workflow was removed with the rest of CI, so a release is manual
+until the automation is rebuilt:
 
-- **Push a `v*` tag.** The ordinary route.
-- **Push a `release/v*` branch.** `release/v0.6.0` cuts `v0.6.0` from that
-  branch's head. The branch is only a trigger and is safe to delete once the
-  release is published.
-- **Run the workflow manually** (Actions → Release → Run workflow), naming the
-  tag and optionally the branch or commit to cut it from.
+1. Bump the version in all five places that carry it: `Cargo.toml` (and
+   `Cargo.lock`, which `cargo build` rewrites), the `0.x.y-dev+` fallback in
+   the `Makefile`, `install.sh` and `install.ps1`. Skipping this is how two
+   Go-era releases shipped from a tree that still claimed the previous version.
+2. `make check`, then `sh scripts/release-roundtrip.sh` (Linux, needs `zig`).
+3. `make dist VERSION=v0.x.y` on Linux (Linux amd64/arm64 and Windows amd64,
+   cross-compiled with cargo-zigbuild) and on macOS (both Apple targets,
+   natively: reqwest's rustls backend links the Security framework, which
+   needs the macOS SDK). Gather every archive into one `dist/` and run `make
+   checksums` there, so one `checksums.txt` covers them all.
+4. Tag `v0.x.y` and publish the archives and `checksums.txt` as a GitHub
+   release (`gh release create`). Mark `-rc` tags as pre-releases: both
+   installers follow `releases/latest`.
 
-The last two exist because pushing a tag needs credentials scoped to
-`refs/tags/*`, and an automation session's token is often scoped to branches
-only; dispatching a workflow needs `actions: write`, which the same integrations
-tend not to have. A branch push is the write such a token does have. The
-workflow's own `GITHUB_TOKEN` has `contents: write` and creates the tag itself,
-and a push made with it does not trigger another run.
+The tag must match `v1.2.3` or `v1.2.3-rc.1`. The build stamps the version
+through `GOSHCODER_VERSION` (`make dist VERSION=<tag>`); a plain `cargo build`
+reports the manifest version.
 
-The tag is validated against `v1.2.3` / `v1.2.3-rc.1` before it reaches a
-shell. The release build stamps the version through `GOSHCODER_VERSION`
-(`make dist VERSION=<tag>`); an ordinary `cargo build` reports the manifest
-version from `Cargo.toml` (mirrored in `Cargo.lock`), and the Makefile,
-`install.sh` and `install.ps1` each carry the same fallback for the case where
-no tag is reachable. Bump all five after a release; skipping it is how two
-Go-era releases shipped from a tree that still claimed the previous version.
-
-A release branch must also be merged back once the release is published. The
-v0.5.0 fixes lived only on `release/v0.5.0` for a while, during which every
-push to `main` failed CI and `main` could not have cut a release at all.
+When CI is rebuilt, the audit's recommendations for the old release workflow
+still apply (handbook finding F-45): per-job permissions, `persist-credentials:
+false`, actions pinned by SHA, and pre-release tags marked as such.
 
 ## Conventions to keep
 

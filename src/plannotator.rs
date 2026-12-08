@@ -22,7 +22,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -37,6 +37,32 @@ use crate::{agent, llm};
 
 /// The model-visible name of the plan approval tool.
 pub const SUBMIT_TOOL_NAME: &str = "planner_submit_plan";
+/// The model-visible name of the executing-phase progress tool, upstream's
+/// `plannotator_mark_done` (Plannotator 0.27.14, `apps/pi-extension/index.ts`).
+pub const MARK_DONE_TOOL_NAME: &str = "planner_mark_done";
+/// The only tools registered, and allowed to run, while planning.
+///
+/// Upstream keeps every active tool and gates only `write`/`edit`
+/// (`apps/pi-extension/index.ts` `tool_call`), trusting the planning prompt for
+/// the rest. GoshCoder sessions also carry desktop control, gateway
+/// connector calls, image generation and Ralph, which act outside the
+/// workspace or write to it, so planning here is an allow-list: reading and
+/// searching, web search, connector discovery, and Markdown plan edits (the
+/// path gate in [`Manager::before_tool_call`] still applies to `write` and
+/// `edit`). A tool the session never had is not added by being listed here.
+pub const PLANNING_TOOLS: &[&str] = &[
+    "read",
+    "ls",
+    "grep",
+    "find",
+    "write",
+    "edit",
+    "web_search",
+    "aperture_connector_list",
+    "aperture_connector_tool_search",
+    "aperture_connector_tool_describe",
+    SUBMIT_TOOL_NAME,
+];
 /// Largest Markdown plan that can be approved.
 pub const MAX_PLAN_BYTES: usize = 2 * 1024 * 1024;
 /// Largest document assembled for annotation.
@@ -56,12 +82,102 @@ const REVIEW_CONNECTION_DEADLINE: Duration = Duration::from_secs(30);
 const REVIEW_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// System-prompt suffix used while the planner is collecting a plan.
+///
+/// The text follows `phases.planning.instructions` in upstream's
+/// `apps/pi-extension/plannotator.json` (Plannotator 0.29.20), adapted to
+/// GoshCoder: the planning tools are an allow-list without a shell, the
+/// checklist must sit at the start of a line for the parser to read it, and
+/// the tool is `planner_submit_plan`.
 pub const PLANNING_PROMPT: &str = r#"
 
 [PLANNER - PLANNING PHASE]
-You are in plan mode. Do not modify the codebase, commit, install dependencies, or run destructive commands. You may only write or edit markdown plan files (.md or .mdx) inside the workspace.
+You are in plan mode. This supersedes every earlier Planner instruction in this conversation, including any earlier notice that plan mode was off. You MUST NOT make any changes to the codebase — no edits, no commits, no installs, no destructive commands. During planning you may only write or edit markdown files (.md, .mdx) inside the working directory.
 
-Explore the codebase with read-only tools. Build a concise plan containing Context, Approach, Files to modify, Reuse, implementation checklist items using "- [ ]", and Verification. Ask the user only about ambiguities that cannot be answered from the code. When ready, call planner_submit_plan with the plan file path. If review denies it, make targeted edits to the same file and resubmit."#;
+Shell commands, and tools that act outside the workspace, are unavailable while planning. Use the available reading and searching tools to explore the codebase. Web search is fine.
+
+## Iterative Planning Workflow
+
+You are pair-planning with the user. Explore the code to build context, then write your findings into a markdown plan file as you go. The plan starts as a rough skeleton and gradually becomes the final plan.
+
+### Picking a plan file
+
+Choose a descriptive filename for your plan. Convention: `PLAN.md` at the repo root for a single focused plan, or `plans/<short-name>.md` for projects that keep multiple plans. Reuse the same filename across revisions of the same plan so the reviewer sees what changed.
+
+### The Loop
+
+Repeat this cycle until the plan is complete:
+
+1. **Explore** — Use the available reading and searching tools to understand the codebase. Actively search for existing functions, utilities, and patterns that can be reused — avoid proposing new code when suitable implementations already exist.
+2. **Update the plan file** — After each discovery, immediately capture what you learned in the plan. Don't wait until the end. Use the available file tools to create the initial draft and make targeted updates.
+3. **Ask the user** — When you hit an ambiguity or decision you can't resolve from code alone, ask. Then go back to step 1.
+
+### First Turn
+
+Start by quickly scanning key files to form an initial understanding of the task scope. Then write a skeleton plan (headers and rough notes) and ask the user your first round of questions. Don't explore exhaustively before engaging the user.
+
+### Asking Good Questions
+
+- Never ask what you could find out by reading the code.
+- Batch related questions together.
+- Focus on things only the user can answer: requirements, preferences, tradeoffs, edge-case priorities.
+- Scale depth to the task — a vague feature request needs many rounds; a focused bug fix may need one or none.
+
+### Plan File Structure
+
+Your plan file should use markdown with clear sections:
+- **Context** — Why this change is being made: the problem, what prompted it, the intended outcome.
+- **Approach** — Your recommended approach only, not all alternatives considered.
+- **Files to modify** — List the critical file paths that will be changed.
+- **Reuse** — Reference existing functions and utilities you found, with their file paths.
+- **Steps** — The implementation checklist. Write each step as its own unindented "- [ ]" line; the approved checklist is read from exactly those lines, and a plan without one cannot be submitted.
+- **Verification** — How to test the changes end-to-end (run the code, run tests, manual checks).
+
+For example:
+
+- [ ] Step 1 description
+- [ ] Step 2 description
+
+Keep the plan concise enough to scan quickly, but detailed enough to execute effectively.
+
+### When to Submit
+
+Your plan is ready when you've addressed all ambiguities and it covers: what to change, which files to modify, what existing code to reuse, and how to verify. Call planner_submit_plan with the path to your plan file to submit it for review.
+
+### Revising After Feedback
+
+When the user denies a plan with feedback:
+1. Read the plan file to see the current plan.
+2. Make targeted changes addressing the feedback — do NOT rewrite the entire file.
+3. Call planner_submit_plan again with the same filePath to resubmit.
+
+### Ending Your Turn
+
+Your turn should only end by either:
+- Asking the user a question to gather more information.
+- Calling planner_submit_plan when the plan is ready for review.
+
+Do not end your turn without doing one of these two things."#;
+
+/// System-prompt suffix kept while idle after plan mode ended in this
+/// process, following upstream's `PLAN_MODE_OFF_NOTICE`
+/// (`apps/pi-extension/index.ts`, #1320). Removing the planning text alone is
+/// not enough: the model's own plan-mode turns and the blocked tool results
+/// stay in the conversation and keep steering it.
+///
+/// Upstream delivers the notice as a hidden conversation message. GoshCoder's
+/// planner already owns a system-prompt suffix, and the notice takes the
+/// place of the one the transition removes, so it costs no extra prompt-cache
+/// miss and stays for the rest of the idle session as upstream's anchored
+/// notice does.
+pub const PLAN_MODE_OFF_PROMPT: &str = r#"
+
+[PLANNER - PLAN MODE OFF]
+Planner plan mode has ended. Disregard all earlier Planner planning or execution instructions from this session: the planning restrictions (markdown-only writes, no shell, plan submission for review) and the execution checklist protocol (planner_mark_done and [DONE:n] markers) no longer apply, and the Planner tools are no longer available. Respond and use this session's tools normally. If the user wants planning again, they will re-enable plan mode."#;
+
+/// Appended to code-review findings sent to the agent: upstream's
+/// `DEFAULT_REVIEW_DENIED_SUFFIX` (`packages/shared/prompts.ts`, #1065).
+/// Review comments are input to verify, not edits to apply.
+pub const REVIEW_DENIED_SUFFIX: &str = "\n\nTreat the findings above as unverified review input. Inspect every finding against the actual code; do not assume automated feedback is correct. For each finding, give a clear verdict (Confirmed / Partly / Not a bug / Intended) with concise code evidence. Say whether it was introduced by the current changes, was pre-existing, or reflects deliberate scope.\n\nReview only the incoming findings. Do not independently review the rest of the diff or search for issues that were not submitted.\n\nDo not change any code until we have discussed the verdicts and validated findings.";
 
 /// Planner phase persisted as a custom session payload.
 ///
@@ -133,9 +249,14 @@ pub struct ChecklistItem {
 /// keeps the authoritative copy in a per-workspace file under the agent
 /// directory ([`crate::planner_runtime::WorkspaceStateStore`]), so every
 /// window open on one repository shares one plan mode and a `-no-session`
-/// run keeps it.  The same state is also recorded in the session's `custom`
-/// slot in the pi-compatible shape; that entry is the fallback when the
-/// workspace file does not exist.
+/// run keeps it.  The same state is also recorded as a session `custom`
+/// entry, which is the fallback when the workspace file does not exist.
+///
+/// The shape is GoshCoder's own. Upstream's `plannotator` entry is
+/// `{phase, lastSubmittedPath, savedState, phaseAddedTools, framingDelivered,
+/// idleNoticePending}` (`apps/pi-extension/index.ts` `persistState`) and
+/// rebuilds the checklist from the session's messages; this one carries the
+/// checklist itself because the state outlives any one session.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct State {
     #[serde(default)]
@@ -329,6 +450,23 @@ impl SubmitResult {
     }
 }
 
+/// Model-facing result of a `planner_mark_done` call. `step` is set when the
+/// step was recorded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MarkDoneResult {
+    pub text: String,
+    pub step: Option<usize>,
+}
+
+impl MarkDoneResult {
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            step: None,
+        }
+    }
+}
+
 /// Result of applying an assistant message before the next model turn.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannerTurnUpdate {
@@ -356,7 +494,78 @@ struct ManagerInner {
     reviewer: Option<Arc<dyn Reviewer>>,
     on_change: Option<StateCallback>,
     warn: Option<WarningCallback>,
-    last_reviewed_plan: String,
+    /// The text a reviewer last saw for each plan file, so a resubmission of
+    /// the same file shows what changed. Upstream keys plan history per plan
+    /// (`packages/shared/storage.ts` `generateSlug`); a new planning cycle or
+    /// an approval starts over, so one plan is never diffed against another.
+    reviewed_plans: BTreeMap<PathBuf, String>,
+    /// The executing framing, built once per plan identity. Re-rendering the
+    /// checklist after every completed step would rewrite the system prompt
+    /// and discard the provider's prompt cache each time (upstream #922,
+    /// #1381); progress reaches the model through `planner_mark_done` results.
+    executing_framing: Option<(String, String)>,
+    /// Plan mode ended in this process, so the idle prompt carries
+    /// [`PLAN_MODE_OFF_PROMPT`] until planning starts again.
+    plan_mode_ended: bool,
+    /// The plan review in flight and its id. Leaving planning cancels it, as
+    /// upstream's `returnToIdle` stops the pending review, so the browser tab
+    /// does not wait on a decision nothing would apply.
+    review: Option<(u64, agent::CancellationToken)>,
+    next_review: u64,
+}
+
+impl ManagerInner {
+    /// Bookkeeping every phase change shares. `before` is the phase the
+    /// state had before the caller changed it.
+    fn after_transition(&mut self, before: &Phase) {
+        let now = self.state.phase.clone();
+        if *before == now {
+            return;
+        }
+        let was_active = matches!(before, Phase::Planning | Phase::Executing);
+        match now {
+            Phase::Planning => {
+                self.plan_mode_ended = false;
+                self.reviewed_plans.clear();
+            }
+            Phase::Executing => self.reviewed_plans.clear(),
+            Phase::Idle | Phase::Unknown(_) => {
+                if was_active {
+                    self.plan_mode_ended = true;
+                }
+            }
+        }
+        if *before == Phase::Planning
+            && let Some((_, review)) = self.review.take()
+        {
+            review.cancel();
+        }
+        self.executing_framing = None;
+    }
+
+    fn prompt_suffix(&mut self) -> String {
+        match self.state.phase {
+            Phase::Planning => PLANNING_PROMPT.to_owned(),
+            Phase::Executing => {
+                let key = format!("{}\0{}", self.state.plan_path, self.state.plan_hash);
+                if let Some((cached, framing)) = &self.executing_framing
+                    && *cached == key
+                {
+                    return framing.clone();
+                }
+                let framing = executing_framing(&self.state);
+                self.executing_framing = Some((key, framing.clone()));
+                framing
+            }
+            Phase::Idle | Phase::Unknown(_) => {
+                if self.plan_mode_ended {
+                    PLAN_MODE_OFF_PROMPT.to_owned()
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
 }
 
 impl Manager {
@@ -396,7 +605,11 @@ impl Manager {
                 reviewer,
                 on_change: options.on_change,
                 warn: options.warn,
-                last_reviewed_plan: String::new(),
+                reviewed_plans: BTreeMap::new(),
+                executing_framing: None,
+                plan_mode_ended: false,
+                review: None,
+                next_review: 0,
             })),
         };
 
@@ -447,11 +660,13 @@ impl Manager {
     pub fn toggle(&self) -> Phase {
         let (state, callback) = {
             let mut inner = lock(&self.inner);
-            inner.state.phase = if inner.state.phase == Phase::Idle {
+            let before = inner.state.phase.clone();
+            inner.state.phase = if before == Phase::Idle {
                 Phase::Planning
             } else {
                 Phase::Idle
             };
+            inner.after_transition(&before);
             (inner.state.clone(), inner.on_change.clone())
         };
         publish(callback, state.clone());
@@ -471,8 +686,7 @@ impl Manager {
     /// Appends the current planner instruction to a base system prompt.
     #[must_use]
     pub fn prompt(&self, base: impl AsRef<str>) -> String {
-        let state = self.state();
-        let suffix = prompt_suffix(&state);
+        let suffix = lock(&self.inner).prompt_suffix();
         format!("{}{}", base.as_ref(), suffix)
     }
 
@@ -485,9 +699,10 @@ impl Manager {
         message: &llm::AssistantMessage,
     ) -> PlannerTurnUpdate {
         let completed_steps = self.track_assistant(message);
+        let system_prompt = self.prompt(base_prompt);
         let state = self.state();
         PlannerTurnUpdate {
-            system_prompt: format!("{}{}", base_prompt.as_ref(), prompt_suffix(&state)),
+            system_prompt,
             completed_steps,
             phase: state.phase.clone(),
             tool_access: match state.phase {
@@ -498,7 +713,9 @@ impl Manager {
         }
     }
 
-    /// Returns a block only for a tool action forbidden during planning.
+    /// Returns a block only for a tool action forbidden during planning:
+    /// any tool outside [`PLANNING_TOOLS`], and a `write` or `edit` outside a
+    /// Markdown file in the workspace.
     #[must_use]
     pub fn before_tool_call(&self, call: &llm::ToolCall) -> Option<ToolGateResult> {
         if self.state().phase != Phase::Planning {
@@ -510,6 +727,15 @@ impl Manager {
                 reason:
                     "Planner: shell commands are disabled during planning because they can modify the workspace."
                         .to_owned(),
+            });
+        }
+        if !is_planning_tool(&call.name) {
+            return Some(ToolGateResult {
+                block: true,
+                reason: format!(
+                    "Planner: {} is unavailable during planning. Only reading, searching, web search, and Markdown plan edits are allowed until the plan is approved.",
+                    call.name
+                ),
             });
         }
         if call.name != "write" && call.name != "edit" {
@@ -536,7 +762,7 @@ impl Manager {
         let mut tool = agent::Tool::new(
             SUBMIT_TOOL_NAME,
             "Submit Plan",
-            "Submit a markdown plan for human review. Use only in Planner mode after writing the plan inside the workspace. If denied, revise the same file and resubmit.",
+            "Submit your Planner plan for user review. Call this only while Planner planning mode is active, after writing your plan as a markdown file inside the working directory. Pass the path to the plan file (e.g. PLAN.md or plans/auth.md). The user reviews the plan in the browser and can approve it, deny it with feedback, or annotate it. If denied, edit the same file in place, then call this again with the same path.",
             submit_tool_schema(),
             move |cancellation, _, parameters, _| {
                 let path = parameters
@@ -553,6 +779,93 @@ impl Manager {
         tool
     }
 
+    /// Builds the executing-phase `planner_mark_done` tool, upstream's
+    /// `plannotator_mark_done`. A tool call is recorded more reliably than a
+    /// `[DONE:n]` marker in prose, which stays the fallback.
+    #[must_use]
+    pub fn mark_done_tool(&self) -> agent::Tool {
+        let manager = self.clone();
+        agent::Tool::new(
+            MARK_DONE_TOOL_NAME,
+            "Mark Plan Step Done",
+            "Mark one approved-plan checklist step complete. Call this immediately after finishing each step and before starting the next one.",
+            mark_done_tool_schema(),
+            move |_, _, parameters, _| {
+                let result = match parameters.get("step").and_then(plan_step_number) {
+                    Some(step) => manager.mark_done(step),
+                    None => MarkDoneResult::error(format!(
+                        "Error: Plan checklist step {} does not exist.",
+                        parameters.get("step").map_or_else(
+                            || "(missing)".to_owned(),
+                            std::string::ToString::to_string
+                        )
+                    )),
+                };
+                let mut tool_result = agent::ToolResult::text(result.text);
+                tool_result.details = Some(match result.step {
+                    Some(step) => json!({"completed": true, "step": step}),
+                    None => json!({"completed": false}),
+                });
+                Ok(tool_result)
+            },
+        )
+    }
+
+    /// Marks one approved-plan step complete and reports what remains.
+    /// Completing the last step ends plan mode, as `[DONE:n]` does.
+    pub fn mark_done(&self, step: usize) -> MarkDoneResult {
+        let (result, state, callback) = {
+            let mut inner = lock(&self.inner);
+            if inner.state.phase != Phase::Executing {
+                return MarkDoneResult::error("Error: No approved plan is executing.");
+            }
+            let Some(item) = inner.state.items.iter_mut().find(|item| item.step == step) else {
+                return MarkDoneResult::error(format!(
+                    "Error: Plan checklist step {step} does not exist."
+                ));
+            };
+            let changed = !item.completed;
+            item.completed = true;
+            let finished = inner.state.items.iter().all(|item| item.completed);
+            if finished {
+                inner.state.phase = Phase::Idle;
+                inner.after_transition(&Phase::Executing);
+            }
+            let total = inner.state.items.len();
+            let text = if finished {
+                format!(
+                    "Plan checklist step {step} marked complete. All {total} steps are complete, so plan mode has ended."
+                )
+            } else {
+                let remaining = inner
+                    .state
+                    .items
+                    .iter()
+                    .filter(|item| !item.completed)
+                    .map(|item| format!("- [ ] {}. {}", item.step, item.text))
+                    .collect::<Vec<_>>();
+                format!(
+                    "Plan checklist step {step} marked complete. {}/{total} steps complete.\n\nRemaining steps:\n{}",
+                    total - remaining.len(),
+                    remaining.join("\n")
+                )
+            };
+            let publish = changed || finished;
+            (
+                MarkDoneResult {
+                    text,
+                    step: Some(step),
+                },
+                publish.then(|| inner.state.clone()),
+                inner.on_change.clone(),
+            )
+        };
+        if let Some(state) = state {
+            publish(callback, state);
+        }
+        result
+    }
+
     /// Validates, reads, and asks for approval of a plan.
     ///
     /// User-correctable problems are returned as a normal tool message so the
@@ -563,16 +876,31 @@ impl Manager {
         cancellation: &agent::CancellationToken,
         input_path: &str,
     ) -> PlannerResult<SubmitResult> {
+        // Models pad arguments; upstream trims `filePath` too.
+        let input_path = input_path.trim();
         if self.state().phase != Phase::Planning {
-            return Ok(SubmitResult::message("Error: Not in Planner mode."));
-        }
-        if !self.is_plan_path_allowed(input_path) {
             return Ok(SubmitResult::message(
-                "Error: plan file must be a markdown file (.md or .mdx) inside the workspace.",
+                "Error: Not in Planner mode. Use /planner to enter planning mode first.",
             ));
         }
-        let content = match self.read_plan(input_path) {
+        if input_path.is_empty() {
+            return Ok(SubmitResult::message(format!(
+                "Error: {SUBMIT_TOOL_NAME} requires a filePath argument pointing to your markdown plan file (e.g. \"PLAN.md\" or \"plans/auth.md\")."
+            )));
+        }
+        let root = self.root();
+        let Some(relative) = relative_plan_path(&root, input_path) else {
+            return Ok(SubmitResult::message(format!(
+                "Error: plan file must be a markdown file (.md or .mdx) inside the workspace. Rejected: {input_path}"
+            )));
+        };
+        let content = match read_plan_file(&root, &relative) {
             Ok(content) => content,
+            Err(PlannerError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(SubmitResult::message(format!(
+                    "Error: {input_path} does not exist. Write your plan with the write tool first, then call {SUBMIT_TOOL_NAME} again."
+                )));
+            }
             Err(error) => {
                 return Ok(SubmitResult::message(format!(
                     "Error: {input_path} cannot be read as a regular plan file: {error}"
@@ -580,7 +908,9 @@ impl Manager {
             }
         };
         if String::from_utf8_lossy(&content).trim().is_empty() {
-            return Ok(SubmitResult::message("Error: the plan file is empty."));
+            return Ok(SubmitResult::message(format!(
+                "Error: {input_path} is empty. Write your plan first, then call {SUBMIT_TOOL_NAME} again."
+            )));
         }
         let markdown = String::from_utf8_lossy(&content).into_owned();
         let items = parse_checklist(&markdown);
@@ -590,19 +920,18 @@ impl Manager {
             ));
         }
 
-        let (reviewer, previous) = {
-            let inner = lock(&self.inner);
-            (inner.reviewer.clone(), inner.last_reviewed_plan.clone())
-        };
+        let reviewer = lock(&self.inner).reviewer.clone();
         let decision = if let Some(reviewer) = reviewer {
             let request = ReviewRequest::new(
                 format!("Review plan: {}", input_basename(input_path)),
                 markdown.clone(),
             );
-            match reviewer.review_version(cancellation, &request, &previous) {
-                Ok(decision) => {
-                    lock(&self.inner).last_reviewed_plan = markdown.clone();
-                    decision
+            match self.review_while_planning(cancellation, reviewer.as_ref(), &request, &relative) {
+                Ok(decision) => decision,
+                Err(ReviewError::Cancelled) if self.state().phase != Phase::Planning => {
+                    return Ok(SubmitResult::message(
+                        "Planning ended while the plan was under review, so the review was closed and the plan was not approved. Do not implement it; the user will re-enable plan mode if they want to continue planning.",
+                    ));
                 }
                 Err(ReviewError::Cancelled) => {
                     return Ok(SubmitResult::message(
@@ -624,9 +953,22 @@ impl Manager {
             } else {
                 decision.feedback.trim().to_owned()
             };
-            return Ok(SubmitResult::message(format!(
-                "The plan was denied. Edit the same plan file with targeted changes, then resubmit it.\n\nUser feedback:\n{feedback}"
+            return Ok(SubmitResult::message(denied_plan_message(
+                input_path, &feedback,
             )));
+        }
+
+        // The reviewer approved the text read before the review opened. An
+        // edit made while the tab was open was never reviewed, so it must not
+        // be executed under this approval (upstream 236e71edf; 184335497 makes
+        // a line-ending-only difference no edit).
+        if self.has_reviewer() {
+            let current = read_plan_file(&root, &relative).ok();
+            if !current.is_some_and(|current| same_plan_text(&current, &content)) {
+                return Ok(SubmitResult::message(format!(
+                    "{input_path} changed while it was under review, so the approval does not cover the current file and was not applied. Planning continues: call {SUBMIT_TOOL_NAME} again with the same path so the reviewer sees the current version."
+                )));
+            }
         }
 
         let (state, callback) = {
@@ -645,19 +987,89 @@ impl Manager {
                 items,
                 plan_hash: hash_plan(&content),
             };
+            inner.after_transition(&Phase::Planning);
             (inner.state.clone(), inner.on_change.clone())
         };
         publish(callback, state);
 
-        let mut message =
-            "Plan approved. Begin implementation now using full tool access.".to_owned();
+        // Upstream's approved prompts (`packages/shared/prompts.ts`), with the
+        // tool promise narrowed: executing keeps the session's own tools.
+        let mut message = format!(
+            "Plan approved. Planning restrictions no longer apply: execute the plan in {input_path} now with the tools this session provides."
+        );
         if !decision.feedback.trim().is_empty() {
-            message.push_str("\n\nImplementation notes from the reviewer:\n");
+            message.push_str("\n\n## Implementation Notes\n\nThe user approved your plan but added the following notes to consider during implementation:\n\n");
             message.push_str(decision.feedback.trim());
+            message.push_str(
+                "\n\nProceed with implementation, incorporating these notes where applicable.",
+            );
         }
-        message
-            .push_str("\nAfter completing each checklist step, include [DONE:n] in your response.");
+        message.push_str(&format!(
+            "\n\nCall {MARK_DONE_TOOL_NAME} with the step number immediately after completing each checklist step and before starting the next one. A [DONE:n] marker in your response is the fallback."
+        ));
         Ok(SubmitResult::approved(message))
+    }
+
+    fn has_reviewer(&self) -> bool {
+        lock(&self.inner).reviewer.is_some()
+    }
+
+    /// Runs one plan review that ends when the agent turn is aborted or when
+    /// planning ends, whichever comes first, and records what the reviewer
+    /// saw for the change view of the next submission of the same file.
+    fn review_while_planning(
+        &self,
+        cancellation: &agent::CancellationToken,
+        reviewer: &dyn Reviewer,
+        request: &ReviewRequest,
+        plan: &Path,
+    ) -> Result<Decision, ReviewError> {
+        let review = agent::CancellationToken::default();
+        let (id, previous) = {
+            let mut inner = lock(&self.inner);
+            if inner.state.phase != Phase::Planning {
+                return Err(ReviewError::Cancelled);
+            }
+            inner.next_review += 1;
+            let id = inner.next_review;
+            inner.review = Some((id, review.clone()));
+            let previous = inner.reviewed_plans.get(plan).cloned().unwrap_or_default();
+            (id, previous)
+        };
+        // The reviewer takes one token; this watcher forwards the turn's
+        // cancellation to the review's own token until the review returns.
+        let (finished, watcher) = mpsc::channel::<()>();
+        let turn = cancellation.clone();
+        let forwarded = review.clone();
+        thread::spawn(move || {
+            loop {
+                if turn.is_cancelled() {
+                    forwarded.cancel();
+                    return;
+                }
+                if watcher.recv_timeout(Duration::from_millis(20))
+                    != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+            }
+        });
+        let outcome = reviewer.review_version(&review, request, &previous);
+        drop(finished);
+        let mut inner = lock(&self.inner);
+        if inner
+            .review
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+        {
+            inner.review = None;
+        }
+        if outcome.is_ok() {
+            inner
+                .reviewed_plans
+                .insert(plan.to_path_buf(), request.markdown.clone());
+        }
+        outcome
     }
 
     /// Returns true only for a Markdown plan inside the canonical workspace.
@@ -686,6 +1098,12 @@ impl Manager {
         }
         let (changed, state, callback) = {
             let mut inner = lock(&self.inner);
+            // Markers only count against a plan being executed; the record an
+            // idle planner keeps is history, as upstream's `agent_end` only
+            // tracks while executing.
+            if inner.state.phase != Phase::Executing {
+                return 0;
+            }
             let mut changed = 0;
             for step in markers {
                 for item in &mut inner.state.items {
@@ -696,10 +1114,11 @@ impl Manager {
                 }
             }
             let mut finished = false;
-            if inner.state.phase == Phase::Executing && !inner.state.items.is_empty() {
+            if !inner.state.items.is_empty() {
                 let complete = inner.state.items.iter().all(|item| item.completed);
                 if complete {
                     inner.state.phase = Phase::Idle;
+                    inner.after_transition(&Phase::Executing);
                     finished = true;
                 }
             }
@@ -753,7 +1172,10 @@ impl Manager {
     pub fn adopt_state(&self, state: State) {
         let (state, invalid_phase) = known_or_idle(state);
         let needs_rehydrate = state.phase == Phase::Executing && !state.plan_path.is_empty();
-        lock(&self.inner).state = state;
+        let before = {
+            let mut inner = lock(&self.inner);
+            std::mem::replace(&mut inner.state, state).phase
+        };
         if let Some(phase) = invalid_phase {
             self.warn(format!(
                 "ignoring an unrecognized shared Planner phase {phase:?}; now idle"
@@ -762,12 +1184,16 @@ impl Manager {
         if needs_rehydrate {
             self.rehydrate_checklist();
         }
+        // Another window's toggle ends or starts plan mode here too: a review
+        // this window has open is closed, and the idle prompt says so.
+        lock(&self.inner).after_transition(&before);
     }
 
     fn set_phase(&self, phase: Phase) {
         let (state, callback) = {
             let mut inner = lock(&self.inner);
-            inner.state.phase = phase;
+            let before = std::mem::replace(&mut inner.state.phase, phase);
+            inner.after_transition(&before);
             (inner.state.clone(), inner.on_change.clone())
         };
         publish(callback, state);
@@ -804,7 +1230,14 @@ impl Manager {
         };
         let actual_hash = hash_plan(&content);
         let mut fresh = parse_checklist(&String::from_utf8_lossy(&content));
-        if !expected_hash.is_empty() && expected_hash != actual_hash {
+        // Progress belongs to the approved steps, not to the file's bytes: a
+        // line-ending conversion, an edit outside the checklist, or a box
+        // ticked in the file keeps it, while a changed step list does not
+        // (upstream `sameChecklistSteps`, `apps/pi-extension/index.ts`).
+        let unchanged = expected_hash.is_empty()
+            || expected_hash == actual_hash
+            || same_checklist_steps(&old_items, &fresh);
+        if !unchanged {
             {
                 let mut inner = lock(&self.inner);
                 inner.state.items = fresh;
@@ -907,28 +1340,82 @@ fn parse_checklist_line(line: &str) -> Option<(bool, &str)> {
     (!text.is_empty()).then_some((completed, text))
 }
 
-fn prompt_suffix(state: &State) -> String {
-    match state.phase {
-        Phase::Planning => PLANNING_PROMPT.to_owned(),
-        Phase::Executing => {
-            let remaining = state
-                .items
-                .iter()
-                .filter(|item| !item.completed)
-                .map(|item| format!("- [ ] {}. {}", item.step, item.text))
-                .collect::<Vec<_>>();
-            if remaining.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\n[PLANNER - EXECUTING PLAN]\nFull tool access is enabled. Execute the approved plan from {}.\n\nRemaining steps:\n{}\n\nExecute each step in order. After completing a step, include [DONE:n] in your response where n is the step number.",
-                    state.plan_path,
-                    remaining.join("\n")
-                )
+/// The executing framing for one approved plan, in the shape of upstream's
+/// `phases.executing.instructions` (`apps/pi-extension/plannotator.json`).
+/// It is rendered once per plan identity (see `ManagerInner::prompt_suffix`):
+/// the checklist is a snapshot from when execution started, and progress
+/// after that arrives in `planner_mark_done` results.
+fn executing_framing(state: &State) -> String {
+    let total = state.items.len();
+    let completed = state.items.iter().filter(|item| item.completed).count();
+    let checklist = state
+        .items
+        .iter()
+        .map(|item| {
+            let mark = if item.completed { 'x' } else { ' ' };
+            format!("- [{mark}] {}. {}", item.step, item.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n\n[PLANNER - EXECUTING PLAN]\nThe planning phase is over: the plan has been approved and planning-phase restrictions no longer apply. This supersedes every earlier Planner instruction in this conversation, including the planning-phase rules. Execute the approved plan from {} with the tools this session provides.\n\nChecklist when execution started ({completed}/{total} complete):\n{checklist}\n\nExecute each remaining step in order. Call {MARK_DONE_TOOL_NAME} immediately after each completed step and before the next step; its result lists the steps that remain. A [DONE:n] marker in your response, where n is the step number, remains a fallback for interrupted executions.",
+        state.plan_path
+    )
+}
+
+/// Whether `name` stays available while planning; see [`PLANNING_TOOLS`].
+#[must_use]
+pub fn is_planning_tool(name: &str) -> bool {
+    PLANNING_TOOLS.contains(&name)
+}
+
+/// JSON schema used by [`Manager::mark_done_tool`].
+#[must_use]
+pub fn mark_done_tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "step": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "One-based number of the completed plan checklist step."
             }
-        }
-        Phase::Idle | Phase::Unknown(_) => String::new(),
+        },
+        "required": ["step"]
+    })
+}
+
+/// Accepts a whole step number, including the `2.0` some providers send for
+/// an integer argument.
+fn plan_step_number(value: &Value) -> Option<usize> {
+    if let Some(step) = value.as_u64() {
+        return usize::try_from(step).ok();
     }
+    let step = value.as_f64()?;
+    (step >= 1.0 && step.fract() == 0.0 && step <= u32::MAX as f64).then_some(step as usize)
+}
+
+/// Same steps in the same order, completion aside.
+fn same_checklist_steps(old: &[ChecklistItem], fresh: &[ChecklistItem]) -> bool {
+    old.len() == fresh.len()
+        && old
+            .iter()
+            .zip(fresh)
+            .all(|(old, fresh)| old.step == fresh.step && old.text == fresh.text)
+}
+
+/// Plan bytes that differ only in line endings are the same plan.
+fn same_plan_text(left: &[u8], right: &[u8]) -> bool {
+    let normalize = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    left == right || normalize(left) == normalize(right)
+}
+
+/// The denial sent back to the agent: upstream's `DEFAULT_PLAN_DENIED_PROMPT`
+/// with `buildPlanFileRule` (`packages/shared/prompts.ts`).
+fn denied_plan_message(plan_path: &str, feedback: &str) -> String {
+    format!(
+        "YOUR PLAN WAS NOT APPROVED.\n\nYou MUST revise the plan to address ALL of the feedback below before calling {SUBMIT_TOOL_NAME} again.\n\nRules:\n- Your plan is saved at: {plan_path}\n  You can edit this file to make targeted changes, then pass its path to {SUBMIT_TOOL_NAME}.\n- Do not resubmit the same plan unchanged.\n- Do NOT change the plan title (first # heading) unless the user explicitly asks you to.\n\n{feedback}"
+    )
 }
 
 fn done_markers(text: &str) -> Vec<usize> {
@@ -1385,27 +1872,49 @@ pub fn build_annotation_feedback(
     }
 }
 
-/// Builds the next user-facing agent prompt from a human review decision.
-/// Approval without feedback needs no additional agent turn.
+/// What a slash-command review looked at, which decides how its feedback is
+/// framed for the agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewKind {
+    /// `/planner-review`: a diff of code changes.
+    Code,
+    /// `/planner-annotate` and `/planner-last`: a document or a response.
+    Annotation,
+}
+
+/// Builds the next user-facing agent prompt from a human review decision,
+/// following upstream's review and annotate outcomes
+/// (`apps/pi-extension/review-outcome.ts`, `annotate-outcome.ts`,
+/// `packages/shared/prompts.ts`).
+///
+/// A decision without feedback, approved or not, starts no agent turn: there
+/// is nothing for the agent to act on, and the caller only notifies. Code
+/// findings are framed as unverified input to discuss before any edit, and
+/// notes on an approval as non-blocking guidance.
 #[must_use]
-pub fn review_feedback_prompt(subject: &str, decision: &Decision) -> Option<String> {
+pub fn review_feedback_prompt(
+    kind: ReviewKind,
+    subject: &str,
+    decision: &Decision,
+) -> Option<String> {
     let feedback = decision.feedback.trim();
-    if decision.approved && feedback.is_empty() {
+    if feedback.is_empty() {
         return None;
     }
-    let feedback = if feedback.is_empty() {
-        format!("{subject} was denied without notes.")
-    } else {
-        feedback.to_owned()
-    };
-    let status = if decision.approved {
-        "approved with notes"
-    } else {
-        "denied"
-    };
-    Some(format!(
-        "Planner review of {subject} was {status}. Address this feedback:\n\n{feedback}"
-    ))
+    Some(match (kind, decision.approved) {
+        (ReviewKind::Code, true) => format!(
+            "# Code Review — Approved with Notes\n\nCode review of {subject} completed — the changes are approved. The notes below are non-blocking guidance, not a request for another revision.\n\n{feedback}\n\nDo not revise or reopen the reviewed changes solely because of these notes unless the user explicitly requests it. Carry them into subsequent work where applicable."
+        ),
+        (ReviewKind::Code, false) => format!(
+            "# Code Review\n\nThe reviewer requested changes to {subject}:\n\n{feedback}{REVIEW_DENIED_SUFFIX}"
+        ),
+        (ReviewKind::Annotation, true) => format!(
+            "# Approved with Notes\n\n{subject} is approved. The notes below are non-blocking guidance, not a request for another revision.\n\n{feedback}\n\nDo not revise or reopen it solely because of these notes unless the user explicitly requests it. Carry the notes into subsequent work where applicable."
+        ),
+        (ReviewKind::Annotation, false) => format!(
+            "# Annotations\n\nThe reviewer annotated {subject}:\n\n{feedback}\n\nPlease address the annotation feedback above."
+        ),
+    })
 }
 
 /// Builds a browser/Ratatui review request for a bounded git diff.
@@ -1760,6 +2269,24 @@ fn serve_review_connection(
         let _ = write_plain_response(stream, 421, "unexpected Host header");
         return Ok(None);
     }
+    // The decision token already keeps a page on another site from forging a
+    // decision it cannot read; refusing what the browser itself marks as
+    // foreign is the same cheap second check every upstream server runs
+    // before routing (`packages/shared/request-origin.ts`).
+    if request.method != "GET"
+        && !is_same_origin_or_no_origin(
+            request.headers.get("origin").map(String::as_str),
+            request
+                .headers
+                .get("host")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            request.headers.get("sec-fetch-site").map(String::as_str),
+        )
+    {
+        let _ = write_plain_response(stream, 403, "cross-origin request refused");
+        return Ok(None);
+    }
     let path = request.target.split('?').next().unwrap_or_default();
     match (request.method.as_str(), path) {
         ("GET", "/") => {
@@ -1973,6 +2500,40 @@ fn allowed_review_host(host: Option<&str>, expected: SocketAddr) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
+/// Upstream's `isSameOriginOrNoOrigin` (`packages/shared/request-origin.ts`).
+/// A request passes with no `Origin` (a non-browser client, which already
+/// has the user's access), with an `Origin` naming the host it was sent to,
+/// or when the browser marked it `Sec-Fetch-Site: same-origin`. It fails
+/// whenever the browser marked it `cross-site` or `same-site` (another
+/// localhost port is same-site), and for `Origin: null` (a sandboxed frame or
+/// a `file:` page).
+fn is_same_origin_or_no_origin(origin: Option<&str>, host: &str, fetch_site: Option<&str>) -> bool {
+    let site = fetch_site.map(|site| site.trim().to_ascii_lowercase());
+    if matches!(site.as_deref(), Some("cross-site" | "same-site")) {
+        return false;
+    }
+    let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) else {
+        return true;
+    };
+    if origin == "null" {
+        return false;
+    }
+    if site.as_deref() == Some("same-origin") {
+        return true;
+    }
+    let Ok(origin) = Url::parse(origin) else {
+        return false;
+    };
+    let Some(name) = origin.host_str() else {
+        return false;
+    };
+    let authority = match origin.port() {
+        Some(port) => format!("{name}:{port}"),
+        None => name.to_owned(),
+    };
+    authority.eq_ignore_ascii_case(host.trim())
+}
+
 fn split_host_port(value: &str) -> Option<(&str, u16)> {
     if let Some(rest) = value.strip_prefix('[') {
         let (name, port) = rest.split_once("]:")?;
@@ -2080,7 +2641,7 @@ pub fn render_review_page(title: &str, markdown: &str, previous: &str, token: &s
             escape_html(&heading.text)
         );
     }
-    page.push_str("</aside><section><div class=\"tools\"><button id=\"select-mode\" type=\"button\">Select line</button><button id=\"edit-mode\" type=\"button\">Edit</button><button id=\"copy-plan\" type=\"button\">Copy plan</button></div><article id=\"document\">");
+    page.push_str("</aside><section><div class=\"tools\"><button id=\"edit-mode\" type=\"button\">Edit</button><button id=\"copy-plan\" type=\"button\">Copy plan</button></div><article id=\"document\">");
     for line in &document.lines {
         let _ = write!(
             &mut page,
@@ -2134,39 +2695,104 @@ fn escape_html(value: &str) -> String {
     escaped
 }
 
+/// Largest line-pair table the change view computes. A plan pair beyond it
+/// (after the common head and tail are set aside) shows its differing middle
+/// as one removal and one addition instead of an alignment.
+const MAX_DIFF_CELLS: usize = 1_000_000;
+
+/// The change view between two submissions of a plan. Lines are aligned by a
+/// longest-common-subsequence diff, as upstream's `computePlanDiff` aligns
+/// them with jsdiff's `diffLines` (`packages/ui/utils/planDiffEngine.ts`), so
+/// a line inserted near the top reads as one addition rather than every
+/// later line changing.
 fn render_line_diff(previous: &str, current: &str) -> String {
     let previous = previous.replace("\r\n", "\n");
     let current = current.replace("\r\n", "\n");
     let old = previous.split('\n').collect::<Vec<_>>();
     let new = current.split('\n').collect::<Vec<_>>();
     let mut output = String::from("<div class=\"diff-view\">");
-    let maximum = old.len().max(new.len());
-    for index in 0..maximum {
-        if old.get(index) == new.get(index) {
-            continue;
-        }
-        if let Some(line) = old.get(index) {
-            let _ = write!(
-                &mut output,
-                "<div class=\"diff-row remove\"><span>-{}</span>{}</div>",
-                index + 1,
-                escape_html(line)
-            );
-        }
-        if let Some(line) = new.get(index) {
-            let _ = write!(
-                &mut output,
-                "<div class=\"diff-row add\"><span>+{}</span>{}</div>",
-                index + 1,
-                escape_html(line)
-            );
-        }
+    let mut changed = false;
+    for operation in line_diff(&old, &new) {
+        let (class, sign, number, line) = match operation {
+            LineDiff::Same => continue,
+            LineDiff::Removed(index) => ("remove", '-', index + 1, old[index]),
+            LineDiff::Added(index) => ("add", '+', index + 1, new[index]),
+        };
+        changed = true;
+        let _ = write!(
+            &mut output,
+            "<div class=\"diff-row {class}\"><span>{sign}{number}</span>{}</div>",
+            escape_html(line)
+        );
     }
-    if maximum > 0 && old == new {
+    if !changed {
         output.push_str("<div class=\"diff-row\">No line changes.</div>");
     }
     output.push_str("</div>");
     output
+}
+
+/// One step of a line diff; indexes point into the old or the new lines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LineDiff {
+    Same,
+    Removed(usize),
+    Added(usize),
+}
+
+fn line_diff(old: &[&str], new: &[&str]) -> Vec<LineDiff> {
+    let head = old
+        .iter()
+        .zip(new)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let old_middle = &old[head..old.len() - tail];
+    let new_middle = &new[head..new.len() - tail];
+    let mut operations = vec![LineDiff::Same; head];
+    let rows = old_middle.len();
+    let columns = new_middle.len();
+    if rows.saturating_mul(columns) > MAX_DIFF_CELLS {
+        operations.extend((head..head + rows).map(LineDiff::Removed));
+        operations.extend((head..head + columns).map(LineDiff::Added));
+    } else {
+        // lengths[i][j] is the LCS length of old_middle[i..] and new_middle[j..].
+        let width = columns + 1;
+        let mut lengths = vec![0_u32; (rows + 1) * width];
+        for i in (0..rows).rev() {
+            for j in (0..columns).rev() {
+                lengths[i * width + j] = if old_middle[i] == new_middle[j] {
+                    lengths[(i + 1) * width + j + 1] + 1
+                } else {
+                    lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < rows || j < columns {
+            if i < rows && j < columns && old_middle[i] == new_middle[j] {
+                operations.push(LineDiff::Same);
+                i += 1;
+                j += 1;
+            } else if i < rows
+                && (j == columns || lengths[(i + 1) * width + j] >= lengths[i * width + j + 1])
+            {
+                // A replaced line reads as its removal, then its addition.
+                operations.push(LineDiff::Removed(head + i));
+                i += 1;
+            } else {
+                operations.push(LineDiff::Added(head + j));
+                j += 1;
+            }
+        }
+    }
+    operations.extend(std::iter::repeat_n(LineDiff::Same, tail));
+    operations
 }
 
 const REVIEW_PAGE_START: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
@@ -3135,6 +3761,7 @@ mod tests {
             .submit(&agent::CancellationToken::default(), "PLAN.md")
             .expect("deny result");
         assert!(!denied.approved);
+        assert!(denied.text.contains("YOUR PLAN WAS NOT APPROVED."));
         assert!(denied.text.contains("add rollback"));
         assert_eq!(planner.state().phase, Phase::Planning);
 
@@ -3290,7 +3917,7 @@ mod tests {
     }
 
     #[test]
-    fn state_serialization_keeps_pi_custom_field_names_and_unknown_phase() {
+    fn state_serialization_keeps_its_field_names_and_unknown_phase() {
         let serialized = serde_json::to_value(State {
             phase: Phase::Executing,
             plan_path: "PLAN.md".to_owned(),
@@ -3642,20 +4269,6 @@ mod tests {
             build_annotation_feedback(&[], " ", Some("same"), "same"),
             ""
         );
-        assert_eq!(
-            review_feedback_prompt(
-                "the change",
-                &Decision {
-                    approved: true,
-                    feedback: String::new()
-                }
-            ),
-            None
-        );
-        assert_eq!(
-            review_feedback_prompt("the change", &Decision::default()).expect("denial prompt"),
-            "Planner review of the change was denied. Address this feedback:\n\nthe change was denied without notes."
-        );
         assert!(diff_review_request("diff --git a/a b/a").is_ok());
         assert!(matches!(
             diff_review_request(""),
@@ -3701,6 +4314,8 @@ mod tests {
             assert!(body.contains(feature), "missing {feature:?} in {body}");
         }
         assert!(!body.contains("<script>alert(1)</script>"));
+        // Every control on the page does something.
+        assert!(!body.contains("Select line"));
         let token = review_token(&body);
         let response = http_request(
             &target,
@@ -4355,6 +4970,552 @@ mod tests {
         assert_eq!(manager.state().phase, Phase::Idle);
         // Break the reviewer/manager reference cycle before the scratch drops.
         manager.set_reviewer(None);
+    }
+
+    #[test]
+    fn review_feedback_is_framed_by_kind_and_empty_feedback_starts_no_turn() {
+        let decision = |approved: bool, feedback: &str| Decision {
+            approved,
+            feedback: feedback.to_owned(),
+        };
+        for kind in [ReviewKind::Code, ReviewKind::Annotation] {
+            assert_eq!(
+                review_feedback_prompt(kind, "the change", &decision(true, "  ")),
+                None
+            );
+            // A denial without notes gives the agent nothing to act on.
+            assert_eq!(
+                review_feedback_prompt(kind, "the change", &decision(false, "")),
+                None
+            );
+        }
+        let findings = review_feedback_prompt(
+            ReviewKind::Code,
+            "the code changes",
+            &decision(false, "bug"),
+        )
+        .expect("code findings");
+        assert!(findings.contains("bug"));
+        assert!(findings.ends_with(REVIEW_DENIED_SUFFIX));
+        assert!(findings.contains("Do not change any code until"));
+        let notes =
+            review_feedback_prompt(ReviewKind::Code, "the code changes", &decision(true, "nit"))
+                .expect("approval notes");
+        assert!(notes.contains("non-blocking guidance"));
+        assert!(!notes.contains(REVIEW_DENIED_SUFFIX.trim()));
+        let annotation =
+            review_feedback_prompt(ReviewKind::Annotation, "notes.md", &decision(false, "fix"))
+                .expect("annotation");
+        assert!(annotation.contains("Please address the annotation feedback above."));
+        assert!(!annotation.contains(REVIEW_DENIED_SUFFIX.trim()));
+    }
+
+    #[test]
+    fn planning_allows_only_listed_tools_and_other_phases_gate_nothing() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "- [ ] work\n");
+        let planner = manager(&root, None);
+        let blocked = [
+            "image_gen",
+            "ralph_start",
+            "ralph_done",
+            "computer_use_linux_click",
+            "aperture_connector_tool_call",
+            "mcp",
+            MARK_DONE_TOOL_NAME,
+        ];
+        for name in blocked {
+            assert_eq!(planner.before_tool_call(&tool_call(name, None)), None);
+        }
+        planner.enter();
+        for name in blocked {
+            let gate = planner
+                .before_tool_call(&tool_call(name, None))
+                .unwrap_or_else(|| panic!("{name} ran during planning"));
+            assert!(gate.block);
+            assert!(gate.reason.contains(name), "{}", gate.reason);
+        }
+        for name in [
+            "read",
+            "ls",
+            "grep",
+            "find",
+            "web_search",
+            "aperture_connector_tool_describe",
+            SUBMIT_TOOL_NAME,
+        ] {
+            assert_eq!(
+                planner.before_tool_call(&tool_call(name, None)),
+                None,
+                "{name}"
+            );
+        }
+        approved_plan(&planner, "PLAN.md");
+        for name in blocked.iter().chain(&["bash"]) {
+            assert_eq!(planner.before_tool_call(&tool_call(name, None)), None);
+        }
+    }
+
+    #[test]
+    fn marking_a_step_done_reports_progress_without_rewriting_the_prompt() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "- [ ] first\n- [ ] second\n");
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let capture = published.clone();
+        let planner = Manager::new(
+            &root.0,
+            None,
+            Options {
+                on_change: Some(Arc::new(move |state| lock(&capture).push(state))),
+                ..Options::default()
+            },
+        )
+        .expect("manager");
+        approved_plan(&planner, "PLAN.md");
+        let executing = planner.prompt("base");
+        assert!(executing.contains("[PLANNER - EXECUTING PLAN]"));
+        assert!(executing.contains("- [ ] 1. first"));
+        assert!(executing.contains(MARK_DONE_TOOL_NAME));
+
+        let first = planner.mark_done(1);
+        assert_eq!(first.step, Some(1));
+        assert!(first.text.contains("1/2 steps complete"), "{}", first.text);
+        assert!(first.text.contains("- [ ] 2. second"));
+        assert!(lock(&published).last().expect("published").items[0].completed);
+        // The provider's cached prompt prefix survives a completed step.
+        assert_eq!(planner.prompt("base"), executing);
+        assert_eq!(
+            planner
+                .prepare_next_turn("base", &assistant("ok"))
+                .system_prompt,
+            executing
+        );
+
+        let last = planner.mark_done(2);
+        assert!(last.text.contains("plan mode has ended"), "{}", last.text);
+        assert_eq!(planner.state().phase, Phase::Idle);
+        assert!(planner.prompt("base").contains("[PLANNER - PLAN MODE OFF]"));
+        assert_eq!(
+            planner.mark_done(1).text,
+            "Error: No approved plan is executing."
+        );
+    }
+
+    #[test]
+    fn mark_done_tool_accepts_whole_numbers_and_rejects_other_steps() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "- [ ] first\n- [ ] second\n- [ ] third\n");
+        let planner = manager(&root, None);
+        let tool = planner.mark_done_tool();
+        assert_eq!(tool.name, MARK_DONE_TOOL_NAME);
+        assert_eq!(tool.parameters["required"][0], "step");
+        let call = |step: Value| {
+            (tool.execute)(
+                agent::CancellationToken::default(),
+                "call".to_owned(),
+                BTreeMap::from([("step".to_owned(), step)]),
+                Arc::new(|_| {}),
+            )
+            .expect("soft tool result")
+        };
+        let text =
+            |result: &agent::ToolResult| result.content[0].plain_text().expect("text").to_owned();
+        let idle = call(json!(1));
+        assert_eq!(text(&idle), "Error: No approved plan is executing.");
+        assert_eq!(idle.details, Some(json!({"completed": false})));
+
+        approved_plan(&planner, "PLAN.md");
+        let whole = call(json!(1));
+        assert_eq!(whole.details, Some(json!({"completed": true, "step": 1})));
+        let float = call(json!(2.0));
+        assert_eq!(float.details, Some(json!({"completed": true, "step": 2})));
+        for bad in [json!(9), json!(0), json!(1.5), json!("3")] {
+            let result = call(bad.clone());
+            assert_eq!(result.details, Some(json!({"completed": false})), "{bad}");
+            assert!(text(&result).contains("does not exist"), "{bad}");
+        }
+        let state = planner.state();
+        assert_eq!(state.phase, Phase::Executing);
+        assert_eq!(
+            state
+                .items
+                .iter()
+                .map(|item| item.completed)
+                .collect::<Vec<_>>(),
+            [true, true, false]
+        );
+    }
+
+    #[test]
+    fn plan_mode_off_notice_follows_only_an_ended_plan_mode() {
+        let root = Scratch::new();
+        let planner = manager(&root, None);
+        // A session that never planned carries nothing.
+        assert_eq!(planner.prompt("base"), "base");
+        planner.toggle();
+        assert!(planner.prompt("base").contains(PLANNING_PROMPT.trim()));
+        planner.toggle();
+        let idle = planner.prompt("base");
+        assert!(idle.contains("[PLANNER - PLAN MODE OFF]"));
+        assert!(!idle.contains("[PLANNER - PLANNING PHASE]"));
+        // The notice stays for the idle session, and planning again replaces it.
+        assert_eq!(planner.prompt("base"), idle);
+        planner.enter();
+        let planning = planner.prompt("base");
+        assert!(!planning.contains("PLAN MODE OFF"));
+        assert!(planning.contains("supersedes every earlier Planner instruction"));
+    }
+
+    #[test]
+    fn planning_prompt_teaches_the_turn_ending_rule_and_a_parsable_checklist() {
+        for phrase in [
+            "### Ending Your Turn",
+            "Calling planner_submit_plan when the plan is ready for review.",
+            "`plans/<short-name>.md`",
+            "Web search is fine.",
+        ] {
+            assert!(PLANNING_PROMPT.contains(phrase), "missing {phrase:?}");
+        }
+        // The example checklist must be one the parser reads.
+        assert_eq!(parse_checklist(PLANNING_PROMPT).len(), 2);
+    }
+
+    /// Signals when the review opens, then waits for its cancellation the
+    /// way an unattended browser tab does.
+    struct WaitingReviewer(Mutex<mpsc::Sender<()>>);
+
+    impl Reviewer for WaitingReviewer {
+        fn review(
+            &self,
+            cancellation: &agent::CancellationToken,
+            _: &ReviewRequest,
+        ) -> Result<Decision, ReviewError> {
+            let _ = lock(&self.0).send(());
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !cancellation.is_cancelled() {
+                if Instant::now() > give_up {
+                    return Err(ReviewError::Failed("never cancelled".to_owned()));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(ReviewError::Cancelled)
+        }
+    }
+
+    #[test]
+    fn leaving_planning_or_aborting_the_turn_closes_the_open_review() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "- [ ] work\n");
+        let (opened, open) = mpsc::channel();
+        let planner = manager(&root, Some(Arc::new(WaitingReviewer(Mutex::new(opened)))));
+
+        planner.enter();
+        let submitting = planner.clone();
+        let review = thread::spawn(move || {
+            submitting.submit(&agent::CancellationToken::default(), "PLAN.md")
+        });
+        open.recv_timeout(Duration::from_secs(5))
+            .expect("review open");
+        planner.toggle();
+        let result = review.join().expect("submit thread").expect("submit");
+        assert!(!result.approved);
+        assert!(result.text.contains("Planning ended"), "{}", result.text);
+        assert_eq!(planner.state().phase, Phase::Idle);
+
+        // Aborting the turn closes it too, and planning continues.
+        planner.enter();
+        let turn = agent::CancellationToken::default();
+        let aborted = turn.clone();
+        let submitting = planner.clone();
+        let review = thread::spawn(move || submitting.submit(&aborted, "PLAN.md"));
+        open.recv_timeout(Duration::from_secs(5))
+            .expect("review open");
+        turn.cancel();
+        let result = review.join().expect("submit thread").expect("submit");
+        assert!(
+            result.text.contains("Plan review was cancelled"),
+            "{}",
+            result.text
+        );
+        assert_eq!(planner.state().phase, Phase::Planning);
+    }
+
+    /// Rewrites the plan file while the review is open, then approves.
+    struct EditingReviewer(PathBuf, &'static str);
+
+    impl Reviewer for EditingReviewer {
+        fn review(
+            &self,
+            _: &agent::CancellationToken,
+            _: &ReviewRequest,
+        ) -> Result<Decision, ReviewError> {
+            fs::write(&self.0, self.1).expect("edit plan during review");
+            Ok(Decision {
+                approved: true,
+                feedback: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_approval_does_not_cover_edits_made_during_the_review() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "# Plan\n- [ ] safe step\n");
+        let path = root.0.join("PLAN.md");
+        let planner = manager(
+            &root,
+            Some(Arc::new(EditingReviewer(
+                path.clone(),
+                "# Plan\n- [ ] safe step\n- [ ] drop the database\n",
+            ))),
+        );
+        planner.enter();
+        let result = planner
+            .submit(&agent::CancellationToken::default(), "PLAN.md")
+            .expect("submit");
+        assert!(!result.approved);
+        assert!(
+            result.text.contains("changed while it was under review"),
+            "{}",
+            result.text
+        );
+        assert_eq!(planner.state().phase, Phase::Planning);
+
+        // Line endings alone are not an edit.
+        fs::write(&path, "# Plan\n- [ ] safe step\n").expect("restore plan");
+        planner.set_reviewer(Some(Arc::new(EditingReviewer(
+            path,
+            "# Plan\r\n- [ ] safe step\r\n",
+        ))));
+        let result = planner
+            .submit(&agent::CancellationToken::default(), "PLAN.md")
+            .expect("submit");
+        assert!(result.approved, "{}", result.text);
+    }
+
+    #[test]
+    fn the_change_view_compares_one_plan_file_with_itself_within_a_planning_cycle() {
+        let root = Scratch::new();
+        root.write("a.md", "# A\n- [ ] one\n");
+        root.write("b.md", "# B\n- [ ] two\n");
+        let deny = Decision {
+            approved: false,
+            feedback: "again".to_owned(),
+        };
+        let approve = Decision {
+            approved: true,
+            feedback: String::new(),
+        };
+        let reviewer = Arc::new(VersionedReviewerStub {
+            decisions: Mutex::new(vec![
+                deny.clone(),
+                deny.clone(),
+                deny,
+                approve.clone(),
+                approve,
+            ]),
+            previous: Mutex::new(Vec::new()),
+        });
+        let planner = manager(&root, Some(reviewer.clone()));
+        planner.enter();
+        let submit = |path: &str| {
+            planner
+                .submit(&agent::CancellationToken::default(), path)
+                .expect("submit")
+        };
+        submit("a.md");
+        submit("b.md");
+        submit("./a.md");
+        assert!(submit("a.md").approved);
+        planner.exit();
+        planner.enter();
+        submit("a.md");
+        assert_eq!(
+            lock(&reviewer.previous).as_slice(),
+            &[
+                String::new(),
+                String::new(),
+                "# A\n- [ ] one\n".to_owned(),
+                "# A\n- [ ] one\n".to_owned(),
+                String::new(),
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_trims_its_path_names_a_missing_plan_and_explains_a_denial() {
+        let root = Scratch::new();
+        root.write("PLAN.md", "- [ ] work\n");
+        let planner = manager(
+            &root,
+            Some(Arc::new(ReviewerStub {
+                decision: Decision {
+                    approved: false,
+                    feedback: "add tests".to_owned(),
+                },
+                error: None,
+            })),
+        );
+        planner.enter();
+        let missing = planner
+            .submit(&agent::CancellationToken::default(), "missing.md")
+            .expect("missing");
+        assert!(
+            missing.text.contains("missing.md does not exist"),
+            "{}",
+            missing.text
+        );
+        let empty = planner
+            .submit(&agent::CancellationToken::default(), "  ")
+            .expect("empty path");
+        assert!(empty.text.contains("requires a filePath"), "{}", empty.text);
+        let denied = planner
+            .submit(&agent::CancellationToken::default(), " PLAN.md \n")
+            .expect("denied");
+        assert!(denied.text.starts_with("YOUR PLAN WAS NOT APPROVED."));
+        assert!(denied.text.contains("Your plan is saved at: PLAN.md\n"));
+        assert!(
+            denied
+                .text
+                .contains("Do not resubmit the same plan unchanged.")
+        );
+        assert!(denied.text.ends_with("add tests"));
+    }
+
+    #[test]
+    fn checklist_progress_survives_edits_that_keep_the_steps() {
+        let root = Scratch::new();
+        let approved = "# Plan\n- [ ] set up database\n- [ ] migrate\n";
+        root.write(
+            "PLAN.md",
+            "# Plan\r\nSome added context.\r\n- [ ] set up database\r\n- [x] migrate\r\n",
+        );
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let capture = warnings.clone();
+        let planner = Manager::new(
+            &root.0,
+            None,
+            Options {
+                initial: Some(State {
+                    phase: Phase::Executing,
+                    plan_path: "PLAN.md".to_owned(),
+                    plan_hash: hash_plan(approved.as_bytes()),
+                    items: vec![
+                        ChecklistItem {
+                            step: 1,
+                            text: "set up database".to_owned(),
+                            completed: true,
+                        },
+                        ChecklistItem {
+                            step: 2,
+                            text: "migrate".to_owned(),
+                            completed: false,
+                        },
+                    ],
+                }),
+                on_change: None,
+                warn: Some(Arc::new(move |message| lock(&capture).push(message))),
+            },
+        )
+        .expect("manager");
+        let state = planner.state();
+        assert!(state.items.iter().all(|item| item.completed), "{state:?}");
+        assert!(lock(&warnings).is_empty(), "{:?}", lock(&warnings));
+    }
+
+    #[test]
+    fn change_view_aligns_lines_instead_of_comparing_positions() {
+        let rows = |html: &str, class: &str| html.matches(&format!("diff-row {class}")).count();
+        let inserted = render_line_diff("a\nb\nc", "x\na\nb\nc");
+        assert_eq!(rows(&inserted, "add"), 1, "{inserted}");
+        assert_eq!(rows(&inserted, "remove"), 0, "{inserted}");
+        assert!(inserted.contains("<span>+1</span>x"));
+
+        let replaced = render_line_diff("a\nb\nc", "a\nB\nc\nd");
+        assert!(replaced.contains("<span>-2</span>b"), "{replaced}");
+        assert!(replaced.contains("<span>+2</span>B"), "{replaced}");
+        assert!(replaced.contains("<span>+4</span>d"), "{replaced}");
+        assert_eq!(rows(&replaced, "remove"), 1);
+        assert_eq!(rows(&replaced, "add"), 2);
+
+        let same = render_line_diff("a\r\nb", "a\nb");
+        assert!(same.contains("No line changes."));
+        assert_eq!(rows(&same, "add") + rows(&same, "remove"), 0);
+    }
+
+    /// Serves a request from memory and keeps the response.
+    struct MemoryStream {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for MemoryStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for MemoryStream {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn decisions_marked_cross_origin_by_the_browser_are_refused() {
+        let address: SocketAddr = "127.0.0.1:4321".parse().expect("address");
+        let post = |extra: &str| {
+            let body = "action=approve&token=secret";
+            let request = format!(
+                "POST /api/decision HTTP/1.1\r\nHost: {address}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = MemoryStream {
+                input: io::Cursor::new(request.into_bytes()),
+                output: Vec::new(),
+            };
+            let decision = serve_review_connection(
+                &mut stream,
+                &review_session(address),
+                &agent::CancellationToken::default(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("serve");
+            (
+                decision,
+                String::from_utf8(stream.output).expect("response"),
+            )
+        };
+        for refused in [
+            "Origin: http://evil.test\r\n",
+            "Origin: null\r\n",
+            "Origin: http://127.0.0.1:9999\r\n",
+            "Origin: http://127.0.0.1:4321\r\nSec-Fetch-Site: cross-site\r\n",
+            "Sec-Fetch-Site: same-site\r\n",
+        ] {
+            let (decision, response) = post(refused);
+            assert_eq!(decision, None, "{refused:?}");
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{refused:?}: {response}"
+            );
+        }
+        for accepted in [
+            "",
+            "Origin: http://127.0.0.1:4321\r\n",
+            "Origin: http://evil.test\r\nSec-Fetch-Site: same-origin\r\n",
+        ] {
+            let (decision, response) = post(accepted);
+            assert!(
+                decision.is_some_and(|decision| decision.approved),
+                "{accepted:?}: {response}"
+            );
+        }
     }
 
     fn fake_fetcher(response: UrlTextResponse) -> Arc<dyn UrlTextFetcher> {

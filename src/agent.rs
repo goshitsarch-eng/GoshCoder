@@ -203,6 +203,33 @@ pub enum CacheRetention {
     Long,
 }
 
+/// The environment variables that choose long retention when a request does
+/// not name one. `PI_CACHE_RETENTION` is pi's; `GOSHCODER_CACHE_RETENTION` is
+/// GoshCoder's alias for it and is read first.
+pub const CACHE_RETENTION_ENVIRONMENT: [&str; 2] =
+    ["GOSHCODER_CACHE_RETENTION", "PI_CACHE_RETENTION"];
+
+/// pi's `resolveCacheRetention`, shared by every protocol: an explicit choice
+/// wins, otherwise `long` from the environment (`lookup` sees the provider's
+/// resolved environment before the process one), otherwise `short`. As in pi,
+/// only `long` is read from the environment; `none` is a per-request choice.
+pub fn resolve_cache_retention(
+    explicit: Option<CacheRetention>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> CacheRetention {
+    if let Some(explicit) = explicit {
+        return explicit;
+    }
+    let long = CACHE_RETENTION_ENVIRONMENT
+        .iter()
+        .any(|name| lookup(name).is_some_and(|value| value.trim().eq_ignore_ascii_case("long")));
+    if long {
+        CacheRetention::Long
+    } else {
+        CacheRetention::Short
+    }
+}
+
 /// Per-request provider inputs that are not encoded in the transcript.
 #[derive(Clone)]
 pub struct RequestOptions {
@@ -218,7 +245,9 @@ pub struct RequestOptions {
     /// Protocol adapters validate or ignore values that their wire format does
     /// not support.
     pub tool_choice: Option<Value>,
-    pub cache_retention: CacheRetention,
+    /// `None` leaves the choice to [`resolve_cache_retention`], which every
+    /// protocol adapter applies with its provider environment.
+    pub cache_retention: Option<CacheRetention>,
     pub session_id: String,
     /// Streaming responders call this for each normalized provider event.
     /// Responders that only return a completed message can leave it unused.
@@ -307,6 +336,9 @@ pub struct AgentOptions {
     pub follow_up_mode: QueueMode,
     pub tool_execution: ToolExecutionMode,
     pub session_id: String,
+    /// Prompt-cache retention for every request this agent makes; `None`
+    /// defers to the environment (see [`resolve_cache_retention`]).
+    pub cache_retention: Option<CacheRetention>,
 }
 
 impl Default for AgentOptions {
@@ -318,6 +350,7 @@ impl Default for AgentOptions {
             follow_up_mode: QueueMode::OneAtATime,
             tool_execution: ToolExecutionMode::Parallel,
             session_id: String::new(),
+            cache_retention: None,
         }
     }
 }
@@ -353,6 +386,8 @@ pub enum EventKind {
     ThinkingLevelChange,
     ContextCompacted,
     TranscriptReset,
+    /// [`Agent::omit_last_assistant`] took `message` out of the context.
+    ContextOmitted,
 }
 
 /// Metadata carried with a durable transcript compaction event.
@@ -490,6 +525,7 @@ struct AgentInner {
     /// is attached to, so a switch moves prompt-cache keys and session
     /// headers along with it.
     session_id: SessionId,
+    cache_retention: Option<CacheRetention>,
 }
 
 /// A shared, updatable session id. Listeners that outlive a session switch
@@ -637,6 +673,7 @@ impl Agent {
                 follow_up_mode: options.follow_up_mode,
                 tool_execution: options.tool_execution,
                 session_id: SessionId::new(options.session_id),
+                cache_retention: options.cache_retention,
             }),
         }
     }
@@ -722,6 +759,26 @@ impl Agent {
         let mut state = lock(&self.inner.state);
         state.messages = messages;
         state.compactions = compactions;
+    }
+
+    /// Takes a trailing assistant message out of the context, for a retry or
+    /// a compact-and-retry that abandons it, and reports it so a session
+    /// recorder can persist the omission (pi's `_omitRecoveryAttempt`, which
+    /// writes a `context_edit`). Returns whether a message was removed.
+    pub fn omit_last_assistant(&self) -> bool {
+        let removed = {
+            let mut state = lock(&self.inner.state);
+            if state.run_active
+                || !matches!(state.messages.last(), Some(llm::Message::Assistant(_)))
+            {
+                return false;
+            }
+            state.messages.pop()
+        };
+        let mut event = Event::kind(EventKind::ContextOmitted);
+        event.message = removed;
+        self.emit(&event);
+        true
     }
 
     /// Returns the responder backing this agent.
@@ -1228,7 +1285,7 @@ impl Agent {
                     temperature: None,
                     max_tokens: None,
                     tool_choice: None,
-                    cache_retention: CacheRetention::Short,
+                    cache_retention: self.inner.cache_retention,
                     session_id: self.inner.session_id.get(),
                     assistant_event_listener: Some(assistant_event_listener),
                 },
@@ -2690,5 +2747,68 @@ mod tests {
         assert!(!queue.has_queued_messages());
         queue.follow_up(user("ignored after drop"));
         assert!(!queue.has_queued_messages());
+    }
+
+    #[test]
+    fn cache_retention_resolves_like_pi_with_a_goshcoder_alias() {
+        let lookup = |values: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                values
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        assert_eq!(
+            resolve_cache_retention(None, lookup(&[])),
+            CacheRetention::Short
+        );
+        assert_eq!(
+            resolve_cache_retention(None, lookup(&[("PI_CACHE_RETENTION", "long")])),
+            CacheRetention::Long
+        );
+        assert_eq!(
+            resolve_cache_retention(None, lookup(&[("GOSHCODER_CACHE_RETENTION", "long")])),
+            CacheRetention::Long
+        );
+        // Only `long` is read from the environment, as in pi.
+        assert_eq!(
+            resolve_cache_retention(None, lookup(&[("PI_CACHE_RETENTION", "none")])),
+            CacheRetention::Short
+        );
+        assert_eq!(
+            resolve_cache_retention(
+                Some(CacheRetention::None),
+                lookup(&[("PI_CACHE_RETENTION", "long")])
+            ),
+            CacheRetention::None
+        );
+    }
+
+    #[test]
+    fn agent_requests_carry_its_cache_retention() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let agent = Agent::new(AgentOptions {
+            responder: Some(Arc::new(move |model, _, options| {
+                record.lock().expect("seen").push(options.cache_retention);
+                Ok(llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::text("ok")],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    stop_reason: "stop".to_owned(),
+                    timestamp: 2,
+                    ..llm::AssistantMessage::default()
+                })
+            })),
+            cache_retention: Some(CacheRetention::None),
+            ..AgentOptions::default()
+        });
+        agent.prompt("hi").expect("prompt");
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![Some(CacheRetention::None)]
+        );
     }
 }

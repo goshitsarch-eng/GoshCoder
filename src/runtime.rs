@@ -50,7 +50,9 @@ pub struct SessionConfig {
     pub enable_ralph: bool,
     pub enable_planner: bool,
     pub load_planner: bool,
-    pub claude_tui: bool,
+    /// Whether `-ralph` was given explicitly. `-tools=false` otherwise turns
+    /// Ralph off too: its tools write loop state into the workspace.
+    pub ralph_from_flag: bool,
     pub fullscreen: bool,
     pub quiet: bool,
     pub session_ref: Option<String>,
@@ -84,7 +86,7 @@ impl Default for SessionConfig {
             enable_ralph: false,
             enable_planner: false,
             load_planner: false,
-            claude_tui: true,
+            ralph_from_flag: false,
             fullscreen: false,
             quiet: false,
             session_ref: None,
@@ -122,7 +124,9 @@ pub struct PreparedSession {
     pub planner: Option<planner_runtime::PlannerRuntime>,
     pub runtime: SessionRuntime,
     pub workspace: Option<Workspace>,
-    pub resource_paths: ResourcePaths,
+    /// Behind a lock because `/trust` changes whether the workspace's own
+    /// instructions load; [`PreparedSession::resource_paths`] hands out a copy.
+    resource_paths: Mutex<ResourcePaths>,
     resources: Mutex<ResourceSet>,
     explicit_system_prompt: Mutex<String>,
     pub config: SessionConfig,
@@ -143,6 +147,40 @@ pub struct PreparedSession {
 }
 
 impl PreparedSession {
+    /// Runs `change`, which opens another session or branch (`/resume`,
+    /// `/fork`, `/import`, `/clone`), with the side threads detached, then
+    /// gives them the threads that session saved. pi-btw ties side threads to
+    /// the session lifetime (session-lifetime.ts), so an answer still in
+    /// flight never lands in the session switched to. A failed change keeps
+    /// the current threads.
+    pub fn change_session_with_btw<T, E>(
+        &self,
+        change: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.btw.detach();
+        let result = change();
+        if result.is_ok() {
+            self.btw
+                .replace_threads(restored_btw_threads(&self.runtime));
+        }
+        result
+    }
+
+    /// Runs `reset`, which starts the conversation over (`/new`, `/clear`),
+    /// and then discards the side threads as pi-btw does, recording that so
+    /// reopening the session does not bring them back.
+    pub fn start_over_with_btw<T, E>(
+        &self,
+        reset: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.btw.detach();
+        let result = reset();
+        if result.is_ok() {
+            self.btw.discard_threads();
+        }
+        result
+    }
+
     /// What Grok Imagine needs from this session: credentials, the session
     /// file its images are saved beside, and the workspace that confines
     /// the tool's source images.
@@ -153,19 +191,20 @@ impl PreparedSession {
             recorder: self.runtime.custom_recorder(),
             cwd: self.cwd.clone(),
             workspace: self.workspace.clone(),
-            fallback_dir: grok_imagine::fallback_image_dir(),
+            fallback_dir: grok_imagine::fallback_image_dir(&self.imagine_agent_dir()),
         })
     }
 
     pub fn imagine_config_path(&self) -> PathBuf {
-        grok_imagine::config_path(
-            &self
-                .catalog
-                .dynamic_paths()
-                .agent_dir
-                .clone()
-                .unwrap_or_else(config::agent_dir),
-        )
+        grok_imagine::config_path(&self.imagine_agent_dir())
+    }
+
+    fn imagine_agent_dir(&self) -> PathBuf {
+        self.catalog
+            .dynamic_paths()
+            .agent_dir
+            .clone()
+            .unwrap_or_else(config::agent_dir)
     }
 
     /// Whether `image_gen` is in the live tool set.
@@ -181,12 +220,20 @@ impl PreparedSession {
     /// Offers `image_gen` exactly when coding tools are on, the persisted
     /// switch is on, and a Grok CLI credential exists; upstream re-applies
     /// its switch on session start and model selection, GoshCoder at start,
-    /// after a login and after `/grok-cli-imagine:tool`.
+    /// after a login and after `/grok-cli-imagine:tool`. Returns whether the
+    /// session offers it. With a Planner attached that is the Planner's own
+    /// tool set: planning hides `image_gen` from the model, and a switch
+    /// turned off meanwhile must still take it out of the set planning hands
+    /// back.
     pub fn sync_image_tool(&self) -> bool {
         let wanted = self.config.enable_tools
             && grok_imagine::load_config(&self.imagine_config_path()).enabled
             && grok_cli::credential_present(&self.catalog);
-        let active = self.image_tool_active();
+        let offered = || match self.planner.as_ref() {
+            Some(planner) => planner.has_normal_tool(grok_imagine::TOOL_NAME),
+            None => self.image_tool_active(),
+        };
+        let active = offered();
         if wanted && !active {
             self.register_tools(vec![grok_imagine::tool(self.imagine_context())]);
         } else if !wanted && active {
@@ -199,7 +246,7 @@ impl PreparedSession {
                 }
             }
         }
-        self.image_tool_active()
+        offered()
     }
 
     /// The session id this session's provider requests carry, which keys the
@@ -229,18 +276,19 @@ impl PreparedSession {
     /// extension state.
     pub fn reload_templates(&self) -> Result<ResourceSet> {
         let mut resources = lock_resources(&self.resources);
-        let updated = resources::reload_templates(&resources, &self.resource_paths)
+        let updated = resources::reload_templates(&resources, &self.resource_paths())
             .map_err(|error| RuntimeError::Resource(error.to_string()))?;
         *resources = updated.clone();
         Ok(updated)
     }
 
     /// Synchronizes the active extension layers before a new model request.
+    /// A Ralph store that cannot be read is reported as a notice and the
+    /// request goes ahead on the base prompt: it must not refuse every
+    /// prompt of the session.
     pub fn sync_extensions(&self) -> Result<()> {
         if let Some(ralph) = self.ralph.as_ref() {
-            ralph.sync_agent().map_err(|error| {
-                RuntimeError::Session(format!("synchronize Ralph loop: {error}"))
-            })?;
+            ralph.sync_agent_reporting();
         } else if let Some(planner) = self.planner.as_ref() {
             planner.sync_agent();
         }
@@ -267,7 +315,8 @@ impl PreparedSession {
     /// Re-discovers local context, prompts, and skills, then rebuilds the
     /// active system prompt without changing the current session or tools.
     pub fn reload_resources(&self) -> Result<ResourceSet> {
-        let updated = resources::discover(&self.resource_paths)
+        let paths = self.resource_paths();
+        let updated = resources::discover(&paths)
             .map_err(|error| RuntimeError::Resource(error.to_string()))?;
         let explicit = lock_value(&self.explicit_system_prompt).clone();
         let tool_names = self
@@ -278,14 +327,29 @@ impl PreparedSession {
             .into_iter()
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        let system_prompt = updated.build_system_prompt(
-            &explicit,
-            &self.resource_paths.workspace,
-            tool_names.iter(),
-        );
+        let system_prompt =
+            updated.build_system_prompt(&explicit, &paths.workspace, tool_names.iter());
         self.apply_resource_system_prompt(system_prompt)?;
         *lock_resources(&self.resources) = updated.clone();
         Ok(updated)
+    }
+
+    /// The resource roots, with the workspace's current trust.
+    pub fn resource_paths(&self) -> ResourcePaths {
+        lock_value(&self.resource_paths).clone()
+    }
+
+    /// Records whether this workspace's own instructions may load (`/trust`),
+    /// for this session and every later one, and reloads them.
+    pub fn set_project_trust(&self, trusted: bool) -> Result<ResourceSet> {
+        let root = {
+            let mut paths = lock_value(&self.resource_paths);
+            paths.trust_project = trusted;
+            paths.project_root()
+        };
+        config::set_project_trusted(&root, trusted)
+            .map_err(|error| RuntimeError::Resource(format!("record project trust: {error}")))?;
+        self.reload_resources()
     }
 
     /// Applies a complete resource-derived prompt while keeping active Ralph
@@ -295,9 +359,7 @@ impl PreparedSession {
             planner.set_base_system_prompt(prompt.clone());
         }
         if let Some(ralph) = self.ralph.as_ref() {
-            ralph.set_base_system_prompt(prompt).map_err(|error| {
-                RuntimeError::Session(format!("synchronize Ralph loop: {error}"))
-            })?;
+            ralph.set_base_system_prompt(prompt);
         } else if self.planner.is_none() {
             self.runtime.agent().set_system_prompt(prompt);
         }
@@ -400,6 +462,9 @@ pub fn parse_chat(arguments: &[String]) -> Result<Invocation> {
         ..SessionConfig::default()
     };
     let positionals = parse_session_flags(arguments, &mut config)?;
+    if !config.enable_tools && !config.ralph_from_flag {
+        config.enable_ralph = false;
+    }
     validate_session_config(&config)?;
     if !positionals.is_empty() {
         return Err(RuntimeError::Usage(format!(
@@ -510,9 +575,12 @@ pub fn optional_default_chat_model_reference(
     environment_model: Option<&str>,
     remembered_model: &str,
 ) -> Result<Option<String>> {
+    // Validated like the remembered model: a stale value in a shell profile
+    // must not stop chat from opening. The session reports the skipped value
+    // (see `ignored_environment_model`).
     if let Some(model) = environment_model
         .map(str::trim)
-        .filter(|model| !model.is_empty())
+        .filter(|model| !model.is_empty() && catalog.resolve_model(model).is_ok())
     {
         return Ok(Some(model.to_owned()));
     }
@@ -535,32 +603,35 @@ pub fn optional_default_chat_model_reference(
 /// Mistral and a router for Fireworks. A test checks every entry against the
 /// catalog so a regeneration cannot leave a stale id behind.
 pub const CURATED_MODELS: &[(&str, &str)] = &[
-    ("openai-codex", "gpt-5.6-sol"),
-    ("anthropic", "claude-sonnet-5"),
+    // pi's `defaultModelPerProvider` (coding-agent/src/core/model-resolver.ts)
+    // as of pi 1.8.0, for every provider both carry; grok-cli and meta-muse are
+    // GoshCoder's own, and github-copilot is unchanged because it is unwanted.
+    ("openai-codex", "gpt-6.2-sol"),
+    ("anthropic", "claude-opus-5-5"),
     ("kimi-coding", "kimi-for-coding"),
-    ("openai", "gpt-5.6-terra"),
-    ("azure-openai-responses", "gpt-5.6-terra"),
+    ("openai", "gpt-6.2-sol"),
+    ("azure-openai-responses", "gpt-6.2-sol"),
     ("deepseek", "deepseek-v4-pro"),
     ("grok-cli", "grok-composer-2.5-fast"),
-    ("xai", "grok-build-0.1"),
-    ("meta", "muse-spark-1.2"),
+    ("xai", "grok-4.7"),
+    ("meta", "muse-spark-1.3"),
     ("meta-muse", "muse-spark-1.3"),
-    ("google", "gemini-3.6-flash"),
-    ("google-vertex", "gemini-3.6-flash"),
-    ("zai", "glm-5.2"),
-    ("zai-coding-cn", "glm-5.2"),
-    ("moonshotai", "kimi-k3"),
-    ("moonshotai-cn", "kimi-k3"),
+    ("google", "gemini-4-argon"),
+    ("google-vertex", "gemini-4-argon"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
     ("minimax", "MiniMax-M3"),
     ("minimax-cn", "MiniMax-M3"),
-    ("mistral", "devstral-medium-latest"),
-    ("xiaomi", "mimo-v2.5-pro"),
+    ("mistral", "mistral-medium-latest"),
+    ("xiaomi", "mimo-v2.6-pro"),
     ("github-copilot", "claude-sonnet-5"),
-    ("opencode", "claude-sonnet-5"),
-    ("opencode-go", "kimi-k3"),
-    ("amazon-bedrock", "anthropic.claude-sonnet-5"),
-    ("cloudflare-ai-gateway", "claude-sonnet-5"),
-    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
 ];
 
 /// The curated model for the first configured provider that has one.
@@ -631,6 +702,66 @@ pub fn process_default_chat_model_reference(catalog: &Catalog) -> Result<String>
     )
 }
 
+/// What a session says at startup about the workspace's own instructions:
+/// the ones an untrusted workspace was refused, and a workspace `SYSTEM.md`
+/// that replaced the whole system prompt (which `/resources` alone would
+/// otherwise be the only place to learn).
+pub fn project_resource_notices(
+    paths: &ResourcePaths,
+    resources: &ResourceSet,
+) -> Vec<(&'static str, String)> {
+    let mut notices = Vec::new();
+    let relative = |path: &Path| {
+        path.strip_prefix(&paths.workspace).map_or_else(
+            |_| path.display().to_string(),
+            |path| path.display().to_string(),
+        )
+    };
+    if !resources.untrusted.is_empty() {
+        let listed = resources
+            .untrusted
+            .iter()
+            .map(|path| format!("  {}", relative(path)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        notices.push((
+            "Project",
+            format!(
+                "This workspace has its own instructions, which are not loaded until you trust it:\n{listed}\nCheck them, then /trust to load them (remembered for {}).",
+                paths.project_root().display()
+            ),
+        ));
+    }
+    if let Some(source) = resources
+        .custom_system_source
+        .as_deref()
+        .filter(|source| source.starts_with(&paths.workspace))
+    {
+        notices.push((
+            "Project",
+            format!(
+                "{} replaces GoshCoder's whole system prompt in this workspace.",
+                relative(source)
+            ),
+        ));
+    }
+    notices
+}
+
+/// The `GOSHCODER_MODEL` value a session skipped because it does not name an
+/// available model, when `-m` did not override it anyway.
+pub fn ignored_environment_model(
+    catalog: &Catalog,
+    config: &SessionConfig,
+    environment_model: Option<&str>,
+) -> Option<String> {
+    let model = environment_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())?;
+    (config.model_ref.trim().is_empty() && catalog.resolve_model(model).is_err())
+        .then(|| model.to_owned())
+}
+
 /// Returns independently owned catalog model records for session restoration.
 pub fn available_models(catalog: &Catalog) -> Vec<llm::Model> {
     catalog
@@ -694,7 +825,12 @@ pub fn session_options(
         tool_execution: agent::ToolExecutionMode::Parallel,
         on_notice: config.live_notices.then(|| {
             Arc::new(|notice: crate::session::SessionNotice| {
-                eprintln!("{}: {}", notice.kind, notice.text);
+                // "retry 1 of 3 in 2s: …" already says what it is.
+                if notice.text.starts_with(&notice.kind) {
+                    eprintln!("{}", notice.text);
+                } else {
+                    eprintln!("{}: {}", notice.kind, notice.text);
+                }
             }) as crate::session::SessionNoticeCallback
         }),
     })
@@ -710,8 +846,9 @@ pub fn prepare_session(
     extra_tools: Vec<agent::Tool>,
 ) -> Result<PreparedSession> {
     let cwd = absolute_workdir(&config.workdir)?;
-    let resource_paths = ResourcePaths::new(&cwd, config::agent_dir())
+    let mut resource_paths = ResourcePaths::new(&cwd, config::agent_dir())
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
+    resource_paths.trust_project = config::is_project_trusted(&resource_paths.project_root());
     let resources = resources::discover(&resource_paths)
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
 
@@ -727,6 +864,19 @@ pub fn prepare_session(
         .map(Workspace::all)
         .unwrap_or_default();
     let mut startup_notices = Vec::new();
+    startup_notices.extend(project_resource_notices(&resource_paths, &resources));
+    if let Some(model) = ignored_environment_model(
+        catalog,
+        &config,
+        env::var("GOSHCODER_MODEL").ok().as_deref(),
+    ) {
+        startup_notices.push((
+            "Model",
+            format!(
+                "GOSHCODER_MODEL={model} is not an available model (unknown, or its provider has no credentials); using the default instead."
+            ),
+        ));
+    }
     let mut desktop = None;
     if config.enable_tools {
         tools.push(native_web_search_tool(catalog)?);
@@ -759,7 +909,7 @@ pub fn prepare_session(
     );
     let ralph_store = config
         .enable_ralph
-        .then(|| ralph::Store::for_workspace(&cwd, format!("cli-{}", std::process::id())));
+        .then(|| ralph::Store::for_session(&cwd, runtime.agent().session_id_source()));
     if let Some(store) = ralph_store.as_ref() {
         let queue: ralph::SharedQueue = Arc::new(runtime.agent().weak_follow_up_queue());
         let mut runtime_tools = runtime.agent().state().tools;
@@ -824,7 +974,7 @@ pub fn prepare_session(
         planner,
         runtime,
         workspace,
-        resource_paths,
+        resource_paths: Mutex::new(resource_paths),
         resources: Mutex::new(resources),
         explicit_system_prompt: Mutex::new(config.system_prompt.clone()),
         config,
@@ -836,7 +986,7 @@ pub fn prepare_session(
     };
     prepared.aperture_session_start();
     prepared.omni_session_start();
-    prepared.meta_muse_session_start();
+    prepared.refresh_meta_muse_models();
     prepared.sync_image_tool();
     Ok(prepared)
 }
@@ -916,15 +1066,20 @@ impl PreparedSession {
         thread::Builder::new()
             .name("omni-session-start".to_owned())
             .spawn(move || {
-                if let Err(error) = omni_cli::probe_health(&configuration, &api_key) {
-                    notices.push(
-                        "omni",
-                        format!(
-                            "OmniRoute unreachable at {}: {error}. Run /omni sync after reconnecting.",
-                            configuration.server_url
-                        ),
-                    );
-                }
+                // A refused key is an auth problem at a reachable gateway,
+                // not an outage (upstream c891f90).
+                let notice = match omni_cli::probe_health(&configuration, &api_key) {
+                    Ok(omniroute::Access::Granted) => return,
+                    Ok(omniroute::Access::Rejected(status)) => format!(
+                        "OmniRoute at {} rejected the API key (HTTP {status}). Run /omni setup or set OMNIROUTE_API_KEY.",
+                        configuration.server_url
+                    ),
+                    Err(error) => format!(
+                        "OmniRoute unreachable at {}: {error}. Run /omni sync after reconnecting.",
+                        configuration.server_url
+                    ),
+                };
+                notices.push("omni", notice);
             })
             .ok();
     }
@@ -934,7 +1089,11 @@ impl PreparedSession {
     /// cached or bundled list serves the picker meanwhile, and a failure
     /// (offline, an expired subscription) leaves it in place silently: the
     /// request path reports a credential problem when it matters.
-    fn meta_muse_session_start(&self) {
+    /// Revalidates Meta's live Muse Spark model list in the background when a
+    /// `meta-muse` login is stored. Runs at session start and again after an
+    /// in-chat `/login meta-muse`, so the new list is in `/model` at once
+    /// instead of at the next start.
+    pub fn refresh_meta_muse_models(&self) {
         let catalog = self.catalog.clone();
         let stored_login = catalog
             .credentials()
@@ -961,7 +1120,7 @@ impl PreparedSession {
             return;
         };
         let notices = self.runtime.notice_sender();
-        let configuration = match aperture::load_config(&config_path) {
+        let mut configuration = match aperture::load_config(&config_path) {
             Ok(configuration) => configuration,
             Err(aperture::ApertureError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -973,6 +1132,13 @@ impl PreparedSession {
                 return;
             }
         };
+        // The same override the catalog applies, so the refresh revalidates
+        // the gateway the picker is reading.
+        configuration.apply_base_url_override(
+            self.catalog
+                .environment_value(aperture::BASE_URL_ENV)
+                .as_deref(),
+        );
         let resolved = configuration.resolve();
         if resolved.onboarding_enabled && !resolved.onboarding_done {
             notices.push(
@@ -1099,9 +1265,9 @@ fn aperture_session_refresh(
 ///
 /// The package targets Linux desktops only (its npm manifest declares
 /// `os: linux`); elsewhere nothing registers, like the extension never
-/// installing. The server is spawned lazily on the first call. State lives
-/// under the catalog's agent directory, so a session built on a catalog with
-/// no such directory (tests, embedders) never touches the user's `mcp.json`.
+/// installing. The server is spawned lazily on the first call. A catalog
+/// with no agent directory (tests, embedders) registers nothing, so such
+/// sessions never reach a desktop server installed on the host.
 fn desktop_mcp_tool(
     catalog: &Catalog,
     quiet: bool,
@@ -1118,64 +1284,48 @@ fn desktop_mcp_tool(
         // sees, so its absence stays quiet; the README covers installing it.
         return None;
     };
-    // Keep the pi-mcp-adapter-compatible mcp.json entry registered, exactly
-    // as the extension does, so other MCP hosts sharing the agent directory
-    // can spawn the server too. A malformed existing file is reported, never
-    // overwritten.
+    // Upstream stopped registering the server in mcp.json when its pi
+    // integration became native (0.5.0) and only points at a leftover entry.
+    // Nothing in GoshCoder reads that file, so the entry earlier releases
+    // wrote is reported, never rewritten (handbook F-49).
     let mcp_config = agent_dir.join("mcp.json");
-    match computeruse::ensure_server_entry(&mcp_config, &binary) {
-        Ok(computeruse::EnsureResult::Updated) if !quiet => notices.push((
-            computeruse::PACKAGE_NAME,
-            format!("MCP server configured at {}", mcp_config.display()),
-        )),
-        Ok(_) => {}
-        Err(error) => notices.push((
+    if !quiet && computeruse::has_legacy_registration(&mcp_config) {
+        notices.push((
             computeruse::PACKAGE_NAME,
             format!(
-                "failed to configure MCP server at {}: {error}",
+                "GoshCoder no longer uses the {} entry in {}; remove it if no other MCP host needs it.",
+                computeruse::SERVER_NAME,
                 mcp_config.display()
             ),
-        )),
+        ));
     }
     let session = computeruse::McpSession::new(binary);
     Some((computeruse::agent_tool(session.clone()), session))
 }
 
 /// Joins the side-thread runtime to the session log. Threads are restored from
-/// the latest `goshcoder.btw` entry on the current path, and every durable
-/// change is recorded back while the session is writable; a no-session or
-/// read-only session keeps them in memory only.
+/// the `goshcoder.btw` entries on the current path, and every durable change
+/// is recorded back while the session is writable; a no-session or read-only
+/// session keeps them in memory only.
 fn btw_options(runtime: &SessionRuntime) -> btw_runtime::Options {
     let notices = runtime.notice_sender();
-    let restored = runtime
-        .restored()
-        .custom
-        .get(btw_runtime::CUSTOM_TYPE)
-        .map_or_else(Vec::new, |payload| {
-            btw_runtime::decode_threads(payload).unwrap_or_else(|error| {
-                notices.push(
-                    "BTW",
-                    format!("ignoring unreadable saved side threads: {error}"),
-                );
-                Vec::new()
-            })
-        });
+    let restored = restored_btw_threads(runtime);
     let recorder = runtime.custom_recorder();
-    let persist: btw_runtime::PersistHook = Arc::new(move |threads| {
+    let persist: btw_runtime::PersistHook = Arc::new(move |event: btw_runtime::PersistEvent| {
         if !recorder.recording() {
             return;
         }
-        let payload = match btw_runtime::encode_threads(threads) {
-            Ok(payload) => payload,
+        let (custom_type, payload) = match event.encode() {
+            Ok(entry) => entry,
             Err(error) => {
                 notices.push(
                     "BTW",
-                    format!("could not encode side threads for the session: {error}"),
+                    format!("could not save a side thread to the session: {error}"),
                 );
                 return;
             }
         };
-        if let Err(error) = recorder.record(btw_runtime::CUSTOM_TYPE, payload) {
+        if let Err(error) = recorder.record(custom_type, payload) {
             notices.push(
                 "BTW",
                 format!("could not save side threads to the session: {error}"),
@@ -1189,64 +1339,94 @@ fn btw_options(runtime: &SessionRuntime) -> btw_runtime::Options {
     }
 }
 
+/// The side threads the open session saved, reporting unreadable entries.
+fn restored_btw_threads(runtime: &SessionRuntime) -> btw_runtime::RestoredThreads {
+    let restored = btw_runtime::restore_session_threads(runtime.restored().custom.iter());
+    let notices = runtime.notice_sender();
+    for warning in &restored.warnings {
+        notices.push("BTW", warning.clone());
+    }
+    restored
+}
+
 /// Builds the native cited web-search tool with fresh OpenAI/Codex credential
 /// lookup for every call. The closure owns a clone of the catalog rather than
 /// a session-construction borrow, so the tool can remain live for the whole
 /// agent session and observe credentials added after startup.
 fn native_web_search_tool(catalog: &Catalog) -> Result<agent::Tool> {
     let catalog = Arc::new(catalog.clone());
-    let resolve_openai: webaccess::ResolveOpenAIAuth = Arc::new(move |cancellation| {
-        if cancellation.is_cancelled() {
-            return Err("web search was cancelled".to_owned());
-        }
-
-        let mut lookup_failed = false;
-        for provider_id in ["openai-codex", "openai"] {
-            match catalog.resolve_auth(provider_id) {
-                Ok(Some(auth)) if !auth.is_ambient() => {
-                    let Some(api_key) = auth
-                        .api_key()
-                        .map(str::trim)
-                        .filter(|api_key| !api_key.is_empty())
-                    else {
-                        continue;
-                    };
-                    return Ok(Some(webaccess::OpenAIAuth {
-                        provider: provider_id.to_owned(),
-                        api_key: api_key.to_owned(),
-                        model: web_search_model(&catalog, provider_id),
-                        headers: auth.headers().clone(),
-                    }));
-                }
-                Ok(_) => {}
-                // Catalog errors originate in credential/config lookup. Keep
-                // the model-visible result generic so this boundary cannot
-                // accidentally expose a secret-bearing error string.
-                Err(_) => lookup_failed = true,
-            }
-        }
-
-        if lookup_failed {
-            Err("resolve OpenAI web-search credentials failed".to_owned())
-        } else {
-            Ok(None)
-        }
-    });
+    let resolve_openai: webaccess::ResolveOpenAIAuth =
+        Arc::new(move |cancellation| resolve_web_search_auth(&catalog, cancellation));
     let service = webaccess::Service::new(Some(resolve_openai))
         .map_err(|error| RuntimeError::Resource(format!("initialize web search: {error}")))?;
     Ok(service.tool())
 }
 
-fn web_search_model(catalog: &Catalog, provider_id: &str) -> String {
-    if catalog
-        .model(provider_id, webaccess::DEFAULT_SEARCH_MODEL)
-        .is_some()
-    {
-        return webaccess::DEFAULT_SEARCH_MODEL.to_owned();
+/// Resolves the OpenAI/Codex credential for hosted web search, Codex first
+/// as in pi-web-access's default `openaiSearchProviders`.
+fn resolve_web_search_auth(
+    catalog: &Catalog,
+    cancellation: &agent::CancellationToken,
+) -> std::result::Result<Option<webaccess::OpenAIAuth>, String> {
+    if cancellation.is_cancelled() {
+        return Err("web search was cancelled".to_owned());
     }
+
+    let mut lookup_failed = false;
+    for provider_id in ["openai-codex", "openai"] {
+        match catalog.resolve_auth(provider_id) {
+            Ok(Some(auth)) if !auth.is_ambient() => {
+                // Web search sends this credential to the official endpoint.
+                // A provider routed elsewhere (a gateway or proxy route, whose
+                // key may be a placeholder or the gateway's own) must not be
+                // paired with it (pi-web-access #370).
+                let base_url = auth.base_url().map(str::to_owned).unwrap_or_else(|| {
+                    catalog
+                        .provider(provider_id)
+                        .map(|provider| provider.base_url)
+                        .unwrap_or_default()
+                });
+                if !webaccess::is_official_openai_base_url(provider_id, &base_url) {
+                    continue;
+                }
+                let Some(api_key) = auth
+                    .api_key()
+                    .map(str::trim)
+                    .filter(|api_key| !api_key.is_empty())
+                else {
+                    continue;
+                };
+                return Ok(Some(webaccess::OpenAIAuth {
+                    provider: provider_id.to_owned(),
+                    api_key: api_key.to_owned(),
+                    model: web_search_model(catalog, provider_id),
+                    headers: auth.headers().clone(),
+                }));
+            }
+            Ok(_) => {}
+            // Catalog errors originate in credential/config lookup. Keep
+            // the model-visible result generic so this boundary cannot
+            // accidentally expose a secret-bearing error string.
+            Err(_) => lookup_failed = true,
+        }
+    }
+
+    if lookup_failed {
+        Err("resolve OpenAI web-search credentials failed".to_owned())
+    } else {
+        Ok(None)
+    }
+}
+
+/// The hosted-search model for a provider: its newest Luna model by
+/// pi-web-access's preference order, never a price tier such as `-pro`.
+fn web_search_model(catalog: &Catalog, provider_id: &str) -> String {
     catalog
         .provider(provider_id)
-        .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+        .and_then(|provider| {
+            let models = provider.models();
+            webaccess::pick_search_model(models.iter().map(|model| model.id.as_str()))
+        })
         .unwrap_or_else(|| webaccess::DEFAULT_SEARCH_MODEL.to_owned())
 }
 
@@ -1356,9 +1536,16 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
             "name" => config.session_name = Some(next_value()?),
             "sessions-dir" => config.sessions_dir = Some(PathBuf::from(next_value()?)),
             "tools" => config.enable_tools = bool_value(name, inline_value)?,
-            "ralph" => config.enable_ralph = bool_value(name, inline_value)?,
+            "ralph" => {
+                config.enable_ralph = bool_value(name, inline_value)?;
+                config.ralph_from_flag = true;
+            }
             "planner" | "plan" => config.enable_planner = bool_value(name, inline_value)?,
-            "claude-tui" => config.claude_tui = bool_value(name, inline_value)?,
+            // pi-claude-code-tui's line-mode look was never implemented;
+            // the flag is still accepted so existing scripts keep working.
+            "claude-tui" => {
+                bool_value(name, inline_value)?;
+            }
             "fullscreen" => config.fullscreen = bool_value(name, inline_value)?,
             "continue" => config.continue_session = bool_value(name, inline_value)?,
             "resume" => config.resume = bool_value(name, inline_value)?,
@@ -1462,7 +1649,6 @@ mod tests {
         assert!(invocation.config.enable_tools);
         assert!(invocation.config.enable_ralph);
         assert!(invocation.config.enable_planner);
-        assert!(invocation.config.claude_tui);
         assert_eq!(invocation.config.workdir, PathBuf::from("/tmp/work"));
         assert_eq!(invocation.prompt.as_deref(), Some("trailing prompt"));
         assert!(invocation.config.no_session);
@@ -1481,7 +1667,19 @@ mod tests {
         assert!(!invocation.config.enable_ralph);
         assert!(!invocation.config.fullscreen);
         assert!(invocation.config.load_planner);
-        assert!(invocation.config.claude_tui);
+    }
+
+    #[test]
+    fn chat_without_tools_leaves_ralph_off_unless_asked_for() {
+        let invocation = parse_chat(&arguments(&["-tools=false"])).expect("parse");
+        assert!(!invocation.config.enable_tools);
+        assert!(!invocation.config.enable_ralph);
+
+        let invocation = parse_chat(&arguments(&["-tools=false", "-ralph"])).expect("parse");
+        assert!(invocation.config.enable_ralph);
+
+        let invocation = parse_chat(&arguments(&[])).expect("parse");
+        assert!(invocation.config.enable_ralph);
     }
 
     #[test]
@@ -1599,15 +1797,50 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_environment_model_is_skipped_and_reported() {
+        let catalog = catalog_with_keys(&["OPENAI_API_KEY"]);
+        let fallback = optional_default_chat_model_reference(&catalog, None, "").expect("lookup");
+        assert!(fallback.is_some());
+        assert_eq!(
+            optional_default_chat_model_reference(&catalog, Some("nope/missing"), "")
+                .expect("a stale value must not fail startup"),
+            fallback
+        );
+        let config = SessionConfig::default();
+        assert_eq!(
+            ignored_environment_model(&catalog, &config, Some(" nope/missing ")).as_deref(),
+            Some("nope/missing")
+        );
+        // A valid value is used and not reported; `-m` makes it irrelevant.
+        let valid = fallback.as_deref().expect("fallback model");
+        assert_eq!(
+            optional_default_chat_model_reference(&catalog, Some(valid), "").expect("lookup"),
+            Some(valid.to_owned())
+        );
+        assert_eq!(
+            ignored_environment_model(&catalog, &config, Some(valid)),
+            None
+        );
+        let explicit = SessionConfig {
+            model_ref: valid.to_owned(),
+            ..SessionConfig::default()
+        };
+        assert_eq!(
+            ignored_environment_model(&catalog, &explicit, Some("nope/missing")),
+            None
+        );
+    }
+
+    #[test]
     fn a_freshly_authenticated_provider_gets_its_preferred_model() {
         let catalog = catalog_with_keys(&["OPENAI_API_KEY"]);
         assert_eq!(
             preferred_model_reference(&catalog, &["openai".to_owned()]).as_deref(),
-            Some("openai/gpt-5.6-terra")
+            Some("openai/gpt-6.2-sol")
         );
         assert_eq!(
             optional_default_chat_model_reference(&catalog, None, "").expect("lookup"),
-            Some("openai/gpt-5.6-terra".to_owned())
+            Some("openai/gpt-6.2-sol".to_owned())
         );
         assert_eq!(preferred_model_reference(&catalog, &[]), None);
         // An uncurated provider still gets a startup default, but nothing to
@@ -1778,6 +2011,95 @@ mod tests {
     }
 
     #[test]
+    fn web_search_auth_uses_the_official_key_and_a_luna_search_model() {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "test-key".to_owned())),
+        )
+        .expect("catalog");
+        let auth = resolve_web_search_auth(&catalog, &agent::CancellationToken::default())
+            .expect("resolve")
+            .expect("OpenAI key resolves");
+        assert_eq!(auth.provider, "openai");
+        assert_eq!(auth.api_key, "test-key");
+        assert!(
+            auth.model.contains("luna"),
+            "search model should be the low-cost Luna tier, got {}",
+            auth.model
+        );
+        // Lexical order would end on gpt-realtime-*; the old fallback took it.
+        let openai_ids = catalog
+            .provider("openai")
+            .expect("openai provider")
+            .models()
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        let chosen = web_search_model(&catalog, "openai");
+        assert!(openai_ids.contains(&chosen));
+        assert!(!chosen.contains("realtime") && !chosen.ends_with("-pro"));
+
+        let cancelled = agent::CancellationToken::default();
+        cancelled.cancel();
+        assert!(resolve_web_search_auth(&catalog, &cancelled).is_err());
+
+        let keyless = Catalog::with_environment(None, Arc::new(|_| None)).expect("catalog");
+        assert!(
+            resolve_web_search_auth(&keyless, &agent::CancellationToken::default())
+                .expect("resolve")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn web_search_auth_skips_an_openai_provider_routed_through_a_gateway() {
+        let agent_dir = std::env::temp_dir().join(format!(
+            "goshcoder-runtime-web-search-route-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        aperture::save_config(
+            config::aperture_path_in(&agent_dir),
+            &aperture::Config {
+                base_url: "http://127.0.0.1:20998".to_owned(),
+                onboarding_done: Some(true),
+                proxy: Some(aperture::ProxyConfig {
+                    enabled: Some(true),
+                    upstream_providers: Some(vec![aperture::ProxiedProviderConfig {
+                        id: "openai".to_owned(),
+                        ..aperture::ProxiedProviderConfig::default()
+                    }]),
+                }),
+                ..aperture::Config::default()
+            },
+        )
+        .expect("write aperture.json");
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "real-key".to_owned())),
+        )
+        .expect("catalog")
+        .with_dynamic_paths(crate::catalog::DynamicPaths::for_agent_dir(&agent_dir));
+        assert_ne!(
+            catalog.provider("openai").expect("openai").base_url,
+            "https://api.openai.com/v1",
+            "the route must be active for this test to mean anything"
+        );
+
+        let resolved = resolve_web_search_auth(&catalog, &agent::CancellationToken::default())
+            .expect("resolve");
+        let _ = std::fs::remove_dir_all(&agent_dir);
+        assert!(
+            resolved.is_none(),
+            "a gateway-routed credential must not be sent to api.openai.com"
+        );
+    }
+
+    #[test]
     fn enabled_ralph_tools_survive_planner_tool_rebuilds() {
         let catalog = Catalog::with_environment(
             None,
@@ -1833,21 +2155,30 @@ mod tests {
             );
         }
 
+        // Planning hides Ralph (it writes loop files in the workspace); the
+        // rebuild for the next phase must hand its tools back.
         assert_eq!(
             prepared.toggle_planner().expect("toggle planner"),
             plannotator::Phase::Planning
         );
+        let has_tool = |name: &str| {
+            prepared
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .iter()
+                .any(|tool| tool.name == name)
+        };
         for name in [ralph::START_TOOL_NAME, ralph::DONE_TOOL_NAME] {
-            assert!(
-                prepared
-                    .runtime
-                    .agent()
-                    .state()
-                    .tools
-                    .iter()
-                    .any(|tool| tool.name == name),
-                "missing {name} after planner transition"
-            );
+            assert!(!has_tool(name), "planning offered {name}");
+        }
+        assert_eq!(
+            prepared.toggle_planner().expect("toggle planner"),
+            plannotator::Phase::Idle
+        );
+        for name in [ralph::START_TOOL_NAME, ralph::DONE_TOOL_NAME] {
+            assert!(has_tool(name), "missing {name} after planner transition");
         }
 
         // The toggle above wrote this workspace's planner state under the
@@ -1862,6 +2193,83 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
         let _ = std::fs::remove_dir_all(storage);
+        std::fs::remove_dir_all(directory).expect("remove workspace");
+    }
+
+    #[test]
+    fn a_broken_ralph_store_is_reported_once_and_never_refuses_a_prompt() {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "test-key".to_owned())),
+        )
+        .expect("catalog");
+        let model_id = catalog
+            .provider("openai")
+            .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+            .expect("OpenAI model");
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-runtime-ralph-broken-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("workspace");
+        let blocker = directory.join(ralph::STORE_DIR);
+        std::fs::write(&blocker, "not a directory").expect("block the store");
+
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref: format!("openai/{model_id}"),
+                workdir: directory.clone(),
+                enable_tools: true,
+                enable_ralph: true,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            None,
+            Vec::new(),
+        )
+        .expect("a broken .ralph must not refuse the session");
+        let ralph_notices = |prepared: &PreparedSession| {
+            prepared
+                .runtime
+                .drain_notices()
+                .into_iter()
+                .filter(|notice| notice.kind == "Ralph")
+                .map(|notice| notice.text)
+                .collect::<Vec<_>>()
+        };
+
+        for _ in 0..3 {
+            prepared
+                .sync_extensions()
+                .expect("a store problem never refuses a prompt");
+        }
+        assert!(
+            !prepared
+                .runtime
+                .agent()
+                .state()
+                .system_prompt
+                .contains("[RALPH LOOP")
+        );
+        let notices = ralph_notices(&prepared);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("could not read the loop store"));
+
+        // Once the store reads cleanly, a returning problem is news again.
+        std::fs::remove_file(&blocker).expect("unblock");
+        prepared.sync_extensions().expect("clean sync");
+        assert!(ralph_notices(&prepared).is_empty());
+        std::fs::write(&blocker, "again").expect("block again");
+        prepared.sync_extensions().expect("blocked sync");
+        assert_eq!(ralph_notices(&prepared).len(), 1);
+
+        prepared.runtime.close().expect("close session");
+        drop(prepared);
         std::fs::remove_dir_all(directory).expect("remove workspace");
     }
 
@@ -1938,7 +2346,7 @@ mod tests {
                 .runtime
                 .restored()
                 .custom
-                .contains_key(btw_runtime::CUSTOM_TYPE)
+                .contains_key(&btw_runtime::thread_custom_type(&created.thread.id))
         );
         assert!(
             drain_session_notices(&prepared.runtime)
@@ -1980,8 +2388,8 @@ mod tests {
             .runtime
             .custom_recorder()
             .record(
-                btw_runtime::CUSTOM_TYPE,
-                serde_json::json!({"version": 99, "threads": []}),
+                btw_runtime::thread_custom_type(&created.thread.id),
+                serde_json::json!({"version": 99}),
             )
             .expect("record an unreadable payload");
         continued.runtime.close().expect("close session");
@@ -2001,9 +2409,162 @@ mod tests {
         assert!(
             drain_session_notices(&reopened.runtime)
                 .iter()
-                .any(|notice| notice.starts_with("BTW: ignoring unreadable saved side threads"))
+                .any(|notice| notice.starts_with("BTW: ignoring unreadable saved side thread"))
         );
         reopened.runtime.close().expect("close session");
+        drop(reopened);
+        std::fs::remove_dir_all(directory).expect("remove workspace");
+    }
+
+    /// Asks one side question in `prepared` and returns its thread ID.
+    fn ask_btw(prepared: &PreparedSession, question: &str) -> String {
+        let state = prepared.runtime.agent().state();
+        let created = prepared.btw.create_thread(&state);
+        prepared
+            .btw
+            .enqueue_prompt(&created.thread, question)
+            .expect("queue prompt");
+        let outcome = prepared
+            .btw
+            .run_next(&state, &created.thread)
+            .expect("dispatch")
+            .expect("prompt");
+        assert!(matches!(
+            outcome.status,
+            btw_runtime::DispatchStatus::Answered { .. }
+        ));
+        created.thread.id
+    }
+
+    fn btw_titles(prepared: &PreparedSession) -> Vec<String> {
+        prepared
+            .btw
+            .list_threads()
+            .into_iter()
+            .map(|summary| summary.title)
+            .collect()
+    }
+
+    #[test]
+    fn btw_threads_follow_the_open_session_and_start_over_with_it() {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| (name == "OPENAI_API_KEY").then(|| "test-key".to_owned())),
+        )
+        .expect("catalog");
+        let model_id = catalog
+            .provider("openai")
+            .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+            .expect("OpenAI model");
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-runtime-btw-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("workspace");
+        let responder: agent::AssistantResponder = Arc::new(|_, _, _| {
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text("an answer")],
+                api: "test".to_owned(),
+                provider: "test".to_owned(),
+                model: "test-model".to_owned(),
+                stop_reason: "stop".to_owned(),
+                timestamp: 1,
+                ..llm::AssistantMessage::default()
+            })
+        });
+        let config = SessionConfig {
+            model_ref: format!("openai/{model_id}"),
+            workdir: directory.clone(),
+            sessions_dir: Some(directory.join("sessions")),
+            ..SessionConfig::default()
+        };
+
+        // Session A gets one side thread, then closes.
+        let mut first = prepare_session(
+            &catalog,
+            config.clone(),
+            Some(Arc::clone(&responder)),
+            Vec::new(),
+        )
+        .expect("session A");
+        first.runtime.agent().prompt("main A").expect("main turn");
+        ask_btw(&first, "question in A");
+        let session_a = first.runtime.id().expect("session A id");
+        first.runtime.close().expect("close A");
+        drop(first);
+
+        // Session B starts without A's threads and gets its own.
+        let mut prepared = prepare_session(
+            &catalog,
+            config.clone(),
+            Some(Arc::clone(&responder)),
+            Vec::new(),
+        )
+        .expect("session B");
+        assert!(prepared.btw.list_threads().is_empty());
+        prepared
+            .runtime
+            .agent()
+            .prompt("main B")
+            .expect("main turn");
+        ask_btw(&prepared, "question in B");
+        let session_b = prepared.runtime.id().expect("session B id");
+
+        // Switching shows exactly the switched-to session's threads, and a
+        // failed switch keeps the current ones.
+        prepared
+            .change_session_with_btw(|| prepared.runtime.switch_to(&session_a))
+            .expect("switch to A");
+        assert_eq!(btw_titles(&prepared), ["question in A"]);
+        assert!(
+            prepared
+                .change_session_with_btw(|| prepared.runtime.switch_to("no-such-session"))
+                .is_err()
+        );
+        assert_eq!(btw_titles(&prepared), ["question in A"]);
+        ask_btw(&prepared, "second question in A");
+        prepared
+            .change_session_with_btw(|| prepared.runtime.switch_to(&session_b))
+            .expect("switch to B");
+        assert_eq!(btw_titles(&prepared), ["question in B"]);
+        prepared
+            .change_session_with_btw(|| prepared.runtime.switch_to(&session_a))
+            .expect("switch back to A");
+        assert_eq!(
+            btw_titles(&prepared),
+            ["second question in A", "question in A"]
+        );
+
+        // Starting over discards them, and reopening does not revive them.
+        prepared
+            .start_over_with_btw(|| prepared.runtime.agent().reset_with_reason("new session"))
+            .expect("start over");
+        assert!(prepared.btw.list_threads().is_empty());
+        prepared
+            .runtime
+            .agent()
+            .prompt("fresh main")
+            .expect("main turn");
+        ask_btw(&prepared, "question after starting over");
+        prepared.runtime.close().expect("close A");
+        drop(prepared);
+
+        let mut reopened = prepare_session(
+            &catalog,
+            SessionConfig {
+                session_ref: Some(session_a.clone()),
+                ..config
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("reopen A");
+        assert_eq!(btw_titles(&reopened), ["question after starting over"]);
+        reopened.runtime.close().expect("close reopened");
         drop(reopened);
         std::fs::remove_dir_all(directory).expect("remove workspace");
     }
@@ -2057,6 +2618,25 @@ mod tests {
         for planner in [false, true] {
             let catalog = catalog_with(true);
             let mut prepared = prepare(&catalog, true, planner);
+            let planner_state = prepared
+                .planner
+                .as_ref()
+                .map(|planner| planner.workspace_state_path().to_path_buf());
+            if planner {
+                // `-planner` starts in planning, which hides image_gen. Turning
+                // the switch off meanwhile must still remove it, so planning
+                // does not hand it back when it ends.
+                assert!(!prepared.image_tool_active());
+                grok_imagine::save_config(&prepared.imagine_config_path(), false).expect("save");
+                assert!(!prepared.sync_image_tool());
+                assert_eq!(
+                    prepared.toggle_planner().expect("leave planning"),
+                    plannotator::Phase::Idle
+                );
+                assert!(!prepared.image_tool_active());
+                grok_imagine::save_config(&prepared.imagine_config_path(), true).expect("save");
+                assert!(prepared.sync_image_tool());
+            }
             assert!(prepared.image_tool_active(), "planner {planner}");
             // Switching it off takes it away, through the planner's own set
             // when one is attached, and switching back restores it.
@@ -2066,6 +2646,11 @@ mod tests {
             grok_imagine::save_config(&prepared.imagine_config_path(), true).expect("save");
             assert!(prepared.sync_image_tool());
             prepared.runtime.close().expect("close");
+            // The planner wrote this workspace's state under the real agent
+            // directory; do not leave a file for a temporary workspace.
+            if let Some(path) = planner_state {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         // No credential, or no coding tools: never offered.

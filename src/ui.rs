@@ -53,6 +53,37 @@ const MAX_READING_WIDTH: u16 = 124;
 const MAX_COMPOSER_ROWS: usize = 8;
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    draw_frame(frame, app);
+    if no_color() {
+        strip_colors(frame.buffer_mut());
+    }
+}
+
+/// `NO_COLOR` as <https://no-color.org> defines it: present and not empty.
+fn no_color() -> bool {
+    static NO_COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_COLOR.get_or_init(|| std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()))
+}
+
+/// Removes every colour from a finished frame, leaving the terminal's own
+/// foreground and background, and keeps bold, underline and the rest. What
+/// colour alone conveyed survives as a modifier: the selection highlight is a
+/// background, so it becomes reverse video, and the muted and faint greys
+/// become dim text.
+fn strip_colors(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.bg == SELECTED_BACKGROUND {
+            cell.modifier |= Modifier::REVERSED;
+        }
+        if cell.fg == MUTED || cell.fg == FAINT {
+            cell.modifier |= Modifier::DIM;
+        }
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
+}
+
+fn draw_frame(frame: &mut Frame, app: &App) {
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(BACKGROUND)),
@@ -433,7 +464,9 @@ fn status_lines(app: &App, width: u16, compact: bool) -> Vec<Line<'static>> {
             spans.push(Span::raw(
                 " ".repeat(width.saturating_sub(used + hint.width())),
             ));
-            spans.push(Span::styled(hint, Style::default().fg(FAINT)));
+            // MUTED, not FAINT: a hint is text to read, and FAINT on the
+            // background is about 2.6:1 where MUTED is about 5.8:1.
+            spans.push(Span::styled(hint, Style::default().fg(MUTED)));
         }
         lines.push(Line::from(spans));
     }
@@ -761,11 +794,10 @@ fn tool_card(lines: &mut Vec<Line<'static>>, message: &Message, full: usize, too
         "ctrl+o to expand"
     };
     if total_lines > visible {
+        let hidden = total_lines - visible;
+        let noun = if hidden == 1 { "line" } else { "lines" };
         lines.push(styled_line(
-            pad_to(
-                &format!("    … {} more lines ({toggle})", total_lines - visible),
-                full,
-            ),
+            pad_to(&format!("    … {hidden} more {noun} ({toggle})"), full),
             detail_style,
         ));
     } else if tools_expanded && !message.is_error && total_lines > COLLAPSED_TOOL_LINES {
@@ -1160,6 +1192,43 @@ fn truncate_left(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn no_color_frames_keep_meaning_without_colour() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        buffer[(0, 0)].set_fg(TEXT).set_bg(BACKGROUND);
+        buffer[(1, 0)]
+            .set_fg(SELECTED_TEXT)
+            .set_bg(SELECTED_BACKGROUND);
+        buffer[(2, 0)].set_fg(MUTED);
+        buffer[(3, 0)]
+            .set_fg(ACCENT)
+            .set_style(Style::default().add_modifier(Modifier::BOLD));
+
+        strip_colors(&mut buffer);
+
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+        );
+        assert!(
+            buffer[(1, 0)].modifier.contains(Modifier::REVERSED),
+            "selection survives"
+        );
+        assert!(
+            buffer[(2, 0)].modifier.contains(Modifier::DIM),
+            "muted becomes dim"
+        );
+        assert!(
+            buffer[(3, 0)].modifier.contains(Modifier::BOLD),
+            "bold is kept"
+        );
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+    }
+
     use super::*;
     use crate::state::{ComposerPrompt, Suggestion};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};

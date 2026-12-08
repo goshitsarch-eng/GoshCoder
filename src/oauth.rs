@@ -1,35 +1,19 @@
-//! OAuth credential flows for the Rust runtime.
+//! OAuth credential flows: browser/loopback (PKCE), pasted-code and
+//! device-code logins, refresh, and the provider-specific token exchanges.
 //!
-//! This module deliberately has no dependency on the terminal UI.  It exposes
-//! blocking, testable primitives for browser/loopback and device-code OAuth
-//! flows, plus provider-specific implementations ported from
-//! `internal/llm/catalog/oauth*.go`.
+//! Ported from pi's `packages/ai/src/auth/oauth/*.ts` by way of GoshCoder's
+//! earlier Go implementation. The module has no dependency on the terminal
+//! UI: callers supply an [`OAuthInteraction`] (the CLI's terminal prompts, or
+//! the fullscreen interface's composer).
 //!
-//! `src/main.rs` does not declare this module yet, by design: the migration can
-//! add `mod oauth;` only when the runtime is ready to wire the APIs below.
-//!
-//! # Catalog/runtime integration contract
-//!
-//! Once this module is declared, the catalog should:
-//!
-//! 1. Keep an `OAuthClient` alongside its `CredentialStore`.
-//! 2. Call [`OAuthClient::resolve_stored_oauth`] before falling back to
-//!    environment credentials. A stored OAuth credential deliberately owns its
-//!    provider; refresh failure must not silently use an ambient API key.
-//! 3. Call [`OAuthClient::login_and_persist`] from `auth login`, supplying a UI
-//!    implementation of [`OAuthInteraction`].
-//! 4. Cache a refresh error per catalog instance and clear it after a
-//!    successful login, so provider-picker rebuilds do not repeatedly spend a
-//!    token-request timeout on a known-bad endpoint.
-//! 5. Convert the resulting [`OAuthAuth`] into `catalog::Auth` inside
-//!    `catalog.rs`, where `Auth::with_api_key` and `Auth::without_api_key` are
-//!    visible. [`OAuthAuthAdapter`] makes that boundary explicit without
-//!    exposing `Auth` constructors or secrets from this module.
-//!
-//! The existing catalog's `Auth` constructors are private to `catalog.rs`, so
-//! Rust's privacy rules make it impossible for this sibling module to create
-//! `Auth` directly without changing that file. This is an intentional
-//! integration seam rather than a duplicated or less-safe auth type.
+//! How the catalog uses it: a stored OAuth credential owns its provider, so
+//! [`OAuthClient::resolve_stored_oauth`] runs before any environment key and
+//! a failed refresh never falls back to one; `auth login` and `/login` go
+//! through [`OAuthClient::login_and_persist`]; the catalog remembers a refresh
+//! failure per credential fingerprint so the provider picker does not spend a
+//! token-request timeout on a known-bad login every time it is opened. The
+//! result reaches the request path as `catalog::Auth`, whose constructors stay
+//! private to `catalog.rs`; [`OAuthAuthAdapter`] is that boundary.
 
 use std::{
     collections::BTreeMap,
@@ -483,15 +467,7 @@ impl OAuthProviderId {
     }
 }
 
-/// The interaction method a provider makes available.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LoginMethod {
-    BrowserPkce,
-    DeviceCode,
-    ApiKeyOnly,
-}
-
-/// Whether this repository's Go implementation actually supplied a flow.
+/// Whether GoshCoder implements a login flow for the provider, or only knows its name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OAuthFlowSupport {
     Implemented,
@@ -503,34 +479,23 @@ pub enum OAuthFlowSupport {
 pub struct ProviderMetadata {
     pub id: OAuthProviderId,
     pub display_name: &'static str,
-    pub methods: &'static [LoginMethod],
     pub flow_support: OAuthFlowSupport,
 }
-
-const BROWSER_METHOD: &[LoginMethod] = &[LoginMethod::BrowserPkce];
-const DEVICE_METHOD: &[LoginMethod] = &[LoginMethod::DeviceCode];
-const CODEX_METHODS: &[LoginMethod] = &[LoginMethod::BrowserPkce, LoginMethod::DeviceCode];
-const XAI_METHODS: &[LoginMethod] = &[LoginMethod::DeviceCode, LoginMethod::BrowserPkce];
-const GROK_CLI_METHODS: &[LoginMethod] = &[LoginMethod::BrowserPkce, LoginMethod::DeviceCode];
-const API_KEY_METHOD: &[LoginMethod] = &[LoginMethod::ApiKeyOnly];
 
 const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
         id: OAuthProviderId::Anthropic,
         display_name: "Anthropic (Claude Pro/Max)",
-        methods: BROWSER_METHOD,
         flow_support: OAuthFlowSupport::Implemented,
     },
     ProviderMetadata {
         id: OAuthProviderId::KimiCoding,
         display_name: "Kimi Code (subscription)",
-        methods: DEVICE_METHOD,
         flow_support: OAuthFlowSupport::Implemented,
     },
     ProviderMetadata {
         id: OAuthProviderId::Meta,
         display_name: "Meta (Model API)",
-        methods: DEVICE_METHOD,
         flow_support: OAuthFlowSupport::Implemented,
     },
     // The pi-meta-muse-auth extension: the same auth.meta.com device flow,
@@ -538,13 +503,11 @@ const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
         id: OAuthProviderId::MetaMuse,
         display_name: "Meta Muse Code (subscription)",
-        methods: DEVICE_METHOD,
         flow_support: OAuthFlowSupport::Implemented,
     },
     ProviderMetadata {
         id: OAuthProviderId::OpenAiCodex,
         display_name: "OpenAI (ChatGPT Plus/Pro)",
-        methods: CODEX_METHODS,
         flow_support: OAuthFlowSupport::Implemented,
     },
     // pi's `auth/oauth/openrouter.ts`: a PKCE browser flow that mints a
@@ -552,20 +515,17 @@ const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
         id: OAuthProviderId::OpenRouter,
         display_name: "OpenRouter",
-        methods: BROWSER_METHOD,
         flow_support: OAuthFlowSupport::Implemented,
     },
     ProviderMetadata {
         id: OAuthProviderId::Xai,
         display_name: "xAI (Grok subscription)",
-        methods: XAI_METHODS,
         flow_support: OAuthFlowSupport::Implemented,
     },
     // pi-grok-cli: the xAI flow with the official Grok CLI's parameters.
     ProviderMetadata {
         id: OAuthProviderId::GrokCli,
         display_name: "Grok CLI",
-        methods: GROK_CLI_METHODS,
         flow_support: OAuthFlowSupport::Implemented,
     },
     // These are also `oauth: true` in Go provider metadata, but Go has no
@@ -573,13 +533,11 @@ const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
         id: OAuthProviderId::GithubCopilot,
         display_name: "GitHub Copilot",
-        methods: API_KEY_METHOD,
         flow_support: OAuthFlowSupport::MetadataOnly,
     },
     ProviderMetadata {
         id: OAuthProviderId::Radius,
         display_name: "Radius",
-        methods: API_KEY_METHOD,
         flow_support: OAuthFlowSupport::MetadataOnly,
     },
 ];
@@ -3870,14 +3828,11 @@ fn grok_cli_trusted_endpoint(issuer: &Url, value: &str) -> Option<Url> {
     (url.scheme() == "https" && (host == "x.ai" || host.ends_with(".x.ai"))).then_some(url)
 }
 
-/// `String(payload[field])` for the scalar shapes a token endpoint returns.
+/// upstream `stringField` (pi-grok-cli 91e1468): a token field counts only
+/// when it is a string, so a number or a boolean reads as absent instead of
+/// becoming a token.
 fn grok_cli_token_field(payload: &Value, field: &str) -> Option<String> {
-    match payload.get(field)? {
-        Value::String(value) => Some(value.clone()),
-        Value::Number(value) => Some(value.to_string()),
-        Value::Bool(value) => Some(value.to_string()),
-        _ => None,
-    }
+    payload.get(field)?.as_str().map(str::to_owned)
 }
 
 fn grok_cli_discovery(endpoints: &XaiEndpoints) -> Value {
@@ -4908,7 +4863,6 @@ mod tests {
         );
         let openrouter = metadata_for(OAuthProviderId::OpenRouter);
         assert_eq!(openrouter.flow_support, OAuthFlowSupport::Implemented);
-        assert_eq!(openrouter.methods, &[LoginMethod::BrowserPkce]);
         let radius = metadata_for(OAuthProviderId::Radius);
         assert_eq!(radius.flow_support, OAuthFlowSupport::MetadataOnly);
         assert_eq!(
@@ -7308,6 +7262,40 @@ mod tests {
             refreshed.extra_string("baseUrl"),
             Some("https://proxy.example/v1")
         );
+    }
+
+    #[test]
+    fn grok_cli_token_fields_must_be_strings() {
+        let refresh = |body: &'static [u8]| {
+            let transport = Arc::new(FakeTransport::with_responses([response(
+                200,
+                body.to_vec(),
+            )]));
+            test_client(
+                transport,
+                Arc::new(FakeClock::new(0)),
+                OAuthEndpoints::default(),
+            )
+            .refresh(
+                OAuthProviderId::GrokCli,
+                &stored_grok_credential("https://auth.x.ai/oauth2/token"),
+                &BTreeMap::new(),
+                &CancellationToken::new(),
+            )
+        };
+        let error = refresh(br#"{"access_token":12345,"expires_in":60}"#)
+            .err()
+            .expect("a numeric access token is no token");
+        assert!(error.is_unauthorized(), "{error}");
+
+        let refreshed = refresh(
+            br#"{"access_token":"new-access","refresh_token":7,"id_token":true,"token_type":1,"expires_in":60}"#,
+        )
+        .expect("refresh");
+        assert_eq!(refreshed.access(), "new-access");
+        assert_eq!(refreshed.refresh(), "old-refresh");
+        assert_eq!(refreshed.extra_string("idToken"), Some("old-id"));
+        assert_eq!(refreshed.extra_string("tokenType"), Some("Bearer"));
     }
 
     #[test]

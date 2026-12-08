@@ -7,6 +7,10 @@
 //! model list connectors, search and describe their tools, and execute one; a
 //! pinned allow-list registers selected tools first-class. The original's
 //! resource proxy tools were removed upstream and are not adapted.
+//!
+//! A result too large for one tool response is kept in memory for the session
+//! and paged with `aperture_connector_output`; the original's temp-file
+//! overflow would be unreachable for the workspace-confined `read` tool.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +19,10 @@ use serde_json::{Map, Value, json};
 use crate::{
     agent,
     aperture::{ConnectorInfo, GatewayTool, Resolved, connector_id_from_tool_name},
-    aperture_mcp::{McpSession, call_result_to_agent_result, gateway_tool_to_agent_tool},
+    aperture_mcp::{
+        ConnectorOutputs, MAX_CONNECTOR_OUTPUT_BYTES, McpSession, OUTPUT_TOOL_NAME,
+        call_result_to_agent_result, gateway_tool_to_agent_tool, page_footer,
+    },
 };
 
 /// Provider tool names are limited to this charset and length (Anthropic and
@@ -109,8 +116,11 @@ pub fn build_connector_agent_tools(
         rejected,
         ..ConnectorAgentTools::default()
     };
+    // One bounded buffer per session for every oversized result, whichever
+    // tool produced it.
+    let outputs = ConnectorOutputs::default();
     for tool in pinned {
-        match gateway_tool_to_agent_tool(session.clone(), tool.clone()) {
+        match gateway_tool_to_agent_tool(session.clone(), tool.clone(), outputs.clone()) {
             Ok(agent_tool) => set.tools.push(agent_tool),
             Err(_) => set.rejected.push(tool.name),
         }
@@ -122,7 +132,11 @@ pub fn build_connector_agent_tools(
             .push(connector_tool_search_tool(proxied.clone(), connector_ids));
         set.tools
             .push(connector_tool_describe_tool(proxied.clone()));
-        set.tools.push(connector_tool_call_tool(proxied, session));
+        set.tools
+            .push(connector_tool_call_tool(proxied, session, outputs.clone()));
+    }
+    if !set.tools.is_empty() {
+        set.tools.push(connector_output_tool(outputs));
     }
     set
 }
@@ -310,7 +324,11 @@ this before aperture_connector_tool_call to understand what arguments the tool e
     )
 }
 
-fn connector_tool_call_tool(tools: Vec<GatewayTool>, session: McpSession) -> agent::Tool {
+fn connector_tool_call_tool(
+    tools: Vec<GatewayTool>,
+    session: McpSession,
+    outputs: ConnectorOutputs,
+) -> agent::Tool {
     let tool_names = tools
         .iter()
         .map(|tool| tool.name.clone())
@@ -347,13 +365,44 @@ be a valid JSON object string matching the tool's schema.",
             let result = session
                 .call_tool_with(&cancellation, &tool_name, args)
                 .map_err(|error| error.to_string())?;
-            call_result_to_agent_result(&tool_name, result).map_err(|error| error.to_string())
+            call_result_to_agent_result(&tool_name, result, &outputs)
+                .map_err(|error| error.to_string())
         },
     );
     // Connector calls talk to one gateway session; keeping them sequential
     // matches the extension, which awaits each call in turn.
     tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
     tool
+}
+
+/// Pages through a connector result too large for one tool response.
+fn connector_output_tool(outputs: ConnectorOutputs) -> agent::Tool {
+    agent::Tool::new(
+        OUTPUT_TOOL_NAME,
+        "Connector Output",
+        "Read more of a connector tool result that was too large to return at once. A \
+truncated result names its output id and the offset to continue from.",
+        json!({"type": "object", "properties": {
+            "id": {"type": "string", "description": "Output id from the truncated result, e.g. out-1"},
+            "offset": {"type": "number", "description": "Byte offset to read from (default 0)"},
+            "limit": {"type": "number", "description": format!("Maximum bytes to return (default and maximum {MAX_CONNECTOR_OUTPUT_BYTES})")}
+        }, "required": ["id"]}),
+        move |_cancellation, _tool_call_id, arguments, _on_update| {
+            let id = string_argument(&arguments, "id");
+            let offset = number_argument(&arguments, "offset").unwrap_or(0);
+            let limit = number_argument(&arguments, "limit").unwrap_or(MAX_CONNECTOR_OUTPUT_BYTES);
+            let Some(page) = outputs.page(&id, offset, limit) else {
+                return Ok(agent::ToolResult::text(format!(
+                    "Output {id:?} is not available; only the most recent large connector results are kept for this session. Call the connector tool again."
+                )));
+            };
+            Ok(agent::ToolResult::text(format!(
+                "{}{}",
+                page.text,
+                page_footer(&id, &page)
+            )))
+        },
+    )
 }
 
 /// The `args` argument is documented as a JSON object string, but a model
@@ -385,6 +434,15 @@ fn string_argument(arguments: &BTreeMap<String, Value>, key: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// A non-negative whole-number argument; anything else counts as absent.
+fn number_argument(arguments: &BTreeMap<String, Value>, key: &str) -> Option<usize> {
+    arguments
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.min(usize::MAX as f64) as usize)
 }
 
 fn limit_argument(arguments: &BTreeMap<String, Value>, key: &str) -> usize {
@@ -629,6 +687,7 @@ mod tests {
                 "aperture_connector_tool_search",
                 "aperture_connector_tool_describe",
                 "aperture_connector_tool_call",
+                "aperture_connector_output",
             ]
         );
         assert_eq!(set.missing_pins, ["gone_tool"]);
@@ -685,8 +744,120 @@ mod tests {
             &BTreeSet::new(),
             session(),
         );
-        assert_eq!(set.tools.len(), 1);
-        assert_eq!(set.tools[0].name, "slack_post");
+        assert_eq!(
+            set.tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["slack_post", "aperture_connector_output"],
+            "pinned tools page their large results through the output tool too"
+        );
+
+        let none = build_connector_agent_tools(
+            &resolved(&[], false),
+            &[],
+            &[tool("slack_post", "Post")],
+            &BTreeSet::new(),
+            session(),
+        );
+        assert!(none.tools.is_empty(), "no connector tools, no output tool");
+    }
+
+    /// Answers one MCP `tools/call` (request id 2 on a fresh test session)
+    /// with a single text item.
+    fn mcp_answering_once(text: String) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind MCP stub");
+        let address = listener.local_addr().expect("MCP address");
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header");
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().expect("content length");
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).expect("read body");
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"content": [{"type": "text", "text": text}]}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write response");
+        });
+        (format!("http://{address}/"), worker)
+    }
+
+    #[test]
+    fn a_large_pinned_result_is_paged_through_the_output_tool() {
+        let complete = (0..20_000)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        assert!(complete.len() > MAX_CONNECTOR_OUTPUT_BYTES * 2);
+        let (base_url, worker) = mcp_answering_once(complete.clone());
+        let set = build_connector_agent_tools(
+            &resolved(&["slack_export"], false),
+            &[],
+            &[tool("slack_export", "Export")],
+            &BTreeSet::new(),
+            McpSession::from_parts_for_tests(&base_url),
+        );
+        let first = run(&set.tools[0], json!({}));
+        worker.join().expect("MCP worker");
+        assert!(
+            first.contains("Read more with aperture_connector_output {\"id\": \"out-1\""),
+            "{}",
+            &first[first.len() - 200..]
+        );
+        let mut rebuilt = first[..first.find("\n\n[Showing bytes").expect("footer")].to_owned();
+        let output = &set.tools[1];
+        assert_eq!(output.name, OUTPUT_TOOL_NAME);
+        loop {
+            let page = run(output, json!({"id": "out-1", "offset": rebuilt.len()}));
+            let footer = page.find("\n\n[Showing bytes").expect("footer");
+            rebuilt.push_str(&page[..footer]);
+            if page.ends_with("End of output]") {
+                break;
+            }
+        }
+        assert_eq!(rebuilt, complete, "the pages reassemble the full result");
+    }
+
+    #[test]
+    fn the_output_tool_pages_by_id_and_reports_evicted_ids() {
+        let set = build_connector_agent_tools(
+            &resolved(&["slack_post"], false),
+            &[],
+            &[tool("slack_post", "Post")],
+            &BTreeSet::new(),
+            session(),
+        );
+        let output = set
+            .tools
+            .iter()
+            .find(|tool| tool.name == OUTPUT_TOOL_NAME)
+            .expect("output tool");
+        let missing = run(output, json!({"id": "out-9"}));
+        assert!(
+            missing.starts_with("Output \"out-9\" is not available"),
+            "{missing}"
+        );
+        assert_eq!(output.parameters["required"], json!(["id"]));
     }
 
     #[test]

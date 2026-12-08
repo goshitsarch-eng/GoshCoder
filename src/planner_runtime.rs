@@ -10,8 +10,8 @@
 //! which every window open on the same root re-checks before a model turn or
 //! toggle and rewrites on every change, so `-no-session` runs keep their plan
 //! mode and two windows share one. Each change is also recorded as a
-//! pi-compatible session custom entry, which restores the state when no
-//! workspace file exists.
+//! session custom entry (GoshCoder's own shape, not upstream's), which
+//! restores the state when no workspace file exists.
 
 use std::{
     collections::BTreeSet,
@@ -40,7 +40,7 @@ use crate::{
     tools::Workspace,
 };
 
-/// pi-compatible custom entry type used for one session's planner state.
+/// Session custom entry type used for one session's planner state.
 pub const CUSTOM_TYPE: &str = "goshcoder.planner";
 /// Largest workspace state file that is read.
 pub const MAX_WORKSPACE_STATE_BYTES: u64 = 1024 * 1024;
@@ -377,7 +377,7 @@ impl Persistence {
         }
     }
 
-    /// Appends the pi-compatible custom entry when a session is recording.
+    /// Appends the session custom entry when a session is recording.
     ///
     /// A no-session or read-only run keeps its state in the workspace file
     /// alone; that must not turn a harmless toggle into a persistence error.
@@ -570,7 +570,6 @@ impl PlannerRuntime {
         let subscription = planner_subscription(
             &agent,
             manager.clone(),
-            workspace.clone(),
             Arc::clone(&normal_tools),
             Arc::clone(&base_system_prompt),
             Arc::clone(&persistence),
@@ -659,7 +658,6 @@ impl PlannerRuntime {
         sync_agent(
             &self.agent,
             &self.manager,
-            &self.workspace,
             &normal_tools,
             &self.base_system_prompt,
         );
@@ -671,6 +669,15 @@ impl PlannerRuntime {
     pub fn extend_normal_tools(&self, tools: Vec<agent::Tool>) {
         extend_tools(&self.normal_tools, tools);
         self.sync_agent();
+    }
+
+    /// Whether the session's ordinary tool set holds `name`, whether or not
+    /// the current phase offers it to the model (planning hides most tools).
+    #[must_use]
+    pub fn has_normal_tool(&self, name: &str) -> bool {
+        lock(&self.normal_tools)
+            .iter()
+            .any(|tool| tool.name == name)
     }
 
     /// Drops tools from the ordinary set (an integration switched off) and
@@ -686,13 +693,12 @@ impl PlannerRuntime {
     pub fn tool_extender(&self) -> Arc<dyn Fn(Vec<agent::Tool>) + Send + Sync> {
         let agent = self.agent.clone();
         let manager = self.manager.clone();
-        let workspace = self.workspace.clone();
         let normal_tools = Arc::clone(&self.normal_tools);
         let base_system_prompt = Arc::clone(&self.base_system_prompt);
         Arc::new(move |tools| {
             extend_tools(&normal_tools, tools);
             let snapshot = lock(&normal_tools).clone();
-            sync_agent(&agent, &manager, &workspace, &snapshot, &base_system_prompt);
+            sync_agent(&agent, &manager, &snapshot, &base_system_prompt);
         })
     }
 
@@ -707,7 +713,6 @@ impl PlannerRuntime {
         sync_agent_with_base(
             &self.agent,
             &self.manager,
-            &self.workspace,
             &normal_tools,
             base_system_prompt.as_ref(),
         );
@@ -720,13 +725,12 @@ impl PlannerRuntime {
     pub fn system_prompt_sync(&self) -> SystemPromptSync {
         let agent = self.agent.clone();
         let manager = self.manager.clone();
-        let workspace = self.workspace.clone();
         let normal_tools = Arc::clone(&self.normal_tools);
         let persistence = Arc::clone(&self.persistence);
         Arc::new(move |base_system_prompt| {
             persistence.adopt_external_change(&manager);
             let snapshot = lock(&normal_tools).clone();
-            sync_agent_with_base(&agent, &manager, &workspace, &snapshot, &base_system_prompt);
+            sync_agent_with_base(&agent, &manager, &snapshot, &base_system_prompt);
         })
     }
 }
@@ -764,7 +768,6 @@ fn review_notice_callback(notices: SessionNoticeSender) -> plannotator::ReviewNo
 fn planner_subscription(
     agent: &agent::Agent,
     manager: plannotator::Manager,
-    workspace: Workspace,
     normal_tools: Arc<Mutex<Vec<agent::Tool>>>,
     base_system_prompt: Arc<Mutex<String>>,
     persistence: Arc<Persistence>,
@@ -781,53 +784,55 @@ fn planner_subscription(
             manager.track_assistant(message);
         }
         let normal_tools = lock(&normal_tools).clone();
-        sync_agent(
-            &agent,
-            &manager,
-            &workspace,
-            &normal_tools,
-            &base_system_prompt,
-        );
+        sync_agent(&agent, &manager, &normal_tools, &base_system_prompt);
     })
 }
 
 fn sync_agent(
     agent: &agent::Agent,
     manager: &plannotator::Manager,
-    workspace: &Workspace,
     normal_tools: &[agent::Tool],
     base_system_prompt: &Arc<Mutex<String>>,
 ) {
     let base = lock(base_system_prompt).clone();
-    sync_agent_with_base(agent, manager, workspace, normal_tools, &base);
+    sync_agent_with_base(agent, manager, normal_tools, &base);
 }
 
 fn sync_agent_with_base(
     agent: &agent::Agent,
     manager: &plannotator::Manager,
-    workspace: &Workspace,
     normal_tools: &[agent::Tool],
     base_system_prompt: &str,
 ) {
     agent.set_system_prompt(manager.prompt(base_system_prompt));
-    agent.set_tools(planner_tools(manager, workspace, normal_tools));
+    agent.set_tools(planner_tools(manager, normal_tools));
 }
 
-fn planner_tools(
-    manager: &plannotator::Manager,
-    workspace: &Workspace,
-    normal_tools: &[agent::Tool],
-) -> Vec<agent::Tool> {
-    let manager_tool = manager.tool();
+/// The tools for the current phase. A phase only ever narrows the session's
+/// own tools and adds the planner's tool for that phase: a chat started with
+/// `-tools=false` has no workspace tools, so neither planning nor executing
+/// may hand it `write`, `edit` or `bash`, whatever phase another window left
+/// in the shared workspace state. Upstream does the same: it turns on only
+/// its phase tools beside whatever was active and turns off only what it
+/// added (`apps/pi-extension/tool-scope.ts` `applyPhaseTools`).
+///
+/// Planning keeps the session tools named in [`plannotator::PLANNING_TOOLS`]
+/// plus `planner_submit_plan`; executing keeps every session tool plus
+/// `planner_mark_done`, and drops the submit tool as upstream does once a
+/// plan is approved.
+fn planner_tools(manager: &plannotator::Manager, normal_tools: &[agent::Tool]) -> Vec<agent::Tool> {
     let tools = match manager.tool_access() {
         plannotator::ToolAccess::Idle => normal_tools.to_vec(),
         plannotator::ToolAccess::Planning => merge_tools([
-            without_tool(normal_tools, "bash"),
-            workspace.planning(),
-            vec![manager_tool],
+            normal_tools
+                .iter()
+                .filter(|tool| plannotator::is_planning_tool(&tool.name))
+                .cloned()
+                .collect(),
+            vec![manager.tool()],
         ]),
         plannotator::ToolAccess::Executing => {
-            merge_tools([normal_tools.to_vec(), workspace.all(), vec![manager_tool]])
+            merge_tools([normal_tools.to_vec(), vec![manager.mark_done_tool()]])
         }
     };
     tools
@@ -848,14 +853,6 @@ fn extend_tools(tools: &Mutex<Vec<agent::Tool>>, additions: Vec<agent::Tool>) {
             .into_iter()
             .filter(|tool| names.insert(tool.name.clone())),
     );
-}
-
-fn without_tool(tools: &[agent::Tool], name: &str) -> Vec<agent::Tool> {
-    tools
-        .iter()
-        .filter(|tool| tool.name != name)
-        .cloned()
-        .collect()
 }
 
 fn merge_tools<const N: usize>(groups: [Vec<agent::Tool>; N]) -> Vec<agent::Tool> {
@@ -894,7 +891,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Loads the working-tree or a GitHub pull-request diff for `/planner-review`.
 ///
-/// Command output is consumed concurrently and bounded while it is read, so a
+/// Without a target the review covers every uncommitted change in the
+/// repository: staged and unstaged edits against `HEAD` (or against the
+/// empty tree before the first commit) plus untracked files, as upstream's
+/// "uncommitted" review does (`packages/shared/review-core.ts`). Command
+/// output is consumed concurrently and bounded while it is read, so a
 /// malformed repository or remote PR cannot make the terminal process retain
 /// an unbounded diff in memory.
 pub fn load_diff_review(
@@ -904,25 +905,7 @@ pub fn load_diff_review(
     let workspace = workspace.as_ref();
     let target = pull_request_url.trim();
     let diff = if target.is_empty() {
-        let unstaged = run_bounded_command(
-            Command::new("git")
-                .arg("diff")
-                .arg("--no-ext-diff")
-                .arg("--")
-                .current_dir(workspace),
-        )?;
-        if unstaged.trim().is_empty() {
-            run_bounded_command(
-                Command::new("git")
-                    .arg("diff")
-                    .arg("--cached")
-                    .arg("--no-ext-diff")
-                    .arg("--")
-                    .current_dir(workspace),
-            )?
-        } else {
-            unstaged
-        }
+        uncommitted_diff(workspace)?
     } else if target.starts_with("https://") || target.starts_with("http://") {
         run_bounded_command(
             Command::new("gh")
@@ -935,6 +918,109 @@ pub fn load_diff_review(
         return Err("usage: /planner-review [GitHub PR URL]".to_owned());
     };
     plannotator::diff_review_request(&diff).map_err(|error| error.to_string())
+}
+
+/// Staged, unstaged and untracked changes of the repository containing
+/// `workspace`, as one diff with repository-relative paths.
+fn uncommitted_diff(workspace: &Path) -> std::result::Result<String, String> {
+    let git = |arguments: &[&str], directory: &Path| {
+        run_bounded_command(Command::new("git").args(arguments).current_dir(directory))
+    };
+    let top = PathBuf::from(
+        git(&["rev-parse", "--show-toplevel"], workspace)?.trim_end_matches(['\r', '\n']),
+    );
+    let has_head = git(&["rev-parse", "--verify", "--quiet", "HEAD"], &top).is_ok();
+    let base = if has_head {
+        "HEAD".to_owned()
+    } else {
+        // The empty tree in this repository's hash format; stdin is null.
+        git(&["hash-object", "-t", "tree", "--stdin"], &top)?
+            .trim()
+            .to_owned()
+    };
+    // Fixed prefixes and no colour, whatever the user's diff configuration.
+    let mut diff = git(
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &base,
+            "--",
+        ],
+        &top,
+    )?;
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "-z"], &top)?;
+    for relative in untracked.split('\0').filter(|path| !path.is_empty()) {
+        append_untracked_diff(&mut diff, &top, relative)?;
+    }
+    Ok(diff)
+}
+
+/// Appends a new-file diff for one untracked path, read without following a
+/// symbolic link (a link is shown by its target, as git records it).
+fn append_untracked_diff(
+    diff: &mut String,
+    top: &Path,
+    relative: &str,
+) -> std::result::Result<(), String> {
+    let limit = plannotator::MAX_REVIEW_DIFF_BYTES;
+    let too_large = || format!("review diff exceeds the {limit}-byte limit");
+    let path = top.join(relative);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("inspect untracked {relative}: {error}"))?;
+    let (mode, content) = if metadata.file_type().is_symlink() {
+        let target = fs::read_link(&path)
+            .map_err(|error| format!("read untracked link {relative}: {error}"))?;
+        ("120000", target.to_string_lossy().into_owned().into_bytes())
+    } else if metadata.is_file() {
+        let remaining = limit.saturating_sub(diff.len());
+        let file =
+            File::open(&path).map_err(|error| format!("open untracked {relative}: {error}"))?;
+        let read = read_bounded(file, remaining)
+            .map_err(|error| format!("read untracked {relative}: {error}"))?;
+        if read.truncated {
+            return Err(too_large());
+        }
+        ("100644", read.bytes)
+    } else {
+        return Ok(());
+    };
+    let header = format!(
+        "diff --git a/{relative} b/{relative}\nnew file mode {mode}\n--- /dev/null\n+++ b/{relative}\n"
+    );
+    // git's own test for a binary file: a NUL byte near the start.
+    let binary = content.iter().take(8000).any(|byte| *byte == 0);
+    let body = match String::from_utf8(content) {
+        Ok(text) if !binary => {
+            if text.is_empty() {
+                String::new()
+            } else {
+                let lines = text.lines().collect::<Vec<_>>();
+                let mut body = format!("@@ -0,0 +1,{} @@\n", lines.len());
+                for line in &lines {
+                    body.push('+');
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                if !text.ends_with('\n') {
+                    body.push_str("\\ No newline at end of file\n");
+                }
+                body
+            }
+        }
+        _ => format!("Binary files /dev/null and b/{relative} differ\n"),
+    };
+    if diff.len() + header.len() + body.len() > limit {
+        return Err(too_large());
+    }
+    if !diff.is_empty() && !diff.ends_with('\n') {
+        diff.push('\n');
+    }
+    diff.push_str(&header);
+    diff.push_str(&body);
+    Ok(())
 }
 
 const REVIEW_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1207,6 +1293,266 @@ mod tests {
 
         drop(integration);
         runtime.close().expect("close");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    #[test]
+    fn phases_never_add_tools_a_session_without_tools_lacks() {
+        let root = temporary_path("no-tools");
+        fs::create_dir_all(&root).expect("create root");
+        let mut runtime = runtime(&root);
+        let workspace = Workspace::new(&root).expect("workspace");
+        let store = store(&root, &workspace);
+        // Another window approved a plan: the shared state says executing.
+        store
+            .save(&State {
+                phase: Phase::Executing,
+                ..State::default()
+            })
+            .expect("save executing state");
+        // `chat -tools=false`: the session's own tool list is empty.
+        let integration = PlannerRuntime::attach_with_store(
+            &runtime,
+            workspace.clone(),
+            Vec::new(),
+            "base prompt".to_owned(),
+            false,
+            store,
+        )
+        .expect("attach");
+
+        assert_eq!(integration.manager().state().phase, Phase::Executing);
+        for name in ["bash", "write", "edit", "read"] {
+            assert!(!has_tool(&runtime, name), "executing granted {name}");
+        }
+        assert!(has_tool(&runtime, plannotator::MARK_DONE_TOOL_NAME));
+        assert!(!has_tool(&runtime, plannotator::SUBMIT_TOOL_NAME));
+        // Planning narrows further; it never widens.
+        integration.manager().enter();
+        integration.sync_agent();
+        for name in ["bash", "write", "edit", "read"] {
+            assert!(!has_tool(&runtime, name), "planning granted {name}");
+        }
+        assert!(has_tool(&runtime, plannotator::SUBMIT_TOOL_NAME));
+
+        drop(integration);
+        runtime.close().expect("close");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    fn stub_tool(name: &str) -> agent::Tool {
+        agent::Tool::new(
+            name,
+            name,
+            "stub",
+            json!({"type": "object"}),
+            |_, _, _, _| Ok(agent::ToolResult::text("ran")),
+        )
+    }
+
+    fn tool_names(runtime: &SessionRuntime) -> Vec<String> {
+        runtime
+            .agent()
+            .state()
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn planning_keeps_only_allow_listed_session_tools_and_idle_restores_them() {
+        let root = temporary_path("allow-list");
+        fs::create_dir_all(&root).expect("create root");
+        let mut runtime = runtime(&root);
+        let workspace = Workspace::new(&root).expect("workspace");
+        let store = store(&root, &workspace);
+        let mut normal = workspace.all();
+        for name in [
+            "web_search",
+            "image_gen",
+            "ralph_start",
+            "computer_use_linux_click",
+            "aperture_connector_tool_call",
+            "aperture_connector_list",
+        ] {
+            normal.push(stub_tool(name));
+        }
+        let integration = PlannerRuntime::attach_with_store(
+            &runtime,
+            workspace.clone(),
+            normal,
+            "base prompt".to_owned(),
+            false,
+            store,
+        )
+        .expect("attach");
+        let idle = tool_names(&runtime);
+
+        assert_eq!(integration.toggle(), Phase::Planning);
+        let planning = tool_names(&runtime);
+        for name in [
+            "read",
+            "write",
+            "edit",
+            "ls",
+            "grep",
+            "find",
+            "web_search",
+            "aperture_connector_list",
+            plannotator::SUBMIT_TOOL_NAME,
+        ] {
+            assert!(planning.iter().any(|tool| tool == name), "missing {name}");
+        }
+        for name in [
+            "bash",
+            "image_gen",
+            "ralph_start",
+            "computer_use_linux_click",
+            "aperture_connector_tool_call",
+            plannotator::MARK_DONE_TOOL_NAME,
+        ] {
+            assert!(
+                !planning.iter().any(|tool| tool == name),
+                "planning offered {name}"
+            );
+        }
+
+        // Leaving planning hands every session tool back.
+        assert_eq!(integration.toggle(), Phase::Idle);
+        assert_eq!(tool_names(&runtime), idle);
+        assert!(
+            runtime
+                .agent()
+                .state()
+                .system_prompt
+                .contains("[PLANNER - PLAN MODE OFF]")
+        );
+
+        drop(integration);
+        runtime.close().expect("close");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    #[test]
+    fn executing_offers_mark_done_and_keeps_its_system_prompt_as_steps_complete() {
+        let root = temporary_path("executing");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("PLAN.md"), "# Plan\n- [ ] first\n- [ ] second\n").expect("write plan");
+        let mut runtime = runtime(&root);
+        let workspace = Workspace::new(&root).expect("workspace");
+        let store = store(&root, &workspace);
+        let integration = attach(&runtime, &workspace, store.clone());
+        // No browser in a test: without a reviewer a submitted plan is approved.
+        integration.manager().set_reviewer(None);
+        integration.toggle();
+        let approved = integration
+            .manager()
+            .submit(&agent::CancellationToken::default(), "PLAN.md")
+            .expect("submit");
+        assert!(approved.approved, "{}", approved.text);
+        assert!(!approved.text.contains("full tool access"));
+        integration.sync_agent();
+        assert!(has_tool(&runtime, plannotator::MARK_DONE_TOOL_NAME));
+        assert!(!has_tool(&runtime, plannotator::SUBMIT_TOOL_NAME));
+        assert!(has_tool(&runtime, "bash"));
+        let prompt = runtime.agent().state().system_prompt;
+        assert!(prompt.contains("[PLANNER - EXECUTING PLAN]"));
+
+        let mark_done = runtime
+            .agent()
+            .state()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == plannotator::MARK_DONE_TOOL_NAME)
+            .expect("mark done tool");
+        let result = (mark_done.execute)(
+            agent::CancellationToken::default(),
+            "call".to_owned(),
+            BTreeMap::from([("step".to_owned(), json!(1))]),
+            Arc::new(|_| {}),
+        )
+        .expect("mark step");
+        assert_eq!(result.details, Some(json!({"completed": true, "step": 1})));
+        integration.sync_agent();
+        assert_eq!(runtime.agent().state().system_prompt, prompt);
+        let (saved, _) = store.load().expect("load").expect("workspace state");
+        assert_eq!(saved.phase, Phase::Executing);
+        assert!(saved.items[0].completed);
+        assert!(!saved.items[1].completed);
+
+        drop(integration);
+        runtime.close().expect("close");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    /// Runs git in `directory` with a fixed identity; false when git is
+    /// unavailable, so the test is skipped rather than failed.
+    fn git(directory: &Path, arguments: &[&str]) -> bool {
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=GoshCoder Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(arguments)
+            .current_dir(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn review_diff_covers_staged_unstaged_and_untracked_changes() {
+        let root = temporary_path("review-diff");
+        fs::create_dir_all(root.join("sub")).expect("create root");
+        if !git(&root, &["init", "-q"]) {
+            fs::remove_dir_all(root).expect("remove root");
+            return;
+        }
+        // Before the first commit: a staged file and an untracked one.
+        fs::write(root.join("staged.txt"), "staged line\n").expect("write staged");
+        fs::write(root.join(".gitignore"), "ignored.txt\n").expect("write ignore");
+        fs::write(root.join("ignored.txt"), "IGNORED\n").expect("write ignored");
+        assert!(git(&root, &["add", "staged.txt", ".gitignore"]));
+        fs::write(root.join("sub/new.txt"), "brand new").expect("write untracked");
+        let unborn = load_diff_review(root.join("sub"), "").expect("unborn diff");
+        assert!(
+            unborn.markdown.contains("+staged line"),
+            "{}",
+            unborn.markdown
+        );
+        assert!(unborn.markdown.contains("+++ b/sub/new.txt"));
+        assert!(
+            unborn
+                .markdown
+                .contains("+brand new\n\\ No newline at end of file")
+        );
+        assert!(!unborn.markdown.contains("IGNORED"));
+
+        assert!(git(&root, &["add", "-A"]));
+        assert!(git(&root, &["commit", "-q", "-m", "base"]));
+        // Staged and unstaged edits together, plus a new untracked file.
+        fs::write(root.join("staged.txt"), "staged line\nstaged edit\n").expect("edit");
+        assert!(git(&root, &["add", "staged.txt"]));
+        fs::write(root.join("sub/new.txt"), "brand new\nunstaged edit\n").expect("edit");
+        fs::write(root.join("later.md"), "untracked\n").expect("write untracked");
+        let diff = load_diff_review(&root, "").expect("diff").markdown;
+        for expected in [
+            "+staged edit",
+            "+unstaged edit",
+            "+++ b/later.md",
+            "+untracked",
+        ] {
+            assert!(diff.contains(expected), "missing {expected:?} in {diff}");
+        }
+        assert!(!diff.contains("IGNORED"));
+
         fs::remove_dir_all(root).expect("remove root");
     }
 

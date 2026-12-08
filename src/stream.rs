@@ -1815,16 +1815,29 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     i64::from(era) * 146_097 + i64::from(day_of_era) - 719_468
 }
 
+// The two pattern lists below are pi's `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`
+// and `RETRYABLE_PROVIDER_ERROR_PATTERN` (packages/ai/src/utils/retry.ts),
+// matched case-insensitively without a regex engine. In a pattern, `~` stands
+// for pi's `.?` (one optional character of any kind) and every optional group
+// of pi's regex is spelled out as its own variant. Matching that needs a word
+// boundary (status codes, socket codes, JSON fields) is done by the dedicated
+// checks in `is_retryable_assistant_error`.
 const NON_RETRYABLE_PROVIDER_LIMIT_PATTERNS: &[&str] = &[
+    // OpenCode Go/free-tier subscription limits, sent as HTTP 429.
     "gousagelimiterror",
     "freeusagelimiterror",
     "monthly usage limit reached",
     "available balance",
+    // Quota and billing exhaustion.
     "insufficient_quota",
     "out of budget",
     "quota exceeded",
     "billing",
+    // Sign in with ChatGPT: subscription and workspace usage limits that
+    // reset after hours, not seconds.
     "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_workplace_individual_usage_limit_exceeded",
+    // GoshCoder's own Codex usage-limit message (`codex_usage_limit_message`).
     "chatgpt usage limit",
 ];
 
@@ -1834,53 +1847,89 @@ const RETRYABLE_ASSISTANT_PATTERNS: &[&str] = &[
     "servers are currently busy",
     "currently experiencing high demand",
     "model is at capacity",
-    "rate limit",
+    "admission ceiling",
+    "rate~limit",
     "too many requests",
-    "429",
-    "500",
-    "502",
-    "503",
-    "504",
-    "520",
-    "524",
-    // Anthropic's overloaded status. Its body usually says "Overloaded", but a
-    // gateway in between may pass the status on with a body of its own.
-    "529",
-    "service unavailable",
-    "server error",
-    "internal error",
-    "provider returned error",
+    "rate increased too quickly",
+    "service~unavailable",
+    "service~is~unavailable",
+    "service~temporarily~unavailable",
+    "service~is~temporarily~unavailable",
+    "provider~temporarily~unavailable",
+    "provider~is~temporarily~unavailable",
+    "server~error",
+    "internal~error",
+    "provider~returned~error",
+    "provider~returned~an~error",
     "exceeded request buffer limit while retrying upstream",
-    "network error",
-    "connection error",
-    "connection refused",
-    "connection lost",
+    "unable to forward upstream",
+    "upstream~request~failed",
+    "upstream_stream_read_error",
+    "stream was interrupted",
+    "http/2 stream failed",
+    "http2 stream failed",
+    "upstream~sse~stream~failed",
+    "network~error",
+    "connection~error",
+    "connection~refused",
+    "connection~lost",
+    "connection~closed",
     "other side closed",
     "fetch failed",
     "getaddrinfo",
+    "connection reset by peer",
     "enotfound",
     "eai_again",
-    "upstream connect",
+    "upstream~connect",
     "reset before headers",
     "socket hang up",
     "socket connection was closed",
     "timed out",
+    "time out",
     "timeout",
     "terminated",
-    "websocket closed",
-    "websocket error",
+    "websocket~closed",
+    "websocket~error",
+    "websocket~connection~limit~reached",
     "ended without",
     "stream ended before message_stop",
     "stream ended before a terminal response event",
     "http2 request did not get a response",
+    "provider finish_reason: error",
+    "provider stopped with: error",
+    "provider stopped with: malformed_response",
+    "returned an empty response",
+    "stopped before completing the response",
+    "stream disconnected before completion",
+    "cut short after the reply had begun",
+    "ended the response before it was complete",
+    "connection to the provider was reset",
+    "reported a failure while generating the response",
     "pending stream has been canceled",
     "retry delay",
     "you can retry your request",
     "try your request again",
     "please retry your request",
+    "repeat the request later",
     "resourceexhausted",
     "subscription_sharing_usage_unavailable",
     "subscription_sharing_user_unavailable",
+];
+
+/// HTTP statuses retried when they stand alone in the error text. pi's set,
+/// plus Anthropic's 529 ("overloaded"), which a gateway may relay with a
+/// body of its own.
+const RETRYABLE_STATUS_CODES: &[&str] = &[
+    "429", "500", "502", "503", "504", "520", "524", "525", "529",
+];
+
+/// Node socket error codes a transport may report on their own.
+const RETRYABLE_SOCKET_CODES: &[&str] = &[
+    "econnreset",
+    "econnaborted",
+    "econnrefused",
+    "etimedout",
+    "epipe",
 ];
 
 /// Returns whether an assistant error looks transient enough for a new attempt.
@@ -1888,27 +1937,90 @@ pub fn is_retryable_assistant_error(message: &llm::AssistantMessage) -> bool {
     if message.stop_reason != STOP_ERROR || message.error_message.is_empty() {
         return false;
     }
-    let key = retry_pattern_key(&message.error_message);
+    let text = message.error_message.to_lowercase();
+    let chars = text.chars().collect::<Vec<_>>();
+    // Zhipu/Z.ai code 1308: the plan's usage limit, sent as HTTP 429.
     if NON_RETRYABLE_PROVIDER_LIMIT_PATTERNS
         .iter()
-        .any(|pattern| key.contains(&retry_pattern_key(pattern)))
+        .any(|pattern| loose_contains(&chars, pattern))
+        || json_field_matches(&text, "code", |value| {
+            let value = value.strip_prefix('"').unwrap_or(value);
+            value.starts_with("1308") && !value[4..].starts_with(|c: char| c.is_ascii_digit())
+        })
     {
         return false;
     }
-    RETRYABLE_ASSISTANT_PATTERNS
-        .iter()
-        .any(|pattern| key.contains(&retry_pattern_key(pattern)))
+    // Bedrock's formatted ThrottlingException, including "Too many tokens".
+    text.starts_with("throttling error:")
+        || RETRYABLE_STATUS_CODES
+            .iter()
+            .any(|code| contains_standalone(&text, code, |c| c.is_ascii_alphanumeric()))
+        || RETRYABLE_SOCKET_CODES.iter().any(|code| {
+            contains_standalone(&text, code, |c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        // Anthropic's `api_error` event, which it also sends mid-stream.
+        || json_field_matches(&text, "type", |value| value.starts_with("\"api_error\""))
+        || contains_request_failed_reason(&text)
+        || RETRYABLE_ASSISTANT_PATTERNS
+            .iter()
+            .any(|pattern| loose_contains(&chars, pattern))
 }
 
-/// Collapses text to lowercase alphanumerics. pi's patterns are regexes such
-/// as `service.?unavailable` and `timed? out`; comparing normalized forms lets
-/// `service_unavailable`, `Service Unavailable`, and `timedout` all match
-/// without a regex engine.
-fn retry_pattern_key(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_lowercase())
-        .collect()
+/// Whether `pattern` occurs in `text`, with `~` in the pattern matching one
+/// optional character (pi's `.?`).
+fn loose_contains(text: &[char], pattern: &str) -> bool {
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    if !pattern.contains(&'~') {
+        return text
+            .windows(pattern.len())
+            .any(|window| window == pattern.as_slice());
+    }
+    (0..=text.len()).any(|start| loose_match_at(text, start, &pattern))
+}
+
+fn loose_match_at(text: &[char], at: usize, pattern: &[char]) -> bool {
+    match pattern.split_first() {
+        None => true,
+        Some(('~', rest)) => {
+            loose_match_at(text, at, rest)
+                || (at < text.len() && loose_match_at(text, at + 1, rest))
+        }
+        Some((expected, rest)) => {
+            text.get(at) == Some(expected) && loose_match_at(text, at + 1, rest)
+        }
+    }
+}
+
+/// Whether `needle` occurs in `text` with no word character directly on
+/// either side, so `503` matches "status 503:" but not "req_011CU503xyz" or
+/// "5242880 bytes".
+fn contains_standalone(text: &str, needle: &str, is_word: impl Fn(char) -> bool) -> bool {
+    text.match_indices(needle).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + needle.len()..].chars().next();
+        !before.is_some_and(&is_word) && !after.is_some_and(&is_word)
+    })
+}
+
+/// pi's `"<key>"\s*:\s*<value>` checks: whether any `"key"` field in `text`
+/// has a value (after optional whitespace) that `value_matches` accepts.
+fn json_field_matches(text: &str, key: &str, value_matches: impl Fn(&str) -> bool) -> bool {
+    let quoted = format!("\"{key}\"");
+    text.match_indices(&quoted).any(|(start, _)| {
+        let rest = text[start + quoted.len()..].trim_start();
+        rest.strip_prefix(':')
+            .is_some_and(|value| value_matches(value.trim_start()))
+    })
+}
+
+/// pi's `request to \S+ failed, reason:` (node-fetch system errors such as a
+/// failed Google ADC token refresh).
+fn contains_request_failed_reason(text: &str) -> bool {
+    text.match_indices("request to ").any(|(start, matched)| {
+        let rest = &text[start + matched.len()..];
+        let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        url_end > 0 && rest[url_end..].starts_with(" failed, reason:")
+    })
 }
 
 /// Configuration for retrying a protocol-independent assistant operation.
@@ -1930,6 +2042,10 @@ impl Default for RetryPolicy {
     }
 }
 
+/// pi's `DEFAULT_MAX_AGENT_RETRY_DELAY_MS`: no single assistant retry
+/// backoff waits longer than this.
+pub const MAX_AGENT_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 impl RetryPolicy {
     pub fn delay_for_retry(&self, retry_index: u32) -> Duration {
         let mut delay = self.base_delay;
@@ -1938,7 +2054,7 @@ impl RetryPolicy {
         for _ in 0..retry_index.min(64) {
             delay = delay.checked_mul(2).unwrap_or(Duration::MAX);
         }
-        delay
+        delay.min(MAX_AGENT_RETRY_DELAY)
     }
 }
 
@@ -1970,11 +2086,26 @@ where
     result
 }
 
-/// The coarse text-to-token ratio used when a provider does not report usage.
-pub const CHARS_PER_TOKEN: u64 = 4;
+/// pi's `CHARS_PER_TOKEN` (3.5, utils/estimate.ts) as a fraction, so the
+/// estimate stays in integer arithmetic: tokens = ceil(chars * 2 / 7).
+const CHARS_PER_TOKEN_NUMERATOR: u64 = 7;
+const CHARS_PER_TOKEN_DENOMINATOR: u64 = 2;
 pub const ESTIMATED_IMAGE_CHARS: u64 = 4_800;
 pub const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
+/// pi's `CONTEXT_SAFETY_RATIO` (api/simple-options.ts): OpenRouter counts the
+/// input with its own tokenizer, up to 12% above the provider's count.
+const CONTEXT_SAFETY_PERCENT: u64 = 15;
+/// pi's `MIN_OUTPUT_WITH_RATIO_MARGIN`: the ratio margin is kept only while it
+/// leaves at least this much output.
+const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
 pub const MIN_MAX_TOKENS: u64 = 1;
+
+fn chars_to_tokens(chars: u64) -> u64 {
+    chars
+        .saturating_mul(CHARS_PER_TOKEN_DENOMINATOR)
+        .saturating_add(CHARS_PER_TOKEN_NUMERATOR - 1)
+        / CHARS_PER_TOKEN_NUMERATOR
+}
 /// Tokens reserved for an answer when thinking shares a response budget.
 pub const MIN_ANSWER_TOKENS: u64 = 1_024;
 
@@ -2003,8 +2134,7 @@ pub fn calculate_context_tokens(usage: &llm::Usage) -> u64 {
 /// Estimates plain-text tokens from UTF-8 bytes, matching the existing Go
 /// approximation and avoiding locale-dependent behavior.
 pub fn estimate_text_tokens(text: &str) -> u64 {
-    let bytes = text.len() as u64;
-    bytes.saturating_add(CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    chars_to_tokens(text.len() as u64)
 }
 
 /// Estimates one pi-compatible transcript message.
@@ -2025,7 +2155,7 @@ fn estimate_text_and_image_tokens(blocks: &[llm::ContentBlock]) -> u64 {
         llm::ContentBlock::Image(_) => total.saturating_add(ESTIMATED_IMAGE_CHARS),
         llm::ContentBlock::Thinking(_) | llm::ContentBlock::ToolCall(_) => total,
     });
-    bytes.saturating_add(CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    chars_to_tokens(bytes)
 }
 
 fn estimate_assistant_tokens(message: &llm::AssistantMessage) -> u64 {
@@ -2042,7 +2172,7 @@ fn estimate_assistant_tokens(message: &llm::AssistantMessage) -> u64 {
                 .saturating_add(serialized_token_bytes(&call.arguments)),
             llm::ContentBlock::Image(_) => total,
         });
-    bytes.saturating_add(CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+    chars_to_tokens(bytes)
 }
 
 fn serialized_token_bytes<T: Serialize>(value: &T) -> u64 {
@@ -2139,10 +2269,12 @@ pub fn estimate_context_tokens(context: &llm::Context) -> ContextUsageEstimate {
     }
 }
 
-/// Clamps a requested response limit to the model context window after leaving
-/// a fixed safety margin. A zero request remains zero when a context window is
-/// known, allowing callers to distinguish "unspecified" from an explicit
-/// minimum; callers that need defaults should resolve `model.max_tokens` first.
+/// pi's `clampMaxTokensToContext` (api/simple-options.ts): fits a requested
+/// response limit into the context window, leaving room for the input being
+/// counted higher than estimated. The margin is 15% of the estimated input
+/// (at least 4,096 tokens); when that would leave less than 32,768 tokens of
+/// output, only the fixed margin is kept and output is capped at 32,768, so
+/// an OpenRouter overcount still fits for a while before compaction.
 pub fn clamp_max_tokens_to_context(
     model: &llm::Model,
     context: &llm::Context,
@@ -2151,12 +2283,22 @@ pub fn clamp_max_tokens_to_context(
     if model.context_window == 0 {
         return requested_max_tokens.max(MIN_MAX_TOKENS);
     }
-    let available = model
-        .context_window
-        .saturating_sub(estimate_context_tokens(context).tokens)
-        .saturating_sub(CONTEXT_SAFETY_TOKENS)
-        .max(MIN_MAX_TOKENS);
-    requested_max_tokens.min(available)
+    let input = estimate_context_tokens(context).tokens;
+    let ratio_margin = input
+        .saturating_mul(CONTEXT_SAFETY_PERCENT)
+        .saturating_add(99)
+        / 100;
+    let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
+    let mut room = i128::from(model.context_window) - i128::from(input) - i128::from(margin);
+    if room < i128::from(MIN_OUTPUT_WITH_RATIO_MARGIN) {
+        room = i128::from(MIN_OUTPUT_WITH_RATIO_MARGIN).min(
+            i128::from(model.context_window)
+                - i128::from(input)
+                - i128::from(CONTEXT_SAFETY_TOKENS),
+        );
+    }
+    let room = u64::try_from(room.max(i128::from(MIN_MAX_TOKENS))).unwrap_or(u64::MAX);
+    requested_max_tokens.min(room)
 }
 
 /// Selects and writes the model cost corresponding to `usage`.
@@ -2730,8 +2872,9 @@ mod tests {
         let estimate = estimate_context_tokens(&context);
         assert_eq!(estimate.last_usage_index, Some(1));
         assert_eq!(estimate.usage_tokens, 100);
-        assert_eq!(estimate.trailing_tokens, 1);
-        assert_eq!(estimate.tokens, 101);
+        // "more" is four characters: ceil(4 / 3.5) = 2 tokens.
+        assert_eq!(estimate.trailing_tokens, 2);
+        assert_eq!(estimate.tokens, 102);
     }
 
     /// Hands out one byte per read so line breaks land on buffer boundaries.
@@ -2799,7 +2942,7 @@ mod tests {
         for message in [
             "service_unavailable",
             "Internal Server-Error",
-            "request timedout",
+            "request timed out",
             "RATE-LIMIT exceeded",
             "connection_refused",
         ] {
@@ -2808,5 +2951,103 @@ mod tests {
         for message in ["INSUFFICIENT QUOTA", "quota_exceeded", "all good"] {
             assert!(!is_retryable_assistant_error(&error(message)), "{message}");
         }
+    }
+
+    /// pi's classifier since 6e491cfa9: status and socket codes count only
+    /// as standalone tokens, and the patterns pi added after v0.84.3 retry.
+    #[test]
+    fn retry_classifier_matches_codes_only_as_standalone_tokens() {
+        let error = |message: &str| llm::AssistantMessage {
+            stop_reason: STOP_ERROR.to_owned(),
+            error_message: message.to_owned(),
+            ..llm::AssistantMessage::default()
+        };
+        for message in [
+            "provider request failed with status 503: overloaded upstream",
+            "429",
+            "HTTP 525 (handshake failed)",
+            "read ECONNRESET",
+            "connect ETIMEDOUT 1.2.3.4:443",
+            "Throttling error: Too many tokens, please wait before trying again.",
+            "Unable to complete this request right now. ({\"type\":\"api_error\"})",
+            "{\"type\": \"api_error\", \"message\": \"x\"}",
+            "request to https://oauth2.googleapis.com/token failed, reason: ",
+            "The service is temporarily unavailable",
+            "The provider is temporarily unavailable. Retry shortly.",
+            "The upstream provider returned an error",
+            "Provider finish_reason: error (native_finish_reason: MALFORMED_FUNCTION_CALL)",
+            "Provider stopped with: error",
+            "Provider stopped with: MALFORMED_RESPONSE",
+            "upstream_error: upstream SSE stream failed",
+            "Connection closed.",
+            "request rate increased too quickly",
+            "waited 73s in queue, reaching this model's admission ceiling of 60s",
+            "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)",
+            "Repeat the request later",
+        ] {
+            assert!(is_retryable_assistant_error(&error(message)), "{message}");
+        }
+        for message in [
+            "max_tokens must be <= 1500",
+            "invalid request req_011CU503xyz",
+            "payload of 5242880 bytes rejected",
+            "model released 2025-02-19 is not available",
+            "error code E_ECONNRESET_X",
+            "validation failed: Throttling error: quoted",
+            "{\"code\": \"1308\", \"message\": \"usage limit reached\"} 429",
+            "subscription_sharing_workplace_individual_usage_limit_exceeded 503",
+            "provider unavailable",
+        ] {
+            assert!(!is_retryable_assistant_error(&error(message)), "{message}");
+        }
+        // A 1308 prefix of a longer code is not Zhipu's usage limit.
+        assert!(is_retryable_assistant_error(&error(
+            "{\"code\":\"13080\"} 429"
+        )));
+    }
+
+    #[test]
+    fn retry_backoff_is_capped_at_sixty_seconds() {
+        let policy = RetryPolicy {
+            enabled: true,
+            max_retries: 10,
+            base_delay: Duration::from_secs(2),
+        };
+        assert_eq!(policy.delay_for_retry(2), Duration::from_secs(8));
+        assert_eq!(policy.delay_for_retry(8), MAX_AGENT_RETRY_DELAY);
+    }
+
+    #[test]
+    fn output_limit_leaves_room_for_an_input_overcount() {
+        let model = llm::Model {
+            context_window: 200_000,
+            max_tokens: 100_000,
+            ..llm::Model::default()
+        };
+        let context = |chars: usize| llm::Context {
+            messages: vec![llm::Message::User(llm::UserMessage::text(
+                "x".repeat(chars),
+                1,
+            ))],
+            ..llm::Context::default()
+        };
+        // 35,000 characters at 3.5 per token is 10,000 tokens; 15% of that
+        // is below the 4,096 floor, so 200,000 - 10,000 - 4,096 remain.
+        assert_eq!(estimate_context_tokens(&context(35_000)).tokens, 10_000);
+        assert_eq!(
+            clamp_max_tokens_to_context(&model, &context(35_000), 500_000),
+            185_904
+        );
+        // 150,000 tokens of input: the 22,500-token margin would leave less
+        // than 32,768, so only the fixed margin is kept and output is capped.
+        assert_eq!(
+            clamp_max_tokens_to_context(&model, &context(525_000), 100_000),
+            32_768
+        );
+        // Nearly full: whatever the fixed margin leaves, at least one token.
+        assert_eq!(
+            clamp_max_tokens_to_context(&model, &context(693_000), 100_000),
+            1
+        );
     }
 }

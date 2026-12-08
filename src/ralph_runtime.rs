@@ -59,6 +59,7 @@ pub struct RalphRuntime {
     store: ralph::Store,
     base_system_prompt: Arc<Mutex<String>>,
     system_prompt_sync: SystemPromptSync,
+    problems: ProblemReporter,
     _subscription: agent::Subscription,
 }
 
@@ -73,6 +74,7 @@ impl RalphRuntime {
         system_prompt_sync: SystemPromptSync,
     ) -> Result<Self> {
         let notices = runtime.notice_sender();
+        let problems = ProblemReporter::new(notices.clone());
         let base_system_prompt = Arc::new(Mutex::new(base_system_prompt));
         let subscription = ralph_subscription(
             runtime.agent(),
@@ -80,21 +82,43 @@ impl RalphRuntime {
             Arc::clone(&base_system_prompt),
             Arc::clone(&system_prompt_sync),
             notices.clone(),
+            problems.clone(),
         );
         let integration = Self {
             store,
             base_system_prompt,
             system_prompt_sync,
+            problems,
             _subscription: subscription,
         };
         // An unreadable store (a `.ralph` that is a file, a vanished
         // workspace) is a Ralph problem, not a reason to refuse the session:
         // the base prompt is installed and the user is told why no loop is
         // active.
-        if let Err(error) = integration.sync_agent() {
+        integration.sync_agent_reporting();
+        // Upstream's `session_start` lists the active loops so a new session
+        // knows how to take one over; this session's own loop is already
+        // running, so only the others are worth a notice.
+        if let Ok(elsewhere) = integration.store.active_elsewhere()
+            && !elsewhere.is_empty()
+        {
+            let loops = elsewhere
+                .iter()
+                .map(|state| {
+                    let limit = if state.max_iterations > 0 {
+                        format!("/{}", state.max_iterations)
+                    } else {
+                        String::new()
+                    };
+                    format!("{} (iteration {}{limit})", state.name, state.iteration)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             notices.push(
                 "Ralph",
-                format!("could not read the loop store, so no loop is active: {error}"),
+                format!(
+                    "active loops owned by another session: {loops}. Run /ralph resume <name> to continue one here."
+                ),
             );
         }
         Ok(integration)
@@ -114,7 +138,8 @@ impl RalphRuntime {
     /// Rebuilds the active agent system prompt from the raw base prompt.
     ///
     /// Calling this before a user prompt protects against an external Ralph
-    /// lifecycle update between agent turns.
+    /// lifecycle update between agent turns. The base prompt is installed
+    /// even when the store cannot be read; the error is returned as well.
     pub fn sync_agent(&self) -> Result<()> {
         let base_system_prompt = lock(&self.base_system_prompt).clone();
         let current = self.store.current();
@@ -128,10 +153,26 @@ impl RalphRuntime {
         current.map(|_| ()).map_err(Into::into)
     }
 
+    /// [`Self::sync_agent`] for the paths that must never fail because of
+    /// Ralph: before a prompt, after a lifecycle command, after a prompt
+    /// change. A store problem becomes one notice until it changes or
+    /// clears, rather than a refused prompt on every turn; upstream's
+    /// extension errors likewise never block a turn.
+    pub fn sync_agent_reporting(&self) {
+        let problem = self.sync_agent().err().map(|error| {
+            let detail = error.to_string();
+            (
+                detail.clone(),
+                format!("could not read the loop store, so no loop is active: {detail}"),
+            )
+        });
+        self.problems.report(problem);
+    }
+
     /// Replaces the prompt beneath the current Ralph and Planner layers.
-    pub fn set_base_system_prompt(&self, prompt: impl Into<String>) -> Result<()> {
+    pub fn set_base_system_prompt(&self, prompt: impl Into<String>) {
         *lock(&self.base_system_prompt) = prompt.into();
-        self.sync_agent()
+        self.sync_agent_reporting();
     }
 
     /// Executes one Ralph lifecycle command and synchronizes state-changing
@@ -140,13 +181,46 @@ impl RalphRuntime {
     pub fn execute(&self, command: ralph::RalphCommand) -> Result<ralph::CommandResult> {
         let mutates_agent_context = !matches!(
             &command,
-            ralph::RalphCommand::List { .. } | ralph::RalphCommand::Status
+            ralph::RalphCommand::List { .. } | ralph::RalphCommand::Status { .. }
         );
         let result = self.store.execute(command)?;
         if mutates_agent_context {
-            self.sync_agent()?;
+            self.sync_agent_reporting();
         }
         Ok(result)
+    }
+}
+
+/// Shows each distinct store problem once. The key is the underlying error,
+/// so the same broken `.ralph` reported before a prompt and after a turn is
+/// still one notice; a different error, or the same one after a recovery,
+/// is shown again.
+#[derive(Clone)]
+struct ProblemReporter {
+    notices: SessionNoticeSender,
+    last: Arc<Mutex<Option<String>>>,
+}
+
+impl ProblemReporter {
+    fn new(notices: SessionNoticeSender) -> Self {
+        Self {
+            notices,
+            last: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// `problem` is the error's text and the notice to show for it; `None`
+    /// records that the store was read cleanly.
+    fn report(&self, problem: Option<(String, String)>) {
+        let mut last = lock(&self.last);
+        match problem {
+            None => *last = None,
+            Some((key, _)) if last.as_deref() == Some(key.as_str()) => {}
+            Some((key, notice)) => {
+                self.notices.push("Ralph", notice);
+                *last = Some(key);
+            }
+        }
     }
 }
 
@@ -156,6 +230,7 @@ fn ralph_subscription(
     base_system_prompt: Arc<Mutex<String>>,
     system_prompt_sync: SystemPromptSync,
     notices: SessionNoticeSender,
+    problems: ProblemReporter,
 ) -> agent::Subscription {
     agent.subscribe(move |event| {
         if event.kind != agent::EventKind::TurnEnd {
@@ -174,6 +249,7 @@ fn ralph_subscription(
         let base_system_prompt = lock(&base_system_prompt).clone();
         match store.prepare_next_turn(&base_system_prompt, assistant) {
             Ok(preparation) => {
+                problems.report(None);
                 system_prompt_sync(preparation.system_prompt);
                 if preparation.completed
                     && let Some(state) = preparation.active_loop
@@ -187,10 +263,13 @@ fn ralph_subscription(
                     );
                 }
             }
-            Err(error) => notices.push(
-                "Ralph",
-                format!("could not update the loop after this turn: {error}"),
-            ),
+            Err(error) => {
+                let detail = error.to_string();
+                problems.report(Some((
+                    detail.clone(),
+                    format!("could not update the loop after this turn: {detail}"),
+                )));
+            }
         }
     })
 }
@@ -374,6 +453,63 @@ mod tests {
         assert!(runtime.drain_notices().iter().any(|notice| {
             notice.kind == "Ralph" && notice.text.contains("could not read the loop store")
         }));
+
+        drop(integration);
+        runtime.close().expect("close runtime");
+        fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn attach_names_the_active_loops_another_session_owns() {
+        let directory = temporary_directory();
+        ralph::Store::new(&directory, "other-session")
+            .start(
+                "their-loop",
+                "task",
+                ralph::LoopOptions {
+                    max_iterations: 5,
+                    ..ralph::LoopOptions::default()
+                },
+            )
+            .expect("start their loop");
+        let store = ralph::Store::new(&directory, "test-session");
+        store
+            .start("our-loop", "task", ralph::LoopOptions::default())
+            .expect("start our loop");
+        let mut runtime = SessionRuntime::open(SessionOptions {
+            cwd: directory.clone(),
+            sessions_dir: Some(directory.join("sessions")),
+            selection: SessionSelection::NoSession,
+            system_prompt: "base prompt".to_owned(),
+            model: model(),
+            ..SessionOptions::default()
+        })
+        .expect("open runtime");
+        let agent = runtime.agent().clone();
+        let prompt_sync: SystemPromptSync = {
+            let agent = agent.clone();
+            Arc::new(move |prompt| agent.set_system_prompt(prompt))
+        };
+        let integration =
+            RalphRuntime::attach(&runtime, store, "base prompt".to_owned(), prompt_sync)
+                .expect("attach Ralph");
+
+        let notices = runtime
+            .drain_notices()
+            .into_iter()
+            .filter(|notice| notice.kind == "Ralph")
+            .map(|notice| notice.text)
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("their-loop (iteration 1/5)"));
+        assert!(notices[0].contains("/ralph resume"));
+        assert!(!notices[0].contains("our-loop"));
+        assert!(
+            agent
+                .state()
+                .system_prompt
+                .contains("[RALPH LOOP - our-loop - Iteration 1/50]")
+        );
 
         drop(integration);
         runtime.close().expect("close runtime");

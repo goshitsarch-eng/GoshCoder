@@ -13,7 +13,8 @@ use crossterm::{
 
 use crate::{
     catalog::{
-        AuthKind, Catalog, CatalogError, Credential, CredentialKind, CredentialStore, Provider,
+        self, AuthKind, Catalog, CatalogError, Credential, CredentialKind, CredentialStore,
+        Provider,
     },
     config, grok_accounts, grok_cli, meta_muse, oauth,
 };
@@ -161,6 +162,9 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let key = read_secret(&format!("Enter the API key for {provider_id}: "))?;
             if key.is_empty() {
                 return Err(command_error("no key provided"));
+            }
+            if let Some(note) = catalog::interpreted_key_note(&key) {
+                eprintln!("note: {note}");
             }
             let mut credential = Credential::api_key(key);
             // Cloudflare resolves nothing from a key alone; the ids are

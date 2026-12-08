@@ -234,6 +234,15 @@ pub struct AssistantMessage {
         skip_serializing_if = "String::is_empty"
     )]
     pub response_id: String,
+    /// pi's `providerThinkingLevel`: the provider-native effort this reply
+    /// was produced at, recorded by protocols that replay it (Anthropic's
+    /// per-message effort markers). Absent for unmanaged replies.
+    #[serde(
+        rename = "providerThinkingLevel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Value>,
     #[serde(default)]
@@ -295,6 +304,7 @@ impl Default for AssistantMessage {
             model: String::new(),
             response_model: String::new(),
             response_id: String::new(),
+            provider_thinking_level: None,
             diagnostics: Vec::new(),
             usage: Usage::default(),
             stop_reason: String::new(),

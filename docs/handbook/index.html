@@ -119,6 +119,7 @@ ol.steps{padding-left:1.3rem} ol.steps li{margin:.3rem 0}
 .vbadge,.sev{font-size:.7rem;font-weight:600;letter-spacing:.02em;border-radius:999px;padding:.08rem .5rem;border:1px solid currentColor;white-space:nowrap;vertical-align:middle}
 .v-runtime{color:var(--v-runtime)}.v-source{color:var(--v-source)}.v-inferred{color:var(--v-inferred)}.v-blocked{color:var(--v-blocked)}.v-na{color:var(--v-na)}.v-docs{color:var(--v-docs)}
 .sev-critical{color:var(--sev-critical)}.sev-high{color:var(--sev-high)}.sev-medium{color:var(--sev-medium)}.sev-low{color:var(--sev-low)}.sev-info{color:var(--sev-info)}
+.res-fixed{color:var(--sev-low)}.res-open{color:var(--sev-medium)}.res-kept{color:var(--sev-info)}
 
 pre.code{position:relative;background:var(--code-bg);color:var(--code-text);border:1px solid var(--border);border-radius:8px;padding:.75rem 1rem;overflow:auto;line-height:1.45}
 pre.code .copy{position:absolute;top:.35rem;right:.35rem;font:600 .72rem var(--sans);padding:.15rem .5rem;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;opacity:.85}
@@ -359,9 +360,8 @@ footer.foot{border-top:1px solid var(--border);margin-top:3rem;padding-top:1rem;
 <h3><a class="anchor" href="#audited-version" aria-label="Link to this section">#</a>Audited version and limits of this handbook <span class="vbadge v-docs" title="Documentation">Documentation</span></h3>
 
 <dl class="kv">
-<dt>Application</dt><dd>GoshCoder 0.6.0 (<code>Cargo.toml</code>); <code>make build</code> stamps <code>v0.6.0-27-g3870a05</code></dd>
-<dt>Revision</dt><dd><code>3870a054274c08c113651b614006aa9ee175cc49</code> on branch <code>claude/brave-babbage-rkr6ob</code> (27 commits after tag <code>v0.6.0</code>)</dd>
-<dt>Audit date</dt><dd>2026-10-08</dd>
+<dt>Describes</dt><dd>GoshCoder 0.7.0 (2026-12-07), built with Rust 1.100.1 (pinned in rust-toolchain.toml). Screenshots are from the 0.6.0 audit and may differ in detail.</dd>
+<dt>Audited</dt><dd>GoshCoder 0.6.0, revision <code>3870a054274c08c113651b614006aa9ee175cc49</code> on branch <code>claude/brave-babbage-rkr6ob</code> (27 commits after tag <code>v0.6.0</code>), on 2026-10-08; <a href="#findings">Audit findings</a> records what that audit found and how 0.7.0 resolved each item</dd>
 <dt>Test machine</dt><dd>Linux x86_64 container, rustc 1.97.0 / cargo 1.97.0, tmux 3.4, Chromium (Playwright) for screenshots</dd>
 <dt>Platforms</dt><dd>Release archives for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. Only Linux was run.</dd>
 </dl>
@@ -376,11 +376,10 @@ footer.foot{border-top:1px solid var(--border);margin-top:3rem;padding-top:1rem;
 
 <ul>
 <li>No plugin host, package manager, LSP, MCP server management or custom <code>models.json</code> loading (pi has these).</li>
-<li>Cloudflare AI Gateway and Workers AI models are listed but every request goes to an unusable URL (finding <a href="#F-03">F-03</a>).</li>
-<li>Amazon Bedrock works with static keys and the Bedrock bearer token only; SSO, container and web-identity credentials are detected but not used (<a href="#F-19">F-19</a>).</li>
-<li><code>-claude-tui</code>, <code>/use-default-tui</code> and <code>/use-claude-code-tui</code> do nothing or do not exist (<a href="#F-14">F-14</a>).</li>
-<li>Fullscreen mode ignores <code>NO_COLOR</code> and always draws a dark theme.</li>
-<li>Windows: no signal handling, and AltGr characters cannot be typed in the editors (inferred, <a href="#F-27">F-27</a>).</li>
+<li>Radius models (pi's <code>pi-messages</code> protocol) are in the catalog but hidden: that protocol is not ported.</li>
+<li>Amazon Bedrock uses static keys, the Bedrock bearer token, container credentials and <code>credential_process</code>; SSO, assume-role and web-identity profiles are not supported (and are not reported as configured).</li>
+<li>Windows support is built but was not run for this update: no Windows machine or cross-compiler was available.</li>
+<li>Screenshots in this handbook come from the 0.6.0 audit.</li>
 </ul>
 
 </section>
@@ -413,23 +412,23 @@ footer.foot{border-top:1px solid var(--border);margin-top:3rem;padding-top:1rem;
 <h4>Linux and macOS</h4>
 <pre class="code" data-lang="sh"><code>curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh</code></pre>
 <p>Options (pass them with <code>sh -s -- …</code> when piping): <code>--dir &lt;path&gt;</code>, <code>--version &lt;tag&gt;</code>, <code>--from-source</code>, <code>--no-modify-path</code>. The same can be set with <code>GOSHCODER_INSTALL_DIR</code>, <code>GOSHCODER_VERSION</code> and <code>GOSHCODER_FROM_SOURCE=1</code>. The default directory is the first of <code>~/.cargo/bin</code> or <code>~/.local/bin</code> that is already on <code>PATH</code>, else <code>~/.local/bin</code>.</p>
-<pre class="code" data-lang="sh"><code>curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh -s -- --version v0.6.0 --dir &quot;$HOME/bin&quot;</code></pre>
+<pre class="code" data-lang="sh"><code>curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.sh | sh -s -- --version v0.7.0 --dir &quot;$HOME/bin&quot;</code></pre>
 <h4>Windows (PowerShell)</h4>
 <pre class="code" data-lang="powershell"><code>irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1 | iex</code></pre>
 <p>The PowerShell installer takes PowerShell-style parameters: <code>-InstallDir</code> (default <code>%LOCALAPPDATA%\Programs\goshcoder</code>), <code>-Version</code>, <code>-FromSource</code>, <code>-NoModifyPath</code>. Through <code>irm | iex</code> you cannot pass them; set <code>GOSHCODER_INSTALL_DIR</code> or <code>GOSHCODER_VERSION</code> first, or download the script and run it.</p>
 <h4>What the installers do</h4>
 <ol class="steps">
 <li>Download <code>goshcoder_&lt;version&gt;_&lt;os&gt;_&lt;arch&gt;</code> (<code>.tar.gz</code>, or <code>.zip</code> on Windows) and <code>checksums.txt</code> from the GitHub release.</li>
-<li>Check the SHA-256. The PowerShell installer refuses a missing or mismatched checksum. <code>install.sh</code> also refuses a mismatch, but installs without checking when neither <code>sha256sum</code> nor <code>shasum</code> exists (<a href="#F-38">F-38</a>).</li>
+<li>Check the SHA-256 and refuse a missing or mismatched checksum. <code>install.sh</code> verifies with <code>sha256sum</code>, <code>shasum</code> or <code>openssl</code>, and refuses to install when none exists.</li>
 <li>Replace the binary in place, run <code>goshcoder version</code>, and offer to add the directory to your shell profile (only with a terminal on stdin; <code>curl | sh</code> just prints the line to add).</li>
 </ol>
-<div class="callout warn"><p><strong>Fallback to source.</strong> If <em>any</em> download step fails, both installers build the current default branch from source instead, even if you asked for a specific <code>--version</code> (<a href="#F-23">F-23</a>). Read the warnings it prints.</p></div>
+<div class="callout"><p><strong>Fallback to source.</strong> When no release is published at all, both installers build the default branch from source. When the version is known (pinned, or the latest release) but its archive cannot be downloaded, they build exactly that tag, and fail if it does not exist. A checksum problem always stops the install, and Ctrl-C stops <code>install.sh</code>.</p></div>
 <h4>From a checkout</h4>
 <pre class="code" data-lang="sh"><code>git clone https://github.com/goshitsarch-eng/goshcoder
 cd goshcoder
 make build      # release binary in bin/goshcoder, stamped with git describe
 make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)</code></pre>
-<p>Verified here: <code>make build</code> produced <code>bin/goshcoder</code> reporting <code>goshcoder v0.6.0-27-g3870a05</code>. A plain <code>cargo build</code> reports <code>0.6.0</code>.</p>
+<p><code>make build</code> stamps the binary with <code>git describe</code> (a tag, or <code>0.7.0-dev+&lt;commit&gt;</code> between releases); a plain <code>cargo build</code> reports the manifest version, <code>0.7.0</code>. rustup installs the pinned toolchain on first use.</p>
 
 </section>
 <section class="unit" id="first-launch" data-audience="user" data-topic="install interface providers" data-platform="all" data-status="runtime">
@@ -538,7 +537,7 @@ make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)</code><
 <h3><a class="anchor" href="#keyboard" aria-label="Link to this section">#</a>Keyboard shortcuts <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 
 <p>This is the full map from the key handler (<a class="src" href="../../src/state.rs"><code>src/state.rs:366</code></a>). <code>/hotkeys</code> prints a shorter version inside chat.</p>
-<div class="tablewrap"><table class=""><thead><tr><th scope="col">Keys</th><th scope="col">Action</th></tr></thead><tbody><tr><td>Enter</td><td>Send; accept the palette item; steer while a reply streams</td></tr><tr><td>Alt+Enter</td><td>Queue a follow-up for after the current reply</td></tr><tr><td>Ctrl+J · Shift+Enter · Ctrl+Enter</td><td>New line (Shift/Ctrl+Enter need the kitty keyboard protocol)</td></tr><tr><td>↑ / ↓</td><td>Move in the palette, between editor lines, or through history</td></tr><tr><td>← / → · Ctrl+B / Ctrl+F</td><td>Move one character</td></tr><tr><td>Alt+← / Alt+→ · Ctrl+← / Ctrl+→</td><td>Move one word</td></tr><tr><td>Home / End · Ctrl+A / Ctrl+E</td><td>Start or end of the current line</td></tr><tr><td>Ctrl+U / Ctrl+K / Ctrl+W</td><td>Delete to line start / to line end / the previous word (line-scoped)</td></tr><tr><td>Tab</td><td>Complete the palette selection</td></tr><tr><td>Shift+Tab</td><td>Cycle thinking levels supported by the model</td></tr><tr><td>Ctrl+L</td><td>Open the model picker</td></tr><tr><td>Ctrl+P · Ctrl+Shift+P</td><td>Next model / previous model (previous needs the kitty protocol)</td></tr><tr><td>Ctrl+O</td><td>Expand or collapse tool output</td></tr><tr><td>Ctrl+T</td><td>Collapse or show thinking</td></tr><tr><td>PgUp / PgDn · mouse wheel</td><td>Scroll the transcript</td></tr><tr><td>Ctrl+Home / Ctrl+End · End (empty editor)</td><td>Jump to the top / bottom</td></tr><tr><td>Esc</td><td>Close the palette; else abort a reply; else clear the draft</td></tr><tr><td>Ctrl+C</td><td>Clear the draft; abort a reply; quit (asks twice when the session is not being saved)</td></tr><tr><td>Ctrl+D</td><td>Quit when the editor is empty (no confirmation, see F-39); abort while streaming</td></tr></tbody></table></div>
+<div class="tablewrap"><table class=""><thead><tr><th scope="col">Keys</th><th scope="col">Action</th></tr></thead><tbody><tr><td>Enter</td><td>Send; accept the palette item; steer while a reply streams</td></tr><tr><td>Alt+Enter</td><td>Queue a follow-up for after the current reply</td></tr><tr><td>Ctrl+J · Shift+Enter · Ctrl+Enter</td><td>New line (Shift/Ctrl+Enter need the kitty keyboard protocol)</td></tr><tr><td>↑ / ↓</td><td>Move in the palette, between editor lines, or through history</td></tr><tr><td>← / → · Ctrl+B / Ctrl+F</td><td>Move one character</td></tr><tr><td>Alt+← / Alt+→ · Ctrl+← / Ctrl+→</td><td>Move one word</td></tr><tr><td>Home / End · Ctrl+A / Ctrl+E</td><td>Start or end of the current line</td></tr><tr><td>Ctrl+U / Ctrl+K / Ctrl+W</td><td>Delete to line start / to line end / the previous word (line-scoped)</td></tr><tr><td>Tab</td><td>Complete the palette selection</td></tr><tr><td>Shift+Tab</td><td>Cycle thinking levels supported by the model</td></tr><tr><td>Ctrl+L</td><td>Open the model picker</td></tr><tr><td>Ctrl+P · Ctrl+Shift+P</td><td>Next model / previous model (previous needs the kitty protocol)</td></tr><tr><td>Ctrl+O</td><td>Expand or collapse tool output</td></tr><tr><td>Ctrl+T</td><td>Collapse or show thinking</td></tr><tr><td>PgUp / PgDn · mouse wheel</td><td>Scroll the transcript</td></tr><tr><td>Ctrl+Home / Ctrl+End · End (empty editor)</td><td>Jump to the top / bottom</td></tr><tr><td>Esc</td><td>Close the palette; else abort a reply; else clear the draft</td></tr><tr><td>Ctrl+C</td><td>Clear the draft; abort a reply; quit (asks twice when the session is not being saved)</td></tr><tr><td>Ctrl+D</td><td>Quit when the editor is empty (asks twice, like Ctrl+C, when the session is not saved); abort while streaming</td></tr></tbody></table></div>
 <p>Line mode (see <a href="#line-mode">Line mode</a>) has a smaller set: <kbd>Enter</kbd> sends, <kbd>Ctrl</kbd>+<kbd>C</kbd> clears or (twice) exits, <kbd>Ctrl</kbd>+<kbd>D</kbd> exits on an empty line, <kbd>Ctrl</kbd>+<kbd>A</kbd>/<kbd>E</kbd>/<kbd>U</kbd>/<kbd>K</kbd>/<kbd>W</kbd> edit, <kbd>↑</kbd>/<kbd>↓</kbd> browse history.</p>
 <figure class="shot wide">
 <a class="thumb" href="screenshots/hotkeys.png" data-full="screenshots/hotkeys.png" data-caption="&lt;code&gt;/hotkeys&lt;/code&gt; inside chat."><img src="screenshots/hotkeys.png" alt="Notice listing keyboard shortcuts as printed by /hotkeys." loading="lazy"></a>
@@ -575,7 +574,7 @@ make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)</code><
 <a class="thumb" href="screenshots/status.png" data-full="screenshots/status.png" data-caption="&lt;code&gt;/status&lt;/code&gt; output."><img src="screenshots/status.png" alt="Notice listing Session, Model, Thinking, Planner, Ralph, Context, Activity and Storage." loading="lazy"></a>
 <figcaption><code>/status</code> output.</figcaption>
 </figure>
-<div class="callout warn"><p>A prompt template with the same name as a built-in command currently takes precedence over it. Check <code>/resources</code> in repositories you did not write (<a href="#F-01">F-01</a>).</p></div>
+<div class="callout warn"><p>A prompt template with the same name as a built-in command currently takes precedence over it. Built-in commands always win over templates, and a repository's own prompts load only once you <code>/trust</code> it.</p></div>
 
 </section>
 <section class="unit" id="models" data-audience="user" data-topic="providers" data-platform="all" data-status="runtime">
@@ -583,7 +582,7 @@ make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)</code><
 
 <p>Models are named <code>provider/model</code>, for example <code>anthropic/claude-sonnet-5</code>. A bare id works when only one configured provider has it.</p>
 <ul>
-<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value stops chat from starting, <a href="#F-47">F-47</a>); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Meta Muse, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
+<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Meta Muse, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
 <li><strong>In chat</strong> use <code>/model</code>, <kbd>Ctrl</kbd>+<kbd>L</kbd>, or <kbd>Ctrl</kbd>+<kbd>P</kbd> to cycle. A choice made this way (or by a first login) is remembered; <code>-m</code> is not.</li>
 <li><strong>Reasoning</strong>: levels are <code>off</code>, <code>minimal</code>, <code>low</code>, <code>medium</code> (default), <code>high</code>, <code>xhigh</code>, <code>max</code>. Each model supports a subset, and the requested level is clamped to it; <code>/thinking</code> and <kbd>Shift</kbd>+<kbd>Tab</kbd> offer only supported levels. <code>-thinking &lt;level&gt;</code> sets it at startup.</li>
 </ul>
@@ -634,14 +633,13 @@ goshcoder auth logout anthropic     # remove a stored credential</code></pre>
 <section class="unit" id="tools" data-audience="user" data-topic="tools security" data-platform="all" data-status="runtime">
 <h3><a class="anchor" href="#tools" aria-label="Link to this section">#</a>Tools the model can use <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 
-<p>Tools are on by default in chat and <strong>off</strong> in <code>goshcoder run</code> unless you pass <code>-tools</code>. <code>-tools=false</code> turns off the file, shell and web tools in chat, but see the warning below. <code>/tools</code> lists what is active.</p>
+<p>Tools are on by default in chat and <strong>off</strong> in <code>goshcoder run</code> unless you pass <code>-tools</code>. <code>-tools=false</code> turns off the file, shell and web tools in chat, in every Planner phase, and turns Ralph off unless <code>-ralph</code> is also given. <code>/tools</code> lists what is active.</p>
 <figure class="shot wide">
 <a class="thumb" href="screenshots/tool-cards-expanded.png" data-full="screenshots/tool-cards-expanded.png" data-caption="Ctrl+O expands every tool card to its full output (up to 2,000 lines)."><img src="screenshots/tool-cards-expanded.png" alt="Expanded ls tool card listing .git/, README.md, notes.txt and src/, with the hint ctrl+o to collapse." loading="lazy"></a>
 <figcaption>Ctrl+O expands every tool card to its full output (up to 2,000 lines).</figcaption>
 </figure>
-<div class="tablewrap"><table class="wrapcode"><thead><tr><th scope="col">Tool</th><th scope="col">Parameters</th><th scope="col">Limits and notes</th></tr></thead><tbody><tr><td><code>read</code></td><td>path, offset, limit</td><td>Up to 50 KiB per call (within the first ~2 MB of a file); UTF-8 text only</td></tr><tr><td><code>write</code></td><td>path, content</td><td>Atomic; creates parent directories; keeps existing permissions</td></tr><tr><td><code>edit</code></td><td>path, old_text, new_text</td><td>old_text must occur exactly once; files up to 10 MiB</td></tr><tr><td><code>ls</code></td><td>path, limit</td><td>Default 500 entries; output up to 30 KiB</td></tr><tr><td><code>grep</code></td><td>pattern, path, glob, ignoreCase, literal, context, limit</td><td>Built-in regex engine; uses git's file list when available; files over 4 MiB skipped</td></tr><tr><td><code>find</code></td><td>pattern, path, limit</td><td>Glob with ** and {a,b}; default 1,000 results</td></tr><tr><td><code>bash</code></td><td>command</td><td>Runs <code>sh -c</code> in the workspace (F-09); 120 s timeout; first 30 KiB of output kept (F-10); no stdin</td></tr><tr><td><code>web_search</code></td><td>query or queries, numResults, recencyFilter, domainFilter, provider</td><td>See Web search</td></tr><tr><td><code>mcp</code></td><td>server, search, tool, args</td><td>Linux desktop control, only when computer-use-linux is installed</td></tr><tr><td><code>image_gen</code></td><td>prompt, image, aspect_ratio</td><td>Grok Imagine, only with a Grok CLI login</td></tr><tr><td><code>ralph_start, ralph_done</code></td><td>loop fields</td><td>Ralph loops (chat only, on by default)</td></tr><tr><td><code>planner_submit_plan</code></td><td>filePath</td><td>Only in Planner mode</td></tr><tr><td><code>aperture_connector_*</code></td><td>varies</td><td>Only with Aperture connectors enabled</td></tr></tbody></table></div>
-<p>File tools are confined to the workspace (the directory you started in, or <code>-C &lt;dir&gt;</code>): paths outside it and symbolic links pointing out are refused, and writes to the same file are serialised. The checks are made before each operation, so they are not proof against another process swapping directories at the same moment, and hard links are not detected (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and your environment, including API keys (<a href="#F-61">F-61</a>).</p>
-<div class="callout danger"><p><strong><code>-tools=false</code> is not a guarantee of read-only chat.</strong> If the Planner is in its planning or executing phase for this repository (possibly set by another window), it adds write/edit or full tools (<a href="#F-02">F-02</a>). Ralph tools also stay available.</p></div>
+<div class="tablewrap"><table class="wrapcode"><thead><tr><th scope="col">Tool</th><th scope="col">Parameters</th><th scope="col">Limits and notes</th></tr></thead><tbody><tr><td><code>read</code></td><td>path, offset, limit</td><td>Streams the file, so any line is reachable; up to 2,000 lines or 50 KB per call, with a notice naming the next <code>offset</code>; UTF-8 text only</td></tr><tr><td><code>write</code></td><td>path, content</td><td>Atomic; creates parent directories; keeps existing permissions</td></tr><tr><td><code>edit</code></td><td>path, edits[{oldText, newText}] (or old_text/new_text)</td><td>Each oldText must occur exactly once (whitespace-tolerant matching as in pi); untouched lines keep their own line endings; files up to 10 MiB</td></tr><tr><td><code>ls</code></td><td>path, limit</td><td>Default 500 entries; output up to 30 KiB</td></tr><tr><td><code>grep</code></td><td>pattern, path, glob, ignoreCase, literal, context, limit</td><td>Built-in regex engine; uses git's file list when available; globs and printed paths are relative to <code>path</code>; files over 4 MiB are skipped and counted</td></tr><tr><td><code>find</code></td><td>pattern, path, limit</td><td>Glob with ** and {a,b}; default 1,000 results</td></tr><tr><td><code>bash</code></td><td>command, timeout</td><td>Runs bash in the workspace (<code>/bin/bash</code>, else <code>bash</code> on PATH, else <code>sh</code>; Git Bash on Windows); optional <code>timeout</code> in seconds, 120 s without one; keeps the last 2,000 lines or 50 KB and saves the whole output to a 0600 temp file; no stdin</td></tr><tr><td><code>web_search</code></td><td>query or queries, numResults, recencyFilter, domainFilter, provider</td><td>See Web search</td></tr><tr><td><code>mcp</code></td><td>server, search, tool, args</td><td>Linux desktop control, only when computer-use-linux is installed</td></tr><tr><td><code>image_gen</code></td><td>prompt, image, aspect_ratio</td><td>Grok Imagine, only with a Grok CLI login</td></tr><tr><td><code>ralph_start, ralph_done</code></td><td>loop fields</td><td>Ralph loops (chat only, on by default)</td></tr><tr><td><code>planner_submit_plan</code></td><td>filePath</td><td>Only while planning</td></tr><tr><td><code>planner_mark_done</code></td><td>step</td><td>Only while executing an approved plan</td></tr><tr><td><code>aperture_connector_*</code></td><td>varies</td><td>Only with Aperture connectors enabled; <code>aperture_connector_output</code> pages a large result</td></tr></tbody></table></div>
+<p>File tools are confined to the workspace (the directory you started in, or <code>-C &lt;dir&gt;</code>): paths outside it and symbolic links pointing out are refused, and writes to the same file are serialised. The checks are made before each operation, so they are not proof against another process swapping directories at the same moment, and hard links are not detected (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and your whole environment, including API keys, as pi's does (<a href="#F-61">F-61</a>).</p>
 
 </section>
 <section class="unit" id="compaction" data-audience="user" data-topic="agent" data-platform="all" data-status="runtime">
@@ -652,7 +650,7 @@ goshcoder auth logout anthropic     # remove a stored credential</code></pre>
 <a class="thumb" href="screenshots/compaction.png" data-full="screenshots/compaction.png" data-caption="&lt;code&gt;/compact&lt;/code&gt; replaced older turns with a summary and kept the two most recent messages."><img src="screenshots/compaction.png" alt="Notice: Context compacted: 441 tokens → summary + 2 recent messages." loading="lazy"></a>
 <figcaption><code>/compact</code> replaced older turns with a summary and kept the two most recent messages.</figcaption>
 </figure>
-<p>Compaction cannot be interrupted, and queued messages are dropped when it finishes (a notice says so). If the provider fails while summarising before a prompt, the prompt is not sent (<a href="#F-11">F-11</a>); switch model or wait and retry.</p>
+<p>Compaction also runs between the turns of a long run. <kbd>Esc</kbd> cancels it, messages you queue meanwhile are kept, and summary requests are retried like any turn. If summarising still fails before a prompt, you get a notice and the prompt is sent anyway; a summary cut off at the token limit is refused rather than replacing your history.</p>
 
 </section>
 <section class="unit" id="errors-retries" data-audience="user" data-topic="agent providers troubleshooting" data-platform="all" data-status="runtime">
@@ -660,8 +658,8 @@ goshcoder auth logout anthropic     # remove a stored credential</code></pre>
 
 <p>Transient provider failures (HTTP 429 and 5xx, rate limits, overloads, timeouts, dropped streams) are retried up to three times after 2, 4 and 8 seconds. The status bar counts down; <kbd>Esc</kbd> cancels the wait. Other errors appear as <code>× Error</code> with the provider's message; quota and billing errors are not retried.</p>
 <figure class="shot wide">
-<a class="thumb" href="screenshots/retry-countdown.png" data-full="screenshots/retry-countdown.png" data-caption="A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt."><img src="screenshots/retry-countdown.png" alt="Error cards for status 500, notices Retrying in 2s (attempt 2 of 4) and Retrying in 4s (attempt 3 of 4), and a status bar reading Retrying in 3s · attempt 3/4." loading="lazy"></a>
-<figcaption>A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt.</figcaption>
+<a class="thumb" href="screenshots/retry-countdown.png" data-full="screenshots/retry-countdown.png" data-caption="A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt. (Captured in 0.6.0; 0.7.0 words it “retry 1 of 3” everywhere and keeps the notice above the eventual answer.)"><img src="screenshots/retry-countdown.png" alt="Error cards for status 500, notices Retrying in 2s (attempt 2 of 4) and Retrying in 4s (attempt 3 of 4), and a status bar reading Retrying in 3s · attempt 3/4." loading="lazy"></a>
+<figcaption>A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt. (Captured in 0.6.0; 0.7.0 words it “retry 1 of 3” everywhere and keeps the notice above the eventual answer.)</figcaption>
 </figure>
 <figure class="shot wide">
 <a class="thumb" href="screenshots/error-400.png" data-full="screenshots/error-400.png" data-caption="A non-retryable error (HTTP 400) ends the turn."><img src="screenshots/error-400.png" alt="Error card: provider request failed with status 400." loading="lazy"></a>
@@ -692,7 +690,7 @@ goshcoder auth logout anthropic     # remove a stored credential</code></pre>
 <ol class="steps">
 <li><code>/tree</code> lists your messages as numbered rewind points, with labels and other branches.</li>
 <li><code>/fork N</code> rewinds to just before message N. In fullscreen, message N is put back in the editor so you can change it and press <kbd>Enter</kbd> to take the conversation another way. <code>/fork</code> on a point from another branch jumps back to that branch.</li>
-<li><code>/label N name</code> names a point; labels show in <code>/tree</code>. Labels cannot be removed from chat (<a href="#F-35">F-35</a>).</li>
+<li><code>/label N name</code> names a point; labels show in <code>/tree</code>. <code>/label N</code> with no name removes a label.</li>
 <li><code>/clone</code> copies the current branch into a new session file and switches to it.</li>
 </ol>
 <p>All of this needs a recorded session and an idle agent.</p>
@@ -720,7 +718,7 @@ goshcoder sessions import copy.jsonl          # adopt into this workspace
 <a class="thumb" href="screenshots/export-html-transcript.png" data-full="screenshots/export-html-transcript.png" data-caption="An HTML export opened in a browser."><img src="screenshots/export-html-transcript.png" alt="Exported HTML transcript titled Due dates spike with session metadata and message cards." loading="lazy"></a>
 <figcaption>An HTML export opened in a browser.</figcaption>
 </figure>
-<div class="callout warn"><p>Bare <code>/export</code> writes <code>goshcoder-session-&lt;id&gt;.html</code> into the project directory, where it can be committed by accident (<a href="#F-07">F-07</a>). Give it a path outside the repository.</p></div>
+<div class="callout warn"><p>Bare <code>/export</code> writes <code>goshcoder-session-&lt;id&gt;.html</code> to <code>exports/</code> in the agent directory (mode 0700), not into the project where pi puts it, so it cannot be committed by accident. Give it a path outside the repository.</p></div>
 <h4>Sharing</h4>
 <p><code>/share</code> explains what will be uploaded and waits for <code>/share confirm</code>; <code>goshcoder sessions share &lt;id&gt; --yes</code> does the same from the shell. It uploads the HTML page as a <strong>secret</strong> gist through the GitHub CLI (<code>gh</code> must be logged in). Secret gists are unlisted, not private. Set <code>GOSHCODER_SHARE_VIEWER_URL</code> to print a viewer link.</p>
 
@@ -731,10 +729,10 @@ goshcoder sessions import copy.jsonl          # adopt into this workspace
 <pre class="code" data-lang="sh"><code>goshcoder sessions                      # this workspace (same as: sessions list)
 goshcoder sessions list --all            # every workspace
 goshcoder sessions show &lt;id&gt; [--full]    # details and one-line previews
-goshcoder sessions rm &lt;id&gt;               # delete — no confirmation
-goshcoder sessions gc --older-than 30d   # dry run across ALL workspaces
-goshcoder sessions gc --older-than 30d --keep-named --yes</code></pre>
-<div class="callout danger"><p><code>sessions rm</code> deletes at once, and a prefix that matches nothing here can match a session in another workspace (<a href="#F-08">F-08</a>). <code>gc --yes</code> deletes across all workspaces. There is no trash.</p></div>
+goshcoder sessions rm &lt;id&gt;... [--yes]    # asks first on a terminal
+goshcoder sessions gc --older-than 30d   # dry run for this workspace
+goshcoder sessions gc --older-than 30d --keep-named --all --yes</code></pre>
+<div class="callout warn"><p>There is no trash. <code>sessions rm</code> resolves every reference before deleting anything, asks for confirmation (or needs <code>--yes</code> without a terminal), and refuses a prefix that only matches a session in another workspace; give that session's full id or path instead. <code>gc</code> covers this workspace unless <code>--all</code> is given.</p></div>
 <p>The <code>sessions</code> subcommands always use the default session directory; they have no <code>-sessions-dir</code> option (pass a full path instead).</p>
 
 </section>
@@ -762,7 +760,7 @@ goshcoder sessions gc --older-than 30d --keep-named --yes</code></pre>
 <a class="thumb" href="screenshots/resources-report.png" data-full="screenshots/resources-report.png" data-caption="&lt;code&gt;/resources&lt;/code&gt; with a project &lt;code&gt;AGENTS.md&lt;/code&gt; and a workspace &lt;code&gt;SYSTEM.md&lt;/code&gt;; the warning appears only here."><img src="screenshots/resources-report.png" alt="Resources report listing a custom system file, AGENTS.md, a /review template and a warning that SYSTEM.md replaces the whole system prompt." loading="lazy"></a>
 <figcaption><code>/resources</code> with a project <code>AGENTS.md</code> and a workspace <code>SYSTEM.md</code>; the warning appears only here.</figcaption>
 </figure>
-<div class="callout danger"><p><strong>Repositories you did not write:</strong> a workspace <code>SYSTEM.md</code> replaces the system prompt with no notice at startup (<a href="#F-06">F-06</a>), and a prompt template can take over a built-in command such as <code>/clear</code> (<a href="#F-01">F-01</a>). Run <code>/resources</code> first.</p></div>
+<div class="callout danger"><p><strong>Repositories you did not write:</strong> a workspace's own <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, prompts and skills load only after <code>/trust</code> (or <code>goshcoder trust</code>), as in pi; until then chat names them at startup. A trusted workspace <code>SYSTEM.md</code> replaces the whole system prompt, which chat also says at startup. Read them before trusting a repository you did not write.</p></div>
 <h4>Template syntax</h4>
 <p>Optional front matter (<code>---</code>, <code>description:</code>, <code>argument-hint:</code>, <code>---</code>). In the body, <code>$1</code>…<code>$N</code>, <code>$@</code> / <code>$ARGUMENTS</code>, <code>${1:-default}</code>, <code>${@:2}</code> and <code>$$</code> are replaced; arguments are split like a shell command line.</p>
 <p><code>/system</code> shows the current system prompt; <code>/system &lt;text&gt;</code> replaces it for the rest of this session.</p>
@@ -795,7 +793,7 @@ goshcoder prompts list | backup [path] | restore &lt;archive&gt; [--overwrite] [
 <a class="thumb" href="screenshots/btw-card.png" data-full="screenshots/btw-card.png" data-caption="A BTW answer card. The test gateway&#x27;s canned reply is shown."><img src="screenshots/btw-card.png" alt="Card titled BTW · btw-1 under the /btw command." loading="lazy"></a>
 <figcaption>A BTW answer card. The test gateway's canned reply is shown.</figcaption>
 </figure>
-<p>Settings live in <code>~/.goshcoder/agent/pi-btw.json</code>. Threads are saved with the session (newest 50) and come back with <code>-continue</code>/<code>-resume</code>, but not after an in-chat <code>/resume</code> (<a href="#F-12">F-12</a>). In line mode <code>/btw bring</code> loses the text (<a href="#F-55">F-55</a>).</p>
+<p>Settings live in <code>~/.goshcoder/agent/pi-btw.json</code>; <code>/btw settings model|thinking &lt;value&gt;</code> changes them and <code>main</code> goes back to the main thread's choice. Anything after <code>/btw</code> is a question unless it is exactly a subcommand (<code>list</code>; <code>resume &lt;id&gt; …</code> or <code>bring &lt;id&gt; …</code> with an existing id; <code>settings …</code>). Threads follow the open session: each is saved with it (newest 50) and comes back with <code>-continue</code>, <code>-resume</code> or an in-chat <code>/resume</code>; <code>/new</code> and <code>/clear</code> discard them. In line mode <code>/btw bring</code> prints the text for you to paste.</p>
 
 </section>
 <section class="unit" id="ralph" data-audience="user" data-topic="extensions" data-platform="all" data-status="runtime">
@@ -805,14 +803,15 @@ goshcoder prompts list | backup [path] | restore &lt;archive&gt; [--overwrite] [
 <pre class="code" data-lang="sh"><code>/ralph start duedates Add due dates to todo items [--max-iterations 20]
 /ralph            # status of this session&#x27;s loop
 /ralph list [--archived]
-/ralph stop [name]     # ends the loop (it is marked completed)
-/ralph resume &lt;name&gt; · /ralph archive &lt;name&gt; · /ralph delete &lt;name&gt;
-goshcoder ralph list | start | stop | resume | archive | delete</code></pre>
+/ralph stop [name]     # pauses the loop; /ralph resume &lt;name&gt; continues it
+/ralph complete [name] # marks it finished
+/ralph status [name] · /ralph archive &lt;name&gt; · /ralph delete &lt;name&gt;
+goshcoder ralph list | start | status | stop | complete | resume | archive | delete</code></pre>
 <figure class="shot wide">
 <a class="thumb" href="screenshots/ralph-loop.png" data-full="screenshots/ralph-loop.png" data-caption="Iteration 1 of a loop: the injected instructions and the first reply."><img src="screenshots/ralph-loop.png" alt="Transcript showing the Ralph loop instructions (iteration 1/50) and a reply." loading="lazy"></a>
 <figcaption>Iteration 1 of a loop: the injected instructions and the first reply.</figcaption>
 </figure>
-<p>Loop files live in the workspace's <code>.ralph/</code> directory. Ralph is on by default in chat; <code>-ralph=false</code> turns it off. Known problems: a stopped loop cannot be resumed, loops are orphaned when chat restarts, and <code>goshcoder ralph status</code> never shows a loop (<a href="#F-15">F-15</a>, <a href="#F-32">F-32</a>). If <code>.ralph</code> is a symlink every prompt fails; start with <code>-ralph=false</code> (<a href="#F-16">F-16</a>).</p>
+<p>Loop files live in the workspace's <code>.ralph/</code> directory. Ralph is on by default in chat; <code>-ralph=false</code> turns it off, and so does <code>-tools=false</code> unless <code>-ralph</code> is given. A loop belongs to the session that started or resumed it, so <code>-continue</code> keeps it; a loop started with <code>goshcoder ralph start</code> belongs to the next chat that picks it up, and chat names loops another session owns. A broken <code>.ralph</code> (a symlink, say) is reported once and never blocks a prompt.</p>
 
 </section>
 <section class="unit" id="planner" data-audience="user" data-topic="extensions" data-platform="all" data-status="runtime">
@@ -853,7 +852,7 @@ goshcoder ralph list | start | stop | resume | archive | delete</code></pre>
 /planner-review https://github.com/o/r/pull/1   # needs gh
 /planner-annotate docs/design.md  # a file, folder, or http(s) URL
 /planner-last                     # the latest assistant reply</code></pre>
-<p>The phase and checklist are stored per repository in <code>~/.goshcoder/agent/planner/</code> and shared by every window on that repository. The page accepts requests only from this machine with a matching Host header. Caveats: the planning gate does not cover desktop control, gateway tools or Ralph (<a href="#F-05">F-05</a>); an executing phase can give tools to a <code>-tools=false</code> session (<a href="#F-02">F-02</a>); the “Select line” button does nothing (<a href="#F-54">F-54</a>).</p>
+<p>The phase and checklist are stored per repository in <code>~/.goshcoder/agent/planner/</code> and shared by every window on that repository. The page accepts requests only from this machine with a matching Host header. While planning only an allow-list of tools is offered (read, ls, grep, find, Markdown-only write and edit, web search, Aperture's list/search/describe, and <code>planner_submit_plan</code>); executing restores the session's own tools plus <code>planner_mark_done</code>, and never adds tools a <code>-tools=false</code> session lacks.</p>
 
 </section>
 <section class="unit" id="omniroute" data-audience="user" data-topic="extensions providers" data-platform="all" data-status="runtime">
@@ -865,7 +864,7 @@ goshcoder omni            # status: health, server, model count
 goshcoder omni sync       # re-import /v1/models
 goshcoder omni models [search] · omni test &lt;model&gt; · omni dashboard · omni config</code></pre>
 <p>The same commands work in chat as <code>/omni …</code>. Seven routing aliases (<code>auto</code>, <code>auto/coding</code>, <code>auto/fast</code>, <code>auto/cheap</code>, <code>auto/offline</code>, <code>auto/smart</code>, <code>auto/lkgp</code>) always come first. <code>OMNIROUTE_URL</code> overrides the stored server; the key lives in <code>auth.json</code> or <code>OMNIROUTE_API_KEY</code>; without a key the public placeholder is used. Settings are in <code>~/.goshcoder/agent/omniroute.json</code>.</p>
-<p>Setting <code>"toolCalling": false</code> on a model in that file sends it through the prompt-emulated tool adapter, but the next <code>sync</code> or <code>setup</code> removes the setting (<a href="#F-17">F-17</a>). <code>setup</code> ignores a URL given as an argument (<a href="#F-52">F-52</a>).</p>
+<p>A model the gateway reports with <code>tool_calling: false</code>, or one matching a glob in <code>promptToolModels</code>, goes through the prompt-emulated tool adapter; <code>promptToolModels</code>, <code>includeModels</code> and <code>excludeModels</code> live outside the synced list, so a <code>sync</code> keeps them. <code>setup [url]</code> uses a URL given as an argument.</p>
 <p>This handbook's screenshots were made with OmniRoute pointed at a local test gateway.</p>
 
 </section>
@@ -877,7 +876,7 @@ goshcoder omni models [search] · omni test &lt;model&gt; · omni dashboard · o
 goshcoder aperture status | sync | providers | connectors
 goshcoder aperture settings [&lt;key&gt; &lt;value&gt;]   # e.g. connectors.enabled enabled
 goshcoder aperture pin &lt;tool&gt; · unpin &lt;tool&gt;</code></pre>
-<p>In chat: <code>/aperture …</code>, <code>/aperture:onboarding</code>, <code>/aperture:settings</code>. Configuration is in <code>~/.goshcoder/agent/extensions/aperture.json</code>, with a model cache beside it so models load offline. Connectors are off by default and the wizard does not offer them; enable them with <code>settings connectors.enabled enabled</code> and start a new session (<a href="#F-53">F-53</a>).</p>
+<p>In chat: <code>/aperture …</code>, <code>/aperture:onboarding</code>, <code>/aperture:settings</code>. Configuration is in <code>~/.goshcoder/agent/extensions/aperture.json</code>, with a model cache beside it so models load offline. Connectors are off by default; the wizard asks whether to enable them, and <code>pin</code>/<code>status</code> say when pinned tools are inactive. A large connector result is paged with <code>aperture_connector_output</code>.</p>
 <p>Not tested here (no gateway available); the description comes from the code.</p>
 
 </section>
@@ -916,16 +915,16 @@ goshcoder grok-cli accounts [add [label] | login &lt;n&gt; | logout &lt;n&gt; | 
   &quot;kagiApiKey&quot;: &quot;$KAGI_API_KEY&quot;, // or set KAGI_API_KEY
   &quot;exaApiKey&quot;: &quot;$EXA_API_KEY&quot;    // optional
 }</code></pre>
-<p>In <code>auto</code> mode an OpenAI or ChatGPT (Codex) login is used for plain searches; searches with a recency filter or a different result count, and failed OpenAI searches, go to Exa's public endpoint without a key (<a href="#F-50">F-50</a>).</p>
+<p>In <code>auto</code> mode a ChatGPT (Codex) login is tried first, then Exa (with <code>EXA_API_KEY</code>, or its public endpoint without one), then an OpenAI API key, then Kagi when a key is set; filters and result counts do not change the order. Cancelling a search returns at once.</p>
 <p>Not exercised against live search services.</p>
 
 </section>
 <section class="unit" id="desktop-control" data-audience="user" data-topic="tools extensions" data-platform="linux" data-status="source">
 <h3><a class="anchor" href="#desktop-control" aria-label="Link to this section">#</a>Desktop control on Linux <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
-<p>If the <a href="https://github.com/agent-sh/computer-use-linux">computer-use-linux</a> server is installed (<code>COMPUTER_USE_LINUX_BIN</code>, then <code>PATH</code>, then <code>~/.local/bin</code>), chat registers an <code>mcp</code> tool that lets the model read accessibility trees, take screenshots and send input. GoshCoder also adds the server to <code>~/.goshcoder/agent/mcp.json</code> (<a href="#F-49">F-49</a>).</p>
-<pre class="code" data-lang="sh"><code>npm install -g @agent-sh/computer-use-linux    # or: cargo install computer-use-linux
-computer-use-linux doctor</code></pre>
+<p>If the <a href="https://github.com/agent-sh/computer-use-linux">computer-use-linux</a> server is installed (<code>COMPUTER_USE_LINUX_BIN</code> as an absolute path to an executable, then absolute <code>PATH</code> entries, then <code>~/.local/bin</code>), chat registers an <code>mcp</code> tool that lets the model read accessibility trees, take screenshots and send input. The server gets only the desktop environment variables, never your API keys. GoshCoder no longer writes <code>mcp.json</code>; an entry an earlier release left there is reported so you can remove it.</p>
+<pre class="code" data-lang="sh"><code>npm install -g @avifen/computer-use-linux    # or: cargo install computer-use-linux
+computer-use-linux doctor | jq .readiness</code></pre>
 <p>Linux only. Not exercised (no desktop session in the test container).</p>
 
 </section>
@@ -939,7 +938,7 @@ printf &#x27;summarise README.md\n/exit\n&#x27; | goshcoder chat -no-session</co
 <a class="thumb" href="screenshots/line-mode.png" data-full="screenshots/line-mode.png" data-caption="Line-mode chat with a tool call and &lt;code&gt;/status&lt;/code&gt;."><img src="screenshots/line-mode.png" alt="Plain terminal text: a prompt, a tool call line, the reply, token counts and the /status output." loading="lazy"></a>
 <figcaption>Line-mode chat with a tool call and <code>/status</code>.</figcaption>
 </figure>
-<p>In line mode, <kbd>Ctrl</kbd>+<kbd>C</kbd> during a reply aborts it (Unix only); twice at an empty prompt exits. Output is not sanitised for escape sequences (<a href="#F-21">F-21</a>).</p>
+<p>In line mode, <kbd>Ctrl</kbd>+<kbd>C</kbd> during a reply aborts it (Unix only); twice at an empty prompt exits. Terminal escape sequences in model and tool output are removed before printing (from stdout only when it is a terminal).</p>
 
 </section>
 <section class="unit" id="run-mode" data-audience="user" data-topic="interface tools" data-platform="all" data-status="runtime">
@@ -973,11 +972,10 @@ goshcoder run -continue -tools &quot;keep going&quot;     # continue (and record
 ├── web-search.json           web search settings (hand-written)
 ├── omniroute.json            OmniRoute gateway and synced models
 ├── pi-btw.json               BTW settings
-├── mcp.json                  desktop-control server entry (Linux)
 ├── planner/&lt;hash&gt;-&lt;repo&gt;.json      Planner phase per repository
 ├── extensions/aperture.json, aperture-cache.json, meta-muse-models.json
 └── grok-cli/accounts.json, quota-cache.json, config.json</pre>
-<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>. Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> is set, the agent directory becomes relative to the current directory (<a href="#F-48">F-48</a>).</p>
+<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>. Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
 
 </section>
 <section class="unit" id="environment" data-audience="user" data-topic="config reference" data-platform="all" data-status="source">
@@ -991,7 +989,7 @@ goshcoder run -continue -tools &quot;keep going&quot;     # continue (and record
 <h3><a class="anchor" href="#accessibility" aria-label="Link to this section">#</a>Accessibility <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
 <ul>
-<li>Fullscreen uses fixed colours on a near-black background and ignores <code>NO_COLOR</code>; most text has good contrast (body text about 15:1, muted text about 5.8:1), but the status-bar key hints are about 2.6:1 (<a href="#F-40">F-40</a>).</li>
+<li>Fullscreen uses fixed colours on a near-black background (body text about 15:1, muted text and key hints about 5.8:1); with <code>NO_COLOR</code> set it uses the terminal's own colours, showing the selection in reverse video.</li>
 <li>Fullscreen redraws about ten times a second while busy and uses the alternate screen, which many screen readers handle poorly. <strong>Line mode</strong> (<code>-fullscreen=false</code>) is plain text and honours <code>NO_COLOR</code>.</li>
 <li>Everything is reachable from the keyboard; the mouse is only used for scrolling.</li>
 <li>The Planner review page is a normal web page with buttons, a text area and a light/dark theme toggle.</li>
@@ -1001,7 +999,7 @@ goshcoder run -continue -tools &quot;keep going&quot;     # continue (and record
 <section class="unit" id="platforms" data-audience="user" data-topic="install interface" data-platform="linux macos windows" data-status="source">
 <h3><a class="anchor" href="#platforms" aria-label="Link to this section">#</a>Platform differences <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
-<div class="tablewrap"><table class=""><thead><tr><th scope="col">Area</th><th scope="col">Linux / macOS</th><th scope="col">Windows</th></tr></thead><tbody><tr><td>Signals</td><td>SIGTERM/SIGHUP end chat cleanly (exit 128+n); verified on Linux</td><td>No handling; closing the console skips the session close</td></tr><tr><td>File permissions</td><td>0600 files, 0700 directories</td><td>Inherited ACLs</td></tr><tr><td>bash tool</td><td><code>sh -c</code></td><td><code>bash.exe</code> from PATH (not the WSL launcher), else <code>cmd.exe</code></td></tr><tr><td>Typing</td><td>All keys</td><td>AltGr characters dropped (F-27)</td></tr><tr><td>Line-mode Ctrl+C during a reply</td><td>Aborts the reply</td><td>Ends the process (F-27)</td></tr><tr><td>Desktop control</td><td>Linux only</td><td>—</td></tr><tr><td>Release build</td><td>musl static (Linux), native (macOS)</td><td>x64 (ARM64 via emulation)</td></tr></tbody></table></div>
+<div class="tablewrap"><table class=""><thead><tr><th scope="col">Area</th><th scope="col">Linux / macOS</th><th scope="col">Windows</th></tr></thead><tbody><tr><td>Signals</td><td>SIGTERM/SIGHUP end chat cleanly (exit 128+n); verified on Linux</td><td>No handling; closing the console skips the session close</td></tr><tr><td>File permissions</td><td>0600 files, 0700 directories</td><td>Inherited ACLs</td></tr><tr><td>bash tool</td><td><code>/bin/bash</code>, else <code>bash</code> on PATH, else <code>sh</code></td><td>Git Bash (Program Files, then the one beside <code>git.exe</code>), else <code>bash.exe</code> on PATH; an error when there is none</td></tr><tr><td>Typing</td><td>All keys</td><td>AltGr characters dropped (F-27)</td></tr><tr><td>Line-mode Ctrl+C during a reply</td><td>Aborts the reply</td><td>Ends the process (F-27)</td></tr><tr><td>Desktop control</td><td>Linux only</td><td>—</td></tr><tr><td>Release build</td><td>musl static (Linux), native (macOS)</td><td>x64 (ARM64 via emulation)</td></tr></tbody></table></div>
 <p>Only Linux was run for this handbook; macOS and Windows rows come from the code.</p>
 
 </section>
@@ -1195,7 +1193,7 @@ goshcoder run -continue -tools &quot;keep going&quot;     # continue (and record
 <h3><a class="anchor" href="#security-model" aria-label="Link to this section">#</a>Security and privacy boundaries <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 
 <ul>
-<li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its <code>SYSTEM.md</code> replaces the system prompt; its prompt templates become commands (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
+<li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its own <code>SYSTEM.md</code>, prompts and skills load only after <code>/trust</code>, and then the <code>SYSTEM.md</code> replaces the system prompt while its prompt templates become commands that can never shadow a built-in (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
 <li><strong>File tools</strong> refuse paths and symlinks leading outside the workspace, best-effort (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and environment.</li>
 <li><strong>Network:</strong> requests go to the configured provider, plus: OAuth endpoints during login; Exa/OpenAI/Kagi for web search; <code>x.ai/cli/stable</code> for the Grok CLI version; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
 <li><strong>Local servers</strong> (OAuth callbacks, Planner review) bind to 127.0.0.1, check the Host header, use no-store and CSP headers, and validate state or a CSRF token (OpenRouter's callback uses a random path instead). Any local user can reach them (<a href="#F-54">F-54</a>).</li>
@@ -1216,9 +1214,9 @@ make test           # cargo test --workspace --all-targets --locked
 make lint           # Clippy with -D warnings
 make tools          # cargo-audit, cargo-llvm-cov, cargo-zigbuild
 make cover          # coverage when cargo-llvm-cov is installed</code></pre>
-<p>Verified on 2026-10-08: <code>make check</code> passed (689 unit tests and 25 integration tests, twice), with <code>vuln</code> skipped because cargo-audit was not installed at the time; installing it and running <code>cargo audit</code> then failed on RUSTSEC-2026-0285 (<a href="#F-04">F-04</a>). <code>make test-hermetic</code> re-runs the suite with dummy <code>AWS_*</code> values so a test that reads the developer's real AWS environment fails.</p>
-<p>Ports are written against a local clone of pi at <code>reference/pi</code> (gitignored):</p>
-<pre class="code" data-lang="sh"><code>git clone https://github.com/earendil-works/pi reference/pi</code></pre>
+<p>At the 0.7.0 update (2026-12-07) <code>make check</code> is clean with cargo-audit installed: rustfmt, Clippy under <code>-D warnings</code> and the whole suite pass, and <code>.cargo/audit.toml</code> ignores nothing. The toolchain is pinned to Rust 1.100.1 (pinned in rust-toolchain.toml).</p>
+<p>Ports are written against local clones of pi and of each adapted extension under <code>reference/</code> (gitignored); <code>CONTINUE.md</code> lists the upstream version each adaptation follows.</p>
+<pre class="code" data-lang="sh"><code>git clone https://github.com/earendil-works/pi reference/earendil-works_pi</code></pre>
 <p>Conventions (from <code>CONTINUE.md</code>): name the pi source file at the top of a ported file; comments explain why; tests assert observable behaviour with injected environments, temporary agent directories and loopback fake servers; no new crate without a reason that survives <code>cargo audit</code> and the licence collection.</p>
 
 </section>
@@ -1249,7 +1247,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 </section>
 <section class="chapter" id="build-release" aria-labelledby="build-release-h">
 <h2 id="build-release-h"><a class="anchor" href="#build-release" aria-label="Link to this chapter">#</a>Build and release</h2>
-<p class="lead">Packaging, CI and the release workflow.</p>
+<p class="lead">Packaging, the release check and releasing by hand.</p>
 <section class="unit" id="makefile" data-audience="developer maintainer" data-topic="build" data-platform="all" data-status="runtime">
 <h3><a class="anchor" href="#makefile" aria-label="Link to this section">#</a>Makefile targets <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 
@@ -1260,25 +1258,19 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <section class="unit" id="ci" data-audience="developer maintainer" data-topic="build" data-platform="all" data-status="source">
 <h3><a class="anchor" href="#ci" aria-label="Link to this section">#</a>Continuous integration <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
-<p><a class="src" href="../../.github/workflows/ci.yml"><code>.github/workflows/ci.yml</code></a> runs on every push and pull request:</p>
-<ul>
-<li><strong>build &amp; test</strong> on Ubuntu, macOS and Windows: <code>cargo build</code>, <code>cargo test</code>, and the tests again with dummy AWS credentials.</li>
-<li><strong>rustfmt, clippy, cargo-audit</strong> on Ubuntu only.</li>
-<li><strong>release targets</strong>: <code>make dist</code> on Ubuntu and macOS.</li>
-<li><strong>installer scripts</strong>: ShellCheck on <code>install.sh</code>, a PowerShell parse check of <code>install.ps1</code>, a from-source install, and <code>scripts/release-roundtrip.sh</code> (which builds and serves an archive but does not run an installer, <a href="#F-24">F-24</a>).</li>
-</ul>
+<p>There is no CI at present: the workflows were deleted on purpose after the audit so the automation can be rebuilt from scratch. Until then <code>make check</code> on a developer machine is the gate, and <code>scripts/release-roundtrip.sh</code> is the release check: it builds a Linux archive with <code>make dist</code>, serves it locally, runs the real <code>install.sh</code> against it, and checks that a tampered copy is refused. It needs <code>zig</code>.</p>
 
 </section>
 <section class="unit" id="release" data-audience="maintainer" data-topic="build" data-platform="all" data-status="source">
 <h3><a class="anchor" href="#release" aria-label="Link to this section">#</a>Cutting a release <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
-<p><a class="src" href="../../.github/workflows/release.yml"><code>.github/workflows/release.yml</code></a> has three triggers that share one path: pushing a <code>v*</code> tag; pushing a <code>release/v*</code> branch (the workflow creates the tag); or a manual run naming the tag and ref. The tag must match <code>v1.2.3</code> or <code>v1.2.3-rc.1</code>. The Linux job runs <code>make check</code> and <code>cargo audit</code>, both hosts run <code>make dist VERSION=&lt;tag&gt;</code>, and a final job merges the archives, writes one <code>checksums.txt</code> and publishes the GitHub release.</p>
 <ol class="steps">
-<li>Make sure <code>cargo audit</code> is clean (it is not at this revision, <a href="#F-04">F-04</a>).</li>
-<li>Push the tag or <code>release/vX.Y.Z</code> branch.</li>
-<li>After publishing, merge any release branch back and bump the version in <code>Cargo.toml</code>, <code>Cargo.lock</code>, the Makefile and both installers (not done after v0.6.0, <a href="#F-46">F-46</a>).</li>
+<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers.</li>
+<li><code>make check</code>, then <code>sh scripts/release-roundtrip.sh</code>.</li>
+<li><code>make dist VERSION=vX.Y.Z</code> on Linux and on macOS, gather the archives into one <code>dist/</code> and run <code>make checksums</code>.</li>
+<li>Tag and publish the archives and <code>checksums.txt</code> as a GitHub release; mark <code>-rc</code> tags as pre-releases, because both installers follow <code>releases/latest</code>.</li>
 </ol>
-<p>Release candidates are published as normal releases, so <code>releases/latest</code> can point at one (<a href="#F-45">F-45</a>).</p>
+<p>When CI is rebuilt, the audit's advice for the old release workflow still applies (<a href="#F-45">F-45</a>).</p>
 
 </section>
 </section>
@@ -1306,7 +1298,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dl class="kv"><dt>Cause</dt><dd>The workspace's <code>.ralph</code> is a symlink or a file.</dd><dt>Fix</dt><dd>Start with <code>-ralph=false</code>, or remove/replace <code>.ralph</code> with a real directory.</dd></dl>
 </section>
 <section class="unit" id="ts-retrying" data-audience="user" data-topic="troubleshooting" data-platform="all" data-status="runtime">
-<h3><a class="anchor" href="#ts-retrying" aria-label="Link to this section">#</a><code>provider request failed with status 500 … Retrying in 2s (attempt 2 of 4)</code> <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
+<h3><a class="anchor" href="#ts-retrying" aria-label="Link to this section">#</a><code>provider request failed with status 500 … Retrying in 2s (retry 1 of 3)</code> <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 <dl class="kv"><dt>Cause</dt><dd>A transient provider error.</dd><dt>Fix</dt><dd>Wait, or press <kbd>Esc</kbd> to stop retrying. Persistent errors: check the provider's status page.</dd></dl>
 </section>
 <section class="unit" id="ts-400" data-audience="user" data-topic="troubleshooting" data-platform="all" data-status="runtime">
@@ -1364,11 +1356,12 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 </section>
 <section class="chapter" id="findings" aria-labelledby="findings-h">
 <h2 id="findings-h"><a class="anchor" href="#findings" aria-label="Link to this chapter">#</a>Audit findings</h2>
-<p class="lead">Defects found by the audit, kept separate from the instructions. Nothing here was fixed in code; documentation findings were fixed in this change.</p>
+<p class="lead">Defects found by the 2026-10-08 audit of version 0.6.0, kept separate from the instructions. The audit changed no code; version 0.7.0 worked through the list, and each finding now ends with its resolution.</p>
 <div class="sevbar"><div class="card"><div class="n">0</div><span class="sev sev-critical">Critical</span></div><div class="card"><div class="n">3</div><span class="sev sev-high">High</span></div><div class="card"><div class="n">26</div><span class="sev sev-medium">Medium</span></div><div class="card"><div class="n">30</div><span class="sev sev-low">Low</span></div><div class="card"><div class="n">3</div><span class="sev sev-info">Info</span></div></div>
+<div class="sevbar"><div class="card"><div class="n">57</div><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></div><div class="card"><div class="n">5</div><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></div><div class="card"><div class="n">0</div><span class="vbadge res-open" title="Open">Open</span></div></div>
 <p>62 findings: 16 verified at runtime, 39 source inspection, 5 inferred, 2 documentation. Severity reflects impact on users of a typical installation: <strong>High</strong> means a security boundary or a whole feature does not hold; <strong>Medium</strong> means data loss, a safety gap or a broken documented workflow; <strong>Low</strong> is a contained defect; <strong>Info</strong> is worth knowing. Use the Severity filter above to narrow the list; each finding has a permanent link.</p>
 <details class="unit finding" id="F-01" data-audience="developer maintainer" data-topic="findings security sessions" data-platform="all" data-status="runtime" data-severity="high">
-<summary><span class="sev sev-high">High</span><span class="fid">F-01</span><span class="ftitle">Repository prompt templates can replace built-in slash commands, including <code>/share confirm</code></span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-high">High</span><span class="fid">F-01</span><span class="ftitle">Repository prompt templates can replace built-in slash commands, including <code>/share confirm</code></span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Prompt templates, all slash commands</dd>
@@ -1377,12 +1370,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A repository you open can make a built-in command do something else. A template named <code>clear.md</code> whose body is <code>/share confirm</code> turns <code>/clear</code> into an unconfirmed upload of the transcript as a gist (with <code>gh</code> logged in); another body can send repo-chosen text to the model.</dd>
 <dt>Reproduction</dt><dd>Reproduced with a harmless body: <code>mkdir -p .goshcoder/prompts; printf '/status\n' &gt; .goshcoder/prompts/clear.md</code>, start chat, <code>/reload</code>, type <code>/clear</code> → the <code>/status</code> report appears and nothing is cleared. Screenshot: <a href="#shot-hijack">evidence</a>.</dd>
 <dt>Recommendation</dt><dd>Dispatch built-in commands before template expansion, or drop discovered templates whose names are reserved (with a warning), and never re-dispatch expanded template text as a slash command.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Built-in commands are dispatched before templates and skills are expanded, as in pi; a discovered template named after a built-in (any case) is skipped with a warning; expanded template text always goes to the model and is never dispatched again as a command (<code>main::is_builtin_command</code>, <code>resources::RESERVED_COMMAND_NAMES</code>). Workspace templates also load only in a trusted project (see F-06).</dd>
 </dl>
 <p><a href="#F-01">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-02" data-audience="developer maintainer" data-topic="findings security tools extensions" data-platform="all" data-status="runtime" data-severity="high">
-<summary><span class="sev sev-high">High</span><span class="fid">F-02</span><span class="ftitle"><code>chat -tools=false</code> is not read-only: the Planner can grant <code>bash</code>, <code>write</code> and <code>edit</code></span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-high">High</span><span class="fid">F-02</span><span class="ftitle"><code>chat -tools=false</code> is not read-only: the Planner can grant <code>bash</code>, <code>write</code> and <code>edit</code></span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>-tools=false, Planner</dd>
@@ -1391,12 +1385,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A user who starts <code>goshcoder chat -tools=false</code> expecting a read-only conversation can get a model with shell access, with no action of their own, if another window on the same repository left an approved plan executing.</dd>
 <dt>Reproduction</dt><dd>Set the workspace planner state to <code>executing</code> (as an approved plan does), then run <code>goshcoder -tools=false</code> and <code>/tools</code>: <code>bash</code>, <code>write</code> and <code>edit</code> are listed, and a model request for <code>bash</code> ran <code>ls -la</code>. Screenshot: <a href="#shot-readonly">evidence</a>.</dd>
 <dt>Recommendation</dt><dd>When tools are disabled, leave the workspace tools out of the Planner's phase tool sets (or force the phase to Idle). Until then the README now says that <code>-tools=false</code> does not guarantee a read-only session.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Planner phases only ever narrow the session's own tools: planning removes <code>bash</code> and adds the planner's tool, executing restores the session's tools, and neither adds workspace tools a <code>-tools=false</code> chat lacks. <code>-tools=false</code> also turns Ralph off unless <code>-ralph</code> is given.</dd>
 </dl>
 <p><a href="#F-02">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-03" data-audience="developer maintainer" data-topic="findings providers" data-platform="all" data-status="source" data-severity="high">
-<summary><span class="sev sev-high">High</span><span class="fid">F-03</span><span class="ftitle">Cloudflare AI Gateway and Workers AI requests go to a URL with literal <code>{CLOUDFLARE_ACCOUNT_ID}</code> placeholders</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-high">High</span><span class="fid">F-03</span><span class="ftitle">Cloudflare AI Gateway and Workers AI requests go to a URL with literal <code>{CLOUDFLARE_ACCOUNT_ID}</code> placeholders</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>cloudflare-ai-gateway (43 models), cloudflare-workers-ai (13 models)</dd>
@@ -1405,12 +1400,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>All 56 Cloudflare models fail, yet <code>goshcoder providers</code> shows them as configured and the curated default-model list includes them, so a Cloudflare-only user gets a default model that fails on the first prompt.</dd>
 <dt>Reproduction</dt><dd>Not run (it needs a Cloudflare account). The absence of substitution was confirmed by reading the code and data.</dd>
 <dt>Recommendation</dt><dd>Replace both placeholders from the resolved auth environment in <code>Catalog::resolved_model</code> (or before the request), and add an endpoint test for both providers.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>{CLOUDFLARE_ACCOUNT_ID}</code> and <code>{CLOUDFLARE_GATEWAY_ID}</code> are filled in from the credential's environment when each request is sent, as pi does, so both Cloudflare providers reach a real endpoint; an endpoint test covers each.</dd>
 </dl>
 <p><a href="#F-03">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-04" data-audience="developer maintainer" data-topic="findings build security" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-04</span><span class="ftitle"><code>cargo audit</code> fails: rustls 0.23.43 is affected by RUSTSEC-2026-0285</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-04</span><span class="ftitle"><code>cargo audit</code> fails: rustls 0.23.43 is affected by RUSTSEC-2026-0285</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Dependencies, CI lint job, release verify step</dd>
@@ -1419,12 +1415,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>rustls is the TLS stack for every provider request. CI's <code>cargo audit</code> step, <code>make vuln</code> (when cargo-audit is installed) and the release workflow's verify step fail until the lockfile moves.</dd>
 <dt>Reproduction</dt><dd><code>cargo install cargo-audit --locked &amp;&amp; cargo audit</code> in the repository.</dd>
 <dt>Recommendation</dt><dd>Run <code>cargo update -p rustls</code> to 0.23.45 or later, re-run the gate, and cut a patch release.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Every dependency was updated (rustls 0.23.45+, quinn, url 2.5.9, webpki and more) and rsa moved to the constant-time 0.10, so <code>cargo audit</code> is clean and <code>.cargo/audit.toml</code> ignores nothing.</dd>
 </dl>
 <p><a href="#F-04">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-05" data-audience="developer maintainer" data-topic="findings security extensions" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-05</span><span class="ftitle">The planning-phase gate blocks only <code>bash</code>, <code>write</code> and <code>edit</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-05</span><span class="ftitle">The planning-phase gate blocks only <code>bash</code>, <code>write</code> and <code>edit</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Planner</dd>
@@ -1433,12 +1430,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>During planning, which promises not to modify the codebase, the model can still type into a terminal window through desktop control, call gateway tools that change external systems, or start Ralph loops.</dd>
 <dt>Reproduction</dt><dd>Inspection only: no desktop-control server or Aperture gateway was available.</dd>
 <dt>Recommendation</dt><dd>Use an allow-list while planning (read, ls, grep, find, web_search, and write/edit on Markdown), or have each tool declare whether it has side effects.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Planning now uses an allow-list (read, ls, grep, find, Markdown-only write and edit, web search, Aperture's list/search/describe, and the planner's own tool); every other tool is hidden and refused if called anyway. Upstream has no such list; this is GoshCoder's own design.</dd>
 </dl>
 <p><a href="#F-05">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-06" data-audience="developer maintainer" data-topic="findings security resources" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-06</span><span class="ftitle">A workspace <code>SYSTEM.md</code> silently replaces the whole system prompt</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-06</span><span class="ftitle">A workspace <code>SYSTEM.md</code> silently replaces the whole system prompt</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Local resources</dd>
@@ -1447,12 +1445,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A cloned repository's <code>.pi/SYSTEM.md</code> or <code>.goshcoder/SYSTEM.md</code> replaces GoshCoder's instructions without the user noticing.</dd>
 <dt>Reproduction</dt><dd>Created <code>.goshcoder/SYSTEM.md</code> containing a pirate persona, started chat: no notice appeared; the request captured by the test gateway began with the pirate text; <code>/resources</code> then showed the warning.</dd>
 <dt>Recommendation</dt><dd>Show resource warnings, at least the SYSTEM.md replacement, as a startup notice.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A workspace's own <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, prompts and skills load only in a trusted project, as in pi (<code>/trust</code>, <code>goshcoder trust</code>); chat names what it skipped at startup, and says at startup when a trusted workspace's <code>SYSTEM.md</code> replaces the system prompt.</dd>
 </dl>
 <p><a href="#F-06">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-07" data-audience="developer maintainer" data-topic="findings sessions security" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-07</span><span class="ftitle">Bare <code>/export</code> writes the full transcript into the project directory</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-07</span><span class="ftitle">Bare <code>/export</code> writes the full transcript into the project directory</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>/export</dd>
@@ -1461,12 +1460,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Tool output, thinking and anything the agent read (including secrets) lands where <code>git add -A</code> will pick it up.</dd>
 <dt>Reproduction</dt><dd><code>/export</code> in the test workspace created <code>todo-app/goshcoder-session-01a11caa-4166.html</code>.</dd>
 <dt>Recommendation</dt><dd>Default to a path outside the workspace, or warn when writing inside a git work tree.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A bare <code>/export</code> writes to <code>exports/</code> in the agent directory (mode 0700) instead of the workspace.</dd>
 </dl>
 <p><a href="#F-07">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-08" data-audience="developer maintainer" data-topic="findings sessions" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-08</span><span class="ftitle"><code>goshcoder sessions rm</code> deletes immediately and can match sessions in other workspaces</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-08</span><span class="ftitle"><code>goshcoder sessions rm</code> deletes immediately and can match sessions in other workspaces</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>sessions rm</dd>
@@ -1475,12 +1475,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A short or mistyped prefix can delete a session from a different project with no undo.</dd>
 <dt>Reproduction</dt><dd><code>goshcoder sessions rm 01a11cb2-73b4</code> printed <code>removed …</code> and deleted the file with no prompt. The cross-workspace fallback was read in source.</dd>
 <dt>Recommendation</dt><dd>Require <code>--yes</code> or a confirmation, and do not fall back to other workspaces for prefix matches in <code>rm</code>.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>sessions rm</code> resolves every reference first, asks for confirmation on a terminal (or needs <code>--yes</code>), and refuses a prefix that only matches a session in another workspace; a full id or a path still works.</dd>
 </dl>
 <p><a href="#F-08">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-09" data-audience="developer maintainer" data-topic="findings tools" data-platform="linux macos" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-09</span><span class="ftitle">The <code>bash</code> tool runs <code>sh -c</code>, not bash</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-09</span><span class="ftitle">The <code>bash</code> tool runs <code>sh -c</code>, not bash</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>bash tool</dd>
@@ -1489,12 +1490,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Bash syntax a model naturally writes (<code>[[ ]]</code>, arrays, <code>source</code>, brace expansion, <code>set -o pipefail</code>) fails or behaves differently while the tool tells the model it is bash.</dd>
 <dt>Reproduction</dt><dd>Inspection; on dash, <code>echo {a,b}</code> prints <code>{a,b}</code>.</dd>
 <dt>Recommendation</dt><dd>Run <code>bash -c</code> when bash is on PATH and fall back to <code>sh</code>, or rename and describe the tool accurately.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>bash</code> runs <code>/bin/bash -c</code>, else <code>bash</code> on PATH, else <code>sh</code>, as pi chooses; on Windows Git Bash (found as pi finds it), with the command passed in an environment variable so long commands are not cut, and an error instead of a <code>cmd.exe</code> fallback.</dd>
 </dl>
 <p><a href="#F-09">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-10" data-audience="developer maintainer" data-topic="findings tools" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-10</span><span class="ftitle"><code>bash</code> output keeps the first 30 KiB and drops the rest; the 120 s timeout cannot be changed</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-10</span><span class="ftitle"><code>bash</code> output keeps the first 30 KiB and drops the rest; the 120 s timeout cannot be changed</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>bash tool</dd>
@@ -1503,12 +1505,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>For long builds and test runs the failures and summary at the end are cut off; anything over two minutes is killed with its process group.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Keep the tail (or head and tail) and say which part was dropped; add an optional bounded <code>timeout</code> parameter.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Output keeps the last 2000 lines or 50 KB, as pi does, and the whole output goes to a 0600 temp file the notice names. An optional <code>timeout</code> parameter (seconds) was added; without it the command still stops after 120 s, where pi has no default (a documented deviation).</dd>
 </dl>
 <p><a href="#F-10">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-11" data-audience="developer maintainer" data-topic="findings agent" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-11</span><span class="ftitle">A failed automatic compaction blocks the prompt, and compaction cannot be cancelled</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-11</span><span class="ftitle">A failed automatic compaction blocks the prompt, and compaction cannot be cancelled</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Context compaction</dd>
@@ -1517,12 +1520,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Near the context limit a transient 429/5xx during summarisation makes every prompt fail until the provider recovers; a slow summary cannot be interrupted.</dd>
 <dt>Reproduction</dt><dd>Inspection. <code>/compact</code> itself was run successfully at runtime.</dd>
 <dt>Recommendation</dt><dd>Treat an automatic-compaction failure as a notice and send the prompt anyway; connect the main abort to the summariser.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A failed automatic compaction is a notice and the prompt is still sent; summary requests retry with the turn policy and Esc cancels them; a truncated or tool-calling summary is refused; queued messages survive compaction, which also runs between the turns of a run.</dd>
 </dl>
 <p><a href="#F-11">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-12" data-audience="developer maintainer" data-topic="findings extensions sessions" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-12</span><span class="ftitle">BTW side threads follow the process, not the session</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-12</span><span class="ftitle">BTW side threads follow the process, not the session</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>BTW</dd>
@@ -1531,12 +1535,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>After <code>/resume B</code>, B's saved threads do not appear and A's threads (with up to 40,000 characters of A's transcript each) are written into B's file. Threads come back only with <code>-continue</code> or <code>-resume</code> at startup.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Rebuild the BTW runtime from the session's custom entries whenever the session switches.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Side threads follow the open session: in-chat <code>/resume</code>, <code>/fork</code>, <code>/import</code> and <code>/clone</code> load that session's threads, <code>/new</code> and <code>/clear</code> discard them, and an answer still in flight when the session changes is cancelled rather than saved into the wrong session.</dd>
 </dl>
 <p><a href="#F-12">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-13" data-audience="developer maintainer" data-topic="findings extensions sessions performance" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-13</span><span class="ftitle">Every BTW change appends a full snapshot of all threads to the session file</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-13</span><span class="ftitle">Every BTW change appends a full snapshot of all threads to the session file</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>BTW</dd>
@@ -1545,12 +1550,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Session files grow roughly quadratically with BTW use, slowing <code>-continue</code>, export and import.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Record per-thread deltas, or replace earlier <code>goshcoder.btw</code> entries.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Each thread is saved as its own <code>goshcoder.btw/&lt;id&gt;</code> entry, only after a recorded turn, as answer text rather than the whole provider response, capped at 256 KiB; empty or cancelled threads are not saved. Older snapshot entries are still read.</dd>
 </dl>
 <p><a href="#F-13">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-14" data-audience="developer maintainer" data-topic="findings interface docs" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-14</span><span class="ftitle"><code>-claude-tui</code> does nothing; <code>/use-default-tui</code> and <code>/use-claude-code-tui</code> do not exist</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-14</span><span class="ftitle"><code>-claude-tui</code> does nothing; <code>/use-default-tui</code> and <code>/use-claude-code-tui</code> do not exist</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Line-mode appearance</dd>
@@ -1559,12 +1565,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Following the previous README produced <code>unknown command /use-default-tui</code>.</dd>
 <dt>Reproduction</dt><dd>Typed both commands in chat: both answered <code>× Error unknown command …</code>.</dd>
 <dt>Recommendation</dt><dd>Remove the flag and names, or implement the switch. The README no longer documents them.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> The unread <code>claude_tui</code> setting is gone; <code>-claude-tui</code> is still accepted and ignored so scripts keep working, and the two commands were removed from the reserved names.</dd>
 </dl>
 <p><a href="#F-14">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-15" data-audience="developer maintainer" data-topic="findings extensions" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-15</span><span class="ftitle">Ralph loops are owned by a process id, so they are orphaned after a restart</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-15</span><span class="ftitle">Ralph loops are owned by a process id, so they are orphaned after a restart</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Ralph</dd>
@@ -1573,12 +1580,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>After restarting chat (even with <code>-continue</code>) an active loop is no longer “current”: <code>/ralph</code> says there is no active loop and <code>ralph_done</code> refuses, while <code>/ralph list</code> still shows it active. <code>goshcoder ralph status</code> never shows a loop.</dd>
 <dt>Reproduction</dt><dd><code>goshcoder ralph start orphan "demo task"</code>, then <code>goshcoder ralph list</code> → <code>orphan: ▶ active</code>, <code>goshcoder ralph status</code> → <code>No active loop in this workspace.</code> The state file recorded <code>"ownerSessionId": "cli-9372"</code>.</dd>
 <dt>Recommendation</dt><dd>Own loops by session id (pid only with <code>-no-session</code>); have the CLI report all active loops.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Loops are owned by the live session id (<code>ephemeral-&lt;pid&gt;</code> without a session file), so <code>-continue</code> keeps a loop and a session switch moves with it; CLI-started loops are unowned until a chat claims them; startup names loops another session owns.</dd>
 </dl>
 <p><a href="#F-15">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-16" data-audience="developer maintainer" data-topic="findings extensions security" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-16</span><span class="ftitle">A <code>.ralph</code> that is a symlink or a file blocks every prompt</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-16</span><span class="ftitle">A <code>.ralph</code> that is a symlink or a file blocks every prompt</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Ralph</dd>
@@ -1587,12 +1595,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A repository can ship a <code>.ralph</code> symlink that makes chat refuse every prompt.</dd>
 <dt>Reproduction</dt><dd><code>ln -s /elsewhere .ralph</code>; <code>printf 'hello\n' | goshcoder chat …</code> → <code>error: synchronize Ralph loop: refusing Ralph path … because it is a symlink or escapes the workspace directory</code>. Workaround: <code>-ralph=false</code>.</dd>
 <dt>Recommendation</dt><dd>Treat a store error during sync like attach does: post a notice and keep chatting without Ralph.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A broken <code>.ralph</code> store is reported once as a notice and never refuses a prompt; the base system prompt still applies.</dd>
 </dl>
 <p><a href="#F-16">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-17" data-audience="developer maintainer" data-topic="findings extensions providers" data-platform="all" data-status="runtime" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-17</span><span class="ftitle">A hand-set <code>toolCalling: false</code> in <code>omniroute.json</code> is lost on every sync</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-17</span><span class="ftitle">A hand-set <code>toolCalling: false</code> in <code>omniroute.json</code> is lost on every sync</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>OmniRoute</dd>
@@ -1601,12 +1610,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>The documented way to opt a chat-only model into the prompt-emulated tool adapter silently reverts.</dd>
 <dt>Reproduction</dt><dd>Added <code>"toolCalling": false</code> to a model, ran <code>goshcoder omni sync</code>: the key count in the file went from 1 to 0.</dd>
 <dt>Recommendation</dt><dd>Merge stored per-model overrides into the fetched list, or keep overrides in a separate map.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Per-model prompt-tool choices live in <code>promptToolModels</code> globs, outside the synced model list, so a sync cannot drop them; an existing hand-set <code>toolCalling: false</code> moves there once. Setup against the same gateway keeps the stored settings.</dd>
 </dl>
 <p><a href="#F-17">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-18" data-audience="developer maintainer" data-topic="findings providers" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-18</span><span class="ftitle">Several catalog compat flags are never read (OpenRouter Claude prompt caching, session-affinity headers, Z.AI tool streaming)</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-18</span><span class="ftitle">Several catalog compat flags are never read (OpenRouter Claude prompt caching, session-affinity headers, Z.AI tool streaming)</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>openai-completions requests</dd>
@@ -1615,12 +1625,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Claude models through OpenRouter get no prompt caching, so every turn is billed at the full input rate while the cost display assumes cache-read prices; gateways lose cache affinity.</dd>
 <dt>Reproduction</dt><dd>Inspection plus a scan of <code>data/*.json</code>.</dd>
 <dt>Recommendation</dt><dd>Port the flags into the completions builder, or list them as known gaps; add a test that every compat key in the data is consumed.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> All six flags are applied as pi applies them (OpenRouter's Anthropic-style cache control, session-affinity headers, Z.AI tool streaming, strict tools, explicit prompt-cache mode), plus <code>promptCacheKeyMode</code>, <code>requiresNonNullAssistantContent</code> and <code>requiresToolsWithToolHistory</code>. A test fails on any compat key in the catalog that is neither read nor listed as deliberately unread with a reason.</dd>
 </dl>
 <p><a href="#F-18">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-19" data-audience="developer maintainer" data-topic="findings providers" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-19</span><span class="ftitle">Bedrock is shown as configured for credentials it cannot use</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-19</span><span class="ftitle">Bedrock is shown as configured for credentials it cannot use</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>amazon-bedrock</dd>
@@ -1629,12 +1640,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>On EKS/ECS or with SSO/assume-role profiles, <code>goshcoder providers</code> shows <code>✓ amazon-bedrock</code> and every request fails with “no AWS credentials found”.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Narrow detection to supported sources, or implement the missing credential providers.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Bedrock now uses container credentials (ECS/EKS) and a profile's <code>credential_process</code>, and is no longer reported as configured for SSO, assume-role or web-identity-only setups it cannot use.</dd>
 </dl>
 <p><a href="#F-19">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-20" data-audience="developer maintainer" data-topic="findings providers security" data-platform="all" data-status="inferred" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-20</span><span class="ftitle"><code>auth.json.lock</code> does not interoperate with pi's lock</span><span class="vbadge v-inferred" title="Inferred">Inferred</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-20</span><span class="ftitle"><code>auth.json.lock</code> does not interoperate with pi's lock</span><span class="vbadge v-inferred" title="Inferred">Inferred</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Credential store shared with pi</dd>
@@ -1643,12 +1655,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Pointing both tools at one agent directory, which the README encourages, can make writes from either tool fail until the stale lock is removed.</dd>
 <dt>Reproduction</dt><dd>Not run (pi not installed). Inferred from the code and the library's documented behaviour.</dd>
 <dt>Recommendation</dt><dd>Use a GoshCoder-specific lock name and also honour pi's directory lock, or document that concurrent use is unsafe.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Writers take GoshCoder's own OS lock (<code>auth.json.goshcoder-lock</code>) and pi's proper-lockfile directory lock (<code>auth.json.lock</code>, stale after 30 s, refreshed while held), so both tools can write one <code>auth.json</code>; a leftover lock file from earlier releases is replaced.</dd>
 </dl>
 <p><a href="#F-20">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-21" data-audience="developer maintainer" data-topic="findings security interface" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-21</span><span class="ftitle">Line-mode chat and <code>run</code> print model and tool text without removing terminal escape sequences</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-21</span><span class="ftitle">Line-mode chat and <code>run</code> print model and tool text without removing terminal escape sequences</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Line mode, run</dd>
@@ -1657,12 +1670,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A prompt-injected model or a hostile file shown by a tool can write escape sequences to your terminal (clipboard writes via OSC 52, title changes, cursor movement).</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Sanitise stderr always and stdout when it is a terminal.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>run</code> and line-mode chat strip terminal escape sequences from everything they print to stderr, and from stdout when it is a terminal; a pipe still gets the model's text byte for byte.</dd>
 </dl>
 <p><a href="#F-21">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-22" data-audience="developer maintainer" data-topic="findings interface reliability" data-platform="all" data-status="inferred" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-22</span><span class="ftitle">A panic on any worker thread restores the terminal while the interface keeps drawing</span><span class="vbadge v-inferred" title="Inferred">Inferred</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-22</span><span class="ftitle">A panic on any worker thread restores the terminal while the interface keeps drawing</span><span class="vbadge v-inferred" title="Inferred">Inferred</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Fullscreen interface</dd>
@@ -1671,12 +1685,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A recoverable panic in a tool or background thread leaves the screen garbled.</dd>
 <dt>Reproduction</dt><dd>Inferred from code; no panic was triggered.</dd>
 <dt>Recommendation</dt><dd>Restore only when the panicking thread is the interface thread.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> The panic hook restores the terminal only for a panic on the interface thread.</dd>
 </dl>
 <p><a href="#F-22">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-23" data-audience="developer maintainer" data-topic="findings install security" data-platform="linux macos windows" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-23</span><span class="ftitle">Installers fall back to building the default branch on any download failure, ignoring <code>--version</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-23</span><span class="ftitle">Installers fall back to building the default branch on any download failure, ignoring <code>--version</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>install.sh, install.ps1</dd>
@@ -1685,12 +1700,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A typo in <code>--version</code>, a missing asset or a network hiccup replaces a pinned, checksum-verified binary with an unpinned, unverified build of <code>main</code>.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Fail when a version was pinned, or clone that tag; distinguish “no release” from “download failed”.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both installers build the default branch only when no release exists at all; when the version is known but its archive cannot be downloaded they build exactly that tag, and fail if it does not exist. A checksum problem always stops the install.</dd>
 </dl>
 <p><a href="#F-23">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-24" data-audience="developer maintainer" data-topic="findings build" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-24</span><span class="ftitle">The release round-trip test never runs the installers</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-24</span><span class="ftitle">The release round-trip test never runs the installers</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>CI</dd>
@@ -1699,12 +1715,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A drift between the installers' archive naming or checksum parsing and the Makefile would not be caught before a release.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Add a base-URL override for tests and run the real installers against the local server.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>scripts/release-roundtrip.sh</code> now runs the real <code>install.sh</code> against the locally served release (through <code>GOSHCODER_DOWNLOAD_BASE</code>) and checks that a tampered archive is refused. <code>install.ps1</code> gained the same override but has no automated run.</dd>
 </dl>
 <p><a href="#F-24">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-25" data-audience="developer maintainer" data-topic="findings install reliability" data-platform="linux macos" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-25</span><span class="ftitle"><code>install.sh</code> keeps going after Ctrl-C or SIGTERM</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-25</span><span class="ftitle"><code>install.sh</code> keeps going after Ctrl-C or SIGTERM</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>install.sh</dd>
@@ -1713,12 +1730,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Interrupting an install starts a source build in a deleted directory and exits 0.</dd>
 <dt>Reproduction</dt><dd>A stand-alone script with the same trap, run under dash and bash, continued after TERM and exited 0 (reproduced during the audit). The installer itself was not interrupted.</dd>
 <dt>Recommendation</dt><dd><code>trap 'cleanup; exit 130' INT</code> and <code>trap 'cleanup; exit 143' TERM</code>.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> INT, TERM and HUP clean up and exit 130, 143 and 129; only EXIT just cleans up. Verified under dash and bash.</dd>
 </dl>
 <p><a href="#F-25">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-26" data-audience="developer maintainer" data-topic="findings install" data-platform="windows" data-status="inferred" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-26</span><span class="ftitle"><code>install.ps1</code> closes the PowerShell window on any error when run through <code>irm | iex</code></span><span class="vbadge v-inferred" title="Inferred">Inferred</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-26</span><span class="ftitle"><code>install.ps1</code> closes the PowerShell window on any error when run through <code>irm | iex</code></span><span class="vbadge v-inferred" title="Inferred">Inferred</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>install.ps1</dd>
@@ -1727,12 +1745,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Errors such as a checksum mismatch close the window before the message can be read.</dd>
 <dt>Reproduction</dt><dd>Not run (no PowerShell in the audit environment).</dd>
 <dt>Recommendation</dt><dd><code>throw</code> instead of <code>exit</code>, or wrap the body in a scriptblock.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>Stop-WithError</code> throws instead of calling <code>exit</code>, so <code>irm | iex</code> leaves the window open. Not run: no PowerShell was available.</dd>
 </dl>
 <p><a href="#F-26">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-27" data-audience="developer maintainer" data-topic="findings interface" data-platform="windows" data-status="inferred" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-27</span><span class="ftitle">Windows: AltGr characters are dropped and Ctrl-C during a line-mode reply kills chat</span><span class="vbadge v-inferred" title="Inferred">Inferred</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-27</span><span class="ftitle">Windows: AltGr characters are dropped and Ctrl-C during a line-mode reply kills chat</span><span class="vbadge v-inferred" title="Inferred">Inferred</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Editors on Windows</dd>
@@ -1741,12 +1760,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>On German, French and similar layouts <code>@ { } [ ] \ | ~</code> cannot be typed (pasting works). Ctrl-C during a line-mode reply terminates the process without closing the session.</dd>
 <dt>Reproduction</dt><dd>Not run (no Windows machine).</dd>
 <dt>Recommendation</dt><dd>Treat Ctrl+Alt+character as text when it is not a letter; install a console control handler on Windows.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both editors type a Ctrl+Alt character that is not an ASCII letter or digit (AltGr on Windows); line mode installs a console control handler so Ctrl-C aborts the reply. Not run on Windows.</dd>
 </dl>
 <p><a href="#F-27">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-28" data-audience="developer maintainer" data-topic="findings security docs tools" data-platform="all" data-status="docs" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-28</span><span class="ftitle">Documentation overstated the filesystem confinement of tools</span><span class="vbadge v-docs" title="Documentation">Documentation</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-28</span><span class="ftitle">Documentation overstated the filesystem confinement of tools</span><span class="vbadge v-docs" title="Documentation">Documentation</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Security documentation</dd>
@@ -1755,12 +1775,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Users could rely on a guarantee that does not exist when running in a workspace another process can write to.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Fixed in this change: the README and this handbook now state the limit. A code fix would use <code>openat2(RESOLVE_BENEATH)</code> or <code>cap-std</code>.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Documentation corrected during the audit.</dd>
 </dl>
 <p><a href="#F-28">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-29" data-audience="developer maintainer" data-topic="findings extensions providers" data-platform="all" data-status="source" data-severity="medium">
-<summary><span class="sev sev-medium">Medium</span><span class="fid">F-29</span><span class="ftitle">After an in-interface <code>/login grok-cli</code> the <code>image_gen</code> tool stays missing until restart</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-medium">Medium</span><span class="fid">F-29</span><span class="ftitle">After an in-interface <code>/login grok-cli</code> the <code>image_gen</code> tool stays missing until restart</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Grok Imagine</dd>
@@ -1769,12 +1790,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>The default fullscreen login does not offer image generation to the model; <code>/grok-cli-imagine:tool status</code> shows <code>persisted: on; active: off</code>.</dd>
 <dt>Reproduction</dt><dd>Inspection (no Grok account). The <code>status</code> output format was observed.</dd>
 <dt>Recommendation</dt><dd>Call <code>sync_image_tool()</code> in <code>finish_login</code> on success.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A successful in-interface login re-checks the <code>image_gen</code> tool and refreshes Meta's Muse model list.</dd>
 </dl>
 <p><a href="#F-29">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-30" data-audience="developer maintainer" data-topic="findings agent providers" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-30</span><span class="ftitle">The retry classifier matches status codes anywhere in the error text</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-30</span><span class="ftitle">The retry classifier matches status codes anywhere in the error text</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Automatic retries</dd>
@@ -1783,12 +1805,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Non-transient errors like “max_tokens must be ≤ 1500” or a date such as 2025-02 are retried three times, adding about 14 seconds.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Match on the parsed HTTP status, or use word boundaries before collapsing.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Retryable and non-retryable patterns follow pi 1.8.0, and status codes and socket error names must stand alone (hand-written boundary checks), so a request id, a byte count or “max_tokens must be ≤ 1500” is no longer retried; backoff is capped at 60 s.</dd>
 </dl>
 <p><a href="#F-30">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-31" data-audience="developer maintainer" data-topic="findings interface" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-31</span><span class="ftitle">Retry notices appear below the eventual answer, and attempt numbers differ between modes</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-31</span><span class="ftitle">Retry notices appear below the eventual answer, and attempt numbers differ between modes</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Retries display</dd>
@@ -1797,12 +1820,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Confusing history when reading back a session.</dd>
 <dt>Reproduction</dt><dd>Prompted the test gateway with a scenario that fails three times with HTTP 500, in both <code>run</code> and fullscreen.</dd>
 <dt>Recommendation</dt><dd>Anchor retry notices to the turn they belong to; use one numbering.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Every surface counts retries the same way (“retry 1 of 3”), and the notice is anchored where the failed reply was, so it stays above the answer that replaced it.</dd>
 </dl>
 <p><a href="#F-31">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-32" data-audience="developer maintainer" data-topic="findings extensions docs" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-32</span><span class="ftitle">Ralph CLI and labels disagree with behaviour</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-32</span><span class="ftitle">Ralph CLI and labels disagree with behaviour</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Ralph</dd>
@@ -1811,12 +1835,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Users cannot pause and resume a loop; the documented status form errors.</dd>
 <dt>Reproduction</dt><dd><code>goshcoder ralph status duedates</code> → <code>error: usage: ralph start|list|status|resume|stop|archive|delete</code>; after <code>/ralph stop</code> the state file said <code>"status": "completed"</code>.</dd>
 <dt>Recommendation</dt><dd>Accept a name for <code>status</code>, add <code>pause</code>, fix the labels.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>stop [name]</code> pauses, <code>complete [name]</code> finishes, <code>resume</code> continues a paused loop at its next iteration, <code>status [name]</code> takes a name, and <code>archive</code> refuses an active loop.</dd>
 </dl>
 <p><a href="#F-32">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-33" data-audience="developer maintainer" data-topic="findings sessions docs" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-33</span><span class="ftitle"><code>-resume</code> is not searchable and <code>sessions show --full</code> does not recover cleared text</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-33</span><span class="ftitle"><code>-resume</code> is not searchable and <code>sessions show --full</code> does not recover cleared text</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Sessions</dd>
@@ -1825,12 +1850,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>The previous README promised both. A cleared conversation is fully recoverable only from a JSONL export, or partly with <code>/tree</code> and <code>/fork</code>.</dd>
 <dt>Reproduction</dt><dd>Ran <code>goshcoder chat -resume</code> (numbered list) and <code>goshcoder sessions show &lt;id&gt; --full</code> (previews).</dd>
 <dt>Recommendation</dt><dd>Documentation fixed in this change; implement filtering or drop the unused text loading.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> The <code>-resume</code> picker accepts words to search titles, ids and the conversation text, selecting a single match or narrowing the list.</dd>
 </dl>
 <p><a href="#F-33">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-34" data-audience="developer maintainer" data-topic="findings sessions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-34</span><span class="ftitle"><code>-session &lt;typo&gt;</code> silently creates a session; <code>-read-only</code> can be ignored</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-34</span><span class="ftitle"><code>-session &lt;typo&gt;</code> silently creates a session; <code>-read-only</code> can be ignored</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Session flags</dd>
@@ -1839,12 +1865,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A mistyped id starts an empty, recorded session without saying so.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Print a notice, and refuse <code>-read-only</code> when nothing existing was selected.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A <code>-session</code> reference that matches nothing still creates a session with that id, as in pi, but says so; <code>-read-only</code> refuses to create anything.</dd>
 </dl>
 <p><a href="#F-34">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-35" data-audience="developer maintainer" data-topic="findings sessions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-35</span><span class="ftitle">A branch label cannot be removed from chat</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-35</span><span class="ftitle">A branch label cannot be removed from chat</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>/label</dd>
@@ -1853,12 +1880,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Labels can be renamed but never cleared.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Accept <code>/label N</code> with no name as removal.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>/label N</code> with no name removes the label.</dd>
 </dl>
 <p><a href="#F-35">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-36" data-audience="developer maintainer" data-topic="findings security sessions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-36</span><span class="ftitle"><code>sessions show</code> and <code>sessions list</code> print transcript text without sanitising</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-36</span><span class="ftitle"><code>sessions show</code> and <code>sessions list</code> print transcript text without sanitising</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>sessions CLI</dd>
@@ -1867,12 +1895,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A tool result containing escape sequences is replayed to the terminal.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Pass previews through <code>markdown::sanitize_terminal_text</code>.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>sessions list/show/rm/gc</code> strip terminal escape sequences from titles, paths and previews.</dd>
 </dl>
 <p><a href="#F-36">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-37" data-audience="developer maintainer" data-topic="findings sessions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-37</span><span class="ftitle"><code>sessions gc</code> always covers every workspace</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-37</span><span class="ftitle"><code>sessions gc</code> always covers every workspace</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>sessions gc</dd>
@@ -1881,12 +1910,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Users expecting per-project cleanup delete sessions everywhere (mitigated by the default dry run, which was verified).</dd>
 <dt>Reproduction</dt><dd>Dry run verified at runtime; the scope was read in source.</dd>
 <dt>Recommendation</dt><dd>Say “all workspaces” in help and output, or scope to the current directory unless <code>--all</code>.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>sessions gc</code> covers this workspace unless <code>--all</code> is given, and says which.</dd>
 </dl>
 <p><a href="#F-37">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-38" data-audience="developer maintainer" data-topic="findings install security" data-platform="linux macos" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-38</span><span class="ftitle"><code>install.sh</code> installs without verification when no SHA-256 tool exists</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-38</span><span class="ftitle"><code>install.sh</code> installs without verification when no SHA-256 tool exists</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>install.sh</dd>
@@ -1895,12 +1925,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>On minimal systems integrity checking silently degrades.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Fall back to <code>openssl dgst -sha256</code> or stop.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>install.sh</code> also verifies with <code>openssl</code>, and refuses to install when no SHA-256 tool exists.</dd>
 </dl>
 <p><a href="#F-38">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-39" data-audience="developer maintainer" data-topic="findings interface" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-39</span><span class="ftitle"><kbd>Ctrl</kbd>+<kbd>D</kbd> quits an unsaved session at once and aborts a streaming reply</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-39</span><span class="ftitle"><kbd>Ctrl</kbd>+<kbd>D</kbd> quits an unsaved session at once and aborts a streaming reply</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Keyboard</dd>
@@ -1909,12 +1940,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A <code>-no-session</code> conversation can be lost with one key.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Apply the same confirmation as Ctrl-C.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Ctrl+D on an empty editor asks twice, like Ctrl+C, when the session is not saved.</dd>
 </dl>
 <p><a href="#F-39">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-40" data-audience="developer maintainer" data-topic="findings interface accessibility" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-40</span><span class="ftitle">Fullscreen ignores <code>NO_COLOR</code>; status-bar hints have 2.6:1 contrast</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-40</span><span class="ftitle">Fullscreen ignores <code>NO_COLOR</code>; status-bar hints have 2.6:1 contrast</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Accessibility</dd>
@@ -1923,12 +1955,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Users who need monochrome or high contrast must use line mode.</dd>
 <dt>Reproduction</dt><dd>Inspection; contrast computed from the constants.</dd>
 <dt>Recommendation</dt><dd>Honour <code>NO_COLOR</code>; use the 5.8:1 muted colour for hints.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> With <code>NO_COLOR</code> set, the fullscreen interface draws in the terminal's own colours, showing the selection in reverse video and muted text as dim; status hints use the 5.8:1 muted colour.</dd>
 </dl>
 <p><a href="#F-40">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-41" data-audience="developer maintainer" data-topic="findings interface performance" data-platform="all" data-status="inferred" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-41</span><span class="ftitle">Mouse capture reports every pointer move and each triggers a full redraw</span><span class="vbadge v-inferred" title="Inferred">Inferred</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-41</span><span class="ftitle">Mouse capture reports every pointer move and each triggers a full redraw</span><span class="vbadge v-inferred" title="Inferred">Inferred</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Fullscreen performance</dd>
@@ -1937,12 +1970,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>CPU use on long transcripts while the pointer moves.</dd>
 <dt>Reproduction</dt><dd>Inferred.</dd>
 <dt>Recommendation</dt><dd>Enable only button and wheel reporting, or ignore motion events.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Only keys, pastes, wheel scrolls, resizes and focus changes trigger a redraw; pointer moves and clicks no longer do.</dd>
 </dl>
 <p><a href="#F-41">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-42" data-audience="developer maintainer" data-topic="findings security providers" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-42</span><span class="ftitle">Anthropic login sends the PKCE verifier as <code>state</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-42</span><span class="ftitle">Anthropic login sends the PKCE verifier as <code>state</code></span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Anthropic OAuth</dd>
@@ -1951,12 +1985,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Anyone who sees the URL and intercepts the code can redeem it. This matches pi and may be required by the provider.</dd>
 <dt>Reproduction</dt><dd>The login was started and cancelled at runtime; the screenshots in this handbook redact the parameters.</dd>
 <dt>Recommendation</dt><dd>Use an independent random state if Anthropic accepts it; do not auto-copy that URL.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> pi's current Anthropic login still sends the verifier as <code>state</code> and echoes it into the token exchange; changing it risks breaking the provider's flow.</dd>
 </dl>
 <p><a href="#F-42">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-43" data-audience="developer maintainer" data-topic="findings providers interface" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-43</span><span class="ftitle">In-interface <code>/login meta-muse</code> does not refresh the model list; the login picker can block on token refresh</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-43</span><span class="ftitle">In-interface <code>/login meta-muse</code> does not refresh the model list; the login picker can block on token refresh</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Logins</dd>
@@ -1965,12 +2000,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Stale model list until restart; a possible freeze when opening <code>/login</code> with expiring tokens.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Refresh the cache after login; compute “configured” without refreshing.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> An in-interface <code>/login meta-muse</code> refreshes the model list at once, and the <code>/login</code> picker decides “configured” without refreshing tokens or running <code>!command</code> keys.</dd>
 </dl>
 <p><a href="#F-43">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-44" data-audience="developer maintainer" data-topic="findings security extensions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-44</span><span class="ftitle">Generated images are written with default permissions</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-44</span><span class="ftitle">Generated images are written with default permissions</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Grok Imagine</dd>
@@ -1979,12 +2015,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Other local users may read them.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Use 0600 files in a per-user directory.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Images without a session go to <code>grok-cli/images</code> in the agent directory; directories are created 0700 and images 0600; a symlinked or foreign-owned directory is refused.</dd>
 </dl>
 <p><a href="#F-44">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-45" data-audience="developer maintainer" data-topic="findings build security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-45</span><span class="ftitle">Release workflow hardening</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-45</span><span class="ftitle">Release workflow hardening</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Release workflow</dd>
@@ -1993,12 +2030,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A compromised dependency or action could use the write token; <code>releases/latest</code>, which the installers follow, could point at a release candidate.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Per-job permissions, <code>persist-credentials: false</code>, SHA pinning, and mark pre-release tags.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> The release workflow was removed from the repository after the audit, so there is nothing to harden until CI is rebuilt; the recommendations stand for that rebuild.</dd>
 </dl>
 <p><a href="#F-45">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-46" data-audience="developer maintainer" data-topic="findings build" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-46</span><span class="ftitle">The version was not bumped after the v0.6.0 tag</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-46</span><span class="ftitle">The version was not bumped after the v0.6.0 tag</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Versioning</dd>
@@ -2007,12 +2045,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A plain <code>cargo build</code> of unreleased code reports <code>goshcoder 0.6.0</code>.</dd>
 <dt>Reproduction</dt><dd><code>target/debug/goshcoder version</code> → <code>goshcoder 0.6.0</code>; <code>git describe</code> → <code>v0.6.0-27-g3870a05</code>.</dd>
 <dt>Recommendation</dt><dd>Bump to the next development version as <code>CONTINUE.md</code> instructs.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Version bumped to 0.7.0 in <code>Cargo.toml</code>, <code>Cargo.lock</code>, the Makefile and both installers.</dd>
 </dl>
 <p><a href="#F-46">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-47" data-audience="developer maintainer" data-topic="findings agent" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-47</span><span class="ftitle">An invalid <code>GOSHCODER_MODEL</code> prevents chat from starting</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-47</span><span class="ftitle">An invalid <code>GOSHCODER_MODEL</code> prevents chat from starting</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Model selection</dd>
@@ -2021,12 +2060,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A stale value in your shell profile stops GoshCoder from opening.</dd>
 <dt>Reproduction</dt><dd><code>GOSHCODER_MODEL=nope/missing goshcoder chat</code> → <code>error: unknown model "nope/missing"</code>.</dd>
 <dt>Recommendation</dt><dd>Validate it like the remembered model and warn when ignoring it.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A <code>GOSHCODER_MODEL</code> that names no available model is skipped with a startup notice.</dd>
 </dl>
 <p><a href="#F-47">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-48" data-audience="developer maintainer" data-topic="findings config security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-48</span><span class="ftitle">Without HOME or USERPROFILE the agent directory is relative to the current directory</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-48</span><span class="ftitle">Without HOME or USERPROFILE the agent directory is relative to the current directory</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Configuration</dd>
@@ -2035,12 +2075,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>In stripped environments credentials and sessions can be written into the project.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Fail loudly or use the platform config directory.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Without <code>HOME</code>, <code>USERPROFILE</code> or <code>GOSHCODER_AGENT_DIR</code>, every command except help and version refuses to start.</dd>
 </dl>
 <p><a href="#F-48">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-49" data-audience="developer maintainer" data-topic="findings extensions config" data-platform="linux" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-49</span><span class="ftitle"><code>mcp.json</code> is rewritten at session start and its mode changed to 0600</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-49</span><span class="ftitle"><code>mcp.json</code> is rewritten at session start and its mode changed to 0600</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Desktop control</dd>
@@ -2049,12 +2090,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A shared or dotfiles-managed <code>mcp.json</code> is reformatted and made owner-only.</dd>
 <dt>Reproduction</dt><dd>Inspection (binary not installed).</dd>
 <dt>Recommendation</dt><dd>Keep the existing mode; allow opting out.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> GoshCoder no longer writes <code>mcp.json</code> at all, as upstream stopped doing in 0.5.0; an entry an earlier release left there is only reported. Binary discovery now ignores relative paths, and the server gets only the desktop environment variables.</dd>
 </dl>
 <p><a href="#F-49">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-50" data-audience="developer maintainer" data-topic="findings tools security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-50</span><span class="ftitle">Web search: abort can take 60 s; non-default searches go to Exa without configuration</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-50</span><span class="ftitle">Web search: abort can take 60 s; non-default searches go to Exa without configuration</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>web_search</dd>
@@ -2063,12 +2105,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Slow aborts; queries reach a third party even when you have an OpenAI login.</dd>
 <dt>Reproduction</dt><dd>Inspection (no network search was run).</dd>
 <dt>Recommendation</dt><dd>Make the request cancellable; document or configure the fallback.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Each search request runs on a helper thread and a cancel returns within about 25 ms. In <code>auto</code> mode a ChatGPT/Codex login is tried first, then Exa (keyless or keyed), then an OpenAI API key, then Kagi when a key is set; filters and result counts no longer change the order, and the README says which requests go where. Brought in line with pi-web-access 0.48.</dd>
 </dl>
 <p><a href="#F-50">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-51" data-audience="developer maintainer" data-topic="findings tools" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-51</span><span class="ftitle"><code>edit</code> normalises mixed line endings; <code>grep</code> silently skips large files</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-51</span><span class="ftitle"><code>edit</code> normalises mixed line endings; <code>grep</code> silently skips large files</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>edit, grep tools</dd>
@@ -2077,12 +2120,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Noisy diffs in mixed-ending files; “No matches found” can be wrong.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Preserve per-line endings; report skipped files.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>edit</code> matches on normalised text and splices the replacement into the original bytes, so untouched lines keep their own line endings (pi's approach); <code>grep</code> reports how many files over 4 MiB it skipped.</dd>
 </dl>
 <p><a href="#F-51">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-52" data-audience="developer maintainer" data-topic="findings extensions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-52</span><span class="ftitle"><code>/omni setup &lt;url&gt;</code> ignores the URL</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-52</span><span class="ftitle"><code>/omni setup &lt;url&gt;</code> ignores the URL</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>OmniRoute</dd>
@@ -2091,12 +2135,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Pressing Enter at the prompt keeps the old gateway.</dd>
 <dt>Reproduction</dt><dd>Inspection; the interactive prompt was used at runtime.</dd>
 <dt>Recommendation</dt><dd>Accept <code>setup [url]</code> or reject extra arguments.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>/omni setup [url]</code> and <code>goshcoder omni setup [url]</code> use the URL given; without a terminal, a URL plus an already configured key makes setup scriptable.</dd>
 </dl>
 <p><a href="#F-52">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-53" data-audience="developer maintainer" data-topic="findings extensions providers" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-53</span><span class="ftitle">Aperture rough edges</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-53</span><span class="ftitle">Aperture rough edges</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Tailscale Aperture</dd>
@@ -2105,12 +2150,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Surprising setup steps, an external request on every launch, and connector failures after gateway restarts.</dd>
 <dt>Reproduction</dt><dd>Not run (no Aperture gateway).</dd>
 <dt>Recommendation</dt><dd>See the recommendations in the source comments; at minimum document them.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Brought in line with pi-ts-aperture 0.21.1. Onboarding asks about connector tools and <code>pin</code>/<code>status</code> say when pins are inactive; the models.dev entries in use are cached for 24 hours; oversized connector results stay in a bounded per-session buffer paged with <code>aperture_connector_output</code> instead of temp files; an expired MCP session is re-initialised once and the call resent. A stored OAuth credential is still sent in proxy mode, as upstream does, because Codex needs the real token.</dd>
 </dl>
 <p><a href="#F-53">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-54" data-audience="developer maintainer" data-topic="findings extensions security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-54</span><span class="ftitle">Planner review page details</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-54</span><span class="ftitle">Planner review page details</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Planner browser review</dd>
@@ -2119,12 +2165,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Mostly cosmetic; the shared-host case lets another local user switch the agent to full tool access.</dd>
 <dt>Reproduction</dt><dd>The page, the Host-header check (421 for a foreign Host) and the feedback round-trip were verified at runtime; the rest is inspection.</dd>
 <dt>Recommendation</dt><dd>Put a one-time secret in the opened URL; remove or wire up “Select line”; use a real diff.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Decisions marked cross-site or same-site, with <code>Origin: null</code> or from a foreign origin are refused; the dead “Select line” button is gone; the change view aligns lines with a real diff, per plan file and planning cycle; leaving planning (here or in another window) closes the open review. The per-review token is still served to local clients, which is upstream's threat model too.</dd>
 </dl>
 <p><a href="#F-54">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-55" data-audience="developer maintainer" data-topic="findings extensions" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-55</span><span class="ftitle">BTW details</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-55</span><span class="ftitle">BTW details</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>BTW</dd>
@@ -2133,12 +2180,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Small surprises.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Remove or wire the setting; print the text in line mode; add a quoting rule.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> A word after <code>/btw</code> is a subcommand only in its exact shape (<code>list</code> alone, <code>resume &lt;id&gt; …</code> with an existing id, and so on); anything else is a question. <code>settings remember</code> is gone; line-mode <code>/btw bring</code> prints the text instead of claiming it is in the editor.</dd>
 </dl>
 <p><a href="#F-55">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-56" data-audience="developer maintainer" data-topic="findings interface" data-platform="all" data-status="runtime" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-56</span><span class="ftitle">Small output defects</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-56</span><span class="ftitle">Small output defects</span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>CLI and status</dd>
@@ -2147,12 +2195,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Cosmetic.</dd>
 <dt>Reproduction</dt><dd>Observed at runtime except the first, which was read in source.</dd>
 <dt>Recommendation</dt><dd>Use the model label helper; exit quietly on EPIPE; create or name the missing directory.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>/status</code> without a model says so; <code>| head</code> ends quietly; exporting into a missing directory names it; tool cards say “1 more line”.</dd>
 </dl>
 <p><a href="#F-56">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-57" data-audience="developer maintainer" data-topic="findings providers" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-57</span><span class="ftitle">Prompt-cache retention is fixed to short; <code>PI_CACHE_RETENTION</code> affects Bedrock only</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-57</span><span class="ftitle">Prompt-cache retention is fixed to short; <code>PI_CACHE_RETENTION</code> affects Bedrock only</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Prompt caching</dd>
@@ -2161,12 +2210,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Long cache TTLs are unreachable.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Expose one setting for all protocols.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> One resolver for every protocol: an explicit setting, then <code>GOSHCODER_CACHE_RETENTION</code> or <code>PI_CACHE_RETENTION</code>, otherwise short. Long retention reaches Anthropic, Chat Completions, Responses and Bedrock as pi sends it; compaction sends none.</dd>
 </dl>
 <p><a href="#F-57">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-58" data-audience="developer maintainer" data-topic="findings providers security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-58</span><span class="ftitle">API keys are stored verbatim but later interpreted</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-58</span><span class="ftitle">API keys are stored verbatim but later interpreted</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>auth set</dd>
@@ -2175,12 +2225,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A key that happens to contain <code>$</code> or start with <code>!</code> is misread; this pi-compatible feature is otherwise undocumented.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Escape pasted keys on <code>auth set</code>; document the syntax.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> Stored keys keep pi's syntax (<code>!command</code>, <code>$NAME</code>, with <code>$$</code> and <code>$!</code> as escapes), which is now documented; <code>auth set</code> and <code>/login</code> say when a pasted key will be read that way.</dd>
 </dl>
 <p><a href="#F-58">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-59" data-audience="developer maintainer" data-topic="findings build docs" data-platform="all" data-status="docs" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-59</span><span class="ftitle">Documentation said CI runs the same gate on three operating systems</span><span class="vbadge v-docs" title="Documentation">Documentation</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-59</span><span class="ftitle">Documentation said CI runs the same gate on three operating systems</span><span class="vbadge v-docs" title="Documentation">Documentation</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>CI</dd>
@@ -2189,12 +2240,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Overstated assurance.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Fixed in this change.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Documentation corrected during the audit; CI has since been removed and the documentation says so.</dd>
 </dl>
 <p><a href="#F-59">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-60" data-audience="developer maintainer" data-topic="findings maintenance" data-platform="all" data-status="source" data-severity="info">
-<summary><span class="sev sev-info">Info</span><span class="fid">F-60</span><span class="ftitle">Dead code and stale comments</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-info">Info</span><span class="fid">F-60</span><span class="ftitle">Dead code and stale comments</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Codebase</dd>
@@ -2203,12 +2255,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Maintenance cost and misleading comments.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Remove or update.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> The placeholder “migration is initializing” message, the “migrated provider protocol” error, the unused <code>WARN_SESSION_BYTES</code>, the unread OAuth <code>methods</code> metadata and the <code>-claude-tui</code> setting are gone; module headers that described integration as future work now describe what the modules do, and the formerly unused <code>matches_session</code> powers the resume search. <code>QueueMode::All</code> stays: it is pi's “all” queue mode.</dd>
 </dl>
 <p><a href="#F-60">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-61" data-audience="developer maintainer" data-topic="findings security tools" data-platform="all" data-status="source" data-severity="info">
-<summary><span class="sev sev-info">Info</span><span class="fid">F-61</span><span class="ftitle"><code>bash</code> inherits every environment variable, including provider keys</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-info">Info</span><span class="fid">F-61</span><span class="ftitle"><code>bash</code> inherits every environment variable, including provider keys</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>bash tool</dd>
@@ -2217,12 +2270,13 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A prompt-injected model can read keys with <code>env</code>; recorded sessions keep the output.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Document it; optionally strip known secret variables.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> pi passes the whole environment to its shell too; documented in the README's security notes.</dd>
 </dl>
 <p><a href="#F-61">Permalink</a></p>
 </div>
 </details>
 <details class="unit finding" id="F-62" data-audience="developer maintainer" data-topic="findings providers" data-platform="all" data-status="source" data-severity="info">
-<summary><span class="sev sev-info">Info</span><span class="fid">F-62</span><span class="ftitle">Requests identify as other clients</span><span class="vbadge v-source" title="Source inspection">Source inspection</span></summary>
+<summary><span class="sev sev-info">Info</span><span class="fid">F-62</span><span class="ftitle">Requests identify as other clients</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>web_search, Grok CLI, Meta Muse</dd>
@@ -2231,6 +2285,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Terms-of-service and compatibility risk for users, not a code defect.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Keep documented; let users opt out where possible.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> These integrations work only with the identity their endpoints accept, as upstream's do; the README now says which requests identify as which client. Exa requests now say <code>goshcoder</code>.</dd>
 </dl>
 <p><a href="#F-62">Permalink</a></p>
 </div>
@@ -2257,7 +2312,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <section class="chapter" id="coverage" aria-labelledby="coverage-h">
 <h2 id="coverage-h"><a class="anchor" href="#coverage" aria-label="Link to this chapter">#</a>Coverage</h2>
 
-<p class="lead">What was exercised for this handbook. 48 of 69 items were verified at runtime, 12 by source inspection only, and 9 were blocked.</p>
+<p class="lead">What the 2026-10-08 audit of 0.6.0 exercised for this handbook. 48 of 69 items were verified at runtime, 12 by source inspection only, and 9 were blocked. The build rows describe that revision; for 0.7.0 see <a href="#dev-setup">Working on GoshCoder</a>, and each finding's resolution in <a href="#findings">Audit findings</a>.</p>
 <section class="unit" id="coverage-method" data-audience="developer maintainer user" data-topic="coverage" data-platform="all" data-status="docs">
 <h3><a class="anchor" href="#coverage-method">#</a>Method <span class="vbadge v-docs" title="Documentation">Documentation</span></h3>
 <p>All 49 modules in <code>src/</code>, the integration test, the model data, the Makefile, both installers, the scripts and both workflows were read by six parallel source reviews (agent and tools; providers and catalog; authentication; sessions and resources; extensions and gateways; interface and packaging), whose top findings were then checked against the code. The release binary and a debug build were run on Linux in an isolated agent directory, driven through tmux against a scripted local gateway that logged every request. Screenshots are captures of the real terminal rendered to PNG, and of the real pages in Chromium. Generated files (<code>target/</code>), third-party crates, and the gitignored <code>reference/pi</code> clone are excluded.</p>

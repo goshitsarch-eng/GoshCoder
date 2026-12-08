@@ -56,7 +56,7 @@ def manual():
         ("Ctrl+Home / Ctrl+End · End (empty editor)", "Jump to the top / bottom"),
         ("Esc", "Close the palette; else abort a reply; else clear the draft"),
         ("Ctrl+C", "Clear the draft; abort a reply; quit (asks twice when the session is not being saved)"),
-        ("Ctrl+D", "Quit when the editor is empty (no confirmation, see F-39); abort while streaming"),
+        ("Ctrl+D", "Quit when the editor is empty (asks twice, like Ctrl+C, when the session is not saved); abort while streaming"),
     ]
     u.append(unit("keyboard", "Keyboard shortcuts", f"""
 <p>This is the full map from the key handler ({src('src/state.rs',366)}). <code>/hotkeys</code> prints a shorter version inside chat.</p>
@@ -112,14 +112,14 @@ def manual():
 <p>Every command the dispatcher accepts ({src('src/main.rs',2945)}). An unknown command answers <code>unknown command /x; /help lists the available commands</code>.</p>
 {table(["Command", "What it does"], rows, "wrapcode")}
 {fig("status", "<code>/status</code> output.", "Notice listing Session, Model, Thinking, Planner, Ralph, Context, Activity and Storage.")}
-<div class="callout warn"><p>A prompt template with the same name as a built-in command currently takes precedence over it. Check <code>/resources</code> in repositories you did not write (<a href="#F-01">F-01</a>).</p></div>
+<div class="callout warn"><p>A prompt template with the same name as a built-in command currently takes precedence over it. Built-in commands always win over templates, and a repository's own prompts load only once you <code>/trust</code> it.</p></div>
 """, topic="interface reference", status="runtime"))
 
     # ---------------- models & login ----------------
     u.append(unit("models", "Choosing a model and reasoning level", f"""
 <p>Models are named <code>provider/model</code>, for example <code>anthropic/claude-sonnet-5</code>. A bare id works when only one configured provider has it.</p>
 <ul>
-<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value stops chat from starting, <a href="#F-47">F-47</a>); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Meta Muse, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
+<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Meta Muse, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
 <li><strong>In chat</strong> use <code>/model</code>, {kb('Ctrl','L')}, or {kb('Ctrl','P')} to cycle. A choice made this way (or by a first login) is remembered; <code>-m</code> is not.</li>
 <li><strong>Reasoning</strong>: levels are <code>off</code>, <code>minimal</code>, <code>low</code>, <code>medium</code> (default), <code>high</code>, <code>xhigh</code>, <code>max</code>. Each model supports a subset, and the requested level is clamped to it; <code>/thinking</code> and {kb('Shift','Tab')} offer only supported levels. <code>-thinking &lt;level&gt;</code> sets it at startup.</li>
 </ul>
@@ -189,37 +189,37 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
 
     # ---------------- tools ----------------
     tools = [
-        ("read", "path, offset, limit", "Up to 50 KiB per call (within the first ~2 MB of a file); UTF-8 text only"),
+        ("read", "path, offset, limit", "Streams the file, so any line is reachable; up to 2,000 lines or 50 KB per call, with a notice naming the next <code>offset</code>; UTF-8 text only"),
         ("write", "path, content", "Atomic; creates parent directories; keeps existing permissions"),
-        ("edit", "path, old_text, new_text", "old_text must occur exactly once; files up to 10 MiB"),
+        ("edit", "path, edits[{oldText, newText}] (or old_text/new_text)", "Each oldText must occur exactly once (whitespace-tolerant matching as in pi); untouched lines keep their own line endings; files up to 10 MiB"),
         ("ls", "path, limit", "Default 500 entries; output up to 30 KiB"),
-        ("grep", "pattern, path, glob, ignoreCase, literal, context, limit", "Built-in regex engine; uses git's file list when available; files over 4 MiB skipped"),
+        ("grep", "pattern, path, glob, ignoreCase, literal, context, limit", "Built-in regex engine; uses git's file list when available; globs and printed paths are relative to <code>path</code>; files over 4 MiB are skipped and counted"),
         ("find", "pattern, path, limit", "Glob with ** and {a,b}; default 1,000 results"),
-        ("bash", "command", "Runs <code>sh -c</code> in the workspace (F-09); 120 s timeout; first 30 KiB of output kept (F-10); no stdin"),
+        ("bash", "command, timeout", "Runs bash in the workspace (<code>/bin/bash</code>, else <code>bash</code> on PATH, else <code>sh</code>; Git Bash on Windows); optional <code>timeout</code> in seconds, 120 s without one; keeps the last 2,000 lines or 50 KB and saves the whole output to a 0600 temp file; no stdin"),
         ("web_search", "query or queries, numResults, recencyFilter, domainFilter, provider", "See Web search"),
         ("mcp", "server, search, tool, args", "Linux desktop control, only when computer-use-linux is installed"),
         ("image_gen", "prompt, image, aspect_ratio", "Grok Imagine, only with a Grok CLI login"),
         ("ralph_start, ralph_done", "loop fields", "Ralph loops (chat only, on by default)"),
-        ("planner_submit_plan", "filePath", "Only in Planner mode"),
-        ("aperture_connector_*", "varies", "Only with Aperture connectors enabled"),
+        ("planner_submit_plan", "filePath", "Only while planning"),
+        ("planner_mark_done", "step", "Only while executing an approved plan"),
+        ("aperture_connector_*", "varies", "Only with Aperture connectors enabled; <code>aperture_connector_output</code> pages a large result"),
     ]
     u.append(unit("tools", "Tools the model can use", f"""
-<p>Tools are on by default in chat and <strong>off</strong> in <code>goshcoder run</code> unless you pass <code>-tools</code>. <code>-tools=false</code> turns off the file, shell and web tools in chat, but see the warning below. <code>/tools</code> lists what is active.</p>
+<p>Tools are on by default in chat and <strong>off</strong> in <code>goshcoder run</code> unless you pass <code>-tools</code>. <code>-tools=false</code> turns off the file, shell and web tools in chat, in every Planner phase, and turns Ralph off unless <code>-ralph</code> is also given. <code>/tools</code> lists what is active.</p>
 {fig("tool-cards-expanded", "Ctrl+O expands every tool card to its full output (up to 2,000 lines).", "Expanded ls tool card listing .git/, README.md, notes.txt and src/, with the hint ctrl+o to collapse.")}
 {table(["Tool", "Parameters", "Limits and notes"], [[f"<code>{a}</code>", esc(b), c] for a, b, c in tools], "wrapcode")}
-<p>File tools are confined to the workspace (the directory you started in, or <code>-C &lt;dir&gt;</code>): paths outside it and symbolic links pointing out are refused, and writes to the same file are serialised. The checks are made before each operation, so they are not proof against another process swapping directories at the same moment, and hard links are not detected (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and your environment, including API keys (<a href="#F-61">F-61</a>).</p>
-<div class="callout danger"><p><strong><code>-tools=false</code> is not a guarantee of read-only chat.</strong> If the Planner is in its planning or executing phase for this repository (possibly set by another window), it adds write/edit or full tools (<a href="#F-02">F-02</a>). Ralph tools also stay available.</p></div>
+<p>File tools are confined to the workspace (the directory you started in, or <code>-C &lt;dir&gt;</code>): paths outside it and symbolic links pointing out are refused, and writes to the same file are serialised. The checks are made before each operation, so they are not proof against another process swapping directories at the same moment, and hard links are not detected (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and your whole environment, including API keys, as pi's does (<a href="#F-61">F-61</a>).</p>
 """, topic="tools security", status="runtime"))
 
     u.append(unit("compaction", "Long conversations and compaction", f"""
 <p>When a conversation approaches the model's context window (within <code>clamp(window/5, 2048, 16384)</code> tokens of it), GoshCoder summarises the older part before the next prompt and keeps roughly the last 20,000 tokens. <code>/compact [focus]</code> does the same on demand; the optional text tells the summariser what to keep.</p>
 {fig("compaction", "<code>/compact</code> replaced older turns with a summary and kept the two most recent messages.", "Notice: Context compacted: 441 tokens → summary + 2 recent messages.")}
-<p>Compaction cannot be interrupted, and queued messages are dropped when it finishes (a notice says so). If the provider fails while summarising before a prompt, the prompt is not sent (<a href="#F-11">F-11</a>); switch model or wait and retry.</p>
+<p>Compaction also runs between the turns of a long run. <kbd>Esc</kbd> cancels it, messages you queue meanwhile are kept, and summary requests are retried like any turn. If summarising still fails before a prompt, you get a notice and the prompt is sent anyway; a summary cut off at the token limit is refused rather than replacing your history.</p>
 """, topic="agent", status="runtime"))
 
     u.append(unit("errors-retries", "Errors and automatic retries", f"""
 <p>Transient provider failures (HTTP 429 and 5xx, rate limits, overloads, timeouts, dropped streams) are retried up to three times after 2, 4 and 8 seconds. The status bar counts down; <kbd>Esc</kbd> cancels the wait. Other errors appear as <code>× Error</code> with the provider's message; quota and billing errors are not retried.</p>
-{fig("retry-countdown", "A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt.", "Error cards for status 500, notices Retrying in 2s (attempt 2 of 4) and Retrying in 4s (attempt 3 of 4), and a status bar reading Retrying in 3s · attempt 3/4.")}
+{fig("retry-countdown", "A provider returning HTTP 500 three times: each failure is shown and the status bar counts down to the next attempt. (Captured in 0.6.0; 0.7.0 words it “retry 1 of 3” everywhere and keeps the notice above the eventual answer.)", "Error cards for status 500, notices Retrying in 2s (attempt 2 of 4) and Retrying in 4s (attempt 3 of 4), and a status bar reading Retrying in 3s · attempt 3/4.")}
 {fig("error-400", "A non-retryable error (HTTP 400) ends the turn.", "Error card: provider request failed with status 400.")}
 <p>Streams time out after 300 seconds without data, and connections after 30 seconds.</p>
 """, topic="agent providers troubleshooting", status="runtime"))
@@ -247,7 +247,7 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
 <ol class="steps">
 <li><code>/tree</code> lists your messages as numbered rewind points, with labels and other branches.</li>
 <li><code>/fork N</code> rewinds to just before message N. In fullscreen, message N is put back in the editor so you can change it and press <kbd>Enter</kbd> to take the conversation another way. <code>/fork</code> on a point from another branch jumps back to that branch.</li>
-<li><code>/label N name</code> names a point; labels show in <code>/tree</code>. Labels cannot be removed from chat (<a href="#F-35">F-35</a>).</li>
+<li><code>/label N name</code> names a point; labels show in <code>/tree</code>. <code>/label N</code> with no name removes a label.</li>
 <li><code>/clone</code> copies the current branch into a new session file and switches to it.</li>
 </ol>
 <p>All of this needs a recorded session and an idle agent.</p>
@@ -270,7 +270,7 @@ goshcoder sessions import copy.jsonl          # adopt into this workspace
 <li>Exports are written with mode 0600 and overwrite existing files. The target directory must exist.</li>
 </ul>
 {fig("export-html-transcript", "An HTML export opened in a browser.", "Exported HTML transcript titled Due dates spike with session metadata and message cards.")}
-<div class="callout warn"><p>Bare <code>/export</code> writes <code>goshcoder-session-&lt;id&gt;.html</code> into the project directory, where it can be committed by accident (<a href="#F-07">F-07</a>). Give it a path outside the repository.</p></div>
+<div class="callout warn"><p>Bare <code>/export</code> writes <code>goshcoder-session-&lt;id&gt;.html</code> to <code>exports/</code> in the agent directory (mode 0700), not into the project where pi puts it, so it cannot be committed by accident. Give it a path outside the repository.</p></div>
 <h4>Sharing</h4>
 <p><code>/share</code> explains what will be uploaded and waits for <code>/share confirm</code>; <code>goshcoder sessions share &lt;id&gt; --yes</code> does the same from the shell. It uploads the HTML page as a <strong>secret</strong> gist through the GitHub CLI (<code>gh</code> must be logged in). Secret gists are unlisted, not private. Set <code>GOSHCODER_SHARE_VIEWER_URL</code> to print a viewer link.</p>
 """, topic="sessions", status="runtime"))
@@ -279,10 +279,10 @@ goshcoder sessions import copy.jsonl          # adopt into this workspace
 {code('''goshcoder sessions                      # this workspace (same as: sessions list)
 goshcoder sessions list --all            # every workspace
 goshcoder sessions show <id> [--full]    # details and one-line previews
-goshcoder sessions rm <id>               # delete — no confirmation
-goshcoder sessions gc --older-than 30d   # dry run across ALL workspaces
-goshcoder sessions gc --older-than 30d --keep-named --yes''')}
-<div class="callout danger"><p><code>sessions rm</code> deletes at once, and a prefix that matches nothing here can match a session in another workspace (<a href="#F-08">F-08</a>). <code>gc --yes</code> deletes across all workspaces. There is no trash.</p></div>
+goshcoder sessions rm <id>... [--yes]    # asks first on a terminal
+goshcoder sessions gc --older-than 30d   # dry run for this workspace
+goshcoder sessions gc --older-than 30d --keep-named --all --yes''')}
+<div class="callout warn"><p>There is no trash. <code>sessions rm</code> resolves every reference before deleting anything, asks for confirmation (or needs <code>--yes</code> without a terminal), and refuses a prefix that only matches a session in another workspace; give that session's full id or path instead. <code>gc</code> covers this workspace unless <code>--all</code> is given.</p></div>
 <p>The <code>sessions</code> subcommands always use the default session directory; they have no <code>-sessions-dir</code> option (pass a full path instead).</p>
 """, topic="sessions", status="runtime"))
 
@@ -310,7 +310,7 @@ goshcoder sessions gc --older-than 30d --keep-named --yes''')}
 ], "wrapcode")}
 <p>Templates and <code>SYSTEM.md</code> are looked up in the directory you started in, not the repository root. Symbolic links are skipped, files over 2 MiB are ignored, and project context is wrapped so it cannot impersonate the harness.</p>
 {fig("resources-report", "<code>/resources</code> with a project <code>AGENTS.md</code> and a workspace <code>SYSTEM.md</code>; the warning appears only here.", "Resources report listing a custom system file, AGENTS.md, a /review template and a warning that SYSTEM.md replaces the whole system prompt.")}
-<div class="callout danger"><p><strong>Repositories you did not write:</strong> a workspace <code>SYSTEM.md</code> replaces the system prompt with no notice at startup (<a href="#F-06">F-06</a>), and a prompt template can take over a built-in command such as <code>/clear</code> (<a href="#F-01">F-01</a>). Run <code>/resources</code> first.</p></div>
+<div class="callout danger"><p><strong>Repositories you did not write:</strong> a workspace's own <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, prompts and skills load only after <code>/trust</code> (or <code>goshcoder trust</code>), as in pi; until then chat names them at startup. A trusted workspace <code>SYSTEM.md</code> replaces the whole system prompt, which chat also says at startup. Read them before trusting a repository you did not write.</p></div>
 <h4>Template syntax</h4>
 <p>Optional front matter (<code>---</code>, <code>description:</code>, <code>argument-hint:</code>, <code>---</code>). In the body, <code>$1</code>…<code>$N</code>, <code>$@</code> / <code>$ARGUMENTS</code>, <code>${{1:-default}}</code>, <code>${{@:2}}</code> and <code>$$</code> are replaced; arguments are split like a shell command line.</p>
 <p><code>/system</code> shows the current system prompt; <code>/system &lt;text&gt;</code> replaces it for the rest of this session.</p>
@@ -337,7 +337,7 @@ goshcoder prompts list | backup [path] | restore <archive> [--overwrite] [--dry-
 /btw bring btw-1 [latest|all|from:N]   # put the exchange into the composer to send
 /btw settings [level] | model provider/id | remember on|off''')}
 {fig("btw-card", "A BTW answer card. The test gateway's canned reply is shown.", "Card titled BTW · btw-1 under the /btw command.")}
-<p>Settings live in <code>~/.goshcoder/agent/pi-btw.json</code>. Threads are saved with the session (newest 50) and come back with <code>-continue</code>/<code>-resume</code>, but not after an in-chat <code>/resume</code> (<a href="#F-12">F-12</a>). In line mode <code>/btw bring</code> loses the text (<a href="#F-55">F-55</a>).</p>
+<p>Settings live in <code>~/.goshcoder/agent/pi-btw.json</code>; <code>/btw settings model|thinking &lt;value&gt;</code> changes them and <code>main</code> goes back to the main thread's choice. Anything after <code>/btw</code> is a question unless it is exactly a subcommand (<code>list</code>; <code>resume &lt;id&gt; …</code> or <code>bring &lt;id&gt; …</code> with an existing id; <code>settings …</code>). Threads follow the open session: each is saved with it (newest 50) and comes back with <code>-continue</code>, <code>-resume</code> or an in-chat <code>/resume</code>; <code>/new</code> and <code>/clear</code> discard them. In line mode <code>/btw bring</code> prints the text for you to paste.</p>
 """, topic="extensions", status="runtime"))
 
     u.append(unit("ralph", "Ralph: long-running loops", f"""
@@ -345,11 +345,12 @@ goshcoder prompts list | backup [path] | restore <archive> [--overwrite] [--dry-
 {code('''/ralph start duedates Add due dates to todo items [--max-iterations 20]
 /ralph            # status of this session's loop
 /ralph list [--archived]
-/ralph stop [name]     # ends the loop (it is marked completed)
-/ralph resume <name> · /ralph archive <name> · /ralph delete <name>
-goshcoder ralph list | start | stop | resume | archive | delete''')}
+/ralph stop [name]     # pauses the loop; /ralph resume <name> continues it
+/ralph complete [name] # marks it finished
+/ralph status [name] · /ralph archive <name> · /ralph delete <name>
+goshcoder ralph list | start | status | stop | complete | resume | archive | delete''')}
 {fig("ralph-loop", "Iteration 1 of a loop: the injected instructions and the first reply.", "Transcript showing the Ralph loop instructions (iteration 1/50) and a reply.")}
-<p>Loop files live in the workspace's <code>.ralph/</code> directory. Ralph is on by default in chat; <code>-ralph=false</code> turns it off. Known problems: a stopped loop cannot be resumed, loops are orphaned when chat restarts, and <code>goshcoder ralph status</code> never shows a loop (<a href="#F-15">F-15</a>, <a href="#F-32">F-32</a>). If <code>.ralph</code> is a symlink every prompt fails; start with <code>-ralph=false</code> (<a href="#F-16">F-16</a>).</p>
+<p>Loop files live in the workspace's <code>.ralph/</code> directory. Ralph is on by default in chat; <code>-ralph=false</code> turns it off, and so does <code>-tools=false</code> unless <code>-ralph</code> is given. A loop belongs to the session that started or resumed it, so <code>-continue</code> keeps it; a loop started with <code>goshcoder ralph start</code> belongs to the next chat that picks it up, and chat names loops another session owns. A broken <code>.ralph</code> (a symlink, say) is reported once and never blocks a prompt.</p>
 """, topic="extensions", status="runtime"))
 
     u.append(unit("planner", "Planner: plan first, then review in the browser", f"""
@@ -370,7 +371,7 @@ goshcoder ralph list | start | stop | resume | archive | delete''')}
 /planner-review https://github.com/o/r/pull/1   # needs gh
 /planner-annotate docs/design.md  # a file, folder, or http(s) URL
 /planner-last                     # the latest assistant reply''')}
-<p>The phase and checklist are stored per repository in <code>~/.goshcoder/agent/planner/</code> and shared by every window on that repository. The page accepts requests only from this machine with a matching Host header. Caveats: the planning gate does not cover desktop control, gateway tools or Ralph (<a href="#F-05">F-05</a>); an executing phase can give tools to a <code>-tools=false</code> session (<a href="#F-02">F-02</a>); the “Select line” button does nothing (<a href="#F-54">F-54</a>).</p>
+<p>The phase and checklist are stored per repository in <code>~/.goshcoder/agent/planner/</code> and shared by every window on that repository. The page accepts requests only from this machine with a matching Host header. While planning only an allow-list of tools is offered (read, ls, grep, find, Markdown-only write and edit, web search, Aperture's list/search/describe, and <code>planner_submit_plan</code>); executing restores the session's own tools plus <code>planner_mark_done</code>, and never adds tools a <code>-tools=false</code> session lacks.</p>
 """, topic="extensions", status="runtime"))
 
     u.append(unit("omniroute", "OmniRoute gateway", f"""
@@ -380,7 +381,7 @@ goshcoder omni            # status: health, server, model count
 goshcoder omni sync       # re-import /v1/models
 goshcoder omni models [search] · omni test <model> · omni dashboard · omni config''')}
 <p>The same commands work in chat as <code>/omni …</code>. Seven routing aliases (<code>auto</code>, <code>auto/coding</code>, <code>auto/fast</code>, <code>auto/cheap</code>, <code>auto/offline</code>, <code>auto/smart</code>, <code>auto/lkgp</code>) always come first. <code>OMNIROUTE_URL</code> overrides the stored server; the key lives in <code>auth.json</code> or <code>OMNIROUTE_API_KEY</code>; without a key the public placeholder is used. Settings are in <code>~/.goshcoder/agent/omniroute.json</code>.</p>
-<p>Setting <code>"toolCalling": false</code> on a model in that file sends it through the prompt-emulated tool adapter, but the next <code>sync</code> or <code>setup</code> removes the setting (<a href="#F-17">F-17</a>). <code>setup</code> ignores a URL given as an argument (<a href="#F-52">F-52</a>).</p>
+<p>A model the gateway reports with <code>tool_calling: false</code>, or one matching a glob in <code>promptToolModels</code>, goes through the prompt-emulated tool adapter; <code>promptToolModels</code>, <code>includeModels</code> and <code>excludeModels</code> live outside the synced list, so a <code>sync</code> keeps them. <code>setup [url]</code> uses a URL given as an argument.</p>
 <p>This handbook's screenshots were made with OmniRoute pointed at a local test gateway.</p>
 """, topic="extensions providers", status="runtime"))
 
@@ -390,7 +391,7 @@ goshcoder omni models [search] · omni test <model> · omni dashboard · omni co
 goshcoder aperture status | sync | providers | connectors
 goshcoder aperture settings [<key> <value>]   # e.g. connectors.enabled enabled
 goshcoder aperture pin <tool> · unpin <tool>''')}
-<p>In chat: <code>/aperture …</code>, <code>/aperture:onboarding</code>, <code>/aperture:settings</code>. Configuration is in <code>~/.goshcoder/agent/extensions/aperture.json</code>, with a model cache beside it so models load offline. Connectors are off by default and the wizard does not offer them; enable them with <code>settings connectors.enabled enabled</code> and start a new session (<a href="#F-53">F-53</a>).</p>
+<p>In chat: <code>/aperture …</code>, <code>/aperture:onboarding</code>, <code>/aperture:settings</code>. Configuration is in <code>~/.goshcoder/agent/extensions/aperture.json</code>, with a model cache beside it so models load offline. Connectors are off by default; the wizard asks whether to enable them, and <code>pin</code>/<code>status</code> say when pinned tools are inactive. A large connector result is paged with <code>aperture_connector_output</code>.</p>
 <p>Not tested here (no gateway available); the description comes from the code.</p>
 """, topic="extensions providers", status="source"))
 
@@ -423,14 +424,14 @@ goshcoder grok-cli accounts [add [label] | login <n> | logout <n> | rename <n> <
   "kagiApiKey": "$KAGI_API_KEY", // or set KAGI_API_KEY
   "exaApiKey": "$EXA_API_KEY"    // optional
 }''', "json")}
-<p>In <code>auto</code> mode an OpenAI or ChatGPT (Codex) login is used for plain searches; searches with a recency filter or a different result count, and failed OpenAI searches, go to Exa's public endpoint without a key (<a href="#F-50">F-50</a>).</p>
+<p>In <code>auto</code> mode a ChatGPT (Codex) login is tried first, then Exa (with <code>EXA_API_KEY</code>, or its public endpoint without one), then an OpenAI API key, then Kagi when a key is set; filters and result counts do not change the order. Cancelling a search returns at once.</p>
 <p>Not exercised against live search services.</p>
 """, topic="tools extensions", status="source"))
 
     u.append(unit("desktop-control", "Desktop control on Linux", f"""
-<p>If the <a href="https://github.com/agent-sh/computer-use-linux">computer-use-linux</a> server is installed (<code>COMPUTER_USE_LINUX_BIN</code>, then <code>PATH</code>, then <code>~/.local/bin</code>), chat registers an <code>mcp</code> tool that lets the model read accessibility trees, take screenshots and send input. GoshCoder also adds the server to <code>~/.goshcoder/agent/mcp.json</code> (<a href="#F-49">F-49</a>).</p>
-{code('''npm install -g @agent-sh/computer-use-linux    # or: cargo install computer-use-linux
-computer-use-linux doctor''')}
+<p>If the <a href="https://github.com/agent-sh/computer-use-linux">computer-use-linux</a> server is installed (<code>COMPUTER_USE_LINUX_BIN</code> as an absolute path to an executable, then absolute <code>PATH</code> entries, then <code>~/.local/bin</code>), chat registers an <code>mcp</code> tool that lets the model read accessibility trees, take screenshots and send input. The server gets only the desktop environment variables, never your API keys. GoshCoder no longer writes <code>mcp.json</code>; an entry an earlier release left there is reported so you can remove it.</p>
+{code('''npm install -g @avifen/computer-use-linux    # or: cargo install computer-use-linux
+computer-use-linux doctor | jq .readiness''')}
 <p>Linux only. Not exercised (no desktop session in the test container).</p>
 """, topic="tools extensions", platform="linux", status="source"))
 
@@ -440,7 +441,7 @@ computer-use-linux doctor''')}
 {code('''goshcoder -fullscreen=false
 printf 'summarise README.md\\n/exit\\n' | goshcoder chat -no-session''')}
 {fig("line-mode", "Line-mode chat with a tool call and <code>/status</code>.", "Plain terminal text: a prompt, a tool call line, the reply, token counts and the /status output.", wide=False)}
-<p>In line mode, <kbd>Ctrl</kbd>+<kbd>C</kbd> during a reply aborts it (Unix only); twice at an empty prompt exits. Output is not sanitised for escape sequences (<a href="#F-21">F-21</a>).</p>
+<p>In line mode, <kbd>Ctrl</kbd>+<kbd>C</kbd> during a reply aborts it (Unix only); twice at an empty prompt exits. Terminal escape sequences in model and tool output are removed before printing (from stdout only when it is a terminal).</p>
 """, topic="interface accessibility", status="runtime"))
 
     u.append(unit("run-mode", "One-shot runs for scripts", f"""
@@ -488,11 +489,10 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 ├── web-search.json           web search settings (hand-written)
 ├── omniroute.json            OmniRoute gateway and synced models
 ├── pi-btw.json               BTW settings
-├── mcp.json                  desktop-control server entry (Linux)
 ├── planner/&lt;hash&gt;-&lt;repo&gt;.json      Planner phase per repository
 ├── extensions/aperture.json, aperture-cache.json, meta-muse-models.json
 └── grok-cli/accounts.json, quota-cache.json, config.json</pre>
-<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>. Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> is set, the agent directory becomes relative to the current directory (<a href="#F-48">F-48</a>).</p>
+<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>. Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
 """, topic="config reference", status="runtime"))
 
     envs = [
@@ -524,7 +524,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 
     u.append(unit("accessibility", "Accessibility", f"""
 <ul>
-<li>Fullscreen uses fixed colours on a near-black background and ignores <code>NO_COLOR</code>; most text has good contrast (body text about 15:1, muted text about 5.8:1), but the status-bar key hints are about 2.6:1 (<a href="#F-40">F-40</a>).</li>
+<li>Fullscreen uses fixed colours on a near-black background (body text about 15:1, muted text and key hints about 5.8:1); with <code>NO_COLOR</code> set it uses the terminal's own colours, showing the selection in reverse video.</li>
 <li>Fullscreen redraws about ten times a second while busy and uses the alternate screen, which many screen readers handle poorly. <strong>Line mode</strong> (<code>-fullscreen=false</code>) is plain text and honours <code>NO_COLOR</code>.</li>
 <li>Everything is reachable from the keyboard; the mouse is only used for scrolling.</li>
 <li>The Planner review page is a normal web page with buttons, a text area and a light/dark theme toggle.</li>
@@ -535,7 +535,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 {table(["Area", "Linux / macOS", "Windows"], [
  ["Signals", "SIGTERM/SIGHUP end chat cleanly (exit 128+n); verified on Linux", "No handling; closing the console skips the session close"],
  ["File permissions", "0600 files, 0700 directories", "Inherited ACLs"],
- ["bash tool", "<code>sh -c</code>", "<code>bash.exe</code> from PATH (not the WSL launcher), else <code>cmd.exe</code>"],
+ ["bash tool", "<code>/bin/bash</code>, else <code>bash</code> on PATH, else <code>sh</code>", "Git Bash (Program Files, then the one beside <code>git.exe</code>), else <code>bash.exe</code> on PATH; an error when there is none"],
  ["Typing", "All keys", "AltGr characters dropped (F-27)"],
  ["Line-mode Ctrl+C during a reply", "Aborts the reply", "Ends the process (F-27)"],
  ["Desktop control", "Linux only", "—"],

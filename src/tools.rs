@@ -21,7 +21,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -40,20 +40,16 @@ use serde_json::{Value, json};
 
 use crate::agent::{self, CancellationToken};
 
+/// pi's `DEFAULT_MAX_LINES` (`core/tools/truncate.ts`): the most lines a
+/// `read` or `bash` result shows before its notice.
+pub const MAX_OUTPUT_LINES: usize = 2_000;
+/// pi's `DEFAULT_MAX_BYTES`: the most bytes a tool result shows before its
+/// notice.
+pub const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 /// Maximum bytes returned by one `read` invocation before its notice.
-pub const MAX_READ_BYTES: usize = 50 * 1024;
-/// Maximum file prefix inspected to implement line-oriented reads.
-///
-/// `read` addresses lines, so it must scan from the start of the file to find
-/// `offset`; this cap bounds that scan (2 MiB) instead of loading a multi-GiB
-/// log into memory. Lines past the cap are not reachable through `read`: the
-/// tool says so in its trailing notice and in the `offset` error, and `bash`
-/// (`sed -n`, `tail`) remains available for the rest of such a file.
-pub const MAX_READ_SCAN_BYTES: usize = MAX_READ_BYTES * 40;
+pub const MAX_READ_BYTES: usize = MAX_OUTPUT_BYTES;
 /// Maximum bytes held for an exact `edit`.
 pub const MAX_EDIT_BYTES: usize = 10 * 1024 * 1024;
-/// Maximum captured output from `bash`.
-pub const MAX_OUTPUT_BYTES: usize = 30 * 1024;
 /// Maximum bytes accepted from `git ls-files`; a longer list is truncated.
 pub const MAX_CANDIDATE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum candidate paths a search inspects; the rest are dropped with a
@@ -67,8 +63,18 @@ pub const MAX_GREP_LINE_BYTES: usize = 2_000;
 pub const MAX_DIRECTORY_ENTRIES: usize = 10_000;
 /// Maximum bytes rendered by a search or directory listing before its notice.
 pub const MAX_LIST_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES;
-/// Default timeout for the shell-backed `bash` tool.
+/// Timeout of a `bash` call that names none.
+///
+/// Deliberate deviation: pi's `timeout` parameter has no default, so a
+/// command that never ends runs until the user interrupts it. GoshCoder keeps
+/// a two-minute ceiling for calls without `timeout`; a call that needs longer
+/// says so with the parameter, which accepts up to [`MAX_BASH_TIMEOUT_SECONDS`].
 pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
+/// pi's `MAX_TIMEOUT_MS / 1000` (`core/tools/bash.ts`), Node's largest timer.
+pub const MAX_BASH_TIMEOUT_SECONDS: f64 = 2_147_483.647;
+/// Environment variable that carries the command to Git Bash on Windows
+/// (pi's `SHELL_COMMAND_ENV_VAR`, `utils/shell.ts`).
+pub const SHELL_COMMAND_ENV_VAR: &str = "GOSHCODER_BASH_COMMAND";
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -90,6 +96,9 @@ const MAX_REGEX_STEPS: usize = 20_000_000;
 const TEMP_NAME_PREFIX_BYTES: usize = 48;
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
+/// SIGSTOP's number on macOS (it is 19 on Linux, where it is not needed).
+#[cfg(target_os = "macos")]
+const SIGSTOP: i32 = 17;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
@@ -257,7 +266,7 @@ impl Workspace {
         agent::Tool::new(
             "read",
             "Read",
-            "Read the contents of a UTF-8 text file in the workspace. Output is truncated for very large files.",
+            "Read the contents of a UTF-8 text file in the workspace. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
             json!({
                 "type": "object",
                 "properties": {
@@ -306,22 +315,39 @@ impl Workspace {
         agent::Tool::new(
             "edit",
             "Edit",
-            "Replace an exact substring in a file. old_text must appear exactly once, so include enough surrounding context to make it unique.",
+            // pi's schema and wording (`core/tools/edit.ts`). The legacy
+            // `old_text`/`new_text` and `oldText`/`newText` arguments are
+            // still accepted, as pi's `prepareEditArguments` does, so older
+            // GoshCoder sessions and models that send one edit keep working.
+            "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path, relative to the workspace root"},
-                    "old_text": {"type": "string", "description": "Exact text to replace; must be unique in the file"},
-                    "new_text": {"type": "string", "description": "Replacement text"}
+                    "path": {"type": "string", "description": "Path to the file to edit, relative to the workspace root"},
+                    "edits": {
+                        "type": "array",
+                        "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldText": {"type": "string", "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},
+                                "newText": {"type": "string", "description": "Replacement text for this targeted edit."}
+                            },
+                            "required": ["oldText", "newText"]
+                        }
+                    }
                 },
-                "required": ["path", "old_text", "new_text"]
+                "required": ["path", "edits"]
             }),
             move |cancellation, _, parameters, _| {
                 workspace
                     .run_edit(&cancellation, &parameters)
-                    .map(|(text, first_changed_line)| agent::ToolResult {
-                        details: Some(json!({ "firstChangedLine": first_changed_line })),
-                        ..agent::ToolResult::text(text)
+                    .map(|outcome| agent::ToolResult {
+                        details: Some(json!({
+                            "diff": outcome.diff,
+                            "firstChangedLine": outcome.first_changed_line,
+                        })),
+                        ..agent::ToolResult::text(outcome.text)
                     })
                     .map_err(|error| error.to_string())
             },
@@ -381,13 +407,13 @@ impl Workspace {
         agent::Tool::new(
             "grep",
             "grep",
-            "Search file contents for a regex or literal string. Returns matching lines with file paths and line numbers. Respects .gitignore in git workspaces. Output is limited to 100 matches by default.",
+            "Search file contents for a regex or literal string. Returns matching lines with file paths relative to the search path and line numbers. Respects .gitignore in git workspaces. Output is limited to 100 matches by default.",
             json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Search pattern (regex or literal string)"},
                     "path": {"type": "string", "description": "Directory or file to search (default: current directory)"},
-                    "glob": {"type": "string", "description": "Filter files by glob pattern"},
+                    "glob": {"type": "string", "description": "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},
                     "ignoreCase": {"type": "boolean", "description": "Case-insensitive search"},
                     "literal": {"type": "boolean", "description": "Treat pattern as a literal string"},
                     "context": {"type": "number", "description": "Lines before and after each match"},
@@ -435,11 +461,14 @@ impl Workspace {
         agent::Tool::new(
             "bash",
             "Bash",
-            "Run a shell command in the workspace and return its combined output. Use for builds, tests, and searches.",
+            // pi's wording (`core/tools/bash.ts`), except that a call without
+            // `timeout` stops after DEFAULT_BASH_TIMEOUT (see there).
+            "Execute a bash command in the workspace. Returns stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Commands stop after 120 seconds unless you provide a timeout in seconds.",
             json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Shell command to run"}
+                    "command": {"type": "string", "description": "Bash command to execute"},
+                    "timeout": {"type": "number", "description": "Timeout in seconds (optional, default 120)"}
                 },
                 "required": ["command"]
             }),
@@ -452,6 +481,11 @@ impl Workspace {
         )
     }
 
+    /// pi's text `read` (`core/tools/read.ts`): the file is streamed and only
+    /// the lines that can be shown are kept, so any line of a file of any size
+    /// is reachable through `offset` without loading the file. Deviations:
+    /// CRLF line breaks are shown as LF (as `edit` matches them), and a
+    /// selected line that is not UTF-8 is an error rather than lossy text.
     fn run_read(
         &self,
         cancellation: &CancellationToken,
@@ -460,71 +494,72 @@ impl Workspace {
         check_cancelled(cancellation)?;
         let requested = required_string(parameters, "path")?;
         let relative = self.resolve(requested)?;
-        let (bytes, capped) = self.read_limited(&relative, MAX_READ_SCAN_BYTES, cancellation)?;
-        let content = decode_text(&bytes, capped, &self.display(&relative))?;
-        let normalized = content.replace("\r\n", "\n");
-        let mut lines = normalized.split('\n').collect::<Vec<_>>();
-        if capped && lines.len() > 1 {
-            // A capped byte prefix commonly ends partway through a line. Do
-            // not present that fragment as a complete line or claim its line
-            // count is the source file's total.
-            lines.pop();
-        }
+        let display = self.display(&relative);
+        let file = self.open_regular_file(&relative)?;
 
         let offset = number_param(parameters, "offset", 1).max(1) as usize;
-        if offset > lines.len() {
-            if capped {
-                return Err(ToolError::new(format!(
-                    "offset {offset} is beyond the first {} lines, which is all of {} this tool can read (the file exceeds {MAX_READ_SCAN_BYTES} bytes)",
-                    lines.len(),
-                    self.display(&relative)
-                )));
-            }
+        let start = offset - 1;
+        // A missing, null or non-positive limit reads to the end, as before.
+        let user_limit = usize::try_from(number_param(parameters, "limit", 0))
+            .ok()
+            .filter(|limit| *limit > 0);
+        let selection = select_lines(file, start, user_limit, cancellation)
+            .map_err(|error| ToolError::io("read file", &self.root.join(&relative), error))?;
+        if start >= selection.total_lines {
             return Err(ToolError::new(format!(
-                "offset {offset} is beyond end of file ({} lines total)",
-                lines.len()
+                "Offset {offset} is beyond end of file ({} lines total)",
+                selection.total_lines
             )));
         }
 
-        let mut end = lines.len();
-        let line_limit = number_param(parameters, "limit", 0);
-        if line_limit > 0 {
-            end = end.min(offset.saturating_sub(1).saturating_add(line_limit as usize));
+        let lines = selection
+            .lines
+            .iter()
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect::<Vec<_>>();
+        let truncation = truncate_head(&lines, MAX_OUTPUT_LINES, MAX_READ_BYTES);
+        // Stored lines past what is shown may be cut mid-character; only the
+        // shown ones must be text.
+        if selection
+            .lines
+            .iter()
+            .take(truncation.output_lines)
+            .any(|line| std::str::from_utf8(line).is_err())
+        {
+            return Err(ToolError::new(format!("{display} is not valid UTF-8 text")));
         }
-        let mut selected = lines[offset - 1..end].join("\n");
-        let mut truncated = false;
-        if selected.len() > MAX_READ_BYTES {
-            selected = clip_utf8(&selected, MAX_READ_BYTES);
-            if let Some(last_newline) = selected.rfind('\n') {
-                selected.truncate(last_newline);
-            }
-            truncated = true;
-        }
-
-        let shown_lines = selected.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let last_line = offset.saturating_add(shown_lines).saturating_sub(1);
-        if truncated {
-            selected.push_str(&format!(
-                "\n\n[truncated: showing at most {MAX_READ_BYTES} bytes from line {offset}]"
+        let total = selection.total_lines;
+        if truncation.first_line_exceeds_limit {
+            return Ok(format!(
+                "[Line {offset} is {}, exceeds {} limit. Use bash: sed -n '{offset}p' {display} | head -c {MAX_READ_BYTES}]",
+                format_size(selection.first_line_bytes),
+                format_size(MAX_READ_BYTES)
             ));
-        } else if last_line < lines.len() {
-            let total = if capped {
-                format!("at least {}", lines.len())
-            } else {
-                lines.len().to_string()
+        }
+        if let Some(by) = truncation.truncated_by {
+            let end = offset + truncation.output_lines.max(1) - 1;
+            let limit_note = match by {
+                TruncatedBy::Lines => String::new(),
+                TruncatedBy::Bytes => format!(" ({} limit)", format_size(MAX_READ_BYTES)),
             };
-            selected.push_str(&format!(
-                "\n\n[Showing lines {offset}-{last_line} of {total}. Use offset={} to continue.]",
-                last_line.saturating_add(1)
-            ));
-        } else if capped {
-            selected.push_str(&format!(
-                "\n\n[{} exceeds {MAX_READ_SCAN_BYTES} bytes; only its first {} lines are readable with this tool]",
-                self.display(&relative),
-                lines.len()
+            return Ok(format!(
+                "{}\n\n[Showing lines {offset}-{end} of {total}{limit_note}. Use offset={} to continue.]",
+                truncation.content,
+                end + 1
             ));
         }
-        Ok(selected)
+        if let Some(limit) = user_limit {
+            let shown_end = start.saturating_add(limit).min(total);
+            if shown_end < total {
+                return Ok(format!(
+                    "{}\n\n[{} more lines in file. Use offset={} to continue.]",
+                    truncation.content,
+                    total - shown_end,
+                    shown_end + 1
+                ));
+            }
+        }
+        Ok(truncation.content)
     }
 
     fn run_write(
@@ -552,85 +587,56 @@ impl Workspace {
         canonicalize(&absolute).unwrap_or(absolute)
     }
 
+    /// pi's `edit` (`core/tools/edit.ts`, `edit-diff.ts`): every edit is
+    /// matched against the original file, exactly or after pi's fuzzy
+    /// normalisation, and the replacements are spliced into the original
+    /// text so untouched lines keep their own line endings (#11751).
     fn run_edit(
         &self,
         cancellation: &CancellationToken,
         parameters: &BTreeMap<String, Value>,
-    ) -> Result<(String, usize)> {
+    ) -> Result<EditOutcome> {
         check_cancelled(cancellation)?;
         let requested = required_string(parameters, "path")?;
-        let old_text = required_string(parameters, "old_text")?;
-        let new_text = required_string(parameters, "new_text")?;
-        if old_text.is_empty() {
-            return Err(ToolError::new("old_text must not be empty"));
-        }
+        let edits = edit_arguments(parameters)?;
 
         let relative = self.resolve(requested)?;
+        let display = self.display(&relative);
         let _mutation = FILE_MUTATIONS.acquire(self.mutation_key(&relative), cancellation)?;
         let (bytes, truncated) = self.read_limited(&relative, MAX_EDIT_BYTES, cancellation)?;
         if truncated {
             return Err(ToolError::new(format!(
-                "{} exceeds the {MAX_EDIT_BYTES}-byte edit limit",
-                self.display(&relative)
+                "{display} exceeds the {MAX_EDIT_BYTES}-byte edit limit"
             )));
         }
-        let raw_content = decode_text(&bytes, false, &self.display(&relative))?;
+        let raw_content = decode_text(&bytes, false, &display)?;
 
-        // Match the way pi does: the model never includes an invisible BOM
-        // in old_text and writes LF regardless of the file's line endings, so
-        // compare on LF-normalised text and restore the original ending.
+        // The model never includes an invisible BOM in oldText and writes LF
+        // whatever the file uses, so matching runs on BOM-less LF text.
         let (bom, content) = split_bom(&raw_content);
-        let line_ending = detect_line_ending(content);
-        let content = normalize_to_lf(content);
-        let old_text = normalize_to_lf(old_text);
-        let new_text = normalize_to_lf(new_text);
+        let normalized = normalize_to_lf(content);
+        let applied = apply_edits_to_normalized_content(&normalized, &edits, &display)?;
+        check_cancelled(cancellation)?;
+        let diff = edit_diff(&applied.base_content, &applied.replacements);
 
-        let mut occurrences = 0usize;
-        for _ in content.match_indices(old_text.as_str()) {
-            occurrences += 1;
-            if occurrences.is_multiple_of(1_024) {
-                check_cancelled(cancellation)?;
-            }
-        }
-        match occurrences {
-            0 => {
-                return Err(ToolError::new(format!(
-                    "old_text was not found in {}",
-                    self.display(&relative)
-                )));
-            }
-            1 => {}
-            count => {
-                return Err(ToolError::new(format!(
-                    "old_text appears {count} times in {}; add more context to make it unique",
-                    self.display(&relative)
-                )));
-            }
-        }
-
-        let index = content
-            .find(old_text.as_str())
-            .expect("the unique old_text occurrence was counted");
-        let mut updated = String::with_capacity(
-            content
-                .len()
-                .saturating_sub(old_text.len())
-                .saturating_add(new_text.len()),
-        );
-        updated.push_str(&content[..index]);
-        updated.push_str(&new_text);
-        updated.push_str(&content[index + old_text.len()..]);
-        let mut restored = String::with_capacity(bom.len() + updated.len());
+        // Without any CR the original already is the normalized text.
+        let spliced = if content == normalized {
+            applied.new_content
+        } else {
+            apply_replacements_to_original(content, &applied.replacements)
+        };
+        let mut restored = String::with_capacity(bom.len() + spliced.len());
         restored.push_str(bom);
-        restored.push_str(&restore_line_endings(&updated, line_ending));
+        restored.push_str(&spliced);
         self.write_file_atomic(&relative, restored.as_bytes(), cancellation)?;
-        // pi reports where the change landed so an interface can show a hunk
-        // header; the model only sees the one-line text.
-        let first_changed_line = content[..index].matches('\n').count() + 1;
-        Ok((
-            format!("Edited {}", self.display(&relative)),
-            first_changed_line,
-        ))
+        Ok(EditOutcome {
+            text: format!(
+                "Successfully replaced {} block(s) in {display}.",
+                edits.len()
+            ),
+            diff: diff.text,
+            first_changed_line: diff.first_changed_line,
+        })
     }
 
     fn run_list(
@@ -707,9 +713,10 @@ impl Workspace {
             self.resolve(requested)?
         };
         let candidates = self.candidate_files(cancellation, &search_root)?;
+        let root_is_file = candidates.files.len() == 1 && candidates.files[0] == search_root;
         let glob = optional_string(parameters, "glob")?
             .filter(|value| !value.is_empty())
-            .map(compile_glob)
+            .map(compile_path_filter)
             .transpose()?;
         let match_limit = positive_limit(parameters, "limit", 100, MAX_CANDIDATE_FILES);
         let context = number_param(parameters, "context", 0).max(0) as usize;
@@ -717,10 +724,23 @@ impl Workspace {
 
         let mut output = BoundedText::new(MAX_LIST_OUTPUT_BYTES);
         let mut matches = 0usize;
+        let mut limit_reached = false;
+        let mut skipped_large = 0usize;
         let candidate_notice = candidate_truncation_notice(candidates.truncated);
-        for candidate in candidates.files {
+        'files: for candidate in candidates.files {
             check_cancelled(cancellation)?;
-            let display = match path_to_slash(&candidate) {
+            // pi prints paths relative to `path` (a file search prints the
+            // file name), and `glob` is matched against that same form, as
+            // ripgrep roots globs at its working directory (#11807).
+            let shown = if root_is_file {
+                candidate
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| candidate.clone())
+            } else {
+                relative_to_search(&candidate, &search_root)
+            };
+            let display = match path_to_slash(&shown) {
                 Ok(display) => display,
                 Err(_) => continue,
             };
@@ -736,7 +756,12 @@ impl Workspace {
                     // an otherwise useful search.
                     Err(_) => continue,
                 };
-            if truncated || bytes.contains(&0) {
+            if truncated {
+                skipped_large += 1;
+                continue;
+            }
+            // A NUL marks a binary file, which ripgrep also skips silently.
+            if bytes.contains(&0) {
                 continue;
             }
             let text = match decode_text(&bytes, false, &display) {
@@ -752,6 +777,11 @@ impl Workspace {
                 }
                 if !expression.is_match(line, cancellation)? {
                     continue;
+                }
+                if matches >= match_limit {
+                    // Only another match proves the limit cut results off.
+                    limit_reached = true;
+                    break 'files;
                 }
                 matches += 1;
                 let start = index.saturating_sub(context);
@@ -775,19 +805,30 @@ impl Workspace {
                         row + 1
                     ));
                 }
-                if matches >= match_limit {
-                    output.push("\n\n");
-                    output.push(&format!(
-                        "[{match_limit} matches limit reached. Refine the pattern or increase limit.]"
-                    ));
-                    return Ok(output.finish() + &candidate_notice);
-                }
             }
         }
-        if matches == 0 {
-            Ok(format!("No matches found{candidate_notice}"))
+        let mut notices = Vec::new();
+        if limit_reached {
+            notices.push(format!(
+                "{match_limit} matches limit reached. Use limit={} for more, or refine pattern",
+                match_limit.saturating_mul(2)
+            ));
+        }
+        if skipped_large > 0 {
+            notices.push(format!(
+                "{skipped_large} file(s) over {} were not searched; use bash (rg or grep) for them",
+                format_size(MAX_SEARCH_FILE_BYTES)
+            ));
+        }
+        let notice = if notices.is_empty() {
+            String::new()
         } else {
-            Ok(output.finish() + &candidate_notice)
+            format!("\n\n[{}]", notices.join(". "))
+        };
+        if matches == 0 {
+            Ok(format!("No matches found{notice}{candidate_notice}"))
+        } else {
+            Ok(output.finish() + &notice + &candidate_notice)
         }
     }
 
@@ -798,6 +839,8 @@ impl Workspace {
     ) -> Result<String> {
         check_cancelled(cancellation)?;
         let pattern = required_string(parameters, "pattern")?;
+        // fd never sees "/./", so pi drops a leading "./" (#12044).
+        let pattern = strip_leading_dot_slash(pattern);
         if pattern.is_empty() {
             return Err(ToolError::new("pattern is required"));
         }
@@ -824,11 +867,13 @@ impl Workspace {
             if !glob.is_match(&display) {
                 continue;
             }
-            matches.push(display);
             if matches.len() >= limit {
+                // As pi's find asks fd for limit + 1: only a further result
+                // proves the limit cut the list short (#11747).
                 limited = true;
                 break;
             }
+            matches.push(display);
         }
         if matches.is_empty() {
             return Ok(format!("No files found matching pattern{candidate_notice}"));
@@ -844,6 +889,10 @@ impl Workspace {
         Ok(output)
     }
 
+    /// pi's `bash` (`core/tools/bash.ts`). The environment is inherited
+    /// unfiltered, as in pi: provider keys in the environment are visible to
+    /// the command (handbook finding F-61), which is what a shell the user
+    /// opened would see too.
     fn run_bash(
         &self,
         cancellation: &CancellationToken,
@@ -854,66 +903,64 @@ impl Workspace {
         if source.trim().is_empty() {
             return Err(ToolError::new("command is required"));
         }
-
-        #[cfg(windows)]
-        let mut command = match find_bash_on_path() {
-            // Like the Go port, prefer a real bash (Git for Windows, MSYS2)
-            // so commands written for pi behave the same on every platform.
-            Some(bash) => {
-                let mut command = Command::new(bash);
-                command.args(["-c", source]);
-                command
-            }
-            None => {
-                use std::os::windows::process::CommandExt;
-
-                // cmd.exe has no argv: std's per-argument quoting would
-                // mangle the command, so hand it the exact `/s /c "..."`
-                // command line that cmd itself documents.
-                let mut command = Command::new("cmd.exe");
-                command
-                    .args(["/d", "/s", "/c"])
-                    .raw_arg(format!("\"{source}\""));
-                command
-            }
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = Command::new("sh");
-            command.args(["-c", source]);
-            command
-        };
-        command.current_dir(&self.root);
-
-        let timeout = if self.bash_timeout.is_zero() {
+        let default_timeout = if self.bash_timeout.is_zero() {
             DEFAULT_BASH_TIMEOUT
         } else {
             self.bash_timeout
         };
-        let result = run_process(&mut command, cancellation, timeout, MAX_OUTPUT_BYTES, true)
-            .map_err(|error| ToolError::io("run command", Path::new(source), error))?;
-        let output = result.output.render_text();
+        let (timeout, timeout_label) = bash_timeout(parameters, default_timeout)?;
 
+        let shell = resolve_shell(&ShellProbe::system()).map_err(ToolError::new)?;
+        let mut command = Command::new(&shell.shell);
+        command.args(&shell.args);
+        let mut stdin = None;
+        match shell.transport {
+            CommandTransport::Argv => {
+                command.arg(source);
+            }
+            CommandTransport::Env => {
+                command.env(SHELL_COMMAND_ENV_VAR, source);
+            }
+            CommandTransport::Stdin => stdin = Some(source.as_bytes().to_vec()),
+        }
+        command.current_dir(&self.root);
+
+        let result = run_process(
+            &mut command,
+            cancellation,
+            timeout,
+            ShellOutput::default(),
+            None,
+            stdin,
+        )
+        .map_err(|error| ToolError::io("run command with", &shell.shell, error))?;
+        let output = result
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .finish();
+
+        // pi puts the output first and the outcome after it.
         if result.cancelled || cancellation.is_cancelled() {
-            return Err(with_output("command cancelled", &output));
+            return Err(ToolError::new(append_status(&output, "Command aborted")));
         }
         if result.timed_out {
-            return Err(with_output(
-                &format!("command timed out after {timeout:?}"),
+            return Err(ToolError::new(append_status(
                 &output,
-            ));
+                &format!("Command timed out after {timeout_label} seconds"),
+            )));
         }
         if let Some(error) = result.reader_error {
-            return Err(with_output(
-                &format!("failed to read command output: {error}"),
+            return Err(ToolError::new(append_status(
                 &output,
-            ));
+                &format!("Failed to read command output: {error}"),
+            )));
         }
         if !result.status.success() {
-            return Err(with_output(
-                &format!("command failed with {}", result.status),
+            return Err(ToolError::new(append_status(
                 &output,
-            ));
+                &format!("Command exited with code {}", exit_code(&result.status)),
+            )));
         }
         if result.output_open {
             if output.trim().is_empty() {
@@ -1097,13 +1144,8 @@ impl Workspace {
         Ok(destination)
     }
 
-    fn read_limited(
-        &self,
-        relative: &Path,
-        limit: usize,
-        cancellation: &CancellationToken,
-    ) -> Result<(Vec<u8>, bool)> {
-        check_cancelled(cancellation)?;
+    /// Opens an existing regular file inside the workspace for reading.
+    fn open_regular_file(&self, relative: &Path) -> Result<File> {
         let absolute = self.existing_path(relative)?;
         let metadata = fs::metadata(&absolute)
             .map_err(|error| ToolError::io("inspect file", &absolute, error))?;
@@ -1113,8 +1155,18 @@ impl Workspace {
                 self.display(relative)
             )));
         }
-        let mut file =
-            File::open(&absolute).map_err(|error| ToolError::io("open file", &absolute, error))?;
+        File::open(&absolute).map_err(|error| ToolError::io("open file", &absolute, error))
+    }
+
+    fn read_limited(
+        &self,
+        relative: &Path,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<u8>, bool)> {
+        check_cancelled(cancellation)?;
+        let absolute = self.root.join(relative);
+        let mut file = self.open_regular_file(relative)?;
         let mut bytes = Vec::with_capacity(limit.saturating_add(1).min(64 * 1024));
         Read::by_ref(&mut file)
             .take(limit.saturating_add(1) as u64)
@@ -1275,8 +1327,9 @@ impl Workspace {
             &mut command,
             cancellation,
             GIT_TIMEOUT,
-            MAX_CANDIDATE_BYTES,
-            false,
+            CappedBytes::new(MAX_CANDIDATE_BYTES),
+            Some(CappedBytes::new(MAX_CANDIDATE_BYTES)),
+            None,
         ) {
             Ok(result) => result,
             // Git may be absent, the workspace may not be a repository, or
@@ -1295,9 +1348,14 @@ impl Workspace {
                 "could not read git candidate list: {error}"
             )));
         }
-        let mut listing = result.output.bytes.as_slice();
+        let output = result
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let mut listing = output.bytes.as_slice();
         let mut truncated = false;
-        if result.output.truncated {
+        if output.truncated {
             // The byte cap cut the list mid-entry; keep every complete
             // NUL-terminated entry and report the rest as dropped.
             truncated = true;
@@ -1499,25 +1557,230 @@ fn simplify_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Locates a usable `bash.exe` on `PATH`, ignoring the legacy WSL launcher
-/// in `System32`, which pi also special-cases because it does not accept a
-/// command as `-c` argv the way a real bash does.
-#[cfg(windows)]
-fn find_bash_on_path() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join("bash.exe"))
-        .find(|candidate| {
-            candidate.is_file()
-                && candidate
-                    .to_str()
-                    .is_none_or(|text| !is_legacy_wsl_bash(text))
-        })
+/// How the command reaches the shell (pi's `ShellConfig.commandTransport`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandTransport {
+    /// Appended to the arguments: `bash -c <command>`.
+    Argv,
+    /// Written to stdin: the legacy WSL launcher takes no `-c` command.
+    Stdin,
+    /// Put in [`SHELL_COMMAND_ENV_VAR`] for Git Bash and other Windows bash
+    /// builds, whose Cygwin runtime cuts quoted arguments after about 8 KB
+    /// and splits unquoted ones at newlines, so `bash -c` silently ran part
+    /// of a command and exited 0 (pi #12340).
+    Env,
 }
 
-#[cfg(any(windows, test))]
-fn is_legacy_wsl_bash(path: &str) -> bool {
+/// The shell a `bash` call runs (pi's `ShellConfig`, `utils/shell.ts`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ShellConfig {
+    shell: PathBuf,
+    args: Vec<String>,
+    transport: CommandTransport,
+}
+
+/// pi's `WINDOWS_ENV_COMMAND_RUNNER`: fails when the variable is missing,
+/// unsets it so children do not inherit it, and keeps `$LINENO` on the
+/// command's first line; `--` keeps a command starting with `-` from being
+/// read as an option of `eval`.
+fn windows_env_command_runner() -> String {
+    format!(
+        r#": "${{{var}?goshcoder: the command was not passed in {var}}}"; eval -- "unset {var}; ${var}""#,
+        var = SHELL_COMMAND_ENV_VAR
+    )
+}
+
+/// What shell resolution consults. Injected so the Windows search order can
+/// be tested on any host.
+struct ShellProbe {
+    windows: bool,
+    env: Box<EnvLookup>,
+    exists: Box<dyn Fn(&str) -> bool>,
+    /// Runs `<git> var GIT_SHELL_PATH` and returns its output.
+    git_shell_path: Box<TextLookup>,
+}
+
+type EnvLookup = dyn Fn(&str) -> Option<OsString>;
+type TextLookup = dyn Fn(&str) -> Option<String>;
+
+impl ShellProbe {
+    fn system() -> Self {
+        Self {
+            windows: cfg!(windows),
+            env: Box::new(|name| std::env::var_os(name)),
+            // pi uses access(F_OK): `metadata` on a Microsoft Store alias
+            // fails although the alias runs, so a link counts as present.
+            exists: Box::new(|path| fs::symlink_metadata(path).is_ok()),
+            git_shell_path: Box::new(git_shell_path),
+        }
+    }
+
+    fn join(&self, directory: &str, name: &str) -> String {
+        let separator = if self.windows { '\\' } else { '/' };
+        if directory.ends_with(separator) || (self.windows && directory.ends_with('/')) {
+            format!("{directory}{name}")
+        } else {
+            format!("{directory}{separator}{name}")
+        }
+    }
+
+    /// The first `name` in a `PATH` directory, as `which`/`where` report it.
+    fn find_on_path(&self, name: &str) -> Option<String> {
+        let path = (self.env)("PATH").or_else(|| (self.env)("Path"))?;
+        let path = path.to_string_lossy().into_owned();
+        let separator = if self.windows { ';' } else { ':' };
+        path.split(separator)
+            .filter(|directory| !directory.is_empty())
+            .map(|directory| self.join(directory, name))
+            .find(|candidate| (self.exists)(candidate))
+    }
+
+    fn system_root(&self) -> Option<String> {
+        (self.env)("SystemRoot").map(|root| root.to_string_lossy().into_owned())
+    }
+
+    /// pi's `getBashShellConfig`.
+    fn bash_config(&self, shell: String) -> ShellConfig {
+        if is_legacy_wsl_bash(&shell, self.system_root().as_deref()) {
+            return ShellConfig {
+                shell: PathBuf::from(shell),
+                args: vec!["-s".to_owned()],
+                transport: CommandTransport::Stdin,
+            };
+        }
+        if self.windows && is_windows_bash_path(&shell) {
+            return ShellConfig {
+                shell: PathBuf::from(shell),
+                args: vec!["-c".to_owned(), windows_env_command_runner()],
+                transport: CommandTransport::Env,
+            };
+        }
+        ShellConfig {
+            shell: PathBuf::from(shell),
+            args: vec!["-c".to_owned()],
+            transport: CommandTransport::Argv,
+        }
+    }
+
+    /// Git Bash of the Git for Windows installation whose `git.exe` is on
+    /// PATH: Git reports its own shell (`<root>\usr\bin\sh.exe`, Git 2.47+),
+    /// and `<root>\bin\bash.exe` is the launcher that sets up MSYSTEM and
+    /// PATH (pi's `findGitBashOfGitOnPath`).
+    fn git_bash_of_git_on_path(&self) -> Option<String> {
+        const SUFFIX: &str = "\\usr\\bin\\sh.exe";
+        let git = self.find_on_path("git.exe")?;
+        let shell = (self.git_shell_path)(&git)?.replace('/', "\\");
+        if !shell.to_ascii_lowercase().ends_with(SUFFIX) {
+            return None;
+        }
+        let root = &shell[..shell.len() - SUFFIX.len()];
+        let bash = format!("{root}\\bin\\bash.exe");
+        (self.exists)(&bash).then_some(bash)
+    }
+}
+
+fn git_shell_path(git: &str) -> Option<String> {
+    let mut command = Command::new(git);
+    command.args(["var", "GIT_SHELL_PATH"]);
+    let result = run_process(
+        &mut command,
+        &CancellationToken::default(),
+        GIT_TIMEOUT,
+        CappedBytes::new(64 * 1024),
+        Some(CappedBytes::new(64 * 1024)),
+        None,
+    )
+    .ok()?;
+    if !result.status.success() || result.timed_out {
+        return None;
+    }
+    let output = result
+        .output
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .bytes
+        .clone();
+    Some(String::from_utf8_lossy(&output).trim().to_owned())
+}
+
+/// pi's `getShellConfig` without a configured `shellPath`: on Unix
+/// `/bin/bash`, then `bash` on PATH, then `sh`; on Windows Git Bash in Program
+/// Files, then the Git Bash of `git` on PATH, then `bash.exe` on PATH, and an
+/// error rather than a silent switch to cmd.exe, whose syntax the model does
+/// not write.
+fn resolve_shell(probe: &ShellProbe) -> std::result::Result<ShellConfig, String> {
+    if probe.windows {
+        let mut searched = Vec::new();
+        for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(directory) = (probe.env)(variable) {
+                let candidate = format!("{}\\Git\\bin\\bash.exe", directory.to_string_lossy());
+                if (probe.exists)(&candidate) {
+                    return Ok(probe.bash_config(candidate));
+                }
+                searched.push(candidate);
+            }
+        }
+        // Must precede the generic lookup, which usually finds the WSL
+        // launcher in System32 first.
+        if let Some(bash) = probe.git_bash_of_git_on_path() {
+            return Ok(probe.bash_config(bash));
+        }
+        if let Some(bash) = probe.find_on_path("bash.exe") {
+            return Ok(probe.bash_config(bash));
+        }
+        let searched = searched
+            .iter()
+            .map(|path| format!("  {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n\nSearched Git Bash in:\n{searched}\n  the Git for Windows installation of git.exe on PATH"
+        ));
+    }
+    if (probe.exists)("/bin/bash") {
+        return Ok(probe.bash_config("/bin/bash".to_owned()));
+    }
+    if let Some(bash) = probe.find_on_path("bash") {
+        return Ok(probe.bash_config(bash));
+    }
+    Ok(ShellConfig {
+        shell: PathBuf::from("sh"),
+        args: vec!["-c".to_owned()],
+        transport: CommandTransport::Argv,
+    })
+}
+
+/// A Windows bash build that takes Windows environment variables. Launchers
+/// under WindowsApps start WSL, which does not receive them, so they keep
+/// argv (pi's `isWindowsBashPath`).
+fn is_windows_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let mut segments = normalized.split('\\').collect::<Vec<_>>();
+    let name = segments.pop().unwrap_or_default();
+    (name == "bash.exe" || name == "bash") && !segments.contains(&"windowsapps")
+}
+
+/// The legacy WSL `bash.exe` in System32 or Sysnative, which reads the
+/// command from stdin (pi's `isLegacyWslBashPath`).
+fn is_legacy_wsl_bash(path: &str, system_root: Option<&str>) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    if let Some(root) = system_root {
+        let root = root.replace('/', "\\").to_ascii_lowercase();
+        let root = root.trim_end_matches('\\');
+        let mut characters = root.chars();
+        let drive_rooted = characters
+            .next()
+            .is_some_and(|drive| drive.is_ascii_alphabetic())
+            && characters.next() == Some(':')
+            && characters.next() == Some('\\');
+        if !drive_rooted {
+            return false;
+        }
+        return ["system32", "sysnative"]
+            .iter()
+            .any(|directory| normalized == format!("{root}\\{directory}\\bash.exe"));
+    }
+    // Only when the Windows directory is unknown: the conventional paths.
     let mut characters = normalized.chars();
     let Some(drive) = characters.next() else {
         return false;
@@ -1527,6 +1790,63 @@ fn is_legacy_wsl_bash(path: &str) -> bool {
     }
     let rest = characters.as_str();
     rest == r":\windows\system32\bash.exe" || rest == r":\windows\sysnative\bash.exe"
+}
+
+/// Parses `timeout` (seconds) the way pi's `resolveTimeoutMs` does, falling
+/// back to `default` when the call names none. Returns the duration and the
+/// number as the error message should print it.
+fn bash_timeout(
+    parameters: &BTreeMap<String, Value>,
+    default: Duration,
+) -> Result<(Duration, String)> {
+    let seconds = match parameters.get("timeout") {
+        None | Some(Value::Null) => {
+            let seconds = default.as_secs_f64();
+            return Ok((default, format_seconds(seconds)));
+        }
+        Some(Value::Number(number)) => number.as_f64(),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok(),
+        Some(_) => None,
+    };
+    let Some(seconds) = seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0) else {
+        return Err(ToolError::new(
+            "Invalid timeout: must be a finite number of seconds",
+        ));
+    };
+    if seconds > MAX_BASH_TIMEOUT_SECONDS {
+        return Err(ToolError::new(format!(
+            "Invalid timeout: maximum is {MAX_BASH_TIMEOUT_SECONDS} seconds"
+        )));
+    }
+    Ok((Duration::from_secs_f64(seconds), format_seconds(seconds)))
+}
+
+/// Seconds as JavaScript prints a number: `120`, `0.5`.
+fn format_seconds(seconds: f64) -> String {
+    format!("{seconds}")
+}
+
+/// The exit code a shell reports, with a signal as 128 + its number.
+fn exit_code(status: &ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
+}
+
+fn append_status(output: &str, status: &str) -> String {
+    if output.is_empty() {
+        status.to_owned()
+    } else {
+        format!("{output}\n\n{status}")
+    }
 }
 
 /// Permission bits carried over from a replaced file. The setuid, setgid and
@@ -1556,28 +1876,468 @@ fn split_bom(content: &str) -> (&str, &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LineEnding {
-    Lf,
-    CrLf,
-}
-
-/// pi's rule: the file uses CRLF when its first line break is one.
-fn detect_line_ending(content: &str) -> LineEnding {
-    match (content.find("\r\n"), content.find('\n')) {
-        (Some(crlf), Some(lf)) if crlf < lf => LineEnding::CrLf,
-        _ => LineEnding::Lf,
-    }
-}
-
 fn normalize_to_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn restore_line_endings(text: &str, ending: LineEnding) -> String {
-    match ending {
-        LineEnding::CrLf => text.replace('\n', "\r\n"),
-        LineEnding::Lf => text.to_owned(),
+/// What a successful `edit` reports.
+struct EditOutcome {
+    text: String,
+    /// Removed and added lines per change, with hunk headers in the new
+    /// file's numbering, for interfaces (pi's `details.diff`).
+    diff: String,
+    /// The first changed line of the new file (pi's `firstChangedLine`).
+    first_changed_line: usize,
+}
+
+/// One `edits[]` entry, already LF-normalised.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EditRequest {
+    old_text: String,
+    new_text: String,
+}
+
+/// A replacement of `length` bytes at `index` (pi's `TextReplacement`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TextReplacement {
+    index: usize,
+    length: usize,
+    new_text: String,
+}
+
+struct AppliedEdits {
+    base_content: String,
+    new_content: String,
+    /// Sorted replacements of `base_content` that produce `new_content`.
+    replacements: Vec<TextReplacement>,
+}
+
+/// pi's `prepareEditArguments` plus `validateEditInput`: `edits` may arrive as
+/// an array, a JSON string of one, or a single object, and the legacy
+/// top-level `oldText`/`newText` (or GoshCoder's earlier `old_text`/
+/// `new_text`) pair is appended as one more edit.
+fn edit_arguments(parameters: &BTreeMap<String, Value>) -> Result<Vec<EditRequest>> {
+    fn pair(value: &Value) -> Option<EditRequest> {
+        let field = |camel: &str, snake: &str| {
+            value
+                .get(camel)
+                .or_else(|| value.get(snake))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        Some(EditRequest {
+            old_text: field("oldText", "old_text")?,
+            new_text: field("newText", "new_text")?,
+        })
+    }
+    let invalid = || {
+        ToolError::new(
+            "Edit tool input is invalid. edits must contain at least one replacement with string oldText and newText.",
+        )
+    };
+
+    let mut edits = Vec::new();
+    let listed = match parameters.get("edits") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok(),
+        Some(value) => Some(value.clone()),
+        None => None,
+    };
+    match listed {
+        Some(Value::Array(items)) => {
+            for item in &items {
+                edits.push(pair(item).ok_or_else(invalid)?);
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(object @ Value::Object(_)) => edits.push(pair(&object).ok_or_else(invalid)?),
+        Some(_) => return Err(invalid()),
+    }
+    let top_level = Value::Object(
+        parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    if let Some(legacy) = pair(&top_level) {
+        edits.push(legacy);
+    }
+    if edits.is_empty() {
+        return Err(invalid());
+    }
+    Ok(edits
+        .into_iter()
+        .map(|edit| EditRequest {
+            old_text: normalize_to_lf(&edit.old_text),
+            new_text: normalize_to_lf(&edit.new_text),
+        })
+        .collect())
+}
+
+/// pi's `normalizeForFuzzyMatch`: trailing whitespace per line, smart quotes,
+/// Unicode dashes and special spaces. Deviation: pi first applies Unicode
+/// NFKC, which needs normalisation tables the standard library does not
+/// carry; GoshCoder adds no crate for it.
+fn normalize_for_fuzzy_match(text: &str) -> String {
+    text.split('\n')
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .map(|character| match character {
+            '\u{2018}'..='\u{201B}' => '\'',
+            '\u{201C}'..='\u{201F}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// pi's `fuzzyFindText`: an exact match in `content`, else a match in its
+/// fuzzy-normalised form. Returns the index, the matched length and whether
+/// the fuzzy form was used (its offsets then refer to that form).
+fn fuzzy_find_text(content: &str, old_text: &str) -> Option<(usize, usize, bool)> {
+    if let Some(index) = content.find(old_text) {
+        return Some((index, old_text.len(), false));
+    }
+    let fuzzy_content = normalize_for_fuzzy_match(content);
+    let fuzzy_old = normalize_for_fuzzy_match(old_text);
+    if fuzzy_old.is_empty() {
+        return None;
+    }
+    fuzzy_content
+        .find(&fuzzy_old)
+        .map(|index| (index, fuzzy_old.len(), true))
+}
+
+/// pi's `applyEditsToNormalizedContent`, with its error wording.
+fn apply_edits_to_normalized_content(
+    normalized: &str,
+    edits: &[EditRequest],
+    path: &str,
+) -> Result<AppliedEdits> {
+    let total = edits.len();
+    for (index, edit) in edits.iter().enumerate() {
+        if edit.old_text.is_empty() {
+            return Err(ToolError::new(if total == 1 {
+                format!("oldText must not be empty in {path}.")
+            } else {
+                format!("edits[{index}].oldText must not be empty in {path}.")
+            }));
+        }
+    }
+
+    let used_fuzzy = edits
+        .iter()
+        .any(|edit| fuzzy_find_text(normalized, &edit.old_text).is_some_and(|(_, _, fuzzy)| fuzzy));
+    let replacement_base = if used_fuzzy {
+        normalize_for_fuzzy_match(normalized)
+    } else {
+        normalized.to_owned()
+    };
+    let fuzzy_base = normalize_for_fuzzy_match(&replacement_base);
+
+    let mut matched = Vec::with_capacity(total);
+    for (index, edit) in edits.iter().enumerate() {
+        let Some((position, length, _)) = fuzzy_find_text(&replacement_base, &edit.old_text) else {
+            return Err(ToolError::new(if total == 1 {
+                format!(
+                    "Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines."
+                )
+            } else {
+                format!(
+                    "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
+                )
+            }));
+        };
+        let fuzzy_old = normalize_for_fuzzy_match(&edit.old_text);
+        let occurrences = if fuzzy_old.is_empty() {
+            1
+        } else {
+            fuzzy_base.matches(fuzzy_old.as_str()).count()
+        };
+        if occurrences > 1 {
+            return Err(ToolError::new(if total == 1 {
+                format!(
+                    "Found {occurrences} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique."
+                )
+            } else {
+                format!(
+                    "Found {occurrences} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique."
+                )
+            }));
+        }
+        matched.push((
+            index,
+            TextReplacement {
+                index: position,
+                length,
+                new_text: edit.new_text.clone(),
+            },
+        ));
+    }
+
+    matched.sort_by_key(|(_, replacement)| replacement.index);
+    for pair in matched.windows(2) {
+        let (previous_index, previous) = &pair[0];
+        let (current_index, current) = &pair[1];
+        if previous.index + previous.length > current.index {
+            return Err(ToolError::new(format!(
+                "edits[{previous_index}] and edits[{current_index}] overlap in {path}. Merge them into one edit or target disjoint regions."
+            )));
+        }
+    }
+    let matched = matched
+        .into_iter()
+        .map(|(_, replacement)| replacement)
+        .collect::<Vec<_>>();
+
+    let replacements = if used_fuzzy {
+        widen_replacements_to_lines(normalized, &replacement_base, &matched)?
+    } else {
+        matched
+    };
+    let new_content = apply_replacements(normalized, &replacements, 0);
+    if new_content == normalized {
+        return Err(ToolError::new(if total == 1 {
+            format!(
+                "No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+            )
+        } else {
+            format!("No changes made to {path}. The replacements produced identical content.")
+        }));
+    }
+    Ok(AppliedEdits {
+        base_content: normalized.to_owned(),
+        new_content,
+        replacements,
+    })
+}
+
+/// Byte spans of each line including its `\n` (pi's `getLineSpans`).
+fn line_spans(content: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (index, byte) in content.bytes().enumerate() {
+        if byte == b'\n' {
+            spans.push((start, index + 1));
+            start = index + 1;
+        }
+    }
+    if start < content.len() {
+        spans.push((start, content.len()));
+    }
+    spans
+}
+
+/// pi's `widenReplacementsToLines`: replacements matched in the fuzzy form
+/// rewrite only the lines they touch, taken from that form; every other line
+/// keeps its original text.
+fn widen_replacements_to_lines(
+    original: &str,
+    base: &str,
+    replacements: &[TextReplacement],
+) -> Result<Vec<TextReplacement>> {
+    let original_lines = line_spans(original);
+    let base_lines = line_spans(base);
+    if original_lines.len() != base_lines.len() {
+        return Err(ToolError::new(
+            "Cannot preserve unchanged lines because the base content has a different line count.",
+        ));
+    }
+    let line_range = |replacement: &TextReplacement| -> Result<(usize, usize)> {
+        let end = replacement.index + replacement.length;
+        let start_line = base_lines
+            .iter()
+            .position(|(start, stop)| replacement.index >= *start && replacement.index < *stop)
+            .ok_or_else(|| ToolError::new("Replacement range is outside the base content."))?;
+        let mut end_line = start_line;
+        while end_line < base_lines.len() && base_lines[end_line].1 < end {
+            end_line += 1;
+        }
+        if end_line >= base_lines.len() {
+            return Err(ToolError::new(
+                "Replacement range is outside the base content.",
+            ));
+        }
+        Ok((start_line, end_line + 1))
+    };
+
+    let mut groups: Vec<(usize, usize, Vec<TextReplacement>)> = Vec::new();
+    for replacement in replacements {
+        let (start_line, end_line) = line_range(replacement)?;
+        if let Some(current) = groups.last_mut()
+            && start_line < current.1
+        {
+            current.1 = current.1.max(end_line);
+            current.2.push(replacement.clone());
+            continue;
+        }
+        groups.push((start_line, end_line, vec![replacement.clone()]));
+    }
+    Ok(groups
+        .into_iter()
+        .map(|(start_line, end_line, group)| {
+            let group_start = base_lines[start_line].0;
+            let group_end = base_lines[end_line - 1].1;
+            let original_start = original_lines[start_line].0;
+            TextReplacement {
+                index: original_start,
+                length: original_lines[end_line - 1].1 - original_start,
+                new_text: apply_replacements(&base[group_start..group_end], &group, group_start),
+            }
+        })
+        .collect())
+}
+
+/// Applies sorted replacements whose indices are `offset` past the start of
+/// `content`.
+fn apply_replacements(content: &str, replacements: &[TextReplacement], offset: usize) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut position = 0;
+    for replacement in replacements {
+        let start = replacement.index - offset;
+        result.push_str(&content[position..start]);
+        result.push_str(&replacement.new_text);
+        position = start + replacement.length;
+    }
+    result.push_str(&content[position..]);
+    result
+}
+
+/// pi's `applyReplacementsToOriginal`: replacements found in
+/// `normalize_to_lf(original)` are spliced into `original` itself. Text
+/// outside them keeps its bytes, line endings included; line breaks in new
+/// text take the ending of the line where the replacement starts.
+fn apply_replacements_to_original(original: &str, replacements: &[TextReplacement]) -> String {
+    // Only a CRLF changes length when normalising: the LF of the n-th CRLF
+    // (at original offset p) sits at p - n in the normalised text.
+    let mut crlf_before = 0usize;
+    let mut next_crlf = original.find("\r\n");
+    let mut to_original = |offset: usize| -> usize {
+        while let Some(crlf) = next_crlf {
+            if crlf - crlf_before >= offset {
+                break;
+            }
+            crlf_before += 1;
+            next_crlf = original[crlf + 2..]
+                .find("\r\n")
+                .map(|found| found + crlf + 2);
+        }
+        offset + crlf_before
+    };
+
+    let mut result = String::with_capacity(original.len());
+    let mut ends_with_cr = false;
+    let mut push = |result: &mut String, part: &str| {
+        if part.is_empty() {
+            return;
+        }
+        // A CR before a seam and an LF after it would merge into one CRLF;
+        // an extra LF keeps the line breaks the diff shows.
+        if ends_with_cr && part.starts_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(part);
+        ends_with_cr = part.ends_with('\r');
+    };
+    let mut position = 0;
+    for replacement in replacements {
+        let start = to_original(replacement.index);
+        push(&mut result, &original[position..start]);
+        let ending = line_ending_at(original, start);
+        if ending == "\n" {
+            push(&mut result, &replacement.new_text);
+        } else {
+            push(&mut result, &replacement.new_text.replace('\n', ending));
+        }
+        position = to_original(replacement.index + replacement.length);
+    }
+    push(&mut result, &original[position..]);
+    result
+}
+
+/// pi's `getLineEndingAt`: the ending of the line holding `offset`, or of the
+/// line before for an unterminated last line. A lone CR counts only in files
+/// without any LF (classic Mac endings).
+fn line_ending_at(content: &str, offset: usize) -> &'static str {
+    let bytes = content.as_bytes();
+    let line_feed = bytes[offset..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|found| found + offset)
+        .or_else(|| {
+            bytes[..(offset + 1).min(bytes.len())]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+        });
+    match line_feed {
+        None if content.contains('\r') => "\r",
+        None => "\n",
+        Some(line_feed) if line_feed > 0 && bytes[line_feed - 1] == b'\r' => "\r\n",
+        Some(_) => "\n",
+    }
+}
+
+struct EditDiff {
+    text: String,
+    first_changed_line: usize,
+}
+
+/// A small unified-style diff of the changed lines, one hunk per
+/// replacement, numbered as pi's `generateDiffString` numbers them.
+fn edit_diff(base: &str, replacements: &[TextReplacement]) -> EditDiff {
+    let mut hunks = Vec::new();
+    let mut first_changed_line = 0;
+    let mut line_delta: isize = 0;
+    for replacement in replacements {
+        let end = replacement.index + replacement.length;
+        let line_start = base[..replacement.index]
+            .rfind('\n')
+            .map_or(0, |found| found + 1);
+        let line_end = base[end..]
+            .find('\n')
+            .map_or(base.len(), |found| found + end);
+        let old_block = &base[line_start..line_end];
+        let new_block = format!(
+            "{}{}{}",
+            &base[line_start..replacement.index],
+            replacement.new_text,
+            &base[end..line_end]
+        );
+        let old_lines = old_block.split('\n').collect::<Vec<_>>();
+        let new_lines = new_block.split('\n').collect::<Vec<_>>();
+        let prefix = old_lines
+            .iter()
+            .zip(&new_lines)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = old_lines[prefix..]
+            .iter()
+            .rev()
+            .zip(new_lines[prefix..].iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let removed = &old_lines[prefix..old_lines.len() - suffix];
+        let added = &new_lines[prefix..new_lines.len() - suffix];
+        let old_start = base[..line_start].matches('\n').count() + 1 + prefix;
+        let new_start = old_start.saturating_add_signed(line_delta);
+        if first_changed_line == 0 {
+            first_changed_line = new_start;
+        }
+        line_delta += new_lines.len() as isize - old_lines.len() as isize;
+        let mut hunk = vec![format!(
+            "@@ -{old_start},{} +{new_start},{} @@",
+            removed.len(),
+            added.len()
+        )];
+        hunk.extend(removed.iter().map(|line| format!("-{line}")));
+        hunk.extend(added.iter().map(|line| format!("+{line}")));
+        hunks.push(hunk.join("\n"));
+    }
+    EditDiff {
+        text: hunks.join("\n"),
+        first_changed_line: first_changed_line.max(1),
     }
 }
 
@@ -1589,6 +2349,15 @@ fn kill_process_tree(child: &mut Child) -> bool {
         // `process_group(0)` made the child lead a group whose id equals its
         // pid, so one negative-pid signal reaches every descendant.
         let pid = i32::try_from(child.id()).unwrap_or(0);
+        // macOS signals group members one by one, so a killed child can wake
+        // its shell before the shell is signalled and `a; b` starts `b`
+        // (pi #11252). Stopping the group first narrows that window; SIGKILL
+        // still ends stopped processes. Linux signals the group atomically.
+        #[cfg(target_os = "macos")]
+        if pid > 0 {
+            // SAFETY: as for the kill below.
+            unsafe { kill(-pid, SIGSTOP) };
+        }
         // SAFETY: kill(2) takes two plain integers and has no memory
         // preconditions; a stale pid only yields ESRCH.
         pid > 0 && unsafe { kill(-pid, SIGKILL) } == 0
@@ -1672,12 +2441,12 @@ fn positive_limit(
     fallback: usize,
     maximum: usize,
 ) -> usize {
+    // A limit below 1 means 1, as in pi's find, grep and ls (#11747); only a
+    // missing or unreadable limit takes the default.
     let value = number_param(parameters, name, fallback as i64);
-    if value <= 0 {
-        fallback
-    } else {
-        usize::try_from(value).unwrap_or(maximum).min(maximum)
-    }
+    usize::try_from(value.max(1))
+        .unwrap_or(maximum)
+        .min(maximum)
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
@@ -1838,14 +2607,6 @@ fn sync_directory_best_effort(path: &Path) {
     }
 }
 
-fn with_output(prefix: &str, output: &str) -> ToolError {
-    if output.is_empty() {
-        ToolError::new(prefix)
-    } else {
-        ToolError::new(format!("{prefix}\n{output}"))
-    }
-}
-
 /// A byte sink that always returns the caller's full write count while
 /// retaining only a bounded prefix.
 #[derive(Clone, Debug)]
@@ -1872,21 +2633,484 @@ impl CappedBytes {
             self.truncated = true;
         }
     }
+}
 
-    fn render_text(&self) -> String {
-        let prefix = match std::str::from_utf8(&self.bytes) {
-            Ok(_) => self.bytes.as_slice(),
-            Err(error) if self.truncated && error.error_len().is_none() => {
-                &self.bytes[..error.valid_up_to()]
-            }
-            Err(_) => self.bytes.as_slice(),
-        };
-        let mut text = String::from_utf8_lossy(prefix).into_owned();
-        if self.truncated {
-            text.push_str("\n[output truncated]");
-        }
-        text
+/// Where [`run_process`] puts what a child writes.
+trait OutputSink: Send + 'static {
+    fn push(&mut self, bytes: &[u8]);
+}
+
+impl OutputSink for CappedBytes {
+    fn push(&mut self, bytes: &[u8]) {
+        CappedBytes::push(self, bytes);
     }
+}
+
+/// `bash` output kept the way pi's `OutputAccumulator` keeps it
+/// (`core/tools/output-accumulator.ts`): the start until the output outgrows
+/// what a result shows, then a rolling tail for the result while the whole
+/// output goes to a user-only temp file the notice names.
+#[derive(Default)]
+struct ShellOutput {
+    /// Everything so far, until the output first outgrows a result.
+    head: Vec<u8>,
+    /// The last [`SHELL_TAIL_BYTES`] to twice that many bytes.
+    tail: Vec<u8>,
+    /// Whether `tail` was cut at a line start rather than mid-line.
+    tail_cut_mid_line: bool,
+    total_bytes: usize,
+    newlines: usize,
+    /// Bytes of the line being written, and whether it has non-blank text.
+    line_bytes: usize,
+    line_has_text: bool,
+    /// Size of the last line with text, for the over-long-line notice.
+    last_text_line_bytes: usize,
+    spill: Spill,
+}
+
+/// Where the full output of a long command went.
+#[derive(Default)]
+enum Spill {
+    #[default]
+    None,
+    Saved(PathBuf, Option<File>),
+    Failed(String),
+}
+
+/// Rolling tail kept for the result: twice what a result shows, as pi's
+/// `maxRollingBytes`, so line and byte truncation always have enough text.
+const SHELL_TAIL_BYTES: usize = 2 * MAX_OUTPUT_BYTES;
+
+impl OutputSink for ShellOutput {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.total_bytes += bytes.len();
+        for byte in bytes {
+            if *byte == b'\n' {
+                self.newlines += 1;
+                if self.line_has_text {
+                    self.last_text_line_bytes = self.line_bytes;
+                }
+                self.line_bytes = 0;
+                self.line_has_text = false;
+            } else {
+                self.line_bytes += 1;
+                self.line_has_text |= !matches!(byte, b' ' | b'\t' | b'\r');
+            }
+        }
+
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > 2 * SHELL_TAIL_BYTES {
+            let mut start = self.tail.len() - SHELL_TAIL_BYTES;
+            while start < self.tail.len() && (self.tail[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            self.tail_cut_mid_line = self.tail[start - 1] != b'\n';
+            self.tail.drain(..start);
+        }
+
+        let outgrew = self.outgrew_result();
+        match &mut self.spill {
+            Spill::Saved(path, Some(file)) => {
+                if let Err(error) = file.write_all(bytes) {
+                    let reason = format!("{}: {error}", path.display());
+                    self.spill = Spill::Failed(reason);
+                }
+            }
+            Spill::Saved(_, None) | Spill::Failed(_) => {}
+            Spill::None if outgrew => {
+                let mut head = std::mem::take(&mut self.head);
+                head.extend_from_slice(bytes);
+                self.spill = match create_output_file("bash") {
+                    Ok((path, mut file)) => match file.write_all(&head) {
+                        Ok(()) => Spill::Saved(path, Some(file)),
+                        Err(error) => Spill::Failed(format!("{}: {error}", path.display())),
+                    },
+                    Err(error) => Spill::Failed(error.to_string()),
+                };
+            }
+            Spill::None => self.head.extend_from_slice(bytes),
+        }
+    }
+}
+
+impl ShellOutput {
+    fn total_lines(&self) -> usize {
+        self.newlines + usize::from(self.line_bytes > 0)
+    }
+
+    fn outgrew_result(&self) -> bool {
+        self.total_bytes > MAX_OUTPUT_BYTES || self.total_lines() > MAX_OUTPUT_LINES
+    }
+
+    /// The text a result shows, with pi's notice when it is truncated.
+    fn finish(&mut self) -> String {
+        if let Spill::Saved(_, file) = &mut self.spill
+            && let Some(mut file) = file.take()
+            && let Err(error) = file.flush().and_then(|()| file.sync_all())
+            && let Spill::Saved(path, _) = &self.spill
+        {
+            self.spill = Spill::Failed(format!("{}: {error}", path.display()));
+        }
+        if !self.outgrew_result() {
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+
+        let whole_tail = String::from_utf8_lossy(&self.tail).into_owned();
+        // A tail cut mid-line starts with a fragment; drop it unless the tail
+        // is nothing but the end of one over-long line (pi #12062).
+        let retained = if self.tail_cut_mid_line {
+            match whole_tail.find('\n') {
+                Some(newline) if !whole_tail[newline + 1..].trim().is_empty() => {
+                    whole_tail[newline + 1..].to_owned()
+                }
+                _ => whole_tail,
+            }
+        } else {
+            whole_tail
+        };
+        let truncation = truncate_tail(&retained, MAX_OUTPUT_LINES, MAX_OUTPUT_BYTES);
+        let total_lines = self.total_lines();
+        let start_line = (total_lines + 1).saturating_sub(truncation.output_lines.max(1));
+        let full_output = match &self.spill {
+            Spill::Saved(path, _) => format!("Full output: {}", path.display()),
+            Spill::Failed(reason) => format!("Could not save the full output: {reason}"),
+            Spill::None => "The full output was not saved".to_owned(),
+        };
+        let truncated_by =
+            truncation
+                .truncated_by
+                .unwrap_or(if self.total_bytes > MAX_OUTPUT_BYTES {
+                    TruncatedBy::Bytes
+                } else {
+                    TruncatedBy::Lines
+                });
+        let notice = if truncation.last_line_partial {
+            format!(
+                "[Showing last {} of line {start_line} (line is {}). {full_output}]",
+                format_size(truncation.output_bytes),
+                format_size(self.last_text_line_bytes.max(self.line_bytes))
+            )
+        } else if truncated_by == TruncatedBy::Lines {
+            format!("[Showing lines {start_line}-{total_lines} of {total_lines}. {full_output}]")
+        } else {
+            format!(
+                "[Showing lines {start_line}-{total_lines} of {total_lines} ({} limit). {full_output}]",
+                format_size(MAX_OUTPUT_BYTES)
+            )
+        };
+        format!("{}\n\n{notice}", truncation.content)
+    }
+}
+
+/// Creates `goshcoder-<kind>-<id>.log` in the temp directory, readable only
+/// by the user, as pi's output files are (`utils/output-files.ts`).
+fn create_output_file(kind: &str) -> io::Result<(PathBuf, File)> {
+    let path = std::env::temp_dir().join(format!(
+        "goshcoder-{kind}-{}.log",
+        uuid::Uuid::now_v7().simple()
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    Ok((path, file))
+}
+
+/// pi's `formatSize`.
+fn format_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TruncatedBy {
+    Lines,
+    Bytes,
+}
+
+/// The part of pi's `TruncationResult` the tools use.
+#[derive(Debug, Eq, PartialEq)]
+struct Truncation {
+    content: String,
+    truncated_by: Option<TruncatedBy>,
+    output_lines: usize,
+    output_bytes: usize,
+    last_line_partial: bool,
+    first_line_exceeds_limit: bool,
+}
+
+/// pi's `splitLinesForCounting`: a trailing newline ends the last line
+/// rather than starting another.
+fn counted_lines(content: &str) -> Vec<&str> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = content.split('\n').collect::<Vec<_>>();
+    if content.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
+/// pi's `truncateTail`: the last lines within both limits. When the last
+/// line with text does not fit, followed by nothing or blank lines only, its
+/// end is kept so the result is not empty (pi #12092, #12355).
+fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> Truncation {
+    let lines = counted_lines(content);
+    if lines.len() <= max_lines && content.len() <= max_bytes {
+        return Truncation {
+            content: content.to_owned(),
+            truncated_by: None,
+            output_lines: lines.len(),
+            output_bytes: content.len(),
+            last_line_partial: false,
+            first_line_exceeds_limit: false,
+        };
+    }
+    let mut kept: VecDeque<String> = VecDeque::new();
+    let mut kept_bytes = 0usize;
+    let mut truncated_by = TruncatedBy::Lines;
+    let mut last_line_partial = false;
+    for line in lines.iter().rev() {
+        if kept.len() >= max_lines {
+            break;
+        }
+        let separator = usize::from(!kept.is_empty());
+        if kept_bytes + line.len() + separator > max_bytes {
+            truncated_by = TruncatedBy::Bytes;
+            let remaining = max_bytes.saturating_sub(kept_bytes + separator);
+            let only_blank_after = kept.iter().all(|kept| kept.trim().is_empty());
+            if kept.is_empty() || (!line.trim().is_empty() && only_blank_after && remaining > 0) {
+                let mut start = line.len().saturating_sub(remaining);
+                while !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                kept_bytes += separator + line.len() - start;
+                kept.push_front(line[start..].to_owned());
+                last_line_partial = true;
+            }
+            break;
+        }
+        kept.push_front((*line).to_owned());
+        kept_bytes += line.len() + separator;
+    }
+    if kept.len() >= max_lines && kept_bytes <= max_bytes {
+        truncated_by = TruncatedBy::Lines;
+    }
+    let output_lines = kept.len();
+    let content = kept.into_iter().collect::<Vec<_>>().join("\n");
+    Truncation {
+        output_lines,
+        output_bytes: content.len(),
+        content,
+        truncated_by: Some(truncated_by),
+        last_line_partial,
+        first_line_exceeds_limit: false,
+    }
+}
+
+/// pi's `truncateHead` over already split lines: whole lines from the start
+/// within both limits, or nothing when the first line alone is too long.
+fn truncate_head(lines: &[String], max_lines: usize, max_bytes: usize) -> Truncation {
+    let content = lines.join("\n");
+    let counted = counted_lines(&content);
+    if counted.len() <= max_lines && content.len() <= max_bytes {
+        return Truncation {
+            output_lines: counted.len(),
+            output_bytes: content.len(),
+            content,
+            truncated_by: None,
+            last_line_partial: false,
+            first_line_exceeds_limit: false,
+        };
+    }
+    if counted.first().is_some_and(|first| first.len() > max_bytes) {
+        return Truncation {
+            content: String::new(),
+            truncated_by: Some(TruncatedBy::Bytes),
+            output_lines: 0,
+            output_bytes: 0,
+            last_line_partial: false,
+            first_line_exceeds_limit: true,
+        };
+    }
+    let mut kept = Vec::new();
+    let mut kept_bytes = 0usize;
+    let mut truncated_by = TruncatedBy::Lines;
+    for (index, line) in counted.iter().enumerate().take(max_lines) {
+        let line_bytes = line.len() + usize::from(index > 0);
+        if kept_bytes + line_bytes > max_bytes {
+            truncated_by = TruncatedBy::Bytes;
+            break;
+        }
+        kept.push(*line);
+        kept_bytes += line_bytes;
+    }
+    if kept.len() >= max_lines && kept_bytes <= max_bytes {
+        truncated_by = TruncatedBy::Lines;
+    }
+    let content = kept.join("\n");
+    Truncation {
+        output_lines: kept.len(),
+        output_bytes: content.len(),
+        content,
+        truncated_by: Some(truncated_by),
+        last_line_partial: false,
+        first_line_exceeds_limit: false,
+    }
+}
+
+/// The lines a `read` shows and the file's line count, gathered in one pass
+/// over the file with memory bounded by what a result can show (pi's
+/// `selectLinesFromStream`).
+struct LineSelection {
+    /// Lines as `split('\n')` counts them.
+    total_lines: usize,
+    /// Selected lines, each cut after `MAX_READ_BYTES + 1` bytes; storage
+    /// stops one line past the result's limits. CRLF endings are removed.
+    lines: Vec<Vec<u8>>,
+    /// Size of the first selected line, for the notice when it alone is too
+    /// long to show.
+    first_line_bytes: usize,
+}
+
+fn select_lines(
+    mut file: impl Read,
+    start: usize,
+    limit: Option<usize>,
+    cancellation: &CancellationToken,
+) -> io::Result<LineSelection> {
+    let end = limit.map_or(usize::MAX, |limit| start.saturating_add(limit));
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut selector = LineSelector::default();
+    let mut line = 0usize;
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(io::Error::other("operation cancelled"));
+        }
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let mut chunk = &buffer[..read];
+        while !chunk.is_empty() {
+            let newline = chunk.iter().position(|byte| *byte == b'\n');
+            let selected = line >= start && line < end;
+            if selected {
+                selector.append(&chunk[..newline.unwrap_or(chunk.len())]);
+            }
+            match newline {
+                Some(index) => {
+                    if selected {
+                        selector.finish_line(true);
+                    }
+                    line += 1;
+                    chunk = &chunk[index + 1..];
+                }
+                None => chunk = &[],
+            }
+        }
+    }
+    if line >= start && line < end {
+        selector.finish_line(false);
+    }
+    Ok(LineSelection {
+        total_lines: line + 1,
+        lines: selector.lines,
+        first_line_bytes: selector.first_line_bytes,
+    })
+}
+
+#[derive(Default)]
+struct LineSelector {
+    lines: Vec<Vec<u8>>,
+    first_line_bytes: usize,
+    current: Vec<u8>,
+    current_bytes: usize,
+    selected: usize,
+    stored_bytes: usize,
+    past_caps: bool,
+}
+
+impl LineSelector {
+    fn append(&mut self, segment: &[u8]) {
+        // A line too long to show is only measured: never hold all of a
+        // 1 GB line.
+        if !self.past_caps && self.current.len() <= MAX_READ_BYTES {
+            let take = segment.len().min(MAX_READ_BYTES + 1 - self.current.len());
+            self.current.extend_from_slice(&segment[..take]);
+        }
+        self.current_bytes += segment.len();
+    }
+
+    fn finish_line(&mut self, terminated: bool) {
+        if self.selected == 0 {
+            self.first_line_bytes = self.current_bytes;
+        }
+        if !self.past_caps {
+            // pi stores one line past the caps so truncation decides as it
+            // would on the whole text.
+            if self.lines.len() > MAX_OUTPUT_LINES || self.stored_bytes > MAX_READ_BYTES {
+                self.past_caps = true;
+            }
+            let mut line = std::mem::take(&mut self.current);
+            if terminated && self.current_bytes == line.len() && line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.stored_bytes += line.len() + usize::from(!self.lines.is_empty());
+            self.lines.push(line);
+        }
+        self.current.clear();
+        self.current_bytes = 0;
+        self.selected += 1;
+    }
+}
+
+/// Drops a leading `./` (or several), which never matches a relative path.
+fn strip_leading_dot_slash(pattern: &str) -> &str {
+    let mut rest = pattern;
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    rest
+}
+
+/// A `grep` glob as ripgrep reads it: a leading `!` excludes what the rest
+/// matches, and a leading `./` is ignored (pi #11807).
+struct PathFilter {
+    glob: GlobPattern,
+    negated: bool,
+}
+
+impl PathFilter {
+    fn is_match(&self, path: &str) -> bool {
+        self.glob.is_match(path) != self.negated
+    }
+}
+
+fn compile_path_filter(pattern: &str) -> Result<PathFilter> {
+    let (negated, rest) = match pattern.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, pattern),
+    };
+    Ok(PathFilter {
+        glob: compile_glob(strip_leading_dot_slash(rest))?,
+        negated,
+    })
 }
 
 /// A UTF-8 text sink with a bounded prefix and an explicit truncation notice.
@@ -1949,9 +3173,10 @@ struct Reader {
     handle: Option<thread::JoinHandle<()>>,
 }
 
-fn spawn_reader<R>(mut reader: R, captured: Arc<Mutex<CappedBytes>>) -> Reader
+fn spawn_reader<R, S>(mut reader: R, captured: Arc<Mutex<S>>) -> Reader
 where
     R: Read + Send + 'static,
+    S: OutputSink,
 {
     let (sender, receiver) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
@@ -1998,9 +3223,11 @@ fn await_reader(mut reader: Reader, deadline: Instant) -> (bool, Option<String>)
     }
 }
 
-struct ProcessResult {
+struct ProcessResult<S> {
     status: ExitStatus,
-    output: CappedBytes,
+    /// The sink stdout (and, without a separate one, stderr) went to. A
+    /// reader detached after the drain grace may still be writing to it.
+    output: Arc<Mutex<S>>,
     timed_out: bool,
     cancelled: bool,
     output_open: bool,
@@ -2014,18 +3241,27 @@ struct ProcessResult {
 /// normally while a descendant it backgrounded still holds the pipe is
 /// detected by the bounded drain grace and reported as a background-process
 /// notice instead of hanging.
-fn run_process(
+///
+/// `stderr_output` keeps stderr apart; without it both streams share
+/// `output`. `stdin`, when given, is written to the child and closed.
+fn run_process<S: OutputSink>(
     command: &mut Command,
     cancellation: &CancellationToken,
     timeout: Duration,
-    output_limit: usize,
-    combine_streams: bool,
-) -> io::Result<ProcessResult> {
+    output: S,
+    stderr_output: Option<S>,
+    stdin: Option<Vec<u8>>,
+) -> io::Result<ProcessResult<S>> {
     // A tool command must never read the agent's own terminal: an inherited
     // stdin lets `cat` or an interactive prompt hang until the timeout and
-    // steal keystrokes meant for the UI.
+    // steal keystrokes meant for the UI. Input the call supplies goes
+    // through a pipe that is closed once written.
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -2049,11 +3285,17 @@ fn run_process(
         .stderr
         .take()
         .expect("piped stderr must be available after spawn");
-    let output = Arc::new(Mutex::new(CappedBytes::new(output_limit)));
-    let stderr_output = if combine_streams {
-        output.clone()
-    } else {
-        Arc::new(Mutex::new(CappedBytes::new(output_limit)))
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // A writer thread, so a child that stops reading cannot block the
+        // timeout and cancellation polling below.
+        thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
+    let output = Arc::new(Mutex::new(output));
+    let stderr_output = match stderr_output {
+        Some(sink) => Arc::new(Mutex::new(sink)),
+        None => output.clone(),
     };
     let stdout_reader = spawn_reader(stdout, output.clone());
     let stderr_reader = spawn_reader(stderr, stderr_output);
@@ -2082,10 +3324,6 @@ fn run_process(
     let drain_deadline = Instant::now() + drain_grace;
     let (stdout_open, stdout_error) = await_reader(stdout_reader, drain_deadline);
     let (stderr_open, stderr_error) = await_reader(stderr_reader, drain_deadline);
-    let output = output
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
 
     Ok(ProcessResult {
         status,
@@ -3375,7 +4613,10 @@ mod tests {
             ]),
         )
         .expect_err("ambiguous edit must fail");
-        assert!(ambiguous.contains("appears 2 times"));
+        assert!(
+            ambiguous.starts_with("Found 2 occurrences of the text in code.txt."),
+            "{ambiguous}"
+        );
         assert_eq!(
             fs::read_to_string(&path).expect("read fixture"),
             "repeat\nrepeat\n"
@@ -3449,9 +4690,9 @@ mod tests {
             decode_text(&"你".as_bytes()[..2], true, "partial").expect("partial UTF-8 prefix"),
             ""
         );
-        let mut output = CappedBytes::new(4);
-        output.push("你你".as_bytes());
-        assert_eq!(output.render_text(), "你\n[output truncated]");
+        let tail = truncate_tail("你你", 10, 4);
+        assert_eq!(tail.content, "你");
+        assert!(tail.last_line_partial);
 
         let (directory, workspace) = workspace();
         let content = format!("{}{}", "你".repeat(MAX_READ_BYTES / 3 + 2), "tail");
@@ -3461,37 +4702,71 @@ mod tests {
             parameters([("path", json!("unicode.txt"))]),
         )
         .expect("read unicode");
-        assert!(read.contains("[truncated:"));
-        assert!(std::str::from_utf8(read.as_bytes()).is_ok());
+        // One line over the limit: pi points at bash instead of a fragment.
+        assert!(read.starts_with("[Line 1 is "), "{read}");
+        assert!(read.contains("exceeds 50.0KB limit. Use bash: sed -n '1p' unicode.txt"));
     }
 
     #[test]
-    fn read_scan_cap_never_claims_a_truncated_prefix_is_the_whole_file() {
+    fn read_streams_any_line_of_a_large_file_with_pis_notices() {
         let (directory, workspace) = workspace();
-        let line = format!("{}\n", "x".repeat(64));
+        // Over 4 MiB, past the old 2 MiB scan cap (pi #9654, #11750).
         let mut content = String::new();
-        while content.len() <= MAX_READ_SCAN_BYTES + line.len() {
-            content.push_str(&line);
+        for index in 1..=70_000 {
+            content.push_str(&format!("line {index:06} {}\r\n", "x".repeat(52)));
         }
-        fs::write(directory.path.join("large-lines.txt"), content).expect("write large fixture");
+        fs::write(directory.path.join("large.txt"), &content).expect("write large fixture");
 
-        let output = run(
+        let deep = run(
             workspace.read_tool(),
-            parameters([("path", json!("large-lines.txt")), ("limit", json!(5))]),
+            parameters([
+                ("path", json!("large.txt")),
+                ("offset", json!(69_998)),
+                ("limit", json!(2)),
+            ]),
         )
-        .expect("read capped file");
-        assert!(output.contains("at least"));
+        .expect("read deep lines");
+        assert!(deep.starts_with("line 069998 "), "{deep}");
+        assert!(!deep.contains('\r'), "CRLF is shown as LF");
+        // pi counts the empty line after the final newline too.
+        assert!(
+            deep.ends_with("[2 more lines in file. Use offset=70000 to continue.]"),
+            "{deep}"
+        );
+
+        let head = run(
+            workspace.read_tool(),
+            parameters([("path", json!("large.txt"))]),
+        )
+        .expect("read head");
+        assert!(head.starts_with("line 000001 "));
+        // 2000 lines would be 120 KB, so the 50 KB byte limit decides.
+        assert!(
+            head.contains("of 70001 (50.0KB limit). Use offset="),
+            "{}",
+            &head[head.len() - 120..]
+        );
+
+        let many = (1..=2_500)
+            .map(|index| format!("{index}\n"))
+            .collect::<String>();
+        fs::write(directory.path.join("many.txt"), many).expect("write many lines");
+        let lines = run(
+            workspace.read_tool(),
+            parameters([("path", json!("many.txt"))]),
+        )
+        .expect("read many");
+        assert!(lines.ends_with("[Showing lines 1-2000 of 2501. Use offset=2001 to continue.]"));
 
         let error = run(
             workspace.read_tool(),
-            parameters([
-                ("path", json!("large-lines.txt")),
-                ("offset", json!(9_999_999)),
-            ]),
+            parameters([("path", json!("many.txt")), ("offset", json!(9_999))]),
         )
-        .expect_err("offset past cap");
-        assert!(error.contains("exceeds"));
-        assert!(!error.contains("beyond end of file"));
+        .expect_err("offset past the end");
+        assert_eq!(
+            error,
+            "Offset 9999 is beyond end of file (2501 lines total)"
+        );
     }
 
     #[test]
@@ -3565,6 +4840,97 @@ mod tests {
         .expect("limited find");
         assert!(output.starts_with("a.rs"));
         assert!(output.contains("results limit reached"));
+
+        // Exactly `limit` results is not a cut-off list (pi #11747), a limit
+        // below 1 means 1, and a leading `./` is ignored (pi #12044).
+        let exact = run(
+            workspace.find_tool(),
+            parameters([("pattern", json!("./*.rs")), ("limit", json!(2))]),
+        )
+        .expect("exact limit");
+        assert_eq!(exact, "a.rs\nb.rs");
+        let zero = run(
+            workspace.find_tool(),
+            parameters([("pattern", json!("*.rs")), ("limit", json!(0))]),
+        )
+        .expect("zero limit");
+        assert!(
+            zero.starts_with("a.rs\n\n[1 results limit reached"),
+            "{zero}"
+        );
+    }
+
+    #[test]
+    fn grep_globs_and_paths_are_relative_to_the_search_path() {
+        // pi #11807: `glob` is matched against the path grep prints, which
+        // is relative to `path`.
+        let (directory, workspace) = workspace();
+        fs::create_dir_all(directory.path.join("repo/migrations/main")).expect("dirs");
+        fs::write(directory.path.join("repo/migrations/main/a.js"), "needle\n").expect("a");
+        fs::write(directory.path.join("repo/other.js"), "needle\n").expect("other");
+        let found = run(
+            workspace.grep_tool(),
+            parameters([
+                ("pattern", json!("needle")),
+                ("path", json!("repo")),
+                ("glob", json!("./migrations/main/*.js")),
+            ]),
+        )
+        .expect("grep with path-relative glob");
+        assert_eq!(found, "migrations/main/a.js:1: needle");
+        let excluded = run(
+            workspace.grep_tool(),
+            parameters([
+                ("pattern", json!("needle")),
+                ("path", json!("repo")),
+                ("glob", json!("!migrations/**")),
+            ]),
+        )
+        .expect("negated glob");
+        assert_eq!(excluded, "other.js:1: needle");
+        let one_file = run(
+            workspace.grep_tool(),
+            parameters([
+                ("pattern", json!("needle")),
+                ("path", json!("repo/other.js")),
+            ]),
+        )
+        .expect("file search");
+        assert_eq!(one_file, "other.js:1: needle");
+
+        // The limit notice needs another match to prove a cut-off.
+        let exact = run(
+            workspace.grep_tool(),
+            parameters([("pattern", json!("needle")), ("limit", json!(2))]),
+        )
+        .expect("exact limit");
+        assert!(!exact.contains("limit reached"), "{exact}");
+        let limited = run(
+            workspace.grep_tool(),
+            parameters([("pattern", json!("needle")), ("limit", json!(1))]),
+        )
+        .expect("limited");
+        assert!(
+            limited.ends_with("[1 matches limit reached. Use limit=2 for more, or refine pattern]")
+        );
+
+        // A file too large to search is reported rather than silently missed.
+        let mut large = "needle\n".to_owned();
+        large.push_str(&"x".repeat(MAX_SEARCH_FILE_BYTES));
+        fs::write(directory.path.join("repo/large.txt"), large).expect("large");
+        let skipped = run(
+            workspace.grep_tool(),
+            parameters([
+                ("pattern", json!("needle")),
+                ("path", json!("repo")),
+                ("glob", json!("*.txt")),
+            ]),
+        )
+        .expect("large file");
+        assert!(
+            skipped.starts_with("No matches found\n\n[1 file(s) over 4.0MB were not searched"),
+            "{skipped}"
+        );
     }
 
     #[test]
@@ -3623,15 +4989,120 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn bash_runs_bash_takes_a_timeout_and_reports_the_outcome_after_the_output() {
+        let (_directory, workspace) = workspace();
+        // bash, not dash: `[[ ]]` and brace expansion work (handbook F-09).
+        let bash = run(
+            workspace.bash_tool(),
+            parameters([("command", json!("[[ 1 == 1 ]] && echo {a,b}"))]),
+        )
+        .expect("bash syntax");
+        assert_eq!(bash.trim_end(), "a b");
+
+        let failed = run(
+            workspace.bash_tool(),
+            parameters([("command", json!("echo before; exit 3"))]),
+        )
+        .expect_err("exit 3");
+        assert_eq!(failed, "before\n\n\nCommand exited with code 3");
+
+        let timed_out = run(
+            workspace.bash_tool(),
+            parameters([
+                ("command", json!("echo started; sleep 5")),
+                ("timeout", json!(0.2)),
+            ]),
+        )
+        .expect_err("timeout parameter");
+        assert!(timed_out.starts_with("started\n"));
+        assert!(
+            timed_out.ends_with("Command timed out after 0.2 seconds"),
+            "{timed_out}"
+        );
+
+        for invalid in [json!(0), json!(-1), json!("soon"), json!(1e12)] {
+            let error = run(
+                workspace.bash_tool(),
+                parameters([("command", json!("true")), ("timeout", invalid.clone())]),
+            )
+            .expect_err("invalid timeout");
+            assert!(error.starts_with("Invalid timeout"), "{invalid}: {error}");
+        }
+        assert_eq!(
+            bash_timeout(
+                &parameters([("timeout", json!("30"))]),
+                DEFAULT_BASH_TIMEOUT
+            )
+            .expect("string seconds"),
+            (Duration::from_secs(30), "30".to_owned())
+        );
+        assert_eq!(
+            bash_timeout(&BTreeMap::new(), DEFAULT_BASH_TIMEOUT).expect("default"),
+            (DEFAULT_BASH_TIMEOUT, "120".to_owned())
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn bash_bounds_output_and_observes_mid_command_cancellation() {
         let (_directory, workspace) = workspace();
-        let capped = run(
+        // The tail is kept, and the whole output is saved for the model
+        // (handbook F-10, pi's OutputAccumulator).
+        let tail = run(
             workspace.bash_tool(),
-            parameters([("command", json!("printf '%040000d' 0"))]),
+            parameters([("command", json!("seq 1 100000"))]),
         )
-        .expect("capped output");
-        assert!(capped.ends_with("[output truncated]"));
-        assert!(capped.len() <= MAX_OUTPUT_BYTES + "[output truncated]\n".len());
+        .expect("long output");
+        let (shown, notice) = tail.rsplit_once("\n\n").expect("notice after the output");
+        assert!(shown.ends_with("\n100000"), "the end is kept");
+        assert!(!shown.starts_with("1\n"), "the start is dropped");
+        assert!(shown.lines().count() <= MAX_OUTPUT_LINES);
+        assert!(
+            notice.starts_with("[Showing lines 98001-100000 of 100000. Full output: "),
+            "{notice}"
+        );
+        let path = notice
+            .trim_end_matches(']')
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| PathBuf::from(path))
+            .expect("full output path");
+        let saved = fs::read_to_string(&path).expect("read full output");
+        assert!(saved.starts_with("1\n2\n"));
+        assert!(saved.ends_with("\n100000\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path)
+                .expect("stat output")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "full output is readable by the user only"
+            );
+        }
+        let _ = fs::remove_file(&path);
+
+        // One over-long last line keeps its end (pi #12062, #12355).
+        let long_line = run(
+            workspace.bash_tool(),
+            parameters([("command", json!("printf '%080000d' 7; echo; echo"))]),
+        )
+        .expect("long line");
+        assert!(
+            long_line
+                .contains("07\n\n\n[Showing last 50.0KB of line 1 (line is 78.1KB). Full output: "),
+            "{}",
+            &long_line[long_line.len().saturating_sub(200)..]
+        );
+        if let Some(path) = long_line
+            .trim_end_matches(']')
+            .rsplit_once("Full output: ")
+            .map(|(_, path)| PathBuf::from(path))
+        {
+            let _ = fs::remove_file(path);
+        }
 
         let cancellation = CancellationToken::default();
         let running_token = cancellation.clone();
@@ -3650,7 +5121,7 @@ mod tests {
             .join()
             .expect("bash tool thread must not panic")
             .expect_err("cancelled shell command must fail");
-        assert!(error.contains("cancelled"));
+        assert_eq!(error, "Command aborted");
     }
 
     #[test]
@@ -3829,8 +5300,146 @@ mod tests {
         )
         .expect("CRLF old_text against LF file");
         assert_eq!(fs::read_to_string(&path).expect("read LF edit"), "x\n");
-        assert_eq!(detect_line_ending("a\nb\r\n"), LineEnding::Lf);
-        assert_eq!(detect_line_ending("a\r\nb\n"), LineEnding::CrLf);
+    }
+
+    #[test]
+    fn edit_keeps_the_line_endings_of_untouched_lines() {
+        // Handbook F-51, pi #11751: mixed CRLF/LF and lone CR survive.
+        let (directory, workspace) = workspace();
+        let path = directory.path.join("mixed.txt");
+        fs::write(&path, "one\r\ntwo\nthree\r\nprogress\r50%\rdone\nend").expect("write");
+        run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("mixed.txt")),
+                (
+                    "edits",
+                    json!([{"oldText": "two\nthree", "newText": "TWO\nTHREE\nmore"}]),
+                ),
+            ]),
+        )
+        .expect("edit mixed file");
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            b"one\r\nTWO\nTHREE\nmore\r\nprogress\r50%\rdone\nend"
+        );
+
+        // New lines take the ending of the line the change starts on.
+        fs::write(&path, "a\nb\r\nc\r\n").expect("write");
+        run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("mixed.txt")),
+                ("edits", json!([{"oldText": "b", "newText": "b1\nb2"}])),
+            ]),
+        )
+        .expect("edit CRLF line");
+        assert_eq!(fs::read(&path).expect("read"), b"a\nb1\r\nb2\r\nc\r\n");
+    }
+
+    #[test]
+    fn edit_takes_several_edits_legacy_arguments_and_fuzzy_matches() {
+        let (directory, workspace) = workspace();
+        let path = directory.path.join("code.rs");
+        fs::write(&path, "fn a() {}\nfn b() {}\nfn c() {}\n").expect("write");
+        let output = run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("code.rs")),
+                (
+                    "edits",
+                    json!([
+                        {"oldText": "fn c() {}", "newText": "fn c() { 3 }"},
+                        {"oldText": "fn a() {}", "newText": "fn a() { 1 }"}
+                    ]),
+                ),
+            ]),
+        )
+        .expect("two edits");
+        assert_eq!(output, "Successfully replaced 2 block(s) in code.rs.");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "fn a() { 1 }\nfn b() {}\nfn c() { 3 }\n"
+        );
+
+        // `edits` as a JSON string, a single object, and the legacy pairs.
+        for (name, value) in [
+            (
+                "edits",
+                json!(r#"[{"oldText":"fn b() {}","newText":"fn b() { 2 }"}]"#),
+            ),
+            ("edits", json!({"oldText": "{ 2 }", "newText": "{ two }"})),
+        ] {
+            run(
+                workspace.edit_tool(),
+                parameters([("path", json!("code.rs")), (name, value)]),
+            )
+            .expect("alternative edits form");
+        }
+        run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("code.rs")),
+                ("oldText", json!("{ two }")),
+                ("newText", json!("{ 2 }")),
+            ]),
+        )
+        .expect("camelCase legacy pair");
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read")
+                .contains("fn b() { 2 }")
+        );
+
+        // Overlapping and ambiguous edits are refused with pi's wording.
+        let overlap = run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("code.rs")),
+                ("edits", json!([{"oldText": "fn a", "newText": "x"}, {"oldText": "a() {", "newText": "y"}])),
+            ]),
+        )
+        .expect_err("overlap");
+        assert!(
+            overlap.contains("edits[0] and edits[1] overlap"),
+            "{overlap}"
+        );
+        let ambiguous = run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("code.rs")),
+                ("edits", json!([{"oldText": "fn ", "newText": "pub fn "}])),
+            ]),
+        )
+        .expect_err("ambiguous");
+        assert!(ambiguous.starts_with("Found 3 occurrences of the text in code.rs."));
+        assert!(
+            run(
+                workspace.edit_tool(),
+                parameters([("path", json!("code.rs"))])
+            )
+            .expect_err("no edits")
+            .starts_with("Edit tool input is invalid")
+        );
+
+        // Smart quotes and trailing spaces in the file still match; lines
+        // the edit does not touch keep their original bytes.
+        fs::write(&path, "say(\u{201C}hi\u{201D});   \nkeep\u{2014}this\n").expect("write");
+        run(
+            workspace.edit_tool(),
+            parameters([
+                ("path", json!("code.rs")),
+                (
+                    "edits",
+                    json!([{"oldText": "say(\"hi\");", "newText": "say(\"bye\");"}]),
+                ),
+            ]),
+        )
+        .expect("fuzzy edit");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "say(\"bye\");\nkeep\u{2014}this\n"
+        );
     }
 
     #[test]
@@ -3881,11 +5490,134 @@ mod tests {
 
     #[test]
     fn legacy_wsl_bash_launcher_is_recognised() {
-        assert!(is_legacy_wsl_bash(r"C:\Windows\System32\bash.exe"));
-        assert!(is_legacy_wsl_bash("c:/windows/sysnative/bash.exe"));
-        assert!(is_legacy_wsl_bash(r"D:\WINDOWS\System32\BASH.EXE"));
-        assert!(!is_legacy_wsl_bash(r"C:\Program Files\Git\bin\bash.exe"));
-        assert!(!is_legacy_wsl_bash(r"C:\Windows\System32\wsl\bash.exe"));
+        assert!(is_legacy_wsl_bash(r"C:\Windows\System32\bash.exe", None));
+        assert!(is_legacy_wsl_bash("c:/windows/sysnative/bash.exe", None));
+        assert!(is_legacy_wsl_bash(r"D:\WINDOWS\System32\BASH.EXE", None));
+        assert!(!is_legacy_wsl_bash(
+            r"C:\Program Files\Git\bin\bash.exe",
+            None
+        ));
+        assert!(!is_legacy_wsl_bash(
+            r"C:\Windows\System32\wsl\bash.exe",
+            None
+        ));
+        // A known Windows directory decides, wherever it is installed.
+        assert!(is_legacy_wsl_bash(
+            r"E:\Win\System32\bash.exe",
+            Some(r"E:\Win")
+        ));
+        assert!(!is_legacy_wsl_bash(
+            r"C:\Windows\System32\bash.exe",
+            Some(r"E:\Win")
+        ));
+        assert!(!is_legacy_wsl_bash(
+            r"C:\Windows\System32\bash.exe",
+            Some("relative")
+        ));
+    }
+
+    fn probe(
+        windows: bool,
+        env: &[(&str, &str)],
+        files: &[&str],
+        git_shell: Option<&str>,
+    ) -> ShellProbe {
+        let env = env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(*value)))
+            .collect::<BTreeMap<_, _>>();
+        let files = files
+            .iter()
+            .map(|file| (*file).to_owned())
+            .collect::<Vec<_>>();
+        let git_shell = git_shell.map(str::to_owned);
+        ShellProbe {
+            windows,
+            env: Box::new(move |name| env.get(name).cloned()),
+            exists: Box::new(move |path| files.iter().any(|file| file == path)),
+            git_shell_path: Box::new(move |_| git_shell.clone()),
+        }
+    }
+
+    #[test]
+    fn shell_resolution_follows_pis_order_on_unix_and_windows() {
+        // Unix: /bin/bash, then bash on PATH, then sh (handbook F-09).
+        let bash = resolve_shell(&probe(false, &[], &["/bin/bash"], None)).expect("unix");
+        assert_eq!(bash.shell, PathBuf::from("/bin/bash"));
+        assert_eq!(bash.args, ["-c"]);
+        assert_eq!(bash.transport, CommandTransport::Argv);
+        let on_path = resolve_shell(&probe(
+            false,
+            &[("PATH", "/opt/a:/opt/b")],
+            &["/opt/b/bash"],
+            None,
+        ))
+        .expect("bash on PATH");
+        assert_eq!(on_path.shell, PathBuf::from("/opt/b/bash"));
+        let fallback = resolve_shell(&probe(false, &[("PATH", "/opt/a")], &[], None)).expect("sh");
+        assert_eq!(fallback.shell, PathBuf::from("sh"));
+
+        // Windows: Program Files Git Bash, with the command in the
+        // environment because Cygwin cuts long argv (pi #12340).
+        let git = resolve_shell(&probe(
+            true,
+            &[("ProgramFiles", r"C:\Program Files")],
+            &[r"C:\Program Files\Git\bin\bash.exe"],
+            None,
+        ))
+        .expect("git bash");
+        assert_eq!(git.transport, CommandTransport::Env);
+        assert_eq!(git.args[0], "-c");
+        assert!(git.args[1].contains(SHELL_COMMAND_ENV_VAR));
+        assert!(git.args[1].contains("eval --"));
+
+        // Git installed elsewhere is found through git on PATH, ahead of the
+        // WSL launcher that a plain PATH search finds first (pi #12408).
+        let elsewhere = resolve_shell(&probe(
+            true,
+            &[
+                ("PATH", r"C:\Windows\System32;D:\Tools\Git\cmd"),
+                ("SystemRoot", r"C:\Windows"),
+            ],
+            &[
+                r"C:\Windows\System32\bash.exe",
+                r"D:\Tools\Git\cmd\git.exe",
+                r"D:\Tools\Git\bin\bash.exe",
+            ],
+            Some(r"D:/Tools/Git/usr/bin/sh.exe"),
+        ))
+        .expect("git bash of git on PATH");
+        assert_eq!(elsewhere.shell, PathBuf::from(r"D:\Tools\Git\bin\bash.exe"));
+        assert_eq!(elsewhere.transport, CommandTransport::Env);
+
+        // Only the WSL launcher: it reads the command from stdin.
+        let wsl = resolve_shell(&probe(
+            true,
+            &[
+                ("PATH", r"C:\Windows\System32"),
+                ("SystemRoot", r"C:\Windows"),
+            ],
+            &[r"C:\Windows\System32\bash.exe"],
+            None,
+        ))
+        .expect("wsl launcher");
+        assert_eq!(wsl.transport, CommandTransport::Stdin);
+        assert_eq!(wsl.args, ["-s"]);
+
+        // A WindowsApps alias starts WSL, which gets no Windows variables.
+        let alias = resolve_shell(&probe(
+            true,
+            &[("PATH", r"C:\Users\me\AppData\Local\Microsoft\WindowsApps")],
+            &[r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe"],
+            None,
+        ))
+        .expect("store alias");
+        assert_eq!(alias.transport, CommandTransport::Argv);
+
+        // No bash at all is an error, never a silent switch to cmd.exe.
+        let missing = resolve_shell(&probe(true, &[("PATH", r"C:\Windows")], &[], None))
+            .expect_err("no bash on Windows");
+        assert!(missing.contains("No bash shell found"));
     }
 
     #[test]

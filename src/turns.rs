@@ -10,7 +10,7 @@
 //! the run going. The agent loop itself knows nothing of this, exactly as
 //! pi's `Agent` does not: the policy lives one layer up.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crate::{agent, compaction, llm, session::SessionNoticeSender, stream};
 
@@ -34,9 +34,12 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     /// Backoff before `attempt` (1-based): 2 s, 4 s, 8 s with the defaults.
-    fn delay(&self, attempt: u32) -> Duration {
+    pub(crate) fn delay(&self, attempt: u32) -> Duration {
         let doubling = 1_u32 << attempt.saturating_sub(1).min(16);
-        self.base_delay.saturating_mul(doubling)
+        // pi's `retryDelayMs` caps each backoff at `maxAgentDelayMs` (60 s).
+        self.base_delay
+            .saturating_mul(doubling)
+            .min(stream::MAX_AGENT_RETRY_DELAY)
     }
 }
 
@@ -71,10 +74,44 @@ fn run_prompt_with_sleep(
     notices: Option<&SessionNoticeSender>,
     sleep: impl Fn(Duration),
 ) -> Result<TurnReport, String> {
-    let outcome = compaction::maybe_auto_compact(agent).map_err(|error| error.to_string())?;
-    report_dropped_queue(notices, outcome.as_ref());
+    install_turn_compaction(agent, notices);
+    // A failed automatic compaction is a notice, not a reason to drop the
+    // prompt: pi reports "Auto-compaction failed" and sends the prompt
+    // anyway (`agent-session.ts` `_runAutoCompaction`), so a transient
+    // summary failure near the limit does not block every prompt.
+    auto_compact(agent, notices);
     agent.prompt(prompt).map_err(|error| error.to_string())?;
     finish_run(agent, policy, notices, sleep)
+}
+
+/// Threshold compaction that reports instead of failing: a cancelled one
+/// (Esc) quietly, any other failure as a notice.
+fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> bool {
+    match compaction::maybe_auto_compact(agent) {
+        Ok(outcome) => outcome.is_some(),
+        Err(compaction::CompactionError::Cancelled) => {
+            notify(notices, "compaction", "automatic compaction cancelled");
+            false
+        }
+        Err(error) => {
+            notify(
+                notices,
+                "compaction",
+                format!("Auto-compaction failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
+/// Compacts between a tool batch and the next request of the same run, as
+/// pi does since #6879/#8782: large tool results that cross the threshold
+/// are summarised before they are sent, instead of overflowing the request.
+fn install_turn_compaction(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) {
+    let notices = notices.cloned();
+    agent.set_prepare_next_turn(Some(Arc::new(move |agent, _turn| {
+        auto_compact(agent, notices.as_ref());
+    })));
 }
 
 /// The post-run loop shared by every prompt path.
@@ -112,7 +149,7 @@ fn finish_run(
                     notices,
                     "retry",
                     format!(
-                        "attempt {attempt} of {} in {:.0}s: {}",
+                        "retry {attempt} of {} in {:.0}s: {}",
                         policy.max_retries,
                         delay.as_secs_f64(),
                         error_summary(last)
@@ -127,8 +164,8 @@ fn finish_run(
                     break;
                 }
                 // The failed message stays in the session file but leaves the
-                // context the retry sees.
-                drop_last_assistant(agent, &state);
+                // context the retry sees, now and after a resume.
+                drop_last_assistant(agent);
                 agent.continue_run().map_err(|error| error.to_string())?;
                 report.retries = report.retries.max(attempt);
                 continue;
@@ -165,11 +202,10 @@ fn finish_run(
                 );
             } else if will_retry {
                 overflow_attempted = true;
-                drop_last_assistant(agent, &state);
+                drop_last_assistant(agent);
                 match compaction::compact(agent, "") {
-                    Ok(outcome) => {
+                    Ok(_) => {
                         report.compactions += 1;
-                        report_dropped_queue(notices, Some(&outcome));
                         notify(
                             notices,
                             "compaction",
@@ -190,10 +226,7 @@ fn finish_run(
             } else if !overflow_attempted {
                 overflow_attempted = true;
                 match compaction::compact(agent, "") {
-                    Ok(outcome) => {
-                        report.compactions += 1;
-                        report_dropped_queue(notices, Some(&outcome));
-                    }
+                    Ok(_) => report.compactions += 1,
                     Err(error) => notify(
                         notices,
                         "compaction",
@@ -201,14 +234,11 @@ fn finish_run(
                     ),
                 }
             }
-        } else if let Some(outcome) =
-            compaction::maybe_auto_compact(agent).map_err(|error| error.to_string())?
-        {
+        } else if auto_compact(agent, notices) {
             // Case 4: threshold crossed by a completed turn; compact between
             // turns so a long tool-heavy run cannot outgrow the window before
-            // the next prompt.
+            // the next prompt. A failure is a notice, as before a prompt.
             report.compactions += 1;
-            report_dropped_queue(notices, Some(&outcome));
         }
 
         // Anything queued by a listener after the loop drained its queues
@@ -229,13 +259,12 @@ fn last_assistant(messages: &[llm::Message]) -> Option<&llm::AssistantMessage> {
     }
 }
 
-fn drop_last_assistant(agent: &agent::Agent, state: &agent::State) {
-    if !matches!(state.messages.last(), Some(llm::Message::Assistant(_))) {
-        return;
-    }
-    let mut messages = state.messages.clone();
-    messages.pop();
-    agent.set_context(messages, state.compactions.clone());
+/// Takes an abandoned attempt (a failed or cut-off reply about to be retried)
+/// out of the model context. The agent reports the omission, so the session
+/// records it as a pi `context_edit` and a resumed session leaves the attempt
+/// out too (pi's `_omitRecoveryAttempt`).
+fn drop_last_assistant(agent: &agent::Agent) {
+    agent.omit_last_assistant();
 }
 
 fn error_summary(message: &llm::AssistantMessage) -> String {
@@ -256,26 +285,6 @@ fn notify(notices: Option<&SessionNoticeSender>, kind: &str, text: impl Into<Str
     }
 }
 
-/// Compaction clears the steering and follow-up queues; anything typed while
-/// the summary was being written is gone and the user should hear so.
-pub fn report_dropped_queue(
-    notices: Option<&SessionNoticeSender>,
-    outcome: Option<&compaction::Outcome>,
-) {
-    if let Some(outcome) = outcome
-        && outcome.dropped_queued_messages > 0
-    {
-        notify(
-            notices,
-            "compaction",
-            format!(
-                "{} queued message(s) were discarded by compaction",
-                outcome.dropped_queued_messages
-            ),
-        );
-    }
-}
-
 /// Whether an assistant message means the input no longer fits the model.
 ///
 /// Three shapes, from pi's `isContextOverflow`: a provider error whose text
@@ -286,7 +295,10 @@ pub fn report_dropped_queue(
 pub fn is_context_overflow(message: &llm::AssistantMessage, context_window: u64) -> bool {
     if message.stop_reason == stream::STOP_ERROR && !message.error_message.is_empty() {
         let text = message.error_message.to_lowercase();
-        if !is_non_overflow_error(&text) && matches_overflow_pattern(&text) {
+        if !is_non_overflow_error(&text)
+            && (matches_overflow_pattern(&text)
+                || (message.provider == "cerebras" && is_bodyless_400_or_413(&text)))
+        {
             return true;
         }
     }
@@ -316,6 +328,18 @@ pub fn is_recoverable_length(message: &llm::AssistantMessage, desired_max_output
         && message.usage.output < desired_max_output
 }
 
+/// Whether `word` occurs in `text` without an identifier character
+/// (`[a-z0-9_]`) on either side.
+fn contains_identifier(text: &str, word: &str) -> bool {
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    text.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        let before = start.checked_sub(1).map(|index| text.as_bytes()[index]);
+        let after = text.as_bytes().get(end).copied();
+        !before.is_some_and(is_identifier) && !after.is_some_and(is_identifier)
+    })
+}
+
 /// Throttling and rate-limit errors can mention tokens too ("Too many tokens,
 /// please wait"); they are never overflow.
 fn is_non_overflow_error(text: &str) -> bool {
@@ -325,12 +349,35 @@ fn is_non_overflow_error(text: &str) -> bool {
         || text.contains("too many requests")
 }
 
+/// `text` starts with `prefix` followed by the end, whitespace or a colon.
+fn status_prefix(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', ':']))
+}
+
+/// Cerebras answers an oversized request with a bodyless 400 or 413: pi's
+/// "400 status code (no body)", or GoshCoder's message without a detail.
+/// Other providers' bodyless 400s are not overflow (pi #9482).
+fn is_bodyless_400_or_413(text: &str) -> bool {
+    text == "provider request failed with status 400"
+        || text == "provider request failed with status 413"
+        || ["400", "413"].iter().any(|status| {
+            text.strip_prefix(status).is_some_and(|rest| {
+                let rest = rest.trim_start();
+                let rest = rest
+                    .strip_prefix("status code")
+                    .unwrap_or(rest)
+                    .trim_start();
+                rest.starts_with("(no body)")
+            })
+        })
+}
+
 /// The provider messages pi recognizes, matched on lowercase text. Patterns
 /// that carried a number in pi are matched on their fixed words.
 fn matches_overflow_pattern(text: &str) -> bool {
     const SUBSTRINGS: &[&str] = &[
         "prompt is too long",                    // Anthropic
-        "request_too_large",                     // Anthropic 413
         "input is too long for requested model", // Bedrock
         "exceeds the context window",            // OpenAI
         "input token count",                     // Google (with "exceeds the maximum" below)
@@ -353,17 +400,48 @@ fn matches_overflow_pattern(text: &str) -> bool {
         "context length exceeded", // generic
         "context length_exceeded",
         "context_length exceeded",
-        "too many tokens",      // generic
-        "token limit exceeded", // generic
+        "too many tokens",           // generic
+        "token limit exceeded",      // generic
+        "prompt too long",           // z.ai
+        "prompt exceeds max length", // z.ai CN endpoint
+        "context window exceeded",   // LiteLLM ContextWindowExceededError
     ];
     if text.contains("input token count") {
         return text.contains("exceeds the maximum");
     }
+    // Anthropic's 413 code, but not as part of a longer identifier such as
+    // `plugin_request_too_large` (pi #12343).
+    if contains_identifier(text, "request_too_large") {
+        return true;
+    }
     if text.contains("is longer than the model") && text.contains("context length") {
         return true; // Together AI
     }
-    if (text.starts_with("400") || text.starts_with("413")) && text.contains("(no body)") {
-        return true; // Cerebras
+    // OpenCode Go's request byte-size limit, sent as HTTP 400:
+    // "decoded body exceeds 50331648 bytes".
+    if let Some((_, rest)) = text.split_once("decoded body exceeds ")
+        && let Some((digits, _)) = rest.split_once(" bytes")
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    // HTTP 413 means request-size overflow whatever the body says. Only the
+    // message prefix counts, never a 413 mentioned inside a body: pi's
+    // `formatProviderError` form, a raw SDK status, and GoshCoder's own
+    // `provider_error_from_response` wording.
+    if status_prefix(text, "provider request failed with status 413")
+        || status_prefix(text, "413")
+        || text
+            .split_once(" api error (413):")
+            .is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == ' ' || c == '-')
+            })
+    {
+        return true;
     }
     SUBSTRINGS
         .iter()
@@ -692,5 +770,182 @@ mod tests {
                 .and_then(|message| message.content[0].plain_text()),
             Some("second")
         );
+    }
+
+    #[test]
+    fn a_failed_automatic_compaction_is_a_notice_and_the_prompt_still_runs() {
+        // Handbook F-11: pi reports "Auto-compaction failed" and sends the
+        // prompt anyway.
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: llm::Model {
+                    context_window: 20_000,
+                    ..model()
+                },
+                messages: long_history(),
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(|_, context, _| {
+                Ok(if context.system_prompt.contains("context compactor") {
+                    assistant("error", "", "invalid request: unsupported parameter")
+                } else {
+                    assistant("stop", "answer", "")
+                })
+            })),
+            ..AgentOptions::default()
+        });
+        let (notices, collected) = SessionNoticeSender::collecting();
+        run_prompt_with_sleep(
+            &agent,
+            "hello",
+            &RetryPolicy::default(),
+            Some(&notices),
+            |_| {},
+        )
+        .expect("the prompt is not blocked");
+        assert_eq!(
+            last_assistant(&agent.state().messages)
+                .and_then(|message| message.content[0].plain_text()),
+            Some("answer")
+        );
+        let collected = collected.lock().expect("notices");
+        assert!(
+            collected
+                .iter()
+                .any(|notice| notice.text.starts_with("Auto-compaction failed:")),
+            "{collected:?}"
+        );
+    }
+
+    #[test]
+    fn run_prompt_compacts_between_tool_turns() {
+        let tool = agent::Tool::new(
+            "echo",
+            "Echo",
+            "Returns a large result",
+            serde_json::json!({"type": "object", "properties": {}}),
+            |_, _, _, _| Ok(agent::ToolResult::text("r".repeat(40_000))),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: llm::Model {
+                    context_window: 10_000,
+                    ..model()
+                },
+                tools: vec![tool],
+                messages: vec![
+                    llm::Message::User(llm::UserMessage::text("old request", 1)),
+                    llm::Message::Assistant(Box::new(assistant("stop", "old reply", ""))),
+                ],
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(move |_, context, _| {
+                if context.system_prompt.contains("context compactor") {
+                    return Ok(assistant("stop", "## Goal\nsummary", ""));
+                }
+                let mut seen = seen.lock().expect("requests");
+                seen.push(context.messages[0].text_preview());
+                if seen.len() > 1 {
+                    return Ok(assistant("stop", "done", ""));
+                }
+                // Small reported usage: only the large tool result that
+                // follows pushes the context over the threshold (pi #6879).
+                let mut call = assistant("toolUse", "", "");
+                call.content = vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "one".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: std::collections::BTreeMap::new(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })];
+                call.usage.total_tokens = 1_000;
+                Ok(call)
+            })),
+            ..AgentOptions::default()
+        });
+        run_prompt_with_sleep(
+            &agent,
+            "latest request",
+            &RetryPolicy::default(),
+            None,
+            |_| {},
+        )
+        .expect("prompt");
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains(compaction::SUMMARY_OPEN),
+            "the request after the tool batch already runs on the compacted context: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn request_too_large_is_overflow_only_as_a_whole_code() {
+        // pi #12343: a longer identifier is some other limit.
+        let anthropic = assistant(
+            "error",
+            "",
+            r#"413 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#,
+        );
+        assert!(is_context_overflow(&anthropic, 0));
+        let plugin = assistant(
+            "error",
+            "",
+            "400 plugin_request_too_large: payload rejected",
+        );
+        assert!(!is_context_overflow(&plugin, 0));
+        let suffixed = assistant("error", "", "request_too_large_for_plan");
+        assert!(!is_context_overflow(&suffixed, 0));
+    }
+
+    /// Overflow messages pi recognizes since v0.84.3, and the rules that keep
+    /// unrelated 400/413s out of compact-and-retry.
+    #[test]
+    fn overflow_detection_covers_pi_one_eight_messages() {
+        for message in [
+            "{\"code\":\"1261\",\"message\":\"Prompt too long\"}",
+            "{\"code\":\"1261\",\"message\":\"Prompt exceeds max length\"}",
+            "400: {\"message\":\"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes\"}",
+            "litellm.ContextWindowExceededError: Context Window exceeded for given call.",
+            "provider request failed with status 413",
+            "provider request failed with status 413: failed to parse request",
+            "github-copilot API error (413): {\"message\":\"failed to parse request\"}",
+        ] {
+            assert!(
+                is_context_overflow(&assistant("error", "", message), 0),
+                "{message}"
+            );
+        }
+        for message in [
+            "provider request failed with status 400: the 413 page was not found",
+            "decoded body exceeds limits",
+            "provider request failed with status 400",
+        ] {
+            assert!(
+                !is_context_overflow(&assistant("error", "", message), 0),
+                "{message}"
+            );
+        }
+        // A bodyless 400 is Cerebras's overflow signal and nobody else's.
+        let mut cerebras = assistant("error", "", "provider request failed with status 400");
+        cerebras.provider = "cerebras".to_owned();
+        assert!(is_context_overflow(&cerebras, 0));
+        let mut other = assistant("error", "", "400 status code (no body)");
+        assert!(!is_context_overflow(&other, 0));
+        other.provider = "cerebras".to_owned();
+        assert!(is_context_overflow(&other, 0));
+    }
+
+    #[test]
+    fn retry_backoff_is_capped_at_sixty_seconds() {
+        let policy = RetryPolicy {
+            enabled: true,
+            max_retries: 10,
+            base_delay: Duration::from_secs(2),
+        };
+        assert_eq!(policy.delay(3), Duration::from_secs(8));
+        assert_eq!(policy.delay(9), stream::MAX_AGENT_RETRY_DELAY);
     }
 }

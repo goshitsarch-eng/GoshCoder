@@ -579,9 +579,20 @@ impl ProviderResponderFactory {
         &self,
         model: &llm::Model,
         context: &llm::Context,
-        options: agent::RequestOptions,
+        mut options: agent::RequestOptions,
         credentials: ProviderCredentials,
     ) -> stream::AssistantMessageEventStream {
+        // Every protocol below sees one concrete retention, resolved the way
+        // pi's adapters each do (`resolveCacheRetention`).
+        options.cache_retention = Some(agent::resolve_cache_retention(
+            options.cache_retention,
+            |name| {
+                Some(configured_provider_environment_value(&credentials, name))
+                    .filter(|value| !value.is_empty())
+            },
+        ));
+        let resolved_model = resolve_cloudflare_model(model, &credentials.environment);
+        let model: &llm::Model = &resolved_model;
         if model.api == bedrock::API_BEDROCK_CONVERSE_STREAM {
             return self.stream_bedrock_with_credentials(model, context, options, credentials);
         }
@@ -694,7 +705,15 @@ impl ProviderResponderFactory {
     ) -> stream::AssistantMessageEventStream {
         let bedrock_cancellation = bedrock::BedrockCancellation::default();
         let agent_cancellation = options.cancellation.clone();
-        let reasoning = options.thinking_level;
+        let cache_retention = match request_cache_retention(&options) {
+            agent::CacheRetention::None => bedrock::CacheRetention::None,
+            agent::CacheRetention::Short => bedrock::CacheRetention::Short,
+            agent::CacheRetention::Long => bedrock::CacheRetention::Long,
+        };
+        // pi's agent sends no reasoning level when thinking is off; Bedrock
+        // then applies only a model's own `off` mapping.
+        let level = stream::clamp_thinking_level(model, &options.thinking_level);
+        let reasoning = (model.reasoning && level != llm::THINKING_OFF).then_some(level);
         let thinking_budgets = options.thinking_budgets;
         let events = bedrock::stream_bedrock_simple(
             model.clone(),
@@ -710,9 +729,10 @@ impl ProviderResponderFactory {
                     max_retry_delay: bedrock_retry_delay_limit(self.config.retry_delay_limit),
                     environment: credentials.environment,
                     cancellation: Some(bedrock_cancellation.clone()),
+                    cache_retention: Some(cache_retention),
                     ..bedrock::BedrockOptions::default()
                 },
-                reasoning: Some(reasoning),
+                reasoning,
                 thinking_budgets,
             },
         );
@@ -796,6 +816,17 @@ impl ProviderResponderFactory {
             }
         }?;
         let mut payload = payload;
+        // pi's `withDeploymentName`: an Azure Chat Completions request names
+        // the deployment, the catalog id stays the model's own.
+        if protocol == ProviderProtocol::OpenAiCompletions
+            && is_azure_provider(model)
+            && let Some(body) = payload.as_object_mut()
+        {
+            body.insert(
+                "model".to_owned(),
+                Value::String(azure_deployment_name(model, &credentials)),
+            );
+        }
         if model.provider == grok_cli::PROVIDER_ID && protocol == ProviderProtocol::OpenAiResponses
         {
             grok_cli::prepare_payload(
@@ -819,6 +850,11 @@ impl ProviderResponderFactory {
         let response = CancellableBody::spawn(response, options.cancellation.clone());
 
         emitter.start()?;
+        if protocol == ProviderProtocol::AnthropicMessages && anthropic_shape.effort_messages {
+            // Recorded so later requests replay this reply's effort marker.
+            emitter.message_mut().provider_thinking_level =
+                Some(anthropic_shape.active_effort.clone());
+        }
         match protocol {
             ProviderProtocol::OpenAiCompletions => {
                 consume_openai_completions(response, model, &options.cancellation, emitter)?
@@ -897,7 +933,7 @@ impl ProviderResponderFactory {
             model,
             credentials,
             &options.session_id,
-            options.cache_retention,
+            request_cache_retention(options),
             &options.cancellation,
             anthropic_beta,
         )?;
@@ -1104,6 +1140,53 @@ fn provider_network_error(error: reqwest::Error) -> ProviderAdapterError {
     ))
 }
 
+/// The retention [`ProviderResponderFactory::stream_with_credentials`]
+/// resolved for this request.
+fn request_cache_retention(options: &agent::RequestOptions) -> agent::CacheRetention {
+    options.cache_retention.unwrap_or_default()
+}
+
+/// The session id to key prompt caches and affinity headers by, or none when
+/// caching is off for the request (pi's `cacheSessionId`).
+fn cache_session_id(options: &agent::RequestOptions) -> Option<&str> {
+    (request_cache_retention(options) != agent::CacheRetention::None
+        && !options.session_id.is_empty())
+    .then_some(options.session_id.as_str())
+}
+
+const CLOUDFLARE_PLACEHOLDERS: [&str; 2] = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"];
+
+/// pi's `resolveCloudflareModel` (providers/cloudflare-stream.ts): the
+/// Cloudflare catalogs keep `{CLOUDFLARE_ACCOUNT_ID}` and
+/// `{CLOUDFLARE_GATEWAY_ID}` in their base URLs, filled from the resolved
+/// credential environment at dispatch so a session's stored model copy stays
+/// templated. A placeholder without a value is left as it is.
+fn resolve_cloudflare_model<'a>(
+    model: &'a llm::Model,
+    environment: &BTreeMap<String, String>,
+) -> Cow<'a, llm::Model> {
+    if !matches!(
+        model.provider.as_str(),
+        "cloudflare-ai-gateway" | "cloudflare-workers-ai"
+    ) {
+        return Cow::Borrowed(model);
+    }
+    let mut base_url = model.base_url.clone();
+    for name in CLOUDFLARE_PLACEHOLDERS {
+        if let Some(value) = environment.get(name).filter(|value| !value.is_empty()) {
+            base_url = base_url.replace(&format!("{{{name}}}"), value);
+        }
+    }
+    if base_url == model.base_url {
+        Cow::Borrowed(model)
+    } else {
+        Cow::Owned(llm::Model {
+            base_url,
+            ..model.clone()
+        })
+    }
+}
+
 fn ensure_not_cancelled(cancellation: &agent::CancellationToken) -> Result<()> {
     if cancellation.is_cancelled() {
         Err(ProviderAdapterError::Cancelled)
@@ -1284,6 +1367,14 @@ fn protocol_endpoint(
         }
         ProviderProtocol::GoogleVertex => {
             return google_vertex_endpoint(model, credentials);
+        }
+        ProviderProtocol::OpenAiCompletions if is_azure_provider(model) => {
+            // pi's Azure provider serves Foundry Chat Completions models from
+            // the resource's `/openai/v1` base, resolved per request like the
+            // Responses models (providers/azure.ts).
+            let (mut endpoint, _) = resolve_azure_openai_config(model, credentials)?;
+            append_endpoint_suffix(&mut endpoint, protocol.endpoint_suffix());
+            return Ok(endpoint);
         }
         ProviderProtocol::MistralConversations => {}
         ProviderProtocol::BedrockConverseStream => {
@@ -1510,6 +1601,12 @@ fn resolve_azure_openai_config(
         return Err(ProviderAdapterError::AzureBaseUrlRequired);
     }
     Ok((normalize_azure_openai_base_url(&base_url)?, api_version))
+}
+
+/// GoshCoder keeps pi's pre-1.0.3 provider id for Azure (pi renamed it to
+/// `azure`), so existing sessions and stored credentials keep working.
+fn is_azure_provider(model: &llm::Model) -> bool {
+    model.provider == "azure-openai-responses"
 }
 
 fn configured_provider_environment_value(credentials: &ProviderCredentials, name: &str) -> String {
@@ -1940,16 +2037,36 @@ fn build_request_headers(
     for (name, value) in credentials.headers() {
         set_header_override(&mut overrides, name.clone(), value.clone());
     }
-    if protocol == ProviderProtocol::MistralConversations
-        && cache_retention != agent::CacheRetention::None
-        && !session_id.is_empty()
-        && !has_header_override(&overrides, "x-affinity")
+    // Session-affinity and routing headers are defaults: configured model and
+    // credential headers above replace them, as pi's request headers do.
+    let cache_session_id = (cache_retention != agent::CacheRetention::None
+        && !session_id.is_empty())
+    .then_some(session_id);
+    let mut defaults = Vec::new();
+    // An Anthropic OAuth request carries the Claude Code identity instead.
+    let claude_code_identity =
+        protocol == ProviderProtocol::AnthropicMessages && anthropic_is_oauth_token(api_key);
+    if let Some(session_id) = cache_session_id
+        && !claude_code_identity
     {
-        set_header_override(
-            &mut overrides,
-            "x-affinity".to_owned(),
-            Some(session_id.to_owned()),
-        );
+        defaults.extend(session_affinity_headers(protocol, model, session_id));
+    }
+    // OmniRoute keeps a session on one upstream route, and so its prompt
+    // cache, by this header: the extension asks its host for it through the
+    // provider compat `sessionAffinityFormat: "openrouter"` (shared.ts,
+    // c4f721f). It only ever goes to the user's own gateway.
+    if model.provider == omniroute::OMNI_PROVIDER_ID && !session_id.is_empty() {
+        defaults.push(("x-session-id", session_id.to_owned()));
+    }
+    // pi's `x-opencode-session` (providers/opencode-headers.ts): OpenCode
+    // routes a conversation by it on every API, cached or not.
+    if !session_id.is_empty() && is_opencode_target(model) {
+        defaults.push(("x-opencode-session", session_id.to_owned()));
+    }
+    for (name, value) in defaults {
+        if !has_header_override(&overrides, name) {
+            set_header_override(&mut overrides, name.to_owned(), Some(value));
+        }
     }
 
     match protocol {
@@ -1994,8 +2111,8 @@ fn build_request_headers(
                 "content-type".to_owned(),
                 Some("application/json".to_owned()),
             );
-            let session_id = clamp_prompt_cache_key(session_id);
-            if !session_id.is_empty() {
+            // pi's `cacheSessionId`: no session headers when caching is off.
+            if let Some(session_id) = cache_session_id.map(clamp_prompt_cache_key) {
                 set_header_override(
                     &mut overrides,
                     "session-id".to_owned(),
@@ -2064,6 +2181,96 @@ fn build_request_headers(
     Ok(headers)
 }
 
+/// pi's per-API session-affinity headers, sent when a request has a session
+/// and caching is on.
+///
+/// - Chat Completions (openai-completions.ts `createClient`): only with
+///   `compat.sendSessionAffinityHeaders` (default: OpenRouter). Format
+///   `openrouter` sends `x-session-id`; otherwise `x-client-request-id` and
+///   `x-session-affinity`, plus `session_id` for the `openai` format, which
+///   is the default off OpenRouter.
+/// - Responses (openai-responses.ts `createClient`): always. `openrouter`
+///   sends `x-session-id`; `openai` (the default) sends `session-id` and
+///   `x-client-request-id`; `openai-nosession` only `x-client-request-id`.
+/// - Anthropic Messages (anthropic-messages.ts `createClient`, API-key and
+///   header auth only): with `compat.sendSessionAffinityHeaders` (default:
+///   OpenRouter), `x-session-id` for the `openrouter` format and
+///   `x-session-affinity` otherwise.
+/// - Mistral: `x-affinity`.
+fn session_affinity_headers(
+    protocol: ProviderProtocol,
+    model: &llm::Model,
+    session_id: &str,
+) -> Vec<(&'static str, String)> {
+    let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    let format = compat_string(model, "sessionAffinityFormat");
+    let send = compat_bool(model, "sendSessionAffinityHeaders", is_openrouter);
+    let session = || session_id.to_owned();
+    match protocol {
+        ProviderProtocol::OpenAiCompletions if send => {
+            let format = format.unwrap_or_else(|| {
+                if is_openrouter {
+                    "openrouter"
+                } else {
+                    "openai"
+                }
+                .to_owned()
+            });
+            if format == "openrouter" {
+                return vec![("x-session-id", session())];
+            }
+            let mut headers = Vec::new();
+            if format == "openai" {
+                headers.push(("session_id", session()));
+            }
+            headers.push(("x-client-request-id", session()));
+            headers.push(("x-session-affinity", session()));
+            headers
+        }
+        ProviderProtocol::OpenAiResponses => {
+            let format = format.unwrap_or_else(|| {
+                if is_openrouter {
+                    "openrouter"
+                } else {
+                    "openai"
+                }
+                .to_owned()
+            });
+            match format.as_str() {
+                "openrouter" => vec![("x-session-id", session())],
+                "openai" => vec![
+                    ("session-id", session()),
+                    ("x-client-request-id", session()),
+                ],
+                _ => vec![("x-client-request-id", session())],
+            }
+        }
+        ProviderProtocol::AnthropicMessages if send => {
+            let header =
+                if format.as_deref() == Some("openrouter") || (format.is_none() && is_openrouter) {
+                    "x-session-id"
+                } else {
+                    "x-session-affinity"
+                };
+            vec![(header, session())]
+        }
+        ProviderProtocol::MistralConversations => vec![("x-affinity", session())],
+        _ => Vec::new(),
+    }
+}
+
+/// pi's `isOpenCode` (utils/identity.ts): the OpenCode providers, or any
+/// model whose base URL is on opencode.ai.
+fn is_opencode_target(model: &llm::Model) -> bool {
+    matches!(model.provider.as_str(), "opencode" | "opencode-go")
+        || Url::parse(&model.base_url).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                host == "opencode.ai" || host.ends_with(".opencode.ai")
+            })
+        })
+}
+
 fn set_header_override(
     headers: &mut BTreeMap<String, Option<String>>,
     name: String,
@@ -2115,6 +2322,14 @@ struct OpenAiCompletionsCompat {
     supports_thinking_token_budget: bool,
     thinking_token_budget_field: Option<String>,
     supports_strict_mode: bool,
+    requires_non_null_assistant_content: bool,
+    requires_tools_with_tool_history: bool,
+    zai_tool_stream: bool,
+    /// `"anthropic"` puts Anthropic `cache_control` markers on the prompt.
+    cache_control_format: Option<String>,
+    supports_long_cache_retention: bool,
+    /// `auto`, `enabled` or `disabled`.
+    prompt_cache_key_mode: String,
 }
 
 impl OpenAiCompletionsCompat {
@@ -2161,8 +2376,9 @@ impl OpenAiCompletionsCompat {
             || is_nvidia
             || is_ant_ling
             || is_zai;
-        let openrouter_developer_role_model = is_openrouter
-            && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+        // The developer role is OpenAI's: other hosts' chat templates often
+        // reject it and every host accepts `system` (pi #10741).
+        let is_openai = provider == "openai" || base_url.contains("api.openai.com");
         let detected_thinking_format = if is_deepseek {
             "deepseek"
         } else if is_zai {
@@ -2184,11 +2400,7 @@ impl OpenAiCompletionsCompat {
         };
         Self {
             supports_store: compat_bool(model, "supportsStore", !non_standard),
-            supports_developer_role: compat_bool(
-                model,
-                "supportsDeveloperRole",
-                openrouter_developer_role_model || (!non_standard && !is_openrouter),
-            ),
+            supports_developer_role: compat_bool(model, "supportsDeveloperRole", is_openai),
             supports_reasoning_effort: compat_bool(
                 model,
                 "supportsReasoningEffort",
@@ -2226,11 +2438,35 @@ impl OpenAiCompletionsCompat {
             ),
             thinking_token_budget_field: compat_string(model, "thinkingTokenBudgetField")
                 .filter(|field| !field.is_empty()),
-            supports_strict_mode: compat_bool(
+            // OpenAI compatibility alone does not imply strict JSON-schema
+            // tools; the catalog opts capable models in (pi #9816).
+            supports_strict_mode: compat_bool(model, "supportsStrictMode", false),
+            requires_non_null_assistant_content: compat_bool(
                 model,
-                "supportsStrictMode",
-                !is_moonshot && !is_together && !is_cloudflare_ai_gateway && !is_nvidia,
+                "requiresNonNullAssistantContent",
+                false,
             ),
+            requires_tools_with_tool_history: compat_bool(
+                model,
+                "requiresToolsWithToolHistory",
+                false,
+            ),
+            zai_tool_stream: compat_bool(model, "zaiToolStream", false),
+            cache_control_format: compat_string(model, "cacheControlFormat").or_else(|| {
+                (provider == "openrouter" && model.id.starts_with("anthropic/"))
+                    .then(|| "anthropic".to_owned())
+            }),
+            supports_long_cache_retention: compat_bool(
+                model,
+                "supportsLongCacheRetention",
+                !(is_together
+                    || is_cloudflare_workers_ai
+                    || is_cloudflare_ai_gateway
+                    || is_nvidia
+                    || is_ant_ling),
+            ),
+            prompt_cache_key_mode: compat_string(model, "promptCacheKeyMode")
+                .unwrap_or_else(|| "auto".to_owned()),
         }
     }
 
@@ -2359,17 +2595,49 @@ fn build_openai_completions_request(
             Value::Number(max_tokens.into()),
         );
     }
-    if !options.session_id.is_empty() && model.provider == "openai" {
+    // pi's prompt-cache fields (openai-completions.ts `buildParams`).
+    let retention = request_cache_retention(options);
+    let long_retention =
+        retention == agent::CacheRetention::Long && compat.supports_long_cache_retention;
+    let send_prompt_cache_key = match compat.prompt_cache_key_mode.as_str() {
+        "enabled" => true,
+        "disabled" => false,
+        _ => model.base_url.contains("api.openai.com") || long_retention,
+    };
+    if send_prompt_cache_key && let Some(session_id) = cache_session_id(options) {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(clamp_prompt_cache_key(&options.session_id)),
+            Value::String(clamp_prompt_cache_key(session_id)),
         );
     }
-    if !context.tools.is_empty() || context_has_tool_history(context) {
+    if long_retention {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String("24h".to_owned()),
+        );
+    }
+    if !context.tools.is_empty() {
         body.insert(
             "tools".to_owned(),
             Value::Array(openai_chat_tools(&context.tools, &compat)?),
         );
+        // z.ai streams tool-call argument deltas only when asked to.
+        if compat.zai_tool_stream {
+            body.insert("tool_stream".to_owned(), Value::Bool(true));
+        }
+    } else if compat.requires_tools_with_tool_history && context_has_tool_history(context) {
+        // vLLM 0.20+ rejects an empty array, so it is sent only to proxies
+        // that need it once the history has tool calls (pi #11843).
+        body.insert("tools".to_owned(), Value::Array(Vec::new()));
+    }
+    if compat.cache_control_format.as_deref() == Some("anthropic")
+        && retention != agent::CacheRetention::None
+    {
+        let mut cache_control = json!({"type": "ephemeral"});
+        if long_retention {
+            cache_control["ttl"] = Value::String("1h".to_owned());
+        }
+        apply_completions_anthropic_cache_control(&mut body, &cache_control);
     }
     let reasoning_effort = completions_reasoning_effort(model, &options.thinking_level);
     let thinking_budget = resolve_clamped_thinking_budget(
@@ -2387,6 +2655,62 @@ fn build_openai_completions_request(
     );
     merge_sampling_params(&mut body, model);
     Ok(Value::Object(body))
+}
+
+/// pi's `applyAnthropicCacheControl` for OpenAI-compatible gateways that
+/// take Anthropic cache markers (OpenRouter's Claude models): the first
+/// system or developer message, the last tool, and the last user, assistant
+/// or tool message with text.
+fn apply_completions_anthropic_cache_control(body: &mut Map<String, Value>, cache_control: &Value) {
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if let Some(instruction) = messages
+            .iter_mut()
+            .find(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
+        {
+            mark_last_text_content(instruction, cache_control);
+        }
+        for message in messages.iter_mut().rev() {
+            if matches!(
+                message["role"].as_str(),
+                Some("user" | "assistant" | "tool")
+            ) && mark_last_text_content(message, cache_control)
+            {
+                break;
+            }
+        }
+    }
+    if let Some(Value::Array(tools)) = body.get_mut("tools")
+        && let Some(Value::Object(tool)) = tools.last_mut()
+    {
+        tool.insert("cache_control".to_owned(), cache_control.clone());
+    }
+}
+
+/// pi's `addCacheControlToTextContent`: string content becomes one text part
+/// carrying the marker; an array gets it on its last text part.
+fn mark_last_text_content(message: &mut Value, cache_control: &Value) -> bool {
+    match &mut message["content"] {
+        Value::String(text) if !text.is_empty() => {
+            let text = std::mem::take(text);
+            message["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": cache_control,
+            }]);
+            true
+        }
+        Value::Array(parts) => {
+            if let Some(Value::Object(part)) =
+                parts.iter_mut().rev().find(|part| part["type"] == "text")
+            {
+                part.insert("cache_control".to_owned(), cache_control.clone());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// pi's `streamSimple` reasoning: the clamped level, absent when off.
@@ -2707,7 +3031,9 @@ fn openai_chat_messages(
                         .content
                         .iter()
                         .any(|block| matches!(block, llm::ContentBlock::Image(_)));
-                    let content = if !text.is_empty() {
+                    // Whitespace-only output (a bare "\r\n" from bash) gets the
+                    // placeholder too: some providers reject it (pi #8720).
+                    let content = if !text.trim().is_empty() {
                         text
                     } else if has_images {
                         "(see attached image)".to_owned()
@@ -2773,12 +3099,24 @@ fn openai_chat_assistant_message(
     const REASONING_FIELDS: [&str; 3] = ["reasoning", "reasoning_content", "reasoning_text"];
     let mut item = Map::new();
     item.insert("role".to_owned(), Value::String("assistant".to_owned()));
-    // Providers needing a bridge message also refuse null content.
-    let mut content = if compat.requires_assistant_after_tool_result {
+    // Providers needing a bridge message also refuse null content, as do
+    // those that set `requiresNonNullAssistantContent` (pi #12194).
+    let mut content = if compat.requires_assistant_after_tool_result
+        || compat.requires_non_null_assistant_content
+    {
         Value::String(String::new())
     } else {
         Value::Null
     };
+    // OpenRouter's structured reasoning, stored as a JSON array in a thinking
+    // block's signature, replaces the plain reasoning field on replay. A
+    // details-only block has no text, so every thinking block is searched.
+    let reasoning_details = assistant.content.iter().find_map(|block| match block {
+        llm::ContentBlock::Thinking(thinking) => {
+            decode_reasoning_details_signature(&thinking.thinking_signature)
+        }
+        _ => None,
+    });
     let text_parts = assistant
         .content
         .iter()
@@ -2827,7 +3165,7 @@ fn openai_chat_assistant_message(
             if model.provider == "opencode-go" && signature == "reasoning" {
                 signature = "reasoning_content";
             }
-            if REASONING_FIELDS.contains(&signature) {
+            if reasoning_details.is_none() && REASONING_FIELDS.contains(&signature) {
                 let thinking = thinking_blocks
                     .iter()
                     .map(|block| block.thinking.as_str())
@@ -2858,6 +3196,9 @@ fn openai_chat_assistant_message(
     if !tool_calls.is_empty() {
         item.insert("tool_calls".to_owned(), Value::Array(tool_calls));
     }
+    if let Some(details) = reasoning_details {
+        item.insert("reasoning_details".to_owned(), Value::Array(details));
+    }
     if compat.requires_reasoning_content_on_assistant_messages
         && model.reasoning
         && !item.contains_key("reasoning_content")
@@ -2874,6 +3215,131 @@ fn openai_chat_assistant_message(
     }
     item.insert("content".to_owned(), content);
     Some(Value::Object(item))
+}
+
+/// pi's `decodeThinkingSignature` for the `details` kind
+/// (openai-completions-reasoning.ts): a non-empty JSON array of well-formed
+/// `reasoning_details` entries.
+fn decode_reasoning_details_signature(signature: &str) -> Option<Vec<Value>> {
+    if !signature.starts_with('[') {
+        return None;
+    }
+    let Ok(Value::Array(details)) = serde_json::from_str::<Value>(signature) else {
+        return None;
+    };
+    (!details.is_empty() && details.iter().all(is_reasoning_detail)).then_some(details)
+}
+
+/// pi's `isOpenAIReasoningDetail`.
+fn is_reasoning_detail(detail: &Value) -> bool {
+    let Some(object) = detail.as_object() else {
+        return false;
+    };
+    if !has_valid_reasoning_detail_fields(object) {
+        return false;
+    }
+    match object.get("type").and_then(Value::as_str) {
+        Some("reasoning.summary") => object.get("summary").is_some_and(Value::is_string),
+        Some("reasoning.encrypted") => object.get("data").is_some_and(Value::is_string),
+        Some("reasoning.text") => {
+            object.get("text").is_some_and(Value::is_string)
+                && object
+                    .get("signature")
+                    .is_none_or(|signature| signature.is_null() || signature.is_string())
+        }
+        _ => false,
+    }
+}
+
+fn has_valid_reasoning_detail_fields(object: &Map<String, Value>) -> bool {
+    object
+        .get("id")
+        .is_none_or(|id| id.is_null() || id.is_string())
+        && object.get("format").is_none_or(Value::is_string)
+        && object.get("index").is_none_or(Value::is_number)
+}
+
+/// pi's `parseOpenAIReasoningDetail`: a valid streamed entry, with a
+/// signature-only `reasoning.text` delta (Claude's final thinking signature
+/// through OpenRouter) normalized to `text: ""`.
+fn parse_reasoning_detail(detail: &Value) -> Option<Map<String, Value>> {
+    if is_reasoning_detail(detail) {
+        return detail.as_object().cloned();
+    }
+    let object = detail.as_object()?;
+    let signature_only = has_valid_reasoning_detail_fields(object)
+        && object.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && object.get("text").is_none_or(Value::is_null)
+        && object
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty());
+    signature_only.then(|| {
+        let mut object = object.clone();
+        object.insert("text".to_owned(), Value::String(String::new()));
+        object
+    })
+}
+
+/// pi's `appendOpenAIReasoningDetail`: consecutive text or summary deltas of
+/// one entry (same `index`, or either without one) merge; encrypted entries
+/// and entries with another `index` stay separate.
+fn append_reasoning_detail(details: &mut Vec<Map<String, Value>>, detail: Map<String, Value>) {
+    if let Some(last) = details.last_mut() {
+        let same_index = detail.get("index").is_none()
+            || last.get("index").is_none()
+            || detail.get("index") == last.get("index");
+        let kind = detail.get("type").and_then(Value::as_str);
+        let merge_field = match kind {
+            Some("reasoning.text") => Some("text"),
+            Some("reasoning.summary") => Some("summary"),
+            _ => None,
+        };
+        if let Some(field) = merge_field
+            && same_index
+            && last.get("type").and_then(Value::as_str) == kind
+        {
+            let addition = detail
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let merged = format!(
+                "{}{addition}",
+                last.get(field).and_then(Value::as_str).unwrap_or_default()
+            );
+            last.insert(field.to_owned(), Value::String(merged));
+            if field == "text"
+                && last
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                && let Some(signature) = detail
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+            {
+                last.insert("signature".to_owned(), Value::String(signature.to_owned()));
+            }
+            // pi's `fillMissingCommonReasoningDetailFields`.
+            for key in ["id", "index"] {
+                if last.get(key).is_none_or(Value::is_null)
+                    && let Some(value) = detail.get(key)
+                {
+                    last.insert(key.to_owned(), value.clone());
+                }
+            }
+            if last
+                .get("format")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && let Some(format) = detail.get("format")
+            {
+                last.insert("format".to_owned(), format.clone());
+            }
+            return;
+        }
+    }
+    details.push(detail);
 }
 
 fn openai_user_content(content: &llm::UserContent, supports_images: bool) -> Value {
@@ -2913,7 +3379,7 @@ fn build_google_generate_content_request(
     context: &llm::Context,
     options: &agent::RequestOptions,
 ) -> Value {
-    build_google_request(model, context, options, GoogleApiVariant::Generative)
+    build_google_request(model, context, options)
 }
 
 fn build_google_vertex_request(
@@ -2921,20 +3387,13 @@ fn build_google_vertex_request(
     context: &llm::Context,
     options: &agent::RequestOptions,
 ) -> Value {
-    build_google_request(model, context, options, GoogleApiVariant::Vertex)
-}
-
-#[derive(Clone, Copy)]
-enum GoogleApiVariant {
-    Generative,
-    Vertex,
+    build_google_request(model, context, options)
 }
 
 fn build_google_request(
     model: &llm::Model,
     context: &llm::Context,
     options: &agent::RequestOptions,
-    variant: GoogleApiVariant,
 ) -> Value {
     let mut body = Map::new();
     body.insert(
@@ -2971,7 +3430,6 @@ fn build_google_request(
         model,
         &options.thinking_level,
         options.thinking_budgets.as_ref(),
-        variant,
     ) {
         generation_config.insert("thinkingConfig".to_owned(), thinking_config);
     }
@@ -2996,7 +3454,10 @@ fn google_function_tools(tools: &[llm::Tool]) -> Vec<Value> {
                 ),
             ]);
             if !tool.parameters.is_null() {
-                declaration.insert("parametersJsonSchema".to_owned(), tool.parameters.clone());
+                declaration.insert(
+                    "parametersJsonSchema".to_owned(),
+                    rewrite_const_as_enum(&tool.parameters, false),
+                );
             }
             Value::Object(declaration)
         })
@@ -3004,8 +3465,82 @@ fn google_function_tools(tools: &[llm::Tool]) -> Vec<Value> {
     vec![json!({"functionDeclarations": declarations})]
 }
 
+/// Schema keywords whose values map names to subschemas, so their keys are
+/// names, not keywords (pi's `JSON_SCHEMA_NAME_MAPS`).
+const JSON_SCHEMA_NAME_MAPS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+];
+
+/// Keywords holding a subschema or an array of them, never literal data
+/// (pi's `JSON_SCHEMA_SUBSCHEMAS`).
+const JSON_SCHEMA_SUBSCHEMAS: &[&str] = &[
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "unevaluatedItems",
+    "contains",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+/// pi's `rewriteConstAsEnum` (google-shared.ts): Gemini ignores `const` in
+/// `parametersJsonSchema` but honours `enum`, so a string or number `const`
+/// becomes a one-value `enum`. Only subschemas are walked, so literal data
+/// (defaults, examples, enum values) and a property named `const` are left
+/// alone.
+fn rewrite_const_as_enum(schema: &Value, is_name_map: bool) -> Value {
+    match schema {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| rewrite_const_as_enum(item, false))
+                .collect(),
+        ),
+        Value::Object(object) => {
+            let mut result = object
+                .iter()
+                .map(|(key, value)| {
+                    let value = if is_name_map || JSON_SCHEMA_SUBSCHEMAS.contains(&key.as_str()) {
+                        rewrite_const_as_enum(value, false)
+                    } else if JSON_SCHEMA_NAME_MAPS.contains(&key.as_str()) {
+                        rewrite_const_as_enum(value, true)
+                    } else {
+                        value.clone()
+                    };
+                    (key.clone(), value)
+                })
+                .collect::<Map<String, Value>>();
+            if !is_name_map
+                && !result.contains_key("enum")
+                && result
+                    .get("const")
+                    .is_some_and(|value| value.is_string() || value.is_number())
+                && let Some(value) = result.remove("const")
+            {
+                result.insert("enum".to_owned(), Value::Array(vec![value]));
+            }
+            Value::Object(result)
+        }
+        other => other.clone(),
+    }
+}
+
 fn google_uses_validated_tool_mode(model: &llm::Model, tools: &[llm::Tool]) -> bool {
-    let supports_strict = google_supports_strict_tool_sampling(&model.id);
+    let supports_strict = google_supports_strict_tool_sampling(model);
     for tool in tools {
         // The source client treats an unsupported `strict: "require"` hint
         // as a best-effort request for Google models that lack VALIDATED mode.
@@ -3097,20 +3632,21 @@ pub(crate) fn transform_messages(
                     .into_iter()
                     .filter_map(|block| match block {
                         llm::ContentBlock::Thinking(thinking) => {
-                            if thinking.redacted {
-                                return same_model.then_some(llm::ContentBlock::Thinking(thinking));
-                            }
-                            if same_model && !thinking.thinking_signature.is_empty() {
-                                return Some(llm::ContentBlock::Thinking(thinking));
-                            }
-                            if thinking.thinking.trim().is_empty() {
+                            // Thinking from another model is dropped (pi
+                            // #10995): its signatures and encrypted reasoning
+                            // are only valid for the model that produced
+                            // them, and readable thinking sent as text made
+                            // the new model treat it as part of its reply.
+                            if !same_model {
                                 return None;
                             }
-                            if same_model {
-                                Some(llm::ContentBlock::Thinking(thinking))
-                            } else {
-                                Some(llm::ContentBlock::text(thinking.thinking))
+                            // Redacted and signed blocks are kept even when
+                            // empty: they are needed for replay.
+                            if thinking.redacted || !thinking.thinking_signature.is_empty() {
+                                return Some(llm::ContentBlock::Thinking(thinking));
                             }
+                            (!thinking.thinking.trim().is_empty())
+                                .then_some(llm::ContentBlock::Thinking(thinking))
                         }
                         llm::ContentBlock::Text(text) => Some(if same_model {
                             llm::ContentBlock::Text(text)
@@ -3454,10 +3990,13 @@ fn google_append_tool_result(
         }
     }
     let text = text.join("\n");
-    let response_value = if text.is_empty() && !images.is_empty() {
+    // Whitespace-only output counts as none (pi #8720).
+    let response_value = if !text.trim().is_empty() {
+        text
+    } else if !images.is_empty() {
         "(see attached image)".to_owned()
     } else {
-        text
+        String::new()
     };
     let mut response = Map::new();
     response.insert(
@@ -3527,12 +4066,19 @@ fn google_replay_signature(same_model: bool, signature: &str) -> Option<String> 
     (same_model && google_valid_thought_signature(signature)).then(|| signature.to_owned())
 }
 
+/// pi's `isValidThoughtSignature`: base64 in either alphabet, because the
+/// proto3 JSON mapping accepts URL-safe base64 and some Gemini-compatible
+/// hosts return it; dropping such a signature made Gemini 3+ answer every
+/// follow-up to a tool call with 400 INVALID_ARGUMENT (pi #12637).
 fn google_valid_thought_signature(signature: &str) -> bool {
+    let body = signature.trim_end_matches('=');
     !signature.is_empty()
         && signature.len().is_multiple_of(4)
-        && base64::engine::general_purpose::STANDARD
-            .decode(signature)
-            .is_ok()
+        && signature.len() - body.len() <= 2
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'_' | b'-'))
 }
 
 fn google_replay_tool_call_id(requires_tool_call_id: bool, id: &str) -> Option<String> {
@@ -3550,117 +4096,142 @@ fn google_supports_multimodal_function_response(model_id: &str) -> bool {
     google_gemini_major_version(&model_id.to_ascii_lowercase()).is_none_or(|version| version >= 3)
 }
 
-fn google_supports_strict_tool_sampling(model_id: &str) -> bool {
-    google_gemini_major_version(&model_id.to_ascii_lowercase()).is_some_and(|version| version >= 3)
+/// pi's strict-tool rule for Google (google-shared.ts `convertTools`):
+/// `compat.supportsStrictMode`, otherwise Gemini 3 and later.
+fn google_supports_strict_tool_sampling(model: &llm::Model) -> bool {
+    compat_bool(
+        model,
+        "supportsStrictMode",
+        google_gemini_major_version(&model.id).is_some_and(|version| version >= 3),
+    )
 }
 
+/// pi's `getGeminiMajorVersion`: unanchored `gemini(?:-live)?-(\d+)`, so a
+/// host's prefix (`vendor-gemini-4-argon`) still names Gemini 4 (pi #12321).
 fn google_gemini_major_version(model_id: &str) -> Option<u32> {
     let model_id = model_id.to_ascii_lowercase();
-    let version = model_id
-        .strip_prefix("gemini-live-")
-        .or_else(|| model_id.strip_prefix("gemini-"))?
-        .split('-')
-        .next()?
-        .split('.')
-        .next()?;
-    version.parse().ok()
+    model_id
+        .match_indices("gemini-")
+        .find_map(|(start, matched)| {
+            let rest = &model_id[start + matched.len()..];
+            let rest = rest.strip_prefix("live-").unwrap_or(rest);
+            let digits = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(rest, |end| &rest[..end]);
+            digits.parse().ok()
+        })
 }
 
+/// pi's Google thinking config (google-generative-ai.ts / google-vertex.ts
+/// `streamSimple` and google-shared.ts), the same for both APIs.
 fn google_thinking_config(
     model: &llm::Model,
     requested: &str,
     custom_budgets: Option<&llm::ThinkingBudgets>,
-    variant: GoogleApiVariant,
 ) -> Option<Value> {
     if !model.reasoning {
         return None;
     }
     let level = stream::clamp_thinking_level(model, requested);
     if level == llm::THINKING_OFF {
-        return Some(Value::Object(google_disabled_thinking_config(
-            &model.id, variant,
-        )));
+        return Some(Value::Object(google_disabled_thinking_config(model)));
     }
-    let level = stream::clamp_reasoning_level(&level);
+    let level = google_resolved_thinking_level(model, &level);
     let mut config = Map::from_iter([("includeThoughts".to_owned(), Value::Bool(true))]);
-    if google_uses_thinking_level(&model.id, variant) {
+    if google_uses_thinking_level(model) {
         config.insert(
             "thinkingLevel".to_owned(),
-            Value::String(google_thinking_level(&model.id, &level, variant).to_owned()),
+            Value::String(level.to_ascii_uppercase()),
         );
     } else {
         config.insert(
             "thinkingBudget".to_owned(),
-            Value::Number(google_thinking_budget(model, &level, custom_budgets, variant).into()),
+            Value::Number(google_thinking_budget(model, &level, custom_budgets).into()),
         );
     }
     Some(Value::Object(config))
 }
 
-fn google_uses_thinking_level(model_id: &str, variant: GoogleApiVariant) -> bool {
-    google_is_gemini_three_pro(model_id)
-        || google_is_gemini_three_flash(model_id)
-        || matches!(variant, GoogleApiVariant::Generative) && google_is_gemma_four(model_id)
+/// pi's `resolveGoogleThinkingLevel`: the model's mapping (lowercased) or the
+/// level itself, one of minimal/low/medium/high/xhigh. pi rejects anything
+/// else before the request; GoshCoder sends `high` instead.
+fn google_resolved_thinking_level(model: &llm::Model, level: &str) -> String {
+    let resolved = match level_mapping(model, level) {
+        LevelMapping::Value(mapped) => mapped.to_ascii_lowercase(),
+        LevelMapping::Undefined | LevelMapping::Null => level.to_owned(),
+    };
+    match resolved.as_str() {
+        llm::THINKING_MINIMAL
+        | llm::THINKING_LOW
+        | llm::THINKING_MEDIUM
+        | llm::THINKING_HIGH
+        | llm::THINKING_XHIGH => resolved,
+        _ => llm::THINKING_HIGH.to_owned(),
+    }
 }
 
-fn google_disabled_thinking_config(
-    model_id: &str,
-    variant: GoogleApiVariant,
-) -> Map<String, Value> {
-    if google_is_gemini_three_pro(model_id) {
-        return Map::from_iter([("thinkingLevel".to_owned(), Value::String("LOW".to_owned()))]);
-    }
-    if google_is_gemini_three_flash(model_id)
-        || matches!(variant, GoogleApiVariant::Generative) && google_is_gemma_four(model_id)
-    {
-        return Map::from_iter([(
-            "thinkingLevel".to_owned(),
-            Value::String("MINIMAL".to_owned()),
-        )]);
+/// pi's `usesGoogleThinkingLevel`: Gemini 3 Pro/Flash (with or without a
+/// minor version), Gemini 4 and later, the `*-latest` Flash aliases, and
+/// Gemma 4 take the discrete `thinkingLevel`; everything else a budget.
+fn google_uses_thinking_level(model: &llm::Model) -> bool {
+    let id = model.id.to_ascii_lowercase();
+    let gemini_three_pro_or_flash = id.match_indices("gemini-3").any(|(start, matched)| {
+        let mut rest = &id[start + matched.len()..];
+        if let Some(minor) = rest.strip_prefix('.') {
+            let digits = minor.len() - minor.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if digits > 0 {
+                rest = &minor[digits..];
+            }
+        }
+        rest.starts_with("-pro") || rest.starts_with("-flash")
+    });
+    gemini_three_pro_or_flash
+        || google_gemini_major_version(&id).is_some_and(|version| version >= 4)
+        || id == "gemini-flash-latest"
+        || id == "gemini-flash-lite-latest"
+        || id.contains("gemma-4")
+        || id.contains("gemma4")
+}
+
+/// pi's `getDisabledGoogleThinkingConfig`: a thinking-level model gets the
+/// lowest level it supports, every other model a zero budget.
+fn google_disabled_thinking_config(model: &llm::Model) -> Map<String, Value> {
+    if google_uses_thinking_level(model) {
+        let fallback = stream::clamp_thinking_level(model, llm::THINKING_OFF);
+        if fallback != llm::THINKING_OFF {
+            let level = google_resolved_thinking_level(model, &fallback);
+            return Map::from_iter([(
+                "thinkingLevel".to_owned(),
+                Value::String(level.to_ascii_uppercase()),
+            )]);
+        }
     }
     Map::from_iter([("thinkingBudget".to_owned(), Value::Number(0.into()))])
 }
 
-fn google_thinking_level<'a>(model_id: &str, level: &'a str, variant: GoogleApiVariant) -> &'a str {
-    if google_is_gemini_three_pro(model_id) {
-        return match level {
-            llm::THINKING_MINIMAL | llm::THINKING_LOW => "LOW",
-            _ => "HIGH",
-        };
-    }
-    if matches!(variant, GoogleApiVariant::Generative) && google_is_gemma_four(model_id) {
-        return match level {
-            llm::THINKING_MINIMAL | llm::THINKING_LOW => "MINIMAL",
-            _ => "HIGH",
-        };
-    }
-    match level {
-        llm::THINKING_MINIMAL => "MINIMAL",
-        llm::THINKING_LOW => "LOW",
-        llm::THINKING_MEDIUM => "MEDIUM",
-        _ => "HIGH",
-    }
-}
-
+/// pi's `getGoogleBudget`: custom budgets first, then the per-model table
+/// both Google APIs share, else -1 (dynamic). Budgets stop at high, so
+/// xhigh uses the high budget.
 fn google_thinking_budget(
     model: &llm::Model,
     level: &str,
     custom_budgets: Option<&llm::ThinkingBudgets>,
-    variant: GoogleApiVariant,
 ) -> i64 {
+    let level = if level == llm::THINKING_XHIGH {
+        llm::THINKING_HIGH
+    } else {
+        level
+    };
     if let Some(budget) =
         custom_budgets.and_then(|budgets| google_custom_thinking_budget(budgets, level))
     {
         return i64::from(budget);
     }
-    let id = model.id.to_ascii_lowercase();
+    let id = model.id.as_str();
     match () {
         _ if id.contains("2.5-pro") => google_budget_for_level(level, 128, 2_048, 8_192, 32_768),
-        _ if matches!(variant, GoogleApiVariant::Generative) && id.contains("2.5-flash-lite") => {
-            google_budget_for_level(level, 512, 2_048, 8_192, 24_576)
-        }
         _ if id.contains("2.5-flash-lite") => {
-            google_budget_for_level(level, 128, 2_048, 8_192, 24_576)
+            google_budget_for_level(level, 512, 2_048, 8_192, 24_576)
         }
         _ if id.contains("2.5-flash") => google_budget_for_level(level, 128, 2_048, 8_192, 24_576),
         _ => -1,
@@ -3668,13 +4239,12 @@ fn google_thinking_budget(
 }
 
 fn google_custom_thinking_budget(budgets: &llm::ThinkingBudgets, level: &str) -> Option<u32> {
-    let budget = match level {
+    match level {
         llm::THINKING_MINIMAL => budgets.minimal,
         llm::THINKING_LOW => budgets.low,
         llm::THINKING_MEDIUM => budgets.medium,
         _ => budgets.high,
-    };
-    budget.filter(|budget| *budget != 0)
+    }
 }
 
 fn google_budget_for_level(level: &str, minimal: i64, low: i64, medium: i64, high: i64) -> i64 {
@@ -3684,33 +4254,6 @@ fn google_budget_for_level(level: &str, minimal: i64, low: i64, medium: i64, hig
         llm::THINKING_MEDIUM => medium,
         _ => high,
     }
-}
-
-fn google_is_gemini_three_pro(model_id: &str) -> bool {
-    let model_id = model_id.to_ascii_lowercase();
-    let Some(version) = model_id.strip_prefix("gemini-") else {
-        return false;
-    };
-    version.strip_prefix('3').is_some_and(|rest| {
-        rest.starts_with("-pro") || rest.starts_with(".") && rest.contains("-pro")
-    })
-}
-
-fn google_is_gemini_three_flash(model_id: &str) -> bool {
-    let model_id = model_id.to_ascii_lowercase();
-    model_id.strip_prefix("gemini-").is_some_and(|version| {
-        version.strip_prefix('3').is_some_and(|rest| {
-            rest.starts_with("-flash") || rest.starts_with(".") && rest.contains("-flash")
-        })
-    }) || matches!(
-        model_id.as_str(),
-        "gemini-flash-latest" | "gemini-flash-lite-latest"
-    )
-}
-
-fn google_is_gemma_four(model_id: &str) -> bool {
-    let model_id = model_id.to_ascii_lowercase();
-    model_id.contains("gemma-4") || model_id.contains("gemma4")
 }
 
 fn build_openai_responses_request(
@@ -3726,12 +4269,15 @@ fn build_openai_responses_request(
     );
     body.insert("stream".to_owned(), Value::Bool(true));
     body.insert("store".to_owned(), Value::Bool(false));
-    if let Some(max_tokens) = requested_max_tokens(model, context) {
+    if compat_bool(model, "supportsMaxOutputTokens", true)
+        && let Some(max_tokens) = requested_max_tokens(model, context)
+    {
         body.insert(
             "max_output_tokens".to_owned(),
             Value::Number(max_tokens.max(16).into()),
         );
     }
+    apply_responses_prompt_cache(&mut body, model, options);
     if let Some(effort) = mapped_thinking_level(model, &options.thinking_level) {
         body.insert(
             "reasoning".to_owned(),
@@ -3754,12 +4300,6 @@ fn build_openai_responses_request(
             Value::Array(vec![Value::String(
                 "reasoning.encrypted_content".to_owned(),
             )]),
-        );
-    }
-    if !options.session_id.is_empty() {
-        body.insert(
-            "prompt_cache_key".to_owned(),
-            Value::String(clamp_prompt_cache_key(&options.session_id)),
         );
     }
     if !context.tools.is_empty() {
@@ -3836,7 +4376,11 @@ fn build_azure_openai_responses_request(
             Value::Number(max_tokens.max(16).into()),
         );
     }
-    if !options.session_id.is_empty() {
+    // pi's azure-openai-responses.ts sends the key whatever the retention,
+    // unless the model disables it.
+    if !options.session_id.is_empty()
+        && compat_string(model, "promptCacheKeyMode").as_deref() != Some("disabled")
+    {
         body.insert(
             "prompt_cache_key".to_owned(),
             Value::String(clamp_prompt_cache_key(&options.session_id)),
@@ -3862,6 +4406,47 @@ fn build_azure_openai_responses_request(
     }
     merge_sampling_params(&mut body, model);
     Ok(Value::Object(body))
+}
+
+/// pi's prompt-cache fields for the OpenAI Responses API
+/// (openai-responses.ts `buildParams`, `getPromptCacheRetention`,
+/// `getPromptCacheOptions`). Models that take `prompt_cache_options`
+/// (`supportsExplicitPromptCacheMode`, GPT-5.6 and later) never get
+/// `prompt_cache_retention`: long retention is a 30-minute TTL there, and a
+/// request without caching asks for explicit mode.
+fn apply_responses_prompt_cache(
+    body: &mut Map<String, Value>,
+    model: &llm::Model,
+    options: &agent::RequestOptions,
+) {
+    let retention = request_cache_retention(options);
+    let explicit = compat_bool(model, "supportsExplicitPromptCacheMode", false);
+    let long = retention == agent::CacheRetention::Long
+        && compat_bool(model, "supportsLongCacheRetention", true);
+    if compat_string(model, "promptCacheKeyMode").as_deref() != Some("disabled")
+        && let Some(session_id) = cache_session_id(options)
+    {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(clamp_prompt_cache_key(session_id)),
+        );
+    }
+    if long && !explicit {
+        body.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String("24h".to_owned()),
+        );
+    }
+    if explicit {
+        if retention == agent::CacheRetention::None {
+            body.insert(
+                "prompt_cache_options".to_owned(),
+                json!({"mode": "explicit"}),
+            );
+        } else if long {
+            body.insert("prompt_cache_options".to_owned(), json!({"ttl": "30m"}));
+        }
+    }
 }
 
 fn azure_reasoning_effort(model: &llm::Model, requested: &str) -> Option<String> {
@@ -3906,21 +4491,18 @@ fn build_openai_codex_responses_request(
     };
     let (immediate_tools, deferred_tools) =
         split_responses_deferred_tools(context, deferred_tools_mode.is_some());
-    let instructions = if context.system_prompt.is_empty() {
-        "You are a helpful assistant.".to_owned()
-    } else {
-        context.system_prompt.clone()
-    };
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(model.id.clone()));
-    body.insert("instructions".to_owned(), Value::String(instructions));
+    // The system prompt is the leading developer item, never top-level
+    // `instructions`: GPT-6.2 places instructions after the input, so every
+    // turn missed the prompt cache for it (pi #12273).
     body.insert(
         "input".to_owned(),
         Value::Array(responses_input(
             model,
             context,
             ResponsesInputOptions {
-                include_system_prompt: false,
+                include_system_prompt: true,
                 supports_developer_role: compat_bool(model, "supportsDeveloperRole", true),
                 allowed_tool_call_providers: CODEX_TOOL_CALL_PROVIDERS,
                 grammar_tool_input_properties,
@@ -3941,10 +4523,20 @@ fn build_openai_codex_responses_request(
     );
     body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
     body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
-    if !options.session_id.is_empty() {
+    if let Some(session_id) = cache_session_id(options) {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(clamp_prompt_cache_key(&options.session_id)),
+            Value::String(clamp_prompt_cache_key(session_id)),
+        );
+    }
+    // pi sends `maxTokens` as `max_output_tokens`, at least 16, unless the
+    // model opts out (openai-codex-responses.ts `buildRequestBody`).
+    if compat_bool(model, "supportsMaxOutputTokens", true)
+        && let Some(max_tokens) = requested_max_tokens(model, context)
+    {
+        body.insert(
+            "max_output_tokens".to_owned(),
+            Value::Number(max_tokens.max(16).into()),
         );
     }
     if !immediate_tools.is_empty() {
@@ -4565,8 +5157,10 @@ fn responses_tool_result_output(model: &llm::Model, blocks: &[llm::ContentBlock]
             _ => None,
         })
         .collect::<Vec<_>>();
+    // Whitespace-only output counts as none (pi #8720).
+    let has_text = !text.trim().is_empty();
     if images.is_empty() || !model.supports_images() {
-        return if text.is_empty() {
+        return if !has_text {
             if images.is_empty() {
                 Value::String("(no tool output)".to_owned())
             } else {
@@ -4577,7 +5171,7 @@ fn responses_tool_result_output(model: &llm::Model, blocks: &[llm::ContentBlock]
         };
     }
     let mut output = Vec::new();
-    if !text.is_empty() {
+    if has_text {
         output.push(json!({"type": "input_text", "text": text}));
     }
     output.extend(images.into_iter().map(|image| {
@@ -4590,7 +5184,7 @@ fn responses_tool_result_output(model: &llm::Model, blocks: &[llm::ContentBlock]
     Value::Array(output)
 }
 
-const CLAUDE_CODE_VERSION: &str = "2.1.251";
+const CLAUDE_CODE_VERSION: &str = "2.1.322";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// Claude Code 2.x tool names; an OAuth session mirrors their casing.
 const CLAUDE_CODE_TOOLS: &[&str] = &[
@@ -4615,6 +5209,14 @@ const CLAUDE_CODE_TOOLS: &[&str] = &[
 const ANTHROPIC_OAUTH_BETAS: &[&str] = &["claude-code-20250219", "oauth-2025-04-20"];
 const ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const ANTHROPIC_INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+/// Per-message effort (`output_config` on system messages) and thinking-block
+/// binding, both sent for models with `compat.supportsMidConvoEffort`.
+const ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str =
+    "mid-conversation-output-config-2026-07-01";
+const ANTHROPIC_THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+/// pi's placeholder for an error tool result's images, which follow the
+/// turn's tool results because Anthropic rejects images in error results.
+const ERROR_TOOL_IMAGE_PLACEHOLDER: &str = "(image attached after the tool results)";
 
 /// Anthropic request shape derived from the credential and turn options.
 struct AnthropicRequestShape {
@@ -4625,6 +5227,15 @@ struct AnthropicRequestShape {
     allow_empty_signature: bool,
     /// The clamped thinking level when thinking is on for this request.
     thinking_level: Option<String>,
+    /// Thinking is turned off (`thinking: {type: "disabled"}`).
+    thinking_disabled: bool,
+    /// pi's `effortMessages`: the model takes its effort per message
+    /// (`compat.supportsMidConvoEffort`) and thinking is on, so every earlier
+    /// reply is preceded by a system message naming the effort it was
+    /// produced at, and the request's own effort follows the transcript.
+    effort_messages: bool,
+    /// The effort this reply is produced at under `effort_messages`.
+    active_effort: String,
 }
 
 fn anthropic_request_shape(
@@ -4633,11 +5244,26 @@ fn anthropic_request_shape(
     options: &agent::RequestOptions,
 ) -> AnthropicRequestShape {
     let api_key = credentials.api_key_value().unwrap_or_default();
+    let thinking_level = anthropic_thinking_level(model, &options.thinking_level);
+    let thinking_disabled = model.reasoning
+        && thinking_level.is_none()
+        && !matches!(level_mapping(model, llm::THINKING_OFF), LevelMapping::Null);
+    // pi passes an effort only to adaptive-thinking models; the default is
+    // "high" (anthropic-messages.ts `buildParams`).
+    let active_effort = match &thinking_level {
+        Some(level) if compat_bool(model, "forceAdaptiveThinking", false) => {
+            anthropic_effort(model, level)
+        }
+        _ => "high".to_owned(),
+    };
     AnthropicRequestShape {
         oauth: api_key != catalog::AUTHENTICATED_SENTINEL && anthropic_is_oauth_token(api_key),
-        cache_control: anthropic_cache_control(model, options.cache_retention),
+        cache_control: anthropic_cache_control(model, request_cache_retention(options)),
         allow_empty_signature: compat_bool(model, "allowEmptySignature", false),
-        thinking_level: anthropic_thinking_level(model, &options.thinking_level),
+        thinking_level,
+        thinking_disabled,
+        effort_messages: compat_bool(model, "supportsMidConvoEffort", false) && !thinking_disabled,
+        active_effort,
     }
 }
 
@@ -4713,6 +5339,10 @@ fn anthropic_beta_features(
     {
         features.push(ANTHROPIC_INTERLEAVED_THINKING_BETA);
     }
+    if compat_bool(model, "supportsMidConvoEffort", false) {
+        features.push(ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA);
+        features.push(ANTHROPIC_THINKING_BINDING_CONTROLS_BETA);
+    }
     features
 }
 
@@ -4757,9 +5387,11 @@ fn build_anthropic_messages_request(
     }
 
     let thinking_enabled = shape.thinking_level.is_some();
-    // Temperature is incompatible with extended thinking.
+    // Temperature is incompatible with extended thinking, and per-message
+    // effort models reject it.
     if let Some(temperature) = options.temperature
         && !thinking_enabled
+        && !compat_bool(model, "supportsMidConvoEffort", false)
         && compat_bool(model, "supportsTemperature", true)
         && let Some(temperature) = serde_json::Number::from_f64(temperature)
     {
@@ -4768,35 +5400,53 @@ fn build_anthropic_messages_request(
     if !context.tools.is_empty() {
         body.insert(
             "tools".to_owned(),
-            Value::Array(anthropic_tools(&context.tools, model, shape)),
+            Value::Array(anthropic_tools(&context.tools, model, shape)?),
         );
     }
-    if model.reasoning {
-        if let Some(level) = &shape.thinking_level {
-            if compat_bool(model, "forceAdaptiveThinking", false) {
-                // Adaptive thinking: Claude decides when and how much to think.
-                body.insert(
-                    "thinking".to_owned(),
-                    json!({"type": "adaptive", "display": "summarized"}),
-                );
-                body.insert(
-                    "output_config".to_owned(),
-                    json!({"effort": anthropic_effort(model, level)}),
-                );
-            } else {
-                let budget = thinking_budget(level, options.thinking_budgets.as_ref())
-                    .min(max_tokens.saturating_sub(stream::MIN_ANSWER_TOKENS));
-                body.insert(
-                    "thinking".to_owned(),
-                    json!({
-                        "type": "enabled",
-                        "budget_tokens": if budget == 0 { 1_024 } else { budget },
-                        "display": "summarized",
-                    }),
-                );
-            }
-        } else if !matches!(level_mapping(model, llm::THINKING_OFF), LevelMapping::Null) {
-            body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+    if shape.thinking_disabled {
+        // No effort is sent, so the model default applies; Anthropic rejects
+        // `block_binding` with thinking disabled.
+        body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+    } else if shape.effort_messages {
+        // Signed thinking is bound to the conversation it was produced in;
+        // after a tool, system prompt or effort change Anthropic drops the
+        // stale blocks instead of answering every later request with 400
+        // "Invalid signature". The top-level effort is part of the cached
+        // prompt, so it stays fixed at "low", which no organization caps
+        // below; the effort markers set the real level.
+        body.insert(
+            "thinking".to_owned(),
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }),
+        );
+        body.insert("output_config".to_owned(), json!({"effort": "low"}));
+    } else if model.reasoning
+        && let Some(level) = &shape.thinking_level
+    {
+        if compat_bool(model, "forceAdaptiveThinking", false) {
+            // Adaptive thinking: Claude decides when and how much to think.
+            body.insert(
+                "thinking".to_owned(),
+                json!({"type": "adaptive", "display": "summarized"}),
+            );
+            body.insert(
+                "output_config".to_owned(),
+                json!({"effort": anthropic_effort(model, level)}),
+            );
+        } else {
+            let budget = thinking_budget(level, options.thinking_budgets.as_ref())
+                .min(max_tokens.saturating_sub(stream::MIN_ANSWER_TOKENS));
+            body.insert(
+                "thinking".to_owned(),
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": if budget == 0 { 1_024 } else { budget },
+                    "display": "summarized",
+                }),
+            );
         }
     }
     merge_sampling_params(&mut body, model);
@@ -4807,8 +5457,11 @@ fn anthropic_tools(
     tools: &[llm::Tool],
     model: &llm::Model,
     shape: &AnthropicRequestShape,
-) -> Vec<Value> {
+) -> Result<Vec<Value>> {
     let eager = compat_bool(model, "supportsEagerToolInputStreaming", true);
+    // pi's `supportsStrictTools` (default false; the catalog sets it on
+    // Anthropic's own models): JSON-schema constrained tools go strict.
+    let supports_strict_tools = compat_bool(model, "supportsStrictTools", false);
     let cache_control = compat_bool(model, "supportsCacheControlOnTools", true)
         .then(|| shape.cache_control.clone())
         .flatten();
@@ -4816,14 +5469,18 @@ fn anthropic_tools(
         .iter()
         .enumerate()
         .map(|(index, tool)| {
+            let strict = requested_json_schema_strict(tool, supports_strict_tools)? == Some(true);
             let mut item = json!({
                 "name": if shape.oauth { to_claude_code_name(&tool.name) } else { tool.name.clone() },
                 "description": tool.description,
-                "input_schema": schema_or_empty(&tool.parameters),
+                "input_schema": anthropic_input_schema(&tool.parameters, strict),
             });
             let object = item.as_object_mut().expect("JSON object");
             if eager {
                 object.insert("eager_input_streaming".to_owned(), Value::Bool(true));
+            }
+            if strict {
+                object.insert("strict".to_owned(), Value::Bool(true));
             }
             // The cache breakpoint on the last tool covers the whole set.
             if let Some(cache_control) = &cache_control
@@ -4831,9 +5488,40 @@ fn anthropic_tools(
             {
                 object.insert("cache_control".to_owned(), cache_control.clone());
             }
-            item
+            Ok(item)
         })
         .collect()
+}
+
+/// pi's Anthropic `input_schema` (anthropic-messages.ts `convertTools`): an
+/// object schema of `properties` and `required`, keeping the declared
+/// `$schema` dialect, the shared `$defs`/`definitions` that property `$ref`s
+/// point at, and `additionalProperties`. Other root keywords are dropped:
+/// Anthropic rejects a root `anyOf`/`oneOf`/`allOf` with a 400. A strict tool
+/// keeps its whole schema under the same root fields.
+fn anthropic_input_schema(parameters: &Value, strict: bool) -> Value {
+    let schema = parameters.as_object();
+    let field = |name: &str| schema.and_then(|schema| schema.get(name));
+    let mut root = if strict {
+        schema.cloned().unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    root.insert("type".to_owned(), Value::String("object".to_owned()));
+    root.insert(
+        "properties".to_owned(),
+        field("properties").cloned().unwrap_or_else(|| json!({})),
+    );
+    root.insert(
+        "required".to_owned(),
+        field("required").cloned().unwrap_or_else(|| json!([])),
+    );
+    for name in ["additionalProperties", "$schema", "$defs", "definitions"] {
+        if let Some(value) = field(name) {
+            root.insert(name.to_owned(), value.clone());
+        }
+    }
+    Value::Object(root)
 }
 
 /// pi's `thinkingBudgetForLevel`: the caller's budgets override the defaults.
@@ -4856,6 +5544,9 @@ fn anthropic_messages(
     let mut normalize = |id: &str, _: &llm::AssistantMessage| sanitize_tool_call_id(id);
     let transformed = transform_messages(&context.messages, model, Some(&mut normalize));
     let mut messages = Vec::new();
+    // Position in `messages` and effort of each earlier reply that recorded
+    // the level it was produced at (pi's `assistantLevels`).
+    let mut assistant_levels = BTreeMap::<usize, String>::new();
     let mut index = 0;
     while index < transformed.len() {
         match &transformed[index] {
@@ -4921,24 +5612,53 @@ fn anthropic_messages(
                     }
                 }
                 if !blocks.is_empty() {
+                    if shape.effort_messages
+                        && assistant.api == model.api
+                        && assistant.provider == model.provider
+                        && let Some(level) = assistant
+                            .provider_thinking_level
+                            .as_deref()
+                            .filter(|level| is_anthropic_effort(level))
+                    {
+                        assistant_levels.insert(messages.len(), level.to_owned());
+                    }
                     messages.push(json!({"role": "assistant", "content": blocks}));
                 }
                 index += 1;
             }
             llm::Message::ToolResult(_) => {
                 let mut blocks = Vec::new();
+                // Anthropic rejects error tool results that hold anything
+                // but text, so their images follow all of the turn's tool
+                // results, which must come first (pi #10794).
+                let mut error_images = Vec::new();
                 while let Some(llm::Message::ToolResult(result)) = transformed.get(index) {
+                    let split = split_error_tool_result_images(result, model.supports_images());
+                    let content = split
+                        .as_ref()
+                        .map_or(result.content.as_slice(), |split| split.content.as_slice());
                     blocks.push(json!({
                         "type": "tool_result",
                         "tool_use_id": result.tool_call_id,
-                        "content": anthropic_tool_result_content(
-                            &result.content,
-                            model.supports_images(),
-                        ),
+                        "content": anthropic_tool_result_content(content, model.supports_images()),
                         "is_error": result.is_error,
                     }));
+                    if let Some(split) = split {
+                        error_images.push(json!({"type": "text", "text": split.caption}));
+                        error_images.extend(split.images.iter().map(|image| {
+                            json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": image.mime_type,
+                                    "data": image.data,
+                                }
+                            })
+                        }));
+                    }
                     index += 1;
                 }
+                blocks.extend(error_images);
                 messages.push(json!({"role": "user", "content": blocks}));
             }
         }
@@ -4972,7 +5692,82 @@ fn anthropic_messages(
             _ => {}
         }
     }
-    messages
+    if !shape.effort_messages {
+        return messages;
+    }
+    // pi's `insertThinkingLevelMessages`: each earlier reply is preceded by
+    // the effort it was produced at, and the current effort follows the
+    // transcript, so a level change never rewrites the cached prefix.
+    let effort_marker = |effort: &str| json!({"role": "system", "content": [], "output_config": {"effort": effort}});
+    let mut marked = Vec::with_capacity(messages.len() + assistant_levels.len() + 1);
+    for (position, message) in messages.into_iter().enumerate() {
+        if let Some(level) = assistant_levels.get(&position) {
+            marked.push(effort_marker(level));
+        }
+        marked.push(message);
+    }
+    marked.push(effort_marker(&shape.active_effort));
+    marked
+}
+
+fn is_anthropic_effort(level: &str) -> bool {
+    matches!(level, "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+/// An error tool result split into a text-only result and the images that
+/// follow the turn's tool results (pi's `splitErrorToolResultImages`, used
+/// for Anthropic and for Claude on Bedrock).
+pub(crate) struct SplitErrorToolResult {
+    /// The result content with each run of images replaced by a note.
+    pub(crate) content: Vec<llm::ContentBlock>,
+    /// Names the tool call; sent before `images`.
+    pub(crate) caption: String,
+    pub(crate) images: Vec<llm::ImageContent>,
+}
+
+pub(crate) fn split_error_tool_result_images(
+    result: &llm::ToolResultMessage,
+    supports_images: bool,
+) -> Option<SplitErrorToolResult> {
+    if !result.is_error || !supports_images {
+        return None;
+    }
+    let images = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            llm::ContentBlock::Image(image) => Some(image.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if images.is_empty() {
+        return None;
+    }
+    let mut content = Vec::new();
+    let mut previous_was_placeholder = false;
+    for block in &result.content {
+        match block {
+            llm::ContentBlock::Image(_) => {
+                if !previous_was_placeholder {
+                    content.push(llm::ContentBlock::text(ERROR_TOOL_IMAGE_PLACEHOLDER));
+                }
+                previous_was_placeholder = true;
+            }
+            llm::ContentBlock::Text(text) => {
+                previous_was_placeholder = text.text == ERROR_TOOL_IMAGE_PLACEHOLDER;
+                content.push(block.clone());
+            }
+            _ => {}
+        }
+    }
+    Some(SplitErrorToolResult {
+        content,
+        caption: format!(
+            "Images from the error result of tool call {} ({}):",
+            result.tool_call_id, result.tool_name
+        ),
+        images,
+    })
 }
 
 fn anthropic_user_content(content: &llm::UserContent, supports_images: bool) -> Option<Value> {
@@ -5724,6 +6519,12 @@ fn consume_openai_completions(
     let mut thinking_index = None;
     let mut tool_calls = BTreeMap::<usize, OpenAiToolState>::new();
     let mut saw_finish_reason = false;
+    // The thinking block that carries the message's replay data, and
+    // OpenRouter's `reasoning_details` collected for it.
+    let mut details_index = None;
+    let mut reasoning_details = Vec::<Map<String, Value>>::new();
+    let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
+    let mut native_finish_reason = None::<String>;
 
     while let Some(event) = reader.next_event()? {
         ensure_not_cancelled(cancellation)?;
@@ -5773,12 +6574,29 @@ fn consume_openai_completions(
         if let Some(usage) = choice.get("usage") {
             apply_openai_usage(&mut emitter.message_mut().usage, usage);
         }
+        // OpenRouter's `native_finish_reason`, the upstream provider's own
+        // reason; kept across chunks (utils/openrouter-finish-reason.ts).
+        if is_openrouter
+            && let Some(native) =
+                value_string(choice, "native_finish_reason").filter(|native| !native.is_empty())
+        {
+            native_finish_reason = Some(native.to_owned());
+        }
         if let Some(reason) =
             value_string(choice, "finish_reason").filter(|reason| !reason.is_empty())
         {
             saw_finish_reason = true;
             emitter.message_mut().raw_stop_reason = reason.to_owned();
-            let (stop_reason, error_message) = map_openai_stop_reason(reason);
+            let (stop_reason, mut error_message) = map_openai_stop_reason(reason);
+            if let Some(native) = native_finish_reason.as_deref()
+                && native != reason
+            {
+                emitter.message_mut().raw_stop_reason = format!("{reason}.{native}");
+                // Appended, not replaced: retry matching relies on the prefix.
+                if !error_message.is_empty() {
+                    error_message.push_str(&format!(" (native_finish_reason: {native})"));
+                }
+            }
             emitter.message_mut().stop_reason = stop_reason;
             if !error_message.is_empty() {
                 emitter.message_mut().error_message = error_message;
@@ -5788,26 +6606,8 @@ fn consume_openai_completions(
         let Some(delta) = value_object(choice, "delta") else {
             continue;
         };
-        if let Some(text) = delta
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            // pi ends the open block whenever another kind of delta starts,
-            // so reasoning that precedes the answer is closed before it.
-            if let Some(index) = thinking_index.take() {
-                emitter.end_thinking(index)?;
-            }
-            let index = match text_index {
-                Some(index) => index,
-                None => {
-                    let index = emitter.start_text("")?;
-                    text_index = Some(index);
-                    index
-                }
-            };
-            emitter.append_text(index, text)?;
-        }
+        // Reasoning before content: proxies such as LiteLLM put both in one
+        // delta, and the thinking block must precede the text (pi #10926).
         let reasoning = ["reasoning_content", "reasoning", "reasoning_text"]
             .iter()
             .find_map(|field| {
@@ -5829,7 +6629,51 @@ fn consume_openai_completions(
                     index
                 }
             };
+            if details_index.is_none() {
+                details_index = Some(index);
+            }
             emitter.append_thinking(index, delta)?;
+        }
+        // OpenRouter's `reasoning_details` are replay metadata, not visible
+        // text: kept aside and stored on the thinking block at the end.
+        if let Some(entries) = delta.get("reasoning_details").and_then(Value::as_array) {
+            for detail in entries.iter().filter_map(parse_reasoning_detail) {
+                if details_index.is_none() {
+                    let index = match thinking_index {
+                        Some(index) => index,
+                        None => {
+                            if let Some(index) = text_index.take() {
+                                emitter.end_text(index)?;
+                            }
+                            let index = emitter.start_thinking("", "", false)?;
+                            thinking_index = Some(index);
+                            index
+                        }
+                    };
+                    details_index = Some(index);
+                }
+                append_reasoning_detail(&mut reasoning_details, detail);
+            }
+        }
+        if let Some(text) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            // pi ends the open block whenever another kind of delta starts,
+            // so reasoning that precedes the answer is closed before it.
+            if let Some(index) = thinking_index.take() {
+                emitter.end_thinking(index)?;
+            }
+            let index = match text_index {
+                Some(index) => index,
+                None => {
+                    let index = emitter.start_text("")?;
+                    text_index = Some(index);
+                    index
+                }
+            };
+            emitter.append_text(index, text)?;
         }
         let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
             continue;
@@ -5899,12 +6743,33 @@ fn consume_openai_completions(
     if let Some(index) = text_index {
         emitter.end_text(index)?;
     }
+    if let Some(index) = details_index
+        && !reasoning_details.is_empty()
+    {
+        emitter.set_thinking_signature(index, serde_json::to_string(&reasoning_details)?)?;
+    }
     if let Some(index) = thinking_index {
         emitter.end_thinking(index)?;
     }
     for state in tool_calls.values_mut() {
         emitter.set_tool_arguments(state.content_index, state.arguments.finish_tool_arguments())?;
         emitter.end_tool(state.content_index)?;
+    }
+    // pi's `flagOpenRouterEmptyStop`: Gemini's transient MALFORMED_RESPONSE
+    // arrives through OpenRouter as a `stop` with no visible output.
+    if let Some(native) = native_finish_reason.as_deref()
+        && emitter.message().stop_reason == stream::STOP_STOP
+        && native.eq_ignore_ascii_case("malformed_response")
+        && !emitter.message().content.iter().any(|block| match block {
+            llm::ContentBlock::ToolCall(_) => true,
+            llm::ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            _ => false,
+        })
+    {
+        let message = emitter.message_mut();
+        message.stop_reason = stream::STOP_ERROR.to_owned();
+        message.error_message =
+            format!("OpenRouter returned an empty response (native_finish_reason: {native})");
     }
     if !saw_finish_reason && !compat.supports_finish_reason {
         emitter.message_mut().stop_reason = if tool_calls.is_empty() {
@@ -5928,7 +6793,7 @@ fn consume_openai_completions(
 
 fn consume_google_generate_content(
     body: impl Read,
-    _model: &llm::Model,
+    model: &llm::Model,
     cancellation: &agent::CancellationToken,
     emitter: &mut MessageEmitter,
 ) -> Result<()> {
@@ -5937,6 +6802,13 @@ fn consume_google_generate_content(
     let mut thinking_index = None;
     let mut used_tool_call_ids = BTreeSet::new();
     let mut saw_finish_reason = false;
+    let mut received_chunks = 0_u64;
+    let mut prompt_block_error = None::<String>;
+    let provider_name = if model.api == API_GOOGLE_VERTEX {
+        "Google Vertex"
+    } else {
+        "Google"
+    };
 
     while let Some(event) = reader.next_event()? {
         ensure_not_cancelled(cancellation)?;
@@ -5948,6 +6820,15 @@ fn consume_google_generate_content(
             continue;
         }
         let chunk = serde_json::from_str::<Value>(data)?;
+        received_chunks += 1;
+        // A blocked prompt comes back as `promptFeedback` instead of
+        // candidates; it is a policy decision, not a transient failure.
+        if prompt_block_error.is_none()
+            && let Some(feedback) = chunk.get("promptFeedback")
+            && value_string(feedback, "blockReason").is_some_and(|reason| !reason.is_empty())
+        {
+            prompt_block_error = Some(google_prompt_block_error(provider_name, feedback));
+        }
         // Google sends a failure mid-stream as `{"error":{code,message,status}}`.
         // Read past, it surfaced only as "ended without finishReason", which
         // lost the reason and retried even a request that can never succeed.
@@ -5991,10 +6872,12 @@ fn consume_google_generate_content(
             emitter.message_mut().raw_stop_reason = reason.to_owned();
             let (stop_reason, error_message) = map_google_stop_reason(reason);
             emitter.message_mut().stop_reason = stop_reason;
+            // pi's wording, which the retry classifier keys on for
+            // `MALFORMED_RESPONSE` (pi #12622).
             emitter.message_mut().error_message = if error_message.is_empty() {
                 String::new()
             } else {
-                format!("provider stopped with: {reason}")
+                format!("Provider stopped with: {reason}")
             };
         }
         let Some(parts) = candidate
@@ -6053,9 +6936,14 @@ fn consume_google_generate_content(
 
     google_finish_stream_block(emitter, &mut text_index, &mut thinking_index)?;
     if !saw_finish_reason {
-        return Err(ProviderAdapterError::Protocol(
-            "Google stream ended without finishReason".to_owned(),
-        ));
+        return Err(ProviderAdapterError::Protocol(prompt_block_error.unwrap_or_else(
+            || {
+                format!(
+                    "{provider_name} stream ended without a finish reason after receiving {received_chunks} {}",
+                    if received_chunks == 1 { "chunk" } else { "chunks" }
+                )
+            },
+        )));
     }
     if emitter.message().stop_reason == stream::STOP_STOP
         && emitter
@@ -6159,10 +7047,49 @@ fn apply_google_usage(usage: &mut llm::Usage, raw: &Value) {
     usage.total_tokens = value_u64(raw, "totalTokenCount").unwrap_or_default();
 }
 
+/// pi's `formatGooglePromptBlockError` (google-shared.ts).
+fn google_prompt_block_error(provider_name: &str, feedback: &Value) -> String {
+    let mut details = vec![format!(
+        "{provider_name} prompt blocked: {}",
+        value_string(feedback, "blockReason").unwrap_or("unknown reason")
+    )];
+    if let Some(message) = value_string(feedback, "blockReasonMessage").filter(|m| !m.is_empty()) {
+        details.push(message.to_owned());
+    }
+    let ratings = feedback
+        .get("safetyRatings")
+        .and_then(Value::as_array)
+        .map(|ratings| {
+            ratings
+                .iter()
+                .filter_map(|rating| {
+                    let category = value_string(rating, "category").filter(|c| !c.is_empty())?;
+                    Some(
+                        match value_string(rating, "probability").filter(|p| !p.is_empty()) {
+                            Some(probability) => format!("{category} ({probability})"),
+                            None => category.to_owned(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !ratings.is_empty() {
+        details.push(format!(
+            "Safety rating{}: {}",
+            if ratings.len() == 1 { "" } else { "s" },
+            ratings.join(", ")
+        ));
+    }
+    details.join(". ")
+}
+
 fn map_google_stop_reason(raw: &str) -> (String, String) {
     match raw.to_ascii_uppercase().as_str() {
         "STOP" => (stream::STOP_STOP.to_owned(), String::new()),
-        "MAX_TOKENS" => (stream::STOP_LENGTH.to_owned(), String::new()),
+        // A per-request token limit reached before generation finished; pi
+        // does not resume with the continuation token.
+        "MAX_TOKENS" | "CONTINUATION" => (stream::STOP_LENGTH.to_owned(), String::new()),
         "MALFORMED_FUNCTION_CALL" => (
             stream::STOP_ERROR.to_owned(),
             "Google stopped due to a malformed function call".to_owned(),
@@ -6683,6 +7610,10 @@ fn consume_responses(
     let mut slots = BTreeMap::<usize, ResponsesSlot>::new();
     let mut reasoning_blocks = BTreeMap::<String, usize>::new();
     let mut saw_terminal_response = false;
+    // A tool call announced where another call's slot is still open: a
+    // server that omits `output_index` (llama.cpp) puts every item at 0, so
+    // the calls' arguments would be mixed up.
+    let mut displaced_tool_calls = Vec::<(String, String)>::new();
 
     while let Some(sse) = reader.next_event()? {
         ensure_not_cancelled(cancellation)?;
@@ -6725,6 +7656,18 @@ fn consume_responses(
             }
             "response.output_item.added" => {
                 if let Some(item) = payload.get("item") {
+                    if matches!(
+                        response_item_type(item),
+                        "function_call" | "custom_tool_call"
+                    ) && matches!(
+                        slots.get(&output_index),
+                        Some(ResponsesSlot::Function { .. } | ResponsesSlot::Custom { .. })
+                    ) {
+                        displaced_tool_calls.push((
+                            value_string(item, "name").unwrap_or_default().to_owned(),
+                            response_tool_call_id(item),
+                        ));
+                    }
                     start_responses_slot(
                         output_index,
                         item,
@@ -6917,6 +7860,32 @@ fn consume_responses(
             .to_owned(),
         ));
     }
+    // pi refuses to hand over tool calls whose `output_item.done` never
+    // arrived: the agent runs every call in the final message, and their
+    // arguments may be cut off or mixed up (openai-responses-shared.ts).
+    if emitter.message().stop_reason == stream::STOP_TOOL_USE {
+        let unfinished = slots
+            .values()
+            .filter_map(|slot| match slot {
+                ResponsesSlot::Function { content_index, .. }
+                | ResponsesSlot::Custom { content_index, .. } => {
+                    match emitter.message().content.get(*content_index) {
+                        Some(llm::ContentBlock::ToolCall(call)) => {
+                            Some((call.name.clone(), call.id.clone()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .chain(displaced_tool_calls)
+            .next();
+        if let Some((name, id)) = unfinished {
+            return Err(ProviderAdapterError::Protocol(format!(
+                "OpenAI Responses stream completed with an unfinished tool call: {name} ({id})"
+            )));
+        }
+    }
     close_responses_slots(&mut slots, emitter)?;
     if emitter.message().stop_reason == stream::STOP_ERROR {
         return Err(ProviderAdapterError::Protocol(
@@ -7006,12 +7975,22 @@ fn map_anthropic_stop_reason(raw: &str, refusal_explanation: &str) -> (String, S
 }
 
 fn anthropic_error_message(payload: &Value) -> String {
-    value_object(payload, "error")
+    let message = value_object(payload, "error")
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
         .or_else(|| value_string(payload, "message"))
-        .unwrap_or("Anthropic returned an error event")
-        .to_owned()
+        .unwrap_or("Anthropic returned an error event");
+    // pi reports the raw event, and its retry classifier keys on the error
+    // type (`"type":"api_error"` is Anthropic's transient internal error,
+    // sent mid-stream without a status); the type is kept in that form.
+    match value_object(payload, "error")
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty())
+    {
+        Some(kind) => format!("{message} ({})", json!({"type": kind})),
+        None => message.to_owned(),
+    }
 }
 
 fn consume_anthropic_messages(
@@ -7425,7 +8404,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             tool_choice: None,
-            cache_retention: agent::CacheRetention::Short,
+            cache_retention: None,
             session_id: "session-1".to_owned(),
             assistant_event_listener: None,
         }
@@ -7545,7 +8524,8 @@ mod tests {
         assert_eq!(sent["tools"][0]["type"], "function");
         assert_eq!(sent["tools"][0]["function"]["name"], "weather");
         assert_eq!(sent["reasoning_effort"], "high");
-        assert_eq!(sent["prompt_cache_key"], "session-1");
+        // pi sends `prompt_cache_key` by default only to api.openai.com.
+        assert!(sent.get("prompt_cache_key").is_none());
 
         assert_eq!(response.stop_reason, stream::STOP_TOOL_USE);
         assert_eq!(response.response_id, "chat_1");
@@ -7907,11 +8887,9 @@ mod tests {
         let llm::Message::Assistant(assistant) = &transformed[1] else {
             panic!("expected transformed assistant message");
         };
-        assert_eq!(
-            assistant.content[0].plain_text(),
-            Some("cross-model thought")
-        );
-        let llm::ContentBlock::ToolCall(call) = &assistant.content[1] else {
+        // Another model's thinking is dropped, not replayed as text.
+        assert_eq!(assistant.content.len(), 1, "{:?}", assistant.content);
+        let llm::ContentBlock::ToolCall(call) = &assistant.content[0] else {
             panic!("expected transformed tool call");
         };
         assert_eq!(call.id, "call_with_spaces_");
@@ -8244,10 +9222,11 @@ mod tests {
             reasoning: true,
             ..llm::Model::default()
         };
-        let config =
-            google_thinking_config(&model, llm::THINKING_LOW, None, GoogleApiVariant::Vertex)
-                .expect("Vertex thinking config");
-        assert_eq!(config["thinkingBudget"], -1);
+        // Both Google APIs share pi's thinking-level detection now, so Gemma
+        // 4 gets a level on Vertex too.
+        let config = google_thinking_config(&model, llm::THINKING_LOW, None)
+            .expect("Vertex thinking config");
+        assert_eq!(config["thinkingLevel"], "LOW");
     }
 
     #[test]
@@ -8461,7 +9440,7 @@ mod tests {
     #[test]
     fn omni_prompt_tools_render_the_protocol_and_reemit_parsed_tool_calls() {
         let body = concat!(
-            r#"data: {"id":"omni_1","choices":[{"delta":{"content":"Checking. "}}]}"#,
+            r#"data: {"id":"omni_1","choices":[{"delta":{"content":"\n"}}]}"#,
             "\n\n",
             r#"data: {"id":"omni_1","choices":[{"delta":{"content":"<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>"}}]}"#,
             "\n\n",
@@ -8489,20 +9468,25 @@ mod tests {
         server.join().expect("test server finishes");
 
         assert_eq!(request.target, "/chat/completions");
+        assert_eq!(
+            request.headers.get("x-session-id").map(String::as_str),
+            Some("session-1"),
+            "the gateway gets the session for its route affinity"
+        );
         let sent: Value = serde_json::from_slice(&request.body).expect("JSON body");
         assert!(sent.get("tools").is_none(), "native tools are never sent");
         let system = sent["messages"][0]["content"]
             .as_str()
             .expect("system prompt");
-        assert!(system.starts_with("be concise\n\n# Tool calling protocol"));
-        assert!(system.contains("### weather\nLook up weather"));
+        assert!(system.starts_with("be concise\n\n# GoshCoder prompt tools\n"));
+        assert!(system.contains("\n- weather: Look up weather; parameters={"));
         assert_eq!(sent["messages"][1]["content"], "weather?");
 
         assert_eq!(response.api, omniroute::PROMPT_TOOLS_API);
         assert_eq!(response.stop_reason, stream::STOP_TOOL_USE);
-        assert_eq!(response.content[0].plain_text(), Some("Checking."));
-        let llm::ContentBlock::ToolCall(call) = &response.content[1] else {
-            panic!("second block is the parsed tool call");
+        assert_eq!(response.content.len(), 1, "a block-only reply has no prose");
+        let llm::ContentBlock::ToolCall(call) = &response.content[0] else {
+            panic!("the parsed tool call");
         };
         assert_eq!(call.name, "weather");
         assert_eq!(call.arguments["city"], json!("Paris"));
@@ -8513,12 +9497,76 @@ mod tests {
             observed.first().map(String::as_str),
             Some(stream::EVENT_START)
         );
-        assert!(observed.contains(&stream::EVENT_TEXT_END.to_owned()));
+        assert!(!observed.contains(&stream::EVENT_TEXT_END.to_owned()));
         assert!(observed.contains(&stream::EVENT_TOOLCALL_END.to_owned()));
         assert_eq!(
             observed.last().map(String::as_str),
             Some(stream::EVENT_DONE)
         );
+    }
+
+    #[test]
+    fn omni_prompt_tools_treat_a_block_beside_prose_as_text() {
+        let body = concat!(
+            r#"data: {"id":"omni_3","choices":[{"delta":{"content":"Checking. "}}]}"#,
+            "\n\n",
+            r#"data: {"id":"omni_3","choices":[{"delta":{"content":"<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>"}}]}"#,
+            "\n\n",
+            r#"data: {"id":"omni_3","choices":[{"finish_reason":"stop","delta":{}}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, body)]);
+        let mut request_model = model(API_OPENAI_COMPLETIONS, base_url);
+        request_model.api = omniroute::PROMPT_TOOLS_API.to_owned();
+        request_model.provider = "omni".to_owned();
+        let response = factory(0)
+            .respond(
+                &request_model,
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("prompt-tools response");
+        server.join().expect("test server finishes");
+        assert_eq!(response.stop_reason, stream::STOP_STOP);
+        assert_eq!(response.content.len(), 1);
+        assert_eq!(
+            response.content[0].plain_text(),
+            Some(
+                "Checking. <tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>"
+            ),
+            "the reply is shown as written and nothing runs"
+        );
+    }
+
+    #[test]
+    fn only_omniroute_requests_carry_the_session_header() {
+        let cancellation = agent::CancellationToken::default();
+        let headers_for = |provider: &str, session_id: &str| {
+            let mut request_model = model(
+                API_OPENAI_COMPLETIONS,
+                "http://127.0.0.1:20128/v1".to_owned(),
+            );
+            request_model.provider = provider.to_owned();
+            build_request_headers(
+                ProviderProtocol::OpenAiCompletions,
+                &request_model,
+                &ProviderCredentials::api_key("key"),
+                session_id,
+                agent::CacheRetention::Short,
+                &cancellation,
+                None,
+            )
+            .expect("headers")
+        };
+        assert_eq!(
+            headers_for("omni", "session-7")
+                .get("x-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("session-7")
+        );
+        assert!(!headers_for("openai", "session-7").contains_key("x-session-id"));
+        assert!(!headers_for("omni", "").contains_key("x-session-id"));
     }
 
     #[test]
@@ -8567,6 +9615,8 @@ mod tests {
         let mut request_model = model(API_MISTRAL_CONVERSATIONS, base_url);
         request_model.id = "mistral-small-latest".to_owned();
         request_model.reasoning = true;
+        request_model.thinking_level_map =
+            BTreeMap::from([(llm::THINKING_HIGH.to_owned(), Some("high".to_owned()))]);
         let mut request_options = options(agent::CancellationToken::default());
         request_options.temperature = Some(0.3);
         request_options.max_tokens = Some(512);
@@ -8839,9 +9889,11 @@ mod tests {
         );
         let sent: Value = serde_json::from_slice(&request.body).expect("Codex JSON body");
         assert_eq!(sent["model"], "gpt-5.4");
-        assert_eq!(sent["instructions"], "be concise");
-        assert_eq!(sent["input"].as_array().map(Vec::len), Some(1));
-        assert_eq!(sent["input"][0]["role"], "user");
+        // The system prompt leads the input instead of `instructions`.
+        assert!(sent.get("instructions").is_none());
+        assert_eq!(sent["input"].as_array().map(Vec::len), Some(2));
+        assert_eq!(sent["input"][0]["content"], "be concise");
+        assert_eq!(sent["input"][1]["role"], "user");
         assert_eq!(sent["text"]["verbosity"], "low");
         assert_eq!(sent["include"][0], "reasoning.encrypted_content");
         assert_eq!(sent["tool_choice"], "auto");
@@ -9485,7 +10537,7 @@ mod tests {
         };
 
         // Chat Completions: pipe ids collapse within 40 characters and
-        // cross-model thinking becomes text.
+        // cross-model thinking is dropped (pi #10995).
         let completions_model = model(API_OPENAI_COMPLETIONS, "https://example.test".to_owned());
         let mut context = text_context();
         context.messages = history(&foreign, &format!("call_1|fc_{}", "y".repeat(50)));
@@ -9498,7 +10550,7 @@ mod tests {
             "{call_id}"
         );
         assert_eq!(sent["messages"][3]["tool_call_id"], call_id);
-        assert_eq!(assistant["content"], "deliberatingcalling");
+        assert_eq!(assistant["content"], "calling");
         assert!(assistant.get("reasoning_content").is_none());
 
         context.messages = history(&completions_model, &long_id);
@@ -9527,7 +10579,7 @@ mod tests {
             .iter()
             .find(|item| item["type"] == "message")
             .expect("message item");
-        assert_eq!(message["content"][0]["text"], "deliberating");
+        assert_eq!(message["content"][0]["text"], "calling");
         assert!(
             message["id"]
                 .as_str()
@@ -9555,7 +10607,7 @@ mod tests {
         );
 
         // Anthropic: foreign ids are sanitized to its alphabet, foreign
-        // thinking is text, and same-model signatures replay.
+        // thinking is dropped, and same-model signatures replay.
         let anthropic_model = model(API_ANTHROPIC_MESSAGES, "https://example.test".to_owned());
         let shape = anthropic_request_shape(
             &anthropic_model,
@@ -9570,8 +10622,8 @@ mod tests {
             .as_array()
             .expect("assistant blocks");
         assert_eq!(blocks[0]["type"], "text");
-        assert_eq!(blocks[0]["text"], "deliberating");
-        assert_eq!(blocks[2]["id"], "call_with_spaces_fc_1");
+        assert_eq!(blocks[0]["text"], "calling");
+        assert_eq!(blocks[1]["id"], "call_with_spaces_fc_1");
         assert_eq!(
             sent["messages"][2]["content"][0]["tool_use_id"],
             "call_with_spaces_fc_1"
@@ -9621,7 +10673,7 @@ mod tests {
         assert_eq!(sent["thinking"]["budget_tokens"], 3_072);
 
         let mut long_options = request_options.clone();
-        long_options.cache_retention = agent::CacheRetention::Long;
+        long_options.cache_retention = Some(agent::CacheRetention::Long);
         let shape = anthropic_request_shape(&request_model, &credentials, &long_options);
         assert_eq!(
             shape.cache_control,
@@ -9648,7 +10700,7 @@ mod tests {
         assert!(sent["tools"][0].get("eager_input_streaming").is_none());
 
         let mut none_options = request_options.clone();
-        none_options.cache_retention = agent::CacheRetention::None;
+        none_options.cache_retention = Some(agent::CacheRetention::None);
         let shape = anthropic_request_shape(&request_model, &credentials, &none_options);
         let sent =
             build_anthropic_messages_request(&request_model, &context, &none_options, &shape)
@@ -9736,7 +10788,7 @@ mod tests {
         assert!(!request.headers.contains_key("x-api-key"));
         assert_eq!(
             request.headers.get("user-agent").map(String::as_str),
-            Some("claude-cli/2.1.251")
+            Some("claude-cli/2.1.322")
         );
         assert_eq!(
             request.headers.get("x-app").map(String::as_str),
@@ -9890,7 +10942,8 @@ mod tests {
         assert!(zai.get("reasoning_effort").is_none());
         assert!(zai.get("store").is_none());
         assert_eq!(zai["max_tokens"], 4_096);
-        assert_eq!(zai["tools"][0]["function"]["strict"], false);
+        // Strict tools need the catalog's `supportsStrictMode` (pi #9816).
+        assert!(zai["tools"][0]["function"].get("strict").is_none());
         let zai_off = build("zai", None, llm::THINKING_OFF, vec![]);
         assert_eq!(zai_off["thinking"], json!({"type": "disabled"}));
 
@@ -10540,5 +11593,1026 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(agent_dir);
+    }
+
+    // ---- pi-ai 1.8.0 port (pi v0.84.3..HEAD) ----
+
+    fn reply(
+        provider: &str,
+        model_id: &str,
+        content: Vec<llm::ContentBlock>,
+        stop_reason: &str,
+    ) -> llm::Message {
+        let mut source = model(API_OPENAI_COMPLETIONS, String::new());
+        source.provider = provider.to_owned();
+        source.id = model_id.to_owned();
+        assistant_turn(&source, stop_reason, content)
+    }
+
+    fn credentials_with_environment(
+        api_key: &str,
+        environment: &[(&str, &str)],
+    ) -> ProviderCredentials {
+        ProviderCredentials {
+            api_key: Some(api_key.to_owned()),
+            headers: BTreeMap::new(),
+            environment: environment
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            grok_cli: None,
+        }
+    }
+
+    fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    fn retention(
+        options: &agent::RequestOptions,
+        retention: agent::CacheRetention,
+    ) -> agent::RequestOptions {
+        let mut options = options.clone();
+        options.cache_retention = Some(retention);
+        options
+    }
+
+    #[test]
+    fn cloudflare_base_urls_are_filled_from_the_credential_environment_at_dispatch() {
+        let completions = concat!(
+            "data: {\"id\":\"cf\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, requests, server) = test_server(vec![http_response(200, completions)]);
+        let mut workers = model(
+            API_OPENAI_COMPLETIONS,
+            format!("{base_url}/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}/ai/v1"),
+        );
+        workers.provider = "cloudflare-workers-ai".to_owned();
+        let credentials =
+            credentials_with_environment("cf-key", &[("CLOUDFLARE_ACCOUNT_ID", "acct")]);
+        factory_with_credentials(0, credentials)
+            .respond(
+                &workers,
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("Workers AI response");
+        server.join().expect("server");
+        assert_eq!(
+            requests.recv().expect("request").target,
+            "/client/v4/accounts/acct/ai/v1/chat/completions"
+        );
+
+        let mut gateway = model(
+            API_ANTHROPIC_MESSAGES,
+            "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/anthropic".to_owned(),
+        );
+        gateway.provider = "cloudflare-ai-gateway".to_owned();
+        let environment = BTreeMap::from([
+            ("CLOUDFLARE_ACCOUNT_ID".to_owned(), "acct".to_owned()),
+            ("CLOUDFLARE_GATEWAY_ID".to_owned(), "gw".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_cloudflare_model(&gateway, &environment).base_url,
+            "https://gateway.ai.cloudflare.com/v1/acct/gw/anthropic"
+        );
+        // A missing id leaves its placeholder, and other providers are untouched.
+        let account_only =
+            BTreeMap::from([("CLOUDFLARE_ACCOUNT_ID".to_owned(), "acct".to_owned())]);
+        assert_eq!(
+            resolve_cloudflare_model(&gateway, &account_only).base_url,
+            "https://gateway.ai.cloudflare.com/v1/acct/{CLOUDFLARE_GATEWAY_ID}/anthropic"
+        );
+        let mut other = gateway.clone();
+        other.provider = "anthropic".to_owned();
+        assert!(matches!(
+            resolve_cloudflare_model(&other, &environment),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn completions_compat_flags_shape_the_request_like_pi() {
+        let base = options(agent::CancellationToken::default());
+        let context = text_context();
+
+        // OpenRouter Claude on Chat Completions: Anthropic cache markers on the
+        // system prompt, the last tool and the last user text.
+        let mut claude = model(
+            API_OPENAI_COMPLETIONS,
+            "https://openrouter.ai/api/v1".to_owned(),
+        );
+        claude.provider = "openrouter".to_owned();
+        claude.id = "anthropic/claude-3.7-sonnet".to_owned();
+        let sent = build_openai_completions_request(&claude, &context, &base).expect("body");
+        let ephemeral = json!({"type": "ephemeral"});
+        assert_eq!(
+            sent["messages"][0]["content"][0]["cache_control"],
+            ephemeral
+        );
+        assert_eq!(
+            sent["messages"][1]["content"][0]["cache_control"],
+            ephemeral
+        );
+        assert_eq!(sent["tools"][0]["cache_control"], ephemeral);
+        let long = build_openai_completions_request(
+            &claude,
+            &context,
+            &retention(&base, agent::CacheRetention::Long),
+        )
+        .expect("long body");
+        assert_eq!(long["tools"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(long["prompt_cache_retention"], "24h");
+        let none = build_openai_completions_request(
+            &claude,
+            &context,
+            &retention(&base, agent::CacheRetention::None),
+        )
+        .expect("uncached body");
+        assert!(!none.to_string().contains("cache_control"));
+        assert!(none.get("prompt_cache_key").is_none());
+
+        // prompt_cache_key: api.openai.com by default, any host with
+        // `promptCacheKeyMode: enabled`, nowhere when disabled.
+        let mut openai = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.openai.com/v1".to_owned(),
+        );
+        openai.reasoning = true;
+        let sent = build_openai_completions_request(&openai, &context, &base).expect("body");
+        assert_eq!(sent["prompt_cache_key"], "session-1");
+        assert_eq!(sent["messages"][0]["role"], "developer");
+        let mut groq = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.groq.com/openai/v1".to_owned(),
+        );
+        groq.provider = "groq".to_owned();
+        groq.reasoning = true;
+        let sent = build_openai_completions_request(&groq, &context, &base).expect("body");
+        assert!(sent.get("prompt_cache_key").is_none());
+        // Only OpenAI's own API gets the developer role (pi #10741).
+        assert_eq!(sent["messages"][0]["role"], "system");
+        // Strict tools only when the catalog says the host supports them.
+        assert!(sent["tools"][0]["function"].get("strict").is_none());
+        groq.compat = Some(json!({"promptCacheKeyMode": "enabled", "supportsStrictMode": true}));
+        let sent = build_openai_completions_request(&groq, &context, &base).expect("body");
+        assert_eq!(sent["prompt_cache_key"], "session-1");
+        assert_eq!(sent["tools"][0]["function"]["strict"], false);
+        openai.compat = Some(json!({"promptCacheKeyMode": "disabled"}));
+        let sent = build_openai_completions_request(&openai, &context, &base).expect("body");
+        assert!(sent.get("prompt_cache_key").is_none());
+
+        // z.ai tool streaming is asked for only when tools are sent.
+        let mut zai = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.z.ai/api/paas/v4".to_owned(),
+        );
+        zai.provider = "zai".to_owned();
+        zai.compat = Some(json!({"zaiToolStream": true}));
+        let sent = build_openai_completions_request(&zai, &context, &base).expect("body");
+        assert_eq!(sent["tool_stream"], true);
+        let mut tool_history = context.clone();
+        tool_history.tools.clear();
+        tool_history.messages.push(reply(
+            "openai",
+            "test-model",
+            vec![weather_call("call_1")],
+            stream::STOP_TOOL_USE,
+        ));
+        tool_history.messages.push(weather_result("call_1"));
+        let sent = build_openai_completions_request(&zai, &tool_history, &base).expect("body");
+        assert!(sent.get("tool_stream").is_none());
+        // No `"tools": []` for tool history (vLLM 0.20+ rejects it) unless
+        // the proxy needs one.
+        assert!(sent.get("tools").is_none());
+        zai.compat = Some(json!({"requiresToolsWithToolHistory": true}));
+        let sent = build_openai_completions_request(&zai, &tool_history, &base).expect("body");
+        assert_eq!(sent["tools"], json!([]));
+
+        // Tool-call-only assistant messages and whitespace tool output.
+        let mut workers = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.cloudflare.com/x".to_owned(),
+        );
+        workers.provider = "cloudflare-workers-ai".to_owned();
+        let mut whitespace = tool_history.clone();
+        if let Some(llm::Message::ToolResult(result)) = whitespace.messages.last_mut() {
+            result.content = vec![llm::ContentBlock::text("\r\n")];
+        }
+        let sent = build_openai_completions_request(&workers, &whitespace, &base).expect("body");
+        assert_eq!(sent["messages"][2]["content"], Value::Null);
+        assert_eq!(sent["messages"][3]["content"], "(no tool output)");
+        workers.compat = Some(json!({"requiresNonNullAssistantContent": true}));
+        let sent = build_openai_completions_request(&workers, &whitespace, &base).expect("body");
+        assert_eq!(sent["messages"][2]["content"], "");
+    }
+
+    #[test]
+    fn session_affinity_and_opencode_headers_follow_each_api() {
+        let cancellation = agent::CancellationToken::default();
+        let credentials = ProviderCredentials::api_key("key");
+        let headers = |model: &llm::Model, protocol, retention| {
+            build_request_headers(
+                protocol,
+                model,
+                &credentials,
+                "session-1",
+                retention,
+                &cancellation,
+                None,
+            )
+            .expect("headers")
+        };
+        let short = agent::CacheRetention::Short;
+
+        let mut openrouter = model(
+            API_OPENAI_COMPLETIONS,
+            "https://openrouter.ai/api/v1".to_owned(),
+        );
+        openrouter.provider = "openrouter".to_owned();
+        let sent = headers(&openrouter, ProviderProtocol::OpenAiCompletions, short);
+        assert_eq!(header_value(&sent, "x-session-id"), Some("session-1"));
+        assert!(sent.get("x-session-affinity").is_none());
+        let sent = headers(
+            &openrouter,
+            ProviderProtocol::OpenAiCompletions,
+            agent::CacheRetention::None,
+        );
+        assert!(
+            sent.get("x-session-id").is_none(),
+            "no affinity without caching"
+        );
+
+        let mut fireworks = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.fireworks.ai/inference/v1".to_owned(),
+        );
+        fireworks.provider = "fireworks".to_owned();
+        assert!(
+            headers(&fireworks, ProviderProtocol::OpenAiCompletions, short)
+                .get("x-session-affinity")
+                .is_none()
+        );
+        fireworks.compat = Some(json!({"sendSessionAffinityHeaders": true}));
+        let sent = headers(&fireworks, ProviderProtocol::OpenAiCompletions, short);
+        assert_eq!(header_value(&sent, "session_id"), Some("session-1"));
+        assert_eq!(
+            header_value(&sent, "x-client-request-id"),
+            Some("session-1")
+        );
+        assert_eq!(header_value(&sent, "x-session-affinity"), Some("session-1"));
+        // A configured header replaces the default.
+        fireworks
+            .headers
+            .insert("x-session-affinity".to_owned(), "pinned".to_owned());
+        let sent = headers(&fireworks, ProviderProtocol::OpenAiCompletions, short);
+        assert_eq!(header_value(&sent, "x-session-affinity"), Some("pinned"));
+
+        let mut fireworks_claude = model(
+            API_ANTHROPIC_MESSAGES,
+            "https://api.fireworks.ai/inference".to_owned(),
+        );
+        fireworks_claude.provider = "fireworks".to_owned();
+        fireworks_claude.compat = Some(json!({"sendSessionAffinityHeaders": true}));
+        let sent = headers(
+            &fireworks_claude,
+            ProviderProtocol::AnthropicMessages,
+            short,
+        );
+        assert_eq!(header_value(&sent, "x-session-affinity"), Some("session-1"));
+
+        let responses = model(API_OPENAI_RESPONSES, "https://api.openai.com/v1".to_owned());
+        let sent = headers(&responses, ProviderProtocol::OpenAiResponses, short);
+        assert_eq!(header_value(&sent, "session-id"), Some("session-1"));
+        assert_eq!(
+            header_value(&sent, "x-client-request-id"),
+            Some("session-1")
+        );
+        let mut opencode = model(
+            API_OPENAI_RESPONSES,
+            "https://opencode.ai/inference/openai/v1".to_owned(),
+        );
+        opencode.provider = "opencode".to_owned();
+        opencode.compat = Some(json!({"sessionAffinityFormat": "openai-nosession"}));
+        let sent = headers(&opencode, ProviderProtocol::OpenAiResponses, short);
+        assert!(sent.get("session-id").is_none());
+        assert_eq!(
+            header_value(&sent, "x-client-request-id"),
+            Some("session-1")
+        );
+        // OpenCode routes conversations by its own header, cached or not.
+        let sent = headers(
+            &opencode,
+            ProviderProtocol::OpenAiResponses,
+            agent::CacheRetention::None,
+        );
+        assert_eq!(header_value(&sent, "x-opencode-session"), Some("session-1"));
+        let mut custom = model(
+            API_OPENAI_COMPLETIONS,
+            "https://api.opencode.ai/v1".to_owned(),
+        );
+        custom.provider = "my-proxy".to_owned();
+        let sent = headers(&custom, ProviderProtocol::OpenAiCompletions, short);
+        assert_eq!(header_value(&sent, "x-opencode-session"), Some("session-1"));
+        let not_opencode = model(
+            API_OPENAI_COMPLETIONS,
+            "https://notopencode.ai/v1".to_owned(),
+        );
+        let sent = headers(&not_opencode, ProviderProtocol::OpenAiCompletions, short);
+        assert!(sent.get("x-opencode-session").is_none());
+    }
+
+    #[test]
+    fn responses_prompt_cache_fields_follow_explicit_cache_mode() {
+        let base = options(agent::CancellationToken::default());
+        let context = text_context();
+        let mut gpt = model(API_OPENAI_RESPONSES, "https://api.openai.com/v1".to_owned());
+        let sent = build_openai_responses_request(&gpt, &context, &base).expect("body");
+        assert_eq!(sent["prompt_cache_key"], "session-1");
+        assert!(sent.get("prompt_cache_retention").is_none());
+        let long_options = retention(&base, agent::CacheRetention::Long);
+        let sent = build_openai_responses_request(&gpt, &context, &long_options).expect("body");
+        assert_eq!(sent["prompt_cache_retention"], "24h");
+        assert!(sent.get("prompt_cache_options").is_none());
+
+        gpt.compat = Some(json!({"supportsExplicitPromptCacheMode": true}));
+        let sent = build_openai_responses_request(&gpt, &context, &long_options).expect("body");
+        assert!(sent.get("prompt_cache_retention").is_none());
+        assert_eq!(sent["prompt_cache_options"], json!({"ttl": "30m"}));
+        let sent = build_openai_responses_request(&gpt, &context, &base).expect("body");
+        assert!(sent.get("prompt_cache_options").is_none());
+        let none_options = retention(&base, agent::CacheRetention::None);
+        let sent = build_openai_responses_request(&gpt, &context, &none_options).expect("body");
+        assert_eq!(sent["prompt_cache_options"], json!({"mode": "explicit"}));
+        assert!(sent.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn codex_sends_the_system_prompt_as_the_first_input_item() {
+        let mut codex = model(
+            API_OPENAI_CODEX_RESPONSES,
+            "https://chatgpt.com/backend-api".to_owned(),
+        );
+        codex.reasoning = true;
+        let base = options(agent::CancellationToken::default());
+        let sent =
+            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
+                .expect("body");
+        assert!(sent.get("instructions").is_none());
+        assert_eq!(
+            sent["input"][0],
+            json!({"role": "developer", "content": "be concise"})
+        );
+        assert_eq!(sent["input"][1]["role"], "user");
+        assert_eq!(sent["max_output_tokens"], 4_096);
+        assert_eq!(sent["prompt_cache_key"], "session-1");
+        let sent = build_openai_codex_responses_request(
+            &codex,
+            &text_context(),
+            &retention(&base, agent::CacheRetention::None),
+            &BTreeMap::new(),
+        )
+        .expect("body");
+        assert!(sent.get("prompt_cache_key").is_none());
+        codex.compat = Some(json!({"supportsMaxOutputTokens": false}));
+        codex.max_tokens = 8;
+        let sent =
+            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
+                .expect("body");
+        assert!(sent.get("max_output_tokens").is_none());
+        codex.compat = None;
+        let sent =
+            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
+                .expect("body");
+        assert_eq!(sent["max_output_tokens"], 16, "at least 16");
+    }
+
+    #[test]
+    fn responses_streams_refuse_tool_calls_whose_items_never_finished() {
+        // llama.cpp omits output_index, so both calls land on item 0.
+        let body = concat!(
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"city\\\":\"}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"rm\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"\\\"Paris\\\"}\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, body)]);
+        let message = factory(0)
+            .respond(
+                &model(API_OPENAI_RESPONSES, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert_eq!(message.stop_reason, stream::STOP_ERROR);
+        assert!(
+            message
+                .error_message
+                .contains("completed with an unfinished tool call: weather (call_1"),
+            "{}",
+            message.error_message
+        );
+
+        // A finished call still runs.
+        let finished = concat!(
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"\"}}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, finished)]);
+        let message = factory(0)
+            .respond(
+                &model(API_OPENAI_RESPONSES, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert_eq!(message.stop_reason, stream::STOP_TOOL_USE);
+    }
+
+    #[test]
+    fn completions_streams_keep_reasoning_first_and_openrouter_replay_data() {
+        let body = concat!(
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{\"content\":\"Answer\",\"reasoning\":\"Think\"}}]}\n\n",
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Think\",\"index\":0}]}}]}\n\n",
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"sig\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"enc\",\"index\":1}]}}]}\n\n",
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"end_turn\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, body)]);
+        let mut openrouter = model(API_OPENAI_COMPLETIONS, base_url);
+        openrouter.provider = "openrouter".to_owned();
+        let message = factory(0)
+            .respond(
+                &openrouter,
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert_eq!(message.raw_stop_reason, "stop.end_turn");
+        let llm::ContentBlock::Thinking(thinking) = &message.content[0] else {
+            panic!("thinking first: {:?}", message.content);
+        };
+        assert_eq!(thinking.thinking, "Think");
+        let details: Value =
+            serde_json::from_str(&thinking.thinking_signature).expect("details signature");
+        assert_eq!(
+            details,
+            json!([
+                {"type": "reasoning.text", "text": "Think", "index": 0, "signature": "sig"},
+                {"type": "reasoning.encrypted", "data": "enc", "index": 1},
+            ])
+        );
+        assert!(
+            matches!(&message.content[1], llm::ContentBlock::Text(text) if text.text == "Answer")
+        );
+
+        // Replayed as `reasoning_details`, not the plain reasoning field.
+        let mut context = text_context();
+        context
+            .messages
+            .push(llm::Message::Assistant(Box::new(message)));
+        context
+            .messages
+            .push(llm::Message::User(llm::UserMessage::text("more", 3)));
+        let sent = build_openai_completions_request(
+            &openrouter,
+            &context,
+            &options(agent::CancellationToken::default()),
+        )
+        .expect("body");
+        assert_eq!(sent["messages"][2]["reasoning_details"], details);
+        assert!(sent["messages"][2].get("reasoning").is_none());
+
+        // Gemini's transient MALFORMED_RESPONSE arrives as an empty `stop`.
+        let malformed = concat!(
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n",
+            "data: {\"id\":\"or\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, malformed)]);
+        openrouter.base_url = base_url;
+        let message = factory(0)
+            .respond(
+                &openrouter,
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert_eq!(message.stop_reason, stream::STOP_ERROR);
+        assert!(
+            message.error_message.ends_with(
+                "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+            ),
+            "{}",
+            message.error_message
+        );
+        assert!(stream::is_retryable_assistant_error(&message));
+    }
+
+    fn effort_model() -> llm::Model {
+        let mut claude = model(
+            API_ANTHROPIC_MESSAGES,
+            "https://api.anthropic.com".to_owned(),
+        );
+        claude.id = "claude-opus-5".to_owned();
+        claude.reasoning = true;
+        claude.compat = Some(json!({
+            "forceAdaptiveThinking": true,
+            "supportsMidConvoEffort": true,
+            "supportsStrictTools": true,
+        }));
+        claude
+    }
+
+    #[test]
+    fn anthropic_per_message_effort_binds_thinking_and_replays_markers() {
+        let claude = effort_model();
+        let credentials = ProviderCredentials::api_key("sk-ant-api-key");
+        let mut request_options = options(agent::CancellationToken::default());
+        request_options.temperature = Some(0.5);
+        let mut earlier = reply(
+            "anthropic",
+            "claude-opus-5",
+            vec![llm::ContentBlock::text("first answer")],
+            stream::STOP_STOP,
+        );
+        if let llm::Message::Assistant(message) = &mut earlier {
+            message.api = API_ANTHROPIC_MESSAGES.to_owned();
+            message.provider_thinking_level = Some("low".to_owned());
+        }
+        let mut context = text_context();
+        context.messages.push(earlier);
+        context
+            .messages
+            .push(llm::Message::User(llm::UserMessage::text("again", 3)));
+
+        let shape = anthropic_request_shape(&claude, &credentials, &request_options);
+        let betas = anthropic_beta_features(&claude, &context, &shape);
+        assert!(betas.contains(&ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA));
+        assert!(betas.contains(&ANTHROPIC_THINKING_BINDING_CONTROLS_BETA));
+        let sent = build_anthropic_messages_request(&claude, &context, &request_options, &shape)
+            .expect("body");
+        assert_eq!(
+            sent["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
+        assert_eq!(sent["output_config"], json!({"effort": "low"}));
+        assert!(sent.get("temperature").is_none());
+        let roles = sent["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| message["role"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, ["user", "system", "assistant", "user", "system"]);
+        assert_eq!(sent["messages"][1]["output_config"]["effort"], "low");
+        assert_eq!(sent["messages"][4]["output_config"]["effort"], "high");
+        // The cache breakpoint stays on the last user message.
+        assert_eq!(
+            sent["messages"][3]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        // Off sends only a disabled thinking block: no binding, no markers.
+        let mut off = request_options.clone();
+        off.thinking_level = llm::THINKING_OFF.to_owned();
+        let shape = anthropic_request_shape(&claude, &credentials, &off);
+        let sent = build_anthropic_messages_request(&claude, &context, &off, &shape).expect("body");
+        assert_eq!(sent["thinking"], json!({"type": "disabled"}));
+        assert!(sent.get("output_config").is_none());
+        assert!(!sent.to_string().contains("\"system\",\"content\":[]"));
+        assert!(
+            sent["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .all(|m| m["role"] != "system")
+        );
+    }
+
+    #[test]
+    fn anthropic_replies_record_the_effort_they_were_produced_at() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (base_url, requests, server) = test_server(vec![http_response(200, body)]);
+        let mut claude = effort_model();
+        claude.base_url = base_url;
+        let mut request_options = options(agent::CancellationToken::default());
+        request_options.thinking_level = llm::THINKING_MEDIUM.to_owned();
+        let message = factory_with_credentials(0, ProviderCredentials::api_key("sk-ant-api-key"))
+            .respond(&claude, &text_context(), request_options)
+            .expect("response");
+        server.join().expect("server");
+        assert_eq!(message.provider_thinking_level.as_deref(), Some("medium"));
+        let request = requests.recv().expect("request");
+        let betas = request
+            .headers
+            .get("anthropic-beta")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            betas.contains("thinking-binding-controls-2026-08-01"),
+            "{betas}"
+        );
+
+        // An in-stream api_error keeps its type for the retry classifier.
+        let error = anthropic_error_message(&json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": "Unable to complete this request right now."},
+        }));
+        assert_eq!(
+            error,
+            "Unable to complete this request right now. ({\"type\":\"api_error\"})"
+        );
+        let failed = llm::AssistantMessage {
+            stop_reason: stream::STOP_ERROR.to_owned(),
+            error_message: error,
+            ..llm::AssistantMessage::default()
+        };
+        assert!(stream::is_retryable_assistant_error(&failed));
+    }
+
+    #[test]
+    fn anthropic_tools_and_error_images_follow_pi_request_rules() {
+        let claude = effort_model();
+        let credentials = ProviderCredentials::api_key("sk-ant-api-key");
+        let request_options = options(agent::CancellationToken::default());
+        let mut context = text_context();
+        context.tools.push(llm::Tool {
+            name: "query".to_owned(),
+            description: "Query".to_owned(),
+            parameters: json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                "properties": {"a": {"$ref": "#/$defs/A"}, "b": {"type": "string"}},
+                "$defs": {"A": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+            constrained_sampling: Some(json!({"type": "json_schema", "strict": "prefer"})),
+        });
+        context.messages.push(reply(
+            "anthropic",
+            "claude-opus-5",
+            vec![weather_call("toolu_1")],
+            stream::STOP_TOOL_USE,
+        ));
+        context
+            .messages
+            .push(llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
+                tool_call_id: "toolu_1".to_owned(),
+                tool_name: "weather".to_owned(),
+                content: vec![
+                    llm::ContentBlock::text("failed"),
+                    llm::ContentBlock::Image(llm::ImageContent {
+                        data: "aW1n".to_owned(),
+                        mime_type: "image/png".to_owned(),
+                    }),
+                ],
+                is_error: true,
+                timestamp: 4,
+                ..llm::ToolResultMessage::default()
+            })));
+        let mut vision = claude.clone();
+        vision.input = vec!["text".to_owned(), "image".to_owned()];
+        let shape = anthropic_request_shape(&vision, &credentials, &request_options);
+        let sent = build_anthropic_messages_request(&vision, &context, &request_options, &shape)
+            .expect("body");
+        let schema = &sent["tools"][1]["input_schema"];
+        assert_eq!(sent["tools"][1]["strict"], true);
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["$defs"]["A"]["type"], "string");
+        assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+        assert_eq!(schema["additionalProperties"], false);
+        // Non-strict tools lose root combinators Anthropic rejects.
+        let plain = anthropic_input_schema(&context.tools[1].parameters, false);
+        assert!(plain.get("anyOf").is_none());
+        assert_eq!(plain["required"], json!([]));
+        assert!(sent["tools"][0].get("strict").is_none());
+
+        let turn = sent["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["content"][0]["type"] == "tool_result")
+            .expect("tool results");
+        assert_eq!(
+            turn["content"][0]["content"],
+            format!("failed\n{ERROR_TOOL_IMAGE_PLACEHOLDER}")
+        );
+        assert_eq!(
+            turn["content"][1]["text"],
+            "Images from the error result of tool call toolu_1 (weather):"
+        );
+        assert_eq!(turn["content"][2]["type"], "image");
+    }
+
+    #[test]
+    fn cross_model_thinking_is_dropped_on_replay() {
+        let mut context = text_context();
+        context.messages.push(reply(
+            "openai",
+            "other-model",
+            vec![
+                thinking("secret plan", ""),
+                llm::ContentBlock::text("visible"),
+            ],
+            stream::STOP_STOP,
+        ));
+        let target = model(API_ANTHROPIC_MESSAGES, "https://example.test".to_owned());
+        let transformed = transform_messages(&context.messages, &target, None);
+        let llm::Message::Assistant(replayed) = &transformed[1] else {
+            panic!("assistant");
+        };
+        assert_eq!(replayed.content.len(), 1);
+        assert!(
+            matches!(&replayed.content[0], llm::ContentBlock::Text(text) if text.text == "visible")
+        );
+    }
+
+    #[test]
+    fn google_thinking_signatures_schemas_and_stops_follow_pi() {
+        let mut gemini = model(API_GOOGLE_VERTEX, "https://example.test".to_owned());
+        gemini.id = "vendor-gemini-4-argon".to_owned();
+        gemini.reasoning = true;
+        gemini.thinking_level_map = BTreeMap::from([
+            (llm::THINKING_OFF.to_owned(), None),
+            (llm::THINKING_MINIMAL.to_owned(), None),
+            (llm::THINKING_XHIGH.to_owned(), Some("xhigh".to_owned())),
+        ]);
+        assert_eq!(google_gemini_major_version(&gemini.id), Some(4));
+        let config = google_thinking_config(&gemini, llm::THINKING_XHIGH, None).expect("config");
+        assert_eq!(config["thinkingLevel"], "XHIGH");
+        // Off on a model that cannot turn thinking off clamps to its lowest
+        // level, as pi's session does before the request.
+        let off = google_thinking_config(&gemini, llm::THINKING_OFF, None).expect("off config");
+        assert_eq!(
+            off,
+            json!({"includeThoughts": true, "thinkingLevel": "LOW"})
+        );
+        // pi's `getDisabledGoogleThinkingConfig` for a level model that can
+        // turn thinking off: a zero budget.
+        let mut switchable = gemini.clone();
+        switchable.thinking_level_map.remove(llm::THINKING_OFF);
+        assert_eq!(
+            google_disabled_thinking_config(&switchable),
+            Map::from_iter([("thinkingBudget".to_owned(), json!(0))])
+        );
+        let mut pro = gemini.clone();
+        pro.id = "gemini-3.1-pro-preview".to_owned();
+        pro.thinking_level_map.clear();
+        let config = google_thinking_config(&pro, llm::THINKING_MEDIUM, None).expect("config");
+        assert_eq!(config["thinkingLevel"], "MEDIUM");
+        let mut lite = pro.clone();
+        lite.id = "gemini-2.5-flash-lite".to_owned();
+        let config = google_thinking_config(&lite, llm::THINKING_MINIMAL, None).expect("config");
+        assert_eq!(config["thinkingBudget"], 512);
+        let off = google_thinking_config(&lite, llm::THINKING_OFF, None).expect("config");
+        assert_eq!(off, json!({"thinkingBudget": 0}));
+        // Strict tools: Gemini 3+ by id, or the compat override.
+        assert!(google_supports_strict_tool_sampling(&gemini));
+        lite.compat = Some(json!({"supportsStrictMode": true}));
+        assert!(google_supports_strict_tool_sampling(&lite));
+
+        assert!(google_valid_thought_signature("ab-_"));
+        assert!(google_valid_thought_signature("ab+/"));
+        assert!(!google_valid_thought_signature("ab-"));
+        assert!(!google_valid_thought_signature("a!b="));
+
+        let schema = rewrite_const_as_enum(
+            &json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "a"},
+                    "const": {"type": "string", "default": {"const": 1}},
+                },
+                "anyOf": [{"const": 2}],
+            }),
+            false,
+        );
+        assert_eq!(schema["properties"]["kind"], json!({"enum": ["a"]}));
+        assert_eq!(
+            schema["properties"]["const"]["default"],
+            json!({"const": 1})
+        );
+        assert_eq!(schema["anyOf"][0], json!({"enum": [2]}));
+
+        assert_eq!(
+            map_google_stop_reason("CONTINUATION").0,
+            stream::STOP_LENGTH
+        );
+        assert_eq!(
+            map_google_stop_reason("MALFORMED_RESPONSE").0,
+            stream::STOP_ERROR
+        );
+        let blocked = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"probability\":\"HIGH\"}]}}\n\n";
+        let (base_url, _requests, server) = test_server(vec![http_response(200, blocked)]);
+        let message = factory(0)
+            .respond(
+                &model(API_GOOGLE_GENERATIVE_AI, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert!(
+            message.error_message.ends_with(
+                "Google prompt blocked: SAFETY. Safety rating: HARM_CATEGORY_HATE_SPEECH (HIGH)"
+            ),
+            "{}",
+            message.error_message
+        );
+        assert!(!stream::is_retryable_assistant_error(&message));
+        let malformed = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"x\"}]},\"finishReason\":\"MALFORMED_RESPONSE\"}]}\n\n";
+        let (base_url, _requests, server) = test_server(vec![http_response(200, malformed)]);
+        let message = factory(0)
+            .respond(
+                &model(API_GOOGLE_GENERATIVE_AI, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("response");
+        server.join().expect("server");
+        assert!(
+            message
+                .error_message
+                .ends_with("Provider stopped with: MALFORMED_RESPONSE"),
+            "{}",
+            message.error_message
+        );
+        assert!(stream::is_retryable_assistant_error(&message));
+    }
+
+    #[test]
+    fn mistral_empty_text_deltas_do_not_split_thinking() {
+        let body = concat!(
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"one "}]}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":""}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"two"}]}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, body)]);
+        let message = factory(0)
+            .respond(
+                &model(API_MISTRAL_CONVERSATIONS, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("Mistral response");
+        server.join().expect("server");
+        assert_eq!(message.content.len(), 2, "{:?}", message.content);
+        assert!(
+            matches!(&message.content[0], llm::ContentBlock::Thinking(block) if block.thinking == "one two")
+        );
+    }
+
+    #[test]
+    fn azure_chat_completions_models_use_the_resource_and_deployment() {
+        let completions = concat!(
+            "data: {\"id\":\"az\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, requests, server) = test_server(vec![http_response(200, completions)]);
+        let mut deepseek = model(API_OPENAI_COMPLETIONS, String::new());
+        deepseek.provider = "azure-openai-responses".to_owned();
+        deepseek.id = "deepseek-v4-pro".to_owned();
+        let credentials = credentials_with_environment(
+            "azure-key",
+            &[
+                ("AZURE_OPENAI_BASE_URL", base_url.as_str()),
+                (
+                    "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+                    "deepseek-v4-pro=ds-prod",
+                ),
+            ],
+        );
+        factory_with_credentials(0, credentials)
+            .respond(
+                &deepseek,
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("Azure response");
+        server.join().expect("server");
+        let request = requests.recv().expect("request");
+        assert_eq!(request.target, "/chat/completions");
+        let sent: Value = serde_json::from_slice(&request.body).expect("body");
+        assert_eq!(sent["model"], "ds-prod");
+    }
+
+    #[test]
+    fn mistral_empty_text_parts_do_not_split_thinking() {
+        let body = concat!(
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"one "}]}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"text","text":""}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"text":"two"}]}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"m","choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (base_url, _requests, server) = test_server(vec![http_response(200, body)]);
+        let message = factory(0)
+            .respond(
+                &model(API_MISTRAL_CONVERSATIONS, base_url),
+                &text_context(),
+                options(agent::CancellationToken::default()),
+            )
+            .expect("Mistral response");
+        server.join().expect("server");
+        assert_eq!(message.content.len(), 2, "{:?}", message.content);
+        assert!(
+            matches!(&message.content[0], llm::ContentBlock::Thinking(block) if block.thinking == "one two")
+        );
+        assert!(
+            matches!(&message.content[1], llm::ContentBlock::Text(block) if block.text == "done")
+        );
+    }
+
+    #[test]
+    fn every_catalog_compat_key_is_consumed_or_explained() {
+        // Keys GoshCoder deliberately leaves unread, with the reason.
+        const UNREAD: &[(&str, &str)] = &[
+            (
+                "supportsMidConvoSystemMessages",
+                "GoshCoder has no transcript system messages: every system prompt is the leading one",
+            ),
+            (
+                "supportsMidConvoToolAdditions",
+                "tools are always declared in full at the top of the request",
+            ),
+            (
+                "supportsMidConvoToolChanges",
+                "native tool changes (inline-tools beta) need transcript system messages",
+            ),
+            (
+                "allowedFallbackModels",
+                "Anthropic server-side fallback is not ported",
+            ),
+        ];
+        let sources = [
+            include_str!("providers.rs"),
+            include_str!("bedrock.rs"),
+            include_str!("mistral.rs"),
+            include_str!("stream.rs"),
+            include_str!("omni_prompt_tools.rs"),
+            include_str!("grok_cli.rs"),
+            include_str!("meta_muse.rs"),
+        ]
+        .map(|source| source.split("#[cfg(test)]").next().unwrap_or_default());
+        let mut keys = BTreeSet::new();
+        for document in [
+            include_str!("../data/catalog.json"),
+            include_str!("../data/catalog_extra.json"),
+        ] {
+            let catalog: Value = serde_json::from_str(document).expect("catalog");
+            for models in catalog.as_object().expect("providers").values() {
+                for model in models.as_object().expect("models").values() {
+                    if let Some(compat) = model.get("compat").and_then(Value::as_object) {
+                        keys.extend(compat.keys().cloned());
+                    }
+                }
+            }
+        }
+        let unexplained = keys
+            .iter()
+            .filter(|key| {
+                let literal = format!("\"{key}\"");
+                !UNREAD.iter().any(|(unread, _)| unread == key)
+                    && !sources.iter().any(|source| source.contains(&literal))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unexplained.is_empty(),
+            "compat keys neither read nor explained: {unexplained:?}"
+        );
+        for (key, _) in UNREAD {
+            assert!(keys.contains(*key), "stale UNREAD entry {key}");
+        }
     }
 }

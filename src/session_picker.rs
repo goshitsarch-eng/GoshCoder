@@ -122,7 +122,8 @@ pub fn describe_session(
     }
     let title = info.title();
     if !title.is_empty() && title != info.id {
-        parts.push(title.to_owned());
+        // Titles come from the transcript; never let one drive the terminal.
+        parts.push(crate::markdown::sanitize_terminal_text(title));
     }
     (label.to_owned(), parts.join(" · "))
 }
@@ -163,7 +164,7 @@ fn choose_from_sessions<R: BufRead, W: Write>(
     }
     writeln!(
         output,
-        "choose a number, or press Enter to start a new session:"
+        "choose a number, type words to search, or press Enter to start a new session:"
     )?;
     output.flush()?;
 
@@ -186,16 +187,54 @@ fn choose_from_sessions<R: BufRead, W: Write>(
             Ok(selected) if (1..=sessions.len()).contains(&selected) => {
                 return Ok(Some(sessions[selected - 1].clone()));
             }
-            _ => {
+            Ok(_) => {
                 writeln!(
                     output,
                     "choose a number between 1 and {}, or press Enter for a new session:",
                     sessions.len()
                 )?;
-                output.flush()?;
+            }
+            Err(_) => {
+                let matches = search_sessions(sessions, choice);
+                match matches.as_slice() {
+                    [only] => return Ok(Some(sessions[*only].clone())),
+                    [] => writeln!(
+                        output,
+                        "no saved session matches {choice:?}; try other words, a number, or Enter for a new session:"
+                    )?,
+                    several => {
+                        let labels = sessionlog::short_ids(sessions);
+                        for &index in several {
+                            let (label, description) =
+                                describe_session(&sessions[index], &labels[index], false, false);
+                            writeln!(output, "{:>3}  {label}  {description}", index + 1)?;
+                        }
+                        writeln!(
+                            output,
+                            "{} sessions match; choose a number, or type more words:",
+                            several.len()
+                        )?;
+                    }
+                }
             }
         }
+        output.flush()?;
     }
+}
+
+/// Indexes of the sessions that contain every word of `query`, ignoring
+/// case (see [`matches_session`]).
+fn search_sessions(sessions: &[SessionInfo], query: &str) -> Vec<usize> {
+    let terms = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| matches_session(session, &terms))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn format_modified(modified: SystemTime) -> String {
@@ -276,6 +315,39 @@ mod tests {
     }
 
     #[test]
+    fn picker_searches_and_narrows_until_one_session_matches() {
+        let sessions = vec![
+            session(
+                "aaaa1111-0000-7000-8000-000000000000",
+                "SSE fix",
+                "",
+                "streaming reader retry",
+            ),
+            session(
+                "bbbb2222-0000-7000-8000-000000000000",
+                "tax",
+                "",
+                "tax returns and retry",
+            ),
+            session(
+                "cccc3333-0000-7000-8000-000000000000",
+                "notes",
+                "",
+                "garden",
+            ),
+        ];
+        // "retry" matches two: they are listed and the picker asks again;
+        // "nothing" matches none; "Streaming RETRY" settles on one.
+        let mut input = Cursor::new("retry\nnothing\nStreaming RETRY\n");
+        let mut output = Vec::new();
+        let selected = choose_from_sessions(&sessions, &mut input, &mut output).expect("choose");
+        assert_eq!(selected.expect("selection").id, sessions[0].id);
+        let rendered = String::from_utf8(output).expect("output");
+        assert!(rendered.contains("2 sessions match"), "{rendered}");
+        assert!(rendered.contains("no saved session matches"), "{rendered}");
+    }
+
+    #[test]
     fn picker_allows_a_new_session_and_asks_again_after_a_bad_index() {
         let sessions = vec![session("aaaa1111-0000-7000-8000-000000000000", "", "", "")];
         let mut output = Vec::new();
@@ -284,19 +356,18 @@ mod tests {
                 .expect("new session choice")
                 .is_none()
         );
-        // Out of range or not a number: asked again, not an error.
+        // Out of range, or words that match nothing: asked again, not an error.
         let mut output = Vec::new();
         let selected =
             choose_from_sessions(&sessions, &mut Cursor::new("0\nabc\n1\n"), &mut output)
                 .expect("a later valid choice")
                 .expect("a session");
         assert_eq!(selected.id, sessions[0].id);
+        let output = String::from_utf8(output).expect("utf-8");
+        assert_eq!(output.matches("choose a number between 1 and 1").count(), 1);
         assert_eq!(
-            String::from_utf8(output)
-                .expect("utf-8")
-                .matches("choose a number between 1 and 1")
-                .count(),
-            2
+            output.matches("no saved session matches \"abc\"").count(),
+            1
         );
         // Input that ends without a choice is still an error.
         assert!(choose_from_sessions(&sessions, &mut Cursor::new("0\n"), &mut Vec::new()).is_err());

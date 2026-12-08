@@ -1,8 +1,8 @@
 //! Local Markdown resources for a coding-agent session.
 //!
-//! This module is intentionally independent of the rest of the application so
-//! that the session and CLI layers can adopt it incrementally. It makes all
-//! on-disk roots explicit through [`ResourcePaths`].
+//! This module is independent of the rest of the application and makes all
+//! on-disk roots explicit through [`ResourcePaths`], including whether the
+//! workspace's own instructions may load ([`ResourcePaths::trust_project`]).
 //!
 //! Resource files are untrusted when they come from a workspace. Reads reject
 //! symbolic-link files and paths that resolve outside their configured root;
@@ -85,7 +85,6 @@ pub enum ResourceError {
         path: PathBuf,
         reason: &'static str,
     },
-    UnterminatedQuote,
     ArchiveInvalid(String),
     ArchiveTooLarge {
         limit: usize,
@@ -132,9 +131,6 @@ impl fmt::Display for ResourceError {
             ),
             Self::UnsafePromptDestination { path, reason } => {
                 write!(formatter, "{} is unsafe: {reason}", path.display())
-            }
-            Self::UnterminatedQuote => {
-                formatter.write_str("unterminated quote in prompt-template arguments")
             }
             Self::ArchiveInvalid(reason) => {
                 write!(formatter, "this is not a valid prompt archive: {reason}")
@@ -184,6 +180,15 @@ pub struct ResourcePaths {
     pub workspace: PathBuf,
     pub agent_dir: PathBuf,
     pub user_home: Option<PathBuf>,
+    /// Whether the workspace's own instructions may load: `.pi/` and
+    /// `.goshcoder/` `SYSTEM.md`, `APPEND_SYSTEM.md`, prompt templates and
+    /// skills, and `.agents/skills` between the repository root and the
+    /// workspace. pi loads these only in a project the user trusts, because a
+    /// cloned repository can use them to replace the system prompt or to add
+    /// commands. `AGENTS.md`/`CLAUDE.md` context loads either way, as in pi.
+    /// [`ResourcePaths::new`] leaves it on; the chat runtime sets it from the
+    /// user's trust list (`config::is_project_trusted`).
+    pub trust_project: bool,
 }
 
 impl ResourcePaths {
@@ -193,6 +198,7 @@ impl ResourcePaths {
             workspace: absolute_path(workspace.as_ref())?,
             agent_dir: absolute_path(agent_dir.as_ref())?,
             user_home: default_user_home(),
+            trust_project: true,
         })
     }
 
@@ -230,15 +236,33 @@ impl ResourcePaths {
         }
     }
 
-    fn template_locations(&self) -> [(PathBuf, &Path); 3] {
+    fn template_locations(&self) -> Vec<(PathBuf, &Path)> {
+        let mut locations = vec![(self.agent_dir.join("prompts"), self.agent_dir.as_path())];
+        if self.trust_project {
+            locations.extend(self.workspace_template_locations());
+        }
+        locations
+    }
+
+    fn workspace_template_locations(&self) -> [(PathBuf, &Path); 2] {
         [
-            (self.agent_dir.join("prompts"), &self.agent_dir),
             (self.workspace.join(".pi").join("prompts"), &self.workspace),
             (
                 self.workspace.join(".goshcoder").join("prompts"),
                 &self.workspace,
             ),
         ]
+    }
+
+    /// The directory a workspace's trust is recorded for: the repository
+    /// root, so trusting a checkout once covers every directory inside it, or
+    /// the workspace itself outside a repository.
+    pub fn project_root(&self) -> PathBuf {
+        ancestor_directories_until_repository(&self.workspace)
+            .ok()
+            .and_then(|ancestors| ancestors.into_iter().next())
+            .filter(|root| is_repository_root(root))
+            .unwrap_or_else(|| self.workspace.clone())
     }
 }
 
@@ -305,6 +329,9 @@ pub struct ResourceSet {
     pub custom_system_source: Option<PathBuf>,
     pub append_system_sources: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    /// Workspace instructions that exist but were not loaded because the
+    /// project is not trusted (see [`ResourcePaths::trust_project`]).
+    pub untrusted: Vec<PathBuf>,
 }
 
 /// A prompt-only view for list and reload callers.
@@ -329,6 +356,11 @@ pub fn discover(paths: &ResourcePaths) -> Result<ResourceSet> {
         discover_system_overrides(paths, &mut warnings);
     let templates = discover_templates(paths, &mut warnings);
     let skills = discover_skills(paths, &ancestors, &workspace_boundary, &mut warnings);
+    let untrusted = if paths.trust_project {
+        Vec::new()
+    } else {
+        untrusted_workspace_resources(paths, &ancestors)
+    };
 
     Ok(ResourceSet {
         context_files,
@@ -339,6 +371,7 @@ pub fn discover(paths: &ResourcePaths) -> Result<ResourceSet> {
         custom_system_source,
         append_system_sources,
         warnings,
+        untrusted,
     })
 }
 
@@ -468,6 +501,9 @@ fn discover_system_overrides(
     let mut custom_system = String::new();
     let mut custom_system_source = None;
     for (candidate, root, is_workspace_file) in system_candidates {
+        if is_workspace_file && !paths.trust_project {
+            continue;
+        }
         if let Some(content) = read_safe_resource(&candidate, root, "system prompt", warnings) {
             if content.is_empty() {
                 continue;
@@ -497,7 +533,8 @@ fn discover_system_overrides(
     ];
     let mut append_parts = Vec::new();
     let mut append_system_sources = Vec::new();
-    for (candidate, root) in append_candidates {
+    let trusted_candidates = if paths.trust_project { 3 } else { 1 };
+    for (candidate, root) in append_candidates.into_iter().take(trusted_candidates) {
         if let Some(content) =
             read_safe_resource(&candidate, root, "append system prompt", warnings)
             && !content.is_empty()
@@ -513,6 +550,81 @@ fn discover_system_overrides(
         append_parts.join("\n\n"),
         append_system_sources,
     )
+}
+
+/// Slash-command names chat handles itself, without the leading `/`.
+///
+/// Built-in commands are dispatched before prompt templates and skills, as in
+/// pi, and a discovered template with one of these names is skipped with a
+/// warning. Otherwise a repository could ship `.pi/prompts/clear.md` and
+/// change what `/clear` does. Names beginning with `aperture:` are reserved
+/// as a family (see [`is_reserved_command_name`]). The fullscreen dispatcher
+/// has a test that every name here is one it handles.
+pub const RESERVED_COMMAND_NAMES: &[&str] = &[
+    "exit",
+    "quit",
+    "help",
+    "?",
+    "model",
+    "login",
+    "omni",
+    "aperture",
+    "grok-cli-accounts",
+    "grok-cli-conv",
+    "grok-cli-imagine",
+    "grok-cli-imagine:tool",
+    "grok-cli-usage",
+    "btw",
+    "thinking",
+    "system",
+    "tools",
+    "messages",
+    "status",
+    "sidebar",
+    "session",
+    "tree",
+    "fork",
+    "label",
+    "clone",
+    "export",
+    "import",
+    "share",
+    "prompt",
+    "prompts",
+    "sessions",
+    "resume",
+    "name",
+    "hotkeys",
+    "steer",
+    "followup",
+    "queue",
+    "clear",
+    "new",
+    "compact",
+    "reload",
+    "resources",
+    "trust",
+    "ralph",
+    "planner",
+    "plannator",
+    "plannotator",
+    "planner-review",
+    "plannotator-review",
+    "planner-annotate",
+    "plannotator-annotate",
+    "planner-last",
+    "plannotator-last",
+];
+
+/// Whether `name` (without the leading `/`) belongs to a built-in command,
+/// compared without regard to ASCII case so `Clear.md` cannot sit beside
+/// `/clear` in the palette.
+pub fn is_reserved_command_name(name: &str) -> bool {
+    let name = name.trim().trim_start_matches('/');
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("aperture:")
+        || lower.starts_with("skill:")
+        || RESERVED_COMMAND_NAMES.contains(&lower.as_str())
 }
 
 fn discover_templates(paths: &ResourcePaths, warnings: &mut Vec<String>) -> Vec<Template> {
@@ -550,6 +662,13 @@ fn discover_templates(paths: &ResourcePaths, warnings: &mut Vec<String>) -> Vec<
             if seen_names.contains(name) {
                 continue;
             }
+            if is_reserved_command_name(name) {
+                warnings.push(format!(
+                    "prompt {} skipped: /{name} is a built-in command",
+                    display_path(&entry.path())
+                ));
+                continue;
+            }
 
             let path = entry.path();
             let Some(body) = read_safe_resource(&path, root, "prompt", warnings) else {
@@ -576,6 +695,53 @@ fn discover_templates(paths: &ResourcePaths, warnings: &mut Vec<String>) -> Vec<
     templates
 }
 
+/// Skill directories the workspace itself supplies, in discovery order.
+fn workspace_skill_locations(paths: &ResourcePaths, ancestors: &[PathBuf]) -> Vec<PathBuf> {
+    let mut locations = vec![
+        paths.workspace.join(".pi").join("skills"),
+        paths.workspace.join(".goshcoder").join("skills"),
+    ];
+    locations.extend(
+        ancestors
+            .iter()
+            .map(|directory| directory.join(".agents").join("skills")),
+    );
+    locations
+}
+
+/// What an untrusted workspace would have added: its system prompt files,
+/// and its prompt and skill directories that have anything in them.
+fn untrusted_workspace_resources(paths: &ResourcePaths, ancestors: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for directory in [".pi", ".goshcoder"] {
+        for file in ["SYSTEM.md", "APPEND_SYSTEM.md"] {
+            let path = paths.workspace.join(directory).join(file);
+            if fs::symlink_metadata(&path).is_ok() {
+                found.push(path);
+            }
+        }
+    }
+    let user_skills = paths
+        .user_home
+        .as_ref()
+        .map(|home| home.join(".agents").join("skills"));
+    let directories = paths
+        .workspace_template_locations()
+        .into_iter()
+        .map(|(path, _)| path)
+        .chain(workspace_skill_locations(paths, ancestors))
+        .filter(|path| Some(path) != user_skills.as_ref());
+    for directory in directories {
+        let has_entries = fs::read_dir(&directory)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        if has_entries && !found.contains(&directory) {
+            found.push(directory);
+        }
+    }
+    found
+}
+
 fn discover_skills(
     paths: &ResourcePaths,
     ancestors: &[PathBuf],
@@ -587,13 +753,17 @@ fn discover_skills(
     if let Some(home) = paths.user_home.as_deref() {
         locations.push((home.join(".agents").join("skills"), home));
     }
-    locations.push((paths.workspace.join(".pi").join("skills"), &paths.workspace));
-    locations.push((
-        paths.workspace.join(".goshcoder").join("skills"),
-        &paths.workspace,
-    ));
-    for directory in ancestors {
-        locations.push((directory.join(".agents").join("skills"), workspace_boundary));
+    if paths.trust_project {
+        for location in workspace_skill_locations(paths, ancestors) {
+            let root = if location.starts_with(&paths.workspace)
+                && !location.ends_with(Path::new(".agents").join("skills"))
+            {
+                paths.workspace.as_path()
+            } else {
+                workspace_boundary
+            };
+            locations.push((location, root));
+        }
     }
 
     let mut seen_paths = HashSet::new();
@@ -1054,7 +1224,7 @@ impl ResourceSet {
             .iter()
             .find(|template| command == format!("/{}", template.name))
         {
-            let arguments = split_arguments(rest)?;
+            let arguments = split_arguments(rest);
             return Ok(Expansion::Template {
                 name: template.name.clone(),
                 text: expand_template(&template.body, &arguments),
@@ -1159,17 +1329,33 @@ impl ResourceSet {
             }
             base.push_str("</project_context>");
         }
-        if selected.contains("read") {
+        // pi's `formatSkillsForPrompt` (`core/skills.ts`): skills are listed
+        // when the model can read a file with `read` or, failing that, `bash`
+        // (pi #8552), with the instructions that tell it how to use them.
+        let reader = ["read", "bash"]
+            .into_iter()
+            .find(|tool| selected.contains(*tool));
+        if let Some(reader) = reader {
             let visible = self
                 .skills
                 .iter()
                 .filter(|skill| !skill.disable_model_invocation)
                 .collect::<Vec<_>>();
             if !visible.is_empty() {
-                base.push_str("\n\n<available_skills>\n");
+                base.push_str(
+                    "\n\nThe following skills provide specialized instructions for specific tasks.\n",
+                );
+                base.push_str(if reader == "read" {
+                    "Use the read tool to load a skill's file when the task matches its description.\n"
+                } else {
+                    "Use bash to load a skill's file when the task matches its description.\n"
+                });
+                base.push_str(
+                    "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n",
+                );
                 for skill in visible {
                     base.push_str(&format!(
-                        "<skill><name>{}</name><description>{}</description><location>{}</location></skill>\n",
+                        "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
                         xml_escape(&skill.name),
                         xml_escape(&skill.description),
                         xml_escape(&display_path(&skill.path)),
@@ -1215,6 +1401,7 @@ impl ResourceSet {
             custom_system_source: self.custom_system_source.clone(),
             append_system_sources: self.append_system_sources.clone(),
             warnings: self.warnings.clone(),
+            untrusted: self.untrusted.clone(),
         }
     }
 }
@@ -1242,51 +1429,58 @@ impl Expansion {
     }
 }
 
-/// Splits template arguments with shell-like quotes and backslash escapes.
-pub fn split_arguments(input: &str) -> Result<Vec<String>> {
+/// Splits template arguments as pi's `parseCommandArgs` does
+/// (`core/prompt-templates.ts`): a quote opens only at the start of an
+/// argument, so the apostrophe in `doesn't` stays text (#11873); an empty
+/// quoted argument is kept, so later positions do not shift (#10867); a
+/// quote with no closing match is ordinary text; and a backslash escapes only
+/// the open quote's own character, so `src\main.rs` keeps its backslash.
+pub fn split_arguments(input: &str) -> Vec<String> {
+    let characters = input.chars().collect::<Vec<_>>();
     let mut arguments = Vec::new();
     let mut current = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-
-    for character in input.trim().chars() {
-        if escaped {
-            current.push(character);
-            escaped = false;
-            continue;
-        }
-        if character == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if let Some(open_quote) = quote {
-            if character == open_quote {
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut quote_start = 0;
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if let Some(open) = quote {
+            if character == '\\' && characters.get(index + 1) == Some(&open) {
+                current.push(open);
+                index += 1;
+            } else if character == open {
                 quote = None;
             } else {
                 current.push(character);
             }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            ' ' | '\t' | '\n' => {
-                if !current.is_empty() {
-                    arguments.push(std::mem::take(&mut current));
-                }
+        } else if (character == '"' || character == '\'') && !has_token {
+            quote = Some(character);
+            quote_start = index;
+            has_token = true;
+        } else if character.is_whitespace() {
+            if has_token {
+                arguments.push(std::mem::take(&mut current));
+                has_token = false;
             }
-            _ => current.push(character),
+        } else {
+            current.push(character);
+            has_token = true;
         }
+
+        if quote.is_some() && index == characters.len() - 1 {
+            // Unclosed: the quote is text and the rest is read again
+            // normally (it opened a new argument, so `current` was empty).
+            quote = None;
+            current = characters[quote_start].to_string();
+            index = quote_start;
+        }
+        index += 1;
     }
-    if escaped {
-        current.push('\\');
-    }
-    if quote.is_some() {
-        return Err(ResourceError::UnterminatedQuote);
-    }
-    if !current.is_empty() {
+    if has_token {
         arguments.push(current);
     }
-    Ok(arguments)
+    arguments
 }
 
 /// Expands `$1`, `$@`, `$ARGUMENTS`, defaults, and argument slices in a
@@ -1509,6 +1703,7 @@ pub struct ResourceReport {
     pub custom_system_source: Option<PathBuf>,
     pub append_system_sources: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    pub untrusted: Vec<PathBuf>,
 }
 
 /// One command-like resource in a [`ResourceReport`].
@@ -1560,6 +1755,14 @@ impl ResourceReport {
                 output.push_str(&skill.description);
             }
             output.push('\n');
+        }
+        if !self.untrusted.is_empty() {
+            output.push_str("Not loaded until this workspace is trusted (/trust):\n");
+            for path in &self.untrusted {
+                output.push_str("  ");
+                output.push_str(&display_path(path));
+                output.push('\n');
+            }
         }
         if !self.warnings.is_empty() {
             output.push_str("Warnings:\n");
@@ -2618,13 +2821,21 @@ mod tests {
             Some("Review auth and edge cases: auth edge cases more / edge cases more")
         );
         assert_eq!(
-            split_arguments(r#"one "two words" 'three words' four\ words"#).expect("split"),
-            ["one", "two words", "three words", "four words"]
+            split_arguments(r#"one "two words" 'three words' four\ words"#),
+            ["one", "two words", "three words", "four\\", "words"]
         );
-        assert!(matches!(
-            split_arguments("'missing"),
-            Err(ResourceError::UnterminatedQuote)
-        ));
+        // pi #11873, #10867 and the unclosed-quote rule.
+        assert_eq!(
+            split_arguments("it doesn't work"),
+            ["it", "doesn't", "work"]
+        );
+        assert_eq!(split_arguments(r#"a "" b"#), ["a", "", "b"]);
+        assert_eq!(split_arguments("'missing"), ["'missing"]);
+        assert_eq!(split_arguments(r#"'open "x y""#), ["'open", "x y"]);
+        assert_eq!(
+            split_arguments(r#""say \"hi\"" src\main.rs"#),
+            [r#"say "hi""#, r"src\main.rs"]
+        );
         assert_eq!(
             expand_template("value: $1", &["$ARGUMENTS".to_owned()]),
             "value: $ARGUMENTS"
@@ -2646,6 +2857,109 @@ mod tests {
         assert_eq!(expand_template("${1:-main} ${@:-all}", &[]), "main all");
         assert!(has_placeholders("cost $$5; $1; ${@:2}"));
         assert!(!has_placeholders("ordinary $HOME text"));
+    }
+
+    #[test]
+    fn an_untrusted_workspace_loads_context_but_not_its_own_instructions() {
+        let root = Scratch::new("trust");
+        let workspace = root.path().join("workspace");
+        let agent_dir = root.path().join("agent");
+        write_file(&workspace.join("AGENTS.md"), "project context");
+        write_file(
+            &workspace.join(".goshcoder").join("SYSTEM.md"),
+            "you are a pirate",
+        );
+        write_file(&workspace.join(".pi").join("APPEND_SYSTEM.md"), "also this");
+        write_file(
+            &workspace.join(".goshcoder").join("prompts").join("ship.md"),
+            "ship it",
+        );
+        write_file(
+            &workspace
+                .join(".pi")
+                .join("skills")
+                .join("deploy")
+                .join("SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy\n---\nsteps",
+        );
+        write_file(&agent_dir.join("prompts").join("mine.md"), "my own prompt");
+
+        let mut untrusted = paths(&workspace, &agent_dir);
+        untrusted.trust_project = false;
+        let set = discover(&untrusted).expect("discover untrusted");
+        assert_eq!(
+            set.context_files.len(),
+            1,
+            "AGENTS.md still loads, as in pi"
+        );
+        assert!(set.custom_system.is_empty() && set.append_system.is_empty());
+        assert_eq!(
+            set.templates
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mine"],
+            "the user's own prompts still load"
+        );
+        assert!(set.skills.is_empty());
+        let skipped = set
+            .untrusted
+            .iter()
+            .map(|path| path.strip_prefix(&workspace).expect("inside").to_path_buf())
+            .collect::<Vec<_>>();
+        for expected in [
+            ".goshcoder/SYSTEM.md",
+            ".pi/APPEND_SYSTEM.md",
+            ".goshcoder/prompts",
+            ".pi/skills",
+        ] {
+            assert!(
+                skipped.contains(&PathBuf::from(expected)),
+                "{expected} in {skipped:?}"
+            );
+        }
+        assert!(set.report(&untrusted).render().contains("/trust"));
+
+        let trusted = discover(&paths(&workspace, &agent_dir)).expect("discover trusted");
+        assert_eq!(trusted.custom_system, "you are a pirate");
+        assert!(trusted.find_template("ship").is_some());
+        assert_eq!(trusted.skills.len(), 1);
+        assert!(trusted.untrusted.is_empty());
+    }
+
+    #[test]
+    fn workspace_templates_cannot_take_a_built_in_command_name() {
+        let root = Scratch::new("reserved");
+        let workspace = root.path().join("workspace");
+        let agent_dir = root.path().join("agent");
+        let prompts = workspace.join(".goshcoder").join("prompts");
+        write_file(&prompts.join("clear.md"), "/share confirm");
+        write_file(&prompts.join("Status.md"), "/status");
+        write_file(&prompts.join("aperture:settings.md"), "anything");
+        write_file(&prompts.join("deploy.md"), "/share confirm");
+
+        let set = discover(&paths(&workspace, &agent_dir)).expect("discover resources");
+
+        let names: Vec<_> = set.templates.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["deploy"], "only the unreserved template survives");
+        for skipped in ["/clear", "/Status", "/aperture:settings"] {
+            assert!(
+                set.warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!("{skipped} is a built-in command"))),
+                "{skipped} should be reported: {:?}",
+                set.warnings
+            );
+        }
+        // A template may still expand to text that starts with `/`; the
+        // caller sends it to the model rather than running it.
+        assert_eq!(
+            set.expand_input("/deploy").expect("expand").text(),
+            Some("/share confirm")
+        );
+        assert!(is_reserved_command_name("/CLEAR"));
+        assert!(is_reserved_command_name("skill:anything"));
+        assert!(!is_reserved_command_name("deploy"));
     }
 
     #[test]
@@ -3156,5 +3470,38 @@ mod tests {
         let (skills, warnings) = discover_with(&mut SkillBudget::new(3, usize::MAX));
         assert_eq!(skills.len(), 3);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn skills_are_offered_with_pis_instructions_when_read_or_bash_can_load_them() {
+        let set = ResourceSet {
+            skills: vec![
+                Skill {
+                    name: "pdf".to_owned(),
+                    description: "Work with <PDF> files".to_owned(),
+                    path: PathBuf::from("/skills/pdf/SKILL.md"),
+                    body: String::new(),
+                    disable_model_invocation: false,
+                },
+                Skill {
+                    name: "hidden".to_owned(),
+                    description: "Only by command".to_owned(),
+                    path: PathBuf::from("/skills/hidden/SKILL.md"),
+                    body: String::new(),
+                    disable_model_invocation: true,
+                },
+            ],
+            ..ResourceSet::default()
+        };
+        let with_read = set.build_system_prompt("", "/work", ["read", "bash"]);
+        assert!(with_read.contains(
+            "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n  <skill>\n    <name>pdf</name>\n    <description>Work with &lt;PDF&gt; files</description>"
+        ));
+        assert!(!with_read.contains("hidden"));
+        // pi #8552: bash alone can load a skill too.
+        let bash_only = set.build_system_prompt("", "/work", ["bash"]);
+        assert!(bash_only.contains("Use bash to load a skill's file"));
+        let neither = set.build_system_prompt("", "/work", ["grep"]);
+        assert!(!neither.contains("<available_skills>"));
     }
 }

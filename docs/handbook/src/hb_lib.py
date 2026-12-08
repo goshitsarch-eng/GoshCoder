@@ -15,6 +15,12 @@ META = {
     "branch": "claude/brave-babbage-rkr6ob",
     "audit_date": "2026-10-08",
     "toolchain": "rustc 1.97.0 / cargo 1.97.0",
+    # The 0.7.0 update: what this edition of the handbook describes. The audit
+    # fields above stay as they were, since the findings chapter is the record
+    # of that audit.
+    "current_version": "0.7.0",
+    "current_date": "2026-12-07",
+    "current_toolchain": "Rust 1.100.1 (pinned in rust-toolchain.toml)",
 }
 
 REPO_ROOT = "../../"  # handbook lives in docs/handbook/
@@ -46,6 +52,17 @@ STATUS_LABEL = {
 
 def badge(status):
     return f'<span class="vbadge v-{status}" title="{STATUS_LABEL[status]}">{STATUS_LABEL[status]}</span>'
+
+
+RESOLUTION_LABEL = {
+    "fixed": "Fixed in 0.7.0",
+    "open": "Open",
+    "kept": "Kept as pi does",
+}
+
+
+def res_badge(state):
+    return f'<span class="vbadge res-{state}" title="{RESOLUTION_LABEL[state]}">{RESOLUTION_LABEL[state]}</span>'
 
 
 def sev_badge(sev):
@@ -201,6 +218,7 @@ ol.steps{padding-left:1.3rem} ol.steps li{margin:.3rem 0}
 .vbadge,.sev{font-size:.7rem;font-weight:600;letter-spacing:.02em;border-radius:999px;padding:.08rem .5rem;border:1px solid currentColor;white-space:nowrap;vertical-align:middle}
 .v-runtime{color:var(--v-runtime)}.v-source{color:var(--v-source)}.v-inferred{color:var(--v-inferred)}.v-blocked{color:var(--v-blocked)}.v-na{color:var(--v-na)}.v-docs{color:var(--v-docs)}
 .sev-critical{color:var(--sev-critical)}.sev-high{color:var(--sev-high)}.sev-medium{color:var(--sev-medium)}.sev-low{color:var(--sev-low)}.sev-info{color:var(--sev-info)}
+.res-fixed{color:var(--sev-low)}.res-open{color:var(--sev-medium)}.res-kept{color:var(--sev-info)}
 
 pre.code{position:relative;background:var(--code-bg);color:var(--code-text);border:1px solid var(--border);border-radius:8px;padding:.75rem 1rem;overflow:auto;line-height:1.45}
 pre.code .copy{position:absolute;top:.35rem;right:.35rem;font:600 .72rem var(--sans);padding:.15rem .5rem;border-radius:6px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer;opacity:.85}

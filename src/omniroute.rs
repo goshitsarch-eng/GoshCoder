@@ -1,9 +1,9 @@
 //! OmniRoute configuration, model discovery, and command-layer helpers.
 //!
-//! This module intentionally has no concrete HTTP implementation.  A host
-//! supplies [`HttpTransport`] so this code can build and validate OmniRoute
-//! requests without pretending that a network stack is available.  API keys
-//! are accepted only for requests and are never persisted in [`Config`].
+//! The module takes its HTTP client as an [`HttpTransport`] (`omni_cli.rs`
+//! supplies the real one, tests a scripted one), so requests are built and
+//! validated without a network stack here. API keys are accepted only for
+//! requests and are never persisted in [`Config`].
 
 use std::{
     collections::BTreeMap,
@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -37,10 +37,14 @@ pub const DEFAULT_MAX_TOKENS: u64 = 16_384;
 pub const PUBLIC_API_KEY: &str = "omniroute-public";
 /// Overrides the configured server URL for one process, as in the extension.
 pub const ENV_SERVER_URL: &str = "OMNIROUTE_URL";
-/// OmniRoute's built-in routing aliases. They are always accepted by the
-/// gateway, so they precede the synchronized models whether or not
-/// `/v1/models` lists them.
-pub const AUTO_MODELS: [&str; 7] = [
+/// Comma-separated globs that replace `includeModels`/`excludeModels` for one
+/// process (upstream `shared.ts` `loadConfig`). They are never written back.
+pub const ENV_INCLUDE_MODELS: &str = "OMNIROUTE_INCLUDE_MODELS";
+pub const ENV_EXCLUDE_MODELS: &str = "OMNIROUTE_EXCLUDE_MODELS";
+/// OmniRoute's built-in routing aliases (upstream `shared.ts` `AUTO_MODELS`).
+/// They are always accepted by the gateway, so they precede the synchronized
+/// models whether or not `/v1/models` lists them.
+pub const AUTO_MODELS: [&str; 12] = [
     "auto",
     "auto/coding",
     "auto/fast",
@@ -48,11 +52,20 @@ pub const AUTO_MODELS: [&str; 7] = [
     "auto/offline",
     "auto/smart",
     "auto/lkgp",
+    "auto/best-chat",
+    "auto/best-coding",
+    "auto/best-fast",
+    "auto/best-vision",
+    "auto/best-reasoning",
 ];
 /// Health probes get the same budget as the extension: the origin can cold
 /// start after idle, so one tight attempt reported a false "unreachable".
 pub const HEALTH_TIMEOUT_SECS: u64 = 10;
 pub const HEALTH_ATTEMPTS: usize = 2;
+/// The lightweight liveness endpoint tried before `/v1/models`, with the
+/// extension's short budget (upstream `shared.ts` `checkHealth`).
+pub const PING_PATH: &str = "/api/health/ping";
+pub const PING_TIMEOUT_SECS: u64 = 3;
 /// `/omni test` waits for a real completion, so it gets a longer budget.
 pub const TEST_TIMEOUT_SECS: u64 = 20;
 pub const MAX_CONFIG_BYTES: usize = 4 << 20;
@@ -90,6 +103,11 @@ pub enum OmniRouteError {
     HttpStatus {
         status: u16,
         body: String,
+    },
+    /// The gateway answered but refused the key (401/403). It is reachable,
+    /// so this is reported apart from an outage.
+    KeyRejected {
+        status: u16,
     },
     Io(io::Error),
     UnknownCommand(String),
@@ -141,6 +159,10 @@ impl fmt::Display for OmniRouteError {
             Self::HttpStatus { status, body } => {
                 write!(formatter, "OmniRoute returned {status}: {body}")
             }
+            Self::KeyRejected { status } => write!(
+                formatter,
+                "OmniRoute rejected the API key (HTTP {status}); enter the right key with /omni setup or set OMNIROUTE_API_KEY"
+            ),
             Self::Io(error) => error.fmt(formatter),
             Self::UnknownCommand(command) => write!(
                 formatter,
@@ -196,10 +218,39 @@ pub struct Config {
         skip_serializing_if = "String::is_empty"
     )]
     pub dashboard_url: String,
+    /// What the last sync imported. Every sync replaces it, so nothing the
+    /// user sets belongs here; the keys below hold the user's choices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Model>,
     #[serde(rename = "syncedAt", default, skip_serializing_if = "Option::is_none")]
     pub synced_at: Option<i64>,
+    /// Model-id globs kept in the picker; empty keeps every model. Routing
+    /// aliases are exempt, as upstream's `shouldIncludeModel` makes them.
+    #[serde(
+        rename = "includeModels",
+        default,
+        deserialize_with = "deserialize_globs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub include_models: Vec<String>,
+    /// Model-id globs hidden from the picker, routing aliases included.
+    #[serde(
+        rename = "excludeModels",
+        default,
+        deserialize_with = "deserialize_globs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub exclude_models: Vec<String>,
+    /// Model-id globs served through the prompt-emulated tool adapter. Upstream
+    /// has no such switch since 3.1.0; it lives here rather than on a model so
+    /// that a sync, which replaces `models`, cannot drop it.
+    #[serde(
+        rename = "promptToolModels",
+        default,
+        deserialize_with = "deserialize_globs",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub prompt_tool_models: Vec<String>,
 }
 
 impl Default for Config {
@@ -209,6 +260,9 @@ impl Default for Config {
             dashboard_url: String::new(),
             models: Vec::new(),
             synced_at: None,
+            include_models: Vec::new(),
+            exclude_models: Vec::new(),
+            prompt_tool_models: Vec::new(),
         }
     }
 }
@@ -289,9 +343,7 @@ impl Config {
         let path = &resolve_write_target(path.as_ref());
         let normalized = Self {
             server_url: normalize_server_url(&self.server_url)?,
-            dashboard_url: self.dashboard_url.clone(),
-            models: self.models.clone(),
-            synced_at: self.synced_at,
+            ..self.clone()
         };
         let mut contents =
             serde_json::to_vec_pretty(&normalized).map_err(OmniRouteError::ConfigEncode)?;
@@ -336,9 +388,130 @@ impl Config {
     }
 
     /// Converts all stored gateway metadata into the live provider catalog
-    /// shape used by an OpenAI-completions runtime.
+    /// shape used by an OpenAI-completions runtime, filtered by the file's
+    /// own globs.
     pub fn live_catalog(&self) -> LiveCatalog {
-        LiveCatalog::from_config(self)
+        self.live_catalog_with(&FilterOverrides::default())
+    }
+
+    /// As [`Config::live_catalog`], with the environment's filter globs in
+    /// place of the file's where they are set.
+    pub fn live_catalog_with(&self, overrides: &FilterOverrides) -> LiveCatalog {
+        LiveCatalog::from_config(self, &ModelFilter::new(self, overrides))
+    }
+
+    /// Whether `model` is served through the prompt-emulated tool adapter: the
+    /// gateway reported `tool_calling: false`, or the user listed it.
+    pub fn uses_prompt_tools(&self, model: &Model) -> bool {
+        model.tool_calling == Some(false)
+            || self
+                .prompt_tool_models
+                .iter()
+                .any(|pattern| glob_matches(pattern, &model.id))
+    }
+}
+
+/// Accepts a glob list as a JSON array or, like the upstream config and its
+/// environment overrides, one comma-separated string.
+fn deserialize_globs<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => parse_globs(&text),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Splits a comma-separated glob list, dropping blanks.
+pub fn parse_globs(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Matches upstream's `globMatches`: `*` is any run of characters (`/`
+/// included), `?` is one character, everything else is literal, and the
+/// whole id must match.
+pub fn glob_matches(pattern: &str, value: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
+    let (mut p, mut v) = (0, 0);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while v < value.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            backtrack = Some((p, v));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == value[v]) {
+            p += 1;
+            v += 1;
+        } else if let Some((star, matched)) = backtrack {
+            p = star + 1;
+            v = matched + 1;
+            backtrack = Some((star, matched + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|character| *character == '*')
+}
+
+/// `OMNIROUTE_INCLUDE_MODELS`/`OMNIROUTE_EXCLUDE_MODELS`, when set. They
+/// replace the file's lists for this process only.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FilterOverrides {
+    pub include: Option<String>,
+    pub exclude: Option<String>,
+}
+
+impl FilterOverrides {
+    /// Reads both variables through `lookup`; blank values count as unset.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let read = |name| lookup(name).filter(|value: &String| !value.trim().is_empty());
+        Self {
+            include: read(ENV_INCLUDE_MODELS),
+            exclude: read(ENV_EXCLUDE_MODELS),
+        }
+    }
+}
+
+/// The picker's view of the synchronized list (upstream `shouldIncludeModel`).
+/// It is applied when the catalog is built rather than at sync, so editing a
+/// glob takes effect without a sync and the stored list stays complete.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelFilter {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl ModelFilter {
+    pub fn new(config: &Config, overrides: &FilterOverrides) -> Self {
+        Self {
+            include: overrides
+                .include
+                .as_deref()
+                .map_or_else(|| config.include_models.clone(), parse_globs),
+            exclude: overrides
+                .exclude
+                .as_deref()
+                .map_or_else(|| config.exclude_models.clone(), parse_globs),
+        }
+    }
+
+    pub fn allows(&self, id: &str) -> bool {
+        let included = is_auto_model(id)
+            || self.include.is_empty()
+            || self.include.iter().any(|pattern| glob_matches(pattern, id));
+        included && !self.exclude.iter().any(|pattern| glob_matches(pattern, id))
     }
 }
 
@@ -634,8 +807,9 @@ impl ModelCost {
     }
 }
 
-/// Metadata for one OmniRoute model. `tool_calling == Some(false)` opts into
-/// the prompt-emulated tool adapter for web/chat-only models.
+/// Metadata for one OmniRoute model. A gateway-reported `tool_calling ==
+/// Some(false)` selects the prompt-emulated tool adapter; the user's own
+/// choice lives in [`Config::prompt_tool_models`].
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Model {
     #[serde(default)]
@@ -681,7 +855,7 @@ impl Model {
         LiveModel {
             id: self.id.clone(),
             name: first_nonempty(&self.name, &human_name(&self.id)).to_owned(),
-            api: if self.tool_calling == Some(false) {
+            api: if config.uses_prompt_tools(self) {
                 PROMPT_TOOLS_API.to_owned()
             } else {
                 OPENAI_COMPLETIONS_API.to_owned()
@@ -763,12 +937,13 @@ pub struct LiveCatalog {
 impl LiveCatalog {
     /// The routing aliases come first, then the synchronized models in their
     /// stored order; an alias the gateway also listed keeps its listed
-    /// metadata.
-    pub fn from_config(config: &Config) -> Self {
+    /// metadata. Models the filter rejects are left out.
+    pub fn from_config(config: &Config, filter: &ModelFilter) -> Self {
         let models = auto_models()
             .into_iter()
             .filter(|auto| !config.models.iter().any(|model| model.id == auto.id))
             .chain(config.models.iter().cloned())
+            .filter(|model| filter.allows(&model.id))
             .map(|model| model.live_model(config))
             .collect();
         Self {
@@ -884,6 +1059,7 @@ pub fn decode_model(value: &Value) -> Option<Model> {
         reasoning,
         tool_calling,
         capabilities,
+        pricing,
     } = source;
     let id = id.unwrap_or_default();
     if id.trim().is_empty() {
@@ -935,8 +1111,36 @@ pub fn decode_model(value: &Value) -> Option<Model> {
             || capabilities.thinking.unwrap_or(false),
         input,
         tool_calling,
+        cost: gateway_cost(pricing.as_ref()),
         ..Model::default()
     })
+}
+
+/// Maps `/v1/models` `pricing` onto the model cost the way upstream's
+/// `normalizeCost` does (98ba0cb): the units already match (dollars per
+/// million tokens), `cached` is a cache read and `cache_creation` a cache
+/// write, and anything missing, negative, or not a number is zero. Read as
+/// loose JSON so one odd field cannot drop the whole model.
+fn gateway_cost(pricing: Option<&Value>) -> ModelCost {
+    let Some(pricing) = pricing.and_then(Value::as_object) else {
+        return ModelCost::default();
+    };
+    let rate = |name: &str| {
+        pricing
+            .get(name)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(0.0)
+    };
+    ModelCost {
+        rates: ModelCostRates {
+            input: rate("input"),
+            output: rate("output"),
+            cache_read: rate("cached"),
+            cache_write: rate("cache_creation"),
+        },
+        tiers: Vec::new(),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -971,6 +1175,8 @@ struct GatewayModel {
     tool_calling: Option<bool>,
     #[serde(default)]
     capabilities: Option<GatewayCapabilities>,
+    #[serde(default)]
+    pricing: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1089,6 +1295,8 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub body: Option<Vec<u8>>,
+    /// A tighter deadline than the transport's own, when the request has one.
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1148,14 +1356,54 @@ impl<'a, T: HttpTransport + ?Sized> Client<'a, T> {
         }
     }
 
-    /// Probes `/v1/models` and returns only transport/protocol errors. Like
-    /// the upstream extension it tries twice: the first attempt warms an
-    /// origin that cold-started after idle, the retry then succeeds.
-    pub fn health(&self) -> Result<()> {
+    /// Probes the gateway the way upstream's `checkHealth` does (c4f721f,
+    /// c891f90): the lightweight `/api/health/ping` first, then `/v1/models`
+    /// when the ping is not served. A 401/403 is a reachable gateway that
+    /// refused the key, not an outage. An error means the gateway is down.
+    pub fn health(&self) -> Result<Access> {
+        let ping = self.send(
+            HttpMethod::Get,
+            &format!(
+                "{}{PING_PATH}",
+                self.config.server_url.trim_end_matches('/')
+            ),
+            None,
+            Some(Duration::from_secs(PING_TIMEOUT_SECS)),
+        );
+        if let Ok(response) = ping {
+            match response.status {
+                200..=299 => return Ok(Access::Granted),
+                401 | 403 => return Ok(Access::Rejected(response.status)),
+                status if is_retryable_status(status) => {
+                    return Err(status_error(&response));
+                }
+                // Older gateways have no ping route (404 and the like).
+                _ => {}
+            }
+        }
+        // A failed ping is not conclusive either: older gateways may not
+        // answer it at all, so `/v1/models` decides.
+        self.probe_models()
+    }
+
+    /// Probes `/v1/models`, the endpoint setup needs to work. Like the
+    /// upstream extension it tries twice, because the first attempt warms an
+    /// origin that cold-started after idle; a definite 4xx answer is not
+    /// retried. Unlike upstream, a 4xx other than 401/403 (say, a 404 from
+    /// something that is not OmniRoute) counts as down.
+    pub fn probe_models(&self) -> Result<Access> {
+        let url = format!("{}/models", self.config.api_base_url());
         let mut last_error = None;
         for _ in 0..HEALTH_ATTEMPTS {
-            match self.request(HttpMethod::Get, "/models", None) {
-                Ok(_) => return Ok(()),
+            match self.send(HttpMethod::Get, &url, None, None) {
+                Ok(response) => match response.status {
+                    200..=299 => return Ok(Access::Granted),
+                    401 | 403 => return Ok(Access::Rejected(response.status)),
+                    status if is_retryable_status(status) => {
+                        last_error = Some(status_error(&response));
+                    }
+                    _ => return Err(status_error(&response)),
+                },
                 Err(error) => last_error = Some(error),
             }
         }
@@ -1211,6 +1459,23 @@ impl<'a, T: HttpTransport + ?Sized> Client<'a, T> {
         endpoint: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        let url = format!("{}{}", self.config.api_base_url(), endpoint);
+        let response = self.send(method, &url, body, None)?;
+        if !(200..300).contains(&response.status) {
+            return Err(status_error(&response));
+        }
+        Ok(response.body)
+    }
+
+    /// Sends one request with the key, when there is a real one, and bounds
+    /// the reply; the status is left to the caller.
+    fn send(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        body: Option<Vec<u8>>,
+        timeout: Option<Duration>,
+    ) -> Result<HttpResponse> {
         let mut headers = BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]);
         if body.is_some() {
             headers.insert("Content-Type".to_owned(), "application/json".to_owned());
@@ -1224,9 +1489,10 @@ impl<'a, T: HttpTransport + ?Sized> Client<'a, T> {
             .transport
             .execute(HttpRequest {
                 method,
-                url: format!("{}{}", self.config.api_base_url(), endpoint),
+                url: url.to_owned(),
                 headers,
                 body,
+                timeout,
             })
             .map_err(OmniRouteError::Transport)?;
         if response.body.len() > MAX_RESPONSE_BYTES {
@@ -1234,17 +1500,32 @@ impl<'a, T: HttpTransport + ?Sized> Client<'a, T> {
                 limit: MAX_RESPONSE_BYTES,
             });
         }
-        if !(200..300).contains(&response.status) {
-            // The body is gateway-controlled text that ends up on a terminal
-            // line, so escape sequences and line breaks are neutralized here
-            // rather than trusted by every renderer downstream.
-            let body = sanitize_gateway_text(&String::from_utf8_lossy(&response.body));
-            return Err(OmniRouteError::HttpStatus {
-                status: response.status,
-                body: truncate(body.trim(), 500),
-            });
-        }
-        Ok(response.body)
+        Ok(response)
+    }
+}
+
+/// What a reachable gateway made of the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Granted,
+    /// 401 or 403: the gateway answered and refused the key.
+    Rejected(u16),
+}
+
+/// Server errors and request timeouts may clear on a retry (a cold start);
+/// other statuses are the gateway's answer.
+fn is_retryable_status(status: u16) -> bool {
+    status >= 500 || status == 408
+}
+
+fn status_error(response: &HttpResponse) -> OmniRouteError {
+    // The body is gateway-controlled text that ends up on a terminal line,
+    // so escape sequences and line breaks are neutralized here rather than
+    // trusted by every renderer downstream.
+    let body = sanitize_gateway_text(&String::from_utf8_lossy(&response.body));
+    OmniRouteError::HttpStatus {
+        status: response.status,
+        body: truncate(body.trim(), 500),
     }
 }
 
@@ -1262,6 +1543,8 @@ fn truncate(value: &str, limit: usize) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HealthStatus {
     Healthy,
+    /// Reachable, but the gateway refused the key with this status.
+    KeyRejected(u16),
     Down(String),
 }
 
@@ -1269,6 +1552,10 @@ impl fmt::Display for HealthStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Healthy => formatter.write_str("healthy"),
+            Self::KeyRejected(status) => write!(
+                formatter,
+                "reachable, but it rejected the API key (HTTP {status}); run /omni setup or set OMNIROUTE_API_KEY"
+            ),
             Self::Down(error) => write!(formatter, "DOWN ({error})"),
         }
     }
@@ -1354,7 +1641,8 @@ pub fn status_command<T: HttpTransport + ?Sized>(
         Err(error) => return Err(error),
     };
     let health = match Client::new(config.clone(), api_key, transport).health() {
-        Ok(()) => HealthStatus::Healthy,
+        Ok(Access::Granted) => HealthStatus::Healthy,
+        Ok(Access::Rejected(status)) => HealthStatus::KeyRejected(status),
         Err(error) => HealthStatus::Down(error.to_string()),
     };
     Ok(StatusReport {
@@ -1427,7 +1715,7 @@ pub fn sync_command<T: HttpTransport + ?Sized>(
     let mut config = load_configured(config_path, url_override, "sync")?;
     let models = Client::new(config.clone(), api_key, transport).fetch_models()?;
     let previous_model_count = config.models.len();
-    config.models = models;
+    replace_models(&mut config, models);
     config.synced_at = Some(synced_at_millis);
     persist_synced(config_path, &config)?;
     let catalog = config.live_catalog();
@@ -1439,13 +1727,44 @@ pub fn sync_command<T: HttpTransport + ?Sized>(
     })
 }
 
+/// Replaces the synchronized list. Before `promptToolModels` existed, the
+/// only way to opt a model into prompt-emulated tools was a hand-set
+/// `toolCalling: false` on its entry, which this replacement would drop.
+/// A `false` the new listing does not report was therefore set by hand, so
+/// its id moves to `promptToolModels`, which no sync rewrites. That leaves the
+/// new list without it, so the move happens once.
+fn replace_models(config: &mut Config, models: Vec<Model>) {
+    let hand_set: Vec<String> = config
+        .models
+        .iter()
+        .filter(|old| old.tool_calling == Some(false))
+        .filter(|old| {
+            models
+                .iter()
+                .find(|model| model.id == old.id)
+                .and_then(|model| model.tool_calling)
+                .is_none()
+        })
+        .map(|old| old.id.clone())
+        .collect();
+    for id in hand_set {
+        if !config
+            .prompt_tool_models
+            .iter()
+            .any(|pattern| glob_matches(pattern, &id))
+        {
+            config.prompt_tool_models.push(id);
+        }
+    }
+    config.models = models;
+}
+
 fn persist_synced(config_path: &Path, config: &Config) -> Result<()> {
     match Config::load(config_path) {
         Ok(stored) if stored.server_url != config.server_url => Config {
             server_url: stored.server_url,
             dashboard_url: stored.dashboard_url,
-            models: config.models.clone(),
-            synced_at: config.synced_at,
+            ..config.clone()
         }
         .save(config_path),
         _ => config.save(config_path),
@@ -1472,16 +1791,22 @@ pub fn sync_command_now<T: HttpTransport + ?Sized>(
 #[derive(Clone, Eq, PartialEq)]
 pub struct SetupRequest {
     pub server_url: String,
+    /// The key the probe and import send, already resolved: never a
+    /// `$VARIABLE` or `!command` reference, which upstream learned not to
+    /// send as a bearer value (cd4136e).
     pub api_key: String,
+    /// What to store for later: the key as the user entered it, references
+    /// included, or `None` to leave the current credential alone.
+    pub credential: Option<String>,
     pub allow_default: bool,
 }
 
-/// A completed setup. Store `credential_to_store` in the application's
-/// credential store, never in `omniroute.json`.
+/// A completed setup. Store `credential_to_store`, when present, in the
+/// application's credential store, never in `omniroute.json`.
 #[derive(Clone, PartialEq)]
 pub struct SetupOutcome {
     pub config: Config,
-    pub credential_to_store: String,
+    pub credential_to_store: Option<String>,
     /// The model import that follows a successful setup, as in the upstream
     /// extension: `Ok` carries the count, `Err` the reason it was skipped.
     pub sync: std::result::Result<usize, String>,
@@ -1503,14 +1828,6 @@ impl SetupOutcome {
 /// Validates a setup against the live gateway before writing config, then
 /// imports the model list. A caller owns durable credential storage and must
 /// persist `credential_to_store` separately after this succeeds.
-pub fn setup_command<T: HttpTransport + ?Sized>(
-    config_path: impl AsRef<Path>,
-    request: SetupRequest,
-    transport: &T,
-) -> Result<SetupOutcome> {
-    setup_command_at(config_path, request, transport, unix_millis_now()?)
-}
-
 pub fn setup_command_at<T: HttpTransport + ?Sized>(
     config_path: impl AsRef<Path>,
     request: SetupRequest,
@@ -1524,24 +1841,34 @@ pub fn setup_command_at<T: HttpTransport + ?Sized>(
         request.server_url.as_str()
     };
     let server_url = normalize_server_url(requested_url)?;
-    let mut config = Config {
-        server_url: server_url.clone(),
-        ..Config::default()
+    let mut config = match Config::load(config_path) {
+        // The same gateway again: everything stored still applies,
+        // including a hand-set `dashboardUrl`.
+        Ok(current) if current.server_url == server_url => current,
+        // Another gateway: its models and dashboard are not this one's, but
+        // the user's model globs still describe what they want to see.
+        Ok(current) => Config {
+            server_url,
+            include_models: current.include_models,
+            exclude_models: current.exclude_models,
+            prompt_tool_models: current.prompt_tool_models,
+            ..Config::default()
+        },
+        Err(_) => Config {
+            server_url,
+            ..Config::default()
+        },
     };
-
-    if let Ok(current) = Config::load(config_path)
-        && current.server_url == server_url
-    {
-        config.models = current.models;
-        config.synced_at = current.synced_at;
-    }
     let client = Client::new(config.clone(), request.api_key.as_str(), transport);
-    client.health()?;
+    // Setup proves the endpoint it will import from, not just the ping.
+    if let Access::Rejected(status) = client.probe_models()? {
+        return Err(OmniRouteError::KeyRejected { status });
+    }
     config.save(config_path)?;
 
     let sync = match client.fetch_models() {
         Ok(models) => {
-            config.models = models;
+            replace_models(&mut config, models);
             config.synced_at = Some(synced_at_millis);
             config
                 .save(config_path)
@@ -1551,14 +1878,12 @@ pub fn setup_command_at<T: HttpTransport + ?Sized>(
         Err(error) => Err(error.to_string()),
     };
 
-    let api_key = request.api_key.trim();
     Ok(SetupOutcome {
         config,
-        credential_to_store: if api_key.is_empty() {
-            PUBLIC_API_KEY.to_owned()
-        } else {
-            api_key.to_owned()
-        },
+        credential_to_store: request
+            .credential
+            .map(|credential| credential.trim().to_owned())
+            .filter(|credential| !credential.is_empty()),
         sync,
     })
 }
@@ -1578,6 +1903,8 @@ pub struct ModelsReport {
     pub models: Vec<Model>,
     pub query: String,
     pub source: ModelsSource,
+    /// Models the include/exclude globs keep out of the listing.
+    pub hidden: usize,
 }
 
 /// Lines shown before the listing is cut off, as in the upstream extension.
@@ -1615,6 +1942,12 @@ impl ModelsReport {
         if let ModelsSource::Cached { error } = &self.source {
             lines.push(format!(
                 "(showing the last synchronized list; the gateway did not answer: {error})"
+            ));
+        }
+        if self.hidden > 0 {
+            lines.push(format!(
+                "({} more hidden by includeModels/excludeModels)",
+                self.hidden
             ));
         }
         lines.push(String::new());
@@ -1696,10 +2029,12 @@ fn group_models<'a>(models: &[&'a Model]) -> Vec<(String, Vec<&'a Model>)> {
 }
 
 /// Implements `/omni models [search]`: a live listing when the gateway
-/// answers, otherwise the synchronized list with the failure noted.
+/// answers, otherwise the synchronized list with the failure noted. Like
+/// upstream, the listing is what the picker would show after the filters.
 pub fn models_command<T: HttpTransport + ?Sized>(
     config_path: impl AsRef<Path>,
     url_override: Option<&str>,
+    filter_overrides: &FilterOverrides,
     api_key: &str,
     transport: &T,
     query: &str,
@@ -1719,7 +2054,11 @@ pub fn models_command<T: HttpTransport + ?Sized>(
         .filter(|auto| !synced.iter().any(|model| model.id == auto.id))
         .collect();
     models.extend(synced);
+    let filter = ModelFilter::new(&config, filter_overrides);
+    let listed = models.len();
+    models.retain(|model| filter.allows(&model.id));
     Ok(ModelsReport {
+        hidden: listed - models.len(),
         models,
         query: query.trim().to_owned(),
         source,
@@ -1748,6 +2087,7 @@ pub fn test_command<T: HttpTransport + ?Sized>(
 pub fn config_command(
     config_path: impl AsRef<Path>,
     url_override: Option<&str>,
+    filter_overrides: &FilterOverrides,
     credential_source: &str,
 ) -> Result<String> {
     let config_path = config_path.as_ref();
@@ -1768,8 +2108,27 @@ pub fn config_command(
         ),
         None => "never synced".to_owned(),
     };
+    let globs = |patterns: &[String], from_environment: bool, variable: &str| {
+        if patterns.is_empty() {
+            "none".to_owned()
+        } else if from_environment {
+            format!("{} (from {variable})", patterns.join(", "))
+        } else {
+            patterns.join(", ")
+        }
+    };
+    let filter = effective
+        .as_ref()
+        .map_or_else(ModelFilter::default, |config| {
+            ModelFilter::new(config, filter_overrides)
+        });
+    let prompt_tools = effective
+        .as_ref()
+        .map(|config| config.prompt_tool_models.join(", "))
+        .filter(|patterns| !patterns.is_empty())
+        .unwrap_or_else(|| "none".to_owned());
     Ok(format!(
-        "Config:     {} ({})\nServer:     {}{}\nProvider:   {OMNI_PROVIDER_ID}\nCredential: {}\nModels:     {synced}; {} routing aliases always available",
+        "Config:     {} ({})\nServer:     {}{}\nProvider:   {OMNI_PROVIDER_ID}\nCredential: {}\nModels:     {synced}; {} routing aliases always available\nInclude:    {}\nExclude:    {}\nPrompt tools: {prompt_tools}",
         config_path.display(),
         if stored.is_some() {
             "present"
@@ -1789,13 +2148,23 @@ pub fn config_command(
             credential_source
         },
         AUTO_MODELS.len(),
+        globs(
+            &filter.include,
+            filter_overrides.include.is_some(),
+            ENV_INCLUDE_MODELS
+        ),
+        globs(
+            &filter.exclude,
+            filter_overrides.exclude.is_some(),
+            ENV_EXCLUDE_MODELS
+        ),
     ))
 }
 
 /// The `/omni help` text.
 pub fn help_text() -> String {
     format!(
-        "OmniRoute commands\n\n/omni                  Status\n/omni setup            Configure server URL and API key\n/omni sync             Sync models to the /model picker\n/omni models [search]  Browse models\n/omni test <model>     Smoke-test /v1/chat/completions\n/omni dashboard        Show the OmniRoute dashboard URL\n/omni config           Show config paths and current settings\n/omni help             Show this help\n\nEnvironment: {ENV_SERVER_URL} overrides the server, OMNIROUTE_API_KEY the key."
+        "OmniRoute commands\n\n/omni                  Status\n/omni setup [url]      Configure server URL and API key\n/omni sync             Sync models to the /model picker\n/omni models [search]  Browse models\n/omni test <model>     Smoke-test /v1/chat/completions\n/omni dashboard        Show the OmniRoute dashboard URL\n/omni config           Show config paths and current settings\n/omni help             Show this help\n\nEnvironment: {ENV_SERVER_URL} overrides the server, OMNIROUTE_API_KEY the key, {ENV_INCLUDE_MODELS} and {ENV_EXCLUDE_MODELS} the model globs."
     )
 }
 
@@ -1805,7 +2174,8 @@ pub enum CliCommand {
     Status,
     Dashboard,
     Sync,
-    Setup,
+    /// `setup [url]`; empty when the URL is to be prompted for.
+    Setup(String),
     /// `models [search]`.
     Models(String),
     /// `test <model>`.
@@ -1837,7 +2207,7 @@ impl CliCommand {
             "" | "status" => Ok(Self::Status),
             "dashboard" | "dash" => Ok(Self::Dashboard),
             "sync" => Ok(Self::Sync),
-            "setup" => Ok(Self::Setup),
+            "setup" => Ok(Self::Setup(rest())),
             "models" => Ok(Self::Models(rest())),
             "test" => Ok(Self::Test(rest())),
             "config" => Ok(Self::Config),
@@ -1877,9 +2247,10 @@ impl From<CliCommand> for CommandInvocation {
             CliCommand::Status => Self::Status,
             CliCommand::Dashboard => Self::Dashboard,
             CliCommand::Sync => Self::Sync,
-            CliCommand::Setup => Self::Setup(SetupRequest {
-                server_url: String::new(),
+            CliCommand::Setup(server_url) => Self::Setup(SetupRequest {
+                server_url,
                 api_key: String::new(),
+                credential: None,
                 allow_default: false,
             }),
             CliCommand::Models(query) => Self::Models(query),
@@ -1896,6 +2267,8 @@ pub struct CommandContext<'a, T: HttpTransport + ?Sized> {
     pub config_path: &'a Path,
     /// `OMNIROUTE_URL`, when set.
     pub url_override: Option<&'a str>,
+    /// `OMNIROUTE_INCLUDE_MODELS`/`OMNIROUTE_EXCLUDE_MODELS`, when set.
+    pub filter_overrides: &'a FilterOverrides,
     pub api_key: &'a str,
     /// Where `api_key` came from, for `/omni config`; empty for none.
     pub credential_source: &'a str,
@@ -1969,6 +2342,7 @@ pub fn execute_command<T: HttpTransport + ?Sized>(
         CommandInvocation::Models(query) => models_command(
             context.config_path,
             context.url_override,
+            context.filter_overrides,
             context.api_key,
             context.transport,
             &query,
@@ -1985,6 +2359,7 @@ pub fn execute_command<T: HttpTransport + ?Sized>(
         CommandInvocation::Config => config_command(
             context.config_path,
             context.url_override,
+            context.filter_overrides,
             context.credential_source,
         )
         .map(CommandOutput::Config),
@@ -2386,6 +2761,11 @@ mod tests {
                 "auto/offline",
                 "auto/smart",
                 "auto/lkgp",
+                "auto/best-chat",
+                "auto/best-coding",
+                "auto/best-fast",
+                "auto/best-vision",
+                "auto/best-reasoning",
                 "auto",
                 "openai/gpt-x",
                 "local-llm",
@@ -2412,33 +2792,350 @@ mod tests {
 
     #[test]
     fn health_retries_once_and_never_sends_the_public_placeholder() {
-        let transport = ScriptedTransport::new([Err("connection failed"), Ok((200, "{}"))]);
+        // No ping route answers, the first models probe hits a cold start.
+        let transport =
+            ScriptedTransport::new([Err("connection failed"), Err("timeout"), Ok((200, "{}"))]);
         let config = Config::new("http://gw.example/v1/").expect("config");
-        Client::new(config.clone(), PUBLIC_API_KEY, &transport)
-            .health()
-            .expect("the retry succeeds");
+        assert_eq!(
+            Client::new(config.clone(), PUBLIC_API_KEY, &transport)
+                .health()
+                .expect("the retry succeeds"),
+            Access::Granted
+        );
         let requests = transport.requests();
-        assert_eq!(requests.len(), HEALTH_ATTEMPTS);
-        assert!(requests.iter().all(|request| {
-            request.url == "http://gw.example/v1/models"
-                && !request.headers.contains_key("Authorization")
-        }));
+        let urls = requests
+            .iter()
+            .map(|request| request.url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "http://gw.example/api/health/ping",
+                "http://gw.example/v1/models",
+                "http://gw.example/v1/models",
+            ]
+        );
+        assert_eq!(
+            requests[0].timeout,
+            Some(Duration::from_secs(PING_TIMEOUT_SECS))
+        );
+        assert_eq!(requests[1].timeout, None, "models keep the full budget");
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.headers.contains_key("Authorization"))
+        );
 
         let keyed = ScriptedTransport::new([Ok((200, "{}"))]);
         Client::new(config, "secret", &keyed)
             .health()
             .expect("healthy");
+        assert_eq!(keyed.requests().len(), 1, "a served ping is enough");
         assert_eq!(
             keyed.requests()[0].headers.get("Authorization"),
             Some(&"Bearer secret".to_owned())
         );
 
-        let down = ScriptedTransport::new([Err("timeout"), Err("timeout")]);
+        let down = ScriptedTransport::new([Err("timeout"), Err("timeout"), Err("timeout")]);
         let error = Client::new(Config::default(), "", &down)
             .health()
-            .expect_err("both attempts failed");
+            .expect_err("every attempt failed");
         assert!(error.to_string().contains("timeout"));
-        assert_eq!(down.requests().len(), HEALTH_ATTEMPTS);
+        assert_eq!(down.requests().len(), 1 + HEALTH_ATTEMPTS);
+    }
+
+    #[test]
+    fn health_tells_a_refused_key_from_an_outage() {
+        let config = Config::new("http://gw.example").expect("config");
+        let probe = |responses: Vec<std::result::Result<(u16, &'static str), &'static str>>| {
+            let transport = ScriptedTransport::new(responses);
+            let outcome = Client::new(config.clone(), "key", &transport).health();
+            (outcome, transport.requests().len())
+        };
+
+        let (outcome, sent) = probe(vec![Ok((401, "no"))]);
+        assert_eq!(outcome.expect("reachable"), Access::Rejected(401));
+        assert_eq!(sent, 1);
+        // Without a ping route, /v1/models decides, and a refusal is final.
+        let (outcome, sent) = probe(vec![Ok((404, "")), Ok((403, "no"))]);
+        assert_eq!(outcome.expect("reachable"), Access::Rejected(403));
+        assert_eq!(sent, 2);
+        let (outcome, sent) = probe(vec![Ok((404, "")), Ok((200, "{}"))]);
+        assert_eq!(outcome.expect("reachable"), Access::Granted);
+        assert_eq!(sent, 2);
+        // A failing ping server is down without a second opinion.
+        let (outcome, sent) = probe(vec![Ok((503, "busy"))]);
+        assert!(outcome.expect_err("down").to_string().contains("503"));
+        assert_eq!(sent, 1);
+        // Something answering 404 everywhere is not a gateway; no retry.
+        let (outcome, sent) = probe(vec![Ok((404, "")), Ok((404, "not found"))]);
+        assert!(outcome.expect_err("down").to_string().contains("404"));
+        assert_eq!(sent, 2);
+        // A 5xx from /v1/models is retried like a transport failure.
+        let (outcome, sent) = probe(vec![Err("refused"), Ok((502, "")), Ok((200, "{}"))]);
+        assert_eq!(outcome.expect("recovered"), Access::Granted);
+        assert_eq!(sent, 3);
+
+        let directory = test_directory("status-rejected");
+        let path = directory.join("omniroute.json");
+        config.save(&path).expect("save");
+        let rejected = ScriptedTransport::new([Ok((401, "bad key"))]);
+        let report = status_command(&path, None, "wrong", &rejected).expect("status");
+        assert_eq!(report.health, Some(HealthStatus::KeyRejected(401)));
+        let rendered = report.render();
+        assert!(
+            rendered.contains("OmniRoute: reachable, but it rejected the API key (HTTP 401)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("DOWN"));
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn gateway_pricing_becomes_the_model_cost() {
+        let models = parse_models_payload(
+            br#"{"data": [
+                {"id": "prov/full", "pricing": {"input": 3, "output": 15, "cached": 0.3, "cache_creation": 3.75}},
+                {"id": "prov/partial", "pricing": {"input": 1}},
+                {"id": "prov/odd", "pricing": {"input": "3", "output": -2, "cached": 0.5}, "context_length": 1000},
+                {"id": "prov/free"},
+                {"id": "prov/garbled", "pricing": "cheap"}
+            ]}"#,
+        )
+        .expect("payload");
+        let cost = |id: &str| {
+            models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{id} is kept"))
+                .cost
+                .rates
+                .clone()
+        };
+        assert_eq!(
+            cost("prov/full"),
+            ModelCostRates {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+            }
+        );
+        assert_eq!(
+            cost("prov/partial"),
+            ModelCostRates {
+                input: 1.0,
+                ..ModelCostRates::default()
+            }
+        );
+        assert_eq!(
+            cost("prov/odd"),
+            ModelCostRates {
+                cache_read: 0.5,
+                ..ModelCostRates::default()
+            },
+            "strings and negatives are zero, and the model survives them"
+        );
+        assert_eq!(cost("prov/free"), ModelCostRates::default());
+        assert_eq!(cost("prov/garbled"), ModelCostRates::default());
+
+        let mut config = Config::new("http://gw.example").expect("config");
+        config.models = models;
+        let live = config.live_catalog();
+        let full = live
+            .models
+            .iter()
+            .find(|model| model.id == "prov/full")
+            .expect("live model");
+        assert_eq!(full.cost.rates.output, 15.0);
+    }
+
+    #[test]
+    fn globs_match_like_upstream() {
+        for (pattern, id, expected) in [
+            ("openai/*", "openai/gpt-5", true),
+            ("openai/*", "openai/o/deep", true),
+            ("openai/*", "xopenai/gpt", false),
+            ("*/deprecated*", "openai/deprecated-old", true),
+            ("*/deprecated*", "openai/old-deprecated", false),
+            ("gpt-?", "gpt-5", true),
+            ("gpt-?", "gpt-55", false),
+            ("*", "", true),
+            ("a*b*c", "abxbc", true),
+            ("a*b*c", "abxbd", false),
+            ("*x", "*ax", true),
+            ("gpt.5", "gpt-5", false),
+        ] {
+            assert_eq!(
+                glob_matches(pattern, id),
+                expected,
+                "{pattern:?} against {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_shape_the_picker_but_never_the_stored_list() {
+        let directory = test_directory("filters");
+        let path = directory.join("omniroute.json");
+        // The upstream config also accepts a comma-separated string.
+        fs::write(
+            &path,
+            r#"{"serverUrl": "http://gw.example", "includeModels": "openai/*, anthropic/*", "excludeModels": ["*/deprecated*", "auto/best-*"]}"#,
+        )
+        .expect("seed config");
+        let transport = ScriptedTransport::new([Ok((
+            200,
+            r#"{"data": ["openai/gpt-5", "anthropic/claude", "google/gemini", "openai/deprecated-old"]}"#,
+        ))]);
+        let outcome = sync_command(&path, None, "", &transport, 3).expect("sync");
+        let stored = Config::load(&path).expect("stored");
+        assert_eq!(stored.models.len(), 4, "the stored list stays complete");
+        assert_eq!(stored.include_models, ["openai/*", "anthropic/*"]);
+
+        let ids = |catalog: &LiveCatalog| {
+            catalog
+                .models
+                .iter()
+                .map(|model| model.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected_aliases = AUTO_MODELS
+            .iter()
+            .filter(|id| !id.starts_with("auto/best-"))
+            .map(|id| (*id).to_owned());
+        assert_eq!(
+            ids(&outcome.catalog),
+            expected_aliases
+                .clone()
+                .chain(["anthropic/claude".to_owned(), "openai/gpt-5".to_owned()])
+                .collect::<Vec<_>>(),
+            "aliases skip the include list but not the exclude list"
+        );
+
+        let overrides = FilterOverrides::from_lookup(|name| {
+            (name == ENV_INCLUDE_MODELS).then(|| "google/*".to_owned())
+        });
+        assert_eq!(
+            ids(&stored.live_catalog_with(&overrides)),
+            expected_aliases
+                .chain(["google/gemini".to_owned()])
+                .collect::<Vec<_>>(),
+            "the environment replaces the file's include list"
+        );
+        let report =
+            models_command(&path, None, &overrides, "", &models_transport(), "").expect("listing");
+        assert_eq!(
+            report.hidden,
+            2 + 5,
+            "openai/gpt-x and local-llm miss the include list; the five best-* aliases are excluded"
+        );
+        assert!(
+            report
+                .render()
+                .contains("(7 more hidden by includeModels/excludeModels)")
+        );
+        let shown = config_command(&path, None, &overrides, "").expect("config");
+        assert!(shown.contains("Include:    google/* (from OMNIROUTE_INCLUDE_MODELS)"));
+        assert!(shown.contains("Exclude:    */deprecated*, auto/best-*"));
+
+        // Nothing above wrote the override into the file.
+        let after = fs::read_to_string(&path).expect("read config");
+        assert!(!after.contains("google/*"), "{after}");
+        fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn prompt_tool_models_survive_a_sync_and_hand_set_flags_migrate_once() {
+        let directory = test_directory("prompt-tools");
+        let path = directory.join("omniroute.json");
+        let model = |id: &str, tool_calling: Option<bool>| Model {
+            id: id.to_owned(),
+            tool_calling,
+            ..Model::default()
+        };
+        Config {
+            server_url: "http://gw.example".to_owned(),
+            dashboard_url: "http://dash.example".to_owned(),
+            models: vec![
+                model("hand-set", Some(false)),
+                model("reported", Some(false)),
+                model("native", None),
+            ],
+            prompt_tool_models: vec!["vendor/*".to_owned()],
+            ..Config::default()
+        }
+        .save(&path)
+        .expect("seed config");
+        let payload = r#"{"data": [
+            {"id": "hand-set"},
+            {"id": "reported", "tool_calling": false},
+            {"id": "native"},
+            {"id": "vendor/chat"}
+        ]}"#;
+        let api = |config: &Config, id: &str| {
+            config
+                .live_catalog()
+                .models
+                .into_iter()
+                .find(|model| model.id == id)
+                .map(|model| model.api)
+                .unwrap_or_else(|| panic!("{id} is listed"))
+        };
+
+        for _ in 0..2 {
+            let transport = ScriptedTransport::new([Ok((200, payload))]);
+            sync_command(&path, None, "", &transport, 4).expect("sync");
+            let stored = Config::load(&path).expect("stored");
+            assert_eq!(
+                stored.prompt_tool_models,
+                ["vendor/*", "hand-set"],
+                "the hand-set flag moved once; a reported one stays on its model"
+            );
+            assert_eq!(api(&stored, "hand-set"), PROMPT_TOOLS_API);
+            assert_eq!(api(&stored, "reported"), PROMPT_TOOLS_API);
+            assert_eq!(api(&stored, "vendor/chat"), PROMPT_TOOLS_API);
+            assert_eq!(api(&stored, "native"), OPENAI_COMPLETIONS_API);
+            assert_eq!(stored.dashboard_url, "http://dash.example");
+        }
+
+        // Setup against the same gateway starts from what is stored.
+        let transport = ScriptedTransport::new([Ok((200, "{}")), Ok((200, payload))]);
+        setup_command_at(
+            &path,
+            SetupRequest {
+                server_url: "http://gw.example/v1".to_owned(),
+                api_key: String::new(),
+                credential: None,
+                allow_default: true,
+            },
+            &transport,
+            5,
+        )
+        .expect("setup");
+        let stored = Config::load(&path).expect("stored");
+        assert_eq!(stored.dashboard_url, "http://dash.example");
+        assert_eq!(stored.prompt_tool_models, ["vendor/*", "hand-set"]);
+        assert_eq!(api(&stored, "hand-set"), PROMPT_TOOLS_API);
+
+        // Another gateway: its dashboard is gone, the user's globs stay.
+        let transport = ScriptedTransport::new([Ok((200, "{}")), Ok((200, payload))]);
+        setup_command_at(
+            &path,
+            SetupRequest {
+                server_url: "http://other.example".to_owned(),
+                api_key: String::new(),
+                credential: None,
+                allow_default: true,
+            },
+            &transport,
+            6,
+        )
+        .expect("setup");
+        let stored = Config::load(&path).expect("stored");
+        assert_eq!(stored.dashboard_url, "");
+        assert_eq!(stored.prompt_tool_models, ["vendor/*", "hand-set"]);
+        fs::remove_dir_all(directory).ok();
     }
 
     #[test]
@@ -2487,6 +3184,7 @@ mod tests {
             SetupRequest {
                 server_url: "http://gw.example".to_owned(),
                 api_key: String::new(),
+                credential: None,
                 allow_default: true,
             },
             &transport,
@@ -2494,7 +3192,10 @@ mod tests {
         )
         .expect("setup");
         assert_eq!(outcome.sync, Ok(3));
-        assert_eq!(outcome.credential_to_store, PUBLIC_API_KEY);
+        assert_eq!(
+            outcome.credential_to_store, None,
+            "a kept key leaves auth.json alone"
+        );
         assert!(outcome.render().contains("Synced 3 model(s)"));
         let stored = Config::load(&path).expect("stored");
         assert_eq!(stored.models.len(), 3);
@@ -2506,6 +3207,7 @@ mod tests {
             SetupRequest {
                 server_url: "http://other.example".to_owned(),
                 api_key: "k".to_owned(),
+                credential: Some(" k ".to_owned()),
                 allow_default: true,
             },
             &failing,
@@ -2514,7 +3216,7 @@ mod tests {
         .expect("setup still succeeds");
         assert!(outcome.sync.is_err());
         assert!(outcome.render().contains("Run /omni sync"));
-        assert_eq!(outcome.credential_to_store, "k");
+        assert_eq!(outcome.credential_to_store.as_deref(), Some("k"));
         assert_eq!(
             Config::load(&path).expect("stored").server_url,
             "http://other.example"
@@ -2527,6 +3229,7 @@ mod tests {
                 SetupRequest {
                     server_url: "http://dead.example".to_owned(),
                     api_key: String::new(),
+                    credential: None,
                     allow_default: true,
                 },
                 &unreachable,
@@ -2553,15 +3256,19 @@ mod tests {
         }];
         config.save(&path).expect("save");
 
-        let report = models_command(&path, None, "", &models_transport(), "").expect("listing");
+        let none = FilterOverrides::default();
+        let report =
+            models_command(&path, None, &none, "", &models_transport(), "").expect("listing");
         assert_eq!(report.source, ModelsSource::Live);
+        assert_eq!(report.hidden, 0);
         let rendered = report.render();
         assert!(
             rendered.starts_with(
-                "OmniRoute models (9)\n\n-- auto (7) --\n  auto | 1000000 ctx | 16384 out\n  auto/coding | 128000 ctx | 16384 out | reasoning, vision"
+                "OmniRoute models (14)\n\n-- auto (12) --\n  auto | 1000000 ctx | 16384 out\n  auto/coding | 128000 ctx | 16384 out | reasoning, vision"
             ),
             "{rendered}"
         );
+        assert!(!rendered.contains("hidden"));
         assert!(
             rendered.contains("-- direct (1) --\n  local-llm | 128000 ctx | 16384 out | reasoning")
         );
@@ -2573,23 +3280,30 @@ mod tests {
             "groups after auto sort by name"
         );
 
-        let filtered = models_command(&path, None, "", &models_transport(), "GPT")
+        let filtered = models_command(&path, None, &none, "", &models_transport(), "GPT")
             .expect("filtered listing")
             .render();
         assert!(filtered.contains("openai/gpt-x") && !filtered.contains("local-llm"));
         assert!(
-            filtered.starts_with("OmniRoute models matching \"GPT\" (1 of 9)"),
+            filtered.starts_with("OmniRoute models matching \"GPT\" (1 of 14)"),
             "the count describes what is listed: {filtered}"
         );
         assert!(
-            models_command(&path, None, "", &models_transport(), "nothing-matches")
-                .expect("listing")
-                .render()
-                .contains("No models matched.")
+            models_command(
+                &path,
+                None,
+                &none,
+                "",
+                &models_transport(),
+                "nothing-matches"
+            )
+            .expect("listing")
+            .render()
+            .contains("No models matched.")
         );
 
         let down = ScriptedTransport::new([Err("connection failed")]);
-        let cached = models_command(&path, None, "", &down, "").expect("cached listing");
+        let cached = models_command(&path, None, &none, "", &down, "").expect("cached listing");
         assert!(matches!(cached.source, ModelsSource::Cached { .. }));
         let rendered = cached.render();
         assert!(rendered.contains("last synchronized list"));
@@ -2660,6 +3374,14 @@ mod tests {
             CliCommand::Config
         );
         assert_eq!(CliCommand::parse(["help"]).expect("help"), CliCommand::Help);
+        assert_eq!(
+            CliCommand::parse(["setup"]).expect("setup"),
+            CliCommand::Setup(String::new())
+        );
+        assert_eq!(
+            CliCommand::parse(["setup", "http://gw.example:20128"]).expect("setup with a URL"),
+            CliCommand::Setup("http://gw.example:20128".to_owned())
+        );
         let error = CliCommand::parse(["log"]).expect_err("log is not ported");
         assert!(error.to_string().contains("models"));
         for word in CliCommand::WORDS {
@@ -2674,8 +3396,9 @@ mod tests {
         assert!(!report.configured);
         assert!(report.render().contains("/omni setup"));
         assert!(transport.requests().is_empty(), "nothing to probe yet");
+        let none = FilterOverrides::default();
         assert!(
-            config_command(&path, None, "")
+            config_command(&path, None, &none, "")
                 .expect("config")
                 .contains("(absent)")
         );
@@ -2694,20 +3417,27 @@ mod tests {
         let rendered = report.render();
         assert!(rendered.contains("OmniRoute: healthy"));
         assert!(rendered.contains("Server: http://gw.example (from omniroute.json)"));
-        assert!(rendered.contains("Models: 1 synced, 7 routing aliases"));
+        assert!(rendered.contains("Models: 1 synced, 12 routing aliases"));
 
-        let down = ScriptedTransport::new([Err("connection failed"), Err("connection failed")]);
+        let down = ScriptedTransport::new([]);
         let report = status_command(&path, Some("http://env.example"), "", &down).expect("status");
         assert!(matches!(report.health, Some(HealthStatus::Down(_))));
         assert_eq!(report.server_source, Some(ServerSource::Environment));
         assert!(report.render().contains("(from OMNIROUTE_URL)"));
 
-        let shown =
-            config_command(&path, Some("http://env.example"), "OMNIROUTE_API_KEY").expect("config");
+        let shown = config_command(
+            &path,
+            Some("http://env.example"),
+            &none,
+            "OMNIROUTE_API_KEY",
+        )
+        .expect("config");
         assert!(shown.contains("(present)"));
         assert!(shown.contains("Server:     http://env.example (from OMNIROUTE_URL)"));
         assert!(shown.contains("Credential: OMNIROUTE_API_KEY"));
         assert!(shown.contains("1 synced at Unix ms 5"));
+        assert!(shown.contains("Include:    none"));
+        assert!(shown.contains("Prompt tools: none"));
         assert!(!shown.contains("secret"));
         fs::remove_dir_all(directory).ok();
     }

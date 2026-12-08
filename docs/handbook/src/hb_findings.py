@@ -1,4 +1,5 @@
 from hb_lib import *
+from hb_resolutions import RESOLUTIONS
 
 S = src  # shorthand
 
@@ -416,8 +417,9 @@ DOC_FIXES = [
 
 def finding_html(f):
     fid, sev, title, feature, topic, platform, status, ev, impact, repro, rec = f
+    state, resolution = RESOLUTIONS[fid]
     return f"""<details class="unit finding" id="{fid}" data-audience="developer maintainer" data-topic="findings {topic}" data-platform="{'all' if platform=='all' else platform}" data-status="{status}" data-severity="{sev.lower()}">
-<summary>{sev_badge(sev)}<span class="fid">{fid}</span><span class="ftitle">{title}</span>{badge(status)}</summary>
+<summary>{sev_badge(sev)}<span class="fid">{fid}</span><span class="ftitle">{title}</span>{badge(status)}{res_badge(state)}</summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>{feature}</dd>
@@ -426,6 +428,7 @@ def finding_html(f):
 <dt>Impact</dt><dd>{impact}</dd>
 <dt>Reproduction</dt><dd>{repro}</dd>
 <dt>Recommendation</dt><dd>{rec}</dd>
+<dt>Resolution</dt><dd>{res_badge(state)} {resolution}</dd>
 </dl>
 <p><a href="#{fid}">Permalink</a></p>
 </div>
@@ -441,8 +444,14 @@ def findings_chapter():
     for f in FINDINGS:
         vcounts[f[6]] = vcounts.get(f[6], 0) + 1
     vline = ", ".join(f"{vcounts[k]} {STATUS_LABEL[k].lower()}" for k in ["runtime", "source", "inferred", "docs"] if k in vcounts)
-    intro = f"""<p class="lead">Defects found by the audit, kept separate from the instructions. Nothing here was fixed in code; documentation findings were fixed in this change.</p>
+    rcounts = {}
+    for f in FINDINGS:
+        state = RESOLUTIONS[f[0]][0]
+        rcounts[state] = rcounts.get(state, 0) + 1
+    rbar = "".join(f'<div class="card"><div class="n">{rcounts.get(k,0)}</div>{res_badge(k)}</div>' for k in ["fixed", "kept", "open"])
+    intro = f"""<p class="lead">Defects found by the 2026-10-08 audit of version 0.6.0, kept separate from the instructions. The audit changed no code; version 0.7.0 worked through the list, and each finding now ends with its resolution.</p>
 <div class="sevbar">{bar}</div>
+<div class="sevbar">{rbar}</div>
 <p>{len(FINDINGS)} findings: {vline}. Severity reflects impact on users of a typical installation: <strong>High</strong> means a security boundary or a whole feature does not hold; <strong>Medium</strong> means data loss, a safety gap or a broken documented workflow; <strong>Low</strong> is a contained defect; <strong>Info</strong> is worth knowing. Use the Severity filter above to narrow the list; each finding has a permanent link.</p>"""
     items = "\n".join(finding_html(f) for f in FINDINGS)
     rows = [[a, b, badge(c)] for a, b, c in DOC_FIXES]
