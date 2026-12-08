@@ -7,7 +7,7 @@ Ask it about your code, and it reads, edits and runs things for you.
 
 [![CI](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml/badge.svg)](https://github.com/goshitsarch-eng/GoshCoder/actions/workflows/ci.yml)
 
-![GoshCoder reading a project's README and answering a question about it](docs/screenshots/chat.svg)
+![GoshCoder reading a project's README and answering a question about it](docs/screenshots/chat.png)
 
 </div>
 
@@ -64,9 +64,11 @@ goshcoder
 The first time, a list of providers appears. Pick one, sign in or paste an API
 key, and start typing.
 
-| First launch | Commands | Models |
-| :---: | :---: | :---: |
-| ![The provider picker that opens on first launch](docs/screenshots/first-launch.svg) | ![The command palette that opens when you type a slash](docs/screenshots/commands.svg) | ![The model picker](docs/screenshots/model-picker.svg) |
+![The provider picker that opens on first launch](docs/screenshots/first-launch.png)
+
+Type `/` at any time to see what you can do:
+
+![The command palette, listing commands such as /help, /model and /login](docs/screenshots/commands.png)
 
 A few things worth knowing:
 
