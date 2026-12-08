@@ -231,19 +231,18 @@ def build_release():
 """, audience="developer maintainer", topic="build", status="runtime"))
 
     u.append(unit("ci", "Continuous integration", f"""
-<p>There is no CI at present: the workflows were deleted on purpose after the audit so the automation can be rebuilt from scratch. Until then <code>make check</code> on a developer machine is the gate, and <code>scripts/release-roundtrip.sh</code> is the release check: it builds a Linux archive with <code>make dist</code>, serves it locally, runs the real <code>install.sh</code> against it, and checks that a tampered copy is refused. It needs <code>zig</code>.</p>
+<p><code>.github/workflows/ci.yml</code> runs on every push to <code>main</code> and every pull request: build and test (with the hermeticity probe) on Linux, macOS and Windows; rustfmt, Clippy and <code>cargo audit</code> on Linux; shellcheck on <code>install.sh</code> and a parse check of <code>install.ps1</code>; and <code>make dist</code> on Linux and macOS, keeping every release archive as a downloadable artifact. The Linux job then runs <code>scripts/release-roundtrip.sh</code>, which serves a fresh archive and runs the real <code>install.sh</code> against it, including a tampered copy it must refuse.</p>
 """, audience="developer maintainer", topic="build", status="source"))
 
     u.append(unit("release", "Cutting a release", f"""
 <ol class="steps">
-<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers.</li>
-<li><code>make check</code>, then <code>sh scripts/release-roundtrip.sh</code>.</li>
-<li><code>make dist VERSION=vX.Y.Z</code> on Linux and on macOS, gather the archives into one <code>dist/</code> and run <code>make checksums</code>.</li>
-<li>Tag and publish the archives and <code>checksums.txt</code> as a GitHub release; mark <code>-rc</code> tags as pre-releases, because both installers follow <code>releases/latest</code>.</li>
+<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers, and merge to <code>main</code>.</li>
+<li>Push a <code>vX.Y.Z</code> tag, or run <code>.github/workflows/release.yml</code> by hand naming the tag.</li>
+<li>The workflow runs <code>make check</code>, builds every archive with <code>make dist</code> on Linux and macOS, writes one <code>checksums.txt</code> and publishes the release; a tag with a <code>-</code> suffix becomes a pre-release, because both installers follow <code>releases/latest</code>.</li>
 </ol>
-<p>When CI is rebuilt, the audit's advice for the old release workflow still applies (<a href="#F-45">F-45</a>).</p>
+<p>Only the publishing job can write to the repository, checkouts keep no token, and actions are pinned by commit SHA (<a href="#F-45">F-45</a>).</p>
 """, audience="maintainer", topic="build", status="source"))
-    return chapter("build-release", "Build and release", '<p class="lead">Packaging, the release check and releasing by hand.</p>', "\n".join(u))
+    return chapter("build-release", "Build and release", '<p class="lead">Packaging, CI and the release workflow.</p>', "\n".join(u))
 
 
 def troubleshooting():

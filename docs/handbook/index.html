@@ -378,7 +378,7 @@ footer.foot{border-top:1px solid var(--border);margin-top:3rem;padding-top:1rem;
 <li>No plugin host, package manager, LSP, MCP server management or custom <code>models.json</code> loading (pi has these).</li>
 <li>Radius models (pi's <code>pi-messages</code> protocol) are in the catalog but hidden: that protocol is not ported.</li>
 <li>Amazon Bedrock uses static keys, the Bedrock bearer token, container credentials and <code>credential_process</code>; SSO, assume-role and web-identity profiles are not supported (and are not reported as configured).</li>
-<li>Windows support is built but was not run for this update: no Windows machine or cross-compiler was available.</li>
+<li>On Windows, CI builds GoshCoder and runs its tests, but the interactive behaviour (AltGr input, Ctrl-C in line mode) and <code>install.ps1</code> have not been tried by hand.</li>
 <li>Screenshots in this handbook come from the 0.6.0 audit.</li>
 </ul>
 
@@ -1247,7 +1247,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 </section>
 <section class="chapter" id="build-release" aria-labelledby="build-release-h">
 <h2 id="build-release-h"><a class="anchor" href="#build-release" aria-label="Link to this chapter">#</a>Build and release</h2>
-<p class="lead">Packaging, the release check and releasing by hand.</p>
+<p class="lead">Packaging, CI and the release workflow.</p>
 <section class="unit" id="makefile" data-audience="developer maintainer" data-topic="build" data-platform="all" data-status="runtime">
 <h3><a class="anchor" href="#makefile" aria-label="Link to this section">#</a>Makefile targets <span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span></h3>
 
@@ -1258,19 +1258,18 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <section class="unit" id="ci" data-audience="developer maintainer" data-topic="build" data-platform="all" data-status="source">
 <h3><a class="anchor" href="#ci" aria-label="Link to this section">#</a>Continuous integration <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
-<p>There is no CI at present: the workflows were deleted on purpose after the audit so the automation can be rebuilt from scratch. Until then <code>make check</code> on a developer machine is the gate, and <code>scripts/release-roundtrip.sh</code> is the release check: it builds a Linux archive with <code>make dist</code>, serves it locally, runs the real <code>install.sh</code> against it, and checks that a tampered copy is refused. It needs <code>zig</code>.</p>
+<p><code>.github/workflows/ci.yml</code> runs on every push to <code>main</code> and every pull request: build and test (with the hermeticity probe) on Linux, macOS and Windows; rustfmt, Clippy and <code>cargo audit</code> on Linux; shellcheck on <code>install.sh</code> and a parse check of <code>install.ps1</code>; and <code>make dist</code> on Linux and macOS, keeping every release archive as a downloadable artifact. The Linux job then runs <code>scripts/release-roundtrip.sh</code>, which serves a fresh archive and runs the real <code>install.sh</code> against it, including a tampered copy it must refuse.</p>
 
 </section>
 <section class="unit" id="release" data-audience="maintainer" data-topic="build" data-platform="all" data-status="source">
 <h3><a class="anchor" href="#release" aria-label="Link to this section">#</a>Cutting a release <span class="vbadge v-source" title="Source inspection">Source inspection</span></h3>
 
 <ol class="steps">
-<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers.</li>
-<li><code>make check</code>, then <code>sh scripts/release-roundtrip.sh</code>.</li>
-<li><code>make dist VERSION=vX.Y.Z</code> on Linux and on macOS, gather the archives into one <code>dist/</code> and run <code>make checksums</code>.</li>
-<li>Tag and publish the archives and <code>checksums.txt</code> as a GitHub release; mark <code>-rc</code> tags as pre-releases, because both installers follow <code>releases/latest</code>.</li>
+<li>Bump the version in <code>Cargo.toml</code> (and <code>Cargo.lock</code>), the Makefile and both installers, and merge to <code>main</code>.</li>
+<li>Push a <code>vX.Y.Z</code> tag, or run <code>.github/workflows/release.yml</code> by hand naming the tag.</li>
+<li>The workflow runs <code>make check</code>, builds every archive with <code>make dist</code> on Linux and macOS, writes one <code>checksums.txt</code> and publishes the release; a tag with a <code>-</code> suffix becomes a pre-release, because both installers follow <code>releases/latest</code>.</li>
 </ol>
-<p>When CI is rebuilt, the audit's advice for the old release workflow still applies (<a href="#F-45">F-45</a>).</p>
+<p>Only the publishing job can write to the repository, checkouts keep no token, and actions are pinned by commit SHA (<a href="#F-45">F-45</a>).</p>
 
 </section>
 </section>
@@ -1358,7 +1357,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <h2 id="findings-h"><a class="anchor" href="#findings" aria-label="Link to this chapter">#</a>Audit findings</h2>
 <p class="lead">Defects found by the 2026-10-08 audit of version 0.6.0, kept separate from the instructions. The audit changed no code; version 0.7.0 worked through the list, and each finding now ends with its resolution.</p>
 <div class="sevbar"><div class="card"><div class="n">0</div><span class="sev sev-critical">Critical</span></div><div class="card"><div class="n">3</div><span class="sev sev-high">High</span></div><div class="card"><div class="n">26</div><span class="sev sev-medium">Medium</span></div><div class="card"><div class="n">30</div><span class="sev sev-low">Low</span></div><div class="card"><div class="n">3</div><span class="sev sev-info">Info</span></div></div>
-<div class="sevbar"><div class="card"><div class="n">57</div><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></div><div class="card"><div class="n">5</div><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></div><div class="card"><div class="n">0</div><span class="vbadge res-open" title="Open">Open</span></div></div>
+<div class="sevbar"><div class="card"><div class="n">58</div><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></div><div class="card"><div class="n">4</div><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></div><div class="card"><div class="n">0</div><span class="vbadge res-open" title="Open">Open</span></div></div>
 <p>62 findings: 16 verified at runtime, 39 source inspection, 5 inferred, 2 documentation. Severity reflects impact on users of a typical installation: <strong>High</strong> means a security boundary or a whole feature does not hold; <strong>Medium</strong> means data loss, a safety gap or a broken documented workflow; <strong>Low</strong> is a contained defect; <strong>Info</strong> is worth knowing. Use the Severity filter above to narrow the list; each finding has a permanent link.</p>
 <details class="unit finding" id="F-01" data-audience="developer maintainer" data-topic="findings security sessions" data-platform="all" data-status="runtime" data-severity="high">
 <summary><span class="sev sev-high">High</span><span class="fid">F-01</span><span class="ftitle">Repository prompt templates can replace built-in slash commands, including <code>/share confirm</code></span><span class="vbadge v-runtime" title="Verified at runtime">Verified at runtime</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
@@ -1745,7 +1744,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>Errors such as a checksum mismatch close the window before the message can be read.</dd>
 <dt>Reproduction</dt><dd>Not run (no PowerShell in the audit environment).</dd>
 <dt>Recommendation</dt><dd><code>throw</code> instead of <code>exit</code>, or wrap the body in a scriptblock.</dd>
-<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>Stop-WithError</code> throws instead of calling <code>exit</code>, so <code>irm | iex</code> leaves the window open. Not run: no PowerShell was available.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> <code>Stop-WithError</code> throws instead of calling <code>exit</code>, so <code>irm | iex</code> leaves the window open. CI parse-checks the script; it has not been run end to end.</dd>
 </dl>
 <p><a href="#F-26">Permalink</a></p>
 </div>
@@ -1760,7 +1759,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>On German, French and similar layouts <code>@ { } [ ] \ | ~</code> cannot be typed (pasting works). Ctrl-C during a line-mode reply terminates the process without closing the session.</dd>
 <dt>Reproduction</dt><dd>Not run (no Windows machine).</dd>
 <dt>Recommendation</dt><dd>Treat Ctrl+Alt+character as text when it is not a letter; install a console control handler on Windows.</dd>
-<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both editors type a Ctrl+Alt character that is not an ASCII letter or digit (AltGr on Windows); line mode installs a console control handler so Ctrl-C aborts the reply. Not run on Windows.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> Both editors type a Ctrl+Alt character that is not an ASCII letter or digit (AltGr on Windows); line mode installs a console control handler so Ctrl-C aborts the reply. Builds and passes the tests on Windows in CI; not tried by hand.</dd>
 </dl>
 <p><a href="#F-27">Permalink</a></p>
 </div>
@@ -2021,7 +2020,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 </div>
 </details>
 <details class="unit finding" id="F-45" data-audience="developer maintainer" data-topic="findings build security" data-platform="all" data-status="source" data-severity="low">
-<summary><span class="sev sev-low">Low</span><span class="fid">F-45</span><span class="ftitle">Release workflow hardening</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span></summary>
+<summary><span class="sev sev-low">Low</span><span class="fid">F-45</span><span class="ftitle">Release workflow hardening</span><span class="vbadge v-source" title="Source inspection">Source inspection</span><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span></summary>
 <div class="fbody">
 <dl>
 <dt>Affected</dt><dd>Release workflow</dd>
@@ -2030,7 +2029,7 @@ goshcoder -m omni/&lt;model-id&gt;</code></pre>
 <dt>Impact</dt><dd>A compromised dependency or action could use the write token; <code>releases/latest</code>, which the installers follow, could point at a release candidate.</dd>
 <dt>Reproduction</dt><dd>Inspection.</dd>
 <dt>Recommendation</dt><dd>Per-job permissions, <code>persist-credentials: false</code>, SHA pinning, and mark pre-release tags.</dd>
-<dt>Resolution</dt><dd><span class="vbadge res-kept" title="Kept as pi does">Kept as pi does</span> The release workflow was removed from the repository after the audit, so there is nothing to harden until CI is rebuilt; the recommendations stand for that rebuild.</dd>
+<dt>Resolution</dt><dd><span class="vbadge res-fixed" title="Fixed in 0.7.0">Fixed in 0.7.0</span> The rebuilt workflows follow the recommendations: only the publishing job has <code>contents: write</code>, checkouts use <code>persist-credentials: false</code>, every action is pinned by commit SHA, the tag is validated before any shell sees it, and a tag with a <code>-</code> suffix is published as a pre-release.</dd>
 </dl>
 <p><a href="#F-45">Permalink</a></p>
 </div>

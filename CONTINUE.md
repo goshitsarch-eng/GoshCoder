@@ -1,7 +1,7 @@
 # GoshCoder — continuation notes
 
 Maintainer handoff notes. For what GoshCoder *is* and where it comes from, read
-[`README.md`](README.md) first — in particular **Relationship to pi**, because
+[`README.md`](README.md) first, then [`docs/reference.md`](docs/reference.md) — in particular **Relationship to pi**, because
 almost every decision recorded below only makes sense against pi's design.
 Attribution for pi and for every natively adapted extension is in
 [`NOTICE`](NOTICE); GoshCoder's own licence is in [`LICENSE`](LICENSE).
@@ -18,11 +18,16 @@ time with deliberately wrong `AWS_*` values to catch a test that reads the
 developer's environment), and `cargo audit` when it is installed. Expected:
 all of it clean; `.cargo/audit.toml` ignores nothing.
 
-There is no CI at present. The workflows were deleted on purpose (commits
-`9b1348e` and `40a614c`) so the automation can be rebuilt from scratch; until
-then `make check` on a developer machine is the gate and
-`scripts/release-roundtrip.sh` the release check (it needs `zig` for `make
-dist`, and runs the real `install.sh` against the archive it builds).
+CI (`.github/workflows/ci.yml`, rebuilt in December 2026 after the old
+workflows were deleted) runs on every push to `main` and every pull request:
+build and test, including the hermeticity probe, on Linux, macOS and Windows;
+rustfmt, Clippy and `cargo audit` on Linux; shellcheck on `install.sh` and a
+parse check of `install.ps1`; and `make dist` on Linux (Linux and Windows
+archives, cross-compiled) and macOS (both Apple archives), whose archives
+each run keeps as downloadable artifacts. The Linux job then runs
+`scripts/release-roundtrip.sh`, which serves a freshly built archive and runs
+the real `install.sh` against it. Actions are pinned by commit SHA; update
+the SHA and the version comment together.
 
 State for 0.7.0 (2026-12-07): see **0.7.0 overhaul** below. The handbook's
 **Audit findings** chapter now ends every finding with its resolution.
@@ -87,7 +92,7 @@ entries for both keep working.
 
 ## Layout
 
-The README's **Layout** table is the map. The pieces that matter most when
+The **Layout** table in `docs/reference.md` is the map. The pieces that matter most when
 something goes wrong:
 
 | Concern | Where |
@@ -368,7 +373,7 @@ regression tests. The ones worth knowing about when reading the code:
   - Both editors move and delete by grapheme cluster; Ctrl-K/Ctrl-U are
     line-scoped as in pi.
 
-Anything an audit found that was not fixed is recorded in the README's
+Anything an audit found that was not fixed is recorded in `docs/reference.md`'s
 **Known gaps**.
 
 ### Handbook audit, 2026-10-08
@@ -428,30 +433,28 @@ from it:
 
 ## Cutting a release
 
-The release workflow was removed with the rest of CI, so a release is manual
-until the automation is rebuilt:
+`.github/workflows/release.yml` publishes a release:
 
 1. Bump the version in all five places that carry it: `Cargo.toml` (and
    `Cargo.lock`, which `cargo build` rewrites), the `0.x.y-dev+` fallback in
    the `Makefile`, `install.sh` and `install.ps1`. Skipping this is how two
    Go-era releases shipped from a tree that still claimed the previous version.
-2. `make check`, then `sh scripts/release-roundtrip.sh` (Linux, needs `zig`).
-3. `make dist VERSION=v0.x.y` on Linux (Linux amd64/arm64 and Windows amd64,
-   cross-compiled with cargo-zigbuild) and on macOS (both Apple targets,
+2. Merge to `main`, then push a `v0.x.y` tag (or run the workflow by hand
+   from the Actions tab, naming the tag).
+3. The workflow validates the tag, runs `make check`, builds the archives
+   with `make dist` on Linux (Linux amd64/arm64 and Windows amd64,
+   cross-compiled with cargo-zigbuild) and macOS (both Apple targets,
    natively: reqwest's rustls backend links the Security framework, which
-   needs the macOS SDK). Gather every archive into one `dist/` and run `make
-   checksums` there, so one `checksums.txt` covers them all.
-4. Tag `v0.x.y` and publish the archives and `checksums.txt` as a GitHub
-   release (`gh release create`). Mark `-rc` tags as pre-releases: both
-   installers follow `releases/latest`.
+   needs the macOS SDK), writes one `checksums.txt` over all of them, and
+   publishes the GitHub release. A tag with a `-` suffix is published as a
+   pre-release, because both installers follow `releases/latest`.
+
+Only the publishing job can write to the repository; every other job reads
+only, and checkouts do not keep the token (handbook finding F-45).
 
 The tag must match `v1.2.3` or `v1.2.3-rc.1`. The build stamps the version
 through `GOSHCODER_VERSION` (`make dist VERSION=<tag>`); a plain `cargo build`
 reports the manifest version.
-
-When CI is rebuilt, the audit's recommendations for the old release workflow
-still apply (handbook finding F-45): per-job permissions, `persist-credentials:
-false`, actions pinned by SHA, and pre-release tags marked as such.
 
 ## Conventions to keep
 
