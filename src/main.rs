@@ -25,12 +25,14 @@ pub mod config;
 pub mod copilot;
 pub mod export_html;
 pub mod google_auth;
-pub mod grok_accounts;
-pub mod grok_cli;
-pub mod grok_imagine;
 mod line_editor;
 pub mod llm;
 pub mod markdown;
+pub mod mcp;
+pub mod mcp_client;
+pub mod mcp_config;
+pub mod mcp_http;
+pub mod mcp_manager;
 pub mod mistral;
 pub mod oauth;
 pub mod omni_cli;
@@ -166,11 +168,12 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   delete <name>        Delete a loop
 "
         .to_owned(),
-        "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. Trust is kept per repository root in the agent directory.\n".to_owned(),
+        "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. So do the MCP servers in its .mcp.json, which are programs the\nrepository chose. Trust is kept per repository root in the agent directory.\n".to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
         "auth" => return None,
-        "omni" | "aperture" => return None,
+        // These print their own.
+        "omni" | "aperture" | "mcp" => return None,
         _ => return None,
     })
 }
@@ -187,11 +190,11 @@ Usage:
   goshcoder auth <subcommand>        Manage credentials
   goshcoder omni <subcommand>        Manage an OmniRoute gateway
   goshcoder aperture <subcommand>    Manage Tailscale Aperture
-  goshcoder grok-cli <subcommand>    Grok CLI usage and accounts
   goshcoder ralph <subcommand>       Manage Ralph loops
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
   goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
+  goshcoder mcp <subcommand>         List, add, or remove your MCP servers
   goshcoder version                  Print the version
 
 `run` and `chat` speak `openai-completions`, `openai-responses`,
@@ -200,9 +203,10 @@ Usage:
 `bedrock-converse-stream`, and the OmniRoute prompt-tools adapter. Gateways:
 `omni setup` or OMNIROUTE_URL for OmniRoute, `aperture onboarding` for
 Tailscale Aperture. They also run a coding agent you have installed and
-signed in to (Claude Code, Codex, GitHub Copilot CLI, Antigravity, Kiro, Muse
-Code): `goshcoder providers` shows which, and `-m claude-code/default` uses
-one. Type /help inside chat for the slash commands.
+signed in to (Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
+CLI, Mistral Vibe, OpenCode, Devin, Antigravity, Kiro, Muse Code):
+`goshcoder providers` shows which, and `-m claude-code/default` uses one.
+Type /help inside chat for the slash commands.
 "#;
 
 /// Set by [`run_self_subprocess`]: where a child reports why it failed, since
@@ -500,7 +504,7 @@ fn trust_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                 "No longer trusting"
             };
             println!(
-                "{verb} {}: its own SYSTEM.md, prompts and skills {} load.",
+                "{verb} {}: its own SYSTEM.md, prompts, skills and MCP servers {} load.",
                 root.display(),
                 if trusted { "now" } else { "no longer" }
             );
@@ -561,10 +565,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some("omni") => omni_cli::command(&args[1..]),
         Some("aperture") => aperture_cli::command(&args[1..]),
-        Some("grok-cli") => provider_cli::grok_cli_command(&args[1..]),
         Some("sessions") => sessions::command(&args[1..]),
         Some("prompts") => prompts::command(&args[1..]),
         Some("trust") => trust_command(&args[1..]),
+        Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
@@ -584,11 +588,11 @@ fn unknown_command_message(command: &str) -> String {
         "auth",
         "omni",
         "aperture",
-        "grok-cli",
         "ralph",
         "sessions",
         "prompts",
         "trust",
+        "mcp",
         "version",
         "help",
     ];
@@ -1575,6 +1579,11 @@ struct InteractiveView {
     notices: Vec<AnchoredNotice>,
     /// Agent messages at the last refresh: the anchor for a new notice.
     message_count: usize,
+    /// Counts every change to `notices`, so the transcript built from them
+    /// is known to be current without comparing them.
+    notice_edits: u64,
+    /// What the transcript was last built from; see [`TranscriptMemo`].
+    transcript: TranscriptMemo,
     /// A provider retry being waited out: when it fires, and which attempt.
     retry: Option<RetryWait>,
     /// Steering and follow-up messages waiting, at the last refresh.
@@ -1672,6 +1681,8 @@ impl Default for InteractiveView {
         Self {
             notices: Vec::new(),
             message_count: 0,
+            notice_edits: 0,
+            transcript: TranscriptMemo::default(),
             retry: None,
             queued_count: 0,
             activity: "Ready".to_owned(),
@@ -1760,6 +1771,8 @@ fn event_loop(
     // tenth of a second.
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    // When coding agents left unused were last looked for.
+    let mut last_rest = Instant::now();
     // Events read ahead while looking for a paste, and when one last ended.
     let mut replay = std::collections::VecDeque::<Event>::new();
     let mut last_paste: Option<Instant> = None;
@@ -1780,6 +1793,14 @@ fn event_loop(
             | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
+        }
+        // A coding agent nothing has used for a while is stopped, off this
+        // thread: closing one can wait on the agent.
+        if last_rest.elapsed() >= AGENT_REST_CHECK {
+            last_rest = Instant::now();
+            if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
+                thread::spawn(move || bridge.rest_idle(agents::IDLE_LIMIT));
+            }
         }
         let animating = app.streaming
             || view.turn_pending
@@ -2549,10 +2570,6 @@ fn finish_login(
     match result {
         Ok(()) => {
             catalog.clear_oauth_refresh_failure(provider);
-            // What the line-mode login path already does: a Grok CLI login
-            // makes `image_gen` available. It checks for the credential
-            // itself.
-            prepared.sync_image_tool();
             prepared.sync_advisor();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
@@ -3803,17 +3820,24 @@ fn dispatch_login_command<'a>(
     }
     let provider_id = (*provider_id).to_owned();
     if use_key && !api_key_login_available(catalog, &provider_id) {
-        let (key_provider, key_api) = api_key_alternative(&provider_id);
         append_view_message(
             view,
             MessageRole::Error,
             format!(
-                "{provider_id} has no API key; use /login {provider_id}, or /login {key_provider} key for the {key_api}"
+                "{provider_id} has no API key; use /login {provider_id}, or /login openai key for the OpenAI API"
             ),
         );
         return CommandDispatch::Handled;
     }
     let oauth = login_flow_available(&provider_id) && !use_key;
+    // A login GoshCoder cannot sign in to again is not replaced by a key in
+    // passing; `goshcoder auth logout` gives it up on purpose.
+    if !oauth
+        && let Some(retired) = provider_cli::stored_login_to_remove_first(catalog, &provider_id)
+    {
+        append_view_message(view, MessageRole::Error, retired);
+        return CommandDispatch::Handled;
+    }
     if fullscreen {
         if view.login.is_some() {
             append_view_message(
@@ -3841,11 +3865,17 @@ fn dispatch_login_command<'a>(
                 provider_cli::cloudflare_credential_fields(&provider_id),
                 store,
             );
+            // A subscription token in a variable is why the provider is not
+            // configured; a key stored here is what replaces it.
+            let retired = catalog
+                .retired_login(&provider_id)
+                .map(|retired| format!("{retired}\n"))
+                .unwrap_or_default();
             append_view_message(
                 view,
                 MessageRole::Notice,
                 format!(
-                    "Paste the API key for {provider_id} and press Enter; Esc cancels. It is stored in {} (mode 0600) and not shown on screen.",
+                    "{retired}Paste the API key for {provider_id} and press Enter; Esc cancels. It is stored in {} (mode 0600) and not shown on screen.",
                     home_relative(&config::auth_path().display().to_string())
                 ),
             );
@@ -3860,48 +3890,9 @@ fn dispatch_login_command<'a>(
     CommandDispatch::Suspended(Box::new(move || {
         run_self_subprocess(&["auth", subcommand, &provider_id])?;
         catalog.clear_oauth_refresh_failure(&provider_id);
-        // A Grok CLI login is what makes `image_gen` available.
-        prepared.sync_image_tool();
         prepared.sync_advisor();
         Ok(after_login_message(prepared, catalog, &provider_id))
     }))
-}
-
-/// `/grok-cli-imagine:tool [on|off|status]`: the persisted `image_gen`
-/// switch. With no argument it toggles, as upstream does.
-fn image_tool_command(prepared: &runtime::PreparedSession, rest: &str) -> Result<String, String> {
-    let argument = rest.trim().to_ascii_lowercase();
-    if !matches!(argument.as_str(), "" | "on" | "off" | "status") {
-        return Err("Usage: /grok-cli-imagine:tool [on|off|status]".to_owned());
-    }
-    let path = prepared.imagine_config_path();
-    let loaded = grok_imagine::load_config(&path);
-    let mut lines = loaded.warning.into_iter().collect::<Vec<_>>();
-    let on_off = |value: bool| if value { "on" } else { "off" };
-    if argument == "status" {
-        lines.push(format!(
-            "image_gen persisted: {}; active: {}",
-            on_off(loaded.enabled),
-            on_off(prepared.image_tool_active())
-        ));
-        return Ok(lines.join("\n"));
-    }
-    let enabled = if argument.is_empty() {
-        !loaded.enabled
-    } else {
-        argument == "on"
-    };
-    grok_imagine::save_config(&path, enabled)
-        .map_err(|error| format!("Could not save image_gen setting: {error}"))?;
-    let active = prepared.sync_image_tool();
-    lines.push(format!("image_gen: {}", on_off(enabled)));
-    if enabled && !active {
-        lines.push(
-            "It becomes available once Grok CLI is signed in (/login grok-cli) and tools are on."
-                .to_owned(),
-        );
-    }
-    Ok(lines.join("\n"))
 }
 
 /// The `/login` row of a coding agent on this computer: whose plan it is,
@@ -3913,6 +3904,22 @@ fn agent_row(provider: &catalog::Provider) -> String {
         }
         crate::agents_acp::KIRO_PROVIDER_ID => {
             "your Kiro plan, through the Kiro CLI on this computer".to_owned()
+        }
+        crate::agents_acp::KIMI_PROVIDER_ID => {
+            "your Kimi Code plan, through Kimi Code CLI on this computer".to_owned()
+        }
+        crate::agents_acp::VIBE_PROVIDER_ID => {
+            "your Mistral plan, through Mistral Vibe on this computer".to_owned()
+        }
+        // OpenCode is signed in to whichever provider the user chose in it.
+        crate::agents_acp::OPENCODE_PROVIDER_ID => {
+            "whatever OpenCode is connected to, through OpenCode on this computer".to_owned()
+        }
+        crate::agents_acp::GROK_PROVIDER_ID => {
+            "your SuperGrok or X Premium+ plan, through Grok Build on this computer".to_owned()
+        }
+        crate::agents_acp::DEVIN_PROVIDER_ID => {
+            "your Devin plan, through the Devin CLI on this computer".to_owned()
         }
         _ => format!(
             "your {} plan, through the {} app on this computer",
@@ -3970,10 +3977,14 @@ fn after_login_message(
     provider_id: &str,
 ) -> String {
     if !catalog.is_configured(provider_id).unwrap_or(false) {
-        let hint = catalog
-            .provider(provider_id)
-            .map(|provider| provider_cli::provider_setup_hint(&provider))
-            .unwrap_or_default();
+        // A subscription token pasted as a key is stored and no more usable
+        // for it: say that, not how to set a key.
+        let hint = catalog.retired_login(provider_id).unwrap_or_else(|| {
+            catalog
+                .provider(provider_id)
+                .map(|provider| provider_cli::provider_setup_hint(&provider))
+                .unwrap_or_default()
+        });
         return format!(
             "Stored a credential for {provider_id}, but the provider is still not usable: {hint}"
         );
@@ -3994,21 +4005,12 @@ fn after_login_message(
     }
 }
 
-/// Whether a provider with a login flow also takes an API key. Subscription
-/// providers (a ChatGPT plan, Grok CLI) have none.
+/// Whether a provider with a login flow also takes an API key. A ChatGPT
+/// subscription has none; the `openai` provider is the API-key route.
 fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> bool {
     catalog
         .provider(provider_id)
         .is_some_and(|provider| provider.auth_kind != catalog::AuthKind::OAuthOnly)
-}
-
-/// The provider that takes an API key for the same models as a
-/// subscription-only one, and what that key is called.
-fn api_key_alternative(provider_id: &str) -> (&'static str, &'static str) {
-    match provider_id {
-        "grok-cli" => ("xai", "xAI API"),
-        _ => ("openai", "OpenAI API"),
-    }
 }
 
 fn login_flow_available(provider_id: &str) -> bool {
@@ -4124,7 +4126,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4550,9 +4552,9 @@ fn dispatch_runtime_slash_command<'a>(
                 "status" => {
                     let paths = prepared.resource_paths();
                     let state = if paths.trust_project {
-                        "is trusted: its SYSTEM.md, prompts and skills load"
+                        "is trusted: its SYSTEM.md, prompts, skills and MCP servers load"
                     } else {
-                        "is not trusted: its SYSTEM.md, prompts and skills are not loaded"
+                        "is not trusted: its SYSTEM.md, prompts, skills and MCP servers are not loaded"
                     };
                     append_view_message(
                         view,
@@ -4570,17 +4572,44 @@ fn dispatch_runtime_slash_command<'a>(
                 Ok(resources) => {
                     let paths = prepared.resource_paths();
                     view.activity = "Project trust updated".to_owned();
+                    let servers = prepared
+                        .mcp_trust_note()
+                        .map(|note| format!(" {note}"))
+                        .unwrap_or_default();
                     append_view_message(
                         view,
                         MessageRole::Notice,
                         format!(
-                            "{verb} {}. Its own instructions apply to future turns.\n\n{}",
+                            "{verb} {}. Its own instructions apply to future turns.{servers}\n\n{}",
                             paths.project_root().display(),
                             resources.report(&paths).render()
                         ),
                     );
                 }
                 Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
+            }
+            CommandDispatch::Handled
+        }
+        "/mcp" => {
+            let (action, name) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(action, name)| (action, name.trim()));
+            match action {
+                "" | "list" | "status" => {
+                    append_view_message(view, MessageRole::Command, prepared.mcp_overview());
+                }
+                "reconnect" | "restart" => {
+                    match prepared.mcp_reconnect((!name.is_empty()).then_some(name)) {
+                        Ok(said) => {
+                            view.activity = "MCP servers".to_owned();
+                            append_view_message(view, MessageRole::Notice, said);
+                        }
+                        Err(error) => append_view_message(view, MessageRole::Error, error),
+                    }
+                }
+                _ => {
+                    append_view_message(view, MessageRole::Error, "usage: /mcp [reconnect [name]]")
+                }
             }
             CommandDispatch::Handled
         }
@@ -4797,71 +4826,6 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/login" => dispatch_login_command(app, view, prepared, catalog, rest, fullscreen),
-        "/grok-cli-imagine" => {
-            if rest.is_empty() {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "Usage: /grok-cli-imagine <prompt> [--image|--edit <path>] [--aspect <ratio>] [--out|-o <path>]",
-                );
-                return CommandDispatch::Handled;
-            }
-            let context = prepared.imagine_context();
-            let arguments = rest.to_owned();
-            start_background_command(view, "/grok-cli-imagine", move || {
-                grok_imagine::run_command(&context, &arguments).map(|lines| lines.join("\n"))
-            });
-            CommandDispatch::Handled
-        }
-        "/grok-cli-imagine:tool" => {
-            match image_tool_command(prepared, rest) {
-                Ok(message) => append_view_message(view, MessageRole::Command, message),
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
-        "/grok-cli-usage" => {
-            let catalog = catalog.clone();
-            let agent_dir = catalog
-                .dynamic_paths()
-                .agent_dir
-                .clone()
-                .unwrap_or_else(config::agent_dir);
-            let session = prepared.request_session_id();
-            start_background_command(view, "/grok-cli-usage", move || {
-                Ok(grok_cli::usage_report(&catalog, &agent_dir, &session).join("\n\n"))
-            });
-            CommandDispatch::Handled
-        }
-        "/grok-cli-accounts" => {
-            let accounts = grok_accounts::Accounts::new(catalog);
-            match grok_accounts::chat_command(&accounts, &prepared.request_session_id(), rest) {
-                Ok(grok_accounts::AccountsCommand::Done(message)) => {
-                    append_view_message(view, MessageRole::Command, message);
-                }
-                Ok(grok_accounts::AccountsCommand::Terminal(arguments)) => {
-                    // The OAuth login owns the terminal, as /login's does.
-                    return CommandDispatch::Suspended(Box::new(move || {
-                        let mut child = vec!["grok-cli"];
-                        child.extend(arguments.iter().map(String::as_str));
-                        run_self_subprocess(&child)?;
-                        catalog.clear_oauth_refresh_failure(grok_cli::PROVIDER_ID);
-                        prepared.sync_image_tool();
-                        prepared.sync_advisor();
-                        Ok("Grok CLI accounts updated; /grok-cli-accounts lists them.".to_owned())
-                    }));
-                }
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
-        "/grok-cli-conv" => {
-            match grok_cli::conv_command(&prepared.request_session_id(), rest) {
-                Ok(message) => append_view_message(view, MessageRole::Command, message),
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
         "/omni" => dispatch_omni_command(view, catalog, rest),
         "/aperture" => dispatch_aperture_command(view, catalog, rest),
         _ if command.starts_with('/') => {
@@ -5553,6 +5517,7 @@ fn echo_command(view: &mut InteractiveView, input: &str) {
 }
 
 fn push_notice(view: &mut InteractiveView, message: Message) {
+    view.notice_edits += 1;
     view.notices.push(AnchoredNotice {
         anchor: view.message_count,
         message,
@@ -5569,6 +5534,7 @@ fn push_notice(view: &mut InteractiveView, message: Message) {
 /// `/resume`, `/fork`), so they do not trail into the next one.
 fn reset_view_transcript(view: &mut InteractiveView, prepared: &runtime::PreparedSession) {
     view.notices.clear();
+    view.notice_edits += 1;
     view.retry = None;
     view.recent_tool.clear();
     view.message_count = prepared.runtime.agent().state().messages.len();
@@ -5576,8 +5542,14 @@ fn reset_view_transcript(view: &mut InteractiveView, prepared: &runtime::Prepare
 
 /// Interleaves agent messages and anchored notices in the order they
 /// happened. A notice anchored past the end (the transcript was compacted or
-/// rewound underneath it) stays at the end.
-fn splice_transcript(agent: Vec<(usize, Message)>, notices: &[AnchoredNotice]) -> Vec<Message> {
+/// rewound underneath it) stays at the end. Also says where a message that
+/// is still arriving, which would be message number `arriving`, goes among
+/// them: after everything said before it, before those left-over notices.
+fn splice_transcript(
+    agent: Vec<(usize, Message)>,
+    notices: &[AnchoredNotice],
+    arriving: usize,
+) -> (Vec<Message>, usize) {
     let mut result = Vec::with_capacity(agent.len() + notices.len());
     let mut pending = notices.iter().peekable();
     for (index, message) in agent {
@@ -5586,8 +5558,75 @@ fn splice_transcript(agent: Vec<(usize, Message)>, notices: &[AnchoredNotice]) -
         }
         result.push(message);
     }
+    while let Some(notice) = pending.next_if(|notice| notice.anchor <= arriving) {
+        result.push(notice.message.clone());
+    }
+    let arriving_at = result.len();
     result.extend(pending.map(|notice| notice.message.clone()));
-    result
+    (result, arriving_at)
+}
+
+/// What a frame's transcript was built from, kept so that the next frame
+/// builds only what changed. A long conversation is megabytes of text: to
+/// copy it out of the agent, turn it into what is drawn and count its tokens
+/// on every key press and sixty times a second while a reply streams cost
+/// several milliseconds a frame, growing with every message.
+#[derive(Default)]
+struct TranscriptMemo {
+    /// The agent's state, brought up to date in place.
+    snapshot: agent::Snapshot,
+    /// What `finished` was built from: the finished messages, the notices
+    /// and the pastes remembered for shortening.
+    key: Option<TranscriptKey>,
+    /// The transcript without a message still arriving.
+    finished: Vec<Message>,
+    /// Where in `finished` a message still arriving goes: after everything
+    /// said before it, before a notice left over from a conversation that
+    /// was since cut short.
+    arriving_at: usize,
+    /// The key the interface's own copy was last made from, and whether a
+    /// message still arriving was in it.
+    shown: Option<(TranscriptKey, bool)>,
+    /// The tokens and cost behind the context gauge, and what they were
+    /// worked out from.
+    context: Option<(ContextKey, (u64, f64))>,
+    /// The session's title, for the finished messages and notices it was
+    /// read at: reading it walks the session's tree.
+    title: Option<TitleMemo>,
+    /// The sidebar's activity summary of the finished messages.
+    activity: Option<ActivityMemo>,
+}
+
+/// Names the finished messages something was worked out from; see
+/// [`agent::Snapshot::messages_key`].
+type MessagesKey = (u64, usize);
+/// The finished messages, the notice edits, and the pastes: count and bytes.
+type TranscriptKey = (MessagesKey, u64, (usize, usize));
+/// The finished messages and the prompt's and tools' sizes.
+type ContextKey = (MessagesKey, usize, usize);
+/// A title, with the finished messages and notice edits it was read at.
+type TitleMemo = ((MessagesKey, u64), Option<String>);
+/// An activity summary and the paths it has seen, with its messages.
+type ActivityMemo = (MessagesKey, (ActivitySummary, BTreeSet<String>));
+
+/// The agent's messages and the anchored notices as the transcript shows
+/// them, and where a message still arriving would go among them.
+fn finished_transcript(
+    state: &agent::State,
+    notices: &[AnchoredNotice],
+    pasted: &[String],
+) -> (Vec<Message>, usize) {
+    let (mut result, arriving_at) = splice_transcript(
+        agent_messages(&state.messages),
+        notices,
+        state.messages.len(),
+    );
+    for message in &mut result {
+        if message.role == MessageRole::User {
+            message.text = summarize_large_pastes(&message.text, pasted);
+        }
+    }
+    (result, arriving_at)
 }
 
 fn refresh_runtime_app(
@@ -5596,34 +5635,71 @@ fn refresh_runtime_app(
     catalog: &catalog::Catalog,
     view: &mut InteractiveView,
 ) {
-    let state = prepared.runtime.agent().state();
+    // Out of the view while the view is worked on, and back at the end.
+    let mut memo = std::mem::take(&mut view.transcript);
+    prepared.runtime.agent().refresh(&mut memo.snapshot);
+    let messages_key = memo.snapshot.messages_key();
+    let Some(state) = memo.snapshot.state() else {
+        view.transcript = memo;
+        return;
+    };
     view.message_count = state.messages.len();
-    app.dynamic_suggestions = palette_suggestions(app, prepared, catalog, &state, view);
+    app.dynamic_suggestions = palette_suggestions(app, prepared, catalog, state, view);
     // Cloning the resource set is not free; only the slash palette needs it.
     app.command_suggestions = if app.input.starts_with('/') {
         resource_command_suggestions(prepared)
     } else {
         Vec::new()
     };
-    let mut messages = agent_messages(&state.messages);
-    if let Some(message) = state.streaming_message.as_ref() {
-        let index = state.messages.len();
-        messages.extend(
-            agent_messages(std::slice::from_ref(message))
-                .into_iter()
-                .map(|(_, mut message)| {
-                    message.streaming = message.role == MessageRole::Assistant;
-                    (index, message)
-                }),
-        );
+    let key: TranscriptKey = (
+        messages_key,
+        view.notice_edits,
+        (
+            app.pasted_blocks.len(),
+            app.pasted_blocks.iter().map(String::len).sum(),
+        ),
+    );
+    if memo.key != Some(key) {
+        (memo.finished, memo.arriving_at) =
+            finished_transcript(state, &view.notices, &app.pasted_blocks);
+        memo.key = Some(key);
     }
-    let mut messages = splice_transcript(messages, &view.notices);
-    for message in &mut messages {
-        if message.role == MessageRole::User {
-            message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
+    let arriving = state.streaming_message.as_ref().map(|message| {
+        agent_messages(std::slice::from_ref(message))
+            .into_iter()
+            .map(|(_, mut message)| {
+                message.streaming = message.role == MessageRole::Assistant;
+                if message.role == MessageRole::User {
+                    message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
+                }
+                message
+            })
+            .collect::<Vec<_>>()
+    });
+    match (&arriving, memo.shown) {
+        // Nothing finished changed and nothing is arriving: what is shown
+        // is what would be shown.
+        (None, Some((shown, false))) if shown == key => {}
+        // The interface's copy already starts with the finished messages:
+        // only what is arriving is put in again.
+        (Some(arriving), Some((shown, _))) if shown == key => {
+            app.replace_messages_from(
+                memo.arriving_at,
+                arriving
+                    .iter()
+                    .chain(&memo.finished[memo.arriving_at..])
+                    .cloned(),
+            );
+        }
+        _ => {
+            let mut messages = memo.finished.clone();
+            if let Some(arriving) = &arriving {
+                messages.splice(memo.arriving_at..memo.arriving_at, arriving.iter().cloned());
+            }
+            app.replace_messages(messages);
         }
     }
-    app.replace_messages(messages);
+    memo.shown = Some((key, arriving.is_some()));
     // A browser or device login is waited on like a reply: spinner, Esc
     // to abort.
     app.streaming = state.is_streaming
@@ -5634,7 +5710,16 @@ fn refresh_runtime_app(
             .as_ref()
             .is_some_and(|flow| flow.started().is_some());
     app.set_recording_active(prepared.runtime.recording());
-    app.title = session_title(prepared).unwrap_or_else(|| "interactive session".to_owned());
+    // A name is given by a command, which leaves a notice; a first message
+    // changes the messages. Nothing else changes the title.
+    let title_key = (messages_key, view.notice_edits);
+    if !matches!(&memo.title, Some((known, _)) if *known == title_key) {
+        memo.title = Some((title_key, session_title(prepared)));
+    }
+    let title = memo.title.as_ref().and_then(|(_, title)| title.clone());
+    app.title = title
+        .clone()
+        .unwrap_or_else(|| "interactive session".to_owned());
     app.queued = prepared
         .runtime
         .agent()
@@ -5646,7 +5731,7 @@ fn refresh_runtime_app(
         })
         .collect();
     view.queued_count = app.queued.len();
-    app.status = interactive_status(view, &state, app.streaming || view.background.is_some());
+    app.status = interactive_status(view, state, app.streaming || view.background.is_some());
     if let Some(panel) = app.advisor_panel.as_mut()
         && panel.is_testing()
         && view.advisor_job.is_none()
@@ -5657,9 +5742,26 @@ fn refresh_runtime_app(
             "The test stopped without a result.",
         )));
     }
-    let context = context_usage(&state);
+    let context_key: ContextKey = (messages_key, state.system_prompt.len(), state.tools.len());
+    let weight = match memo.context {
+        Some((known, weight)) if known == context_key => weight,
+        _ => {
+            let weight = context_weight(state);
+            memo.context = Some((context_key, weight));
+            weight
+        }
+    };
+    let context = context_usage_of(state, weight);
     app.context_hint = format!("{}% context", context.percent);
-    app.sidebar = runtime_sidebar(prepared, &state, view, &context);
+    if !matches!(&memo.activity, Some((known, _)) if *known == messages_key) {
+        memo.activity = Some((messages_key, activity_of(&state.messages)));
+    }
+    let summary = activity_with_arriving(
+        &memo.activity.as_ref().expect("just filled in").1,
+        state.streaming_message.as_ref(),
+    );
+    app.sidebar = runtime_sidebar(prepared, state, view, &context, title.as_deref(), &summary);
+    view.transcript = memo;
 }
 
 /// The session's name, else its first message. The runtime's title falls
@@ -5897,7 +5999,6 @@ fn short_token_count(tokens: u64) -> String {
 const FEATURED_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai-codex",
-    "grok-cli",
     "xai",
     "meta",
     "github-copilot",
@@ -5946,11 +6047,19 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
                 description
             }
         };
-        let api_key = provider
-            .env_keys
-            .first()
-            .map(|key| format!("API key · {key}"))
-            .unwrap_or_else(|| "API key".to_owned());
+        let api_key = match provider.id.as_str() {
+            // Anthropic's key variables are resolved outside `env_keys`.
+            "anthropic" => "API key · ANTHROPIC_API_KEY".to_owned(),
+            _ => provider
+                .env_keys
+                .first()
+                .map(|key| format!("API key · {key}"))
+                .unwrap_or_else(|| "API key".to_owned()),
+        };
+        // A credential of a sign-in GoshCoder no longer performs is why the
+        // provider reads as not configured; the row says so in place of how
+        // to sign in.
+        let retired = catalog.retired_login(&provider.id);
         if provider.auth_kind == catalog::AuthKind::Agent {
             primary.push(state::Suggestion {
                 description: mark(agent_row(&provider)),
@@ -5977,13 +6086,9 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
                 execute: true,
             });
             // The key row sits right under the sign-in row, so a provider
-            // that also takes a pasted key (Meta's Model API, say) shows
-            // both ways in together instead of the key at the list's foot.
+            // that also takes a pasted key (xAI's API, say) shows both ways
+            // in together instead of the key at the list's foot.
             if api_key_login_available(catalog, &provider.id) {
-                let api_key = match provider.id.as_str() {
-                    "anthropic" => "API key · ANTHROPIC_API_KEY".to_owned(),
-                    _ => api_key,
-                };
                 primary.push(state::Suggestion {
                     description: mark(api_key),
                     value: format!("/login {} key", provider.id),
@@ -5994,7 +6099,7 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
             continue;
         }
         primary.push(state::Suggestion {
-            description: mark(api_key),
+            description: mark(retired.unwrap_or(api_key)),
             value: format!("/login {}", provider.id),
             label: provider.id,
             execute: true,
@@ -6015,13 +6120,8 @@ fn gateway_name(provider: &catalog::Provider) -> String {
 /// providers (new logins added later) fall back to their display name.
 fn oauth_login_description(id: &str, name: &str) -> String {
     match id {
-        "anthropic" => "Claude Pro / Max subscription · OAuth".to_owned(),
         "openai-codex" => "ChatGPT Plus / Pro · OAuth".to_owned(),
-        // Grok CLI is the route a consumer Grok subscription works on;
-        // xAI's own login reaches api.x.ai, which often refuses one.
-        "grok-cli" => "X Premium / SuperGrok subscription · OAuth".to_owned(),
         "xai" => "xAI account · device code or browser".to_owned(),
-        "meta" => "Meta account · mints a Model API key".to_owned(),
         "openrouter" => "OpenRouter account · OAuth".to_owned(),
         "kimi-coding" => "Kimi Code · OAuth".to_owned(),
         "github-copilot" => "Copilot subscription · device code".to_owned(),
@@ -6033,10 +6133,16 @@ fn oauth_login_description(id: &str, name: &str) -> String {
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 /// How often a spinner advances with nothing else on screen changing.
 const SPINNER_FRAME: Duration = Duration::from_millis(100);
-/// The longest a streamed delta waits to be drawn: about 60 frames a second.
-const STREAM_FRAME: Duration = Duration::from_millis(16);
+/// The longest a streamed delta waits to be drawn: about 30 frames a second,
+/// and 20 on Windows, where every frame goes through the console host and
+/// then the terminal, and a faster stream of them makes the terminal lag
+/// for every tab it has open. Text arriving in a reply reads no differently
+/// at these rates than at 60.
+const STREAM_FRAME: Duration = Duration::from_millis(if cfg!(windows) { 50 } else { 33 });
 /// How long an idle loop waits for a key before looking at the agent again.
 const IDLE_POLL: Duration = Duration::from_millis(100);
+/// How often the interface looks for coding agents left unused.
+const AGENT_REST_CHECK: Duration = Duration::from_secs(60);
 
 /// "12s" under a minute, "1:05" after.
 fn format_elapsed(elapsed: Duration) -> String {
@@ -6494,10 +6600,12 @@ struct ContextUsage {
     cost: f64,
 }
 
-fn context_usage(state: &agent::State) -> ContextUsage {
+/// The part of [`ContextUsage`] that reads every message: the estimated
+/// tokens of the next request and what the conversation has cost. Worth
+/// keeping between frames; see [`TranscriptMemo`].
+fn context_weight(state: &agent::State) -> (u64, f64) {
     // Before the first message nothing has been sent; the system prompt
-    // alone is not "context used" to anyone reading the bar. This runs every
-    // frame, so it counts the transcript in place instead of cloning it.
+    // alone is not "context used" to anyone reading the bar.
     let tokens = if state.messages.is_empty() {
         0
     } else {
@@ -6508,6 +6616,13 @@ fn context_usage(state: &agent::State) -> ContextUsage {
             .collect::<Vec<_>>();
         stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &tools).tokens
     };
+    (
+        tokens,
+        compaction::conversation_cost(&state.messages, &state.compactions),
+    )
+}
+
+fn context_usage_of(state: &agent::State, (tokens, cost): (u64, f64)) -> ContextUsage {
     let limit = context_limit(&state.model);
     let percent = if limit == 0 {
         0
@@ -6518,7 +6633,7 @@ fn context_usage(state: &agent::State) -> ContextUsage {
         tokens,
         limit,
         percent,
-        cost: compaction::conversation_cost(&state.messages, &state.compactions),
+        cost,
     }
 }
 
@@ -6537,7 +6652,7 @@ fn context_limit(model: &llm::Model) -> u64 {
 }
 
 /// What the session has done so far, for the sidebar's Activity section.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ActivitySummary {
     turns: usize,
     tools: usize,
@@ -6548,20 +6663,17 @@ struct ActivitySummary {
 
 #[cfg(test)]
 fn activity_summary(messages: &[llm::Message]) -> ActivitySummary {
-    activity_summary_with(messages, None)
+    activity_of(messages).0
 }
 
-/// [`activity_summary`] of a transcript plus the reply still streaming,
-/// read in place: the sidebar asks every frame.
-fn activity_summary_with(
-    messages: &[llm::Message],
-    streaming: Option<&llm::Message>,
-) -> ActivitySummary {
-    let messages = messages.iter().chain(streaming).collect::<Vec<_>>();
+/// The summary of a transcript, and every path its tool calls named: what
+/// [`activity_with_arriving`] needs to add a reply that is still arriving.
+/// This reads every message, so the sidebar keeps it between frames.
+fn activity_of(messages: &[llm::Message]) -> (ActivitySummary, BTreeSet<String>) {
     let mut summary = ActivitySummary::default();
-    let pairing = llm::ToolPairing::new(messages.iter().copied().map(Some));
+    let pairing = llm::ToolPairing::new(messages.iter().map(Some));
     let mut seen_paths = BTreeSet::new();
-    for (index, message) in messages.iter().copied().enumerate() {
+    for (index, message) in messages.iter().enumerate() {
         match message {
             llm::Message::User(user) => {
                 let text = user_message_text(user);
@@ -6577,43 +6689,78 @@ fn activity_summary_with(
                     let llm::ContentBlock::ToolCall(call) = content else {
                         continue;
                     };
-                    let local = agents::local_view(call);
-                    let call = local.as_ref().unwrap_or(call);
-                    summary.tools += 1;
-                    summary.last_tool = Some(tool_title(call));
                     let failed = pairing.result_for(index, block).is_some_and(|answer| {
-                        matches!(messages[answer], llm::Message::ToolResult(result) if result.is_error)
+                        matches!(&messages[answer], llm::Message::ToolResult(result) if result.is_error)
                     });
-                    if failed {
-                        summary.failed += 1;
-                    }
-                    let path = call
-                        .arguments
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if path.is_empty() {
-                        continue;
-                    }
-                    let known = !seen_paths.insert(path.clone());
-                    if failed || !matches!(call.name.as_str(), "edit" | "write") {
-                        continue;
-                    }
-                    // A write to a path the session never touched before is
-                    // most likely a new file; anything else is a change.
-                    let status = if call.name == "write" && !known {
-                        state::FileStatus::Added
-                    } else {
-                        state::FileStatus::Modified
-                    };
-                    match summary.files.iter_mut().find(|(file, _)| *file == path) {
-                        Some(_) => {}
-                        None => summary.files.push((path, status)),
-                    }
+                    note_tool_call(&mut summary, &mut seen_paths, call, failed);
                 }
             }
             llm::Message::ToolResult(_) => {}
+        }
+    }
+    (summary, seen_paths)
+}
+
+/// Counts one tool call in a summary.
+fn note_tool_call(
+    summary: &mut ActivitySummary,
+    seen_paths: &mut BTreeSet<String>,
+    call: &llm::ToolCall,
+    failed: bool,
+) {
+    let local = agents::local_view(call);
+    let call = local.as_ref().unwrap_or(call);
+    summary.tools += 1;
+    summary.last_tool = Some(tool_title(call));
+    if failed {
+        summary.failed += 1;
+    }
+    let path = call
+        .arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if path.is_empty() {
+        return;
+    }
+    let known = !seen_paths.insert(path.clone());
+    if failed || !matches!(call.name.as_str(), "edit" | "write") {
+        return;
+    }
+    // A write to a path the session never touched before is most likely a
+    // new file; anything else is a change.
+    let status = if call.name == "write" && !known {
+        state::FileStatus::Added
+    } else {
+        state::FileStatus::Modified
+    };
+    if !summary.files.iter().any(|(file, _)| *file == path) {
+        summary.files.push((path, status));
+    }
+}
+
+/// A transcript's summary with a reply that is still arriving counted in:
+/// its tool calls have no results yet, so none of them has failed.
+fn activity_with_arriving(
+    (finished, seen_paths): &(ActivitySummary, BTreeSet<String>),
+    arriving: Option<&llm::Message>,
+) -> ActivitySummary {
+    let mut summary = finished.clone();
+    if let Some(llm::Message::Assistant(assistant)) = arriving {
+        let calls = assistant
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                llm::ContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !calls.is_empty() {
+            let mut seen_paths = seen_paths.clone();
+            for call in calls {
+                note_tool_call(&mut summary, &mut seen_paths, call, false);
+            }
         }
     }
     summary
@@ -6718,7 +6865,7 @@ fn agent_permissions_message(
         _ => "",
     };
     let applies = if !agent_selected {
-        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, codex-cli, copilot-cli, antigravity, kiro-cli, muse-code). The model selected now is not one of them."
+        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, codex-cli, copilot-cli, grok-build, kimi-cli, mistral-vibe, opencode-cli, devin-cli, antigravity, kiro-cli, muse-code). The model selected now is not one of them."
     } else if !tools {
         "\nTools are off in this session (-tools=false), so an agent here is only consulted, read-only, and this changes nothing. Start without -tools=false to let it act."
     } else {
@@ -6726,7 +6873,7 @@ fn agent_permissions_message(
     };
     match permissions {
         agents::Permissions::Full => format!(
-            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{kept}{applies}"
+            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is given them its own way: Claude Code bypassPermissions (--dangerously-skip-permissions); Codex approval policy never with the danger-full-access sandbox; Muse Code its Unrestricted profile; Antigravity, GitHub Copilot CLI and Grok Build started with their own switch for it; Kimi Code CLI, Mistral Vibe and Devin put in their own mode for it; Kiro its allow-all preset. OpenCode asks about nothing unless its own permissions say so, and what it then asks is answered yes.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{kept}{applies}"
         ),
         _ => format!(
             "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{kept}{applies}"
@@ -6739,8 +6886,10 @@ fn runtime_sidebar(
     state: &agent::State,
     view: &InteractiveView,
     context: &ContextUsage,
+    title: Option<&str>,
+    summary: &ActivitySummary,
 ) -> Vec<state::SidebarLine> {
-    let name = session_title(prepared).unwrap_or_else(|| "New Session".to_owned());
+    let name = title.unwrap_or("New Session").to_owned();
     let storage = if prepared.runtime.recording() {
         prepared.runtime.id().map_or_else(
             || "recording".to_owned(),
@@ -6800,7 +6949,6 @@ fn runtime_sidebar(
     ]);
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
-    let summary = activity_summary_with(&state.messages, state.streaming_message.as_ref());
     if busy || summary.tools > 0 {
         lines.extend([
             state::SidebarLine::blank(),
@@ -6839,8 +6987,8 @@ fn runtime_sidebar(
                 view.queued_count
             )));
         }
-        if let Some(tool) = summary.last_tool {
-            lines.push(state::SidebarLine::meta(first_line(&tool)));
+        if let Some(tool) = &summary.last_tool {
+            lines.push(state::SidebarLine::meta(first_line(tool)));
         }
         const SHOWN_FILES: usize = 6;
         for (path, status) in summary.files.iter().rev().take(SHOWN_FILES) {
@@ -6860,6 +7008,14 @@ fn runtime_sidebar(
     if !advisor_lines.is_empty() {
         lines.push(state::SidebarLine::blank());
         lines.extend(advisor_lines);
+        // A coding agent has no tool of GoshCoder's: it reaches the advisor
+        // through the helper it is given, and GoshCoder asks for it when a
+        // turn that changed files ends. Said, since neither can be seen
+        // until it happens.
+        if agents::is_agent_api(&state.model.api) && agents_relay::advises() {
+            lines.push(state::SidebarLine::meta("the agent can consult it"));
+            lines.push(state::SidebarLine::meta("reviewed when a turn ends"));
+        }
     }
     if let Some(planner_state) = planner_state
         && !planner_state.items.is_empty()
@@ -7202,18 +7358,105 @@ mod tests {
             "{values:?}"
         );
         assert!(catalog.provider("meta-muse").is_none());
-        // The Meta Model API keeps both ways in, together: its sign-in row,
-        // then its pasted-key row.
+        // The Meta Model API takes a key and nothing else: one row, and no
+        // sign-in beside it.
         let position = |value: &str| values.iter().position(|candidate| *candidate == value);
-        let meta = position("/login meta").expect("Meta sign-in row");
-        assert_eq!(values[meta + 1], "/login meta key");
-        assert_eq!(choices[meta + 1].description, "API key · META_API_KEY");
+        let meta = position("/login meta").expect("Meta key row");
+        assert_eq!(choices[meta].description, "API key · META_API_KEY");
+        assert!(!values.contains(&"/login meta key"));
+        assert!(!login_flow_available("meta"));
         assert!(api_key_login_available(&catalog, "meta"));
-        // A subscription-only login has no key row, and names the provider
-        // that takes a key for the same models.
-        assert!(!values.contains(&"/login grok-cli key"));
-        assert!(!api_key_login_available(&catalog, "grok-cli"));
-        assert_eq!(api_key_alternative("grok-cli"), ("xai", "xAI API"));
+        // A subscription-only login has no key row.
+        assert!(values.contains(&"/login openai-codex"));
+        assert!(!values.contains(&"/login openai-codex key"));
+        assert!(!api_key_login_available(&catalog, "openai-codex"));
+        // Nor does a provider this version no longer has.
+        assert!(!values.iter().any(|value| value.contains("grok-cli")));
+    }
+
+    /// Anthropic and Meta take an API key and have no sign-in. A login an
+    /// earlier version stored is not used, is not replaced in passing, and
+    /// its row says what to do instead of how to sign in.
+    #[test]
+    fn the_login_picker_explains_a_login_goshcoder_no_longer_uses() {
+        let catalog_with = |store: catalog::CredentialStore, values: &'static [(&str, &str)]| {
+            catalog::Catalog::with_environment(
+                Some(std::sync::Arc::new(store)),
+                std::sync::Arc::new(move |name| {
+                    values
+                        .iter()
+                        .find(|(candidate, _)| *candidate == name)
+                        .map(|(_, value)| (*value).to_owned())
+                }),
+            )
+            .expect("catalog")
+            .with_dynamic_paths(catalog::DynamicPaths::disabled())
+        };
+        let row = |catalog: &catalog::Catalog, value: &str| {
+            login_choices(catalog)
+                .into_iter()
+                .find(|choice| choice.value == value)
+                .unwrap_or_else(|| panic!("{value} row"))
+                .description
+        };
+
+        // Nothing stored: a key row, and no second row for a sign-in.
+        let plain = catalog_with(catalog::CredentialStore::in_memory(), &[]);
+        assert_eq!(
+            row(&plain, "/login anthropic"),
+            "API key · ANTHROPIC_API_KEY"
+        );
+        assert!(
+            !login_choices(&plain)
+                .iter()
+                .any(|choice| choice.value == "/login anthropic key")
+        );
+        assert!(!login_flow_available("anthropic"));
+        assert!(provider_cli::stored_login_to_remove_first(&plain, "anthropic").is_none());
+
+        // A stored login, with an API key in the environment behind it.
+        for (provider, variable, agent) in [
+            ("anthropic", "ANTHROPIC_API_KEY", "claude-code/default"),
+            ("meta", "META_API_KEY", "muse-code/default"),
+        ] {
+            let store = catalog::CredentialStore::in_memory();
+            store
+                .put(
+                    provider,
+                    catalog::Credential::oauth("access", "refresh", i64::MAX),
+                )
+                .expect("store");
+            let values: &'static [(&str, &str)] = match provider {
+                "anthropic" => &[("ANTHROPIC_API_KEY", "sk-ant-api03-key")],
+                _ => &[("META_API_KEY", "meta-key")],
+            };
+            let catalog = catalog_with(store, values);
+            let description = row(&catalog, &format!("/login {provider}"));
+            assert_eq!(
+                Some(description.as_str()),
+                catalog.retired_login(provider).as_deref()
+            );
+            assert!(description.contains(agent), "{description}");
+            assert!(description.contains(variable), "{description}");
+            assert!(!description.contains("configured"), "{description}");
+            // Storing a key over it is refused until it is removed.
+            let refusal =
+                provider_cli::stored_login_to_remove_first(&catalog, provider).expect("refused");
+            assert!(
+                refusal.contains(&format!("goshcoder auth logout {provider}"))
+                    && refusal.ends_with("Nothing was changed."),
+                "{refusal}"
+            );
+        }
+
+        // A subscription token in the variable: explained, and a key may be
+        // stored, since nothing in auth.json is replaced.
+        let variable = catalog_with(
+            catalog::CredentialStore::in_memory(),
+            &[("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-token")],
+        );
+        assert!(row(&variable, "/login anthropic").contains("ANTHROPIC_OAUTH_TOKEN"));
+        assert!(provider_cli::stored_login_to_remove_first(&variable, "anthropic").is_none());
     }
 
     /// The setting for the coding agents: asking or yolo, for this session
@@ -7743,7 +7986,11 @@ mod tests {
             notice(2, "/help output"),
             notice(9, "anchored past a rewind"),
         ];
-        let order = splice_transcript(agent, &notices)
+        // A reply arriving now would be message 4: below everything said
+        // so far, above the notice left over from a longer conversation.
+        let (order, arriving_at) = splice_transcript(agent, &notices, 4);
+        assert_eq!(order[arriving_at].text, "anchored past a rewind");
+        let order = order
             .into_iter()
             .map(|message| message.text)
             .collect::<Vec<_>>();
@@ -7929,6 +8176,31 @@ mod tests {
             ]
         );
         assert_eq!(summary.last_tool.as_deref(), Some("edit src/broken.rs"));
+
+        // A reply still arriving is counted on top of what is kept for the
+        // finished messages: its calls have no results, so none has failed,
+        // and a path the session touched before is a change, not a new file.
+        let finished = activity_of(&messages);
+        let arriving = llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![
+                call("5", "write", "src/a.rs"),
+                call("6", "write", "src/other.rs"),
+            ],
+            ..llm::AssistantMessage::default()
+        }));
+        let summary = activity_with_arriving(&finished, Some(&arriving));
+        assert_eq!((summary.turns, summary.tools, summary.failed), (1, 6, 1));
+        assert_eq!(
+            summary.files,
+            [
+                ("src/a.rs".to_owned(), state::FileStatus::Modified),
+                ("src/new.rs".to_owned(), state::FileStatus::Added),
+                ("src/other.rs".to_owned(), state::FileStatus::Added),
+            ]
+        );
+        assert_eq!(summary.last_tool.as_deref(), Some("write src/other.rs"));
+        // What is kept is not changed by having been added to.
+        assert_eq!(activity_with_arriving(&finished, None).tools, 4);
     }
 
     #[test]
@@ -8051,8 +8323,8 @@ mod tests {
     #[test]
     fn unknown_providers_get_a_generic_login_description() {
         assert_eq!(
-            oauth_login_description("anthropic", "Anthropic"),
-            "Claude Pro / Max subscription · OAuth"
+            oauth_login_description("openai-codex", "OpenAI Codex"),
+            "ChatGPT Plus / Pro · OAuth"
         );
         assert_eq!(
             oauth_login_description("acme-cloud", "Acme Cloud"),
@@ -8072,29 +8344,5 @@ mod tests {
         assert!(summary.starts_with("a=\"value\" z=\""));
         assert!(summary.ends_with("..."));
         assert!(summary.len() <= "a=\"value\" z=".len() + 63);
-    }
-
-    #[test]
-    fn the_login_picker_offers_grok_cli_as_a_subscription_without_a_key_row() {
-        let catalog =
-            catalog::Catalog::with_environment(None, Arc::new(|_| None)).expect("catalog");
-        let choices = login_choices(&catalog);
-        let values = choices
-            .iter()
-            .map(|choice| choice.value.as_str())
-            .collect::<Vec<_>>();
-        let grok = choices
-            .iter()
-            .find(|choice| choice.value == "/login grok-cli")
-            .expect("grok-cli row");
-        assert_eq!(
-            grok.description,
-            "X Premium / SuperGrok subscription · OAuth"
-        );
-        assert!(!values.contains(&"/login grok-cli key"));
-        // xAI keeps both of its ways in, and Grok CLI is listed before it.
-        assert!(values.contains(&"/login xai key"));
-        let position = |value: &str| values.iter().position(|candidate| *candidate == value);
-        assert!(position("/login grok-cli") < position("/login xai"));
     }
 }

@@ -28,7 +28,11 @@
 //! - `initialize` with protocol version 1, identifying itself as `goshcoder`
 //!   and offering none of the optional client services (no file system, no
 //!   terminal), so the agent uses its own;
-//! - `session/new`, `session/resume` (or `session/load`), `session/close`;
+//! - `session/new`, `session/resume` (or `session/load`), `session/close`,
+//!   each of the first three with the user's own MCP servers for work that
+//!   may act, in the protocol's shape: a server that is a program always,
+//!   one reached over HTTP or SSE only when the agent says it takes those
+//!   (`agentCapabilities.mcpCapabilities`);
 //! - `session/prompt`, whose answer ends the turn, and the `session/update`
 //!   notifications `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 //!   `tool_call_update`, `usage_update` and `notice`;
@@ -102,6 +106,42 @@ pub const KIRO_PROVIDER_ID: &str = "kiro-cli";
 pub const KIRO_PREFIX: &str = "kiro_";
 pub const KIRO_BINARY_ENVIRONMENT: &str = "GOSHCODER_KIRO_BIN";
 
+/// The provider Kimi Code CLI's models belong to. (`kimi-coding` is the
+/// Kimi Code API; this is the program.)
+pub const KIMI_PROVIDER_ID: &str = "kimi-cli";
+pub const KIMI_PREFIX: &str = "kimi_";
+pub const KIMI_BINARY_ENVIRONMENT: &str = "GOSHCODER_KIMI_BIN";
+/// The variables that make Kimi Code CLI use a model of the user's own
+/// naming, with its key, instead of the account it is signed in to.
+pub const KIMI_BILLING_ENVIRONMENT: [&str; 2] = ["KIMI_MODEL_API_KEY", "KIMI_CODE_BASE_URL"];
+
+/// The provider Mistral Vibe's models belong to. (`mistral` is the Mistral
+/// API.)
+pub const VIBE_PROVIDER_ID: &str = "mistral-vibe";
+pub const VIBE_PREFIX: &str = "vibe_";
+pub const VIBE_BINARY_ENVIRONMENT: &str = "GOSHCODER_VIBE_BIN";
+/// A key in the environment is used before the one Vibe was set up with.
+pub const VIBE_BILLING_ENVIRONMENT: [&str; 1] = ["MISTRAL_API_KEY"];
+
+/// The provider OpenCode's models belong to. (`opencode` and `opencode-go`
+/// are OpenCode's own model services.)
+pub const OPENCODE_PROVIDER_ID: &str = "opencode-cli";
+pub const OPENCODE_PREFIX: &str = "opencode_";
+pub const OPENCODE_BINARY_ENVIRONMENT: &str = "GOSHCODER_OPENCODE_BIN";
+
+/// The provider Grok Build's models belong to. (`xai` is the xAI API.)
+pub const GROK_PROVIDER_ID: &str = "grok-build";
+pub const GROK_PREFIX: &str = "grok_";
+pub const GROK_BINARY_ENVIRONMENT: &str = "GOSHCODER_GROK_BIN";
+
+/// The provider Devin's models belong to.
+pub const DEVIN_PROVIDER_ID: &str = "devin-cli";
+pub const DEVIN_PREFIX: &str = "devin_";
+pub const DEVIN_BINARY_ENVIRONMENT: &str = "GOSHCODER_DEVIN_BIN";
+/// Devin's protocol server uses this key's account before the one signed
+/// in to with `devin auth login`.
+pub const DEVIN_BILLING_ENVIRONMENT: [&str; 1] = ["WINDSURF_API_KEY"];
+
 /// How long a request that is only an acknowledgement may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Starting the agent, and opening a session (which connects its MCP
@@ -120,9 +160,14 @@ pub enum Full {
     /// It has no switch of its own: each request for permission it makes is
     /// answered yes here.
     Answered,
-    /// Arguments added when it is started. They hold for every session of
-    /// that run, so the run serves that work and nothing else.
+    /// The arguments it is started with instead of the ordinary ones. They
+    /// hold for every session of that run, so the run serves that work and
+    /// nothing else.
     Launch(&'static [&'static str]),
+    /// A mode of the session, by any of these ids or names, in which the
+    /// agent allows everything itself. A session that does not offer one is
+    /// not given the work: nothing lesser is put in its place.
+    Mode(&'static [&'static str]),
     /// A member of `_meta` on `session/new` and `session/load`:
     /// `_meta.<vendor>.<key>: [<value>]`. Asked for only of an agent that
     /// names the vendor in what it says it can do; one that does not is
@@ -151,11 +196,28 @@ pub struct Profile {
     /// does not say; Antigravity documents that it does.
     pub steers: bool,
     pub full: Full,
-    /// Arguments that start the agent unable to change anything, where it
-    /// documents some: a run of its own for consultations and for planning.
-    /// Without any, a session is held to reading only by the agent's
-    /// planning mode, where it lists one.
+    /// The arguments that start the agent unable to change anything, where
+    /// it documents some: a run of its own for consultations and for
+    /// planning. Without any, a session is held to reading by one of
+    /// `reading_modes`, where the agent lists one.
     pub reading: &'static [&'static str],
+    /// The modes of a session, by id or name and in order of preference,
+    /// that are for looking without touching.
+    pub reading_modes: &'static [&'static str],
+    /// Whether the mode chosen from `reading_modes` is one in which the
+    /// agent asks before every tool, rather than one in which it has none
+    /// that change anything. Such a session reads because the requests to
+    /// read and to search are allowed here and every other is declined.
+    pub reads_by_asking: bool,
+    /// Whether a mode from `reading_modes` keeps the agent from changing
+    /// anything. OpenCode's stops its edits and leaves its shell to
+    /// permissions that allow everything unless the user changed them, so
+    /// it is a planning mode and no more.
+    pub reading_holds: bool,
+    /// Whether the agent, left as it starts, asks before it writes a file
+    /// or runs a command that changes something. One that does is held to
+    /// reading by having every request declined, whatever mode it is in.
+    pub asks_before_changing: bool,
     /// The command that compacts its context when sent as a message, for an
     /// agent that takes its commands that way and lists this one.
     pub compact: Option<&'static str>,
@@ -172,8 +234,12 @@ pub const ANTIGRAVITY: Profile = Profile {
     signed_out: "Antigravity is not signed in. Run `agy` in a terminal and sign in there, then send the message again.",
     not_installed: "Antigravity's command-line agent is not installed, or `agy` is not on PATH. Install it from https://antigravity.google/docs/install, run `agy` once and sign in, then try again.",
     steers: true,
-    full: Full::Launch(&["--dangerously-skip-permissions"]),
+    full: Full::Launch(&["acp", "--dangerously-skip-permissions"]),
     reading: &[],
+    reading_modes: &PLANNING_MODES,
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: false,
     compact: None,
 };
 
@@ -189,10 +255,14 @@ pub const COPILOT: Profile = Profile {
     signed_out: "GitHub Copilot CLI is not signed in. Run `copilot login` in a terminal, then send the message again.",
     not_installed: "GitHub Copilot CLI is not installed, or `copilot` is not on PATH. Install it (https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli), run `copilot login`, then try again.",
     steers: false,
-    full: Full::Launch(&["--allow-all"]),
+    full: Full::Launch(&["--acp", "--allow-all"]),
     // "Deny rules always take precedence over allow rules": no shell, and
     // nothing written, whatever else is set.
-    reading: &["--deny-tool=shell", "--deny-tool=write"],
+    reading: &["--acp", "--deny-tool=shell", "--deny-tool=write"],
+    reading_modes: &PLANNING_MODES,
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: false,
     compact: Some("/compact"),
 };
 
@@ -215,11 +285,138 @@ pub const KIRO: Profile = Profile {
         value: "allow-all",
     },
     reading: &[],
+    reading_modes: &PLANNING_MODES,
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: false,
     compact: None,
 };
 
+/// Kimi Code CLI, as `kimi acp`. Its `auto` mode is the one in which
+/// "everything runs and is decided automatically"; `yolo`, for all its
+/// name, still asks about what it finds risky. A second prompt during a
+/// turn is refused as busy.
+pub const KIMI: Profile = Profile {
+    provider: KIMI_PROVIDER_ID,
+    prefix: KIMI_PREFIX,
+    name: "Kimi Code CLI",
+    program: "kimi",
+    binary_environment: KIMI_BINARY_ENVIRONMENT,
+    arguments: &["acp"],
+    signed_out: "Kimi Code CLI is not signed in. Run `kimi login` in a terminal, then send the message again.",
+    not_installed: "Kimi Code CLI is not installed, or `kimi` is not on PATH. Install it (https://moonshotai.github.io/kimi-code/en/), run `kimi login`, then try again.",
+    steers: false,
+    full: Full::Mode(&["auto"]),
+    reading: &[],
+    reading_modes: &["plan"],
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: true,
+    compact: Some("/compact"),
+};
+
+/// Mistral Vibe, as `vibe-acp`. Its modes are its approval policies; it has
+/// no planning mode, and as it starts it writes files without asking. Its
+/// `ask` policy asks before every tool, which is how it is held to reading.
+pub const VIBE: Profile = Profile {
+    provider: VIBE_PROVIDER_ID,
+    prefix: VIBE_PREFIX,
+    name: "Mistral Vibe",
+    program: "vibe-acp",
+    binary_environment: VIBE_BINARY_ENVIRONMENT,
+    arguments: &[],
+    signed_out: "Mistral Vibe is not signed in. Run `vibe --setup` in a terminal (`vibe-acp` uses what it stores), then send the message again.",
+    not_installed: "Mistral Vibe is not installed, or `vibe-acp` is not on PATH. Install it (https://docs.mistral.ai/vibe/code/cli), run `vibe --setup`, then try again.",
+    steers: false,
+    full: Full::Mode(&["auto-approve"]),
+    reading: &[],
+    reading_modes: &["ask"],
+    reads_by_asking: true,
+    reading_holds: true,
+    asks_before_changing: false,
+    compact: Some("/compact"),
+};
+
+/// OpenCode, as `opencode acp`. Unless the user's own OpenCode permissions
+/// say otherwise it allows everything already, so there is nothing to
+/// switch for full permissions and nothing here that makes it ask. Its
+/// `plan` mode keeps it from editing and leaves the shell to those
+/// permissions.
+pub const OPENCODE: Profile = Profile {
+    provider: OPENCODE_PROVIDER_ID,
+    prefix: OPENCODE_PREFIX,
+    name: "OpenCode",
+    program: "opencode",
+    binary_environment: OPENCODE_BINARY_ENVIRONMENT,
+    arguments: &["acp"],
+    signed_out: "OpenCode is not signed in to a provider. Run `opencode auth login` in a terminal, then send the message again.",
+    not_installed: "OpenCode is not installed, or `opencode` is not on PATH. Install it (https://opencode.ai/docs/), run `opencode auth login`, then try again.",
+    steers: false,
+    full: Full::Answered,
+    reading: &[],
+    reading_modes: &["plan"],
+    reads_by_asking: false,
+    reading_holds: false,
+    asks_before_changing: false,
+    compact: Some("/compact"),
+};
+
+/// Grok Build, as `grok agent stdio`. Started with `--always-approve` it
+/// runs "without interactive tool-permission prompts". As it starts
+/// otherwise, only what reads runs unasked.
+pub const GROK: Profile = Profile {
+    provider: GROK_PROVIDER_ID,
+    prefix: GROK_PREFIX,
+    name: "Grok Build",
+    program: "grok",
+    binary_environment: GROK_BINARY_ENVIRONMENT,
+    arguments: &["agent", "stdio"],
+    signed_out: "Grok Build is not signed in. Run `grok login` in a terminal, then send the message again.",
+    not_installed: "Grok Build is not installed, or `grok` is not on PATH. Install it (https://docs.grok.com/build/overview), run `grok login`, then try again.",
+    steers: false,
+    full: Full::Launch(&["agent", "--always-approve", "stdio"]),
+    reading: &[],
+    // Its ask mode refuses edits and commands; its plan mode gates edits
+    // and not the shell.
+    reading_modes: &["ask", "plan"],
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: true,
+    compact: Some("/compact"),
+};
+
+/// Devin, as `devin acp`. Its mode for allowing everything is the one its
+/// own clients list as Bypass Permissions.
+pub const DEVIN: Profile = Profile {
+    provider: DEVIN_PROVIDER_ID,
+    prefix: DEVIN_PREFIX,
+    name: "Devin",
+    program: "devin",
+    binary_environment: DEVIN_BINARY_ENVIRONMENT,
+    arguments: &["acp"],
+    signed_out: "Devin is not signed in. Run `devin auth login` in a terminal, then send the message again.",
+    not_installed: "Devin's command-line agent is not installed, or `devin` is not on PATH. Install it (https://docs.devin.ai/cli), run `devin auth login`, then try again.",
+    steers: false,
+    full: Full::Mode(&["bypass permissions", "bypass", "dangerous"]),
+    reading: &[],
+    reading_modes: &["plan"],
+    reads_by_asking: false,
+    reading_holds: true,
+    asks_before_changing: true,
+    compact: Some("/compact"),
+};
+
 /// Every agent this driver knows.
-pub const PROFILES: [Profile; 3] = [ANTIGRAVITY, COPILOT, KIRO];
+pub const PROFILES: [Profile; 8] = [
+    ANTIGRAVITY,
+    COPILOT,
+    KIRO,
+    KIMI,
+    VIBE,
+    OPENCODE,
+    GROK,
+    DEVIN,
+];
 
 impl Profile {
     /// Where the program is: the override, else the first on `PATH`, else
@@ -244,6 +441,22 @@ impl Profile {
                             .join("Kiro-Cli")
                             .join("kiro-cli.exe"),
                     );
+                }
+            }
+            // "installs OpenCode to `$HOME/.opencode/bin`".
+            OPENCODE_PROVIDER_ID => {
+                if let Some(home) = named("HOME").or_else(|| named("USERPROFILE")) {
+                    let bin = PathBuf::from(home).join(".opencode").join("bin");
+                    usual.push(bin.join("opencode"));
+                    usual.push(bin.join("opencode.exe"));
+                }
+            }
+            // On Windows its installer adds `%USERPROFILE%\.grok\bin`.
+            GROK_PROVIDER_ID => {
+                if let Some(home) = named("USERPROFILE").or_else(|| named("HOME")) {
+                    let bin = PathBuf::from(home).join(".grok").join("bin");
+                    usual.push(bin.join("grok"));
+                    usual.push(bin.join("grok.exe"));
                 }
             }
             _ => {}
@@ -375,15 +588,10 @@ impl Options {
 /// What agents call the mode in which they look and do not touch.
 const PLANNING_MODES: [&str; 4] = ["plan", "planner", "planning", "kiro_planner"];
 
-fn is_planning(id: &str, name: &str) -> bool {
-    PLANNING_MODES
-        .iter()
-        .any(|mode| plain(id) == plain(mode) || plain(name) == plain(mode))
-}
-
 /// The names an agent may give GoshCoder's reasoning levels.
 fn effort_names(effort: &str) -> &'static [&'static str] {
     match effort {
+        "off" => &["off", "none"],
         "minimal" => &["minimal", "low"],
         "low" => &["low"],
         "medium" => &["medium"],
@@ -627,6 +835,10 @@ struct Shared {
     /// has no switch of its own in force, so its requests for permission
     /// are answered yes here.
     allow_all: AtomicBool,
+    /// Whether the session is held to reading in a mode in which the agent
+    /// asks before every tool: its requests to read and to search are
+    /// allowed here, once each, and every other is left to be declined.
+    allow_reads: AtomicBool,
     /// The commands the agent has said it takes as messages, by name.
     commands: Mutex<Vec<String>>,
 }
@@ -820,6 +1032,35 @@ impl Shared {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // A session that reads by being asked: what only reads or searches
+        // is allowed, this once, and nothing is allowed from now on. What a
+        // call is, is the agent's own word for it.
+        if self.allow_reads.load(Ordering::Acquire) {
+            let kind = lock(&self.fold)
+                .tools
+                .get(&tool)
+                .map(|state| state.kind.clone())
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| text(call, "kind"));
+            let once = params
+                .get("options")
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| text(Some(option), "kind") == "allow_once")
+                });
+            if matches!(kind.as_str(), "read" | "search" | "think")
+                && let Some(option) = once
+            {
+                let _ = connection.respond(
+                    request,
+                    json!({"outcome": {"outcome": "selected",
+                                       "optionId": text(Some(option), "optionId")}}),
+                );
+                return;
+            }
+        }
         // The user's standing answer, when they chose to run the agent
         // without asking: the narrowest yes it offers.
         if self.allow_all.load(Ordering::Acquire)
@@ -1081,6 +1322,61 @@ struct Capabilities {
     /// Whether the agent names the profile's vendor in what it says it can
     /// do, and so knows the vendor's members of `_meta`.
     vendor: bool,
+    /// Whether a session may be given MCP servers reached over HTTP, and
+    /// over SSE (`mcpCapabilities`). One that is a program always may.
+    mcp_http: bool,
+    mcp_sse: bool,
+}
+
+/// The user's MCP servers in the protocol's shape, for an agent that can
+/// do what `capabilities` say, and the ones it cannot be given with why.
+fn mcp_servers(
+    servers: &[agents::McpServer],
+    capabilities: Capabilities,
+    cwd: &Path,
+) -> (Vec<Value>, Vec<String>) {
+    use crate::mcp_config::Transport;
+    let pairs = |pairs: &BTreeMap<String, String>| {
+        pairs
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>()
+    };
+    let mut given = Vec::new();
+    let mut left_out = Vec::new();
+    for server in servers {
+        let name = &server.name;
+        match &server.transport {
+            // The protocol has a command, its arguments and its
+            // environment, and nowhere to say where it runs.
+            Transport::Stdio { cwd: Some(_), .. } => left_out.push(format!(
+                "{name} (it is set to run in a directory of its own, which this agent cannot be told)"
+            )),
+            Transport::Stdio {
+                command, args, env, ..
+            } => given.push(json!({
+                "name": name,
+                // The protocol asks for the program's path.
+                "command": crate::mcp_client::resolve_program(command, env, cwd)
+                    .map_or_else(|_| command.clone(), |path| path.to_string_lossy().into_owned()),
+                "args": args,
+                "env": pairs(env),
+            })),
+            Transport::Http { url, headers } if capabilities.mcp_http => given.push(json!({
+                "type": "http", "name": name, "url": url, "headers": pairs(headers),
+            })),
+            Transport::Sse { url, headers } if capabilities.mcp_sse => given.push(json!({
+                "type": "sse", "name": name, "url": url, "headers": pairs(headers),
+            })),
+            Transport::Http { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over HTTP)"));
+            }
+            Transport::Sse { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over SSE)"));
+            }
+        }
+    }
+    (given, left_out)
 }
 
 /// Every session of one agent process.
@@ -1190,6 +1486,7 @@ struct Runs {
     asking: Mutex<Option<Arc<Agent>>>,
     approving: Mutex<Option<Arc<Agent>>>,
     reading: Mutex<Option<Arc<Agent>>>,
+    openings: agents::Openings,
     notes: OnceLock<agents::ModelNotes>,
 }
 
@@ -1212,22 +1509,21 @@ impl AcpDriver {
 
     /// The driver for the program of `profile` on this computer.
     pub fn installed(profile: Profile, lookup: agents::Lookup) -> Self {
-        let start = |extra: &'static [&'static str]| -> Launcher {
+        let start = |arguments: &'static [&'static str]| -> Launcher {
             let lookup = Arc::clone(&lookup);
             Arc::new(move || {
                 let binary = profile.find(|name| lookup(name)).ok_or_else(|| {
                     Failure::new(FailureKind::NotInstalled, profile.not_installed)
                 })?;
-                let arguments = [profile.arguments, extra].concat();
-                agents_rpc::spawn(&binary, &arguments, profile.name, profile.not_installed)
+                agents_rpc::spawn(&binary, arguments, profile.name, profile.not_installed)
             })
         };
         let approving = match profile.full {
             Full::Launch(arguments) => Some(start(arguments)),
-            Full::Answered | Full::Preset { .. } => None,
+            Full::Answered | Full::Preset { .. } | Full::Mode(_) => None,
         };
         let reading = (!profile.reading.is_empty()).then(|| start(profile.reading));
-        Self::with_runs(profile, start(&[]), approving, reading)
+        Self::with_runs(profile, start(profile.arguments), approving, reading)
     }
 
     /// A driver whose agent has no way to be started approving its own
@@ -1264,6 +1560,7 @@ impl AcpDriver {
                 asking: Mutex::new(None),
                 approving: Mutex::new(None),
                 reading: Mutex::new(None),
+                openings: agents::Openings::default(),
                 notes: OnceLock::new(),
             }),
         }
@@ -1373,6 +1670,13 @@ impl Runs {
                 .and_then(|sessions| sessions.get(name))
                 .is_some_and(|capability| !capability.is_null())
         };
+        let takes = |transport: &str| {
+            offered
+                .and_then(|offered| offered.get("mcpCapabilities"))
+                .and_then(|servers| servers.get(transport))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
         let agent = Arc::new(Agent {
             connection,
             hub,
@@ -1394,8 +1698,10 @@ impl Runs {
                         .and_then(|offered| offered.get("_meta"))
                         .and_then(|meta| meta.get(vendor))
                         .is_some_and(|known| !known.is_null()),
-                    Full::Answered | Full::Launch(_) => false,
+                    Full::Answered | Full::Launch(_) | Full::Mode(_) => false,
                 },
+                mcp_http: takes("http"),
+                mcp_sse: takes("sse"),
             },
         });
         *slot = Some(Arc::clone(&agent));
@@ -1405,6 +1711,7 @@ impl Runs {
     /// Starts a session, or continues one, in the run of the agent that
     /// serves what the session may do.
     fn open(self: &Arc<Self>, spec: &Spec) -> Result<AcpSession, Failure> {
+        let _opening = self.openings.begin();
         let name = self.profile.name;
         let serving = self.serves(spec.role, spec.permissions);
         let agent = self.agent(serving)?;
@@ -1417,7 +1724,10 @@ impl Runs {
             }
         };
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
-        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        // The user's own servers, for work that may act; what this agent
+        // cannot be given is left out, and the user told.
+        let (servers, left_out) = mcp_servers(&spec.mcp_servers, agent.capabilities, &cwd);
+        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": servers});
         // Full permissions as the agent's own preset, asked for with the
         // session, where that is how it takes them and it says it knows how.
         let preset = match profile.full {
@@ -1484,6 +1794,7 @@ impl Runs {
             fold: Mutex::new(Fold::default()),
             used: AtomicU64::new(0),
             allow_all: AtomicBool::new(false),
+            allow_reads: AtomicBool::new(false),
             commands: Mutex::new(Vec::new()),
         });
         // Registered, and told what the agent said of it before it was.
@@ -1518,6 +1829,7 @@ impl Runs {
             serving,
             preset,
             held: false,
+            left_out,
             agent,
             shared,
             options,
@@ -1554,8 +1866,28 @@ impl Driver for AcpDriver {
         Ok(Box::new(self.runs.open(spec)?))
     }
 
+    fn rest(&self) {
+        let runs = &self.runs;
+        runs.openings.unless_opening(|| {
+            for slot in [&runs.asking, &runs.approving, &runs.reading] {
+                let mut slot = lock(slot);
+                if let Some(agent) = slot.as_ref()
+                    && lock(&agent.hub.sessions).is_empty()
+                {
+                    agent.connection.stop();
+                    *slot = None;
+                }
+            }
+        });
+    }
+
     fn compaction_takes_instructions(&self) -> bool {
         self.runs.profile.compact.is_some()
+    }
+
+    /// `session/new`, `session/load` and `session/resume` all take them.
+    fn takes_mcp_servers(&self) -> bool {
+        true
     }
 }
 
@@ -1570,6 +1902,8 @@ struct AcpSession {
     /// Whether the agent itself holds the session to reading: its run
     /// cannot change anything, or it is in the agent's planning mode.
     held: bool,
+    /// The MCP servers of the user's it was not given, each with why.
+    left_out: Vec<String>,
     agent: Arc<Agent>,
     shared: Arc<Shared>,
     options: Options,
@@ -1643,40 +1977,79 @@ impl AcpSession {
         self.apply(match spec.role {
             Role::Consult => Permissions::ReadOnly,
             Role::Coding => spec.permissions,
-        });
-        Ok(())
+        })
     }
 
     /// Puts the session in the agent's mode for what it may do without
-    /// asking. Read-only is its planning mode, where it lists one (an agent
-    /// that does not is still held back: every request for permission is
-    /// then declined by the caller). Otherwise the mode the session began
-    /// in is put back. With full permissions, an agent that has no switch
-    /// of its own in force has each request it makes answered yes here.
-    fn apply(&mut self, permissions: Permissions) {
+    /// asking. Read-only is the first of its reading modes it lists (an
+    /// agent that lists none is still held back: every request for
+    /// permission is then declined by the caller). Full permissions are the
+    /// agent's own mode for them where that is how it takes them, and a
+    /// session that does not offer that mode is refused the work rather
+    /// than given less; an agent with no switch of its own in force has
+    /// each request it makes answered yes here. Otherwise the mode the
+    /// session began in is put back.
+    fn apply(&mut self, permissions: Permissions) -> Result<(), Failure> {
+        let profile = self.shared.profile;
+        let named = |names: &[&str], id: &str, name: &str| {
+            names
+                .iter()
+                .any(|wanted| plain(id) == plain(wanted) || plain(name) == plain(wanted))
+        };
+        let mode_called = |options: &Options, names: &[&str]| {
+            options
+                .select("mode")
+                .and_then(|select| Options::value_of(select, names))
+        };
+        let legacy_called = |options: &Options, names: &[&str]| {
+            options
+                .modes
+                .iter()
+                .find(|(id, name)| named(names, id, name))
+                .map(|(id, _)| id.clone())
+        };
+        // The agent's mode for looking without touching.
+        let reading = mode_called(&self.options, profile.reading_modes);
+        let legacy_reading = legacy_called(&self.options, profile.reading_modes);
+        // Its mode for allowing everything, where it has one.
+        let full_names: &[&str] = match profile.full {
+            Full::Mode(names) if permissions == Permissions::Full => names,
+            _ => &[],
+        };
+        let full = mode_called(&self.options, full_names);
+        let legacy_full = legacy_called(&self.options, full_names);
+        let own_mode = !full_names.is_empty();
+        if own_mode && full.is_none() && legacy_full.is_none() {
+            return Err(Failure::other(format!(
+                "{name} did not offer its mode for allowing everything ({wanted}) in this session, so the work was not started with anything less. Its own settings may have turned that mode off. `/permissions ask` runs {name} as it ordinarily runs.",
+                name = profile.name,
+                wanted = full_names.join(", "),
+            )));
+        }
         // Answered here only where no switch of the agent's own is in
         // force: what an agent still asks under its own switch is its
         // doing, and is put to the user.
         self.shared.allow_all.store(
-            permissions == Permissions::Full && self.serving != Serving::Approving && !self.preset,
+            permissions == Permissions::Full
+                && self.serving != Serving::Approving
+                && !self.preset
+                && !own_mode,
             Ordering::Release,
         );
-        // The names agents give their mode for looking without touching.
-        let planning = self
-            .options
-            .select("mode")
-            .and_then(|select| Options::value_of(select, &PLANNING_MODES));
-        self.held = self.serving == Serving::Reading
-            || (permissions == Permissions::ReadOnly
-                && (planning.is_some()
-                    || self
-                        .options
-                        .modes
-                        .iter()
-                        .any(|(id, name)| is_planning(id, name))));
+        let reads =
+            permissions == Permissions::ReadOnly && (reading.is_some() || legacy_reading.is_some());
+        self.shared
+            .allow_reads
+            .store(reads && profile.reads_by_asking, Ordering::Release);
+        self.held = self.serving == Serving::Reading || reads;
+        // The mode the session began in is the agent's own setting. It is
+        // gone back to unless it is a planning mode, which is no mode to
+        // work in; a mode that asks before every tool is one to work in,
+        // and is the user's to have chosen.
+        let planning = reading.clone().filter(|_| !profile.reads_by_asking);
         let wanted = match permissions {
-            Permissions::ReadOnly => planning.clone(),
-            // The mode it began in, unless that was planning itself.
+            Permissions::ReadOnly => reading.clone(),
+            Permissions::Full if own_mode => full.clone(),
             Permissions::Ask | Permissions::Full => self
                 .initial_mode
                 .clone()
@@ -1693,27 +2066,26 @@ impl AcpSession {
                 }),
         };
         if let Some(value) = wanted {
-            let _ = self.set("mode", &value);
-            return;
+            let set = self.set("mode", &value);
+            // A lesser mode left in place is not what was asked for.
+            return if own_mode { set } else { Ok(()) };
         }
         // The older way of listing modes.
-        let is_plan = is_planning;
+        let legacy_planning = legacy_reading.clone().filter(|_| !profile.reads_by_asking);
         let mode = match permissions {
-            Permissions::ReadOnly => self
-                .options
-                .modes
-                .iter()
-                .find(|(id, name)| is_plan(id, name))
-                .map(|(id, _)| id.clone()),
-            Permissions::Ask | Permissions::Full => {
-                self.initial_legacy_mode.clone().or_else(|| {
+            Permissions::ReadOnly => legacy_reading,
+            Permissions::Full if own_mode => legacy_full,
+            Permissions::Ask | Permissions::Full => self
+                .initial_legacy_mode
+                .clone()
+                .filter(|mode| Some(mode) != legacy_planning.as_ref())
+                .or_else(|| {
                     self.options
                         .modes
                         .iter()
-                        .find(|(id, name)| !is_plan(id, name))
                         .map(|(id, _)| id.clone())
-                })
-            }
+                        .find(|id| Some(id) != legacy_planning.as_ref())
+                }),
         };
         if let Some(mode) = mode.filter(|mode| Some(mode) != self.legacy_mode.as_ref()) {
             let set = self.agent.connection.request(
@@ -1721,18 +2093,26 @@ impl AcpSession {
                 json!({"sessionId": self.shared.session, "modeId": mode}),
                 REQUEST_TIMEOUT,
             );
-            if set.is_ok() {
-                self.legacy_mode = Some(mode);
+            match set {
+                Ok(_) => self.legacy_mode = Some(mode),
+                Err(failure) if own_mode => return Err(failure),
+                Err(_) => {}
             }
         }
+        Ok(())
     }
 
     fn set_effort(&mut self, effort: &str) {
         // The protocol's category for it, or the ids agents give it.
-        let Some(option) = ["thought_level", "effortLevel", "effort", "reasoning_effort"]
-            .into_iter()
-            .find(|option| self.options.select(option).is_some())
-        else {
+        let Some(option) = [
+            "thought_level",
+            "effortLevel",
+            "effort",
+            "reasoning_effort",
+            "thinking",
+        ]
+        .into_iter()
+        .find(|option| self.options.select(option).is_some()) else {
             return;
         };
         let value = self
@@ -1760,8 +2140,14 @@ impl Session for AcpSession {
         self.agent.capabilities.images
     }
 
+    /// Held by a run that cannot change anything or by a mode for reading;
+    /// or, with every request it makes declined, by its own habit of asking
+    /// before it changes anything.
     fn holds_to_reading(&self) -> bool {
-        self.held
+        let profile = self.shared.profile;
+        self.serving == Serving::Reading
+            || (self.held && profile.reading_holds)
+            || profile.asks_before_changing
     }
 
     fn send_with(
@@ -1795,22 +2181,40 @@ impl Session for AcpSession {
     }
 
     fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+        let servers = self.spec.mcp_servers.clone();
+        self.set_permissions_with(permissions, &servers)
+    }
+
+    fn mcp_left_out(&self) -> Vec<String> {
+        self.left_out.clone()
+    }
+
+    fn set_permissions_with(
+        &mut self,
+        permissions: Permissions,
+        servers: &[agents::McpServer],
+    ) -> Result<bool, Failure> {
         let preset = self.agent.capabilities.vendor
             && matches!(self.runs.profile.full, Full::Preset { .. })
             && self.spec.role == Role::Coding
             && permissions == Permissions::Full;
-        if self.runs.serves(self.spec.role, permissions) == self.serving && preset == self.preset {
-            self.apply(permissions);
+        if self.runs.serves(self.spec.role, permissions) == self.serving
+            && preset == self.preset
+            && servers == self.spec.mcp_servers
+        {
+            self.apply(permissions)?;
             self.spec.permissions = permissions;
             return Ok(true);
         }
         // Whether the agent approves its own steps is settled when it is
         // started, for every session of that run, or when the session is
-        // opened. The session is left where it is and continued in the run,
-        // and with the preset, that does what is wanted.
+        // opened, and so are the MCP servers a session has. The session is
+        // left where it is and continued in the run, with the preset and
+        // the servers, that does what is wanted.
         let spec = Spec {
             permissions,
             resume: Some(self.id()),
+            mcp_servers: servers.to_vec(),
             ..self.spec.clone()
         };
         self.leave(true);
@@ -2056,6 +2460,7 @@ mod tests {
             },
             resume: None,
             instructions: String::new(),
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -2462,6 +2867,187 @@ mod tests {
         running.control.interrupt().expect("stopped");
     }
 
+    /// The user's MCP servers, of every kind there is.
+    fn users_servers() -> Vec<agents::McpServer> {
+        use crate::mcp_config::Transport;
+        let server = |name: &str, transport| agents::McpServer {
+            name: name.to_owned(),
+            transport,
+            start_timeout: Duration::from_secs(30),
+            call_timeout: Duration::from_secs(120),
+        };
+        let pairs = |name: &str, value: &str| BTreeMap::from([(name.to_owned(), value.to_owned())]);
+        vec![
+            server(
+                "files",
+                Transport::Stdio {
+                    command: "/opt/tools/files-server".to_owned(),
+                    args: vec!["--root".to_owned(), ".".to_owned()],
+                    env: pairs("API_KEY", "s3cret"),
+                    cwd: None,
+                },
+            ),
+            server(
+                "rooted",
+                Transport::Stdio {
+                    command: "/opt/tools/rooted".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: Some(PathBuf::from("/srv/data")),
+                },
+            ),
+            server(
+                "search",
+                Transport::Http {
+                    url: "https://mcp.example.com/mcp".to_owned(),
+                    headers: pairs("Authorization", "Bearer s3cret"),
+                },
+            ),
+            server(
+                "events",
+                Transport::Sse {
+                    url: "https://mcp.example.com/sse".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            ),
+        ]
+    }
+
+    /// The user's MCP servers go with a session in the protocol's own
+    /// shape: a program always, a server reached over HTTP or SSE only to
+    /// an agent that says it takes those, and what cannot go is named.
+    #[test]
+    fn the_users_mcp_servers_go_with_a_session_in_the_protocols_shape() {
+        let files = json!({"name": "files", "command": "/opt/tools/files-server",
+            "args": ["--root", "."], "env": [{"name": "API_KEY", "value": "s3cret"}]});
+        let search = json!({"type": "http", "name": "search", "url": "https://mcp.example.com/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer s3cret"}]});
+        let events = json!({"type": "sse", "name": "events",
+            "url": "https://mcp.example.com/sse", "headers": []});
+        let quiet = |frame: &Value, send: &Send| ended(send, frame, "end_turn");
+
+        // An agent that says it takes servers over HTTP, and not over SSE.
+        let fake = agent(
+            true,
+            playing(
+                json!({"loadSession": true, "mcpCapabilities": {"http": true, "sse": false}}),
+                quiet,
+            ),
+        );
+        let driver = driver(&fake);
+        assert!(Driver::takes_mcp_servers(&driver));
+        let mut session = driver
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            fake.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files, search])
+        );
+        assert_eq!(
+            session.mcp_left_out(),
+            [
+                "rooted (it is set to run in a directory of its own, which this agent cannot be told)",
+                "events (it takes no servers reached over SSE)"
+            ]
+        );
+
+        // A plan is made read-only: the session is continued without its
+        // servers, and with them again when the plan is carried out.
+        assert!(
+            session
+                .set_permissions_with(Permissions::ReadOnly, &[])
+                .expect("moved")
+        );
+        let loaded = fake.frames("session/load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["params"]["sessionId"], "s1");
+        assert_eq!(loaded[0]["params"]["mcpServers"], json!([]));
+        assert!(session.mcp_left_out().is_empty());
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users_servers())
+                .expect("moved")
+        );
+        assert_eq!(
+            fake.frames("session/load")[1]["params"]["mcpServers"],
+            json!([files, search])
+        );
+        // The same servers again: the session stays as it is.
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users_servers())
+                .expect("unchanged")
+        );
+        assert!(
+            session
+                .set_permissions(Permissions::Ask)
+                .expect("unchanged")
+        );
+        assert_eq!(fake.frames("session/load").len(), 2);
+        assert_eq!(fake.frames("session/new").len(), 1);
+
+        // An agent that says nothing of what it takes is given programs
+        // only; one that takes SSE too is given all three.
+        let plain = agent(true, playing(json!({}), quiet));
+        let session = AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&plain.launcher))
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            plain.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files])
+        );
+        assert_eq!(session.mcp_left_out().len(), 3);
+        assert!(
+            session.mcp_left_out()[1].starts_with("search (it takes no servers reached over HTTP)")
+        );
+        let every = agent(
+            true,
+            playing(
+                json!({"mcpCapabilities": {"http": true, "sse": true}}),
+                quiet,
+            ),
+        );
+        AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&every.launcher))
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            every.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files, search, events])
+        );
+    }
+
+    /// A program named without its directory is sent as the path it is
+    /// found at, which is what the protocol asks for.
+    #[cfg(unix)]
+    #[test]
+    fn a_servers_command_is_sent_as_the_path_it_is_found_at() {
+        let named = agents::McpServer {
+            transport: crate::mcp_config::Transport::Stdio {
+                command: "sh".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+            ..users_servers().remove(0)
+        };
+        let (given, left_out) = mcp_servers(&[named], Capabilities::default(), Path::new("/"));
+        assert!(left_out.is_empty());
+        let command = Path::new(given[0]["command"].as_str().expect("a command"));
+        assert!(
+            command.is_absolute() && command.ends_with("sh"),
+            "{command:?}"
+        );
+    }
+
     /// Antigravity approves its own steps when it is started to, for every
     /// session of that run. Work the user chose to run with full
     /// permissions gets that run; a session that asks, plans or is only
@@ -2674,7 +3260,10 @@ mod tests {
             asking.frames("session/load")[0]["params"]["sessionId"],
             "s1"
         );
-        assert_eq!(COPILOT.reading, ["--deny-tool=shell", "--deny-tool=write"]);
+        assert_eq!(
+            COPILOT.reading,
+            ["--acp", "--deny-tool=shell", "--deny-tool=write"]
+        );
 
         // Kiro lists no planning mode here and has no such start.
         let modeless = agent(
@@ -2762,12 +3351,42 @@ mod tests {
     fn antigravity_is_started_with_its_own_flag_for_full_permissions() {
         assert_eq!(
             ANTIGRAVITY.full,
-            Full::Launch(&["--dangerously-skip-permissions"])
+            Full::Launch(&["acp", "--dangerously-skip-permissions"])
         );
         assert_eq!(ANTIGRAVITY.arguments, ["acp"]);
+        // Grok Build's switch goes between the words of its command, which
+        // is why a run's arguments are given whole.
+        assert_eq!(GROK.arguments, ["agent", "stdio"]);
+        assert_eq!(
+            GROK.full,
+            Full::Launch(&["agent", "--always-approve", "stdio"])
+        );
+        // OpenCode's planning mode leaves its shell alone: it is not said
+        // to be held by it.
+        let held_by_mode = |provider: &str| {
+            PROFILES
+                .iter()
+                .find(|profile| profile.provider == provider)
+                .is_some_and(|profile| profile.reading_holds || profile.asks_before_changing)
+        };
+        assert!(!held_by_mode(OPENCODE_PROVIDER_ID));
+        assert!(held_by_mode(KIMI_PROVIDER_ID));
+        // An agent whose full permissions are a mode has no second run,
+        // and none of them is started with a switch for it.
+        for profile in [KIMI, VIBE, DEVIN] {
+            assert!(matches!(profile.full, Full::Mode(_)), "{}", profile.name);
+        }
+        // Every agent is its own provider, prefix and program.
+        for (index, profile) in PROFILES.iter().enumerate() {
+            for other in &PROFILES[index + 1..] {
+                assert_ne!(profile.provider, other.provider);
+                assert_ne!(profile.prefix, other.prefix);
+                assert_ne!(profile.binary_environment, other.binary_environment);
+            }
+        }
         // GitHub Copilot CLI's, and how it is started at all.
         assert_eq!(COPILOT.arguments, ["--acp"]);
-        assert_eq!(COPILOT.full, Full::Launch(&["--allow-all"]));
+        assert_eq!(COPILOT.full, Full::Launch(&["--acp", "--allow-all"]));
         // Kiro takes them with the session, not when it is started.
         assert_eq!(KIRO.arguments, ["acp"]);
         assert_eq!(

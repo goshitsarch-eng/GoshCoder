@@ -57,6 +57,7 @@ const RESERVED_COMMAND_NAMES: &[&str] = &[
     "planner-review",
     "planner-annotate",
     "planner-last",
+    "mcp",
     "prompt",
     "prompts",
     "tree",

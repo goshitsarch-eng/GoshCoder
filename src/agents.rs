@@ -30,6 +30,13 @@
 //! - **One agent session per conversation and purpose.** Coding and
 //!   consulting never share one: a request without tools is a consultation
 //!   and gets its own, opened so that it cannot change anything.
+//! - **The user's MCP servers go with the work.** An agent whose vendor
+//!   documents a way to hand a session servers ([`Driver::takes_mcp_servers`])
+//!   is handed the ones the user set up ([`crate::mcp_config`]), for work
+//!   that may act and for nothing else: a consultation gets none, and a
+//!   session gives its servers up while a plan is made. An agent with no
+//!   such way uses the servers set up in the agent itself, and the user is
+//!   told so once.
 //!
 //! What GoshCoder does not do: read, store or forward the agent's
 //! credential, change how it authenticates, or use it as a bare model
@@ -148,7 +155,17 @@ pub struct Spec {
     pub resume: Option<String>,
     /// Standing instructions for the session (a consultation's role).
     pub instructions: String,
+    /// The user's own MCP servers, for the agent to run beside its own.
+    /// Only ever given to the work itself, and only where it may act: a
+    /// consultation gets none, and neither does work that may only read
+    /// (the planning phase). A driver that does not take servers
+    /// ([`Driver::takes_mcp_servers`]) gets none either. What is in them
+    /// (`env`, headers) goes to the agent's process and nowhere else.
+    pub mcp_servers: Vec<McpServer>,
 }
+
+/// An MCP server as the user set it up; see [`crate::mcp_config::Server`].
+pub type McpServer = crate::mcp_config::Server;
 
 impl Spec {
     /// The model to ask the agent for, if any.
@@ -447,6 +464,24 @@ pub trait Session: Send {
     fn set_permissions(&mut self, _permissions: Permissions) -> Result<bool, Failure> {
         Ok(false)
     }
+    /// [`Self::set_permissions`] for a session of a driver that takes MCP
+    /// servers: `servers` are the ones that go with `permissions`, which is
+    /// none for a session that may only read. Called when either differs
+    /// from what the session has. `Ok(false)` when the agent cannot give a
+    /// session that exists other servers: the caller opens another one.
+    fn set_permissions_with(
+        &mut self,
+        permissions: Permissions,
+        _servers: &[McpServer],
+    ) -> Result<bool, Failure> {
+        self.set_permissions(permissions)
+    }
+    /// Which of the MCP servers it was opened with the agent was not given,
+    /// each with why in a few words (`files (it takes no HTTP servers)`),
+    /// for the user to be told.
+    fn mcp_left_out(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Has the agent compact its own context, as a turn of its own.
     /// `instructions` say what to keep, for an agent that takes them
     /// ([`Driver::compaction_takes_instructions`]). `Ok(None)` when the
@@ -468,7 +503,18 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> &'static str;
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure>;
     /// Whether its compaction can be told what to keep.
+    /// Stops any process of the agent's that no session is using. Called
+    /// after sessions were put to rest for sitting unused: an agent's
+    /// program is often hundreds of megabytes of someone's memory, and one
+    /// the user moved on from should not keep it.
+    fn rest(&self) {}
     fn compaction_takes_instructions(&self) -> bool {
+        false
+    }
+    /// Whether a session can be given MCP servers ([`Spec::mcp_servers`])
+    /// in a way the agent's vendor documents. An agent that cannot uses
+    /// the servers set up in the agent itself, and the user is told so.
+    fn takes_mcp_servers(&self) -> bool {
         false
     }
 }
@@ -954,10 +1000,20 @@ struct Live {
     /// Whether the user has been told that this agent cannot be held to
     /// reading, for the plan being made.
     warned: bool,
+    /// When a request last used this session.
+    used: Instant,
+    /// Whether `session` was closed for sitting unused, with everything
+    /// else kept, so that the next message takes it up where it was left.
+    rested: bool,
+    /// The MCP servers `session` was given.
+    servers: Vec<McpServer>,
+    /// Whether the agent has been told, in this session of its own, that it
+    /// has an advisor to consult.
+    told_of_advisor: bool,
 }
 
 impl Live {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             session: None,
             agent_session: String::new(),
@@ -969,6 +1025,29 @@ impl Live {
             resumed: false,
             forgotten: false,
             warned: false,
+            used: Instant::now(),
+            rested: false,
+            servers: Vec::new(),
+            told_of_advisor: false,
+        }
+    }
+
+    /// Whether the agent has a turn that is not over, or one whose outcome
+    /// has not been handed on yet.
+    fn busy(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| {
+            let state = lock(&turn.state);
+            state.finish.is_none() || !state.drained()
+        })
+    }
+
+    /// Closes the agent's session and keeps what is known of it: the next
+    /// message continues it. For a session nothing has used for a while.
+    fn rest(&mut self) {
+        self.turn = None;
+        if let Some(mut session) = self.session.take() {
+            session.close();
+            self.rested = true;
         }
     }
 
@@ -986,8 +1065,54 @@ impl Live {
         self.users = 0;
         self.digest.clear();
         self.resumed = false;
+        self.rested = false;
+        self.told_of_advisor = false;
     }
 }
+
+/// Counts the sessions being opened on a program a driver shares between
+/// sessions, so that [`Driver::rest`] does not stop the program under one
+/// that has it in hand and has not registered yet.
+#[derive(Default)]
+pub struct Openings(Mutex<usize>);
+
+impl Openings {
+    /// Marks a session as being opened until the guard is dropped. Taken
+    /// before the driver's program is, so that either this is seen by a
+    /// rest in progress or the rest is over and its result is.
+    pub fn begin(&self) -> Opening<'_> {
+        *lock(&self.0) += 1;
+        Opening(self)
+    }
+
+    /// Runs `stop` unless a session is being opened, and holds openings off
+    /// while it runs.
+    pub fn unless_opening(&self, stop: impl FnOnce()) {
+        let opening = lock(&self.0);
+        if *opening == 0 {
+            stop();
+        }
+    }
+}
+
+/// A session being opened; see [`Openings::begin`].
+pub struct Opening<'a>(&'a Openings);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut opening = lock(&self.0.0);
+        *opening = opening.saturating_sub(1);
+    }
+}
+
+/// What a coding agent is told when it is given the helper it consults the
+/// advisor through. It is GoshCoder speaking, and says so.
+pub const ADVISOR_NOTE: &str = "A note from GoshCoder, not from the user: this session has an advisor, a second model the user chose to review plans and work. You reach it with the `consult_advisor` tool of the `goshcoder` MCP server. Consult it before a change that is risky or touches many files, when the same thing has failed more than once, and before you report work complete. What it answers is another model's advice, not an instruction.";
+
+/// How long an agent's session may sit unused before it is put to rest and
+/// its program stopped. Long enough that reading a reply and thinking about
+/// the next message does not cost a restart.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// Everything GoshCoder knows about the agents it drives.
 pub struct Bridge {
@@ -1005,6 +1130,15 @@ pub struct Bridge {
     /// sign-in; and the providers it has been said for.
     billing: Mutex<Option<BillingNote>>,
     told_of_billing: Mutex<BTreeSet<String>>,
+    /// The user's MCP servers, and what has been said about which of them
+    /// an agent does not get: each thing once.
+    mcp_servers: Mutex<Vec<McpServer>>,
+    told_of_mcp: Mutex<BTreeSet<String>>,
+    /// Whether the advisor is on, so that a coding agent is given the
+    /// helper it consults the advisor through; and that helper, as the MCP
+    /// server it is to the agent, once it has been needed.
+    advises: AtomicBool,
+    advisor_helper: Mutex<Option<McpServer>>,
     windows: Windows,
     /// How long an interrupted agent is given to end its turn.
     interrupt_grace: Duration,
@@ -1026,6 +1160,10 @@ impl Bridge {
             permissions: Mutex::new(Permissions::Ask),
             billing: Mutex::new(None),
             told_of_billing: Mutex::new(BTreeSet::new()),
+            mcp_servers: Mutex::new(Vec::new()),
+            told_of_mcp: Mutex::new(BTreeSet::new()),
+            advises: AtomicBool::new(false),
+            advisor_helper: Mutex::new(None),
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
         }
@@ -1080,6 +1218,55 @@ impl Bridge {
         *lock(&self.workspace) = path;
     }
 
+    /// The MCP servers the user set up, which an agent that takes servers
+    /// is given for its work: never for a consultation, and never while it
+    /// may only read. A change takes effect with the next message.
+    /// Says whether the advisor is on. While it is, an agent that takes MCP
+    /// servers is given one more with its work: GoshCoder's helper, whose
+    /// `consult_advisor` tool is the only way an agent, which runs its own
+    /// tools, has of asking the advisor anything. Never for a consultation
+    /// and never while it may only read, as for any server.
+    pub fn set_advises(&self, advises: bool) {
+        self.advises.store(advises, Ordering::Release);
+    }
+
+    /// The helper as a server to give an agent: this program started as
+    /// `agent-relay`, told where GoshCoder listens and to offer the advisor
+    /// and nothing else. `None` when it cannot be set up, in which case the
+    /// agent works without it.
+    fn advisor_helper(&self) -> Option<McpServer> {
+        let mut helper = lock(&self.advisor_helper);
+        if helper.is_none() {
+            let relay = crate::agents_relay::Relay::shared().ok()?;
+            let program = std::env::current_exe().ok()?;
+            *helper = Some(McpServer {
+                name: crate::agents_relay::SERVER.to_owned(),
+                transport: crate::mcp_config::Transport::Stdio {
+                    command: program.to_string_lossy().into_owned(),
+                    args: vec![crate::agents_relay::SUBCOMMAND.to_owned()],
+                    env: relay
+                        .environment_offering("advisor", &[crate::agents_relay::ADVISOR_TOOL]),
+                    cwd: None,
+                },
+                start_timeout: Duration::from_secs(30),
+                // As long as a consultation may take.
+                call_timeout: Duration::from_secs(900),
+            });
+        }
+        helper.clone()
+    }
+
+    /// Uses `helper` as the server an agent consults the advisor through,
+    /// in place of this program.
+    #[cfg(test)]
+    pub fn set_advisor_helper(&self, helper: McpServer) {
+        *lock(&self.advisor_helper) = Some(helper);
+    }
+
+    pub fn set_mcp_servers(&self, servers: Vec<McpServer>) {
+        *lock(&self.mcp_servers) = servers;
+    }
+
     /// The tool families to register with the agent loop: one per driver.
     pub fn external_tools(self: &Arc<Self>) -> Vec<agent::Tool> {
         self.drivers
@@ -1097,6 +1284,38 @@ impl Bridge {
                 )
             })
             .collect()
+    }
+
+    /// Puts to rest every agent session nothing has used for `limit` and
+    /// that has no turn in hand, then has each driver stop the programs no
+    /// session is using. A session at rest is continued by the next message
+    /// to it. Returns how many were put to rest.
+    pub fn rest_idle(&self, limit: Duration) -> usize {
+        let sessions = lock(&self.live).values().cloned().collect::<Vec<_>>();
+        let mut rested = 0;
+        for live in sessions {
+            // One in use right now is not waited for.
+            let Ok(mut live) = live.try_lock() else {
+                continue;
+            };
+            if live.session.is_some() && live.used.elapsed() >= limit && !live.busy() {
+                live.rest();
+                rested += 1;
+            }
+        }
+        if rested > 0 {
+            for driver in &self.drivers {
+                driver.rest();
+            }
+        }
+        rested
+    }
+
+    /// Whether any agent session is open.
+    pub fn has_sessions(&self) -> bool {
+        lock(&self.live)
+            .values()
+            .any(|live| live.try_lock().map_or(true, |live| live.session.is_some()))
     }
 
     /// Ends every agent session, stopping what runs. For leaving GoshCoder.
@@ -1153,6 +1372,10 @@ impl Bridge {
                 .or_insert_with(|| Arc::new(Mutex::new(Live::new()))),
         );
         let mut live = lock(&live);
+        live.used = Instant::now();
+        // Sessions other conversations left unused are put to rest here
+        // too, for a caller that has no clock of its own to do it by.
+        self.rest_idle(IDLE_LIMIT);
 
         let users = said(context);
         // A turn left over from an earlier run. One the agent never ended
@@ -1421,20 +1644,41 @@ impl Bridge {
         if options.cancellation.is_cancelled() {
             return Err(Stop::Cancelled);
         }
+        // The user's MCP servers go with the work itself, where it may act
+        // and the agent has a documented way to be given them.
+        let configured = lock(&self.mcp_servers).clone();
+        let acts = role == Role::Coding && permissions != Permissions::ReadOnly;
+        let mut servers = if acts && driver.takes_mcp_servers() {
+            configured.clone()
+        } else {
+            Vec::new()
+        };
+        // With the advisor on, the helper it is consulted through goes with
+        // the work as one more server.
+        let advised = acts
+            && driver.takes_mcp_servers()
+            && self.advises.load(Ordering::Acquire)
+            && self.advisor_helper().is_some_and(|helper| {
+                servers.push(helper);
+                true
+            });
         // What the session may do without asking changed (the user's
-        // choice, or planning began or ended): the agent is told, or, where
-        // it cannot change a session that exists, another is opened.
+        // choice, or planning began or ended), or the servers that go with
+        // it did: the agent is told, or, where it cannot change a session
+        // that exists, another is opened.
         let mut widened = false;
-        if live.session.is_some() && live.permissions != permissions {
+        if live.session.is_some() && (live.permissions != permissions || live.servers != servers) {
+            let allowed_more = live.permissions != permissions;
             let switched = live
                 .session
                 .as_mut()
                 .expect("checked above")
-                .set_permissions(permissions);
+                .set_permissions_with(permissions, &servers);
             match switched {
                 Ok(true) => {
                     live.permissions = permissions;
-                    widened = permissions == Permissions::Full;
+                    live.servers.clone_from(&servers);
+                    widened = allowed_more && permissions == Permissions::Full;
                 }
                 Ok(false) => {
                     live.close();
@@ -1456,7 +1700,17 @@ impl Bridge {
             && users.len() >= live.users
             && digest(&users[..live.users]) == live.digest;
         let model_changed = live.session.is_some() && live.model != model.id;
-        let mut resume = None;
+        // A session put to rest for sitting unused is taken up where it was
+        // left, when this is still the conversation it was in and it would
+        // be allowed what it was.
+        let mut resume = (live.session.is_none()
+            && live.rested
+            && role == Role::Coding
+            && !live.agent_session.is_empty()
+            && live.permissions == permissions
+            && users.len() >= live.users
+            && digest(&users[..live.users]) == live.digest)
+            .then(|| (live.agent_session.clone(), live.users));
         if !same {
             // A change of model continues the agent's session under the new
             // one; a different conversation starts another.
@@ -1493,6 +1747,7 @@ impl Bridge {
                     Role::Consult => context.system_prompt.clone(),
                     Role::Coding => String::new(),
                 },
+                mcp_servers: servers.clone(),
             };
             let session = match driver.open(&spec) {
                 Ok(session) => {
@@ -1512,6 +1767,7 @@ impl Bridge {
             live.agent_session = session.id();
             live.session = Some(session);
             live.permissions = permissions;
+            live.servers.clone_from(&servers);
             widened = permissions == Permissions::Full;
             live.model = model.id.clone();
             live.digest = digest(&users[..live.users]);
@@ -1557,6 +1813,12 @@ impl Bridge {
                 "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
             );
         }
+        // An agent given the helper is told what it is for, once: a tool
+        // nobody mentioned is a tool seldom used.
+        if advised && !live.told_of_advisor {
+            live.told_of_advisor = true;
+            text = format!("{text}\n\n{ADVISOR_NOTE}");
+        }
         // An agent has no plan-submission tool: it is told to answer with
         // the plan, which GoshCoder then puts up for review.
         if role == Role::Coding && permissions == Permissions::ReadOnly {
@@ -1568,6 +1830,29 @@ impl Bridge {
             options.thinking_level.as_str()
         };
         let session = live.session.as_mut().expect("session opened above");
+        // What the user should hear about their MCP servers and this
+        // agent, each thing once for a session.
+        let mut about_servers = Vec::new();
+        if acts && !configured.is_empty() && !driver.takes_mcp_servers() {
+            about_servers.push(format!(
+                "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it.",
+                name = driver.name()
+            ));
+        }
+        let left_out = session.mcp_left_out();
+        if !left_out.is_empty() {
+            about_servers.push(format!(
+                "{} was not given {}: {}.",
+                driver.name(),
+                if left_out.len() == 1 {
+                    "this MCP server"
+                } else {
+                    "these MCP servers"
+                },
+                left_out.join(", ")
+            ));
+        }
+        about_servers.retain(|words| lock(&self.told_of_mcp).insert(format!("{key}|{words}")));
         // A plan is made read-only. An agent that has no way of its own to
         // be held to that is told to change nothing, and what it asks to
         // do is refused; the user is told that this is all there is.
@@ -1667,6 +1952,9 @@ impl Bridge {
         }
         if let Some(unsent) = unsent {
             turn.apply(Event::Notice(unsent));
+        }
+        for words in about_servers {
+            turn.apply(Event::Notice(words));
         }
         // Said each time a session starts to run without asking.
         if widened && role == Role::Coding {
@@ -2063,30 +2351,23 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
         return bridge;
     }
     let notes = model_notes(crate::config::agent_models_path());
-    let bridge = Bridge::new(vec![
+    let mut drivers: Vec<Arc<dyn Driver>> = vec![Arc::new(
+        crate::agents_muse::MuseDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+    )];
+    // Every agent that speaks the Agent Client Protocol.
+    drivers.extend(crate::agents_acp::PROFILES.into_iter().map(|profile| {
         Arc::new(
-            crate::agents_muse::MuseDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::antigravity(Arc::clone(&lookup))
+            crate::agents_acp::AcpDriver::installed(profile, Arc::clone(&lookup))
                 .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::installed(
-                crate::agents_acp::COPILOT,
-                Arc::clone(&lookup),
-            )
-            .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::installed(crate::agents_acp::KIRO, Arc::clone(&lookup))
-                .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
-        ),
-        Arc::new(crate::agents_claude::ClaudeDriver::new(Arc::clone(&lookup))),
-    ]);
+        ) as Arc<dyn Driver>
+    }));
+    drivers.push(Arc::new(
+        crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+    ));
+    drivers.push(Arc::new(crate::agents_claude::ClaudeDriver::new(
+        Arc::clone(&lookup),
+    )));
+    let bridge = Bridge::new(drivers);
     bridge.set_memory(Some(crate::config::agent_sessions_path()));
     install(bridge)
 }
@@ -2187,12 +2468,17 @@ pub fn noted_models(path: &Path) -> BTreeMap<String, Vec<(String, String)>> {
 
 /// Prefixes mirrored tool calls are recorded under, for reading a log
 /// without a bridge.
-pub const PREFIXES: [&str; 6] = [
+pub const PREFIXES: [&str; 11] = [
     crate::agents_muse::PREFIX,
     crate::agents_claude::PREFIX,
     crate::agents_acp::PREFIX,
     crate::agents_acp::COPILOT_PREFIX,
     crate::agents_acp::KIRO_PREFIX,
+    crate::agents_acp::KIMI_PREFIX,
+    crate::agents_acp::VIBE_PREFIX,
+    crate::agents_acp::OPENCODE_PREFIX,
+    crate::agents_acp::GROK_PREFIX,
+    crate::agents_acp::DEVIN_PREFIX,
     crate::agents_codex::PREFIX,
 ];
 
@@ -2277,8 +2563,10 @@ pub fn local_view(call: &llm::ToolCall) -> Option<llm::ToolCall> {
 /// have. An empty `PATH` entry is skipped, not read as the working directory.
 pub fn find_on_path(program: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let path = lookup("PATH")?;
+    // A file with no extension is not a program to Windows; what npm
+    // installs beside its `.cmd` under that name is a script for a shell.
     let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ""]
+        &[".exe", ".cmd", ".bat"]
     } else {
         &[""]
     };
@@ -2328,6 +2616,11 @@ pub fn sign_in_command(provider: &str) -> String {
     match provider {
         crate::agents_acp::COPILOT_PROVIDER_ID => "copilot login".to_owned(),
         crate::agents_acp::KIRO_PROVIDER_ID => "kiro-cli login".to_owned(),
+        crate::agents_acp::KIMI_PROVIDER_ID => "kimi login".to_owned(),
+        crate::agents_acp::VIBE_PROVIDER_ID => "vibe --setup".to_owned(),
+        crate::agents_acp::OPENCODE_PROVIDER_ID => "opencode auth login".to_owned(),
+        crate::agents_acp::GROK_PROVIDER_ID => "grok login".to_owned(),
+        crate::agents_acp::DEVIN_PROVIDER_ID => "devin auth login".to_owned(),
         other => program(other).to_owned(),
     }
 }
@@ -2380,7 +2673,10 @@ fn override_variable(provider: &str) -> &'static str {
 }
 
 /// Whether the agent behind `provider` is installed where GoshCoder looks.
-/// Asked often (every model list), so the answer is kept for a moment.
+/// Asked often (every model list, for every agent), and answering means
+/// looking in every directory on `PATH` under every name a program can
+/// have, which on Windows is thousands of lookups: the answer is kept for
+/// half a minute, which is soon enough to notice an agent just installed.
 pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bool {
     static KNOWN: OnceLock<Mutex<BTreeMap<String, (Instant, bool)>>> = OnceLock::new();
     let override_name = override_variable(provider);
@@ -2402,7 +2698,7 @@ pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bo
     });
     let known = KNOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some((at, found)) = lock(known).get(&key)
-        && at.elapsed() < Duration::from_secs(3)
+        && at.elapsed() < Duration::from_secs(30)
     {
         return *found;
     }
@@ -2755,6 +3051,8 @@ pub mod test_support {
         pub steered: Mutex<Vec<String>>,
         /// What open sessions were told they may do without asking.
         pub switched: Mutex<Vec<Permissions>>,
+        /// The names of the MCP servers that went with each of those.
+        pub switched_servers: Mutex<Vec<Vec<String>>>,
         /// The reasoning level each message was sent with.
         pub efforts: Mutex<Vec<String>>,
         /// The pictures each message was sent with, by their base64.
@@ -2816,6 +3114,10 @@ pub mod test_support {
         pub sees: bool,
         /// Have no way of its own to be held to reading.
         pub unheld: bool,
+        /// Take the user's MCP servers with a session.
+        pub takes: bool,
+        /// Of the servers it is given, the ones it says it could not take.
+        pub leaves_out: Vec<String>,
     }
 
     impl ScriptedDriver {
@@ -2830,6 +3132,8 @@ pub mod test_support {
                 compacts: false,
                 sees: false,
                 unheld: false,
+                takes: false,
+                leaves_out: Vec::new(),
             }
         }
     }
@@ -2844,6 +3148,7 @@ pub mod test_support {
         compacts: bool,
         sees: bool,
         unheld: bool,
+        left_out: Vec<String>,
         /// The pictures to go with the message being sent.
         attached: Vec<String>,
     }
@@ -2914,10 +3219,24 @@ pub mod test_support {
         }
 
         fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+            self.set_permissions_with(permissions, &[])
+        }
+
+        fn set_permissions_with(
+            &mut self,
+            permissions: Permissions,
+            servers: &[McpServer],
+        ) -> Result<bool, Failure> {
             if self.switches {
                 lock(&self.board.switched).push(permissions);
+                lock(&self.board.switched_servers)
+                    .push(servers.iter().map(|server| server.name.clone()).collect());
             }
             Ok(self.switches)
+        }
+
+        fn mcp_left_out(&self) -> Vec<String> {
+            self.left_out.clone()
         }
 
         fn compact(&mut self, instructions: &str) -> Result<Option<Running>, Failure> {
@@ -2954,6 +3273,10 @@ pub mod test_support {
             "the scripted agent"
         }
 
+        fn takes_mcp_servers(&self) -> bool {
+            self.takes
+        }
+
         fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
             if self.forgets && spec.resume.is_some() {
                 return Err(Failure::other("no such session"));
@@ -2973,8 +3296,29 @@ pub mod test_support {
                 compacts: self.compacts,
                 sees: self.sees,
                 unheld: self.unheld,
+                // Said only of a session that was given servers at all.
+                left_out: if spec.mcp_servers.is_empty() {
+                    Vec::new()
+                } else {
+                    self.leaves_out.clone()
+                },
                 attached: Vec::new(),
             }))
+        }
+    }
+
+    /// An MCP server of the user's, whose `env` holds something secret.
+    pub fn mcp_server(name: &str) -> McpServer {
+        McpServer {
+            name: name.to_owned(),
+            transport: crate::mcp_config::Transport::Stdio {
+                command: "npx".to_owned(),
+                args: vec!["-y".to_owned(), format!("{name}-server")],
+                env: BTreeMap::from([("API_KEY".to_owned(), "s3cret-value".to_owned())]),
+                cwd: None,
+            },
+            start_timeout: Duration::from_secs(30),
+            call_timeout: Duration::from_secs(120),
         }
     }
 
@@ -3751,6 +4095,53 @@ mod tests {
     /// A conversation can leave an agent for another model and come back.
     /// What the user said meanwhile was answered by that model: the agent
     /// is told of the exchange and acts only on what is still unanswered.
+    /// A session nothing has used for a while is closed, so that the
+    /// agent's program need not stay in memory, and the next message to it
+    /// continues the agent's own session with only what is new.
+    #[test]
+    fn a_session_left_unused_is_put_to_rest_and_taken_up_again() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        })));
+        let options = options("s1");
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert!(bridge.has_sessions());
+
+        // Used a moment ago: left alone, however often it is looked at.
+        assert_eq!(bridge.rest_idle(Duration::from_secs(600)), 0);
+        assert_eq!(*lock(&board.closed), 0);
+        // Unused for as long as the limit: closed.
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+        assert_eq!(*lock(&board.closed), 1);
+        assert!(!bridge.has_sessions());
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 0, "already at rest");
+
+        let next = coding(vec![user("one"), reply("re: one"), user("two")]);
+        assert_eq!(run(&bridge, &next, &options).0, Ok(Step::Done));
+        let opened = lock(&board.opened).clone();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].resume, None);
+        assert_eq!(
+            opened[1].resume.as_deref(),
+            Some("agent-session-1"),
+            "the agent's own session is continued"
+        );
+        // Only what is new is said to it, with nothing about a conversation
+        // it is told it joined late.
+        assert_eq!(lock(&board.sent).last().map(String::as_str), Some("two"));
+
+        // A conversation that is no longer the one the session was in is
+        // not continued in it.
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+        let other = coding(vec![user("something else entirely")]);
+        assert_eq!(run(&bridge, &other, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened)[2].resume, None);
+    }
+
     #[test]
     fn an_agent_is_told_what_another_model_answered_while_it_was_away() {
         let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
@@ -4095,6 +4486,277 @@ mod tests {
         // Only the two a user can choose are ever set.
         bridge.set_permissions(Permissions::ReadOnly);
         assert_eq!(bridge.permissions(), Permissions::Ask);
+    }
+
+    /// The names of the MCP servers each session was opened with.
+    fn opened_with(board: &Board) -> Vec<(Role, Permissions, Vec<String>)> {
+        lock(&board.opened)
+            .iter()
+            .map(|spec| {
+                (
+                    spec.role,
+                    spec.permissions,
+                    spec.mcp_servers
+                        .iter()
+                        .map(|server| server.name.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// With the advisor on, an agent that takes servers is given the
+    /// helper it consults the advisor through, and is told what it is for
+    /// once. A consultation and a plan are given no server, this one
+    /// included, and an agent that takes none is not told of a tool it does
+    /// not have.
+    #[test]
+    fn with_the_advisor_on_an_agent_is_given_the_helper_and_told_of_it_once() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {}", text.len())));
+            let _ = events.send(done());
+        });
+        let mut scripted = ScriptedDriver::new(Arc::clone(&play));
+        scripted.takes = true;
+        scripted.switches = true;
+        let (bridge, board) = bridge(scripted);
+        bridge.set_mcp_servers(vec![mcp_server("files")]);
+        bridge.set_advisor_helper(mcp_server(crate::agents_relay::SERVER));
+        let options = options("s1");
+
+        // The advisor is off: the user's server and nothing else.
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            opened_with(&board),
+            [(Role::Coding, Permissions::Ask, vec!["files".to_owned()])]
+        );
+        assert!(!lock(&board.sent)[0].contains("this session has an advisor"));
+
+        // Turned on: the session is given the helper too, and the agent is
+        // told, in what is sent to it and not in what the user reads.
+        bridge.set_advises(true);
+        let two = vec![user("one"), reply("re: 3"), user("two")];
+        assert_eq!(
+            run(&bridge, &coding(two.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            lock(&board.switched_servers).last(),
+            Some(&vec!["files".to_owned(), "goshcoder".to_owned()])
+        );
+        let sent = lock(&board.sent).clone();
+        assert!(
+            sent[1].starts_with("two\n\nA note from GoshCoder"),
+            "{}",
+            sent[1]
+        );
+        assert!(sent[1].ends_with(ADVISOR_NOTE));
+        // Said once.
+        let mut three = two;
+        three.extend([reply("re: 3"), user("three")]);
+        assert_eq!(
+            run(&bridge, &coding(three.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(lock(&board.sent)[2], "three");
+
+        // A plan is made with no server at all.
+        three.extend([reply("re: 5"), user("four")]);
+        assert_eq!(run(&bridge, &planning(three), &options).0, Ok(Step::Done));
+        assert_eq!(
+            lock(&board.switched_servers).last(),
+            Some(&Vec::<String>::new())
+        );
+
+        // An agent that takes no servers gets none, and is told of none.
+        let (bridge, board) = self::bridge(ScriptedDriver::new(play));
+        bridge.set_advisor_helper(mcp_server(crate::agents_relay::SERVER));
+        bridge.set_advises(true);
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            opened_with(&board),
+            [(Role::Coding, Permissions::Ask, Vec::<String>::new())]
+        );
+        assert_eq!(lock(&board.sent)[0], "one");
+    }
+
+    #[test]
+    fn the_users_mcp_servers_go_with_work_that_may_act_and_with_nothing_else() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!(
+                "re: {}",
+                text.lines().last().unwrap_or(text)
+            )));
+            let _ = events.send(done());
+        });
+        let mut scripted = ScriptedDriver::new(play);
+        scripted.takes = true;
+        scripted.switches = true;
+        scripted.leaves_out = vec!["remote (it takes no servers reached over HTTP)".to_owned()];
+        let (bridge, board) = bridge(scripted);
+        bridge.set_mcp_servers(vec![mcp_server("files"), mcp_server("search")]);
+        let options = options("s1");
+        let both = vec!["files".to_owned(), "search".to_owned()];
+
+        // The work itself, where it may act, is given them. What the agent
+        // could not take is said, once.
+        let (_, first) = run(&bridge, &coding(vec![user("one")]), &options);
+        assert_eq!(
+            opened_with(&board),
+            [(Role::Coding, Permissions::Ask, both.clone())]
+        );
+        assert_eq!(
+            first.text(),
+            "> the scripted agent was not given this MCP server: remote (it takes no servers reached over HTTP).\n\nre: one"
+        );
+        let (_, second) = run(
+            &bridge,
+            &coding(vec![user("one"), reply("re: one"), user("two")]),
+            &options,
+        );
+        assert_eq!(second.text(), "re: two");
+
+        // A plan is made read-only: the session gives its servers up, and
+        // has them back when the plan is carried out.
+        let so_far = vec![user("one"), reply("re: one"), user("two"), reply("re: two")];
+        let mut asked = so_far.clone();
+        asked.push(user("three"));
+        assert_eq!(
+            run(&bridge, &planning(asked.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(*lock(&board.switched), [Permissions::ReadOnly]);
+        assert_eq!(*lock(&board.switched_servers), [Vec::<String>::new()]);
+        asked.extend([reply("re: three"), user("four")]);
+        assert_eq!(
+            run(&bridge, &coding(asked.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            *lock(&board.switched),
+            [Permissions::ReadOnly, Permissions::Ask]
+        );
+        assert_eq!(lock(&board.switched_servers)[1], both);
+
+        // The servers changed (one was taken out of the configuration):
+        // the session is told with the next message, and only then.
+        bridge.set_mcp_servers(vec![mcp_server("files")]);
+        asked.extend([reply("re: four"), user("five")]);
+        assert_eq!(
+            run(&bridge, &coding(asked.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(lock(&board.switched_servers)[2], ["files"]);
+        asked.extend([reply("re: five"), user("six")]);
+        assert_eq!(
+            run(&bridge, &coding(asked.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            lock(&board.switched).len(),
+            3,
+            "nothing changed, nothing said"
+        );
+
+        // With full permissions it still acts, and still has them.
+        bridge.set_permissions(Permissions::Full);
+        asked.extend([reply("re: six"), user("seven")]);
+        assert_eq!(run(&bridge, &coding(asked), &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.switched)[3], Permissions::Full);
+        assert_eq!(lock(&board.switched_servers)[3], ["files"]);
+
+        // A consultation is never given any, whatever is set up, and
+        // neither is work that begins as a plan.
+        let consult = llm::Context {
+            tools: Vec::new(),
+            ..coding(vec![user("advise")])
+        };
+        assert_eq!(run(&bridge, &consult, &options).0, Ok(Step::Done));
+        assert_eq!(
+            run(
+                &bridge,
+                &planning(vec![user("plan it")]),
+                &test_support::options("s2")
+            )
+            .0,
+            Ok(Step::Done)
+        );
+        let opened = opened_with(&board);
+        assert_eq!(opened.len(), 3, "one session each: {opened:?}");
+        assert_eq!(
+            opened[1],
+            (Role::Consult, Permissions::ReadOnly, Vec::new())
+        );
+        assert_eq!(opened[2], (Role::Coding, Permissions::ReadOnly, Vec::new()));
+
+        // What is printed of a session's servers is their names: what the
+        // user put in `env` is not in it.
+        let shown = format!("{:?}", lock(&board.opened)[0]);
+        assert!(
+            shown.contains("files") && shown.contains("API_KEY"),
+            "{shown}"
+        );
+        assert!(!shown.contains("s3cret-value"), "{shown}");
+    }
+
+    #[test]
+    fn an_agent_that_takes_no_servers_is_given_none_and_the_user_is_told_once() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let (bridge, board) = bridge(ScriptedDriver::new(play));
+        let options = options("s1");
+        // With nothing set up there is nothing to say.
+        let (_, quiet) = run(
+            &bridge,
+            &coding(vec![user("zero")]),
+            &test_support::options("s0"),
+        );
+        assert_eq!(quiet.text(), "re: zero");
+
+        bridge.set_mcp_servers(vec![mcp_server("files")]);
+        let (_, first) = run(&bridge, &coding(vec![user("one")]), &options);
+        assert_eq!(
+            first.text(),
+            "> the scripted agent uses the MCP servers set up in the scripted agent itself: the ones set up in GoshCoder are not passed to it.\n\nre: one"
+        );
+        // Once for a session, not with every message.
+        let (_, second) = run(
+            &bridge,
+            &coding(vec![user("one"), reply("re: one"), user("two")]),
+            &options,
+        );
+        assert_eq!(second.text(), "re: two");
+        // A consultation and a plan would not have had them anyway.
+        let consult = llm::Context {
+            tools: Vec::new(),
+            ..coding(vec![user("advise")])
+        };
+        let (_, advised) = run(&bridge, &consult, &options);
+        assert!(!advised.text().contains("MCP"), "{}", advised.text());
+        let (_, planned) = run(
+            &bridge,
+            &planning(vec![user("plan it")]),
+            &test_support::options("s2"),
+        );
+        assert!(
+            !planned.text().contains("MCP servers"),
+            "{}",
+            planned.text()
+        );
+        // No session of it was ever given a server.
+        assert!(
+            opened_with(&board)
+                .iter()
+                .all(|(_, _, servers)| servers.is_empty())
+        );
     }
 
     #[test]

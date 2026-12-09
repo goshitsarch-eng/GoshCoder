@@ -2389,12 +2389,6 @@ pub fn supported_thinking_levels(model: &llm::Model) -> Vec<String> {
         .collect()
 }
 
-pub fn supports_thinking_level(model: &llm::Model, level: &str) -> bool {
-    supported_thinking_levels(model)
-        .iter()
-        .any(|available| available == level)
-}
-
 /// Returns a supported level nearest to `requested`, preferring stronger
 /// levels before weaker ones when the exact level is unavailable.
 pub fn clamp_thinking_level(model: &llm::Model, requested: &str) -> String {

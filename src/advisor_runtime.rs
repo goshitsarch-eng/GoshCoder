@@ -606,6 +606,43 @@ impl AdvisorRuntime {
         tool
     }
 
+    /// Answers a coding agent that consults the advisor through the helper
+    /// GoshCoder gives it ([`crate::agents_relay`]): the consultation the
+    /// tool makes for any primary model, under the same limits, with what
+    /// the tool would return as text.
+    pub fn agent_advisor(&self) -> crate::agents_relay::Advisor {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |arguments, cancellation| {
+            let arguments = advisor::prepare_tool_arguments(
+                arguments
+                    .as_object()
+                    .map(|members| {
+                        members
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
+            let update: agent::ToolUpdate = Arc::new(|_| {});
+            match core.consult_from_tool(cancellation, &arguments, &update) {
+                Ok(result) => crate::agents_relay::Advice {
+                    text: result
+                        .content
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    failed: false,
+                },
+                Err(problem) => crate::agents_relay::Advice {
+                    text: problem,
+                    failed: true,
+                },
+            }
+        })
+    }
+
     /// The tool the primary model answers a `revise` with. It reaches no
     /// model: it records a decision.
     pub fn response_tool(&self) -> agent::Tool {
@@ -3380,7 +3417,7 @@ mod tests {
     }
 
     /// A session whose primary model is OpenAI on an API key and whose
-    /// advisor is Claude on a stored subscription login: two providers, two
+    /// advisor is Grok on a stored subscription login: two providers, two
     /// billing arrangements, one scripted responder standing in for both.
     fn harness(
         name: &str,
@@ -3409,16 +3446,12 @@ mod tests {
         environment: &[(&str, &str)],
         configure: impl FnOnce(&mut SessionConfig),
     ) -> Harness {
-        let catalog =
-            test_support::catalog(test_support::store_with_login("anthropic"), environment);
+        let catalog = test_support::catalog(test_support::store_with_login("xai"), environment);
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("anthropic")),
-            (
-                "model",
-                json!(test_support::first_model(&catalog, "anthropic")),
-            ),
+            ("provider", json!("xai")),
+            ("model", json!(test_support::first_model(&catalog, "xai"))),
             ("auth", json!("oauth-login")),
             ("retries", json!(0)),
         ] {
@@ -3722,7 +3755,7 @@ mod tests {
         // two steps.
         let requests = lock(&harness.script.advisor_requests);
         assert_eq!(requests.len(), 6);
-        assert_eq!(requests[0].provider, "anthropic");
+        assert_eq!(requests[0].provider, "xai");
         assert_eq!(requests[0].required_auth, Some(AuthMechanism::OauthLogin));
         assert_eq!(requests[0].tools, 0, "the advisor has no tools");
         assert_eq!(requests[0].system_prompt, ADVISOR_SYSTEM_PROMPT);
@@ -3936,26 +3969,23 @@ mod tests {
 
     #[test]
     fn a_lapsed_subscription_fails_loudly_instead_of_billing_an_api_key() {
-        // The advisor is pinned to the Claude subscription login. Take the
-        // login away and leave an Anthropic API key in the environment: the
+        // The advisor is pinned to the Grok subscription login. Take the
+        // login away and leave an xAI API key in the environment: the
         // tempting, wrong thing is to use the key.
         let directory = temp_dir("billing");
-        let credentials = test_support::store_with_login("anthropic");
+        let credentials = test_support::store_with_login("xai");
         let catalog = test_support::catalog(
             Arc::clone(&credentials),
             &[
                 ("OPENAI_API_KEY", PRIMARY_KEY),
-                ("ANTHROPIC_API_KEY", "sk-ant-metered-key-0123456789"),
+                ("XAI_API_KEY", "xai-metered-key-0123456789"),
             ],
         );
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("anthropic")),
-            (
-                "model",
-                json!(test_support::first_model(&catalog, "anthropic")),
-            ),
+            ("provider", json!("xai")),
+            ("model", json!(test_support::first_model(&catalog, "xai"))),
             ("auth", json!("oauth-login")),
             ("policy", json!("on-demand")),
         ] {
@@ -3981,7 +4011,7 @@ mod tests {
             script,
             directory,
         };
-        credentials.delete("anthropic").expect("logout");
+        credentials.delete("xai").expect("logout");
         harness.prepared.sync_advisor();
         let problem = harness
             .prepared
@@ -4007,7 +4037,7 @@ mod tests {
             0,
             "no request, so no bill"
         );
-        assert!(!results[0].2.contains("sk-ant-metered"));
+        assert!(!results[0].2.contains("xai-metered"));
     }
 
     #[test]
@@ -4179,11 +4209,7 @@ mod tests {
             };
             assert!(harness.prepared.advisor.is_consulting());
             assert_eq!(active.origin, Origin::User);
-            assert!(
-                active.note.contains("Consulting anthropic/"),
-                "{}",
-                active.note
-            );
+            assert!(active.note.contains("Consulting xai/"), "{}", active.note);
             assert!(harness.prepared.advisor.cancel());
             consulting.join().expect("joined")
         });

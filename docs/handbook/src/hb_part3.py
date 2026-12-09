@@ -33,17 +33,17 @@ def component_diagram():
     p.append('<text class="small" x="22" y="28">Frontends</text>')
     p.append(box(30, 36, 280, 58, "Fullscreen interface", ["main.rs event_loop · state.rs · ui.rs", "tui_login.rs · markdown.rs"], "box accent"))
     p.append(box(340, 36, 270, 58, "Line mode", ["run_line_interactive · line_editor.rs"]))
-    p.append(box(640, 36, 290, 58, "CLI subcommands", ["run providers models auth sessions", "prompts ralph omni aperture grok-cli"]))
+    p.append(box(640, 36, 290, 58, "CLI subcommands", ["run providers models auth sessions", "prompts ralph omni aperture trust"]))
     p.append(box(260, 140, 440, 66, "Session runtime (runtime.rs PreparedSession)", ["parse flags · choose model · build system prompt", "register tools and extensions · background refreshes"], "box accent"))
     for x in (170, 475, 785):
         p.append(line(x, 94, 480 if x == 475 else (330 if x == 170 else 630), 140))
     p.append(box(30, 250, 270, 96, "Agent loop", ["agent.rs  run_loop · tool exec", "turns.rs  retries · overflow", "compaction.rs  summaries", "llm.rs / stream.rs  types"], "box warm"))
-    p.append(box(330, 250, 300, 96, "Tools", ["tools.rs  read write edit ls grep", "          find bash (workspace-confined)", "webaccess.rs  web_search", "computeruse.rs  mcp · grok_imagine image_gen"]))
-    p.append(box(660, 250, 270, 96, "Extensions", ["plannotator / planner_runtime", "ralph* · btw* · omniroute", "aperture* · grok_cli/accounts", "agents*"]))
+    p.append(box(330, 250, 300, 96, "Tools", ["tools.rs  read write edit ls grep", "          find bash (workspace-confined)", "webaccess.rs  web_search", "computeruse.rs  mcp"]))
+    p.append(box(660, 250, 270, 96, "Extensions", ["plannotator / planner_runtime", "ralph* · btw* · omniroute", "aperture* · advisor*", "agents* (eleven coding agents)"]))
     p.append(line(420, 206, 170, 250)); p.append(line(480, 206, 480, 250)); p.append(line(560, 206, 790, 250))
     p.append(line(300, 298, 330, 298, True))
     p.append(box(30, 392, 300, 82, "Responder (providers.rs)", ["9 protocols over blocking HTTPS + SSE", "bedrock.rs SigV4 · mistral.rs", "google_auth.rs · omni_prompt_tools.rs"], "box warm"))
-    p.append(box(360, 392, 270, 82, "Catalog & credentials", ["catalog.rs  45 providers, auth order", "oauth.rs  8 login flows", "data/catalog*.json (embedded)"]))
+    p.append(box(360, 392, 270, 82, "Catalog & credentials", ["catalog.rs  55 providers, auth order", "oauth.rs  5 login flows", "data/catalog*.json (embedded)"]))
     p.append(box(660, 392, 270, 82, "Session recorder", ["session.rs  lifecycle · tree", "sessionlog.rs  v3 JSONL · locks", "sessions.rs · export_html.rs"]))
     p.append(line(165, 346, 165, 392, True)); p.append(line(330, 432, 360, 432))
     p.append(line(250, 346, 700, 392))
@@ -120,11 +120,12 @@ def architecture():
         ("btw.rs, btw_runtime.rs", "Side threads"),
         ("omniroute.rs, omni_cli.rs", "OmniRoute config, sync, commands"),
         ("aperture.rs, aperture_cli.rs, aperture_mcp.rs, aperture_tools.rs", "Aperture config and routing, wizard, MCP client, connector tools"),
-        ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs", "Subscription-provider extensions"),
+        ("agents.rs, agents_rpc.rs, agents_relay.rs", "Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop, the JSON-RPC transport, the helper that brings Claude Code's permission prompts back"),
+        ("agents_muse.rs, agents_acp.rs, agents_codex.rs, agents_claude.rs", "The drivers: Muse Code, the Agent Client Protocol (eight agents, one <code>Profile</code> each), Codex, Claude Code"),
     ]
     u.append(unit("modules", "Module map", f"""
 {table(["Files (src/)", "Responsibility"], [[", ".join(src('src/'+f.strip(), label=f.strip()) for f in a.split(',')), b] for a, b in mods], "wrapcode")}
-<p>Ported files begin with a comment naming the pi source they were written against. The integration test {src('tests/aperture_core.rs')} recompiles <code>llm.rs</code> and <code>aperture.rs</code> as a separate crate.</p>
+<p>The table is the 0.7.0 map with the agent modules added; the advisor's modules are described in <code>CONTINUE.md</code>. <code>grok_cli.rs</code>, <code>grok_accounts.rs</code> and <code>grok_imagine.rs</code> were deleted in 1.3.0 with the Grok CLI provider. Ported files begin with a comment naming the pi source they were written against. The integration test {src('tests/aperture_core.rs')} recompiles <code>llm.rs</code> and <code>aperture.rs</code> as a separate crate.</p>
 """, audience="developer", topic="architecture", status="source"))
 
     u.append(unit("dataflow", "What happens when you press Enter", f"""
@@ -134,7 +135,7 @@ def architecture():
 <li>{src('src/main.rs',2222,'begin_interactive_turn')} spawns a thread that calls {src('src/turns.rs',58,'turns::run_prompt')}: automatic compaction if near the limit, then {src('src/agent.rs',968,'Agent::prompt')}.</li>
 <li>{src('src/agent.rs',1082,'run_loop')} records the message, polls steering, and calls the responder with the system prompt, messages and tools (cache retention short).</li>
 <li>{src('src/providers.rs',1043,'catalog_assistant_responder')} resolves the model and credentials on every turn (refreshing OAuth under the auth lock), applies gateway rewrites, builds the protocol request and streams it. A connect timeout of 30 s and an idle-read timeout of 300 s apply; there is no whole-request deadline.</li>
-<li>Stream events become <code>MessageUpdate</code> events. The interface's listener pushes them into a channel; the event loop redraws when something changed or every 100 ms while busy.</li>
+<li>Stream events become <code>MessageUpdate</code> events. The interface's listener pushes them into a channel; the event loop redraws when something changed or every 100 ms while busy, and a streaming reply at most about 30 times a second (20 on Windows).</li>
 <li>Tool calls are validated and run in parallel threads (sequential for Ralph, Planner, desktop and connector tools). Results go back in the next request until a reply has no tool calls. Tool calls in a reply cut off by the length limit are never run.</li>
 <li>The session recorder appends each finished message to the JSONL file and syncs it at the end of the run.</li>
 <li>{src('src/turns.rs',80,'finish_run')} retries retryable errors (2, 4, 8 s), compacts and retries once on context overflow, and runs queued follow-ups.</li>
@@ -143,10 +144,10 @@ def architecture():
 
     u.append(unit("state-concurrency", "State, concurrency and cancellation", f"""
 <ul>
-<li><strong>Agent state</strong> is one mutex-protected struct; listeners are never called with it held, so they can call back in. <code>Agent::state()</code> clones the whole transcript and is called on every redraw.</li>
-<li><strong>Threads:</strong> one per prompt, one per tool call in a batch (unbounded), two pipe readers per process, one-shot background refreshes at session start (OmniRoute health, Aperture sync), a session-lock heartbeat, and a termination watchdog.</li>
+<li><strong>Agent state</strong> is one mutex-protected struct; listeners are never called with it held, so they can call back in. <code>Agent::state()</code> clones the whole transcript. Until 1.3.0 the interface called it on every redraw; it now keeps an <code>agent::Snapshot</code>, which <code>Agent::refresh</code> brings up to date by copying only the messages added since, and the transcript, context figure, title and activity summary built from it are kept between frames (<code>TranscriptMemo</code> in <code>main.rs</code>). Measured on a 3.5 MB session: a key press went from 8.9 ms of CPU to 0.7 ms.</li>
+<li><strong>Threads:</strong> one per prompt, one per tool call in a batch (unbounded), two pipe readers per process, one-shot background refreshes at session start (OmniRoute health, Aperture sync), a session-lock heartbeat, a termination watchdog, and (once a minute, while an agent session is open) a short-lived thread that puts coding-agent sessions unused for ten minutes to rest.</li>
 <li><strong>Cancellation</strong> is a shared flag per run. <code>bash</code> polls it every 10 ms and kills its process group; HTTP reads poll every 25 ms; the retry wait wakes on abort. Compaction and in-flight web searches cannot be cancelled.</li>
-<li><strong>Locks on disk:</strong> <code>auth.json.lock</code> (OS advisory lock, 60 s wait); session <code>.lock</code> files (2 s heartbeat, 20 s stale); Grok account vault lock (30 s stale).</li>
+<li><strong>Locks on disk:</strong> <code>auth.json.lock</code> (OS advisory lock, 60 s wait); session <code>.lock</code> files (2 s heartbeat, 20 s stale).</li>
 <li><strong>Signals:</strong> SIGTERM/SIGHUP abort the turn, close the session and exit with 128+n; a watchdog forces exit after 5 s (TERM) or 0.5 s (HUP). Verified: SIGTERM during a streaming reply exited 143 and saved the interrupted turn.</li>
 </ul>
 """, audience="developer", topic="architecture agent", status="runtime"))
@@ -156,13 +157,13 @@ def architecture():
 {code('''{"type":"session","version":3,"id":"<uuidv7>","timestamp":"2026-10-08T17:58:02.342Z","cwd":"/path/to/project"}
 {"type":"model_change","id":"c05aae73","parentId":null,"timestamp":"…","provider":"omni","modelId":"mock-coder"}
 {"type":"message","id":"…","parentId":"c05aae73","timestamp":"…","message":{"role":"user","content":[…]}}''', "json")}
-<p>Entry types: <code>message</code>, <code>model_change</code>, <code>thinking_level_change</code>, <code>compaction</code>, <code>branch_summary</code>, <code>label</code>, <code>session_info</code>, <code>transcript_reset</code> (GoshCoder's <code>/clear</code> marker), <code>custom</code> (<code>goshcoder.btw</code>, <code>goshcoder.planner</code>, <code>grok-cli-conv-id-v1</code>, <code>grok-cli-active-account-v1</code>, <code>grok-cli-imagine</code>) and <code>custom_message</code> (read only). Entries form a tree through <code>parentId</code>. pi's v1 and v2 files are migrated in memory and forked into a new v3 file when continued; the original is never rewritten. Limits: 16 MiB per entry, 256 MiB per file.</p>
+<p>Entry types: <code>message</code>, <code>model_change</code>, <code>thinking_level_change</code>, <code>compaction</code>, <code>branch_summary</code>, <code>label</code>, <code>session_info</code>, <code>transcript_reset</code> (GoshCoder's <code>/clear</code> marker), <code>custom</code> (<code>goshcoder.btw</code>, <code>goshcoder.planner</code>, <code>goshcoder.advisor</code>; the <code>grok-cli-…</code> entries that versions up to 1.2.0 wrote stay in a file and are no longer read) and <code>custom_message</code> (read only). Entries form a tree through <code>parentId</code>. pi's v1 and v2 files are migrated in memory and forked into a new v3 file when continued; the original is never rewritten. Limits: 16 MiB per entry, 256 MiB per file.</p>
 <h4>auth.json</h4>
 {code('''{
   "openai":    { "type": "api_key", "key": "…" },
-  "anthropic": { "type": "oauth", "access": "…", "refresh": "…", "expires": 1791482125405 }
+  "openai-codex": { "type": "oauth", "access": "…", "refresh": "…", "expires": 1791482125405 }
 }''', "json")}
-<p>pi-compatible. Unknown entry types are preserved. Written atomically (temporary file, fsync, rename) with mode 0600.</p>
+<p>pi-compatible. Unknown entry types are preserved, and so are entries GoshCoder does not use: a login for a provider it no longer has (<code>grok-cli</code>) or no longer signs in to (<code>anthropic</code>, <code>meta</code>) stays in the file until <code>auth logout</code> removes it. Written atomically (temporary file, fsync, rename) with mode 0600.</p>
 <h4>Model catalog</h4>
 <p><code>data/catalog.json</code> is generated from pi's model list and replaced wholesale; <code>data/catalog_extra.json</code> adds models pi lacks and <code>data/catalog_overrides.json</code> corrects fields. Tests fail when the generated data catches up with an extra or an override.</p>
 """, audience="developer", topic="architecture sessions config", status="runtime"))
@@ -171,7 +172,7 @@ def architecture():
 <ul>
 <li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its own <code>SYSTEM.md</code>, prompts and skills load only after <code>/trust</code>, and then the <code>SYSTEM.md</code> replaces the system prompt while its prompt templates become commands that can never shadow a built-in (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
 <li><strong>File tools</strong> refuse paths and symlinks leading outside the workspace, best-effort (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and environment.</li>
-<li><strong>Network:</strong> requests go to the configured provider, plus: OAuth endpoints during login; Exa/OpenAI/Kagi for web search; <code>x.ai/cli/stable</code> for the Grok CLI version; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
+<li><strong>Network:</strong> requests go to the configured provider, plus: OAuth endpoints during login; Exa/OpenAI/Kagi for web search; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
 <li><strong>Local servers</strong> (OAuth callbacks, Planner review) bind to 127.0.0.1, check the Host header, use no-store and CSP headers, and validate state or a CSRF token (OpenRouter's callback uses a random path instead). Any local user can reach them (<a href="#F-54">F-54</a>).</li>
 <li><strong>Secrets</strong> are stored 0600 and never echoed; credential types have no debug output. Session transcripts are not redacted.</li>
 <li><strong>Exports</strong> are script-free HTML with <code>default-src 'none'</code>; verified: 0 <code>&lt;script&gt;</code> tags and that CSP in an exported file.</li>
@@ -254,6 +255,7 @@ def troubleshooting():
         ("ts-ralph-sync", "error: synchronize Ralph loop: refusing Ralph path … because it is a symlink or escapes the workspace directory", "The workspace's <code>.ralph</code> is a symlink or a file.", "Start with <code>-ralph=false</code>, or remove/replace <code>.ralph</code> with a real directory.", "runtime"),
         ("ts-retrying", "provider request failed with status 500 … Retrying in 2s (retry 1 of 3)", "A transient provider error.", "Wait, or press <kbd>Esc</kbd> to stop retrying. Persistent errors: check the provider's status page.", "runtime"),
         ("ts-400", "provider request failed with status 400: …", "The provider rejected the request (bad parameter, model unavailable for your account, context too long).", "Read the provider's message; try another model; <code>/compact</code> if the context is large.", "runtime"),
+        ("ts-retired-login", "provider \"anthropic\" has no credentials GoshCoder can use. The Claude subscription login stored in auth.json is not used: …", "A credential of a sign-in that 1.3.0 removed (the Claude Pro/Max login, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> or given as a key, or the Meta login) is what the provider resolves to. It is not used, and an API key behind it is not used in its place.", "To use the plan, run the vendor's agent: <code>-m claude-code/default</code> or <code>-m muse-code/default</code>. To use the API instead, <code>goshcoder auth logout &lt;provider&gt;</code> (or unset the variable the message names), then set the API key. See <a href=\"#removed-logins\">Logins removed in 1.3.0</a>.", "source"),
         ("ts-oauth-expired", "OAuth credential for \"…\" is no longer authorized; run `goshcoder auth login …`", "The refresh token was revoked or expired.", "Log in again. A transient refresh failure (“could not be refreshed right now”) is retried after 30 s.", "source"),
         ("ts-auth-lock", "timed out after 60s waiting for another process to release auth.json", "Another GoshCoder process holds the credential lock, or pi left a lock directory (F-20).", "Close other sessions; if pi is involved, remove a stale <code>auth.json.lock</code> directory.", "source"),
         ("ts-compact", "there is not enough conversation history to compact", "<code>/compact</code> with fewer than three messages in context.", "Nothing to do.", "runtime"),
@@ -288,8 +290,8 @@ COVERAGE = [
  ("CLI", "omni status, setup, sync, models, test, dashboard, config, help", T, "Against a local test gateway"),
  ("CLI", "aperture status, help", T, "Unconfigured state only"),
  ("CLI", "aperture onboarding, settings, sync, providers, connectors, pin/unpin", B, "Needs a Tailscale Aperture gateway"),
- ("CLI", "grok-cli usage, accounts (logged out)", T, ""),
- ("CLI", "grok-cli accounts add/login/logout/rename/remove/use", B, "Needs Grok accounts"),
+ ("CLI", "grok-cli usage, accounts (logged out)", T, "Removed in 1.3.0"),
+ ("CLI", "grok-cli accounts add/login/logout/rename/remove/use", B, "Needs Grok accounts. Removed in 1.3.0"),
  ("CLI", "ralph start, list, status, delete", T, "status rejects a name (F-32)"),
  ("CLI", "ralph resume, archive", I, ""),
  ("CLI", "sessions list (--all), show (--full), export (html/md/jsonl/stdout), import, rm, gc (dry run)", T, ""),
@@ -302,7 +304,7 @@ COVERAGE = [
  ("Screens", "Main screen, sidebar, status bar, composer", T, "Screenshots"),
  ("Screens", "Narrow layout (&lt;96 cols) and too-small screen", T, "Screenshots"),
  ("Screens", "Command palette, model picker, thinking picker, login picker", T, "Screenshots"),
- ("Screens", "API-key prompt (masked), login method choice, OAuth wait", T, "Screenshots; URL redacted"),
+ ("Screens", "API-key prompt (masked), login method choice, OAuth wait", T, "Screenshots; URL redacted. The two login screens were Anthropic's, a login removed in 1.3.0"),
  ("Screens", "Device-code login display", B, "Needs a device-code provider account"),
  ("Screens", "Streaming, abort, retry countdown, error card", T, "Screenshots"),
  ("Screens", "Tool cards collapsed/expanded, failed tool card", T, "Screenshots"),
@@ -322,8 +324,8 @@ COVERAGE = [
  ("Slash", "/ralph start, status, stop", T, ""),
  ("Slash", "/planner, /planner-annotate, /planner-review (no changes), /planner-last", T, ""),
  ("Slash", "/omni, /aperture (unconfigured)", T, ""),
- ("Slash", "/grok-cli-usage, /grok-cli-accounts, /grok-cli-conv, /grok-cli-imagine:tool status", T, "Logged-out states"),
- ("Slash", "/grok-cli-imagine (generation)", B, "Needs a Grok CLI login"),
+ ("Slash", "/grok-cli-usage, /grok-cli-accounts, /grok-cli-conv, /grok-cli-imagine:tool status", T, "Logged-out states. Removed in 1.3.0"),
+ ("Slash", "/grok-cli-imagine (generation)", B, "Needs a Grok CLI login. Removed in 1.3.0"),
  ("Slash", "/use-default-tui, /use-claude-code-tui, /logout", T, "Do not exist"),
  ("Keys", "Enter, Ctrl+J, Esc, Ctrl+C, Ctrl+D, Ctrl+L, Ctrl+P, Shift+Tab, Ctrl+O, Ctrl+T, PgUp, Ctrl+End, Ctrl+U", T, ""),
  ("Keys", "Alt+Enter, word movement, Ctrl+K/W, mouse wheel, Ctrl+Shift+P", I, ""),
@@ -360,7 +362,7 @@ MODULE_COVERAGE = [
  ("plannotator.rs, planner_runtime.rs, ralph.rs, ralph_runtime.rs, ralph_cli.rs, btw.rs, btw_runtime.rs", T),
  ("omniroute.rs, omni_cli.rs", T),
  ("aperture.rs, aperture_cli.rs, aperture_mcp.rs, aperture_tools.rs, tests/aperture_core.rs", I),
- ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs", I),
+ ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs (deleted in 1.3.0)", I),
  ("data/catalog.json, catalog_extra.json, catalog_overrides.json", I),
  ("Makefile, install.sh, install.ps1, scripts/*.sh, .github/workflows/*.yml, .cargo/audit.toml, rust-toolchain.toml", I),
 ]
@@ -379,7 +381,7 @@ def coverage():
 <section class="unit" id="coverage-method" data-audience="developer maintainer user" data-topic="coverage" data-platform="all" data-status="docs">
 <h3><a class="anchor" href="#coverage-method">#</a>Method {badge('docs')}</h3>
 <p>All 49 modules in <code>src/</code>, the integration test, the model data, the Makefile, both installers, the scripts and both workflows were read by six parallel source reviews (agent and tools; providers and catalog; authentication; sessions and resources; extensions and gateways; interface and packaging), whose top findings were then checked against the code. The release binary and a debug build were run on Linux in an isolated agent directory, driven through tmux against a scripted local gateway that logged every request. Screenshots are captures of the real terminal rendered to PNG, and of the real pages in Chromium. Generated files (<code>target/</code>), third-party crates, and the gitignored <code>reference/pi</code> clone are excluded.</p>
-<p><strong>Not covered:</strong> live providers and logins, Grok CLI beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows.</p>
+<p><strong>Not covered:</strong> live providers and logins, Grok CLI beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows. Grok CLI, the Anthropic subscription login and the Meta login have since been removed (1.3.0); their rows stay here as the record of what that audit did.</p>
 </section>
 <div class="tablewrap"><table><thead><tr><th scope="col">Area</th><th scope="col">Item</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <section class="unit" id="coverage-modules" data-audience="developer maintainer" data-topic="coverage architecture" data-platform="all" data-status="source">

@@ -27,7 +27,7 @@ use crate::{
         AdvisorRuntime, AdvisorUse, Consulted, Origin, Overview, Record, Refused, ResponseRecord,
     },
     catalog::{AuthMechanism, Catalog},
-    grok_accounts, grok_cli, llm, providers,
+    llm, providers,
     runtime::{self, PreparedSession},
     state::{ComposerPrompt, Message, MessageRole, SidebarKind, SidebarLine, Suggestion},
     stream,
@@ -147,16 +147,21 @@ pub fn target_edits(
         ));
     }
     let Some(mechanism) = catalog.auth_overview(provider).active else {
-        return Err(format!(
-            "{} has no credentials yet. Sign in with /login {provider} first; the advisor uses the same login.",
-            provider_name(catalog, provider)
-        ));
+        return Err(match catalog.retired_login(provider) {
+            Some(retired) => format!(
+                "{} has no credentials GoshCoder can use. {retired}",
+                provider_name(catalog, provider)
+            ),
+            None => format!(
+                "{} has no credentials yet. Sign in with /login {provider} first; the advisor uses the same login.",
+                provider_name(catalog, provider)
+            ),
+        });
     };
     Ok(vec![
         set("provider", provider),
         set("model", model),
         set("auth", mechanism.as_str()),
-        set("account", ""),
         set("thinking", stream::clamp_thinking_level(&found, thinking)),
     ])
 }
@@ -1091,15 +1096,31 @@ impl Panel {
                         }
                         let current = provider.id == settings.provider;
                         let Some((_, billing)) = billing_for(&self.catalog, &provider.id) else {
+                            // A sign-in GoshCoder no longer performs is not
+                            // one `/login` brings back: say what does.
+                            let (description, unavailable) =
+                                match self.catalog.retired_login(&provider.id) {
+                                    Some(retired) => (
+                                        "a sign-in GoshCoder no longer uses".to_owned(),
+                                        format!(
+                                            "{} has no credentials GoshCoder can use. {retired}",
+                                            provider.name
+                                        ),
+                                    ),
+                                    None => (
+                                        format!("not signed in · /login {}", provider.id),
+                                        format!(
+                                            "{} has no credentials. Close this panel and run /login {}; the advisor then uses that login.",
+                                            provider.name, provider.id
+                                        ),
+                                    ),
+                                };
                             return Some(Choice {
                                 label: provider.name.clone(),
-                                description: format!("not signed in · /login {}", provider.id),
+                                description,
                                 edits: Vec::new(),
                                 current,
-                                unavailable: Some(format!(
-                                    "{} has no credentials. Close this panel and run /login {}; the advisor then uses that login.",
-                                    provider.name, provider.id
-                                )),
+                                unavailable: Some(unavailable),
                             });
                         };
                         // Keep the model when only the credential changed.
@@ -1226,50 +1247,31 @@ impl Panel {
             choices.push(Choice {
                 label: capitalized(billing.kind.short()),
                 description: billing.label.clone(),
-                edits: vec![set("auth", mechanism.as_str()), set("account", "")],
-                current: pinned == Some(mechanism) && settings.account.is_empty(),
+                edits: vec![set("auth", mechanism.as_str())],
+                current: pinned == Some(mechanism),
                 unavailable: None,
             });
         }
-        // Several Grok CLI accounts: the advisor can be tied to one of them
-        // whichever the main session is using.
-        if provider == grok_cli::PROVIDER_ID
-            && overview.active == Some(AuthMechanism::OauthLogin)
-            && let Ok(accounts) = grok_accounts::Accounts::new(&self.catalog).list("")
-            && accounts.len() > 1
-        {
-            for account in accounts {
-                choices.push(Choice {
-                    label: format!("Account {}: {}", account.number, account.label),
-                    description: if account.authenticated {
-                        "Grok CLI subscription login, this account only".to_owned()
-                    } else {
-                        "login required · /grok-cli-accounts login".to_owned()
-                    },
-                    edits: vec![
-                        set("auth", AuthMechanism::OauthLogin.as_str()),
-                        set("account", account.id.as_str()),
-                    ],
-                    current: settings.account == account.id,
-                    unavailable: (!account.authenticated).then(|| {
-                        format!(
-                            "Account {} is not signed in. Close this panel and run /grok-cli-accounts login {}.",
-                            account.number, account.number
-                        )
-                    }),
-                });
-            }
-        }
         if choices.is_empty() {
+            let retired = self.catalog.retired_login(provider);
             choices.push(Choice {
                 label: "Not signed in".to_owned(),
-                description: format!("/login {provider}"),
+                description: match retired {
+                    Some(_) => "a sign-in GoshCoder no longer uses".to_owned(),
+                    None => format!("/login {provider}"),
+                },
                 edits: Vec::new(),
                 current: false,
-                unavailable: Some(format!(
-                    "{} has no credentials. Close this panel and run /login {provider}.",
-                    provider_name(&self.catalog, provider)
-                )),
+                unavailable: Some(match retired {
+                    Some(retired) => format!(
+                        "{} has no credentials GoshCoder can use. {retired}",
+                        provider_name(&self.catalog, provider)
+                    ),
+                    None => format!(
+                        "{} has no credentials. Close this panel and run /login {provider}.",
+                        provider_name(&self.catalog, provider)
+                    ),
+                }),
             });
         }
         choices
@@ -1677,8 +1679,8 @@ impl Panel {
         let row = self.row()?.clone();
         let keys: &[&str] = match row.key.as_str() {
             "" | "test" | "scope" | "reset" => return None,
-            // The advisor is one choice made of four values.
-            "provider" | "model" | "auth" => &["provider", "model", "auth", "account"],
+            // The advisor is one choice made of three values.
+            "provider" | "model" | "auth" => &["provider", "model", "auth"],
             _ => &[],
         };
         let edits = if keys.is_empty() {
@@ -2540,7 +2542,6 @@ enum Kind {
     Independence,
     Auth,
     Thinking,
-    Text,
     List,
     Fallback,
     /// Set through `/advisor model`, which also pins the sign-in.
@@ -2553,7 +2554,6 @@ fn setting_kinds() -> Vec<(String, Kind)> {
         ("provider".to_owned(), Kind::Target),
         ("model".to_owned(), Kind::Target),
         ("auth".to_owned(), Kind::Auth),
-        ("account".to_owned(), Kind::Text),
         ("thinking".to_owned(), Kind::Thinking),
         ("policy".to_owned(), Kind::Policy),
         ("independentReview".to_owned(), Kind::Independence),
@@ -2658,7 +2658,6 @@ fn parse_setting(catalog: &Catalog, key: &str, value: &str) -> Result<(String, V
             }
             json!(level)
         }
-        Kind::Text => json!(value),
         Kind::List => json!(split_list(value)),
         Kind::Fallback => {
             if matches!(value.to_ascii_lowercase().as_str(), "none" | "off" | "") {
@@ -3701,19 +3700,19 @@ mod tests {
         path
     }
 
-    /// A session on OpenAI with an API key, where Claude is signed in with a
-    /// subscription and an Anthropic API key is also in the environment: the
+    /// A session on OpenAI with an API key, where Grok is signed in with a
+    /// subscription and an xAI API key is also in the environment: the
     /// case in which choosing the wrong credential would cost money.
     fn fixture_with(name: &str, store: impl FnOnce(&PathBuf) -> Store) -> Fixture {
         let directory = temp_dir(name);
         let catalog = test_support::catalog(
-            test_support::store_with_login("anthropic"),
+            test_support::store_with_login("xai"),
             &[
                 ("OPENAI_API_KEY", PRIMARY_KEY),
-                ("ANTHROPIC_API_KEY", "sk-ant-metered-key-0123456789"),
+                ("XAI_API_KEY", "xai-metered-key-0123456789"),
             ],
         );
-        let model = test_support::first_model(&catalog, "anthropic");
+        let model = test_support::first_model(&catalog, "xai");
         let (responder, _) = test_support::responder(test_support::always(test_support::SOUND));
         let session = runtime::prepare_session_with_advisor(
             &catalog,
@@ -3848,16 +3847,13 @@ mod tests {
             view.input.as_ref().map(|(label, _)| label.as_str()),
             Some("Filter")
         );
-        let anthropic = view
+        let xai = view
             .rows
             .iter()
-            .find(|row| row.label.contains("Anthropic"))
-            .expect("anthropic listed");
-        assert!(
-            anthropic.value.contains("subscription login"),
-            "{anthropic:?}"
-        );
-        assert!(!anthropic.dim);
+            .find(|row| row.label.contains("xAI"))
+            .expect("xAI listed");
+        assert!(xai.value.contains("subscription login"), "{xai:?}");
+        assert!(!xai.dim);
         let unsigned = view
             .rows
             .iter()
@@ -3886,21 +3882,21 @@ mod tests {
         for _ in 0.."groq".len() {
             panel.handle_key(key(KeyCode::Backspace));
         }
-        type_text(&mut panel, "anthropic");
+        type_text(&mut panel, "xai");
         assert_eq!(panel.view().rows.len(), 1, "the filter narrows the list");
         // Choosing sets the provider, a model, and the sign-in together. The
         // advisor is still off, so nothing is sent anywhere yet and there is
         // nothing to warn about.
         assert_eq!(press(&fixture, &mut panel, KeyCode::Enter), None);
         let settings = advisor.overview().settings;
-        assert_eq!(settings.provider, "anthropic");
+        assert_eq!(settings.provider, "xai");
         assert!(!settings.model.is_empty());
         assert_eq!(
             settings.auth,
             Some(AuthMechanism::OauthLogin),
             "pinned to the subscription although an API key is in the environment"
         );
-        assert_eq!(value(&panel, "provider"), "Anthropic");
+        assert_eq!(value(&panel, "provider"), "xAI");
         assert_eq!(
             value(&panel, "auth"),
             "Existing subscription login (/login)"
@@ -3933,7 +3929,7 @@ mod tests {
         let privacy = press(&fixture, &mut panel, KeyCode::Char(' ')).expect("privacy notice");
         assert!(privacy.contains("different provider"), "{privacy}");
         assert!(
-            privacy.contains("Anthropic") && privacy.contains("OpenAI"),
+            privacy.contains("xAI") && privacy.contains("OpenAI"),
             "{privacy}"
         );
         assert!(privacy.contains("working-tree diff"), "{privacy}");
@@ -3968,7 +3964,7 @@ mod tests {
         let advisor = &fixture.session.advisor;
         report(command(
             &fixture.session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         let mut panel = Panel::open(advisor);
@@ -3989,7 +3985,7 @@ mod tests {
         );
         assert!(
             labels[1].contains("API key")
-                && labels[1].contains("ANTHROPIC_API_KEY")
+                && labels[1].contains("XAI_API_KEY")
                 && labels[1].contains("metered"),
             "{labels:?}"
         );
@@ -4002,7 +3998,7 @@ mod tests {
             advisor.overview().settings.auth,
             Some(AuthMechanism::Environment)
         );
-        assert!(value(&panel, "auth").contains("ANTHROPIC_API_KEY"));
+        assert!(value(&panel, "auth").contains("XAI_API_KEY"));
         let status = status_report(&advisor.overview());
         assert!(status.contains("Advisor: off"), "{status}");
 
@@ -4263,7 +4259,7 @@ mod tests {
 
         report(command(
             &fixture.session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         panel.refresh(advisor);
@@ -4346,7 +4342,7 @@ mod tests {
         let fixture = fixture("draw");
         report(command(
             &fixture.session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(&fixture.session, "on", true));
@@ -4354,7 +4350,7 @@ mod tests {
         for expected in [
             "ADVISOR SETTINGS · global defaults",
             "Primary  openai/",
-            "Advisor  anthropic/",
+            "Advisor  xai/",
             "Different providers",
             "ADVISOR",
             "▌ Advisor",
@@ -4416,7 +4412,7 @@ mod tests {
         );
         // Line mode has no panel: the same commands answer in text.
         assert!(report(command(session, "", false)).contains("Advisor: off"));
-        assert!(report(command(session, "model", false)).contains("anthropic/"));
+        assert!(report(command(session, "model", false)).contains("xai/"));
         assert!(report(command(session, "policy", false)).contains("on-demand"));
         let listed = report(command(session, "settings", false));
         for key in [
@@ -4435,11 +4431,11 @@ mod tests {
                 .iter()
                 .all(|model| model.value.starts_with("/advisor model "))
         );
-        let claude = models
+        let grok = models
             .iter()
-            .find(|model| model.label == format!("anthropic/{}", fixture.model))
+            .find(|model| model.label == format!("xai/{}", fixture.model))
             .expect("listed");
-        assert!(claude.description.contains("subscription"), "{claude:?}");
+        assert!(grok.description.contains("subscription"), "{grok:?}");
         let gpt = models
             .iter()
             .find(|model| model.label.starts_with("openai/"))
@@ -4454,7 +4450,7 @@ mod tests {
         // Choosing a model pins the sign-in.
         let chosen = report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         assert!(chosen.contains("pinned"), "{chosen}");
@@ -4471,10 +4467,10 @@ mod tests {
             refused.contains("groq/whatever") || refused.contains("/login"),
             "{refused}"
         );
-        assert_eq!(advisor.overview().settings.provider, "anthropic");
+        assert_eq!(advisor.overview().settings.provider, "xai");
 
         let on = report(command(session, "on", true));
-        assert!(on.contains("Advisor on: anthropic/"), "{on}");
+        assert!(on.contains("Advisor on: xai/"), "{on}");
         assert!(on.contains("existing subscription login"), "{on}");
         assert!(on.contains("Privacy:"), "{on}");
         assert!(advisor.overview().settings.enabled);
@@ -4522,7 +4518,7 @@ mod tests {
         for expected in [
             "Advisor: on · policy Strict",
             "Primary model   openai/",
-            "Advisor model   anthropic/",
+            "Advisor model   xai/",
             "existing subscription login (/login) · pinned",
             "0 consultations",
         ] {
@@ -4565,7 +4561,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4618,7 +4614,7 @@ mod tests {
             .map(|line| line.value)
             .collect::<Vec<_>>();
         assert_eq!(lines[0], "Advisor");
-        assert!(lines[1].starts_with("anthropic/"), "{lines:?}");
+        assert!(lines[1].starts_with("xai/"), "{lines:?}");
         assert_eq!(lines[2], "subscription · balanced");
         assert!(
             lines.iter().any(|line| line.starts_with("1 consult ·")),
@@ -4762,7 +4758,7 @@ mod tests {
         // Turning the advisor off is saved and tells the model to go on.
         report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4873,7 +4869,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4948,7 +4944,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -5026,14 +5022,14 @@ mod tests {
     fn standoff(name: &str) -> Fixture {
         let directory = temp_dir(name);
         let catalog = test_support::catalog(
-            test_support::store_with_login("anthropic"),
+            test_support::store_with_login("xai"),
             &[("OPENAI_API_KEY", PRIMARY_KEY)],
         );
-        let model = test_support::first_model(&catalog, "anthropic");
+        let model = test_support::first_model(&catalog, "xai");
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("anthropic")),
+            ("provider", json!("xai")),
             ("model", json!(model)),
             ("auth", json!("oauth-login")),
             ("independentReview", json!("off")),
@@ -5337,7 +5333,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model anthropic/{}", fixture.model),
+            &format!("model xai/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -5357,7 +5353,7 @@ mod tests {
                 .map(|line| line.value),
         );
         for text in shown {
-            for secret in [PRIMARY_KEY, "sk-ant-metered", "subscription-access-token"] {
+            for secret in [PRIMARY_KEY, "xai-metered", "subscription-access-token"] {
                 assert!(!text.contains(secret), "{secret} shown in:\n{text}");
             }
         }

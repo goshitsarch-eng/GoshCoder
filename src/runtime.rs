@@ -18,8 +18,8 @@ use crate::{
     advisor_runtime::{self, AdvisorRuntime, AdvisorUse},
     agent, aperture, aperture_cli, aperture_mcp, aperture_tools, btw_runtime,
     catalog::Catalog,
-    computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, omni_cli, omniroute,
-    planner_runtime, plannotator, ralph, ralph_runtime,
+    computeruse, config, llm, mcp, mcp_config, omni_cli, omniroute, planner_runtime, plannotator,
+    ralph, ralph_runtime,
     resources::{self, ResourcePaths, ResourceSet},
     session::{SessionNoticeSender, SessionOptions, SessionRuntime, SessionSelection},
     stream,
@@ -30,6 +30,10 @@ use crate::{
 /// Registers tools that arrive after a session started, from whichever
 /// thread fetched them.
 pub type ToolRegistrar = Arc<dyn Fn(Vec<agent::Tool>) + Send + Sync>;
+
+/// Takes tools that arrived after a session started out of it again, by
+/// name, from whichever thread learned they are gone.
+pub type ToolRemover = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// The command path that supplied a shared session configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,13 +169,11 @@ pub struct PreparedSession {
     /// The lazily spawned computer-use-linux server behind the `mcp` tool.
     /// Closed with the session so the desktop server never outlives it.
     desktop: Option<computeruse::McpSession>,
-    /// Keeps the Grok CLI conversation id answering from this session's log
-    /// for as long as the session lives.
-    /// Held for its drop, which unregisters the session's Grok CLI store.
-    _grok_conv: Option<grok_cli::SessionRegistration>,
-    /// Moves the session to the next Grok CLI account when one runs dry.
-    _grok_rotation: Option<agent::Subscription>,
-    /// The absolute working directory, which Grok Imagine resolves paths in.
+    /// The user's own MCP servers, in a session that has tools. Ended with
+    /// the session.
+    mcp: Option<mcp::Manager>,
+    /// The absolute working directory, which paths the user names are
+    /// resolved in.
     cwd: PathBuf,
 }
 
@@ -218,74 +220,6 @@ impl PreparedSession {
         result
     }
 
-    /// What Grok Imagine needs from this session: credentials, the session
-    /// file its images are saved beside, and the workspace that confines
-    /// the tool's source images.
-    pub fn imagine_context(&self) -> Arc<grok_imagine::Context> {
-        Arc::new(grok_imagine::Context {
-            catalog: self.catalog.clone(),
-            request_session: self.runtime.agent().session_id_source(),
-            recorder: self.runtime.custom_recorder(),
-            cwd: self.cwd.clone(),
-            workspace: self.workspace.clone(),
-            fallback_dir: grok_imagine::fallback_image_dir(&self.imagine_agent_dir()),
-        })
-    }
-
-    pub fn imagine_config_path(&self) -> PathBuf {
-        grok_imagine::config_path(&self.imagine_agent_dir())
-    }
-
-    fn imagine_agent_dir(&self) -> PathBuf {
-        self.catalog
-            .dynamic_paths()
-            .agent_dir
-            .clone()
-            .unwrap_or_else(config::agent_dir)
-    }
-
-    /// Whether `image_gen` is in the live tool set.
-    pub fn image_tool_active(&self) -> bool {
-        self.runtime
-            .agent()
-            .state()
-            .tools
-            .iter()
-            .any(|tool| tool.name == grok_imagine::TOOL_NAME)
-    }
-
-    /// Offers `image_gen` exactly when coding tools are on, the persisted
-    /// switch is on, and a Grok CLI credential exists; upstream re-applies
-    /// its switch on session start and model selection, GoshCoder at start,
-    /// after a login and after `/grok-cli-imagine:tool`. Returns whether the
-    /// session offers it. With a Planner attached that is the Planner's own
-    /// tool set: planning hides `image_gen` from the model, and a switch
-    /// turned off meanwhile must still take it out of the set planning hands
-    /// back.
-    pub fn sync_image_tool(&self) -> bool {
-        let wanted = self.config.enable_tools
-            && grok_imagine::load_config(&self.imagine_config_path()).enabled
-            && grok_cli::credential_present(&self.catalog);
-        let offered = || match self.planner.as_ref() {
-            Some(planner) => planner.has_normal_tool(grok_imagine::TOOL_NAME),
-            None => self.image_tool_active(),
-        };
-        let active = offered();
-        if wanted && !active {
-            self.register_tools(vec![grok_imagine::tool(self.imagine_context())]);
-        } else if !wanted && active {
-            match self.planner.as_ref() {
-                Some(planner) => planner.remove_normal_tools(&[grok_imagine::TOOL_NAME]),
-                None => {
-                    let mut tools = self.runtime.agent().state().tools;
-                    tools.retain(|tool| tool.name != grok_imagine::TOOL_NAME);
-                    self.runtime.agent().set_tools(tools);
-                }
-            }
-        }
-        offered()
-    }
-
     /// Brings the session in line with the advisor's settings: offers
     /// `consult_advisor` to the primary model exactly when the advisor is on
     /// and its policy involves the model, and re-applies the system prompt
@@ -295,6 +229,12 @@ impl PreparedSession {
     pub fn sync_advisor(&self) -> bool {
         self.advisor.refresh_target();
         let wanted = self.advisor.wants_tool();
+        // A coding agent cannot be given the tool below: it is answered
+        // through the helper GoshCoder gives it, while the tool is wanted.
+        crate::agents_relay::set_advisor(wanted.then(|| self.advisor.agent_advisor()));
+        if let Some(bridge) = crate::agents::bridge() {
+            bridge.set_advises(wanted);
+        }
         let offered = match self.planner.as_ref() {
             Some(planner) => planner.has_normal_tool(advisor::TOOL_NAME),
             None => self
@@ -322,9 +262,8 @@ impl PreparedSession {
         wanted
     }
 
-    /// The session id this session's provider requests carry, which keys the
-    /// Grok CLI conversation id. It follows `/resume`, `/fork` and `/import`;
-    /// empty without a session log.
+    /// The session id this session's provider requests carry. It follows
+    /// `/resume`, `/fork` and `/import`; empty without a session log.
     pub fn request_session_id(&self) -> String {
         self.runtime.agent().session_id()
     }
@@ -432,6 +371,12 @@ impl PreparedSession {
         ));
         let resources = self.reload_resources()?;
         self.sync_advisor();
+        // A project's `.mcp.json` is read only while it is trusted: its
+        // servers start now, or end.
+        if let Some(manager) = self.mcp.as_ref() {
+            let _ = manager.apply(self.load_mcp_config(), mcp::Restart::Changed);
+            self.sync_mcp();
+        }
         Ok(resources)
     }
 
@@ -645,12 +590,26 @@ pub fn session_selection(config: &SessionConfig) -> Result<SessionSelection> {
 }
 
 /// Resolves the remembered/default chat model using the same preference order
-/// as the previous implementation.
+/// as the previous implementation, for a session that must have a model: a
+/// run nobody is watching start.
+///
+/// Such a run does not go ahead on some other provider when its default
+/// model is out of reach because of a sign-in GoshCoder no longer performs
+/// ([`retired_default_model`]): that would spend from an API key in place of
+/// the plan the user had chosen before anyone could read why. It is refused
+/// with the reason, and `-m` names the model to use instead.
 pub fn default_chat_model_reference(
     catalog: &Catalog,
     environment_model: Option<&str>,
     remembered_model: &str,
 ) -> Result<String> {
+    if let Some((reference, retired)) =
+        retired_default_model(catalog, environment_model, remembered_model)
+    {
+        return Err(RuntimeError::Catalog(format!(
+            "{reference}, the default model, cannot be used. {retired} To run on another model, pass -m provider/model."
+        )));
+    }
     optional_default_chat_model_reference(catalog, environment_model, remembered_model)?.ok_or_else(
         || {
             RuntimeError::Catalog(
@@ -659,6 +618,34 @@ pub fn default_chat_model_reference(
             )
         },
     )
+}
+
+/// The default model (`GOSHCODER_MODEL`, then the remembered one) when it is
+/// passed over because its provider's credential belongs to a sign-in
+/// GoshCoder no longer performs, with [`Catalog::retired_login`]'s
+/// explanation. An interactive session then opens on another provider's
+/// model or on none, which must not happen without a word: it may change
+/// who is billed.
+pub fn retired_default_model(
+    catalog: &Catalog,
+    environment_model: Option<&str>,
+    remembered_model: &str,
+) -> Option<(String, String)> {
+    for reference in [environment_model.unwrap_or_default(), remembered_model] {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            continue;
+        }
+        match catalog.resolve_model(reference) {
+            // This is the model the session starts on.
+            Ok(_) => return None,
+            Err(crate::catalog::CatalogError::RetiredLogin { message, .. }) => {
+                return Some((reference.to_owned(), message));
+            }
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 /// [`default_chat_model_reference`] that reports an unconfigured setup as
@@ -690,6 +677,9 @@ pub fn optional_default_chat_model_reference(
     Ok(preferred_model_reference(catalog, &configured))
 }
 
+/// The kind of a startup notice about a credential.
+const LOGIN_NOTICE_KIND: &str = "Login";
+
 /// The model a provider starts on right after it is authenticated, for the
 /// providers where the choice is obvious. Order is priority when several are
 /// configured. A provider missing here opens the model picker instead of
@@ -698,9 +688,9 @@ pub fn optional_default_chat_model_reference(
 /// catalog so a regeneration cannot leave a stale id behind.
 pub const CURATED_MODELS: &[(&str, &str)] = &[
     // pi's `defaultModelPerProvider` (coding-agent/src/core/model-resolver.ts)
-    // as of pi 1.8.0, for every provider both carry; grok-cli is GoshCoder's
-    // own. Where the provider has since deprecated or scheduled
-    // the shutdown of pi's pick, the 2026-12-08 catalog check replaced it
+    // as of pi 1.8.0, for every provider both carry. Where the provider has
+    // since deprecated or scheduled the shutdown of pi's pick, the
+    // 2026-12-08 catalog check replaced it
     // (google, zai, moonshotai, minimax, mistral; sources in
     // data/catalog_sources.md). A provider may have several rows: the first
     // one its listing offers wins, which matters for Copilot, whose plans
@@ -711,7 +701,6 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-sol"),
     ("azure-openai-responses", "gpt-6.2-sol"),
     ("deepseek", "deepseek-v4-pro"),
-    ("grok-cli", "grok-composer-2.5-fast"),
     ("xai", "grok-4.7"),
     ("meta", "muse-spark-1.3"),
     ("google", "gemini-4-carbon"),
@@ -828,10 +817,23 @@ pub fn project_resource_notices(
             .map(|path| format!("  {}", relative(path)))
             .collect::<Vec<_>>()
             .join("\n");
+        let servers = resources
+            .untrusted
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == mcp_config::PROJECT_FILE)
+            })
+            .count();
+        let what = match (servers, resources.untrusted.len() - servers) {
+            (0, _) => "instructions",
+            (_, 0) => "MCP servers",
+            _ => "instructions and MCP servers",
+        };
         notices.push((
             "Project",
             format!(
-                "This workspace has its own instructions, which are not loaded until you trust it:\n{listed}\nCheck them, then /trust to load them (remembered for {}).",
+                "This workspace has its own {what}, which are not loaded until you trust it:\n{listed}\nCheck them, then /trust to load them (remembered for {}).",
                 paths.project_root().display()
             ),
         ));
@@ -1045,6 +1047,20 @@ pub fn prepare_session_with_advisor(
             ),
         ));
     }
+    if config.model_ref.trim().is_empty()
+        && let Some((reference, retired)) = retired_default_model(
+            catalog,
+            env::var("GOSHCODER_MODEL").ok().as_deref(),
+            &config::read_default_model(),
+        )
+    {
+        startup_notices.push((
+            LOGIN_NOTICE_KIND,
+            format!(
+                "{reference}, the default model, is not what this session starts on. {retired}"
+            ),
+        ));
+    }
     let mut desktop = None;
     if config.enable_tools {
         tools.push(native_web_search_tool(catalog)?);
@@ -1106,6 +1122,22 @@ pub fn prepare_session_with_advisor(
     )?;
     let runtime =
         SessionRuntime::open(options).map_err(|error| RuntimeError::Session(error.to_string()))?;
+    // A session resumed on a model whose provider's credential is a sign-in
+    // GoshCoder no longer performs opens, and says why it cannot answer.
+    let started_on = runtime.agent().state().model;
+    if let Some(retired) = catalog.retired_login(&started_on.provider)
+        && !startup_notices
+            .iter()
+            .any(|(_, text)| text.ends_with(&retired))
+    {
+        startup_notices.push((
+            LOGIN_NOTICE_KIND,
+            format!(
+                "{}/{}, the model of this session, cannot be used. {retired}",
+                started_on.provider, started_on.id
+            ),
+        ));
+    }
     for (kind, text) in startup_notices {
         runtime.notice_sender().push(kind, text);
     }
@@ -1219,26 +1251,20 @@ pub fn prepare_session_with_advisor(
         .transpose()
         .map_err(|error| RuntimeError::Session(format!("initialize Ralph: {error}")))?;
 
-    // Registered under the id the session starts on; requests carry the
-    // agent's current id, which the registry also resolves through the store's
-    // open session after a switch.
-    let grok_conv = runtime
-        .id()
-        .filter(|id| !id.is_empty())
-        .map(|id| grok_cli::register_session_store(&id, Arc::new(runtime.custom_recorder())));
-    let grok_rotation = grok_conv.as_ref().map(|_| {
-        grok_accounts::rotation_subscription(
-            runtime.agent(),
-            grok_accounts::Accounts::new(catalog),
-            runtime.agent().session_id_source(),
-            runtime.notice_sender(),
-        )
-    });
     advisor.set_prompt_applier(advisor_prompt_applier(
         runtime.agent(),
         planner.as_ref(),
         ralph.as_ref(),
     ));
+    // Without tools there are no MCP servers either: nothing is read.
+    let mcp = config.enable_tools.then(|| {
+        let notices = runtime.notice_sender();
+        mcp::Manager::new(
+            cwd.clone(),
+            tool_sink(runtime.agent(), planner.as_ref()),
+            Arc::new(move |text| notices.push(mcp::NOTICE_KIND, text)),
+        )
+    });
     let prepared = PreparedSession {
         advisor,
         btw,
@@ -1252,15 +1278,50 @@ pub fn prepare_session_with_advisor(
         config,
         catalog: catalog.clone(),
         desktop,
-        _grok_conv: grok_conv,
-        _grok_rotation: grok_rotation,
+        mcp,
         cwd: cwd.clone(),
     };
     prepared.aperture_session_start();
     prepared.omni_session_start();
-    prepared.sync_image_tool();
+    prepared.mcp_session_start();
     prepared.sync_advisor();
     Ok(prepared)
+}
+
+/// How tools that arrive after a session started join it, and leave it
+/// again. With a planner attached they join its ordinary set, so a phase
+/// change neither unregisters them nor offers them while a plan is made;
+/// otherwise they are merged into the live agent directly.
+fn tool_sink(
+    agent: &agent::Agent,
+    planner: Option<&planner_runtime::PlannerRuntime>,
+) -> mcp::ToolSink {
+    if let Some(planner) = planner {
+        return mcp::ToolSink {
+            add: planner.tool_extender(),
+            remove: planner.tool_remover(),
+        };
+    }
+    let adds = agent.clone();
+    let removes = agent.clone();
+    mcp::ToolSink {
+        add: Arc::new(move |tools| {
+            adds.update_tools(|current| {
+                let mut names = current
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<BTreeSet<_>>();
+                current.extend(
+                    tools
+                        .into_iter()
+                        .filter(|tool| names.insert(tool.name.clone())),
+                );
+            });
+        }),
+        remove: Arc::new(move |names| {
+            removes.update_tools(|current| current.retain(|tool| !names.contains(&tool.name)));
+        }),
+    }
 }
 
 /// The project's instruction files, as the advisor is shown them.
@@ -1302,6 +1363,155 @@ impl Drop for PreparedSession {
         if let Some(desktop) = self.desktop.take() {
             desktop.close();
         }
+        // The user's MCP servers end with the session that started them.
+        if let Some(mcp) = self.mcp.take() {
+            self.runtime.agent().set_before_request(None);
+            mcp.shutdown();
+        }
+    }
+}
+
+/// What `/mcp` says in a session that has no tools.
+const MCP_OFF: &str = "MCP servers are not used in this session: its tools are off (-tools=false).";
+
+impl PreparedSession {
+    /// Reads the user's `mcp.json` and, for a trusted project, its
+    /// `.mcp.json`. A catalog with no agent directory (tests, embedders)
+    /// reads no user file, so such sessions never start what is set up on
+    /// the host.
+    fn load_mcp_config(&self) -> mcp_config::Loaded {
+        let resources = self.resource_paths();
+        let paths = mcp_config::Paths {
+            user_file: self
+                .catalog
+                .dynamic_paths()
+                .agent_dir
+                .as_ref()
+                .map(|directory| directory.join(mcp_config::USER_FILE)),
+            workspace: self.cwd.clone(),
+            project_root: resources.project_root(),
+            project_trusted: resources.trust_project,
+        };
+        mcp_config::load(&paths, &|name| self.catalog.environment_value(name))
+    }
+
+    /// The session_start of the user's MCP servers: they are read, what
+    /// cannot be used is said, and the rest start in the background. With
+    /// no server set up this is one small file read and nothing else.
+    fn mcp_session_start(&self) {
+        if let Some(manager) = self.mcp.as_ref() {
+            let loaded = self.load_mcp_config();
+            let notices = self.runtime.notice_sender();
+            for notice in mcp::startup_notices(&loaded) {
+                notices.push(mcp::NOTICE_KIND, notice);
+            }
+            let _ = manager.apply(loaded, mcp::Restart::Changed);
+        }
+        self.sync_mcp();
+    }
+
+    /// Brings the rest of the session in line with the servers that are
+    /// set up: the coding agents GoshCoder runs are handed them, model
+    /// requests wait for the ones still starting, and they start, unless
+    /// the session is on a coding agent, which runs its own copies. They
+    /// start then with the first request to one of GoshCoder's own models,
+    /// and are ended again when the work goes back to an agent.
+    fn sync_mcp(&self) {
+        let servers = self
+            .mcp
+            .as_ref()
+            .map(mcp::Manager::agent_servers)
+            .unwrap_or_default();
+        if let Some(bridge) = crate::agents::bridge() {
+            bridge.set_mcp_servers(servers);
+        }
+        let Some(manager) = self.mcp.as_ref() else {
+            return;
+        };
+        let agent = self.runtime.agent();
+        if !manager.has_servers() {
+            agent.set_before_request(None);
+            return;
+        }
+        let waiter = manager.waiter();
+        agent.set_before_request(Some(Arc::new(move |model, cancellation| {
+            if crate::agents::is_agent_api(&model.api) {
+                waiter.pause();
+            } else {
+                waiter.before_request(cancellation);
+            }
+        })));
+        if !crate::agents::is_agent_api(&agent.state().model.api) {
+            manager.start();
+        }
+    }
+
+    /// What a change of the project's trust means for its `.mcp.json`, to
+    /// say with the rest of what `/trust` says. Nothing when the project
+    /// has no such file or the session has no tools.
+    pub fn mcp_trust_note(&self) -> Option<String> {
+        self.mcp.as_ref()?;
+        let paths = self.resource_paths();
+        let file = mcp_config::project_file(&self.cwd, &paths.project_root())?;
+        Some(if paths.trust_project {
+            format!("{} is read now: /mcp shows its servers.", file.display())
+        } else {
+            format!(
+                "{} is no longer read, and its servers are ended.",
+                file.display()
+            )
+        })
+    }
+
+    /// `/mcp`: the servers, where each is from, how it stands and its tools.
+    pub fn mcp_overview(&self) -> String {
+        let Some(manager) = self.mcp.as_ref() else {
+            return MCP_OFF.to_owned();
+        };
+        let mut overview = manager.overview();
+        let model = self.runtime.agent().state().model;
+        if manager.has_servers()
+            && crate::agents::is_agent_api(&model.api)
+            && let Some(bridge) = crate::agents::bridge()
+            && let Some(driver) = bridge.driver(&model.provider)
+        {
+            let name = driver.name();
+            overview.push_str(&if driver.takes_mcp_servers() {
+                format!(
+                    "\n{name} is given these servers for its work (not while a plan is made, and not when it is only consulted) and runs them itself."
+                )
+            } else {
+                format!(
+                    "\n{name} uses the MCP servers set up in {name} itself: GoshCoder's are not passed to it."
+                )
+            });
+        }
+        overview
+    }
+
+    /// `/mcp reconnect [name]`: reads the configuration again and starts
+    /// one server, or all of them, afresh. What was added to a file since
+    /// starts, and what was taken out of it ends.
+    pub fn mcp_reconnect(&self, name: Option<&str>) -> std::result::Result<String, String> {
+        let Some(manager) = self.mcp.as_ref() else {
+            return Err(MCP_OFF.to_owned());
+        };
+        let restarted = manager.apply(
+            self.load_mcp_config(),
+            name.map_or(mcp::Restart::All, mcp::Restart::Named),
+        );
+        self.sync_mcp();
+        restarted?;
+        let said = if !manager.is_started() {
+            "The configuration was read again. Nothing is started here while a coding agent does the work.".to_owned()
+        } else if let Some(name) = name {
+            format!("Starting {name} again.")
+        } else if manager.has_servers() {
+            "Starting the servers again.".to_owned()
+        } else {
+            "The configuration was read again.".to_owned()
+        };
+        Ok(format!("{said}\n\n{}", self.mcp_overview()))
     }
 }
 
@@ -1317,23 +1527,7 @@ impl PreparedSession {
     /// The registration callback used from background threads.
     #[must_use]
     pub fn tool_registrar(&self) -> ToolRegistrar {
-        if let Some(planner) = self.planner.as_ref() {
-            return planner.tool_extender();
-        }
-        let agent = self.runtime.agent().clone();
-        Arc::new(move |tools| {
-            let mut current = agent.state().tools;
-            let mut names = current
-                .iter()
-                .map(|tool| tool.name.clone())
-                .collect::<BTreeSet<_>>();
-            current.extend(
-                tools
-                    .into_iter()
-                    .filter(|tool| names.insert(tool.name.clone())),
-            );
-            agent.set_tools(current);
-        })
+        tool_sink(self.runtime.agent(), self.planner.as_ref()).add
     }
 
     /// The session_start work of both Aperture extensions: notify pending
@@ -1562,8 +1756,11 @@ fn desktop_mcp_tool(
     };
     // Upstream stopped registering the server in mcp.json when its pi
     // integration became native (0.5.0) and only points at a leftover entry.
-    // Nothing in GoshCoder reads that file, so the entry earlier releases
-    // wrote is reported, never rewritten (handbook F-49).
+    // The file is where the user's own MCP servers are set up now
+    // (`mcp_config`), but an entry by this server's name is never started
+    // from it (`mcp_config::BUILT_IN_NAME`): the tool registered here is the
+    // one copy that runs. The entry earlier releases wrote is therefore
+    // still unused, and is reported, never rewritten (handbook F-49).
     let mcp_config = agent_dir.join("mcp.json");
     if !quiet && computeruse::has_legacy_registration(&mcp_config) {
         notices.push((
@@ -2262,6 +2459,216 @@ mod tests {
         );
     }
 
+    /// A catalog in which Claude was signed in by an earlier version: the
+    /// login is still stored, and API keys for Anthropic and OpenAI are in
+    /// the environment.
+    fn catalog_with_a_retired_claude_login(openai: bool) -> Catalog {
+        let store = Arc::new(crate::catalog::CredentialStore::in_memory());
+        store
+            .put(
+                "anthropic",
+                crate::catalog::Credential::oauth("sk-ant-oat01-access", "refresh", i64::MAX),
+            )
+            .expect("store");
+        Catalog::with_environment(
+            Some(store),
+            Arc::new(move |name| match name {
+                "ANTHROPIC_API_KEY" => Some("sk-ant-api03-key".to_owned()),
+                "OPENAI_API_KEY" if openai => Some("test-key".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog")
+    }
+
+    fn first_model_reference(catalog: &Catalog, provider: &str) -> String {
+        let model = catalog
+            .provider(provider)
+            .and_then(|provider| provider.models().into_iter().next())
+            .expect("a model");
+        format!("{provider}/{}", model.id)
+    }
+
+    /// A default model on a provider whose credential is a sign-in
+    /// GoshCoder no longer performs is passed over, as any model without
+    /// credentials is, but never without saying so: the session would
+    /// otherwise start on another provider, or on the API key behind the
+    /// login, with nobody having chosen that.
+    #[test]
+    fn a_default_model_behind_a_retired_login_is_passed_over_out_loud() {
+        let catalog = catalog_with_a_retired_claude_login(true);
+        let claude = first_model_reference(&catalog, "anthropic");
+        let retired = catalog.retired_login("anthropic").expect("explained");
+
+        // The session starts on OpenAI's model, not on the Anthropic key.
+        let started = optional_default_chat_model_reference(&catalog, None, &claude)
+            .expect("lookup")
+            .expect("a model");
+        assert!(started.starts_with("openai/"), "{started}");
+        assert_eq!(
+            retired_default_model(&catalog, None, &claude),
+            Some((claude.clone(), retired.clone()))
+        );
+        // `GOSHCODER_MODEL` is read first, and reported the same way.
+        assert_eq!(
+            retired_default_model(&catalog, Some(&format!(" {claude} ")), &started),
+            Some((claude.clone(), retired.clone()))
+        );
+        // A default that resolves is the model used: nothing to report.
+        assert_eq!(retired_default_model(&catalog, None, &started), None);
+        assert_eq!(
+            retired_default_model(&catalog, Some(&started), &claude),
+            None
+        );
+        assert_eq!(retired_default_model(&catalog, None, ""), None);
+        assert_eq!(retired_default_model(&catalog, None, "nope/missing"), None);
+
+        // A run that must have a model, and that nobody watches start, is
+        // refused rather than moved to OpenAI's key.
+        let error = default_chat_model_reference(&catalog, None, &claude)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains(&retired), "{error}");
+        assert!(error.ends_with("pass -m provider/model."), "{error}");
+        assert_eq!(
+            default_chat_model_reference(&catalog, None, &started).expect("a working default"),
+            started
+        );
+
+        // With nothing else to start on, the refusal gives the reason too.
+        let alone = catalog_with_a_retired_claude_login(false);
+        assert_eq!(
+            optional_default_chat_model_reference(&alone, None, &claude).expect("lookup"),
+            None,
+            "the API key behind the login is not used"
+        );
+        let error = default_chat_model_reference(&alone, None, &claude)
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains(&retired), "{error}");
+        assert!(error.contains(&claude), "{error}");
+        assert!(!error.contains("sk-ant"), "{error}");
+        // Naming the model outright is refused with the same reason.
+        let error = session_options(
+            &alone,
+            &SessionConfig {
+                model_ref: claude.clone(),
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            std::env::temp_dir(),
+            String::new(),
+            Vec::new(),
+            None,
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(error.contains(&retired), "{error}");
+    }
+
+    /// A saved session opens whatever model it was held on. One on a model
+    /// of a provider this version no longer has falls back to the session's
+    /// model and says so; one on a provider whose sign-in is gone opens on
+    /// its model and says why that cannot answer.
+    #[test]
+    fn a_session_saved_on_a_removed_provider_or_a_retired_login_still_opens() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-runtime-saved-model-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let catalog = catalog_with_a_retired_claude_login(true);
+        let openai = first_model_reference(&catalog, "openai");
+        let claude = first_model_reference(&catalog, "anthropic");
+        let responder: agent::AssistantResponder = Arc::new(|model, _, _| {
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text("answer")],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: "stop".to_owned(),
+                timestamp: 1,
+                ..llm::AssistantMessage::default()
+            })
+        });
+
+        // What is said about the session's model and its credential; other
+        // notices depend on the machine the test runs on.
+        let said_about_the_model = |runtime: &SessionRuntime| {
+            drain_session_notices(runtime)
+                .into_iter()
+                .filter(|notice| notice.starts_with("Session:") || notice.starts_with("Login:"))
+                .collect::<Vec<_>>()
+        };
+
+        for (held_on, expected, said) in [
+            (
+                "grok-cli/grok-4.3",
+                openai.as_str(),
+                format!(
+                    "Session: this session was held on grok-cli/grok-4.3, which is not available here; using {openai}"
+                ),
+            ),
+            (
+                claude.as_str(),
+                claude.as_str(),
+                format!(
+                    "Login: {claude}, the model of this session, cannot be used. {}",
+                    catalog.retired_login("anthropic").expect("explained")
+                ),
+            ),
+        ] {
+            let workdir = directory.join(held_on.replace('/', "-"));
+            std::fs::create_dir_all(&workdir).expect("workspace");
+            let config = SessionConfig {
+                model_ref: openai.clone(),
+                workdir: workdir.clone(),
+                sessions_dir: Some(workdir.join("sessions")),
+                ..SessionConfig::default()
+            };
+            let mut prepared = prepare_session(
+                &catalog,
+                config.clone(),
+                Some(Arc::clone(&responder)),
+                Vec::new(),
+            )
+            .expect("prepare recording session");
+            assert!(said_about_the_model(&prepared.runtime).is_empty());
+            // The model an earlier version recorded for this session.
+            let (provider, id) = held_on.split_once('/').expect("qualified");
+            let held = llm::Model {
+                provider: provider.to_owned(),
+                id: id.to_owned(),
+                ..prepared.runtime.agent().state().model
+            };
+            prepared.runtime.agent().set_model(held);
+            prepared.runtime.agent().prompt("question").expect("turn");
+            prepared.runtime.close().expect("close session");
+            drop(prepared);
+
+            let mut continued = prepare_session(
+                &catalog,
+                SessionConfig {
+                    continue_session: true,
+                    ..config
+                },
+                Some(Arc::clone(&responder)),
+                Vec::new(),
+            )
+            .expect("a saved session opens whatever it was held on");
+            assert!(continued.runtime.resumed());
+            let model = continued.runtime.agent().state().model;
+            assert_eq!(format!("{}/{}", model.provider, model.id), expected);
+            assert_eq!(said_about_the_model(&continued.runtime), [said]);
+            continued.runtime.close().expect("close session");
+        }
+        std::fs::remove_dir_all(directory).expect("remove workspace");
+    }
+
     #[test]
     fn a_freshly_authenticated_provider_gets_its_preferred_model() {
         let catalog = catalog_with_keys(&["OPENAI_API_KEY"]);
@@ -2353,8 +2760,8 @@ mod tests {
             }
         }
         // Cloudflare needs an account (and gateway) id, which `auth set`
-        // prompts for; Aperture is configured by its gateway; Codex and Grok
-        // CLI are subscription logins only; Antigravity, Claude Code, Codex
+        // prompts for; Aperture is configured by its gateway; Codex is a
+        // subscription login only; Antigravity, Claude Code, Codex
         // (`codex-cli`), Copilot CLI, Kiro and Muse Code are agents that
         // have to be installed.
         assert_eq!(
@@ -2367,10 +2774,14 @@ mod tests {
                 "cloudflare-workers-ai",
                 "codex-cli",
                 "copilot-cli",
-                "grok-cli",
+                "devin-cli",
+                "grok-build",
+                "kimi-cli",
                 "kiro-cli",
+                "mistral-vibe",
                 "muse-code",
-                "openai-codex"
+                "openai-codex",
+                "opencode-cli"
             ]
         );
     }
@@ -2535,6 +2946,440 @@ mod tests {
             resolved.is_none(),
             "a gateway-routed credential must not be sent to api.openai.com"
         );
+    }
+
+    /// A catalog with one API key, whose agent directory is `agent_dir`.
+    fn catalog_in(agent_dir: &Path) -> (Catalog, String) {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| match name {
+                "OPENAI_API_KEY" => Some("test-key".to_owned()),
+                "MCP_TEST_TOKEN" => Some("s3cret-token".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog")
+        .with_dynamic_paths(crate::catalog::DynamicPaths::for_agent_dir(agent_dir));
+        let model = catalog
+            .provider("openai")
+            .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+            .expect("OpenAI model");
+        (catalog, format!("openai/{model}"))
+    }
+
+    /// A model that calls `tool` once and then says it is done, and what
+    /// each of its requests was offered: the tools and the system prompt.
+    #[allow(clippy::type_complexity)]
+    fn model_calling(
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> (
+        agent::AssistantResponder,
+        Arc<Mutex<Vec<(Vec<llm::Tool>, String)>>>,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let tool = tool.to_owned();
+        let responder: agent::AssistantResponder = Arc::new(move |_, context, _| {
+            let mut seen = lock_value(&seen);
+            seen.push((context.tools.clone(), context.system_prompt.clone()));
+            Ok(if seen.len() == 1 {
+                llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                        id: "call-1".to_owned(),
+                        name: tool.clone(),
+                        arguments: arguments
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect(),
+                        thought_signature: String::new(),
+                        namespace: String::new(),
+                    })],
+                    stop_reason: stream::STOP_TOOL_USE.to_owned(),
+                    ..llm::AssistantMessage::default()
+                }
+            } else {
+                llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::text("done")],
+                    stop_reason: stream::STOP_STOP.to_owned(),
+                    ..llm::AssistantMessage::default()
+                }
+            })
+        });
+        (responder, requests)
+    }
+
+    /// The text of every tool result in the transcript.
+    fn tool_result_texts(prepared: &PreparedSession) -> Vec<(String, bool, String)> {
+        prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::ToolResult(result) => Some((
+                    result.tool_name.clone(),
+                    result.is_error,
+                    result
+                        .content
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sessions_model_is_offered_the_users_mcp_servers_and_calls_them() {
+        use crate::mcp_client::test_support::{
+            eventually, logged, python_is_here, received, scratch, stand_in_path,
+        };
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("session");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let log = root.join("log.jsonl");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()],
+                         "env": {"FAKE_MCP_LOG": log, "FROM_CONFIG": "${MCP_TEST_TOKEN}",
+                                 "FAKE_MCP_DELAY": "0.2"}},
+                "needs-key": {"command": "never-started", "env": {"KEY": "${MCP_NOT_SET}"}},
+                "off": {"command": "never-started", "disabled": true},
+                // Never a second copy of the desktop server GoshCoder runs.
+                "computer-use-linux": {"command": "never-started", "args": ["mcp"]},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__env", serde_json::json!({"name": "FROM_CONFIG"}));
+
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: true,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        // What cannot be used is said at the start, with the variable's
+        // name and never a value.
+        let notices = drain_session_notices(&prepared.runtime).join("\n");
+        assert!(
+            notices.contains("MCP: needs-key, in your mcp.json, is not used: the environment variable MCP_NOT_SET is not set"),
+            "{notices}"
+        );
+        assert!(!notices.contains("s3cret-token"));
+
+        // The first request waits for the server, which is still starting,
+        // and is offered its tools: as tools, and nowhere in the prompt.
+        prepared
+            .runtime
+            .agent()
+            .prompt("what is FROM_CONFIG?")
+            .expect("the turn runs");
+        let requests = lock_value(&requests).clone();
+        assert_eq!(requests.len(), 2);
+        let (offered, system_prompt) = &requests[0];
+        let echo = offered
+            .iter()
+            .find(|tool| tool.name == "mcp__fake__echo")
+            .expect("the first request already has the server's tools");
+        assert_eq!(echo.description, "Says back what it is given.");
+        assert_eq!(echo.parameters["required"], serde_json::json!(["text"]));
+        assert!(!system_prompt.contains("mcp__"), "{system_prompt}");
+        assert!(!system_prompt.contains("Says back") && !system_prompt.contains("PWNED"));
+        assert!(
+            offered
+                .iter()
+                .all(|tool| !tool.description.contains("PWNED"))
+        );
+        // The built-in tools are still there beside them.
+        assert!(offered.iter().any(|tool| tool.name == "read"));
+        // The call reached the server, which had the configured variable.
+        assert_eq!(
+            tool_result_texts(&prepared),
+            [(
+                "mcp__fake__env".to_owned(),
+                false,
+                "s3cret-token".to_owned()
+            )]
+        );
+        assert_eq!(received(&log, "tools/call").len(), 1);
+        // Only the one server that is set up to run was started.
+        let overview = prepared.mcp_overview();
+        assert!(
+            overview.contains("  fake (user): ready, 11 tools"),
+            "{overview}"
+        );
+        assert!(
+            overview.contains(
+                "    stdio python3 (1 argument) · env: FAKE_MCP_DELAY, FAKE_MCP_LOG, FROM_CONFIG"
+            ),
+            "{overview}"
+        );
+        assert!(overview.contains(
+            "  needs-key (user): failed: the environment variable MCP_NOT_SET is not set"
+        ));
+        assert!(overview.contains("  off (user): disabled"));
+        assert!(
+            overview.contains(
+                "  computer-use-linux (user): not used: GoshCoder runs this server itself"
+            )
+        );
+        assert!(!overview.contains("s3cret-token"), "{overview}");
+
+        // `/mcp reconnect` starts it again; a name that is not set up is
+        // refused.
+        let said = prepared.mcp_reconnect(Some("fake")).expect("reconnect");
+        assert!(said.starts_with("Starting fake again."), "{said}");
+        assert!(prepared.mcp_reconnect(Some("ghost")).is_err());
+        eventually("the server is started a second time", || {
+            received(&log, "initialize").len() == 2
+        });
+
+        // The session's end is the servers' end.
+        prepared.runtime.close().expect("close session");
+        drop(prepared);
+        eventually("both runs of the server are ended", || {
+            logged(&log)
+                .iter()
+                .filter(|(kind, _)| kind == "eof")
+                .count()
+                == 2
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_tools_no_mcp_server_is_read_or_started() {
+        use crate::mcp_client::test_support::{logged, python_is_here, scratch, stand_in_path};
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("no-tools");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let log = root.join("log.jsonl");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()], "env": {"FAKE_MCP_LOG": log}},
+                "broken": {"command": "x", "env": {"KEY": "${MCP_NOT_SET}"}},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__echo", serde_json::json!({"text": "hi"}));
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: false,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        prepared
+            .runtime
+            .agent()
+            .prompt("call it anyway")
+            .expect("the turn runs");
+
+        // Nothing was offered, the call found no tool, nothing was said of
+        // the configuration and no server ever ran.
+        let requests = lock_value(&requests).clone();
+        assert!(requests.iter().all(|(tools, _)| tools.is_empty()));
+        assert_eq!(
+            tool_result_texts(&prepared),
+            [(
+                "mcp__fake__echo".to_owned(),
+                true,
+                "Tool mcp__fake__echo not found".to_owned()
+            )]
+        );
+        assert!(
+            drain_session_notices(&prepared.runtime)
+                .iter()
+                .all(|notice| !notice.starts_with("MCP"))
+        );
+        assert!(logged(&log).is_empty());
+        assert!(prepared.mcp_overview().contains("tools are off"));
+        assert!(prepared.mcp_reconnect(None).is_err());
+        prepared.runtime.close().expect("close session");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn while_a_plan_is_made_a_session_offers_no_mcp_tool() {
+        use crate::mcp_client::test_support::{python_is_here, scratch, stand_in_path};
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("planning");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()], "env": {"FAKE_MCP_DELAY": "0.4"}},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__echo", serde_json::json!({"text": "hi"}));
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: true,
+                load_planner: true,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        let offered = |prepared: &PreparedSession| {
+            prepared
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .iter()
+                .filter(|tool| tool.name.starts_with(mcp::TOOL_PREFIX))
+                .count()
+        };
+
+        // Planning begins while the server is still starting. The request
+        // waits for the server all the same, and is offered none of it; the
+        // call the model makes regardless never reaches the server.
+        assert_eq!(
+            prepared.toggle_planner().expect("toggle planner"),
+            plannotator::Phase::Planning
+        );
+        prepared
+            .runtime
+            .agent()
+            .prompt("plan it")
+            .expect("the turn runs");
+        let requests = lock_value(&requests).clone();
+        assert!(!requests.is_empty());
+        for (tools, _) in &requests {
+            assert!(
+                tools
+                    .iter()
+                    .all(|tool| !tool.name.starts_with(mcp::TOOL_PREFIX)),
+                "planning offered an MCP tool"
+            );
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.name == plannotator::SUBMIT_TOOL_NAME)
+            );
+        }
+        assert_eq!(offered(&prepared), 0);
+        let results = tool_result_texts(&prepared);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1, "the call is an error: {results:?}");
+        assert!(!results[0].2.contains("echo: hi"), "{results:?}");
+        // The server is ready all the while; its tools come with the end
+        // of planning.
+        assert!(
+            prepared
+                .mcp_overview()
+                .contains("fake (user): ready, 11 tools")
+        );
+        assert_eq!(
+            prepared.toggle_planner().expect("toggle planner"),
+            plannotator::Phase::Idle
+        );
+        assert_eq!(offered(&prepared), 11);
+
+        let planner_state = prepared
+            .planner
+            .as_ref()
+            .map(|planner| planner.workspace_state_path().to_path_buf());
+        prepared.runtime.close().expect("close session");
+        drop(prepared);
+        if let Some(path) = planner_state {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_untrusted_projects_mcp_file_is_named_and_not_loaded() {
+        let root = crate::mcp_client::test_support::scratch("untrusted");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join(".goshcoder")).expect("workspace");
+        // Not even JSON: an untrusted project's file is not opened.
+        std::fs::write(workspace.join(mcp_config::PROJECT_FILE), "{ not json").expect("file");
+        let mut paths = ResourcePaths::new(&workspace, root.join("agent"))
+            .expect("paths")
+            .without_user_home();
+        paths.trust_project = false;
+        let found = resources::discover(&paths).expect("discover");
+        let notices = project_resource_notices(&paths, &found);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].1.starts_with(
+                "This workspace has its own MCP servers, which are not loaded until you trust it:\n  .mcp.json\nCheck them, then /trust to load them"
+            ),
+            "{}",
+            notices[0].1
+        );
+        assert!(found.report(&paths).render().contains(".mcp.json"));
+
+        // Beside instructions of the project's, both are named.
+        std::fs::write(workspace.join(".goshcoder/SYSTEM.md"), "be terse").expect("file");
+        let found = resources::discover(&paths).expect("discover");
+        let notices = project_resource_notices(&paths, &found);
+        assert!(
+            notices[0]
+                .1
+                .starts_with("This workspace has its own instructions and MCP servers,")
+        );
+
+        // Trusted, there is nothing left to say here: `/mcp` shows them.
+        paths.trust_project = true;
+        let found = resources::discover(&paths).expect("discover");
+        assert!(found.untrusted.is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3005,99 +3850,5 @@ mod tests {
         reopened.runtime.close().expect("close reopened");
         drop(reopened);
         std::fs::remove_dir_all(directory).expect("remove workspace");
-    }
-
-    #[test]
-    fn image_gen_is_offered_only_with_a_grok_cli_credential_and_the_switch_on() {
-        let directory = std::env::temp_dir().join(format!(
-            "goshcoder-runtime-image-gen-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
-        let agent_dir = directory.join("agent");
-        let workspace = directory.join("workspace");
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        let catalog_with = |token: bool| {
-            Catalog::with_environment(
-                None,
-                Arc::new(move |name| match name {
-                    "OPENAI_API_KEY" => Some("test-key".to_owned()),
-                    grok_cli::TOKEN_ENV if token => Some("grok-token".to_owned()),
-                    _ => None,
-                }),
-            )
-            .expect("catalog")
-            .with_dynamic_paths(crate::catalog::DynamicPaths::for_agent_dir(&agent_dir))
-        };
-        let prepare = |catalog: &Catalog, tools: bool, planner: bool| {
-            let model_id = catalog
-                .provider("openai")
-                .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
-                .expect("OpenAI model");
-            prepare_session(
-                catalog,
-                SessionConfig {
-                    model_ref: format!("openai/{model_id}"),
-                    workdir: workspace.clone(),
-                    enable_tools: tools,
-                    enable_planner: planner,
-                    no_session: true,
-                    ..SessionConfig::default()
-                },
-                None,
-                Vec::new(),
-            )
-            .expect("prepare session")
-        };
-
-        for planner in [false, true] {
-            let catalog = catalog_with(true);
-            let mut prepared = prepare(&catalog, true, planner);
-            let planner_state = prepared
-                .planner
-                .as_ref()
-                .map(|planner| planner.workspace_state_path().to_path_buf());
-            if planner {
-                // `-planner` starts in planning, which hides image_gen. Turning
-                // the switch off meanwhile must still remove it, so planning
-                // does not hand it back when it ends.
-                assert!(!prepared.image_tool_active());
-                grok_imagine::save_config(&prepared.imagine_config_path(), false).expect("save");
-                assert!(!prepared.sync_image_tool());
-                assert_eq!(
-                    prepared.toggle_planner().expect("leave planning"),
-                    plannotator::Phase::Idle
-                );
-                assert!(!prepared.image_tool_active());
-                grok_imagine::save_config(&prepared.imagine_config_path(), true).expect("save");
-                assert!(prepared.sync_image_tool());
-            }
-            assert!(prepared.image_tool_active(), "planner {planner}");
-            // Switching it off takes it away, through the planner's own set
-            // when one is attached, and switching back restores it.
-            grok_imagine::save_config(&prepared.imagine_config_path(), false).expect("save");
-            assert!(!prepared.sync_image_tool(), "planner {planner}");
-            assert!(!prepared.image_tool_active());
-            grok_imagine::save_config(&prepared.imagine_config_path(), true).expect("save");
-            assert!(prepared.sync_image_tool());
-            prepared.runtime.close().expect("close");
-            // The planner wrote this workspace's state under the real agent
-            // directory; do not leave a file for a temporary workspace.
-            if let Some(path) = planner_state {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-
-        // No credential, or no coding tools: never offered.
-        let mut logged_out = prepare(&catalog_with(false), true, false);
-        assert!(!logged_out.image_tool_active());
-        logged_out.runtime.close().expect("close");
-        let mut read_only = prepare(&catalog_with(true), false, false);
-        assert!(!read_only.image_tool_active());
-        read_only.runtime.close().expect("close");
-        std::fs::remove_dir_all(directory).expect("remove");
     }
 }

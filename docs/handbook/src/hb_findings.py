@@ -291,7 +291,7 @@ FINDINGS = [
 
 ("F-44", "Low", "Generated images are written with default permissions",
  "Grok Imagine", "security extensions", "all", "source",
- f"No mode is set when saving images, and without a session they go to a shared temporary directory ({S('src/grok_imagine.rs',601)}).",
+ "No mode is set when saving images, and without a session they go to a shared temporary directory (<code>src/grok_imagine.rs:601</code>, a file deleted in 1.3.0).",
  "Other local users may read them.", "Inspection.", "Use 0600 files in a per-user directory."),
 
 ("F-45", "Low", "Release workflow hardening",

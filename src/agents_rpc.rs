@@ -1,7 +1,9 @@
 //! JSON-RPC over a coding agent's standard streams, one message per line:
 //! the transport Muse Code's session protocol, the Agent Client Protocol and
-//! Codex's app-server share. Requests of ours are matched to their answers;
-//! the agent's requests and notifications go to a handler.
+//! Codex's app-server share, and the one an MCP server started as a child
+//! process speaks ([`crate::mcp_client`]). Requests of ours are matched to
+//! their answers; the other side's requests and notifications go to a
+//! handler.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -113,7 +115,7 @@ type Answer = Box<dyn FnOnce(Result<Value, RpcError>) + Send>;
 
 /// One running agent and the requests in flight on it.
 pub struct Connection {
-    name: &'static str,
+    name: String,
     /// Whether frames carry `"jsonrpc": "2.0"`. Codex's app-server leaves
     /// it out.
     tagged: bool,
@@ -128,13 +130,13 @@ pub struct Connection {
 impl Connection {
     pub fn start(
         wire: Wire,
-        name: &'static str,
+        name: impl Into<String>,
         tagged: bool,
         handler: Handler,
         lost: Lost,
     ) -> Arc<Self> {
         let connection = Arc::new(Self {
-            name,
+            name: name.into(),
             tagged,
             writer: Mutex::new(wire.input),
             waiting: Mutex::new(BTreeMap::new()),
@@ -208,6 +210,17 @@ impl Connection {
         params: Value,
         answer: impl FnOnce(Result<Value, RpcError>) + Send + 'static,
     ) -> Result<(), Failure> {
+        self.begin(method, params, answer).map(drop)
+    }
+
+    /// [`Self::send`], returning the id the request went out under: what a
+    /// protocol's notice that the request is withdrawn names it by.
+    pub fn begin(
+        &self,
+        method: &str,
+        params: Value,
+        answer: impl FnOnce(Result<Value, RpcError>) + Send + 'static,
+    ) -> Result<u64, Failure> {
         if !self.alive() {
             return Err(self.gone());
         }
@@ -222,7 +235,13 @@ impl Connection {
             lock(&self.waiting).remove(&id);
             return Err(failure);
         }
-        Ok(())
+        Ok(id)
+    }
+
+    /// Stops waiting for the answer to a request sent with [`Self::begin`]:
+    /// one that was withdrawn, whose answer nobody will read.
+    pub fn forget(&self, id: u64) {
+        lock(&self.waiting).remove(&id);
     }
 
     /// Sends a request and waits for its answer: the outer error is the
@@ -258,7 +277,7 @@ impl Connection {
         timeout: Duration,
     ) -> Result<Value, Failure> {
         self.call(method, params, timeout)?
-            .map_err(|error| error.failure(self.name, method))
+            .map_err(|error| error.failure(&self.name, method))
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<(), Failure> {

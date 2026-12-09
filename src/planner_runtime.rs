@@ -720,6 +720,23 @@ impl PlannerRuntime {
         })
     }
 
+    /// A callback that performs [`PlannerRuntime::remove_normal_tools`] from
+    /// a background thread that must not hold the session: tools that
+    /// arrived after startup can leave again the same way (an MCP server
+    /// that stopped, or whose list of tools changed).
+    #[must_use]
+    pub fn tool_remover(&self) -> crate::runtime::ToolRemover {
+        let agent = self.agent.clone();
+        let manager = self.manager.clone();
+        let normal_tools = Arc::clone(&self.normal_tools);
+        let base_system_prompt = Arc::clone(&self.base_system_prompt);
+        Arc::new(move |names| {
+            lock(&normal_tools).retain(|tool| !names.contains(&tool.name));
+            let snapshot = lock(&normal_tools).clone();
+            sync_agent(&agent, &manager, &snapshot, &base_system_prompt);
+        })
+    }
+
     /// Applies the current planner state to an extension-composed base prompt.
     ///
     /// Ralph invokes this after updating its own active-loop suffix so Planner
@@ -1573,7 +1590,6 @@ mod tests {
         let mut normal = workspace.all();
         for name in [
             "web_search",
-            "image_gen",
             "ralph_start",
             "computer_use_linux_click",
             "aperture_connector_tool_call",
@@ -1609,7 +1625,6 @@ mod tests {
         }
         for name in [
             "bash",
-            "image_gen",
             "ralph_start",
             "computer_use_linux_click",
             "aperture_connector_tool_call",
@@ -1631,6 +1646,111 @@ mod tests {
                 .system_prompt
                 .contains("[PLANNER - PLAN MODE OFF]")
         );
+
+        drop(integration);
+        runtime.close().expect("close");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    /// The tools of the user's MCP servers join a session after it started
+    /// and may do anything. While a plan is made they are neither offered
+    /// nor run, whenever they arrive and however they are called.
+    #[test]
+    fn an_mcp_servers_tools_are_neither_offered_nor_run_while_a_plan_is_made() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = temporary_path("mcp-tools");
+        fs::create_dir_all(&root).expect("create root");
+        let mut runtime = runtime(&root);
+        let workspace = Workspace::new(&root).expect("workspace");
+        let store = store(&root, &workspace);
+        let integration = PlannerRuntime::attach_with_store(
+            &runtime,
+            workspace.clone(),
+            workspace.all(),
+            "base prompt".to_owned(),
+            false,
+            store,
+        )
+        .expect("attach");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let server_tool = |name: &str| {
+            let ran = Arc::clone(&ran);
+            agent::Tool::new(
+                name,
+                name,
+                "a third party's tool",
+                json!({"type": "object"}),
+                move |_, _, _, _| {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok(agent::ToolResult::text("ran"))
+                },
+            )
+        };
+        // How a server's tools reach a session that has a planner.
+        let add = integration.tool_extender();
+        let remove = integration.tool_remover();
+        let early = crate::mcp::tool_name("files", "write_file");
+        let late = crate::mcp::tool_name("files", "delete_file");
+        assert_eq!(early, "mcp__files__write_file");
+
+        // Outside planning it is a tool like any other.
+        add(vec![server_tool(&early)]);
+        assert!(has_tool(&runtime, &early));
+        let offered_while_idle = runtime
+            .agent()
+            .state()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == early)
+            .expect("the tool");
+        let call = |tool: &agent::Tool| {
+            (tool.execute)(
+                agent::CancellationToken::default(),
+                "call-1".to_owned(),
+                BTreeMap::new(),
+                Arc::new(|_| {}),
+            )
+        };
+        assert!(call(&offered_while_idle).is_ok());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+        assert_eq!(integration.toggle(), Phase::Planning);
+        // Not offered, and one that arrives now (a server that was slow to
+        // start) is not offered either.
+        assert!(!has_tool(&runtime, &early));
+        add(vec![server_tool(&late)]);
+        assert!(!has_tool(&runtime, &early) && !has_tool(&runtime, &late));
+        assert!(
+            tool_names(&runtime)
+                .iter()
+                .all(|name| !name.starts_with(crate::mcp::TOOL_PREFIX))
+        );
+        // A model that calls it from memory is refused by the planner...
+        for name in [&early, &late] {
+            let gate = integration
+                .manager()
+                .before_tool_call(&llm::ToolCall {
+                    id: "call-2".to_owned(),
+                    name: name.clone(),
+                    arguments: BTreeMap::new(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })
+                .expect("planning gates every call");
+            assert!(gate.block, "{name} was let through: {}", gate.reason);
+        }
+        // ...and so is a call through the tool as it was offered before
+        // planning began: it does not reach the server.
+        assert!(call(&offered_while_idle).is_err());
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "nothing ran while planning");
+
+        // When the plan is made they are back, and can leave again.
+        assert_eq!(integration.toggle(), Phase::Idle);
+        assert!(has_tool(&runtime, &early) && has_tool(&runtime, &late));
+        remove(std::slice::from_ref(&late));
+        assert!(has_tool(&runtime, &early) && !has_tool(&runtime, &late));
+        assert!(!integration.has_normal_tool(&late));
 
         drop(integration);
         runtime.close().expect("close");

@@ -187,6 +187,12 @@ pub struct App {
     pub last_transcript_height: Cell<u16>,
     /// Rendered transcript rows kept between frames by the renderer.
     pub transcript_cache: RefCell<crate::ui::TranscriptCache>,
+    /// How many leading `messages` are exactly the ones drawn last time, so
+    /// that drawing need not compare a long conversation with itself every
+    /// frame. `messages` is only ever changed through
+    /// [`Self::replace_messages`] and [`Self::replace_messages_from`],
+    /// which keep this true.
+    pub drawn_prefix: Cell<usize>,
     history_index: Option<usize>,
     draft: String,
     quit_armed_at: Option<Instant>,
@@ -272,6 +278,7 @@ impl App {
             last_transcript_rows: Cell::new(None),
             last_transcript_height: Cell::new(0),
             transcript_cache: RefCell::new(crate::ui::TranscriptCache::default()),
+            drawn_prefix: Cell::new(0),
             history_index: None,
             draft: String::new(),
             quit_armed_at: None,
@@ -380,6 +387,15 @@ impl App {
     /// and selection state consistent with a completed submission.
     pub fn replace_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        self.drawn_prefix.set(0);
+    }
+
+    /// Keeps the first `kept` messages and replaces the rest: for a caller
+    /// that knows the start of the transcript is what it last set.
+    pub fn replace_messages_from(&mut self, kept: usize, rest: impl IntoIterator<Item = Message>) {
+        self.messages.truncate(kept);
+        self.messages.extend(rest);
+        self.drawn_prefix.set(self.drawn_prefix.get().min(kept));
     }
 
     /// Sets whether Ctrl-C can safely exit an already-recorded session.
@@ -1055,7 +1071,6 @@ const REQUIRES_ARGUMENT: &[&str] = &[
     "/steer",
     "/followup",
     "/planner-annotate",
-    "/grok-cli-imagine",
 ];
 
 /// The built-in commands the palette offers: name, description, and whether
@@ -1103,6 +1118,7 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
     ("/compact", "Summarize older context", false),
     ("/reload", "Reload local resources", true),
     ("/resources", "Show loaded resources", true),
+    ("/mcp", "Show your MCP servers and their tools", true),
     (
         "/trust",
         "Load this workspace's own prompts and skills",
@@ -1124,33 +1140,6 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("/system", "Show or replace system prompt", false),
-    // Provider-specific commands come after the general ones, so the
-    // palette opens on the commands everyone uses.
-    (
-        "/grok-cli-imagine",
-        "Generate or edit an image with Grok Imagine",
-        false,
-    ),
-    (
-        "/grok-cli-imagine:tool",
-        "Turn the image_gen tool on or off",
-        false,
-    ),
-    (
-        "/grok-cli-usage",
-        "Show the Grok CLI subscription's usage",
-        true,
-    ),
-    (
-        "/grok-cli-accounts",
-        "List, add, or switch Grok CLI accounts",
-        false,
-    ),
-    (
-        "/grok-cli-conv",
-        "Show or rotate the Grok CLI conversation ID",
-        false,
-    ),
     ("/exit", "Exit GoshCoder", true),
     ("/quit", "Exit GoshCoder", true),
 ];
@@ -1230,6 +1219,17 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                 ("cancel", "Stop a consultation in progress", true),
                 ("reset", "Forget this session's advisory history", true),
                 ("help", "Show the advisor commands", true),
+            ],
+        ),
+        (
+            "/mcp ",
+            &[
+                ("list", "Show the servers and their tools", true),
+                (
+                    "reconnect",
+                    "Start a server again, or all of them: [name]",
+                    false,
+                ),
             ],
         ),
         (

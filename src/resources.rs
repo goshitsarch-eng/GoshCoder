@@ -569,11 +569,6 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "login",
     "omni",
     "aperture",
-    "grok-cli-accounts",
-    "grok-cli-conv",
-    "grok-cli-imagine",
-    "grok-cli-imagine:tool",
-    "grok-cli-usage",
     "btw",
     "thinking",
     "system",
@@ -605,6 +600,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "resources",
     "trust",
     "permissions",
+    "mcp",
     "ralph",
     "advisor",
     "planner",
@@ -741,6 +737,13 @@ fn untrusted_workspace_resources(paths: &ResourcePaths, ancestors: &[PathBuf]) -
             found.push(directory);
         }
     }
+    // The MCP servers the project asks for are programs it chose: its
+    // `.mcp.json` is not even opened until the project is trusted.
+    let root = ancestors
+        .first()
+        .filter(|root| is_repository_root(root))
+        .unwrap_or(&paths.workspace);
+    found.extend(crate::mcp_config::project_file(&paths.workspace, root));
     found
 }
 

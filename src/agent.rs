@@ -65,16 +65,76 @@ impl std::error::Error for AgentError {}
 
 /// Cooperative cancellation shared by a running provider request and its
 /// active tools.
-#[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    watchers: Mutex<CancellationWatchers>,
+}
+
+#[derive(Default)]
+struct CancellationWatchers {
+    next: u64,
+    waiting: BTreeMap<u64, Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for CancellationToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("CancellationToken")
+            .field(&self.is_cancelled())
+            .finish()
+    }
+}
 
 impl CancellationToken {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        // Taken out before they run, so a watcher may use the token.
+        let waiting = std::mem::take(&mut lock(&self.0.watchers).waiting);
+        for (_, wake) in waiting {
+            wake();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Runs `wake` once when the token is cancelled, on the cancelling
+    /// thread, or at once when it already is: for a caller that blocks on a
+    /// channel or a condition variable and must not look at the token in a
+    /// loop. Dropping the returned watch withdraws `wake`.
+    #[must_use = "the watch withdraws its callback when dropped"]
+    pub fn on_cancel(&self, wake: impl FnOnce() + Send + 'static) -> CancellationWatch {
+        let mut watchers = lock(&self.0.watchers);
+        // Read under the lock `cancel` takes after setting the flag: a
+        // cancellation either is seen here or finds the watcher registered.
+        if self.is_cancelled() {
+            drop(watchers);
+            wake();
+            return CancellationWatch(None);
+        }
+        let id = watchers.next;
+        watchers.next += 1;
+        watchers.waiting.insert(id, Box::new(wake));
+        CancellationWatch(Some((Arc::downgrade(&self.0), id)))
+    }
+}
+
+/// A callback registered with [`CancellationToken::on_cancel`], for as long
+/// as this is kept.
+pub struct CancellationWatch(Option<(Weak<CancellationState>, u64)>);
+
+impl Drop for CancellationWatch {
+    fn drop(&mut self) {
+        if let Some((state, id)) = self.0.take()
+            && let Some(state) = state.upgrade()
+        {
+            lock(&state.watchers).waiting.remove(&id);
+        }
     }
 }
 
@@ -309,6 +369,14 @@ pub struct CompletedTurn<'a> {
 /// invoked after the final turn of a run.
 pub type PrepareNextTurn = Arc<dyn Fn(&Agent, &CompletedTurn<'_>) + Send + Sync + 'static>;
 
+/// Runs on the loop thread before each model request, before the request's
+/// tools and transcript are read: what it registers with [`Agent::set_tools`]
+/// is offered in that request. It is given the model the request goes to and
+/// the run's cancellation, may block (tools that are still being fetched),
+/// and must return when the run is cancelled. Installed with
+/// [`Agent::set_before_request`].
+pub type BeforeRequest = Arc<dyn Fn(&llm::Model, &CancellationToken) + Send + Sync + 'static>;
+
 #[derive(Clone)]
 pub struct InitialState {
     pub system_prompt: String,
@@ -373,6 +441,32 @@ pub struct State {
     pub streaming_message: Option<llm::Message>,
     pub pending_tool_calls: Vec<String>,
     pub error_message: String,
+}
+
+/// The agent's state as one caller last saw it, kept so that the next look
+/// copies only what is new. See [`Agent::refresh`].
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    state: Option<State>,
+    /// Which message list `state` holds the start of: it changes whenever
+    /// the agent's list is replaced, cut or cleared rather than added to.
+    generation: u64,
+}
+
+impl Snapshot {
+    /// The state, once [`Agent::refresh`] has filled it in.
+    pub fn state(&self) -> Option<&State> {
+        self.state.as_ref()
+    }
+
+    /// Names the finished messages held: equal keys mean the same messages,
+    /// so anything worked out from them alone need not be worked out again.
+    pub fn messages_key(&self) -> (u64, usize) {
+        (
+            self.generation,
+            self.state.as_ref().map_or(0, |state| state.messages.len()),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -523,6 +617,7 @@ struct AgentInner {
     listener_panic_reported: AtomicBool,
     responder: AssistantResponder,
     prepare_next_turn: Mutex<Option<PrepareNextTurn>>,
+    before_request: Mutex<Option<BeforeRequest>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     tool_execution: ToolExecutionMode,
@@ -581,6 +676,9 @@ struct InnerState {
     thinking_level: llm::ThinkingLevel,
     tools: Vec<Tool>,
     messages: Vec<llm::Message>,
+    /// Counts every change to `messages` other than adding to its end, so
+    /// a [`Snapshot`] knows whether what it holds is still the start of it.
+    generation: u64,
     compactions: Vec<CompactionInfo>,
     streaming_message: Option<StreamingMessage>,
     pending_tool_calls: BTreeSet<String>,
@@ -660,6 +758,7 @@ impl Agent {
                     thinking_level: initial.thinking_level,
                     tools: initial.tools,
                     messages: initial.messages,
+                    generation: 0,
                     compactions: initial.compactions,
                     streaming_message: None,
                     pending_tool_calls: BTreeSet::new(),
@@ -677,6 +776,7 @@ impl Agent {
                 listener_panic_reported: AtomicBool::new(false),
                 responder,
                 prepare_next_turn: Mutex::new(None),
+                before_request: Mutex::new(None),
                 steering_mode: options.steering_mode,
                 follow_up_mode: options.follow_up_mode,
                 tool_execution: options.tool_execution,
@@ -703,6 +803,67 @@ impl Agent {
                 .map(StreamingMessage::to_message),
             pending_tool_calls: state.pending_tool_calls.iter().cloned().collect(),
             error_message: state.error_message.clone(),
+        }
+    }
+
+    /// Brings `snapshot` up to date with the agent. [`Self::state`] copies
+    /// the whole conversation each time it is called, which a caller that
+    /// asks many times a second cannot afford on a long one; this copies
+    /// only the messages added since `snapshot` was last brought up to date,
+    /// and everything when the list was changed in any other way.
+    pub fn refresh(&self, snapshot: &mut Snapshot) {
+        let state = lock(&self.inner.state);
+        let streaming_message = state
+            .streaming_message
+            .as_ref()
+            .map(StreamingMessage::to_message);
+        let pending_tool_calls = state.pending_tool_calls.iter().cloned().collect();
+        match snapshot.state.as_mut() {
+            Some(known)
+                if snapshot.generation == state.generation
+                    && known.messages.len() <= state.messages.len() =>
+            {
+                let seen = known.messages.len();
+                known.messages.extend_from_slice(&state.messages[seen..]);
+                if known.system_prompt != state.system_prompt {
+                    known.system_prompt.clone_from(&state.system_prompt);
+                }
+                known.model.clone_from(&state.model);
+                known.thinking_level.clone_from(&state.thinking_level);
+                // Tools are compared by name: a set with the same names in
+                // the same order is the same set to anyone drawing it.
+                if known.tools.len() != state.tools.len()
+                    || known
+                        .tools
+                        .iter()
+                        .zip(&state.tools)
+                        .any(|(known, tool)| known.name != tool.name)
+                {
+                    known.tools.clone_from(&state.tools);
+                }
+                if known.compactions.len() != state.compactions.len() {
+                    known.compactions.clone_from(&state.compactions);
+                }
+                known.is_streaming = state.cancellation.is_some();
+                known.streaming_message = streaming_message;
+                known.pending_tool_calls = pending_tool_calls;
+                known.error_message.clone_from(&state.error_message);
+            }
+            _ => {
+                snapshot.state = Some(State {
+                    system_prompt: state.system_prompt.clone(),
+                    model: state.model.clone(),
+                    thinking_level: state.thinking_level.clone(),
+                    tools: state.tools.clone(),
+                    messages: state.messages.clone(),
+                    compactions: state.compactions.clone(),
+                    is_streaming: state.cancellation.is_some(),
+                    streaming_message,
+                    pending_tool_calls,
+                    error_message: state.error_message.clone(),
+                });
+                snapshot.generation = state.generation;
+            }
         }
     }
 
@@ -753,6 +914,13 @@ impl Agent {
         lock(&self.inner.state).tools = tools;
     }
 
+    /// Changes the tools in one step, so that two threads adding theirs
+    /// cannot lose each other's, and without copying the transcript the
+    /// way reading [`Self::state`] first would.
+    pub fn update_tools(&self, change: impl FnOnce(&mut Vec<Tool>)) {
+        change(&mut lock(&self.inner.state).tools);
+    }
+
     /// Registers tool families that something other than this process runs:
     /// an agent GoshCoder drives reports the calls it makes, and they are
     /// recorded here as ordinary tool calls so the transcript, the session
@@ -775,6 +943,12 @@ impl Agent {
         *lock(&self.inner.prepare_next_turn) = hook;
     }
 
+    /// Installs or removes the hook that runs before each model request;
+    /// see [`BeforeRequest`].
+    pub fn set_before_request(&self, hook: Option<BeforeRequest>) {
+        *lock(&self.inner.before_request) = hook;
+    }
+
     /// Replaces both context messages and their retained compaction metadata.
     ///
     /// This is intentionally event-free because it is used while restoring a
@@ -782,6 +956,7 @@ impl Agent {
     pub fn set_context(&self, messages: Vec<llm::Message>, compactions: Vec<CompactionInfo>) {
         let mut state = lock(&self.inner.state);
         state.messages = messages;
+        state.generation += 1;
         state.compactions = compactions;
     }
 
@@ -797,6 +972,7 @@ impl Agent {
             {
                 return false;
             }
+            state.generation += 1;
             state.messages.pop()
         };
         let mut event = Event::kind(EventKind::ContextOmitted);
@@ -967,6 +1143,7 @@ impl Agent {
                 return Err(AgentError::Busy);
             }
             state.messages.clear();
+            state.generation += 1;
             state.compactions.clear();
             state.steering.clear();
             state.follow_ups.clear();
@@ -1041,6 +1218,7 @@ impl Agent {
             compacted.push(marker.clone());
             compacted.extend(kept.iter().cloned());
             state.messages = compacted;
+            state.generation += 1;
             state.compactions = vec![info.clone()];
             state.streaming_message = None;
             state.pending_tool_calls.clear();
@@ -1292,6 +1470,13 @@ impl Agent {
     }
 
     fn request_assistant(&self, cancellation: CancellationToken) -> llm::AssistantMessage {
+        let before_request = lock(&self.inner.before_request).clone();
+        if let Some(hook) = before_request {
+            let model = lock(&self.inner.state).model.clone();
+            // A hook that panics costs the request what it would have
+            // added, not the run.
+            let _ = catch_unwind(AssertUnwindSafe(|| hook(&model, &cancellation)));
+        }
         let (model, context, thinking_level) = {
             let state = lock(&self.inner.state);
             (
@@ -1919,6 +2104,73 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A snapshot brought up to date copies only the messages added since,
+    /// and says by its key when the list is no longer the one it held: a
+    /// caller that keeps work derived from the messages relies on both.
+    #[test]
+    fn a_snapshot_follows_the_agent_and_its_key_names_the_messages_it_holds() {
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: model(),
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(|_, _, _| Ok(assistant_text("hello")))),
+            ..AgentOptions::default()
+        });
+        let mut snapshot = Snapshot::default();
+        assert!(snapshot.state().is_none());
+        agent.refresh(&mut snapshot);
+        let empty = snapshot.messages_key();
+        assert!(snapshot.state().expect("state").messages.is_empty());
+
+        agent.prompt("hi").expect("prompt");
+        agent.refresh(&mut snapshot);
+        let one_turn = snapshot.messages_key();
+        assert_ne!(one_turn, empty);
+        let roles = |snapshot: &Snapshot| {
+            snapshot
+                .state()
+                .expect("state")
+                .messages
+                .iter()
+                .map(llm::Message::role)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(roles(&snapshot), ["user", "assistant"]);
+        // Nothing changed: the same key, and the same messages.
+        agent.refresh(&mut snapshot);
+        assert_eq!(snapshot.messages_key(), one_turn);
+
+        // Added to: the earlier messages are kept and the new ones follow.
+        agent.prompt("again").expect("prompt");
+        agent.refresh(&mut snapshot);
+        assert_eq!(roles(&snapshot), ["user", "assistant", "user", "assistant"]);
+        assert_eq!(
+            snapshot.state().expect("state").messages,
+            agent.state().messages
+        );
+        let two_turns = snapshot.messages_key();
+        assert_ne!(two_turns, one_turn);
+
+        // Replaced by a list of the same length: a different key, although
+        // the count is what it was, and the new list in full.
+        let replacement = vec![
+            llm::Message::User(llm::UserMessage::text("a", 0)),
+            llm::Message::User(llm::UserMessage::text("b", 0)),
+            llm::Message::User(llm::UserMessage::text("c", 0)),
+            llm::Message::User(llm::UserMessage::text("d", 0)),
+        ];
+        agent.set_context(replacement.clone(), Vec::new());
+        agent.refresh(&mut snapshot);
+        assert_ne!(snapshot.messages_key(), two_turns);
+        assert_eq!(snapshot.state().expect("state").messages, replacement);
+
+        // Cut short and then added to again.
+        agent.set_context(replacement[..1].to_vec(), Vec::new());
+        agent.refresh(&mut snapshot);
+        assert_eq!(snapshot.state().expect("state").messages, replacement[..1]);
     }
 
     #[test]

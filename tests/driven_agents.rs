@@ -20,23 +20,33 @@ use std::{
 };
 
 /// `(provider, the program its agent is started as)`.
-const AGENTS: [(&str, &str); 6] = [
+const AGENTS: [(&str, &str); 11] = [
     ("muse-code", "muse"),
     ("antigravity", "agy"),
     ("codex-cli", "codex"),
     ("claude-code", "claude"),
     ("copilot-cli", "copilot"),
     ("kiro-cli", "kiro-cli"),
+    ("kimi-cli", "kimi"),
+    ("mistral-vibe", "vibe-acp"),
+    ("opencode-cli", "opencode"),
+    ("grok-build", "grok"),
+    ("devin-cli", "devin"),
 ];
 
 /// Each agent, and the variable that names the file its stand-in logs to.
-const LOGGED: [(&str, &str); 6] = [
+const LOGGED: [(&str, &str); 11] = [
     ("muse-code", "FAKE_MUSE_LOG"),
     ("antigravity", "FAKE_AGY_LOG"),
     ("codex-cli", "FAKE_CODEX_LOG"),
     ("claude-code", "FAKE_CLAUDE_LOG"),
     ("copilot-cli", "FAKE_COPILOT_LOG"),
     ("kiro-cli", "FAKE_KIRO_LOG"),
+    ("kimi-cli", "FAKE_KIMI_LOG"),
+    ("mistral-vibe", "FAKE_VIBE_LOG"),
+    ("opencode-cli", "FAKE_OPENCODE_LOG"),
+    ("grok-build", "FAKE_GROK_LOG"),
+    ("devin-cli", "FAKE_DEVIN_LOG"),
 ];
 
 fn python_is_here() -> bool {
@@ -181,6 +191,15 @@ fn goshcoder_reviewing(
         "GOSHCODER_CLAUDE_BIN",
         "GOSHCODER_COPILOT_BIN",
         "GOSHCODER_KIRO_BIN",
+        "GOSHCODER_KIMI_BIN",
+        "GOSHCODER_VIBE_BIN",
+        "GOSHCODER_OPENCODE_BIN",
+        "GOSHCODER_GROK_BIN",
+        "GOSHCODER_DEVIN_BIN",
+        "KIMI_MODEL_API_KEY",
+        "KIMI_CODE_BASE_URL",
+        "MISTRAL_API_KEY",
+        "WINDSURF_API_KEY",
         "META_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -431,7 +450,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                 ),
                 // Started with the flag it documents, and so asking for
                 // nothing: no request for permission was answered here.
-                "antigravity" | "copilot-cli" => {
+                "antigravity" | "copilot-cli" | "grok-build" => {
                     let started = lines
                         .iter()
                         .find(|line| line["dir"] == "args")
@@ -439,10 +458,12 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                         .expect("its arguments");
                     assert_eq!(
                         started,
-                        if provider == "antigravity" {
-                            serde_json::json!(["acp", "--dangerously-skip-permissions"])
-                        } else {
-                            serde_json::json!(["--acp", "--allow-all"])
+                        match provider {
+                            "antigravity" => {
+                                serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                            }
+                            "copilot-cli" => serde_json::json!(["--acp", "--allow-all"]),
+                            _ => serde_json::json!(["agent", "--always-approve", "stdio"]),
                         }
                     );
                     assert!(
@@ -464,6 +485,41 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                             && line["msg"]["method"] == "session/request_permission"),
                         "{lines:?}"
                     );
+                }
+                // The session's own mode for allowing everything, chosen
+                // by its id or by the name its vendor gives it; nothing was
+                // answered here.
+                "kimi-cli" | "mistral-vibe" | "devin-cli" => {
+                    let mode = sent("session/set_config_option")
+                        .into_iter()
+                        .filter(|option| option["configId"] == "mode")
+                        .map(|option| option["value"].clone())
+                        .next_back();
+                    let wanted = match provider {
+                        "kimi-cli" => "auto",
+                        "mistral-vibe" => "auto-approve",
+                        _ => "bypassPermissions",
+                    };
+                    assert_eq!(mode, Some(wanted.into()), "{lines:?}");
+                    assert!(
+                        !lines.iter().any(|line| line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"),
+                        "{lines:?}"
+                    );
+                }
+                // OpenCode has no switch for it: unless its own permissions
+                // say otherwise it asks about nothing. Where they do make it
+                // ask, as here, the answer is yes.
+                "opencode-cli" => {
+                    let asked = lines.iter().any(|line| {
+                        line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"
+                    });
+                    let allowed = lines.iter().any(|line| {
+                        line["dir"] == "in"
+                            && line["msg"]["result"]["outcome"]["optionId"] == "proceed_once"
+                    });
+                    assert!(asked && allowed, "{lines:?}");
                 }
                 // No approvals, and no sandbox.
                 "codex-cli" => {
@@ -760,6 +816,16 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
         ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
         ("copilot-cli", "gpt-6.2-sol", "FAKE_COPILOT_LOG"),
         ("kiro-cli", "claude-opus-4.8", "FAKE_KIRO_LOG"),
+        ("kimi-cli", "kimi-k3-thinking", "FAKE_KIMI_LOG"),
+        ("mistral-vibe", "mistral-large-4", "FAKE_VIBE_LOG"),
+        // OpenCode names a model by its provider and its name.
+        (
+            "opencode-cli",
+            "anthropic/claude-sonnet-5.5",
+            "FAKE_OPENCODE_LOG",
+        ),
+        ("grok-build", "grok-5", "FAKE_GROK_LOG"),
+        ("devin-cli", "claude-opus-4.8", "FAKE_DEVIN_LOG"),
     ] {
         let log = log_file();
         let reference = format!("{provider}/{model}");
@@ -795,7 +861,8 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                 assert_eq!(sent("session/start")[0]["modelId"], model, "{lines:?}");
                 assert_eq!(sent("turn/start")[0]["reasoningEffort"], "high");
             }
-            "antigravity" | "copilot-cli" | "kiro-cli" => {
+            "antigravity" | "copilot-cli" | "kiro-cli" | "kimi-cli" | "mistral-vibe"
+            | "opencode-cli" | "grok-build" | "devin-cli" => {
                 let set = sent("session/set_config_option");
                 let value_of = |id: &str| {
                     set.iter()
@@ -803,11 +870,13 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                         .map(|option| option["value"].clone())
                 };
                 assert_eq!(value_of("model"), Some(model.into()), "{lines:?}");
-                // Kiro has its own id for the option.
-                let effort = if provider == "kiro-cli" {
-                    "effortLevel"
-                } else {
-                    "thought_level"
+                // Each has its own id for the option.
+                let effort = match provider {
+                    "kiro-cli" => "effortLevel",
+                    "kimi-cli" | "mistral-vibe" => "thinking",
+                    "opencode-cli" | "devin-cli" => "effort",
+                    "grok-build" => "reasoning_effort",
+                    _ => "thought_level",
                 };
                 assert_eq!(value_of(effort), Some("high".into()), "{lines:?}");
             }
@@ -866,8 +935,11 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
             "{provider}: {}",
             run.output
         );
-        assert!(
-            !run.output.contains("takes no pictures"),
+        // Grok Build says its prompts take no pictures: it is sent none,
+        // and both it and the user are told one was left out.
+        assert_eq!(
+            run.output.contains("takes no pictures"),
+            provider == "grok-build",
             "{provider}: {}",
             run.output
         );
@@ -890,7 +962,8 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
                 ]),
                 "{lines:?}"
             ),
-            "antigravity" | "copilot-cli" | "kiro-cli" => assert_eq!(
+            "antigravity" | "copilot-cli" | "kiro-cli" | "kimi-cli" | "mistral-vibe"
+            | "opencode-cli" | "devin-cli" => assert_eq!(
                 sent("session/prompt")[0]["prompt"],
                 serde_json::json!([
                     {"type": "text", "text": words},
@@ -898,6 +971,11 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
                 ]),
                 "{lines:?}"
             ),
+            "grok-build" => {
+                let prompt = sent("session/prompt")[0]["prompt"].clone();
+                let parts = prompt.as_array().expect("its parts");
+                assert!(parts.iter().all(|part| part["type"] == "text"), "{prompt}");
+            }
             "codex-cli" => assert_eq!(
                 sent("turn/start")[0]["input"],
                 serde_json::json!([
@@ -942,6 +1020,218 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
     );
 }
 
+/// An agent whose full permissions are a mode of its own is not given the
+/// work when the session does not offer that mode (an administrator can
+/// turn Mistral Vibe's off): the turn fails saying so, and nothing lesser is
+/// put in its place.
+#[test]
+fn a_mode_for_full_permissions_the_agent_does_not_offer_fails_the_turn() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let log = log_file();
+    let run = goshcoder(
+        &[
+            "-m",
+            "mistral-vibe/default",
+            "-yolo",
+            "please approve: make a hello file",
+        ],
+        &[
+            ("FAKE_VIBE_LOG", log.to_str().expect("a path")),
+            ("FAKE_VIBE_NO_AUTO", "1"),
+        ],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    assert!(
+        run.output
+            .contains("did not offer its mode for allowing everything (auto-approve)"),
+        "{}",
+        run.output
+    );
+    // It was sent no message to work on.
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["dir"] == "in" && line["msg"]["method"] == "session/prompt"),
+        "{lines:?}"
+    );
+}
+
+/// Mistral Vibe has no mode that cannot change anything; it has one that
+/// asks before every tool. A consultation is held in that mode, with what
+/// reads allowed this once and nothing allowed from then on.
+#[test]
+fn an_agent_that_asks_before_every_tool_reads_and_does_nothing_else() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "mistral-vibe/default", "is this approach sound?"],
+        &[("FAKE_VIBE_LOG", log.to_str().expect("a path"))],
+    );
+    assert!(
+        run.output.contains("Recommendation status"),
+        "{}",
+        run.output
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    let mode = lines
+        .iter()
+        .filter(|line| {
+            line["dir"] == "in"
+                && line["msg"]["method"] == "session/set_config_option"
+                && line["msg"]["params"]["configId"] == "mode"
+        })
+        .map(|line| line["msg"]["params"]["value"].clone())
+        .next_back();
+    assert_eq!(mode, Some("ask".into()), "{lines:?}");
+    // It asked to read, and was told yes for this once.
+    let answers = lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && !line["msg"]["result"]["outcome"].is_null())
+        .map(|line| line["msg"]["result"]["outcome"]["optionId"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["once"], "{lines:?}");
+}
+
+/// A coding agent runs its own tools and cannot call one of GoshCoder's, so
+/// with the advisor on it is given a helper with one tool, told so, and can
+/// ask the advisor in the middle of its work. Here the agent is each of the
+/// ones that speak the Agent Client Protocol, and the advisor is another
+/// agent: the question goes from the first, through the helper and
+/// GoshCoder, to the second, and the answer comes back the same way.
+#[test]
+fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const ADVISOR: &str = r#"{"enabled": true, "provider": "claude-code", "model": "default",
+        "auth": "agent-login", "nonInteractive": true}"#;
+    for (provider, variable) in LOGGED {
+        // Codex and Muse Code are given no servers, so no helper either:
+        // their work is reviewed when a turn ends, as before.
+        if ["codex-cli", "muse-code", "claude-code"].contains(&provider) {
+            continue;
+        }
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &[
+                "-m",
+                &model,
+                "-tools",
+                "consult first, then make a hello file",
+            ],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@agent:advisor.json", ADVISOR),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        // What the advisor said reached the agent, which said it on.
+        assert!(
+            run.output.contains("the advisor answered:")
+                && run.output.contains("Recommendation status"),
+            "{provider}: {}",
+            run.output
+        );
+        // The agent was given the helper, and told once what it is for.
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let opened = lines
+            .iter()
+            .find(|line| line["dir"] == "in" && line["msg"]["method"] == "session/new")
+            .map(|line| line["msg"]["params"]["mcpServers"].clone())
+            .expect("a session");
+        let helper = opened
+            .as_array()
+            .and_then(|servers| servers.iter().find(|server| server["name"] == "goshcoder"))
+            .unwrap_or_else(|| panic!("{provider}: no helper among {opened}"));
+        assert_eq!(helper["args"], serde_json::json!(["agent-relay"]));
+        let prompts = lines
+            .iter()
+            .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "session/prompt")
+            .map(|line| line["msg"]["params"]["prompt"].to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            prompts[0].contains("this session has an advisor"),
+            "{provider}: {prompts:?}"
+        );
+    }
+}
+
+/// Claude Code already has a helper of GoshCoder's, for its permission
+/// questions. With the advisor on that one helper is told to offer the
+/// advisor too, and Claude Code is told it may call it without asking.
+#[test]
+fn claude_codes_helper_offers_the_advisor_when_the_advisor_is_on() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const ADVISOR: &str = r#"{"enabled": true, "provider": "antigravity", "model": "default",
+        "auth": "agent-login", "nonInteractive": true}"#;
+    for (advisor, tools) in [(Some(ADVISOR), "approve,consult_advisor"), (None, "")] {
+        let log = log_file();
+        let mut environment = vec![("FAKE_CLAUDE_LOG", log.to_str().expect("a path"))];
+        if let Some(settings) = advisor {
+            environment.push(("@agent:advisor.json", settings));
+        }
+        let run = goshcoder(
+            &["-m", "claude-code/default", "-tools", "make a hello file"],
+            &environment,
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{}",
+            run.output
+        );
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let helper = lines
+            .iter()
+            .find(|line| line["kind"] == "mcp")
+            .map(|line| line["value"]["goshcoder"].clone())
+            .expect("the servers it was pointed at");
+        assert_eq!(
+            helper["env"]["GOSHCODER_RELAY_TOOLS"]
+                .as_str()
+                .unwrap_or_default(),
+            tools,
+            "{helper}"
+        );
+        let arguments = lines
+            .iter()
+            .find(|line| line["kind"] == "args")
+            .and_then(|line| line["value"].as_array().cloned())
+            .expect("its arguments");
+        let allowed = arguments
+            .iter()
+            .position(|argument| argument == "--allowedTools")
+            .and_then(|at| arguments.get(at + 1).cloned());
+        assert_eq!(
+            allowed,
+            advisor.map(|_| "mcp__goshcoder__consult_advisor".into()),
+            "{arguments:?}"
+        );
+    }
+}
+
 /// Pictures are read from what the user typed and from nothing else: the
 /// text a prompt template expands into names a picture too, and that one
 /// stays where it is.
@@ -982,8 +1272,250 @@ fn only_what_the_user_typed_attaches_a_picture() {
         // The template's text went, with the picture the user named and
         // without the one the template named.
         assert!(sent.contains("@planted.gif"), "{provider}: {sent}");
-        assert!(sent.contains(MINE_BASE64), "{provider}: {sent}");
+        // (An agent that takes no pictures is sent neither.)
+        assert_eq!(
+            sent.contains(MINE_BASE64),
+            provider != "grok-build",
+            "{provider}: {sent}"
+        );
         assert!(!sent.contains(PLANTED_BASE64), "{provider}: {sent}");
+    }
+}
+
+/// The MCP servers a test sets up in the user's `mcp.json`: a program
+/// with a token from the environment, and a server reached over HTTP with
+/// one in a header. Neither is real: a session on a coding agent starts
+/// none of them itself.
+const USERS_SERVERS: &str = r#"{"mcpServers": {
+  "files": {"command": "files-mcp-server", "args": ["--root", "."], "env": {"FILES_TOKEN": "${MCP_E2E_TOKEN}"}},
+  "search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_E2E_TOKEN}"}},
+  "off": {"command": "never", "disabled": true}
+}}"#;
+const TOKEN: &str = "t0ken-for-the-servers";
+
+/// The user's own MCP servers are handed to an agent that has a documented
+/// way to take them, for its work and for nothing else: in the Agent Client
+/// Protocol's shape to the three that speak it, in Claude Code's file of
+/// servers to Claude Code. What the user put in `env` and in a header goes
+/// to the agent and is never printed.
+#[test]
+fn the_users_mcp_servers_go_to_an_agent_for_its_work_and_never_for_a_consultation() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let taking = [
+        ("antigravity", "FAKE_AGY_LOG"),
+        ("copilot-cli", "FAKE_COPILOT_LOG"),
+        ("kiro-cli", "FAKE_KIRO_LOG"),
+        ("claude-code", "FAKE_CLAUDE_LOG"),
+    ];
+    for (provider, variable) in taking {
+        let model = format!("{provider}/default");
+        let protocol = provider != "claude-code";
+        // The servers in the session the protocol's agents were opened
+        // with, or in the file Claude Code was pointed at.
+        let given = |lines: &[serde_json::Value]| -> Option<serde_json::Value> {
+            if protocol {
+                lines
+                    .iter()
+                    .find(|line| line["dir"] == "in" && line["msg"]["method"] == "session/new")
+                    .map(|line| line["msg"]["params"]["mcpServers"].clone())
+            } else {
+                lines
+                    .iter()
+                    .find(|line| line["kind"] == "mcp")
+                    .map(|line| line["value"].clone())
+            }
+        };
+        let run_with = |arguments: &[&str], more: &[(&str, &str)]| {
+            let log = log_file();
+            let mut environment = vec![
+                ("@agent:mcp.json", USERS_SERVERS),
+                ("MCP_E2E_TOKEN", TOKEN),
+                (variable, log.to_str().expect("a path")),
+            ];
+            environment.extend_from_slice(more);
+            let mut all = vec!["-m", model.as_str()];
+            all.extend_from_slice(arguments);
+            let run = goshcoder(&all, &environment);
+            let lines = recorded(&log);
+            let _ = fs::remove_file(&log);
+            (run, lines)
+        };
+
+        // The work itself.
+        let (run, lines) = run_with(&["-tools", "make a hello file"], &[]);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        let servers = given(&lines).unwrap_or_else(|| panic!("{provider}: {lines:?}"));
+        if protocol {
+            // A program, with its variable expanded. The server reached
+            // over HTTP is left out for an agent that does not say it
+            // takes those, and the user is told which.
+            assert_eq!(
+                servers,
+                serde_json::json!([{
+                    "name": "files", "command": "files-mcp-server", "args": ["--root", "."],
+                    "env": [{"name": "FILES_TOKEN", "value": TOKEN}],
+                }]),
+                "{provider}"
+            );
+            assert!(
+                run.output.contains(
+                    "was not given this MCP server: search (it takes no servers reached over HTTP)"
+                ),
+                "{provider}: {}",
+                run.output
+            );
+        } else {
+            assert_eq!(
+                servers["files"],
+                serde_json::json!({"command": "files-mcp-server", "args": ["--root", "."],
+                                   "env": {"FILES_TOKEN": TOKEN}}),
+                "{provider}"
+            );
+            assert_eq!(
+                servers["search"],
+                serde_json::json!({"type": "http", "url": "https://mcp.example.com/mcp",
+                                   "headers": {"Authorization": format!("Bearer {TOKEN}")}}),
+                "{provider}"
+            );
+            // Beside the helper that asks for permission, and nothing else.
+            let names = servers
+                .as_object()
+                .expect("servers")
+                .keys()
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["files", "goshcoder", "search"], "{provider}");
+        }
+        // The agent runs the servers; GoshCoder started none of them
+        // itself, and printed nothing of what is in them.
+        assert!(
+            !run.output.contains("did not start"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(!run.output.contains(TOKEN), "{provider}: {}", run.output);
+
+        // An agent that says it takes servers over HTTP is given that one
+        // too, in the protocol's shape.
+        if protocol {
+            let (run, lines) = run_with(
+                &["-tools", "make a hello file"],
+                &[("FAKE_ACP_MCP_HTTP", "1")],
+            );
+            let servers = given(&lines).unwrap_or_else(|| panic!("{provider}: {lines:?}"));
+            assert_eq!(
+                servers[1],
+                serde_json::json!({"type": "http", "name": "search",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": [{"name": "Authorization", "value": format!("Bearer {TOKEN}")}]}),
+                "{provider}"
+            );
+            assert!(
+                !run.output.contains("was not given"),
+                "{provider}: {}",
+                run.output
+            );
+        }
+
+        // A consultation: no tools were asked for, or they were turned off.
+        for arguments in [
+            &["is it fine to strip hyphens from slugs?"][..],
+            &["-tools=false", "is it fine to strip hyphens from slugs?"],
+        ] {
+            let (run, lines) = run_with(arguments, &[]);
+            assert!(
+                run.output.contains("Recommendation status: revise"),
+                "{provider} {arguments:?}: {}",
+                run.output
+            );
+            if protocol {
+                assert_eq!(
+                    given(&lines),
+                    Some(serde_json::json!([])),
+                    "{provider} {arguments:?}"
+                );
+            } else {
+                assert_eq!(given(&lines), None, "{provider} {arguments:?}: {lines:?}");
+            }
+            let sent = lines.iter().map(ToString::to_string).collect::<String>();
+            assert!(
+                !sent.contains("files-mcp-server"),
+                "{provider} {arguments:?}"
+            );
+            assert!(!sent.contains(TOKEN), "{provider} {arguments:?}");
+            assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
+        }
+    }
+}
+
+/// Codex and Muse Code have no documented way to be handed servers for one
+/// session, so they are handed none, and the user is told, once, that the
+/// agent uses the ones set up in the agent itself.
+#[test]
+fn an_agent_with_no_way_to_take_servers_uses_its_own_and_says_so() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    for (provider, variable, name) in [
+        ("codex-cli", "FAKE_CODEX_LOG", "Codex"),
+        ("muse-code", "FAKE_MUSE_LOG", "Muse Code"),
+    ] {
+        let model = format!("{provider}/default");
+        let log = log_file();
+        let run = goshcoder(
+            &["-m", &model, "-tools", "make a hello file"],
+            &[
+                ("@agent:mcp.json", USERS_SERVERS),
+                ("MCP_E2E_TOKEN", TOKEN),
+                (variable, log.to_str().expect("a path")),
+            ],
+        );
+        let sent = recorded(&log)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        let _ = fs::remove_file(&log);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains(&format!(
+                "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it."
+            )),
+            "{provider}: {}",
+            run.output
+        );
+        assert_eq!(
+            run.output.matches("uses the MCP servers set up in").count(),
+            1,
+            "{provider}: {}",
+            run.output
+        );
+        // Nothing of them reached the agent, and nothing was started here.
+        assert!(
+            !sent.contains("files-mcp-server") && !sent.contains(TOKEN),
+            "{provider}: {sent}"
+        );
+        assert!(
+            !run.output.contains("did not start"),
+            "{provider}: {}",
+            run.output
+        );
+
+        // With no server set up there is nothing to say.
+        let run = goshcoder(&["-m", &model, "-tools", "make a hello file"], &[]);
+        assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
     }
 }
 
