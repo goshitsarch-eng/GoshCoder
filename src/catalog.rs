@@ -624,6 +624,18 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         auth_kind: AuthKind::Agent,
         supports_oauth: false,
     },
+    // GoshCoder runs the user's own Claude Code. In a non-interactive run
+    // these variables make it bill something other than the account it is
+    // signed in to, and GoshCoder passes the environment on as it is.
+    ProviderDefinition {
+        id: crate::agents_claude::PROVIDER_ID,
+        name: "Claude Code",
+        base_url: "agent:claude",
+        key_name: "",
+        env_keys: &crate::agents_claude::BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
     ProviderDefinition {
         id: "minimax",
         name: "MiniMax",

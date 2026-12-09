@@ -620,6 +620,11 @@ fn render_editor(frame: &mut Frame, area: Rect, app: &App, editor: &EditorWindow
     };
     let lines: Vec<Line<'_>> = if app.input.is_empty() {
         let placeholder = match app.prompt.as_ref() {
+            // A choice with something to say about itself (that typed
+            // words are an answer too, or what esc does) says it.
+            Some(prompt) if !prompt.options.is_empty() && !prompt.placeholder.is_empty() => {
+                format!("↑↓ {}", prompt.placeholder)
+            }
             Some(prompt) if !prompt.options.is_empty() => {
                 "↑↓ choose, Enter confirms · esc cancels".to_owned()
             }

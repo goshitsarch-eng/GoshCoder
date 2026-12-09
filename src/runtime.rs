@@ -2151,13 +2151,14 @@ mod tests {
         // Cloudflare needs an account (and gateway) id, which `auth set`
         // prompts for; Aperture is configured by its gateway; Codex, Grok CLI
         // and Meta Muse Code are subscription logins only; Antigravity,
-        // Codex (`codex-cli`) and Muse Code are agents that have to be
-        // installed.
+        // Claude Code, Codex (`codex-cli`) and Muse Code are agents that
+        // have to be installed.
         assert_eq!(
             unconfigured,
             [
                 "antigravity",
                 "aperture",
+                "claude-code",
                 "cloudflare-ai-gateway",
                 "cloudflare-workers-ai",
                 "codex-cli",

@@ -1,5 +1,1993 @@
 //! Claude Code as a driven agent ([`crate::agents`]).
+//!
+//! GoshCoder runs the `claude` program the user installed, as it is, in the
+//! non-interactive mode Anthropic documents for use from other programs
+//! (<https://code.claude.com/docs/en/headless>):
+//!
+//! ```text
+//! claude -p --input-format stream-json --output-format stream-json --verbose
+//! ```
+//!
+//! A message is one line of JSON on its standard input; what it says and
+//! does comes back as lines of JSON on its standard output. Claude Code runs
+//! its own loop with its own tools, permission rules and settings, and signs
+//! in by itself: GoshCoder does not read, hold or pass on its credential,
+//! does not remove or restrict any way it has of signing in, and passes the
+//! environment through unchanged. (That includes `ANTHROPIC_API_KEY` and the
+//! other variables that make a non-interactive run bill something other than
+//! the user's plan; [`BILLING_ENVIRONMENT`] is how GoshCoder tells the user
+//! which it will be.)
+//!
+//! Anthropic's terms for this are on
+//! <https://code.claude.com/docs/en/legal-and-compliance>: a product may run
+//! Claude Code provided the binary is unmodified, each user signs in with
+//! their own credentials and is billed under their own agreement, and the
+//! product's maker has agreed to Anthropic's Commercial Terms of Service.
+//! The name is Anthropic's; GoshCoder says that it runs Claude Code and
+//! names nothing of its own after it.
+//!
+//! Permission prompts come back through the documented
+//! `--permission-prompt-tool`: a tool on an MCP server the run loads, here
+//! GoshCoder's own helper ([`crate::agents_relay`]), which asks the user in
+//! GoshCoder and answers `{"behavior":"allow"}` or
+//! `{"behavior":"deny","message":…}`. A question Claude Code puts to the
+//! user (`AskUserQuestion`) arrives the same way and is answered as the
+//! Agent SDK documents, with the answers in `updatedInput`.
+//!
+//! A consultation gets only the tools that read (`--tools
+//! "Read,Glob,Grep"`, no MCP tools) and no prompt tool, so there is nothing
+//! it can change and nothing it can ask.
+//!
+//! What the documentation leaves open, and what is done about it:
+//!
+//! - the arguments the permission tool is called with are not listed, so
+//!   they are read by the names the Agent SDK uses (`tool_name`, `input`,
+//!   `tool_use_id`) and shown whole when they are not there;
+//! - there is no documented message that stops a turn, so a turn is stopped
+//!   with the interrupt signal the documentation names (and, where a signal
+//!   cannot be sent, by ending the process), and the session is resumed
+//!   with `--resume` for the next message;
+//! - a message sent while a turn runs may or may not get an end of its own,
+//!   so one is only ever sent between turns.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    agents::{
+        self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
+        Finish, Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+    },
+    agents_relay::{self, Asked, Relay, Respond},
+    agents_rpc::{lock, text},
+    llm,
+};
 
 pub const PROVIDER_ID: &str = "claude-code";
 /// The prefix Claude Code's tool calls are recorded under.
 pub const PREFIX: &str = "claude_";
+/// Overrides where the `claude` program is looked for.
+pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_CLAUDE_BIN";
+/// Variables that make a non-interactive Claude Code run bill something
+/// other than the account it is signed in to, in its order of precedence
+/// (<https://code.claude.com/docs/en/authentication>).
+pub const BILLING_ENVIRONMENT: [&str; 5] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
+
+const NAME: &str = "Claude Code";
+/// What a consultation may use: nothing that writes, runs or reaches out.
+const READING_TOOLS: &str = "Read,Glob,Grep";
+const STDERR_TAIL: usize = 12;
+/// Lines of a proposed change shown with the request to allow it.
+const PREVIEW_LINES: usize = 40;
+/// An input larger than this is not sent back with an approval.
+const ECHOED_INPUT: usize = 20_000;
+
+const NOT_INSTALLED: &str = "Claude Code is not installed, or `claude` is not on PATH. Install it from https://code.claude.com/docs/en/setup, run `claude` once and sign in, then try again.";
+const SIGNED_OUT: &str = "Claude Code is not signed in. Run `claude` in a terminal and sign in there (`/login`), then send the message again.";
+
+/// Where the `claude` program is: the override, else the first on `PATH`,
+/// else where its installer puts it.
+pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let mut usual = Vec::new();
+    if let Some(home) = ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| lookup(name).filter(|value| !value.trim().is_empty()))
+    {
+        let home = PathBuf::from(home);
+        let name = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        usual.push(home.join(".local").join("bin").join(name));
+        usual.push(home.join(".claude").join("local").join(name));
+    }
+    agents::find_program("claude", BINARY_ENVIRONMENT, &usual, &lookup)
+}
+
+// ---------------------------------------------------------------------------
+// Starting the program
+
+/// What a run is started with.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    pub arguments: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// A started run.
+pub struct Started {
+    pub input: Box<dyn Write + Send>,
+    pub output: Box<dyn std::io::Read + Send>,
+    pub errors: Option<Box<dyn std::io::Read + Send>>,
+    pub child: Option<Child>,
+    /// Asks the run to end its turn and stay; `false` when it cannot be
+    /// asked and has to be ended instead.
+    pub interrupt: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub type Launcher = Arc<dyn Fn(&Launch) -> Result<Started, Failure> + Send + Sync>;
+
+fn spawn(binary: &Path, launch: &Launch) -> Result<Started, Failure> {
+    let mut command = Command::new(binary);
+    command
+        .args(&launch.arguments)
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::process::detach_console(&mut command);
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Failure::new(FailureKind::NotInstalled, NOT_INSTALLED)
+        } else {
+            Failure::other(format!(
+                "{NAME} could not be started ({}): {error}",
+                binary.display()
+            ))
+        }
+    })?;
+    let input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    let errors = child.stderr.take().expect("piped stderr");
+    let process_id = child.id();
+    Ok(Started {
+        input: Box::new(input),
+        output: Box::new(output),
+        errors: Some(Box::new(errors)),
+        child: Some(child),
+        interrupt: Box::new(move || crate::process::interrupt(process_id)),
+    })
+}
+
+/// One running `claude -p`.
+struct Process {
+    input: Mutex<Box<dyn Write + Send>>,
+    alive: AtomicBool,
+    child: Mutex<Option<Child>>,
+    interrupt: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The reasoning level it was started with.
+    effort: String,
+}
+
+impl Process {
+    fn write(&self, line: &Value) -> Result<(), Failure> {
+        let mut text = line.to_string();
+        text.push('\n');
+        let mut input = lock(&self.input);
+        input
+            .write_all(text.as_bytes())
+            .and_then(|()| input.flush())
+            .map_err(|error| Failure::other(format!("{NAME} is not listening: {error}")))
+    }
+
+    /// Closing its input is how a run is asked to finish; one that stays is
+    /// ended.
+    fn stop(&self, grace: Duration) {
+        self.alive.store(false, Ordering::Release);
+        *lock(&self.input) = Box::new(std::io::sink());
+        if let Some(mut child) = lock(&self.child).take() {
+            thread::spawn(move || {
+                let step = Duration::from_millis(50);
+                let mut waited = Duration::ZERO;
+                while waited < grace {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(step);
+                    waited += step;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One session's view of the output
+
+/// A request for the user that waits for its answer.
+struct Pending {
+    respond: Respond,
+    /// The tool's input, sent back with an approval.
+    input: Value,
+}
+
+#[derive(Default)]
+struct Fold {
+    events: Option<Sender<Event>>,
+    interrupted: bool,
+    /// The response being streamed: its id, and the text and reasoning its
+    /// deltas carried, with how much of each a whole block has accounted
+    /// for.
+    message: String,
+    text: String,
+    text_done: usize,
+    thinking: String,
+    thinking_done: usize,
+    /// Whether an earlier response of this turn produced text, and whether
+    /// this one has.
+    spoke: bool,
+    speaking: bool,
+    /// Tool calls announced, and for an edit what it changes.
+    tools: BTreeMap<String, String>,
+    pending: BTreeMap<String, Pending>,
+    /// The asks' ids by the relay's number for them.
+    asked: BTreeMap<u64, String>,
+    /// The last response's token counts.
+    usage: llm::Usage,
+}
+
+struct Shared {
+    /// Claude Code's id for the session.
+    session: Mutex<String>,
+    cwd: PathBuf,
+    fold: Mutex<Fold>,
+    /// Whether Claude Code has the session: it has said so, or ended a turn
+    /// in it.
+    known: AtomicBool,
+    /// What it wrote that was not a line of JSON, and its standard error.
+    noise: Mutex<VecDeque<String>>,
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        let mut fold = lock(&self.fold);
+        let last = matches!(event, Event::Finished(_));
+        if let Some(events) = &fold.events {
+            let _ = events.send(event);
+        }
+        if last {
+            fold.events = None;
+        }
+    }
+
+    fn note(&self, line: String) {
+        let mut noise = lock(&self.noise);
+        if noise.len() >= STDERR_TAIL {
+            noise.pop_front();
+        }
+        noise.push_back(line);
+    }
+
+    fn noise(&self) -> String {
+        lock(&self.noise)
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn line(&self, line: &Value) {
+        // What a subagent says and does is inside the call that started it.
+        let nested = line
+            .get("parent_tool_use_id")
+            .is_some_and(|parent| !parent.is_null());
+        match text(Some(line), "type").as_str() {
+            "system" => {
+                if text(Some(line), "subtype") == "init" {
+                    let session = text(Some(line), "session_id");
+                    if !session.is_empty() {
+                        *lock(&self.session) = session;
+                    }
+                    self.known.store(true, Ordering::Release);
+                }
+            }
+            "stream_event" if !nested => self.streamed(line.get("event")),
+            "assistant" if !nested => self.said(line.get("message")),
+            "user" if !nested => self.returned(line.get("message")),
+            "result" => self.ended(line),
+            _ => {}
+        }
+    }
+
+    /// One event of the response as the model produces it.
+    fn streamed(&self, event: Option<&Value>) {
+        let produced = {
+            let mut fold = lock(&self.fold);
+            match text(event, "type").as_str() {
+                "message_start" => {
+                    fold.message = text(event.and_then(|event| event.get("message")), "id");
+                    fold.text.clear();
+                    fold.text_done = 0;
+                    fold.thinking.clear();
+                    fold.thinking_done = 0;
+                    fold.speaking = false;
+                    None
+                }
+                "content_block_delta" => {
+                    let delta = event.and_then(|event| event.get("delta"));
+                    match text(delta, "type").as_str() {
+                        "text_delta" => {
+                            let words = text(delta, "text");
+                            (!words.is_empty()).then(|| {
+                                let lead = fold.paragraph();
+                                fold.text.push_str(&words);
+                                Event::Text(format!("{lead}{words}"))
+                            })
+                        }
+                        "thinking_delta" => {
+                            let words = text(delta, "thinking");
+                            (!words.is_empty()).then(|| {
+                                fold.thinking.push_str(&words);
+                                Event::Thinking(words)
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(event) = produced {
+            self.emit(event);
+        }
+    }
+
+    /// A whole block of the response: text and reasoning the deltas did not
+    /// carry, and tool calls.
+    fn said(&self, message: Option<&Value>) {
+        let id = text(message, "id");
+        let mut events = Vec::new();
+        {
+            let mut fold = lock(&self.fold);
+            if fold.message != id {
+                // A response that was not streamed.
+                fold.message.clone_from(&id);
+                fold.text.clear();
+                fold.text_done = 0;
+                fold.thinking.clear();
+                fold.thinking_done = 0;
+                fold.speaking = false;
+            }
+            if let Some(usage) = message.and_then(|message| message.get("usage")) {
+                fold.usage = usage_of(usage);
+            }
+            for block in message
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match text(Some(block), "type").as_str() {
+                    "text" => {
+                        let whole = text(Some(block), "text");
+                        let fold = &mut *fold;
+                        let rest = remainder(&fold.text, &mut fold.text_done, &whole);
+                        if !rest.is_empty() {
+                            let lead = fold.paragraph();
+                            events.push(Event::Text(format!("{lead}{rest}")));
+                        }
+                    }
+                    "thinking" => {
+                        let whole = text(Some(block), "thinking");
+                        let fold = &mut *fold;
+                        let rest = remainder(&fold.thinking, &mut fold.thinking_done, &whole);
+                        if !rest.is_empty() {
+                            events.push(Event::Thinking(rest));
+                        }
+                    }
+                    "tool_use" => {
+                        let call = text(Some(block), "id");
+                        if call.is_empty() || fold.tools.contains_key(&call) {
+                            continue;
+                        }
+                        let start = tool_start(&call, block);
+                        fold.tools.insert(call, change_of(&start));
+                        events.push(Event::ToolStarted(start));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    /// The results of tool calls, which come back as a user message.
+    fn returned(&self, message: Option<&Value>) {
+        let mut events = Vec::new();
+        {
+            let mut fold = lock(&self.fold);
+            for block in message
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if text(Some(block), "type") != "tool_result" {
+                    continue;
+                }
+                let call = text(Some(block), "tool_use_id");
+                let Some(change) = fold.tools.get_mut(&call) else {
+                    continue;
+                };
+                let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                let output = match block.get("content") {
+                    Some(Value::String(words)) => words.clone(),
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .map(|part| text(Some(part), "text"))
+                        .filter(|words| !words.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                events.push(Event::ToolFinished(ToolEnd {
+                    id: call,
+                    output,
+                    is_error,
+                    diff: if is_error {
+                        String::new()
+                    } else {
+                        std::mem::take(change)
+                    },
+                }));
+            }
+        }
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    /// The end of a turn.
+    fn ended(&self, line: &Value) {
+        self.known.store(true, Ordering::Release);
+        let session = text(Some(line), "session_id");
+        if !session.is_empty() {
+            *lock(&self.session) = session;
+        }
+        let (interrupted, mut usage) = {
+            let fold = lock(&self.fold);
+            (fold.interrupted, fold.usage.clone())
+        };
+        if usage.total_tokens == 0
+            && let Some(counted) = line.get("usage")
+        {
+            usage = usage_of(counted);
+        }
+        let words = text(Some(line), "result");
+        let failed = line.get("is_error").and_then(Value::as_bool) == Some(true);
+        let subtype = text(Some(line), "subtype");
+        let mut notice = None;
+        let outcome = if interrupted {
+            Outcome::Cancelled
+        } else if subtype == "error_max_turns" {
+            notice = Some(format!(
+                "{NAME} stopped at its limit of steps for one turn. Send \"continue\" to go on."
+            ));
+            Outcome::Completed
+        } else if failed || subtype.starts_with("error") {
+            Outcome::Failed(failure_of(&if words.is_empty() {
+                self.noise()
+            } else {
+                words
+            }))
+        } else {
+            Outcome::Completed
+        };
+        if let Some(notice) = notice {
+            self.emit(Event::Notice(notice));
+        }
+        self.abandon_requests("The turn is over.");
+        self.emit(Event::Finished(Finish { outcome, usage }));
+    }
+
+    /// The program ended.
+    fn exited(&self) {
+        let (open, interrupted) = {
+            let fold = lock(&self.fold);
+            (fold.events.is_some(), fold.interrupted)
+        };
+        if !open {
+            return;
+        }
+        self.abandon_requests("The turn is over.");
+        let outcome = if interrupted {
+            Outcome::Cancelled
+        } else {
+            let noise = self.noise();
+            Outcome::Failed(if noise.trim().is_empty() {
+                Failure::other(format!("{NAME} stopped running."))
+            } else {
+                failure_of(&noise)
+            })
+        };
+        self.emit(Event::Finished(Finish {
+            outcome,
+            usage: llm::Usage::default(),
+        }));
+    }
+
+    /// Every request still open is refused and withdrawn.
+    fn abandon_requests(&self, reason: &str) {
+        let pending = {
+            let mut fold = lock(&self.fold);
+            fold.asked.clear();
+            std::mem::take(&mut fold.pending)
+        };
+        for (ask, pending) in pending {
+            (pending.respond)(json!({"behavior": "deny", "message": reason}));
+            self.emit(Event::Settled { id: ask });
+        }
+    }
+}
+
+impl Fold {
+    /// What goes before the first text of a response that follows another's.
+    fn paragraph(&mut self) -> &'static str {
+        let lead = if self.spoke && !self.speaking {
+            "\n\n"
+        } else {
+            ""
+        };
+        self.spoke = true;
+        self.speaking = true;
+        lead
+    }
+}
+
+/// The part of `whole` the deltas have not carried yet, given what they
+/// carried (`streamed`) and how much of that earlier blocks accounted for.
+fn remainder(streamed: &str, done: &mut usize, whole: &str) -> String {
+    let unclaimed = streamed.get(*done..).unwrap_or_default();
+    if unclaimed.starts_with(whole) {
+        *done += whole.len();
+        return String::new();
+    }
+    // The deltas carried the beginning of it, or nothing.
+    *done = streamed.len();
+    whole
+        .strip_prefix(unclaimed)
+        .unwrap_or(if unclaimed.is_empty() { whole } else { "" })
+        .to_owned()
+}
+
+fn usage_of(usage: &Value) -> llm::Usage {
+    let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let input = count("input_tokens");
+    let output = count("output_tokens");
+    let read = count("cache_read_input_tokens");
+    let written = count("cache_creation_input_tokens");
+    llm::Usage {
+        input,
+        output,
+        cache_read: read,
+        cache_write: written,
+        total_tokens: input + output + read + written,
+        ..llm::Usage::default()
+    }
+}
+
+/// What a failure is, read from what Claude Code says about it: the
+/// messages are the ones its error reference lists.
+fn failure_of(words: &str) -> Failure {
+    let lower = words.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if has(&["no conversation found with session id"]) {
+        return Failure::new(
+            FailureKind::NoSession,
+            format!("{NAME} no longer has that session."),
+        );
+    }
+    if has(&[
+        "not logged in",
+        "please run /login",
+        "failed to authenticate",
+        "authentication_failed",
+        "oauth session expired",
+    ]) {
+        return Failure::new(FailureKind::SignedOut, SIGNED_OUT);
+    }
+    if has(&[
+        "you've hit your",
+        "usage limit",
+        "spend limit",
+        "credit balance",
+    ]) {
+        return Failure::new(
+            FailureKind::Quota,
+            format!(
+                "{NAME}'s usage allowance is used up. GoshCoder does not switch to another account or to pay-as-you-go on its own. ({})",
+                words.trim()
+            ),
+        );
+    }
+    if words.trim().is_empty() {
+        Failure::other(format!("{NAME} failed without saying why."))
+    } else {
+        Failure::other(format!("{NAME}: {}", words.trim()))
+    }
+}
+
+fn input_text(input: &Value, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        input
+            .get(*name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// What one of Claude Code's tools does, by the tool's name.
+fn activity_of(tool: &str, input: &Value) -> Activity {
+    let path = input_text(input, &["file_path", "notebook_path", "path"]);
+    match tool {
+        "Bash" => input_text(input, &["command"])
+            .map_or(Activity::Other, |command| Activity::Shell { command }),
+        "Edit" | "MultiEdit" | "NotebookEdit" => {
+            path.map_or(Activity::Other, |path| Activity::Edit { path })
+        }
+        "Write" => path.map_or(Activity::Other, |path| Activity::Write { path }),
+        "Read" => path.map_or(Activity::Other, |path| Activity::Read { path }),
+        "Grep" | "Glob" => input_text(input, &["pattern"])
+            .map_or(Activity::Other, |pattern| Activity::Search { pattern }),
+        other => {
+            let arguments = input
+                .as_object()
+                .map(|object| object.clone().into_iter().collect())
+                .unwrap_or_default();
+            agents::classify(other, &arguments)
+        }
+    }
+}
+
+fn tool_start(id: &str, block: &Value) -> ToolStart {
+    let name = text(Some(block), "name");
+    let mut input = block.get("input").cloned().unwrap_or(Value::Null);
+    // A question is shown by what it asks, not by its form.
+    if name == "AskUserQuestion" {
+        let asked = input
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|questions| {
+                questions
+                    .iter()
+                    .map(|question| text(Some(question), "question"))
+                    .filter(|question| !question.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .unwrap_or_default();
+        input = json!({"question": asked});
+    }
+    ToolStart {
+        id: id.to_owned(),
+        activity: activity_of(&name, &input),
+        label: input_text(&input, &["description"]).unwrap_or_default(),
+        arguments: input
+            .as_object()
+            .map(|object| object.clone().into_iter().collect())
+            .unwrap_or_default(),
+        name,
+    }
+}
+
+/// What an edit changes, as a diff, from the text it replaces.
+fn change_of(start: &ToolStart) -> String {
+    let argument = |name: &str| start.arguments.get(name).and_then(Value::as_str);
+    match (argument("old_string"), argument("new_string")) {
+        (Some(old), Some(new)) => agents::line_diff(old, new),
+        _ => String::new(),
+    }
+}
+
+/// A request for permission, in words.
+fn approval(tool: &str, input: &Value, cwd: &Path) -> (String, String) {
+    let path = || {
+        input_text(input, &["file_path", "notebook_path", "path"])
+            .map(|path| agents::workspace_path(&path, cwd))
+            .unwrap_or_default()
+    };
+    match tool {
+        "Bash" => (
+            "Run this command?".to_owned(),
+            input_text(input, &["command"]).unwrap_or_default(),
+        ),
+        "Edit" | "MultiEdit" | "NotebookEdit" => {
+            let change = match (
+                input.get("old_string").and_then(Value::as_str),
+                input.get("new_string").and_then(Value::as_str),
+            ) {
+                (Some(old), Some(new)) => {
+                    agents::clip_lines(&agents::line_diff(old, new), PREVIEW_LINES)
+                }
+                _ => String::new(),
+            };
+            let detail = if change.is_empty() {
+                path()
+            } else {
+                format!("{}\n\n{change}", path())
+            };
+            ("Change this file?".to_owned(), detail)
+        }
+        "Write" => ("Write this file?".to_owned(), path()),
+        "Read" => ("Read this file?".to_owned(), path()),
+        "WebFetch" => (
+            "Fetch this address?".to_owned(),
+            input_text(input, &["url"]).unwrap_or_default(),
+        ),
+        "WebSearch" => (
+            "Search the web for this?".to_owned(),
+            input_text(input, &["query"]).unwrap_or_default(),
+        ),
+        other => {
+            let what = if other.is_empty() { "this" } else { other };
+            let detail = match input {
+                Value::Null => String::new(),
+                input => serde_json::to_string_pretty(input).unwrap_or_default(),
+            };
+            (format!("Allow {what}?"), detail)
+        }
+    }
+}
+
+impl Asked for Shared {
+    fn ask(&self, number: u64, request: &Value, respond: Respond) {
+        // The names the Agent SDK gives these; a request that has none of
+        // them is shown as it came.
+        let named = |names: &[&str]| names.iter().find_map(|name| request.get(*name));
+        let tool = named(&["tool_name", "toolName", "name"])
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let input = named(&["input", "tool_input", "arguments"]).cloned();
+        let call = named(&["tool_use_id", "toolUseId"])
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let id = format!("permission-{number}");
+        let shown = input.clone().unwrap_or_else(|| request.clone());
+        let questions = (tool == "AskUserQuestion")
+            .then(|| shown.get("questions").and_then(Value::as_array))
+            .flatten();
+        let (title, detail, kind) = match questions {
+            Some(questions) => (
+                "A question".to_owned(),
+                String::new(),
+                AskKind::Questions(
+                    questions
+                        .iter()
+                        .map(|question| {
+                            let words = text(Some(question), "question");
+                            Question {
+                                // Answers are keyed by the question's text.
+                                id: words.clone(),
+                                header: text(Some(question), "header"),
+                                text: words,
+                                options: question
+                                    .get("options")
+                                    .and_then(Value::as_array)
+                                    .map(|options| {
+                                        options
+                                            .iter()
+                                            .map(|option| {
+                                                (
+                                                    text(Some(option), "label"),
+                                                    text(Some(option), "description"),
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                multiple: question.get("multiSelect").and_then(Value::as_bool)
+                                    == Some(true),
+                            }
+                        })
+                        .collect(),
+                ),
+            ),
+            None => {
+                let (title, detail) = approval(&tool, &shown, &self.cwd);
+                let choices = vec![
+                    Choice {
+                        id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        allows: true,
+                        ..Choice::default()
+                    },
+                    Choice {
+                        id: "deny".to_owned(),
+                        label: "Deny".to_owned(),
+                        allows: false,
+                        note: String::new(),
+                        takes_feedback: true,
+                    },
+                ];
+                (title, detail, AskKind::Approval(choices))
+            }
+        };
+        {
+            let mut fold = lock(&self.fold);
+            // Nobody is in a turn to be asked.
+            if fold.events.is_none() {
+                drop(fold);
+                respond(json!({"behavior": "deny", "message": "Nobody is there to allow this."}));
+                return;
+            }
+            fold.asked.insert(number, id.clone());
+            fold.pending.insert(
+                id.clone(),
+                Pending {
+                    respond,
+                    input: input.unwrap_or(Value::Null),
+                },
+            );
+        }
+        self.emit(Event::Asked(Ask {
+            id,
+            tool: Some(call).filter(|call| !call.is_empty()),
+            title,
+            detail,
+            kind,
+            token: Value::Null,
+        }));
+    }
+
+    fn cancel(&self, number: u64) {
+        let withdrawn = {
+            let mut fold = lock(&self.fold);
+            fold.asked.remove(&number).inspect(|id| {
+                fold.pending.remove(id);
+            })
+        };
+        if let Some(id) = withdrawn {
+            self.emit(Event::Settled { id });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver, session and control
+
+/// Claude Code, run as `claude -p` with JSON on its standard streams.
+pub struct ClaudeDriver {
+    launcher: Launcher,
+    /// Where permission prompts come back; none in tests that ask nothing.
+    relay: Option<Arc<Relay>>,
+    /// The program the helper is: this one.
+    helper: PathBuf,
+    /// How long a run asked to finish is given before it is ended.
+    stop_grace: Duration,
+}
+
+impl ClaudeDriver {
+    /// The driver for the `claude` program on this computer.
+    pub fn new(lookup: agents::Lookup) -> Self {
+        let launcher: Launcher = Arc::new(move |launch| {
+            let binary = find_binary(|name| lookup(name))
+                .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
+            spawn(&binary, launch)
+        });
+        Self::with_launcher(launcher, Relay::shared().ok())
+    }
+
+    pub fn with_launcher(launcher: Launcher, relay: Option<Arc<Relay>>) -> Self {
+        Self {
+            launcher,
+            relay,
+            helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("goshcoder")),
+            stop_grace: Duration::from_secs(3),
+        }
+    }
+}
+
+impl Driver for ClaudeDriver {
+    fn provider(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn prefix(&self) -> &'static str {
+        PREFIX
+    }
+
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        let resumed = spec.resume.is_some();
+        // A session's id is GoshCoder's to choose, so it is known before
+        // the program has said anything.
+        let session = spec
+            .resume
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let shared = Arc::new(Shared {
+            session: Mutex::new(session),
+            cwd: cwd.clone(),
+            fold: Mutex::new(Fold::default()),
+            known: AtomicBool::new(resumed),
+            noise: Mutex::new(VecDeque::new()),
+        });
+        // Files the run is pointed at: its instructions, and where to find
+        // the helper that asks. Only the user can read them.
+        let files = private_directory()?;
+        let mut arguments = Vec::new();
+        let mut instructions = spec.instructions.trim().to_owned();
+        let mut registration = None;
+        match spec.role {
+            Role::Consult => {
+                arguments.extend(
+                    ["--tools", READING_TOOLS, "--disallowedTools", "mcp__*"].map(str::to_owned),
+                );
+                if !instructions.is_empty() {
+                    instructions.push_str(agents::READ_ONLY_RULE);
+                }
+            }
+            Role::Coding => {
+                if let Some(relay) = &self.relay {
+                    let key = uuid::Uuid::now_v7().to_string();
+                    registration =
+                        Some(relay.register(&key, Arc::clone(&shared) as Arc<dyn Asked>));
+                    let config = files.join("mcp.json");
+                    let mut servers = Map::new();
+                    servers.insert(
+                        agents_relay::SERVER.to_owned(),
+                        json!({
+                            "command": self.helper.to_string_lossy(),
+                            "args": [agents_relay::SUBCOMMAND],
+                            "env": relay.environment(&key),
+                        }),
+                    );
+                    write_private(&config, &json!({"mcpServers": servers}).to_string())?;
+                    arguments.extend([
+                        "--mcp-config".to_owned(),
+                        config.to_string_lossy().into_owned(),
+                        "--permission-prompt-tool".to_owned(),
+                        format!("mcp__{}__{}", agents_relay::SERVER, agents_relay::TOOL),
+                    ]);
+                }
+            }
+        }
+        if !instructions.is_empty() {
+            let file = files.join("instructions.md");
+            write_private(&file, &instructions)?;
+            arguments.extend([
+                "--append-system-prompt-file".to_owned(),
+                file.to_string_lossy().into_owned(),
+            ]);
+        }
+        if let Some(model) = spec.model_choice() {
+            arguments.extend(["--model".to_owned(), model.to_owned()]);
+        }
+        Ok(Box::new(ClaudeSession {
+            launcher: Arc::clone(&self.launcher),
+            shared,
+            cwd,
+            arguments,
+            files,
+            process: None,
+            stop_grace: self.stop_grace,
+            _registration: registration,
+        }))
+    }
+}
+
+/// A directory of this user's for one session's files.
+fn private_directory() -> Result<PathBuf, Failure> {
+    let directory = std::env::temp_dir().join(format!("goshcoder-agent-{}", uuid::Uuid::now_v7()));
+    let made = std::fs::create_dir_all(&directory).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    });
+    made.map(|()| directory.clone()).map_err(|error| {
+        Failure::other(format!(
+            "GoshCoder could not make {} for {NAME}: {error}",
+            directory.display()
+        ))
+    })
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), Failure> {
+    let written = std::fs::write(path, contents).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    });
+    written.map_err(|error| {
+        Failure::other(format!(
+            "GoshCoder could not write {} for {NAME}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Claude Code's name for one of GoshCoder's reasoning levels.
+fn effort_name(effort: &str) -> &str {
+    match effort {
+        // The least it has a name for.
+        "minimal" => "low",
+        other => other,
+    }
+}
+
+struct ClaudeSession {
+    launcher: Launcher,
+    shared: Arc<Shared>,
+    cwd: PathBuf,
+    /// What every run of this session is started with.
+    arguments: Vec<String>,
+    files: PathBuf,
+    process: Option<Arc<Process>>,
+    stop_grace: Duration,
+    _registration: Option<agents_relay::Registration>,
+}
+
+impl ClaudeSession {
+    /// The running program, started (or started again, continuing the
+    /// session) if there is none or the reasoning level changed.
+    fn process(&mut self, effort: &str) -> Result<Arc<Process>, Failure> {
+        if let Some(process) = self.process.take() {
+            if process.alive.load(Ordering::Acquire) && process.effort == effort {
+                self.process = Some(Arc::clone(&process));
+                return Ok(process);
+            }
+            // The level is set when a run starts.
+            process.stop(self.stop_grace);
+        }
+        let mut arguments = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let session = lock(&self.shared.session).clone();
+        let flag = if self.shared.known.load(Ordering::Acquire) {
+            "--resume"
+        } else {
+            "--session-id"
+        };
+        arguments.extend([flag.to_owned(), session]);
+        if !effort.is_empty() {
+            arguments.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
+        arguments.extend(self.arguments.iter().cloned());
+        let started = (self.launcher)(&Launch {
+            arguments,
+            cwd: self.cwd.clone(),
+        })?;
+        let process = Arc::new(Process {
+            input: Mutex::new(started.input),
+            alive: AtomicBool::new(true),
+            child: Mutex::new(started.child),
+            interrupt: started.interrupt,
+            effort: effort.to_owned(),
+        });
+        lock(&self.shared.noise).clear();
+        if let Some(errors) = started.errors {
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                    shared.note(line);
+                }
+            });
+        }
+        let shared = Arc::clone(&self.shared);
+        let reading = Arc::clone(&process);
+        let output = started.output;
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(value) if value.is_object() => shared.line(&value),
+                    _ if !line.trim().is_empty() => shared.note(line),
+                    _ => {}
+                }
+            }
+            reading.alive.store(false, Ordering::Release);
+            // Its last words may still be on their way.
+            thread::sleep(Duration::from_millis(50));
+            shared.exited();
+        });
+        self.process = Some(Arc::clone(&process));
+        Ok(process)
+    }
+}
+
+impl Session for ClaudeSession {
+    fn id(&self) -> String {
+        lock(&self.shared.session).clone()
+    }
+
+    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        let process = self.process(effort_name(effort))?;
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            ..Fold::default()
+        };
+        let line = json!({
+            "type": "user",
+            "message": {"role": "user", "content": message},
+            "parent_tool_use_id": null,
+        });
+        if let Err(failure) = process.write(&line) {
+            lock(&self.shared.fold).events = None;
+            // It ended before it could be told anything: what it said on
+            // its way out says why.
+            thread::sleep(Duration::from_millis(150));
+            let noise = self.shared.noise();
+            return Err(if noise.trim().is_empty() {
+                failure
+            } else {
+                failure_of(&noise)
+            });
+        }
+        Ok(Running {
+            events: receiver,
+            control: Arc::new(ClaudeControl {
+                process,
+                shared: Arc::clone(&self.shared),
+                stop_grace: self.stop_grace,
+            }),
+        })
+    }
+
+    fn close(&mut self) {
+        if let Some(process) = self.process.take() {
+            process.stop(self.stop_grace);
+        }
+        self.shared.abandon_requests("The session was closed.");
+        let _ = std::fs::remove_dir_all(&self.files);
+        self.shared
+            .emit(Event::Finished(Finish::failed(Failure::other(
+                "The session was closed.",
+            ))));
+    }
+}
+
+impl Drop for ClaudeSession {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            process.stop(self.stop_grace);
+        }
+        let _ = std::fs::remove_dir_all(&self.files);
+    }
+}
+
+struct ClaudeControl {
+    process: Arc<Process>,
+    shared: Arc<Shared>,
+    stop_grace: Duration,
+}
+
+impl Control for ClaudeControl {
+    fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
+        let pending = {
+            let mut fold = lock(&self.shared.fold);
+            fold.asked.retain(|_, id| *id != ask.id);
+            fold.pending.remove(&ask.id)
+        };
+        // Already answered: the turn was stopped meanwhile.
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let allow = |input: Value| {
+            let mut answer = json!({"behavior": "allow"});
+            // Sent back so that versions which need it keep the input;
+            // left out when it is large, as the documentation asks.
+            if input.is_object() && input.to_string().len() <= ECHOED_INPUT {
+                answer["updatedInput"] = input;
+            }
+            answer
+        };
+        let deny = |message: &str| json!({"behavior": "deny", "message": message});
+        let answer = match (&ask.kind, reply) {
+            (AskKind::Approval(_), Reply::Choice { id, .. }) if id == "allow" => {
+                allow(pending.input)
+            }
+            (AskKind::Approval(_), Reply::Choice { feedback, .. }) => {
+                if feedback.trim().is_empty() {
+                    deny("The user did not allow this.")
+                } else {
+                    deny(&format!("Not allowed: {}", feedback.trim()))
+                }
+            }
+            (AskKind::Questions(_), Reply::Answers(answers)) => {
+                // The questions as asked, with the answers by their text.
+                let mut input = pending.input;
+                input["answers"] = Value::Object(answers.iter().map(answer_entry).collect());
+                json!({"behavior": "allow", "updatedInput": input})
+            }
+            (AskKind::Questions(_), _) => deny("The user did not answer."),
+            (AskKind::Approval(_), _) => deny("Nobody was there to allow this."),
+        };
+        (pending.respond)(answer);
+        Ok(())
+    }
+
+    fn interrupt(&self) -> Result<(), Failure> {
+        lock(&self.shared.fold).interrupted = true;
+        self.shared.abandon_requests("The user stopped the turn.");
+        // The signal ends the turn and leaves the run; where it cannot be
+        // sent the run is ended, and the session continues in another.
+        if !(self.process.interrupt)() {
+            self.process
+                .stop(self.stop_grace.min(Duration::from_millis(200)));
+        }
+        Ok(())
+    }
+
+    fn steer(&self, _message: &str) -> Result<(), Failure> {
+        Err(Failure::new(
+            FailureKind::Later,
+            format!("{NAME} is given a new message when its turn is over."),
+        ))
+    }
+}
+
+/// One question's answer as Claude Code takes it: the labels chosen, joined,
+/// or what was typed.
+fn answer_entry(answer: &Answer) -> (String, Value) {
+    let given = if answer.selected.is_empty() {
+        answer.text.clone()
+    } else {
+        answer.selected.join(", ")
+    };
+    (answer.question.clone(), json!(given))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    type Say = Arc<dyn Fn(Value) + Send + Sync>;
+    /// Plays one run: given each line GoshCoder writes, says lines back.
+    type Play = Arc<dyn Fn(&Value, &Say) + Send + Sync>;
+
+    /// Runs of a fake program: what each was started with and was told.
+    struct Fake {
+        launches: Arc<Mutex<Vec<Launch>>>,
+        heard: Arc<Mutex<Vec<Value>>>,
+        interrupts: Arc<Mutex<usize>>,
+        launcher: Launcher,
+    }
+
+    /// `on_interrupt` is what the program says when it is interrupted;
+    /// `None` is a program that cannot be signalled.
+    fn fake(play: Play, on_interrupt: Option<Value>) -> Fake {
+        let launches = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let interrupts = Arc::new(Mutex::new(0));
+        let (launched, told, interrupted) = (
+            Arc::clone(&launches),
+            Arc::clone(&heard),
+            Arc::clone(&interrupts),
+        );
+        let launcher: Launcher = Arc::new(move |launch| {
+            lock(&launched).push(launch.clone());
+            let (reads, says) = std::io::pipe().expect("pipe");
+            let (hears, writes) = std::io::pipe().expect("pipe");
+            let says = Arc::new(Mutex::new(Some(says)));
+            let say: Say = {
+                let says = Arc::clone(&says);
+                Arc::new(move |line: Value| {
+                    if let Some(says) = lock(&says).as_mut() {
+                        let _ = writeln!(says, "{line}");
+                    }
+                })
+            };
+            let (play, told) = (Arc::clone(&play), Arc::clone(&told));
+            let speaking = Arc::clone(&say);
+            let closing = Arc::clone(&says);
+            thread::spawn(move || {
+                for line in BufReader::new(hears).lines().map_while(Result::ok) {
+                    let line = serde_json::from_str::<Value>(&line).expect("JSON");
+                    lock(&told).push(line.clone());
+                    play(&line, &speaking);
+                }
+                // Its input closed: the program ends.
+                lock(&closing).take();
+            });
+            let (count, answer, say) = (
+                Arc::clone(&interrupted),
+                on_interrupt.clone(),
+                Arc::clone(&say),
+            );
+            Ok(Started {
+                input: Box::new(writes),
+                output: Box::new(reads),
+                errors: None,
+                child: None,
+                interrupt: Box::new(move || {
+                    *lock(&count) += 1;
+                    match &answer {
+                        Some(line) => {
+                            say(line.clone());
+                            true
+                        }
+                        None => false,
+                    }
+                }),
+            })
+        });
+        Fake {
+            launches,
+            heard,
+            interrupts,
+            launcher,
+        }
+    }
+
+    fn driver(fake: &Fake, relay: Option<Arc<Relay>>) -> ClaudeDriver {
+        let mut driver = ClaudeDriver::with_launcher(Arc::clone(&fake.launcher), relay);
+        driver.stop_grace = Duration::from_millis(100);
+        driver
+    }
+
+    fn spec(role: Role) -> Spec {
+        Spec {
+            cwd: std::env::temp_dir(),
+            model: agents::DEFAULT_MODEL.to_owned(),
+            role,
+            resume: None,
+            instructions: String::new(),
+        }
+    }
+
+    fn collect(events: &Receiver<Event>) -> Vec<Event> {
+        let mut collected = Vec::new();
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the turn ends");
+            let last = matches!(event, Event::Finished(_));
+            collected.push(event);
+            if last {
+                return collected;
+            }
+        }
+    }
+
+    fn next(events: &Receiver<Event>, wanted: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an event");
+            if wanted(&event) {
+                return event;
+            }
+        }
+    }
+
+    fn result(subtype: &str, words: &str, is_error: bool) -> Value {
+        json!({"type": "result", "subtype": subtype, "is_error": is_error, "result": words,
+               "session_id": "sess-1", "num_turns": 1, "total_cost_usd": 0.0,
+               "usage": {"input_tokens": 9, "output_tokens": 9}})
+    }
+
+    fn delta(kind: &str, field: &str, words: &str) -> Value {
+        json!({"type": "stream_event", "session_id": "sess-1", "parent_tool_use_id": null,
+               "event": {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": kind, field: words}}})
+    }
+
+    fn message_start(id: &str) -> Value {
+        json!({"type": "stream_event", "session_id": "sess-1", "parent_tool_use_id": null,
+               "event": {"type": "message_start", "message": {"id": id, "role": "assistant"}}})
+    }
+
+    fn assistant(id: &str, block: Value) -> Value {
+        json!({"type": "assistant", "session_id": "sess-1", "parent_tool_use_id": null,
+               "message": {"id": id, "role": "assistant", "content": [block],
+                           "usage": {"input_tokens": 100, "output_tokens": 20,
+                                     "cache_read_input_tokens": 600, "cache_creation_input_tokens": 30}}})
+    }
+
+    fn flag<'a>(launch: &'a Launch, name: &str) -> Option<&'a str> {
+        launch
+            .arguments
+            .iter()
+            .position(|argument| argument == name)
+            .and_then(|at| launch.arguments.get(at + 1))
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn a_turn_is_a_line_of_json_in_and_events_out() {
+        let fake = fake(
+            Arc::new(|_, say| {
+                say(
+                    json!({"type": "system", "subtype": "init", "session_id": "sess-1",
+                           "model": "claude-sonnet-5", "tools": ["Bash"], "mcp_servers": []}),
+                );
+                say(message_start("msg_1"));
+                say(delta("thinking_delta", "thinking", "Tests first."));
+                say(assistant(
+                    "msg_1",
+                    json!({"type": "thinking", "thinking": "Tests first."}),
+                ));
+                say(delta("text_delta", "text", "Running "));
+                say(delta("text_delta", "text", "the tests."));
+                say(assistant(
+                    "msg_1",
+                    json!({"type": "text", "text": "Running the tests."}),
+                ));
+                say(assistant(
+                    "msg_1",
+                    json!({"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                    "input": {"command": "cargo test", "description": "Run the tests"}}),
+                ));
+                // A subagent's own steps are not this conversation's.
+                say(json!({"type": "assistant", "parent_tool_use_id": "toolu_1",
+                    "message": {"id": "msg_sub", "content": [{"type": "text", "text": "inside"}]}}));
+                say(
+                    json!({"type": "user", "session_id": "sess-1", "parent_tool_use_id": null,
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "3 passed"}], "is_error": false}]}}),
+                );
+                say(message_start("msg_2"));
+                say(delta("text_delta", "text", "All pass."));
+                say(assistant(
+                    "msg_2",
+                    json!({"type": "text", "text": "All pass."}),
+                ));
+                say(result("success", "All pass.", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let chosen = session.id();
+        assert!(uuid::Uuid::parse_str(&chosen).is_ok(), "a valid UUID");
+        let running = session.send("run the tests", "minimal").expect("a turn");
+        let events = collect(&running.events);
+
+        let launch = lock(&fake.launches)[0].clone();
+        assert_eq!(
+            launch.arguments[..7],
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages"
+            ]
+        );
+        assert_eq!(flag(&launch, "--session-id"), Some(chosen.as_str()));
+        assert_eq!(flag(&launch, "--effort"), Some("low"));
+        assert_eq!(flag(&launch, "--model"), None, "its own default");
+        assert!(launch.cwd.is_absolute());
+        assert_eq!(
+            lock(&fake.heard)[0],
+            json!({"type": "user", "message": {"role": "user", "content": "run the tests"},
+                   "parent_tool_use_id": null})
+        );
+
+        let texts = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        // Streamed once, not again when the whole block arrives.
+        assert_eq!(texts, "Running the tests.\n\nAll pass.");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Thinking(_)))
+                .count(),
+            1
+        );
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolStarted(start) => Some(start.clone()),
+                _ => None,
+            })
+            .expect("a tool call");
+        assert_eq!(start.name, "Bash");
+        assert_eq!(start.label, "Run the tests");
+        assert_eq!(
+            start.activity,
+            Activity::Shell {
+                command: "cargo test".to_owned()
+            }
+        );
+        assert!(events.contains(&Event::ToolFinished(ToolEnd {
+            id: "toolu_1".to_owned(),
+            output: "3 passed".to_owned(),
+            is_error: false,
+            diff: String::new(),
+        })));
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed);
+        // The last response's counts, not the turn's sum.
+        assert_eq!(
+            (
+                finish.usage.input,
+                finish.usage.cache_read,
+                finish.usage.output
+            ),
+            (100, 600, 20)
+        );
+        // The session's id is the one Claude Code reports.
+        assert_eq!(session.id(), "sess-1");
+
+        // The next message goes to the same run.
+        collect(&session.send("and again", "minimal").expect("a turn").events);
+        assert_eq!(lock(&fake.launches).len(), 1);
+        // A different level needs a new run, which continues the session.
+        collect(&session.send("think harder", "high").expect("a turn").events);
+        let launches = lock(&fake.launches);
+        assert_eq!(launches.len(), 2);
+        assert_eq!(flag(&launches[1], "--resume"), Some("sess-1"));
+        assert_eq!(flag(&launches[1], "--effort"), Some("high"));
+    }
+
+    #[test]
+    fn text_that_was_not_streamed_is_still_said_once() {
+        let fake = fake(
+            Arc::new(|_, say| {
+                // No deltas at all.
+                say(assistant(
+                    "msg_1",
+                    json!({"type": "text", "text": "Hello."}),
+                ));
+                // Deltas that carried only the beginning.
+                say(message_start("msg_2"));
+                say(delta("text_delta", "text", "Half"));
+                say(assistant(
+                    "msg_2",
+                    json!({"type": "text", "text": "Half and whole."}),
+                ));
+                say(result("success", "", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let events = collect(&session.send("hi", "").expect("a turn").events);
+        let texts = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(texts, "Hello.\n\nHalf and whole.");
+        assert_eq!(flag(&lock(&fake.launches)[0], "--effort"), None);
+    }
+
+    #[test]
+    fn permission_is_asked_through_the_helper_and_answered_as_claude_code_reads_it() {
+        let relay = Relay::start().expect("a relay");
+        let fake = fake(Arc::new(|_, _| {}), None);
+        let driver = driver(&fake, Some(Arc::clone(&relay)));
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("edit it", "").expect("a turn");
+
+        // The run is pointed at the helper by a file only the user reads.
+        let launch = lock(&fake.launches)[0].clone();
+        assert_eq!(
+            flag(&launch, "--permission-prompt-tool"),
+            Some("mcp__goshcoder__approve")
+        );
+        let config = PathBuf::from(flag(&launch, "--mcp-config").expect("a configuration"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config)
+                .expect("the file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "nobody else reads the token");
+        }
+        let servers: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).expect("the file"))
+                .expect("JSON");
+        let helper = &servers["mcpServers"]["goshcoder"];
+        assert_eq!(helper["args"], json!(["agent-relay"]));
+        let environment = helper["env"].as_object().expect("an environment");
+        // The token is in the file, not among the program's arguments.
+        let token = environment[agents_relay::TOKEN_ENVIRONMENT]
+            .as_str()
+            .expect("a token");
+        assert!(
+            !launch
+                .arguments
+                .iter()
+                .any(|argument| argument.contains(token))
+        );
+
+        // What the helper would pass on, sent straight to the relay.
+        let ask_through_helper = |request: Value| {
+            let mut helper = std::net::TcpStream::connect(
+                environment[agents_relay::ADDRESS_ENVIRONMENT]
+                    .as_str()
+                    .expect("an address"),
+            )
+            .expect("the relay");
+            writeln!(
+                helper,
+                "{}",
+                json!({"hello": {"token": token,
+                                 "session": environment[agents_relay::SESSION_ENVIRONMENT]}})
+            )
+            .expect("said");
+            writeln!(helper, "{}", json!({"ask": {"id": 1, "request": request}})).expect("asked");
+            helper
+        };
+        let answer_from = |helper: std::net::TcpStream| {
+            let mut line = String::new();
+            BufReader::new(helper)
+                .read_line(&mut line)
+                .expect("an answer");
+            serde_json::from_str::<Value>(&line).expect("JSON")["answer"].clone()
+        };
+
+        let edit = json!({"file_path": std::env::temp_dir().join("a.rs"), "old_string": "one\ntwo", "new_string": "one\n2"});
+        let helper = ask_through_helper(
+            json!({"tool_name": "Edit", "input": edit, "tool_use_id": "toolu_7"}),
+        );
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Change this file?");
+        assert!(ask.detail.starts_with("a.rs\n\n"), "{}", ask.detail);
+        assert!(ask.detail.contains("-two\n+2"));
+        assert_eq!(ask.tool.as_deref(), Some("toolu_7"));
+        running
+            .control
+            .reply(
+                &ask,
+                &Reply::Choice {
+                    id: "allow".to_owned(),
+                    feedback: String::new(),
+                },
+            )
+            .expect("answered");
+        // Allowed, with the input it asked about.
+        assert_eq!(
+            answer_from(helper),
+            json!({"id": 1, "behavior": "allow", "updatedInput": edit})
+        );
+
+        // A refusal carries what the user said.
+        let helper =
+            ask_through_helper(json!({"tool_name": "Bash", "input": {"command": "rm -rf build"}}));
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (ask.title.as_str(), ask.detail.as_str()),
+            ("Run this command?", "rm -rf build")
+        );
+        let AskKind::Approval(choices) = &ask.kind else {
+            panic!("not an approval");
+        };
+        assert!(
+            choices
+                .iter()
+                .any(|choice| !choice.allows && choice.takes_feedback)
+        );
+        running
+            .control
+            .reply(
+                &ask,
+                &Reply::Choice {
+                    id: "deny".to_owned(),
+                    feedback: "use cargo clean".to_owned(),
+                },
+            )
+            .expect("answered");
+        assert_eq!(
+            answer_from(helper),
+            json!({"id": 1, "behavior": "deny",
+                   "message": "Not allowed: use cargo clean"})
+        );
+
+        // A question is answered with the questions and the answers.
+        let questions = json!([{"question": "Tabs or spaces?", "header": "Style", "multiSelect": false,
+                                "options": [{"label": "tabs", "description": "as it is"}, {"label": "spaces", "description": ""}]}]);
+        let helper = ask_through_helper(
+            json!({"tool_name": "AskUserQuestion", "input": {"questions": questions}}),
+        );
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        let AskKind::Questions(asked) = &ask.kind else {
+            panic!("not a question");
+        };
+        assert_eq!(asked[0].header, "Style");
+        assert_eq!(asked[0].options.len(), 2);
+        running
+            .control
+            .reply(
+                &ask,
+                &Reply::Answers(vec![Answer {
+                    question: "Tabs or spaces?".to_owned(),
+                    selected: vec!["spaces".to_owned()],
+                    text: String::new(),
+                }]),
+            )
+            .expect("answered");
+        assert_eq!(
+            answer_from(helper),
+            json!({"id": 1, "behavior": "allow",
+                   "updatedInput": {"questions": questions, "answers": {"Tabs or spaces?": "spaces"}}})
+        );
+
+        // A request that is not in the SDK's words is still put to the user.
+        let helper = ask_through_helper(json!({"something": "else"}));
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Allow this?");
+        assert!(ask.detail.contains("\"something\": \"else\""));
+        // Closing the session refuses what is open and removes its files.
+        session.close();
+        assert_eq!(answer_from(helper)["behavior"], "deny");
+        assert!(!config.exists());
+    }
+
+    #[test]
+    fn a_consultation_can_only_read_and_asks_nobody() {
+        let relay = Relay::start().expect("a relay");
+        let fake = fake(Arc::new(|_, say| say(result("success", "", false))), None);
+        let driver = driver(&fake, Some(relay));
+        let mut consult = spec(Role::Consult);
+        consult.model = "opus".to_owned();
+        consult.instructions = "You review plans.".to_owned();
+        let mut session = driver.open(&consult).expect("a session");
+        collect(
+            &session
+                .send("is this sound?", "xhigh")
+                .expect("a turn")
+                .events,
+        );
+        let launch = lock(&fake.launches)[0].clone();
+        assert_eq!(flag(&launch, "--tools"), Some("Read,Glob,Grep"));
+        assert_eq!(flag(&launch, "--disallowedTools"), Some("mcp__*"));
+        assert_eq!(flag(&launch, "--permission-prompt-tool"), None);
+        assert_eq!(flag(&launch, "--mcp-config"), None);
+        assert_eq!(flag(&launch, "--model"), Some("opus"));
+        assert_eq!(flag(&launch, "--effort"), Some("xhigh"));
+        // Its role is the system prompt's, not the message's.
+        let file = flag(&launch, "--append-system-prompt-file").expect("instructions");
+        let standing = std::fs::read_to_string(file).expect("the file");
+        assert!(
+            standing.starts_with("You review plans.") && standing.contains("only read and answer")
+        );
+        assert_eq!(lock(&fake.heard)[0]["message"]["content"], "is this sound?");
+        drop(session);
+        assert!(!Path::new(file).exists());
+    }
+
+    #[test]
+    fn stopping_a_turn_interrupts_the_run_or_ends_it_and_the_session_goes_on() {
+        // A run that takes the signal ends its turn and stays.
+        let staying = fake(
+            Arc::new(|line, say| {
+                if line["message"]["content"] == "after" {
+                    say(result("success", "", false));
+                }
+            }),
+            Some(result("error_during_execution", "", true)),
+        );
+        let driver = driver(&staying, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("long", "").expect("a turn");
+        running.control.interrupt().expect("interrupted");
+        let events = collect(&running.events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Cancelled);
+        assert_eq!(*lock(&staying.interrupts), 1);
+        collect(&session.send("after", "").expect("a turn").events);
+        assert_eq!(lock(&staying.launches).len(), 1, "the same run");
+        // A message while a turn runs waits for the turn to be over.
+        let failure = running.control.steer("also this").expect_err("later");
+        assert_eq!(failure.kind, FailureKind::Later);
+
+        // One that cannot be signalled is ended; the next message continues
+        // the session in another run.
+        let ending = fake(
+            Arc::new(|line, say| {
+                if line["message"]["content"] == "first" {
+                    say(json!({"type": "system", "subtype": "init", "session_id": "sess-9"}));
+                } else {
+                    say(result("success", "", false));
+                }
+            }),
+            None,
+        );
+        let driver = self::driver(&ending, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("first", "").expect("a turn");
+        // It has said which session it is before it is stopped.
+        for _ in 0..400 {
+            if session.id() == "sess-9" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        running.control.interrupt().expect("interrupted");
+        let events = collect(&running.events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Cancelled);
+        collect(&session.send("second", "").expect("a turn").events);
+        let launches = lock(&ending.launches);
+        assert_eq!(launches.len(), 2);
+        assert_eq!(flag(&launches[1], "--resume"), Some("sess-9"));
+    }
+
+    #[test]
+    fn failures_are_read_from_what_claude_code_says() {
+        let outcome = |line: Value| {
+            let fake = fake(Arc::new(move |_, say| say(line.clone())), None);
+            let driver = driver(&fake, None);
+            let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+            let events = collect(&session.send("hello", "").expect("a turn").events);
+            let Some(Event::Finished(finish)) = events.last() else {
+                panic!("no end");
+            };
+            finish.outcome.clone()
+        };
+        let Outcome::Failed(failure) =
+            outcome(result("success", "Not logged in · Please run /login", true))
+        else {
+            panic!("not a failure");
+        };
+        assert_eq!(failure.kind, FailureKind::SignedOut);
+        assert!(failure.message.contains("Run `claude`"));
+
+        let Outcome::Failed(failure) = outcome(result(
+            "error_during_execution",
+            "You've hit your session limit · resets 3:45pm",
+            true,
+        )) else {
+            panic!("not a failure");
+        };
+        assert_eq!(failure.kind, FailureKind::Quota);
+        assert!(
+            failure
+                .message
+                .contains("does not switch to another account")
+        );
+        assert!(failure.message.contains("resets 3:45pm"));
+
+        // Out of steps is an end, with a word about it.
+        assert_eq!(
+            outcome(result("error_max_turns", "", true)),
+            Outcome::Completed
+        );
+
+        // A session it no longer has, said in plain text as it exits.
+        let gone = fake(
+            Arc::new(|_, say| {
+                say(json!("No conversation found with session ID: 0190-gone"));
+            }),
+            None,
+        );
+        // The fake says a JSON string, which is not an event: noise.
+        let driver = driver(&gone, None);
+        let mut earlier = spec(Role::Coding);
+        earlier.resume = Some("0190-gone".to_owned());
+        let mut session = driver.open(&earlier).expect("a session");
+        let running = session.send("hello", "").expect("a turn");
+        assert_eq!(
+            flag(&lock(&gone.launches)[0], "--resume"),
+            Some("0190-gone")
+        );
+        // The program exits after saying so.
+        drop(session);
+        let events = collect(&running.events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        let Outcome::Failed(failure) = &finish.outcome else {
+            panic!("not a failure: {:?}", finish.outcome);
+        };
+        assert_eq!(failure.kind, FailureKind::NoSession);
+    }
+
+    #[test]
+    fn tools_are_read_by_their_names_and_the_program_is_found() {
+        let read = |tool: &str, input: Value| activity_of(tool, &input);
+        assert_eq!(
+            read("Write", json!({"file_path": "/w/a.rs", "content": "x"})),
+            Activity::Write {
+                path: "/w/a.rs".to_owned()
+            }
+        );
+        assert_eq!(
+            read("Grep", json!({"pattern": "TODO"})),
+            Activity::Search {
+                pattern: "TODO".to_owned()
+            }
+        );
+        assert_eq!(
+            read("WebFetch", json!({"url": "https://example.com"})),
+            Activity::Other
+        );
+        assert_eq!(
+            read("mcp__files__write_file", json!({"path": "/w/b.rs"})),
+            Activity::Write {
+                path: "/w/b.rs".to_owned()
+            }
+        );
+        // An edit's change is kept for its card.
+        let start = tool_start(
+            "t",
+            &json!({"name": "Edit", "input": {"file_path": "a", "old_string": "x\ny", "new_string": "x\nz"}}),
+        );
+        assert_eq!(change_of(&start), "@@ -2,1 +2,1 @@\n-y\n+z");
+
+        let said = |name: &str| (name == BINARY_ENVIRONMENT).then(|| "/opt/claude".to_owned());
+        assert_eq!(find_binary(said), Some(PathBuf::from("/opt/claude")));
+        let nowhere = |name: &str| (name == "PATH").then(|| "/nonexistent".to_owned());
+        assert_eq!(find_binary(nowhere), None);
+        assert!(!agents::installed(PROVIDER_ID, &nowhere));
+        assert_eq!(effort_name("minimal"), "low");
+        assert_eq!(effort_name("max"), "max");
+    }
+}

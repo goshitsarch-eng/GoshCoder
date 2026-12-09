@@ -76,3 +76,24 @@ pub fn restore_console_output() -> bool {
 pub const fn restore_console_output() -> bool {
     false
 }
+
+/// Asks a child to stop what it is doing the way Ctrl+C would (`SIGINT`),
+/// leaving it running. `false` where that cannot be asked of a process that
+/// has no console of ours, as on Windows: the caller ends it instead.
+pub fn interrupt(process_id: u32) -> bool {
+    #[cfg(unix)]
+    {
+        const SIGINT: i32 = 2;
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // SAFETY: kill(2) takes two plain integers and has no memory
+        // preconditions; a stale pid only yields ESRCH.
+        i32::try_from(process_id).is_ok_and(|pid| pid > 0 && unsafe { kill(pid, SIGINT) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = process_id;
+        false
+    }
+}

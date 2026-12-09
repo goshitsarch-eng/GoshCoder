@@ -266,6 +266,10 @@ pub enum FailureKind {
     Quota,
     /// The agent and GoshCoder did not understand each other.
     Protocol,
+    /// Not now: the agent takes a new message when its turn is over.
+    Later,
+    /// The agent no longer has the session it was asked to continue.
+    NoSession,
     Other,
 }
 
@@ -480,6 +484,9 @@ impl Desk {
 pub fn answer_with(ask: &Ask, mut show: impl FnMut(Prompt) -> Option<String>) -> Reply {
     match &ask.kind {
         AskKind::Approval(choices) => {
+            let takes_note = choices
+                .iter()
+                .any(|choice| !choice.allows && choice.takes_feedback);
             let prompt = Prompt {
                 id: 0,
                 title: ask.title.clone(),
@@ -489,11 +496,13 @@ pub fn answer_with(ask: &Ask, mut show: impl FnMut(Prompt) -> Option<String>) ->
                     .map(|choice| (choice.label.clone(), choice.note.clone(), choice.id.clone()))
                     .collect(),
                 // Typed text is guidance for the model with a refusal.
-                free_text: choices
-                    .iter()
-                    .any(|choice| !choice.allows && choice.takes_feedback),
-                placeholder: "choose; or type what to do instead, which declines with that note"
-                    .to_owned(),
+                free_text: takes_note,
+                placeholder: if takes_note {
+                    "choose, or type what to do instead (declines with that note) · esc cancels"
+                        .to_owned()
+                } else {
+                    String::new()
+                },
             };
             match show(prompt) {
                 None => Reply::Dismissed,
@@ -537,10 +546,10 @@ pub fn answer_with(ask: &Ask, mut show: impl FnMut(Prompt) -> Option<String>) ->
                         .collect(),
                     free_text: true,
                     placeholder: if question.multiple {
-                        "choose one, or type several separated by commas, or your own answer"
+                        "choose one, or type several separated by commas, or your own answer · esc cancels"
                             .to_owned()
                     } else {
-                        "choose, or type your own answer".to_owned()
+                        "choose, or type your own answer · esc cancels".to_owned()
                     },
                 };
                 let Some(value) = show(prompt) else {
@@ -726,6 +735,9 @@ struct Turn {
     workspace: PathBuf,
     /// Set when the session under the turn was closed.
     abandoned: AtomicBool,
+    /// Set when the agent said it takes what was added once the turn is
+    /// over.
+    later: AtomicBool,
 }
 
 impl Turn {
@@ -833,6 +845,11 @@ struct Live {
     users: usize,
     digest: String,
     turn: Option<Arc<Turn>>,
+    /// Whether `session` continues one the agent had from before.
+    resumed: bool,
+    /// Whether the agent turned out not to have the remembered session any
+    /// more, so it is not asked for it again.
+    forgotten: bool,
 }
 
 impl Live {
@@ -844,6 +861,8 @@ impl Live {
             users: 0,
             digest: String::new(),
             turn: None,
+            resumed: false,
+            forgotten: false,
         }
     }
 
@@ -860,6 +879,7 @@ impl Live {
         }
         self.users = 0;
         self.digest.clear();
+        self.resumed = false;
     }
 }
 
@@ -985,30 +1005,61 @@ impl Bridge {
         // over is dropped once the conversation has moved on or it has
         // nothing left to hand over.
         if let Some(turn) = live.turn.clone() {
-            let (finished, interrupted) = {
+            let (finished, interrupted, drained, completed) = {
                 let state = lock(&turn.state);
-                (state.finish.is_some(), state.interrupted_at.is_some())
+                (
+                    state.finish.is_some(),
+                    state.interrupted_at.is_some(),
+                    state.drained(),
+                    state
+                        .finish
+                        .as_ref()
+                        .is_some_and(|finish| finish.outcome == Outcome::Completed),
+                )
             };
+            // Whether this is still the conversation the turn belongs to,
+            // and whether something was said since.
+            let continues =
+                users.len() >= live.users && digest(&users[..live.users]) == live.digest;
+            let moved_on = users.len() > live.users;
             if !finished && interrupted {
                 live.close();
-            } else if finished && (users.len() > live.users || lock(&turn.state).drained()) {
+            } else if finished && (drained || !continues || (moved_on && !completed)) {
+                // What a turn that ended well still has to say is said
+                // first; one that was stopped or failed is not carried into
+                // the next message.
                 live.turn = None;
             }
         }
 
-        let turn = match live.turn.clone() {
+        let mut turn = match live.turn.clone() {
             Some(turn) => {
                 // The turn is running: anything the user added goes into it.
-                if users.len() > live.users && digest(&users[..live.users]) == live.digest {
+                if users.len() > live.users
+                    && digest(&users[..live.users]) == live.digest
+                    && !turn.later.load(Ordering::Acquire)
+                    && lock(&turn.state).finish.is_none()
+                {
                     let added = users[live.users..].join("\n\n");
-                    if let Err(failure) = turn.control.steer(&added) {
-                        turn.apply(Event::Notice(format!(
-                            "{} did not take the added message: {failure}",
-                            driver.name()
-                        )));
+                    match turn.control.steer(&added) {
+                        Ok(()) => {
+                            live.users = users.len();
+                            live.digest = digest(&users);
+                        }
+                        // An agent that takes one message at a time is
+                        // given it when this turn is over.
+                        Err(failure) if failure.kind == FailureKind::Later => {
+                            turn.later.store(true, Ordering::Release);
+                        }
+                        Err(failure) => {
+                            turn.apply(Event::Notice(format!(
+                                "{} did not take the added message: {failure}",
+                                driver.name()
+                            )));
+                            live.users = users.len();
+                            live.digest = digest(&users);
+                        }
                     }
-                    live.users = users.len();
-                    live.digest = digest(&users);
                 }
                 turn
             }
@@ -1016,7 +1067,34 @@ impl Bridge {
                 driver, &mut live, &key, role, model, context, options, &users,
             )?,
         };
-        let step = self.next_step(&turn, &options.cancellation, sink);
+        let mut step = self.next_step(&turn, &options.cancellation, sink);
+        loop {
+            // The agent no longer has the session GoshCoder remembered: it
+            // starts another, told the conversation so far.
+            let lost_session = matches!(step, Err(Stop::Failed(_)))
+                && live.resumed
+                && lock(&turn.state).finish.as_ref().is_some_and(|finish| {
+                    matches!(&finish.outcome, Outcome::Failed(failure)
+                        if failure.kind == FailureKind::NoSession)
+                });
+            // What was said while the agent was busy and could not take it.
+            let waiting = matches!(step, Ok(Step::Done))
+                && users.len() > live.users
+                && digest(&users[..live.users]) == live.digest;
+            if lost_session {
+                live.close();
+                live.forgotten = true;
+            } else if waiting {
+                live.turn = None;
+                sink.text("\n\n").map_err(Stop::Failed)?;
+            } else {
+                break;
+            }
+            turn = self.start_turn(
+                driver, &mut live, &key, role, model, context, options, &users,
+            )?;
+            step = self.next_step(&turn, &options.cancellation, sink);
+        }
         match &step {
             Ok(Step::Done) => live.turn = None,
             Ok(Step::Tools) => {}
@@ -1083,7 +1161,7 @@ impl Bridge {
         if live.session.is_none() {
             // A GoshCoder session continued in a later run continues the
             // agent's, when the conversation still begins as it did.
-            if resume.is_none() && role == Role::Coding {
+            if resume.is_none() && role == Role::Coding && !live.forgotten {
                 resume = self.remembered(key).and_then(|memory| {
                     (users.len() >= memory.users
                         && memory.users > 0
@@ -1104,12 +1182,14 @@ impl Bridge {
             let session = match driver.open(&spec) {
                 Ok(session) => {
                     live.users = resume.as_ref().map_or(0, |(_, users)| *users);
+                    live.resumed = resume.is_some();
                     session
                 }
                 // The remembered session is gone: start over.
                 Err(_) if spec.resume.is_some() => {
                     spec.resume = None;
                     live.users = 0;
+                    live.resumed = false;
                     driver.open(&spec).map_err(failed)?
                 }
                 Err(failure) => return Err(failed(failure)),
@@ -1151,7 +1231,15 @@ impl Bridge {
         let running = match session.send(&text, effort) {
             Ok(running) => running,
             Err(failure) => {
+                // A session the agent turns out not to have any more is
+                // started over, once, told the conversation so far.
+                let lost = failure.kind == FailureKind::NoSession && live.resumed;
                 live.close();
+                if lost {
+                    live.forgotten = true;
+                    return self
+                        .start_turn(driver, live, key, role, model, context, options, users);
+                }
                 return Err(failed(failure));
             }
         };
@@ -1169,6 +1257,7 @@ impl Bridge {
             agent: driver.name(),
             workspace,
             abandoned: AtomicBool::new(false),
+            later: AtomicBool::new(false),
         });
         let pump = Arc::clone(&turn);
         let events = running.events;
@@ -1521,6 +1610,7 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
         Arc::new(
             crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
         ),
+        Arc::new(crate::agents_claude::ClaudeDriver::new(Arc::clone(&lookup))),
     ]);
     bridge.set_memory(Some(crate::config::agent_sessions_path()));
     install(bridge)
@@ -1752,6 +1842,7 @@ pub fn program(provider: &str) -> &'static str {
         crate::agents_muse::PROVIDER_ID => "muse",
         crate::agents_acp::PROVIDER_ID => "agy",
         crate::agents_codex::PROVIDER_ID => "codex",
+        crate::agents_claude::PROVIDER_ID => "claude",
         _ => "",
     }
 }
@@ -1781,6 +1872,7 @@ fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<Pa
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::find_binary(lookup),
         crate::agents_acp::PROVIDER_ID => crate::agents_acp::find_binary(lookup),
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::find_binary(lookup),
+        crate::agents_claude::PROVIDER_ID => crate::agents_claude::find_binary(lookup),
         _ => None,
     }
 }
@@ -1791,6 +1883,7 @@ fn override_variable(provider: &str) -> &'static str {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::BINARY_ENVIRONMENT,
         crate::agents_acp::PROVIDER_ID => crate::agents_acp::BINARY_ENVIRONMENT,
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::BINARY_ENVIRONMENT,
+        crate::agents_claude::PROVIDER_ID => crate::agents_claude::BINARY_ENVIRONMENT,
         _ => "",
     }
 }
@@ -2145,6 +2238,11 @@ pub mod test_support {
         pub play: Play,
         /// Refuse to continue an earlier session, as an agent that forgot it.
         pub forgets: bool,
+        /// Take a new message only when a turn is over.
+        pub waits: bool,
+        /// Open an earlier session when asked, then fail its first message
+        /// as a session that is not there.
+        pub loses: bool,
     }
 
     impl ScriptedDriver {
@@ -2153,6 +2251,8 @@ pub mod test_support {
                 board: Arc::new(Board::default()),
                 play,
                 forgets: false,
+                waits: false,
+                loses: false,
             }
         }
     }
@@ -2161,9 +2261,11 @@ pub mod test_support {
         id: String,
         board: Arc<Board>,
         play: Play,
+        waits: bool,
+        lost: bool,
     }
 
-    struct ScriptedControl(Arc<Board>);
+    struct ScriptedControl(Arc<Board>, bool);
 
     impl Control for ScriptedControl {
         fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
@@ -2179,6 +2281,9 @@ pub mod test_support {
         }
 
         fn steer(&self, text: &str) -> Result<(), Failure> {
+            if self.1 {
+                return Err(Failure::new(FailureKind::Later, "one message at a time"));
+            }
             lock(&self.0.steered).push(text.to_owned());
             Ok(())
         }
@@ -2190,6 +2295,9 @@ pub mod test_support {
         }
 
         fn send(&mut self, text: &str, _: &str) -> Result<Running, Failure> {
+            if self.lost {
+                return Err(Failure::new(FailureKind::NoSession, "no such session"));
+            }
             lock(&self.board.sent).push(text.to_owned());
             let (sender, events) = std::sync::mpsc::channel();
             let play = Arc::clone(&self.play);
@@ -2198,7 +2306,7 @@ pub mod test_support {
             thread::spawn(move || play(&text, &sender, &board));
             Ok(Running {
                 events,
-                control: Arc::new(ScriptedControl(Arc::clone(&self.board))),
+                control: Arc::new(ScriptedControl(Arc::clone(&self.board), self.waits)),
             })
         }
 
@@ -2233,6 +2341,8 @@ pub mod test_support {
                     .unwrap_or_else(|| format!("agent-session-{}", opened.len())),
                 board: Arc::clone(&self.board),
                 play: Arc::clone(&self.play),
+                waits: self.waits,
+                lost: self.loses && spec.resume.is_some(),
             }))
         }
     }
@@ -2575,26 +2685,27 @@ mod tests {
         let context = coding(vec![user("fix it")]);
         let options = options("s1");
 
-        let (step, first) = run(&bridge, &context, &options);
-        assert_eq!(step, Ok(Step::Tools));
-        let paths = first
-            .wrote
-            .iter()
-            .filter_map(|wrote| match wrote {
-                Wrote::Tool { arguments, .. } => arguments.get("path").cloned(),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        // The two calls arrive together or one after the other.
+        let mut paths = Vec::new();
+        let last = loop {
+            let (step, wrote) = run(&bridge, &context, &options);
+            if step == Ok(Step::Done) {
+                break wrote;
+            }
+            assert_eq!(step, Ok(Step::Tools));
+            for item in &wrote.wrote {
+                if let Wrote::Tool { id, arguments, .. } = item {
+                    paths.extend(arguments.get("path").cloned());
+                    bridge
+                        .await_call(id, &options.cancellation, &no_update())
+                        .expect("the agent's result");
+                }
+            }
+        };
         // In the workspace: named from it. Elsewhere: as the agent named it.
         let relative = Path::new("src").join("a.rs").to_string_lossy().into_owned();
         assert_eq!(paths, [json!(relative), json!("/etc/hosts")]);
-        for id in ["ag_t1", "ag_t2"] {
-            bridge
-                .await_call(id, &options.cancellation, &no_update())
-                .expect("the agent's result");
-        }
-        let (step, second) = run(&bridge, &context, &options);
-        assert_eq!(step, Ok(Step::Done));
+        let second = last;
         // What follows a tool call is a message of its own here, and starts
         // with its text; what is between its paragraphs stays.
         assert_eq!(
@@ -2923,6 +3034,130 @@ mod tests {
         assert_eq!(run(&bridge, &steered, &options).0, Ok(Step::Done));
         assert_eq!(*lock(&board.steered), ["only the tests, please"]);
         assert_eq!(lock(&board.sent).len(), 1, "no second turn was started");
+    }
+
+    #[test]
+    fn a_message_an_agent_cannot_take_mid_turn_is_sent_when_the_turn_is_over() {
+        let mut scripted = ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text == "look around" {
+                let _ = events.send(Event::ToolStarted(shell("t1", "ls")));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "t1".to_owned(),
+                    output: "a".to_owned(),
+                    ..ToolEnd::default()
+                }));
+                let _ = events.send(Event::Text("Two files.".to_owned()));
+            } else {
+                let _ = events.send(Event::Text(format!("About \"{text}\": none.")));
+            }
+            let _ = events.send(done());
+        }));
+        scripted.waits = true;
+        let (bridge, board) = bridge(scripted);
+        let options = options("s1");
+        let context = coding(vec![user("look around")]);
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect("result");
+        // Said while the agent was at work.
+        let added = coding(vec![user("look around"), user("any tests?")]);
+        let (step, wrote) = run(&bridge, &added, &options);
+        assert_eq!(step, Ok(Step::Done));
+        // The turn ends as it would have, then the message gets its own, and
+        // both are this one reply.
+        assert_eq!(wrote.text(), "Two files.\n\nAbout \"any tests?\": none.");
+        assert_eq!(*lock(&board.sent), ["look around", "any tests?"]);
+        assert!(lock(&board.steered).is_empty());
+        assert_eq!(lock(&board.opened).len(), 1, "the same agent session");
+        assert_eq!(*lock(&board.closed), 0);
+    }
+
+    #[test]
+    fn a_session_the_agent_says_it_no_longer_has_is_started_over_once() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-agents-lost-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let memory = directory.join("agent-sessions.json");
+        let options = options("session-9");
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let (first, _) = bridge(ScriptedDriver::new(play));
+        first.set_memory(Some(memory.clone()));
+        assert_eq!(
+            run(&first, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+
+        // An agent that opens the session it is asked for, and only finds
+        // out in the turn that it does not have it.
+        let (second, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, board| {
+            let resumed = lock(&board.opened)
+                .last()
+                .is_some_and(|spec| spec.resume.is_some());
+            let _ = events.send(if resumed {
+                Event::Finished(Finish::failed(Failure::new(
+                    FailureKind::NoSession,
+                    "no such session",
+                )))
+            } else {
+                Event::Text(format!("re: {text}"))
+            });
+            let _ = events.send(done());
+        })));
+        second.set_memory(Some(memory.clone()));
+        let continued = coding(vec![user("one"), reply("re: one"), user("two")]);
+        let (step, wrote) = run(&second, &continued, &options);
+        assert_eq!(step, Ok(Step::Done));
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].resume.as_deref(), Some("agent-session-1"));
+        assert_eq!(opened[1].resume, None, "not asked for again");
+        let sent = lock(&board.sent);
+        assert_eq!(sent[0], "two");
+        // The new session is told what the old one knew.
+        assert!(
+            sent[1].contains("User: one") && sent[1].ends_with("two"),
+            "{}",
+            sent[1]
+        );
+        assert!(wrote.text().starts_with("re: "), "{}", wrote.text());
+        drop((opened, sent));
+        // The same when the agent is gone before it takes the message.
+        let mut losing = ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        }));
+        losing.loses = true;
+        let (lost, board) = bridge(losing);
+        lost.set_memory(Some(memory.clone()));
+        assert_eq!(run(&lost, &continued, &options).0, Ok(Step::Done));
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[1].resume, None);
+        let sent = lock(&board.sent);
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("User: one") && sent[0].ends_with("two"),
+            "{}",
+            sent[0]
+        );
+        drop((opened, sent));
+        // A failure that is not a missing session is not retried.
+        let (third, board) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Finished(Finish::failed(Failure::other("broken"))));
+        })));
+        third.set_memory(Some(memory));
+        assert_eq!(
+            run(&third, &continued, &options).0,
+            Err(Stop::Failed("broken".to_owned()))
+        );
+        assert_eq!(lock(&board.opened).len(), 1);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

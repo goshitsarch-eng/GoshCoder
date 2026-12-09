@@ -1123,6 +1123,15 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
                     kind: BillingKind::Subscription,
                     label: format!("subscription token from {name}"),
                 }
+            } else if name.starts_with("CLAUDE_CODE_USE_") {
+                // Not a key: a switch that sends the agent to a cloud
+                // provider's account.
+                Billing {
+                    kind: BillingKind::ApiUsage,
+                    label: format!(
+                        "a cloud provider's account, because {name} is set (metered usage)"
+                    ),
+                }
             } else {
                 Billing {
                     kind: BillingKind::ApiUsage,

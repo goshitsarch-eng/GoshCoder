@@ -2930,5 +2930,147 @@
       "contextWindow": 272000,
       "maxTokens": 128000
     }
+  },
+  "claude-code": {
+    "default": {
+      "id": "default",
+      "name": "Claude Code (its own default model)",
+      "api": "agent-session",
+      "provider": "claude-code",
+      "baseUrl": "agent:claude",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 64000
+    },
+    "fable": {
+      "id": "fable",
+      "name": "Claude Code · fable (its alias for the Fable model)",
+      "api": "agent-session",
+      "provider": "claude-code",
+      "baseUrl": "agent:claude",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 64000
+    },
+    "opus": {
+      "id": "opus",
+      "name": "Claude Code · opus (its alias for the Opus model)",
+      "api": "agent-session",
+      "provider": "claude-code",
+      "baseUrl": "agent:claude",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 64000
+    },
+    "sonnet": {
+      "id": "sonnet",
+      "name": "Claude Code · sonnet (its alias for the Sonnet model)",
+      "api": "agent-session",
+      "provider": "claude-code",
+      "baseUrl": "agent:claude",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 64000
+    },
+    "haiku": {
+      "id": "haiku",
+      "name": "Claude Code · haiku (its alias for the Haiku model)",
+      "api": "agent-session",
+      "provider": "claude-code",
+      "baseUrl": "agent:claude",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 64000
+    }
   }
 }

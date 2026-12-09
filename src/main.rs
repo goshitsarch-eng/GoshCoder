@@ -8,6 +8,7 @@ pub mod agents_acp;
 pub mod agents_claude;
 pub mod agents_codex;
 pub mod agents_muse;
+pub mod agents_relay;
 pub mod agents_rpc;
 pub mod aperture;
 pub mod aperture_cli;
@@ -419,6 +420,11 @@ impl std::fmt::Display for AlreadyReported {
 impl Error for AlreadyReported {}
 
 fn main() {
+    // The helper a driven agent starts to ask its permission questions in
+    // this GoshCoder; never typed by a person.
+    if std::env::args().nth(1).as_deref() == Some(agents_relay::SUBCOMMAND) {
+        std::process::exit(agents_relay::serve_stdio());
+    }
     if std::env::var_os(CHILD_ERROR_FILE_ENV).is_some() {
         interrupt::reset_default();
     }
