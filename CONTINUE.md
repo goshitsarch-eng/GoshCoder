@@ -29,8 +29,9 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.1.0 (2026-12-09): see **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0**
-and **0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
+State for 1.1.0 (2026-12-09): see **After 1.1.0**, **1.1.0**, **1.0.0**,
+**0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The work under **After
+1.1.0** is on the feature branch and in no release yet. The handbook is still the 0.7.0 edition, plus the
 two Advisor units and their screenshots, which describe the advisor as
 1.0.0 ships it; its **Audit findings** chapter ends every finding with its
 resolution.
@@ -79,7 +80,6 @@ from these when catching up again; clone it under `reference/` first.
 | @narumitw/pi-btw | 0.50.0, plus 0.65.0's session lifetime and routing | threads are saved with the session, which upstream does not do |
 | @aliou/pi-ts-aperture | 0.21.1 | GoshCoder keeps its own connector MCP client instead of pi's built-in MCP |
 | @avifen/computer-use-linux (formerly @agent-sh) | 0.7.67 | GoshCoder no longer writes `mcp.json`, as upstream stopped doing in 0.5.0 |
-| pi-meta-muse-auth | 0.1.2 | no upstream change since |
 | pi-grok-cli | 0.9.4 through `3f5837a` | |
 
 ## Goal
@@ -91,9 +91,7 @@ Everything under that is done: Chinese
 providers are plain API-key providers on ported protocols (Kimi additionally
 has OAuth), Anthropic has PKCE/loopback and copy-code logins and Codex
 PKCE/loopback and device-code logins, all with refresh, and `openai-codex-responses` is ported end to end. The same is true of
-xAI and Meta, added later, and of Meta Muse Code (`meta-muse`, the
-`pi-meta-muse-auth` extension), which sits beside `meta` so pi's auth.json
-entries for both keep working.
+xAI and Meta, added later.
 
 ## Layout
 
@@ -200,11 +198,6 @@ and size (`DynamicPaths`/`DynamicLayer` in `catalog.rs`):
   models load instantly even offline; a cache built for another gateway or
   selection is ignored. Dedicated ids are always `provider/model`; the older
   bare ids of path APIs still resolve.
-- `meta-muse` serves `extensions/meta-muse-models.json`, Meta's `/v1/models`
-  payload as last fetched, re-parsed on load; a missing or unusable file
-  leaves the eight bundled models from `catalog_extra.json`. `auth login
-  meta-muse` writes it, and `PreparedSession::meta_muse_session_start`
-  revalidates it in the background whenever a `meta-muse` login is stored.
 - A provider routed through an Aperture proxy carries the gateway URL, API
   override and gateway model filter on every model, keeps bare ids in the
   picker, and resolves the `-` placeholder credential unless the gateway
@@ -246,14 +239,13 @@ is installed; the server is spawned lazily and closed with the session.
 - OAuth token endpoints and callback ports are the ones pi uses; xAI's
   discovered endpoints are pinned to the issuer host. `Auth` deliberately
   implements no `Debug` or `Display`.
-- A credential may carry its own API base URL (`Auth::base_url`, so far only
-  Meta Muse Code's `baseUrl`, validated to `https://api.meta.ai`).
-  `resolve_model` applies it to the resolved model and the catalog responder
-  re-applies it each turn, so a session's stored model copy never sends a
-  re-minted key to a stale URL. `meta-muse` refuses a key Meta does not mark
-  `is_subs_active`; keep that check, it is the provider's whole purpose.
+- A credential may carry its own API base URL (`Auth::base_url`: GitHub
+  Copilot's, derived from each token). `resolve_model` applies it to the
+  resolved model and the catalog responder re-applies it each turn, so a
+  session's stored model copy never sends a refreshed token to a stale URL.
 - The `openai-responses` builder honours `compat.supportsDeveloperRole`
-  (default true, as pi); Muse sets it false and gets a `system` message.
+  (default true, as pi); an entry that sets it false gets a `system`
+  message.
 - Grok CLI (`grok-cli`) is an `openai-responses` provider with three hooks
   in the request path, all keyed on the provider id: `run_stream` passes the
   body through `grok_cli::prepare_payload`, and `send_streaming_request`
@@ -419,6 +411,70 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
+### After 1.1.0 (unreleased): permissions, planning, context, and no `meta-muse`
+
+On `claude/gosher-cross-provider-advisor-iofen6`; not on `main`, in no
+release. All of it is about the coding agents GoshCoder runs, documented in
+the reference under **Full permissions**, **Planning** and **Context and
+compaction**.
+
+- **What a session may do without asking** is `agents::Permissions`:
+  `ReadOnly`, `Ask`, `Full`. A consultation is always `ReadOnly`. The work
+  is `ReadOnly` while Planner is planning (the bridge sees
+  `planner_submit_plan` among the request's tools) and otherwise the level
+  the user chose for the session, `Ask` unless they said `Full`
+  (`-yolo`, `-agent-permissions full`, `/permissions full`). **`Full` is
+  only ever the user's explicit choice for one session.** Do not add a
+  settings key, a project setting or an environment variable for it, and do
+  not let a consultation or a planning phase have it. Each driver maps the
+  three levels to the agent's own modes (`Session::set_permissions` where a
+  session can change, a new session where it cannot); a remembered session
+  is resumed only at the level it was left at.
+- **Planning with an agent.** The agent has no Planner tools. In
+  `planner_runtime::submit_for_agent`, a planning turn that ends with a
+  checklist is filed as `PLAN.md` (`plans/agent-plan.md` when the user has a
+  `PLAN.md`), put through `plannotator::Manager::submit_plan` (the review
+  the submit tool opens, with the outcome as a `Submission` rather than
+  tool-worded text), and the result is queued as the agent's next message.
+  Before the review, `Manager::agent_plan_check` runs: the advisor installs
+  `AdvisorRuntime::plan_check_callback`, which asks the tracker the question
+  the submit tool's gate asks and makes the planning consultation on the
+  agent's behalf. The advisor's end-of-turn objection review is skipped
+  while an agent plans, so a revised plan is reviewed once, as a plan.
+- **Context.** GoshCoder's own compaction is off for an `agent-session`
+  model (`compaction::maybe_auto_compact`, and the overflow recovery in
+  `turns.rs`): compacting GoshCoder's record would change the digest the
+  bridge keeps of the conversation and start a new agent session. `/compact`
+  goes to `Bridge::compact`, which calls `Session::compact` (Claude Code,
+  Muse Code, Codex; Antigravity has none). Drivers report the agent's
+  context size as `Event::Window`; the bridge keeps it per `provider/model`
+  for the gauge (`Bridge::window`), in memory only.
+- **Model names.** `Catalog::model` passes a name the catalog does not list
+  through to an `AuthKind::Agent` provider as its `default` entry under that
+  name (`agent_model_named`, guarded by `passable_model_name`). The
+  bare-name search in `resolve_model` uses `listed_model`, or every agent
+  would match every name.
+- **`meta-muse` is gone**: `src/meta_muse.rs`, its provider definition and
+  OAuth flow, the model cache, the login rows, the bundled models and the
+  NOTICE credit. It signed in to a Muse Code subscription from GoshCoder
+  with the launcher's client identity; Meta's subscriptions page says a
+  subscription works only through Muse Code, and `muse-code` runs Muse Code.
+  A `meta-muse` credential left in `auth.json` is ignored, and `auth logout`
+  now removes a stored credential for a provider this version does not
+  have. Counts are 49 providers and 1,697 models. **Still open, for the
+  owner:** the `meta` provider's own login (ported with the other OAuth
+  logins) signs in at auth.meta.com by device code and mints a Model API key
+  at `api.meta.ai/muse-code/key`, with the same client id the removed flow
+  used. It was left as it is because only the subscription login was asked
+  to go; a pasted `META_API_KEY` needs none of it.
+- **A fix found on the way:** a Claude Code run that was replaced (a change
+  of permissions restarts it) could end the turn of the run that replaced
+  it. Each run now has a generation, and a reader thread ignores a run that
+  is no longer current.
+- **Tests added:** `tests/driven_agents.rs` now also runs full permissions,
+  a plan turned back, revised, approved and carried out, and the model and
+  thinking level asked for, for all four stand-ins.
+
 ### 1.1.0, 2026-12: coding agents GoshCoder runs
 
 GoshCoder can run the user's own Muse Code, Antigravity, Codex or Claude
@@ -471,10 +527,12 @@ for you**. What a contributor needs beyond that:
 - **Not verified:** any real agent, and Windows at run time. The first
   report from a real Claude Code, Codex, Antigravity or Muse Code run should
   be read against the driver's module comment before anything else.
-- The earlier `meta-muse` login and the `anthropic` subscription login are
-  unchanged, as asked. They use a subscription credential outside the
-  vendor's own agent, which Meta's and Anthropic's terms restrict to that
-  agent; `muse-code` and `claude-code` are the routes those terms describe.
+- At 1.1.0 the earlier `meta-muse` login and the `anthropic` subscription
+  login were left unchanged, as asked. `meta-muse` has since been removed
+  (**After 1.1.0**). The `anthropic` subscription login still uses a
+  subscription credential outside the vendor's own agent, which Anthropic's
+  terms restrict to that agent; `claude-code` is the route those terms
+  describe. Whether it stays is the owner's decision, not yet made.
 - Also in this release: tool processes no longer share the console on
   Windows (`process::detach_console`), frames are drawn as one synchronized
   update, and a paste that arrives as keystrokes is one paste.
@@ -493,6 +551,7 @@ missing or unusable cache falls back to. When pi's catalog gains
 `meta/muse-ember-1.1` the duplicate test fails: delete the `meta` extra then.
 Not run against a Meta account, like every provider here. The Model API
 price is the standing one; Meta charges nothing for 1.1 until 2026-12-15.
+(The `meta-muse` half of this went with that provider: **After 1.1.0**.)
 
 ### 0.9.0, 2026-12: the model advisor
 

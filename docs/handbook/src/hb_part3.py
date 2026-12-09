@@ -39,7 +39,7 @@ def component_diagram():
         p.append(line(x, 94, 480 if x == 475 else (330 if x == 170 else 630), 140))
     p.append(box(30, 250, 270, 96, "Agent loop", ["agent.rs  run_loop · tool exec", "turns.rs  retries · overflow", "compaction.rs  summaries", "llm.rs / stream.rs  types"], "box warm"))
     p.append(box(330, 250, 300, 96, "Tools", ["tools.rs  read write edit ls grep", "          find bash (workspace-confined)", "webaccess.rs  web_search", "computeruse.rs  mcp · grok_imagine image_gen"]))
-    p.append(box(660, 250, 270, 96, "Extensions", ["plannotator / planner_runtime", "ralph* · btw* · omniroute", "aperture* · grok_cli/accounts", "meta_muse"]))
+    p.append(box(660, 250, 270, 96, "Extensions", ["plannotator / planner_runtime", "ralph* · btw* · omniroute", "aperture* · grok_cli/accounts", "agents*"]))
     p.append(line(420, 206, 170, 250)); p.append(line(480, 206, 480, 250)); p.append(line(560, 206, 790, 250))
     p.append(line(300, 298, 330, 298, True))
     p.append(box(30, 392, 300, 82, "Responder (providers.rs)", ["9 protocols over blocking HTTPS + SSE", "bedrock.rs SigV4 · mistral.rs", "google_auth.rs · omni_prompt_tools.rs"], "box warm"))
@@ -120,7 +120,7 @@ def architecture():
         ("btw.rs, btw_runtime.rs", "Side threads"),
         ("omniroute.rs, omni_cli.rs", "OmniRoute config, sync, commands"),
         ("aperture.rs, aperture_cli.rs, aperture_mcp.rs, aperture_tools.rs", "Aperture config and routing, wizard, MCP client, connector tools"),
-        ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs, meta_muse.rs", "Subscription-provider extensions"),
+        ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs", "Subscription-provider extensions"),
     ]
     u.append(unit("modules", "Module map", f"""
 {table(["Files (src/)", "Responsibility"], [[", ".join(src('src/'+f.strip(), label=f.strip()) for f in a.split(',')), b] for a, b in mods], "wrapcode")}
@@ -144,7 +144,7 @@ def architecture():
     u.append(unit("state-concurrency", "State, concurrency and cancellation", f"""
 <ul>
 <li><strong>Agent state</strong> is one mutex-protected struct; listeners are never called with it held, so they can call back in. <code>Agent::state()</code> clones the whole transcript and is called on every redraw.</li>
-<li><strong>Threads:</strong> one per prompt, one per tool call in a batch (unbounded), two pipe readers per process, one-shot background refreshes at session start (OmniRoute health, Aperture sync, Meta Muse models), a session-lock heartbeat, and a termination watchdog.</li>
+<li><strong>Threads:</strong> one per prompt, one per tool call in a batch (unbounded), two pipe readers per process, one-shot background refreshes at session start (OmniRoute health, Aperture sync), a session-lock heartbeat, and a termination watchdog.</li>
 <li><strong>Cancellation</strong> is a shared flag per run. <code>bash</code> polls it every 10 ms and kills its process group; HTTP reads poll every 25 ms; the retry wait wakes on abort. Compaction and in-flight web searches cannot be cancelled.</li>
 <li><strong>Locks on disk:</strong> <code>auth.json.lock</code> (OS advisory lock, 60 s wait); session <code>.lock</code> files (2 s heartbeat, 20 s stale); Grok account vault lock (30 s stale).</li>
 <li><strong>Signals:</strong> SIGTERM/SIGHUP abort the turn, close the session and exit with 128+n; a watchdog forces exit after 5 s (TERM) or 0.5 s (HUP). Verified: SIGTERM during a streaming reply exited 143 and saved the interrupted turn.</li>
@@ -360,7 +360,7 @@ MODULE_COVERAGE = [
  ("plannotator.rs, planner_runtime.rs, ralph.rs, ralph_runtime.rs, ralph_cli.rs, btw.rs, btw_runtime.rs", T),
  ("omniroute.rs, omni_cli.rs", T),
  ("aperture.rs, aperture_cli.rs, aperture_mcp.rs, aperture_tools.rs, tests/aperture_core.rs", I),
- ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs, meta_muse.rs", I),
+ ("grok_cli.rs, grok_accounts.rs, grok_imagine.rs", I),
  ("data/catalog.json, catalog_extra.json, catalog_overrides.json", I),
  ("Makefile, install.sh, install.ps1, scripts/*.sh, .github/workflows/*.yml, .cargo/audit.toml, rust-toolchain.toml", I),
 ]
@@ -379,7 +379,7 @@ def coverage():
 <section class="unit" id="coverage-method" data-audience="developer maintainer user" data-topic="coverage" data-platform="all" data-status="docs">
 <h3><a class="anchor" href="#coverage-method">#</a>Method {badge('docs')}</h3>
 <p>All 49 modules in <code>src/</code>, the integration test, the model data, the Makefile, both installers, the scripts and both workflows were read by six parallel source reviews (agent and tools; providers and catalog; authentication; sessions and resources; extensions and gateways; interface and packaging), whose top findings were then checked against the code. The release binary and a debug build were run on Linux in an isolated agent directory, driven through tmux against a scripted local gateway that logged every request. Screenshots are captures of the real terminal rendered to PNG, and of the real pages in Chromium. Generated files (<code>target/</code>), third-party crates, and the gitignored <code>reference/pi</code> clone are excluded.</p>
-<p><strong>Not covered:</strong> live providers and logins, Grok CLI and Meta Muse beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows.</p>
+<p><strong>Not covered:</strong> live providers and logins, Grok CLI beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows.</p>
 </section>
 <div class="tablewrap"><table><thead><tr><th scope="col">Area</th><th scope="col">Item</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <section class="unit" id="coverage-modules" data-audience="developer maintainer" data-topic="coverage architecture" data-platform="all" data-status="source">

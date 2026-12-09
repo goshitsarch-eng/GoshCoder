@@ -180,7 +180,6 @@ goshcoder auth login grok-cli # X Premium/SuperGrok via the Grok CLI endpoint
 goshcoder grok-cli usage      # its weekly usage; `grok-cli accounts` for more logins
 goshcoder auth login xai      # Grok subscription against api.x.ai
 goshcoder auth login meta     # Meta account; mints a Model API key
-goshcoder auth login meta-muse  # Muse Code subscription; then meta-muse/muse-spark-1.3
 goshcoder auth login github-copilot # Copilot subscription (github.com or Enterprise)
 goshcoder auth login openrouter # mints an OpenRouter key: hundreds of models, one login
 
@@ -263,7 +262,6 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{grok_cli,grok_accounts,grok_imagine}.rs` | Grok CLI provider, several accounts and rotation, Grok Imagine |
-| `src/meta_muse.rs` | Meta Muse Code subscription login, key mint, and live Muse Spark model list |
 | `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop, the JSON-RPC transport three of them share, and the helper that brings permission prompts back |
 | `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | One driver per agent: Muse Code, Antigravity (Agent Client Protocol), Codex, Claude Code |
 | `data/*.json` | Generated model catalog, extra models, and overrides (compiled in) |
@@ -271,7 +269,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 
 ## Provider coverage
 
-The built-in catalog has 50 providers and 1,705 bundled models. 1,653 of them
+The built-in catalog has 49 providers and 1,697 bundled models. 1,645 of them
 use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
@@ -592,29 +590,6 @@ is recorded in [`NOTICE`](../NOTICE).
   is not bundled — install it with `npm install -g @avifen/computer-use-linux`
   or `cargo install computer-use-linux` and check readiness with
   `computer-use-linux doctor | jq .readiness`.
-- [`pi-meta-muse-auth`](https://github.com/sadiksaifi/pi-meta-muse-auth) by
-  Sadik Saifi — **Meta Muse Code** (native adaptation of version 0.1.2): a
-  `meta-muse` provider for a Muse Code subscription, beside the existing `meta`
-  provider rather than replacing it, so pi's `auth.json` entries for both keep
-  working. `goshcoder auth login meta-muse` (or `/login`, "sign in with your
-  Muse Code subscription") runs the auth.meta.com device flow, accepting a
-  verification page only on `https://auth.meta.com`, and then mints a Model API
-  key at `api.meta.ai/muse-code/key`. A key Meta does not confirm as
-  subscription-backed is refused rather than stored, so a login can never fall
-  back to pay-as-you-go billing; for the same reason the provider takes no API
-  key (`meta` is the API-key route). The key is re-minted from the stored
-  identity token every twelve hours, and the base URL Meta returns with it is
-  honoured only on `https://api.meta.ai`. Requests use OpenAI Responses with the
-  Muse client identity and a `system`-role prompt. Eight Muse models are
-  bundled (Spark 1.1 to 1.3 with the two Contributor variants, Ember 1.0 and
-  1.1, and Wonder 1.0); the live list from
-  `/v1/models`, with Meta's names, limits and reasoning levels, replaces them
-  after `goshcoder auth login meta-muse` (an in-chat `/login meta-muse` takes
-  effect at the next session start) and is revalidated in the background at
-  session start, cached in `extensions/meta-muse-models.json` so it loads
-  offline. Not ported: pi's own models store (the sibling cache file stands in
-  for it) and the extension's npm packaging; a reported poll interval under a
-  second is treated as five seconds by the shared device poller.
 - [`pi-grok-cli`](https://github.com/kenryu42/pi-grok-cli) by J Liew
   (kenryu42) — **Grok CLI** (native adaptation of version 0.9.4, with the
   pricing and OAuth fixes that followed it): a separate
@@ -749,7 +724,9 @@ compact cards; `Ctrl+O` expands their output and `Ctrl+T` toggles thinking.
 turns; the same compaction runs automatically before a prompt (and after a
 run, and between the turns of a run so large tool results are summarised
 before they are sent) once usage comes within `clamp(window/5, 2048, 16384)`
-tokens of the active model's context window. Esc cancels a running
+tokens of the active model's context window. (A coding agent GoshCoder runs
+keeps its own context: see
+[Context and compaction](#context-and-compaction).) Esc cancels a running
 compaction; a failed automatic one is reported and the prompt is sent anyway,
 and messages queued meanwhile still run, as in pi. Transient
 provider failures (429, 5xx, overloads, timeouts, dropped streams) are retried
@@ -812,10 +789,10 @@ front end to a program you already have.
 | `claude-code` | Anthropic's Claude Code | `claude` | `claude -p` with JSON on its standard streams | [Run Claude Code programmatically](https://code.claude.com/docs/en/headless) |
 
 These are separate from the providers that reach the same vendors' models
-over an API or a login of GoshCoder's own (`meta`, `meta-muse`, `google`,
-`openai`, `openai-codex`, `anthropic`), which are unchanged. Meta and
-Anthropic restrict a subscription to their own agent; for those two plans,
-`muse-code` and `claude-code` are the routes their terms describe.
+over an API or a login of GoshCoder's own (`meta`, `google`, `openai`,
+`openai-codex`, `anthropic`). Meta and Anthropic restrict a subscription to
+their own agent; for those two plans, `muse-code` and `claude-code` are the
+routes their terms describe.
 
 ### Using one
 
@@ -831,8 +808,24 @@ models are the agent's own list: Muse Code, Antigravity and Codex say what
 they offer when a session starts, and GoshCoder keeps that list
 (`extensions/agent-models.json`), so they appear in `/model` after the first
 use. Claude Code's are its documented aliases (`fable`, `opus`, `sonnet`,
-`haiku`). The reasoning level you set is passed on under the agent's name for
-it where it has one.
+`haiku`).
+
+An agent knows its own models better than GoshCoder does, so any name can be
+given: `-m claude-code/opus[1m]`, `/model codex-cli/<a model Codex has>`. A
+name the catalog does not list is passed to the agent as it stands, and a
+name the agent does not know is the agent's to refuse. (A model named without
+its provider is still looked for only among the models providers list.)
+
+| | Model | Thinking level |
+| --- | --- | --- |
+| Muse Code | `modelId` when the session starts | `reasoningEffort` with each message |
+| Antigravity | the session's `model` option | the session's thinking-level option, by the nearest name it offers |
+| Codex | `model` when the thread starts | `effort` with each turn |
+| Claude Code | `--model` | `--effort` (a different level starts a new run that continues the session) |
+
+Changing the model in the middle of a conversation (`/model`, `Ctrl+L`)
+continues the agent's session under the new model. With thinking off, no
+level is sent and the agent uses its own.
 
 What the agent says, thinks and does appears as it would for any model. Its
 tool calls are shown under the names of GoshCoder's own tools where there is a
@@ -866,6 +859,8 @@ The choices are the agent's own.
   output says it happened. `Esc` on a question declines it. Stopping a turn
   withdraws what is open.
 - **GoshCoder never answers for you**, and never answers yes on its own.
+  The one mode in which nothing is asked is the one you turn on yourself:
+  [full permissions](#full-permissions).
 - **It does not widen what an agent may do.** A request from Codex for wider
   permissions is granted nothing; those are set in Codex. A question marked
   as a secret is not put to you here.
@@ -881,6 +876,108 @@ Claude Code's prompts come back through its documented
 server is a second, short-lived GoshCoder (`goshcoder agent-relay`) which
 passes each request to the one you are looking at over a loopback socket and
 returns `allow` or `deny`. See [Security notes](#security-notes).
+
+### Full permissions
+
+An agent can be run in its own no-asking mode ("yolo"). It is off unless you
+turn it on for a session, and nothing else turns it on: not a settings file,
+not a project's configuration, not an environment variable.
+
+```sh
+goshcoder -m claude-code/default -yolo            # or -agent-permissions full
+goshcoder run -m muse-code/default -tools -yolo "..."
+```
+
+In a session, `/permissions full` turns it on from the next message and
+`/permissions ask` turns it off; `/permissions` says which it is. While it is
+on the sidebar says `full permissions · not asking`, and each time an agent
+session starts in it the reply begins by saying so.
+
+Each agent is put in the mode it has for this, which is the agent's to
+enforce and to limit:
+
+| Agent | What `full` is |
+| --- | --- |
+| Claude Code | its `bypassPermissions` permission mode (what `--dangerously-skip-permissions` sets) |
+| Muse Code | its Unrestricted permission profile: no approvals, no sandbox. A host that will not give the profile gets approvals switched off with its sandbox left on, and the reply says which you got |
+| Codex | approval policy `never` with the `danger-full-access` sandbox, for each turn |
+| Antigravity | it has no such mode over ACP, so GoshCoder answers each permission request it makes with its allow-once option |
+
+- **Where it does not apply.** A consultation (the advisor, `goshcoder run`
+  without `-tools`) and a Planner planning phase are read-only whatever this
+  is set to. Turning it on while a plan is being made changes nothing until
+  the plan is approved.
+- **Changing it mid-conversation** keeps the agent's session where the agent
+  can change a session's permissions (Claude Code, Codex, Antigravity). Muse
+  Code takes a permission profile only when a session starts, so it gets a
+  new session, told the conversation so far. A session left in one mode is
+  never resumed later in the other.
+- **What is still the agent's.** Its own safeguards for the mode, and
+  whatever its administrator has forbidden: where the agent refuses the mode,
+  its refusal is what you see. Questions the agent asks you (as opposed to
+  permission for a step) are still asked.
+- **Use it where a mistake cannot hurt**: a container, or a checkout you can
+  throw away. What an agent reads can tell it to do things, and in this mode
+  nothing asks you first.
+
+### Planning
+
+[Planner](#extensions) works with an agent. The agent has none of Planner's
+tools, so GoshCoder does the part they do:
+
+1. While a plan is being made the agent's session is read-only, by the same
+   means as a consultation (see the table under
+   [As the advisor](#as-the-advisor-and-with-the-advisor)), and it is told to
+   answer with the plan: a title, and steps as a checklist.
+2. When a planning turn ends with a plan, GoshCoder saves it as `PLAN.md` in
+   the workspace (`plans/agent-plan.md` if you already have a `PLAN.md` of
+   your own, which is never overwritten) and opens the same review
+   `planner_submit_plan` opens. A reply without a checklist is taken as a
+   question or conversation, and left to you.
+3. Approve, and the agent is told the plan is approved, given its steps, and
+   let out of read-only to do the work; it marks steps done by writing
+   `[DONE:n]`, which Planner tracks. Ask for changes, and the agent is told
+   what you asked and answers with the plan again. `Esc` closes the review.
+
+Where the [advisor](#model-advisor)'s policy has it see a plan before you do,
+it is asked on the agent's behalf before the review opens. What it asks to
+have changed goes to the agent as advice; once it is content, or at the
+revision limit, or if it cannot be reached (which you are told), the plan
+comes to you. You decide on the plan either way.
+
+Each agent's own plan mode is not used: the agents differ in what theirs
+does, and this way a plan is the same thing in GoshCoder whichever agent
+made it.
+
+### Context and compaction
+
+An agent keeps its own record of the conversation and works from that, not
+from GoshCoder's. GoshCoder sends it only what is new.
+
+- **GoshCoder does not compact an agent's conversation on its own.** The
+  automatic compaction described under [Use](#use) is for models the
+  conversation is sent to. For an agent it is switched off, at the threshold
+  and after an apparent overflow: the agents compact themselves when they
+  need to, and when one does the reply says so.
+- **`/compact` asks the agent to compact its context**, and leaves
+  GoshCoder's record whole, so the conversation goes on in the same agent
+  session:
+
+  | Agent | `/compact` |
+  | --- | --- |
+  | Claude Code | its own `/compact`, with what you wrote after the command as what to keep |
+  | Muse Code | `session/compact` |
+  | Codex | `thread/compact/start` |
+  | Antigravity | cannot be asked over ACP; it compacts itself |
+
+  Muse Code's and Codex's take no instructions, and you are told when yours
+  were not used. Before the first message there is no agent session, and so
+  nothing to compact.
+- **The context gauge** shows the agent's own figures: the tokens it reports
+  for its last request, against the context size it reports for the model in
+  use (Claude Code and Codex with each turn, Antigravity with its usage,
+  Muse Code when asked). Until an agent has said how large its context is,
+  the size shown is the catalog's guess.
 
 ### Stopping, and messages while it works
 
@@ -902,9 +999,10 @@ it is sent when the turn is over and answered in the same reply.
   agent's. GoshCoder remembers which agent session belongs to which of its
   own in `extensions/agent-sessions.json`: ids, a message count and a digest,
   nothing of the conversation.
-- After a rewind, a branch or a compaction the agent's session no longer
-  matches, so a new one is started and given the conversation so far as text.
-  The same happens when the agent no longer has the session.
+- After a rewind or a branch the agent's session no longer matches, so a new
+  one is started and given the conversation so far as text. The same happens
+  when the agent no longer has the session, and when a conversation that was
+  compacted under an API model is continued with an agent.
 - Only text is sent. Images you attach are not passed to an agent.
 - If you switch from an agent to an API model in the middle of a
   conversation, the agent's steps are in the history as ordinary tool calls
@@ -1015,8 +1113,10 @@ are theirs.
 | Each interface's requests, events, approvals, questions, interrupts, failures, resumed sessions | unit tests against an in-memory agent that speaks the interface |
 | The bridge: one turn across several requests, ordering, asking, declining with nobody there, cancelling, lost agents, continued and forgotten sessions, deferred messages | unit tests with a scripted driver |
 | The permission helper: the MCP server, the socket, the token, cancelled calls | unit tests over real pipes and sockets |
-| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
-| The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions | by hand, against the same stand-ins |
+| Full permissions, planning's read-only phase, compaction on request, context sizes, a model or level changed mid-conversation | unit tests of the bridge and of each driver |
+| The advisor's review of an agent's plan before the user's | unit test with scripted primary and advisor |
+| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions, a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
+| The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the same stand-ins |
 | **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex or Claude Code themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
 | Windows | compiled for, not run |
 
@@ -1527,12 +1627,11 @@ boundary matters:
   (OpenRouter's callback relies on a random path instead), and set no-store and
   CSP headers. Loopback does not keep out other users of the same machine.
 - **How requests identify themselves.** Most providers see GoshCoder (or pi's
-  shapes, where a provider expects them). Three integrations present another
+  shapes, where a provider expects them). Two integrations present another
   client's identity because their endpoints accept nothing else, exactly as
   the upstream extensions do: Grok CLI sends the official Grok CLI's client
-  identifier, version and user agent; Meta Muse Code sends Meta's Muse launcher
-  user agent; and Anthropic subscription logins use the Claude Code request
-  shape that `sk-ant-oat` tokens require. Using a subscription this way is
+  identifier, version and user agent; and Anthropic subscription logins use
+  the Claude Code request shape that `sk-ant-oat` tokens require. Using a subscription this way is
   subject to that provider's terms, which is a decision for you. Web search
   identifies itself to Exa as `goshcoder`.
 - **Session transcripts** contain every file the agent read and every command's
@@ -1654,10 +1753,10 @@ Documented at the top of each ported file. The notable ones:
 - **No SDKs.** Provider requests are hand-rolled blocking HTTP plus an SSE reader
   rather than the OpenAI, Anthropic, Google, and AWS SDKs.
 - **OAuth.** Login and refresh are ported for Anthropic, OpenAI Codex, Kimi
-  Code, xAI, Grok CLI, Meta, Meta Muse Code, GitHub Copilot, and OpenRouter.
+  Code, xAI, Grok CLI, Meta, GitHub Copilot, and OpenRouter.
   Every one of them
-  except the pure subscriptions (OpenAI Codex, Grok CLI and Meta Muse Code,
-  whose API-key counterparts are `openai`, `xai` and `meta`) also accepts an API
+  except the pure subscriptions (OpenAI Codex and Grok CLI, whose API-key
+  counterparts are `openai` and `xai`) also accepts an API
   key, so a developer account never has to go through a subscription login.
   - **Browser sign-in** answers the browser only after the code exchange, as
     pi's callback server does, so the page reports a rejected code instead of
@@ -1701,17 +1800,19 @@ Documented at the top of each ported file. The notable ones:
     and the fresh token instead. As in pi, a token in `COPILOT_GITHUB_TOKEN`
     is sent as-is in place of a minted Copilot token, with no refresh and no
     per-account model filtering; the device login is the tested path.
-  - **Meta Muse Code** (`meta-muse`, from the `pi-meta-muse-auth` extension)
-    uses the same device sign-in but mints the key with the Muse Code
-    subscription request and stores it only when Meta confirms an active
-    subscription. Its requests are OpenAI Responses calls to the base URL Meta
-    returned with the key (always `https://api.meta.ai`), and it takes no API
-    key at all; see [Extensions](#extensions).
+  - **No sign-in as Muse Code.** Versions up to 1.1.0 had a `meta-muse`
+    provider (from the `pi-meta-muse-auth` extension) that signed in to a Muse
+    Code subscription from GoshCoder and minted a key against it. Meta says a
+    subscription works only through Muse Code, so that provider is gone and
+    Muse Code itself is run instead:
+    [`muse-code`](#coding-agents-goshcoder-runs-for-you). A `meta-muse` entry
+    left in `auth.json` is not read or used; `goshcoder auth logout
+    meta-muse` removes it. An advisor or a saved default that named a
+    `meta-muse` model has to be pointed at `muse-code` (or `meta`).
   - The client ids both flows use are public desktop clients with no secret --
     PKCE and the device flow replace one. `GOSHCODER_XAI_OAUTH_CLIENT_ID` and
     `GOSHCODER_META_OAUTH_CLIENT_ID` override them for an account registered
-    against a different application. Meta Muse Code always uses the Muse Code
-    launcher's client, as the extension does.
+    against a different application.
 - **Interface.** Interactive chat uses a Ratatui alternate-screen TUI with a
   command palette, model-aware thinking picker, live activity, fixed transcript,
   multiline editor, compact tool cards, and responsive OpenCode-style sidebar.
@@ -1817,7 +1918,7 @@ It is a derivative work of [pi](https://github.com/earendil-works/pi),
 Copyright (c) 2025 Mario Zechner, used under the MIT License.
 [`NOTICE`](../NOTICE) reproduces that copyright and credits every other project
 adapted here — `pi-web-access`, Plannotator, `pi-ralph-wiggum`,
-`pi-claude-code-tui`, OmniRoute, `pi-btw`, Aperture, computer-use-linux,
-`pi-grok-cli` and `pi-meta-muse-auth` — with its author, repository and
+`pi-claude-code-tui`, OmniRoute, `pi-btw`, Aperture, computer-use-linux
+and `pi-grok-cli` — with its author, repository and
 licence. If you redistribute GoshCoder or a build of it, carry `NOTICE` with
 it: that is the condition every one of those licences attaches.

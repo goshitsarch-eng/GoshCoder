@@ -120,7 +120,7 @@ def manual():
     u.append(unit("models", "Choosing a model and reasoning level", f"""
 <p>Models are named <code>provider/model</code>, for example <code>anthropic/claude-sonnet-5</code>. A bare id works when only one configured provider has it.</p>
 <ul>
-<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Meta Muse, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
+<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
 <li><strong>In chat</strong> use <code>/model</code>, {kb('Ctrl','L')}, or {kb('Ctrl','P')} to cycle. A choice made this way (or by a first login) is remembered; <code>-m</code> is not.</li>
 <li><strong>Reasoning</strong>: levels are <code>off</code>, <code>minimal</code>, <code>low</code>, <code>medium</code> (default), <code>high</code>, <code>xhigh</code>, <code>max</code>. Each model supports a subset, and the requested level is clamped to it; <code>/thinking</code> and {kb('Shift','Tab')} offer only supported levels. <code>-thinking &lt;level&gt;</code> sets it at startup.</li>
 </ul>
@@ -150,10 +150,9 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
  ["<code>xai</code>", "Grok subscription against api.x.ai", "Device code (default), browser (port 56121)"],
  ["<code>grok-cli</code>", "X Premium / SuperGrok via the Grok CLI endpoint", "Browser (port 56122, or any free port), device code"],
  ["<code>meta</code>", "Meta account; mints a Model API key", "Device code"],
- ["<code>meta-muse</code>", "Muse Code subscription", "Device code; refused unless Meta confirms an active subscription"],
  ["<code>openrouter</code>", "OpenRouter; mints a permanent key", "Browser (random local port)"],
 ])}
-<p><code>openai-codex</code>, <code>grok-cli</code> and <code>meta-muse</code> take no API key; their key-based counterparts are <code>openai</code>, <code>xai</code> and <code>meta</code>. Browser logins race the local callback against a pasted redirect URL, so a remote browser works too.</p>
+<p><code>openai-codex</code> and <code>grok-cli</code> take no API key; their key-based counterparts are <code>openai</code> and <code>xai</code>. A Muse Code or Claude Code plan is used by running the agent itself: see <a href="#agents">Coding agents GoshCoder runs for you</a>. Browser logins race the local callback against a pasted redirect URL, so a remote browser works too.</p>
 {fig("first-launch-login-picker", "The same picker on first launch.", "Add Provider picker.")}
 """, topic="providers install", status="runtime"))
 
@@ -166,7 +165,7 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
         ("amazon-bedrock", "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, a profile with static keys, or AWS_BEARER_TOKEN_BEDROCK", "Ambient (F-19)"),
         ("mistral", "MISTRAL_API_KEY", "Key"), ("deepseek", "DEEPSEEK_API_KEY", "Key"),
         ("xai", "XAI_API_KEY", "Login or key"), ("grok-cli", "GROK_CLI_OAUTH_TOKEN (bearer, no refresh)", "Login"),
-        ("meta", "META_API_KEY", "Login or key"), ("meta-muse", "—", "Login only"),
+        ("meta", "META_API_KEY", "Login or key"),
         ("kimi-coding", "KIMI_API_KEY", "Login or key"), ("moonshotai, moonshotai-cn", "MOONSHOT_API_KEY", "Key"),
         ("zai, zai-coding-cn", "ZAI_API_KEY, ZAI_CODING_CN_API_KEY", "Key"),
         ("minimax, minimax-cn", "MINIMAX_API_KEY, MINIMAX_CN_API_KEY", "Key"),
@@ -485,8 +484,17 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 <ul>
 <li>A step the agent wants permission for, or a question it has, appears as a prompt. Choose, or where the hint says so type your own words: for a permission that declines with your note for the model.</li>
 <li><strong>Nothing waits for an answer that cannot come.</strong> <code>goshcoder run</code> declines and says so; <code>Esc</code> declines; stopping the turn withdraws what is open. GoshCoder never answers for you.</li>
-<li><strong>What the agent may do is set in the agent.</strong> Its own rules and sandbox decide what it asks about. GoshCoder's switches for its own tools (<code>-tools=false</code>, workspace confinement, Planner's read-only phase, the advisor's holds before a step) do not reach inside an agent's turn.</li>
+<li><strong>What the agent may do is set in the agent.</strong> Its own rules and sandbox decide what it asks about. GoshCoder's switches for its own tools (<code>-tools=false</code>, workspace confinement, the advisor's holds before a step) do not reach inside an agent's turn.</li>
 </ul>
+<h4>Models and thinking</h4>
+<p><code>/model</code> and the thinking level are passed on to the agent in the way it takes them, and changing the model mid-conversation continues the agent's session under the new one. An agent knows its own models, so any name can be given, listed or not: <code>-m claude-code/opus[1m]</code>, <code>/model codex-cli/&lt;a model Codex has&gt;</code>. A name the agent does not know is the agent's to refuse.</p>
+<h4>Planning</h4>
+<p><a href="#planner">Planner</a> works with an agent. While a plan is being made the agent's session is read-only and it answers with the plan; GoshCoder saves that as <code>PLAN.md</code> (never over a file of yours) and opens the usual review. Approve, and the agent is told to carry it out and marks steps with <code>[DONE:n]</code>; ask for changes, and it answers with the plan again. If the <a href="#advisor">advisor</a>'s policy has it see plans first, it sees the agent's before you do.</p>
+<h4>Context and compaction</h4>
+<p>An agent keeps its own context and compacts it itself, so GoshCoder's automatic compaction is off for an agent. <code>/compact</code> asks the agent to compact (Claude Code, Muse Code and Codex can be asked; Antigravity cannot, and you are told) and the conversation goes on in the same agent session. The context gauge shows the agent's own token count against the context size the agent reports.</p>
+<h4>Full permissions</h4>
+<p><code>-yolo</code> (or <code>-agent-permissions full</code>) at start, or <code>/permissions full</code> in a session, runs the agent in its own no-asking mode: Claude Code's <code>bypassPermissions</code>, Muse Code's Unrestricted profile, Codex with no approvals and full access, and for Antigravity every permission request allowed. It is off unless you turn it on, for that session only; nothing in a settings file, a project or the environment turns it on. The sidebar says <code>full permissions · not asking</code> while it is on, and <code>/permissions ask</code> turns it off.</p>
+<div class="callout warn"><p><strong>Use full permissions only where a mistake cannot hurt</strong>: a container, or a checkout you can throw away. What an agent reads can tell it to do things, and in this mode nothing asks you first. Planning and the advisor stay read-only whatever it is set to.</p></div>
 <h4>Who pays</h4>
 <p>The agent, the way it is signed in. If a variable would make it bill a key instead of your plan (<code>META_API_KEY</code> for Muse Code; <code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code> or <code>CLAUDE_CODE_USE_BEDROCK</code>/<code>VERTEX</code>/<code>FOUNDRY</code> for Claude Code), GoshCoder says so in <code>goshcoder providers</code>, on the <code>/login</code> row and in the first reply, and leaves it as it is. When a plan's allowance runs out the turn fails with the agent's message; nothing is switched.</p>
 <h4>With the advisor</h4>
@@ -533,9 +541,10 @@ goshcoder grok-cli accounts [add [label] | login <n> | logout <n> | rename <n> <
 <p>Only the logged-out states were exercised (<code>usage</code>, <code>accounts</code>, <code>/grok-cli-conv</code>, <code>/grok-cli-imagine:tool status</code>).</p>
 """, topic="extensions providers", status="blocked"))
 
-    u.append(unit("meta", "Meta and Meta Muse Code", f"""
-<p><code>meta</code> signs in by device code at auth.meta.com and mints a Model API key (or takes <code>META_API_KEY</code>). <code>meta-muse</code> uses a Muse Code subscription: the key is minted only if Meta confirms an active subscription, is re-minted every 12 hours, and the live model list is cached in <code>~/.goshcoder/agent/extensions/meta-muse-models.json</code> (refreshed after the shell login and at each session start).</p>
-{code("goshcoder auth login meta-muse   # then pick meta-muse/muse-spark-1.3")}
+    u.append(unit("meta", "Meta", f"""
+<p><code>meta</code> reaches Meta's Model API: it signs in by device code at auth.meta.com and mints a Model API key, or takes one you paste (<code>/login meta key</code>, <code>goshcoder auth set meta</code>, <code>META_API_KEY</code>).</p>
+{code("goshcoder auth set meta   # then pick meta/muse-spark-1.3")}
+<p>A Muse Code <em>subscription</em> is used by running Muse Code itself: <a href="#agents"><code>muse-code</code></a>. Versions up to 1.1.0 also had a <code>meta-muse</code> provider that signed in to the subscription from GoshCoder; Meta says a subscription works only through Muse Code, so it was removed. A <code>meta-muse</code> entry left in <code>auth.json</code> is not used, and <code>goshcoder auth logout meta-muse</code> removes it.</p>
 <p>Not exercised (no Meta account).</p>
 """, topic="extensions providers", status="blocked"))
 
@@ -614,7 +623,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 ├── pi-btw.json               BTW settings
 ├── advisor.json              model advisor settings (no credentials)
 ├── planner/&lt;hash&gt;-&lt;repo&gt;.json      Planner phase per repository
-├── extensions/aperture.json, aperture-cache.json, meta-muse-models.json
+├── extensions/aperture.json, aperture-cache.json, agent-models.json, agent-sessions.json
 └── grok-cli/accounts.json, quota-cache.json, config.json</pre>
 <p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>, and <code>.goshcoder/advisor.json</code> for a project's own advisor settings (read only in a trusted project). Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
 """, topic="config reference", status="runtime"))

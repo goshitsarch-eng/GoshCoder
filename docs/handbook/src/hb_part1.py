@@ -10,7 +10,7 @@ def overview():
 <div class="card"><h4>Interfaces</h4><p>A fullscreen terminal interface (Ratatui), a plain line-mode chat for pipes and screen readers, and a one-shot <code>run</code> command for scripts.</p></div>
 <div class="card"><h4>Providers</h4><p>45 provider definitions and 1,256 bundled models over nine wire protocols, plus two self-hosted gateways (OmniRoute, Tailscale Aperture). Logins for eight subscription providers.</p></div>
 <div class="card"><h4>Tools</h4><p><code>read</code>, <code>write</code>, <code>edit</code>, <code>ls</code>, <code>grep</code>, <code>find</code>, <code>bash</code>, <code>web_search</code>, plus optional desktop control, image generation and gateway connector tools.</p></div>
-<div class="card"><h4>Built-in extensions</h4><p>Planner (plan review in the browser), Ralph (long-running loops), BTW (side questions), Grok CLI accounts and image generation, Meta Muse Code.</p></div>
+<div class="card"><h4>Built-in extensions</h4><p>Planner (plan review in the browser), Ralph (long-running loops), BTW (side questions), Grok CLI accounts and image generation, and the coding agents GoshCoder runs for you (Claude Code, Codex, Antigravity, Muse Code).</p></div>
 </div>
 """, audience="user developer", topic="overview", status="runtime"))
 
@@ -22,7 +22,7 @@ def overview():
 <dt>Platforms</dt><dd>Release archives for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. Only Linux was run.</dd>
 </dl>
 <div class="callout warn">
-<p><strong>What was and was not verified.</strong> Every screen and most commands were exercised on Linux against a local mock OpenAI-compatible gateway (configured through OmniRoute), so turns, tools, retries, errors, sessions, exports, Planner, Ralph and BTW ran for real. No real provider account was used: browser and device-code logins were started and cancelled but never completed, and Grok CLI, Meta Muse, Aperture, web search, desktop control and gist upload were not exercised against live services. macOS and Windows behaviour comes from source inspection only.</p>
+<p><strong>What was and was not verified.</strong> Every screen and most commands were exercised on Linux against a local mock OpenAI-compatible gateway (configured through OmniRoute), so turns, tools, retries, errors, sessions, exports, Planner, Ralph and BTW ran for real. No real provider account was used: browser and device-code logins were started and cancelled but never completed, and Grok CLI, Aperture, web search, desktop control and gist upload were not exercised against live services. macOS and Windows behaviour comes from source inspection only.</p>
 </div>
 <p>Each section and finding carries a badge: {badge('runtime')} means it was exercised on the running program; {badge('source')} means it was read in the code; {badge('inferred')} is a conclusion from code that was not observed; {badge('blocked')} could not be checked here. See <a href="#coverage">Coverage</a> for the item-by-item list.</p>
 """, audience="user developer maintainer", topic="overview", status="docs"))
@@ -82,7 +82,7 @@ make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)''')}
 
     u.append(unit("first-launch", "First launch", f"""
 <p>Run <code>goshcoder</code> in your project directory. With no credentials it opens fullscreen chat with the <strong>Add provider</strong> picker already open.</p>
-{fig("first-launch-login-picker", "First launch with no credentials: a notice explains the next step and <code>/login</code> is pre-filled, so the provider list is open. Subscription logins come first, then API-key providers.", "GoshCoder fullscreen interface on first launch, showing a notice that no provider is authenticated and an Add Provider list with anthropic, openai-codex, grok-cli, xai, meta, meta-muse, kimi-coding, openai and google.")}
+{fig("first-launch-login-picker", "First launch with no credentials: a notice explains the next step and <code>/login</code> is pre-filled, so the provider list is open. Subscription logins come first, then API-key providers.", "GoshCoder fullscreen interface on first launch, showing a notice that no provider is authenticated and an Add Provider list that begins with anthropic (subscription, then API key), openai-codex, grok-cli, xai, meta and github-copilot.")}
 <ol class="steps">
 <li>Type to filter the list (for example <code>deeps</code>), use <kbd>↑</kbd>/<kbd>↓</kbd>, and press <kbd>Enter</kbd>.</li>
 <li>For an API-key provider, paste the key and press <kbd>Enter</kbd>. The key is masked and stored in <code>~/.goshcoder/agent/auth.json</code> with mode 0600.</li>

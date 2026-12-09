@@ -155,6 +155,13 @@ Worth knowing:
 
 - What the agent may do is set in the agent, not here. GoshCoder's own tool
   switches do not reach inside its work.
+- Planner works with an agent: it plans read-only, you review the plan, and
+  it carries out what you approved. `/compact` asks the agent to compact its
+  own context, and `/model` and the thinking level are passed on to it. Any
+  model the agent knows can be named: `-m claude-code/opus[1m]`.
+- `-yolo` (or `/permissions full`) runs the agent in its own no-asking mode,
+  for that session only. Planning and the advisor stay read-only. Use it in
+  a container or a checkout you can throw away.
 - The agent pays the way it is signed in. If a variable such as
   `ANTHROPIC_API_KEY` or `META_API_KEY` would make it bill a key instead,
   GoshCoder tells you, and leaves it as it is.
