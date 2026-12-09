@@ -1037,6 +1037,33 @@ pub fn prepare_session_with_advisor(
             environment.environment_value(name)
         }));
         bridge.set_workspace(Some(cwd.clone()));
+        // An agent that a variable sends to a paid key says so in its
+        // first reply, not only where it is chosen.
+        let billed = catalog.clone();
+        bridge.set_billing_note(Some(Arc::new(move |provider: &str| {
+            let overview = billed.auth_overview(provider);
+            (overview.active == Some(crate::catalog::AuthMechanism::Environment)).then(|| {
+                let name = billed
+                    .provider(provider)
+                    .map_or_else(|| provider.to_owned(), |provider| provider.name);
+                let several = overview.environment.len() > 1;
+                format!(
+                    "This work is paid by: {}. {name} uses that instead of the account it is signed in to because {} set; unset {} and start GoshCoder again to use the account.",
+                    crate::advisor::billing(
+                        provider,
+                        crate::catalog::AuthMechanism::Environment,
+                        &overview.environment
+                    )
+                    .label,
+                    if several {
+                        format!("{} are", overview.environment.join(" and "))
+                    } else {
+                        format!("{} is", overview.environment.join(""))
+                    },
+                    if several { "them" } else { "it" },
+                )
+            })
+        })));
         runtime.agent().set_external_tools(bridge.external_tools());
     }
     let btw = btw_runtime::Runtime::with_catalog(

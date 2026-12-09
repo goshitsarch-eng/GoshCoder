@@ -204,10 +204,24 @@ impl fmt::Display for CatalogError {
             }
             Self::UnknownModel { reference } => write!(formatter, "unknown model {reference:?}"),
             Self::ProviderNotConfigured { provider_id } => {
-                write!(
-                    formatter,
-                    "provider {provider_id:?} has no credentials configured"
-                )
+                // A coding agent GoshCoder runs has nothing to configure
+                // here: it is there or it is not.
+                match provider_definition(provider_id)
+                    .filter(|definition| definition.auth_kind == AuthKind::Agent)
+                {
+                    Some(definition) => {
+                        let program = crate::agents::program(provider_id);
+                        write!(
+                            formatter,
+                            "{} is not installed, or `{program}` is not on PATH. Install it, run `{program}` once in a terminal and sign in there, then try again.",
+                            definition.name
+                        )
+                    }
+                    None => write!(
+                        formatter,
+                        "provider {provider_id:?} has no credentials configured"
+                    ),
+                }
             }
             Self::NoConfiguredProvider { model_id } => {
                 write!(

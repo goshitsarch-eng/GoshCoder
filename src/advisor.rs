@@ -2974,6 +2974,10 @@ fn classify(message: &llm::AssistantMessage, model: &llm::Model, provider: &str)
             format!("{shown}. Open /advisor to choose the authentication you want."),
         );
     }
+    // A coding agent GoshCoder runs says what to do about itself.
+    if has(&["is not installed, or", "is not signed in. run"]) {
+        return Failure::new(FailureKind::NotAuthenticated, shown);
+    }
     if has(&["has no credentials configured", "no credentials"]) {
         return Failure::new(
             FailureKind::NotAuthenticated,

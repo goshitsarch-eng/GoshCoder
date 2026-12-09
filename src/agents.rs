@@ -36,7 +36,7 @@
 //! endpoint for GoshCoder's own tools.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -893,9 +893,17 @@ pub struct Bridge {
     /// Where agent session ids are remembered between runs.
     memory: Mutex<Option<PathBuf>>,
     workspace: Mutex<Option<PathBuf>>,
+    /// Says, for a provider, who pays when that is not the agent's own
+    /// sign-in; and the providers it has been said for.
+    billing: Mutex<Option<BillingNote>>,
+    told_of_billing: Mutex<BTreeSet<String>>,
     /// How long an interrupted agent is given to end its turn.
     interrupt_grace: Duration,
 }
+
+/// For a provider, what the user should hear before its agent works when
+/// the work is not paid by the agent's own sign-in; `None` when it is.
+pub type BillingNote = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl Bridge {
     pub fn new(drivers: Vec<Arc<dyn Driver>>) -> Self {
@@ -906,6 +914,8 @@ impl Bridge {
             asker: Mutex::new(None),
             memory: Mutex::new(None),
             workspace: Mutex::new(None),
+            billing: Mutex::new(None),
+            told_of_billing: Mutex::new(BTreeSet::new()),
             interrupt_grace: INTERRUPT_GRACE,
         }
     }
@@ -929,6 +939,13 @@ impl Bridge {
     /// session continues the agent's.
     pub fn set_memory(&self, path: Option<PathBuf>) {
         *lock(&self.memory) = path;
+    }
+
+    /// What says who pays for an agent's work when it is not the agent's
+    /// own sign-in. It is said once for each provider, in the first reply
+    /// of its agent.
+    pub fn set_billing_note(&self, note: Option<BillingNote>) {
+        *lock(&self.billing) = note;
     }
 
     /// The directory agents work in; the process's own when unset.
@@ -1259,6 +1276,16 @@ impl Bridge {
             abandoned: AtomicBool::new(false),
             later: AtomicBool::new(false),
         });
+        // Work that a variable sends to a paid key instead of the agent's
+        // own sign-in is said to be, before any of it is shown.
+        if role == Role::Coding
+            && let Some(note) = lock(&self.billing).clone()
+            && !lock(&self.told_of_billing).contains(driver.provider())
+            && let Some(words) = note(driver.provider())
+        {
+            lock(&self.told_of_billing).insert(driver.provider().to_owned());
+            turn.apply(Event::Notice(words));
+        }
         let pump = Arc::clone(&turn);
         let events = running.events;
         let name = driver.name();
@@ -3034,6 +3061,36 @@ mod tests {
         assert_eq!(run(&bridge, &steered, &options).0, Ok(Step::Done));
         assert_eq!(*lock(&board.steered), ["only the tests, please"]);
         assert_eq!(lock(&board.sent).len(), 1, "no second turn was started");
+    }
+
+    #[test]
+    fn work_billed_elsewhere_than_the_agents_sign_in_is_said_once() {
+        let (bridge, _) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        })));
+        bridge.set_billing_note(Some(Arc::new(|provider| {
+            Some(format!("{provider} bills a key."))
+        })));
+        let options = options("s1");
+        let (step, first) = run(&bridge, &coding(vec![user("one")]), &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(first.text(), "> muse-code bills a key.\n\nre: one");
+        let (_, second) = run(
+            &bridge,
+            &coding(vec![user("one"), reply("re: one"), user("two")]),
+            &options,
+        );
+        assert_eq!(second.text(), "re: two");
+        // A consultation is paid as the advisor's settings pin it, and
+        // those are shown where it is chosen.
+        let consult = llm::Context {
+            tools: Vec::new(),
+            ..coding(vec![user("advise")])
+        };
+        bridge.set_billing_note(Some(Arc::new(|_| Some("again".to_owned()))));
+        let (_, advice) = run(&bridge, &consult, &options);
+        assert_eq!(advice.text(), "re: advise");
     }
 
     #[test]

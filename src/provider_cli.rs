@@ -24,6 +24,24 @@ pub fn providers_command() -> Result<(), Box<dyn Error>> {
     let catalog = Catalog::with_default_credentials()?;
     let mut rows = Vec::new();
     for provider in catalog.providers() {
+        // A coding agent GoshCoder runs is installed or not, and pays its
+        // own way: say which way.
+        if provider.auth_kind == AuthKind::Agent {
+            let overview = catalog.auth_overview(&provider.id);
+            let (status, detail) = match overview.active {
+                Some(mechanism) => (
+                    "✓",
+                    format!(
+                        "installed · paid by: {}",
+                        crate::advisor::billing(&provider.id, mechanism, &overview.environment)
+                            .label
+                    ),
+                ),
+                None => ("-", provider_setup_hint(&provider)),
+            };
+            rows.push((status, provider.id.clone(), provider.name.clone(), detail));
+            continue;
+        }
         let (status, detail) = match catalog.resolve_auth(&provider.id) {
             Ok(Some(authentication)) => {
                 let ambient = if authentication.is_ambient() {
@@ -140,6 +158,9 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let Some(provider) = catalog.provider(provider_id) else {
                 return Err(command_error(format!("unknown provider {provider_id:?}")));
             };
+            if provider.auth_kind == AuthKind::Agent {
+                return Err(command_error(agent_sign_in_note(&provider)));
+            }
             if provider.auth_kind == AuthKind::OAuthOnly {
                 let alternative = if provider_id == "openai-codex" {
                     "; for the OpenAI API use `goshcoder auth set openai`"
@@ -209,8 +230,11 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 return Err(command_error("usage: goshcoder auth login <provider>"));
             };
             let catalog = Catalog::with_default_credentials()?;
-            if catalog.provider(provider_id).is_none() {
+            let Some(listed) = catalog.provider(provider_id) else {
                 return Err(command_error(format!("unknown provider {provider_id:?}")));
+            };
+            if listed.auth_kind == AuthKind::Agent {
+                return Err(command_error(agent_sign_in_note(&listed)));
             }
             let Some(provider) = oauth::OAuthProviderId::parse(provider_id) else {
                 return Err(command_error(format!(
@@ -451,7 +475,26 @@ pub(crate) fn cloudflare_credential_fields(
     }
 }
 
+/// What to say to someone who tries to give GoshCoder a credential for a
+/// coding agent it runs: there is none to give.
+fn agent_sign_in_note(provider: &Provider) -> String {
+    let program = crate::agents::program(&provider.id);
+    format!(
+        "{name} is a coding agent GoshCoder runs for you. It keeps its own sign-in, and GoshCoder takes no key or login for it: run `{program}` in a terminal and sign in there, then choose one of its models ({id}/…).",
+        name = provider.name,
+        id = provider.id
+    )
+}
+
 pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
+    // Nothing is set or stored for an agent GoshCoder runs; its variables
+    // are listed to say who pays, not to be set.
+    if provider.auth_kind == AuthKind::Agent {
+        let program = crate::agents::program(&provider.id);
+        return format!(
+            "not installed: install it, run `{program}` once and sign in there; GoshCoder then runs it for you"
+        );
+    }
     let environment = provider.env_keys.join(" or ");
     // Some providers are marked OAuth-capable without a login GoshCoder can
     // run; pointing at `auth login` there only leads to a refusal.
@@ -628,6 +671,28 @@ mod tests {
             provider_setup_hint(&catalog.provider("meta").expect("Meta"))
                 .contains("goshcoder auth set meta")
         );
+        // A coding agent GoshCoder runs is installed, not configured: its
+        // hint names the program and never a variable to set or a key to
+        // store, even where variables are listed to say who pays.
+        for (provider, program) in [
+            ("muse-code", "`muse`"),
+            ("antigravity", "`agy`"),
+            ("codex-cli", "`codex`"),
+            ("claude-code", "`claude`"),
+        ] {
+            let listed = catalog.provider(provider).expect("an agent");
+            let hint = provider_setup_hint(&listed);
+            assert!(hint.contains(program), "{provider}: {hint}");
+            assert!(
+                !hint.contains("auth set") && !hint.contains("API_KEY") && !hint.contains("_USE_"),
+                "{provider}: {hint}"
+            );
+            let note = agent_sign_in_note(&listed);
+            assert!(
+                note.contains(program) && note.contains("takes no key"),
+                "{note}"
+            );
+        }
     }
 
     #[test]
