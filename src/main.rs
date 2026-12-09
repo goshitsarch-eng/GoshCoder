@@ -4626,7 +4626,7 @@ fn last_user_prompt(messages: &[llm::Message]) -> Option<String> {
             return None;
         };
         let text = user_message_text(user).trim().to_owned();
-        (!text.is_empty()).then_some(text)
+        (!text.is_empty() && advisor::gate_message(&text).is_none()).then_some(text)
     })
 }
 
@@ -5553,6 +5553,16 @@ fn agent_messages(messages: &[llm::Message]) -> Vec<(usize, Message)> {
                     });
                     continue;
                 }
+                // Nor did the user type the advisor policy's own reminders.
+                if let Some(reminder) = advisor::gate_message(&text) {
+                    push(Message {
+                        role: MessageRole::Summary,
+                        title: "advisor gate".to_owned(),
+                        text: reminder.to_owned(),
+                        ..Message::default()
+                    });
+                    continue;
+                }
                 push(Message {
                     role: MessageRole::User,
                     text,
@@ -5637,7 +5647,8 @@ fn restore_queued_messages_to_editor(app: &mut App, agent: &agent::Agent) -> usi
             llm::Message::User(user) => Some(user_message_text(user)),
             _ => None,
         })
-        .filter(|text| !text.trim().is_empty())
+        // The advisor policy's own reminder is not the user's to edit.
+        .filter(|text| !text.trim().is_empty() && advisor::gate_message(text).is_none())
         .collect::<Vec<_>>();
     if queued.is_empty() {
         return 0;
@@ -5898,8 +5909,10 @@ fn activity_summary_with(
     for (index, message) in messages.iter().copied().enumerate() {
         match message {
             llm::Message::User(user) => {
+                let text = user_message_text(user);
                 if !compaction::is_summary_message(message)
-                    && session::branch_summary_text(&user_message_text(user)).is_none()
+                    && session::branch_summary_text(&text).is_none()
+                    && advisor::gate_message(&text).is_none()
                 {
                     summary.turns += 1;
                 }
@@ -6518,6 +6531,51 @@ mod tests {
             last_user_prompt(&messages),
             Some("final request".to_owned())
         );
+    }
+
+    #[test]
+    fn the_advisor_policys_own_reminder_is_not_treated_as_something_the_user_typed() {
+        let reminder = format!(
+            "{}: a final review is required before this task is reported complete: the task made 2 file-changing calls and has had no final review.\nCall consult_advisor with category `final_verification`.",
+            advisor::GATE_PREFIX
+        );
+        let messages = vec![
+            llm::Message::User(llm::UserMessage::text("add the endpoint", 1)),
+            llm::Message::Assistant(Box::default()),
+            llm::Message::User(llm::UserMessage::text(reminder, 2)),
+        ];
+
+        // It is shown as the application's line, with what it asks for.
+        let view = agent_messages(&messages);
+        let shown = view
+            .iter()
+            .map(|(_, message)| (message.role, message.title.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [
+                (MessageRole::User, ""),
+                (MessageRole::Summary, "advisor gate"),
+            ]
+        );
+        assert!(
+            view[1]
+                .1
+                .text
+                .starts_with("a final review is required before this task is reported complete"),
+            "{}",
+            view[1].1.text
+        );
+        // It is not a turn the user took, and `/prompt save` does not pick
+        // it up as the last thing they asked.
+        assert_eq!(activity_summary(&messages).turns, 1);
+        assert_eq!(
+            last_user_prompt(&messages),
+            Some("add the endpoint".to_owned())
+        );
+        // A user's own sentence that merely mentions the gate stays theirs.
+        assert!(advisor::gate_message("Advisor gateway settings look off").is_none());
+        assert!(advisor::gate_message("why did it say Advisor gate: paused?").is_none());
     }
 
     #[test]

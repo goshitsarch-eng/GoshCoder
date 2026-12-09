@@ -635,6 +635,13 @@ impl Panel {
                 TestState::Failed(format!("{}: {}", failure.kind.as_str(), failure.message))
             }
         };
+        // The row has room for a few words. The whole outcome, with who is
+        // billed, goes where it is read whichever row is selected.
+        self.notice = match &self.test {
+            TestState::Passed(text) => Some((Tone::Good, text.clone())),
+            TestState::Failed(text) => Some((Tone::Bad, text.clone())),
+            _ => None,
+        };
     }
 
     pub fn is_testing(&self) -> bool {
@@ -1745,6 +1752,7 @@ impl Panel {
                         Control::Action(Act::Test),
                         TestState::Passed(text) | TestState::Failed(text),
                     ) = (&row.control, &self.test)
+                        && self.notice.as_ref().is_none_or(|(_, shown)| shown != text)
                     {
                         view.detail.push((
                             if matches!(self.test, TestState::Passed(_)) {
@@ -2005,14 +2013,27 @@ fn home_relative(path: &str) -> String {
     }
 }
 
+/// Who answered, how fast, and through which credential.
 fn test_summary(report: &TestReport) -> String {
     format!(
-        "{} answered in {} through {} ({})",
+        "{} answered in {} · {}",
         report.target.reference(),
         duration_text(report.duration),
-        report.billing.kind.phrase(),
-        report.billing.label
+        billing_text(&report.billing)
     )
+}
+
+/// A credential's label normally says what kind it is ("gateway (billed to
+/// …)", "API key from … (metered API usage)"). Where one does not, the kind
+/// is put in front of it, so the answer to "subscription, API usage or a
+/// gateway?" is always in the sentence.
+fn billing_text(billing: &advisor::Billing) -> String {
+    let kind = billing.kind.short();
+    if billing.label.to_lowercase().contains(&kind.to_lowercase()) {
+        billing.label.clone()
+    } else {
+        format!("{kind}: {}", billing.label)
+    }
 }
 
 fn duration_text(duration: Duration) -> String {
@@ -4258,9 +4279,42 @@ mod tests {
         panel.tested(&result);
         let shown = value_in_view(&panel, "Test connection");
         assert!(shown.starts_with('✓'), "{shown}");
-        assert!(shown.contains("an existing subscription"), "{shown}");
+        assert!(shown.contains("existing subscription login"), "{shown}");
         let text = test_report(&result).expect("passed");
-        assert!(text.contains("an existing subscription"), "{text}");
+        assert!(text.contains("existing subscription login"), "{text}");
+        // The row has room for a few words; the whole outcome is in the
+        // detail whichever row is selected, and once.
+        let whole = |panel: &Panel| {
+            panel
+                .view()
+                .detail
+                .iter()
+                .filter(|(_, line)| line.contains("existing subscription login (/login)"))
+                .count()
+        };
+        assert_eq!(whole(&panel), 1);
+        select(&mut panel, "enabled");
+        assert_eq!(whole(&panel), 1);
+        select(&mut panel, "test");
+
+        // Every credential says which kind it is.
+        let named = |kind, label: &str| {
+            billing_text(&advisor::Billing {
+                kind,
+                label: label.to_owned(),
+            })
+        };
+        assert_eq!(
+            named(
+                advisor::BillingKind::Gateway,
+                "gateway (billed to the gateway's upstream account)"
+            ),
+            "gateway (billed to the gateway's upstream account)"
+        );
+        assert_eq!(
+            named(advisor::BillingKind::ApiUsage, "key from the keychain"),
+            "API key: key from the keychain"
+        );
 
         // A failure names its kind.
         panel.tested(&Err(Failure::new(

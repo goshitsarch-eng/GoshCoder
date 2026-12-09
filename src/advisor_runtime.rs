@@ -1257,7 +1257,7 @@ impl Core {
                         .join("\n");
                     let mut state = lock(&self.state);
                     // The application's own nudges are not the user's words.
-                    let ours = text.starts_with(GATE_PREFIX);
+                    let ours = advisor::gate_message(&text).is_some();
                     if std::mem::take(&mut state.awaiting_prompt) {
                         let before = state.tracker.snapshot().task;
                         state.tracker.begin_run(&text);
@@ -4610,7 +4610,7 @@ mod tests {
             .advisor
             .test_connection(None, &agent::CancellationToken::default())
             .expect("report");
-        assert_eq!(report.billing.kind.phrase(), "an existing subscription");
+        assert_eq!(report.billing.kind, advisor::BillingKind::Subscription);
         assert_eq!(report.mechanism, AuthMechanism::OauthLogin);
         assert!(
             harness.prepared.advisor.history().is_empty(),
@@ -4629,7 +4629,7 @@ mod tests {
             .advisor
             .test_connection(Some(target), &agent::CancellationToken::default())
             .expect("report");
-        assert_eq!(report.billing.kind.phrase(), "API credentials");
+        assert_eq!(report.billing.kind, advisor::BillingKind::ApiUsage);
         assert!(report.billing.label.contains("OPENAI_API_KEY"));
     }
 }

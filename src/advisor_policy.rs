@@ -1823,7 +1823,7 @@ impl Tracker {
                     "the user asked for the advisor and no consultation has happened".to_owned();
                 self.task.waiting.insert(Gate::UserRequest, reason);
                 return Some(format!(
-                    "{GATE_PREFIX}: the user asked for the advisor to be consulted, and this task has not consulted it. Call {TOOL_NAME} now with the question the user wanted reviewed, then report the advice and what you did with it."
+                    "{GATE_PREFIX}: the user asked for the advisor to be consulted, and this task has not consulted it.\nCall {TOOL_NAME} now with the question the user wanted reviewed, then report the advice and what you did with it."
                 ));
             }
         }
@@ -1834,7 +1834,7 @@ impl Tracker {
         {
             objection.nudged = true;
             return Some(format!(
-                "{GATE_PREFIX}: consultation #{} ended in `revise` and it has not been answered: {} Before you finish, either consult the advisor again with the corrected approach, or record what you are doing about it with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification.",
+                "{GATE_PREFIX}: consultation #{} ended in `revise` and it has not been answered: {}\nBefore you finish, either consult the advisor again with the corrected approach, or record what you are doing about it with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification.",
                 objection.consultation,
                 clip(&objection.summary, 300)
             ));
@@ -1853,8 +1853,9 @@ impl Tracker {
                     "final review #{review} asked for changes and the work has not been reviewed since"
                 ),
                 None => format!(
-                    "the task made {} file-changing calls and has had no final review",
-                    self.task.changes
+                    "the task made {} file-changing call{} and has had no final review",
+                    self.task.changes,
+                    if self.task.changes == 1 { "" } else { "s" }
                 ),
             };
             if let Err(limit) = self.admissible() {
@@ -1871,7 +1872,7 @@ impl Tracker {
                 .map(|problem| format!(" First: {problem}"))
                 .unwrap_or_default();
             return Some(format!(
-                "{GATE_PREFIX}: a final review is required before this task is reported complete: {reason}.{stale} Call {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or record why you did not.",
+                "{GATE_PREFIX}: a final review is required before this task is reported complete: {reason}.{stale}\nCall {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or record why you did not.",
             ));
         }
         None

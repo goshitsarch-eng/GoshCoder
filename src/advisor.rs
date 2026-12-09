@@ -58,6 +58,17 @@ pub const CONFIG_FILE: &str = "advisor.json";
 /// the transcript) can tell an advisor gate from a tool failure.
 pub const GATE_PREFIX: &str = "Advisor gate";
 
+/// What the application said to the primary model in a message of its own
+/// (the nudges at the end of a turn), without the prefix. `None` for anything
+/// else, the user's own messages above all. Such a message reaches the model
+/// in the user's place because that is the only place a provider accepts it;
+/// it is not shown, counted or reused as something the user typed.
+pub fn gate_message(text: &str) -> Option<&str> {
+    text.strip_prefix(GATE_PREFIX)?
+        .strip_prefix(':')
+        .map(str::trim_start)
+}
+
 /// A rough bytes-per-token figure for budgeting text whose tokenizer is not
 /// known. It errs toward counting too many tokens for prose and code alike.
 const BYTES_PER_TOKEN: usize = 4;
@@ -1043,16 +1054,6 @@ pub enum BillingKind {
 }
 
 impl BillingKind {
-    /// The phrase the connection test and the status line use.
-    pub const fn phrase(self) -> &'static str {
-        match self {
-            Self::Subscription => "an existing subscription",
-            Self::ApiUsage => "API credentials",
-            Self::Gateway => "a configured gateway",
-            Self::CloudAccount => "cloud account credentials",
-        }
-    }
-
     pub const fn short(self) -> &'static str {
         match self {
             Self::Subscription => "subscription",
@@ -4947,7 +4948,7 @@ mod tests {
             )
             .expect("report");
         assert_eq!(report.reply, "READY");
-        assert_eq!(report.billing.kind.phrase(), "an existing subscription");
+        assert_eq!(report.billing.kind, BillingKind::Subscription);
         let seen = seen.lock().expect("seen");
         assert_eq!(seen[0].required_auth, Some(AuthMechanism::OauthLogin));
         assert_ne!(seen[0].system_prompt, ADVISOR_SYSTEM_PROMPT);
