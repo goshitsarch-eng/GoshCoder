@@ -283,13 +283,14 @@ impl PreparedSession {
                 .any(|tool| tool.name == advisor::TOOL_NAME),
         };
         if wanted && !offered {
-            self.register_tools(vec![self.advisor.consult_tool()]);
+            self.register_tools(self.advisor.tools());
         } else if !wanted && offered {
+            const NAMES: [&str; 2] = [advisor::TOOL_NAME, advisor::RESPONSE_TOOL_NAME];
             match self.planner.as_ref() {
-                Some(planner) => planner.remove_normal_tools(&[advisor::TOOL_NAME]),
+                Some(planner) => planner.remove_normal_tools(&NAMES),
                 None => {
                     let mut tools = self.runtime.agent().state().tools;
-                    tools.retain(|tool| tool.name != advisor::TOOL_NAME);
+                    tools.retain(|tool| !NAMES.contains(&tool.name.as_str()));
                     self.runtime.agent().set_tools(tools);
                 }
             }

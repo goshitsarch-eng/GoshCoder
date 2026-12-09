@@ -605,6 +605,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "resources",
     "trust",
     "ralph",
+    "advisor",
     "planner",
     "plannator",
     "plannotator",

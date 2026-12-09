@@ -20,6 +20,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
+    advisor_ui::{Panel, Tone},
     markdown::{MarkdownRenderer, MarkdownRole},
     state::{App, FileStatus, Message, MessageRole, SidebarKind, SidebarLine, TranscriptLayout},
 };
@@ -125,6 +126,39 @@ pub fn sidebar_width(total: u16) -> u16 {
 }
 
 fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
+    if let Some(panel) = app.advisor_panel.as_ref() {
+        // The settings take the place of the transcript and the composer;
+        // the header and one status row stay, so a response still running
+        // behind the panel is not out of sight.
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        frame.render_widget(header(app, area.width), chunks[0]);
+        render_advisor_panel(frame, chunks[1], panel);
+        let (dot, style) = if app.streaming {
+            (ACCENT, Style::default().fg(TEXT))
+        } else {
+            (CYAN, Style::default().fg(MUTED))
+        };
+        let status = truncate(
+            &sanitize(&app.status).replace('\n', " "),
+            usize::from(area.width.saturating_sub(5)),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("  ● ", Style::default().fg(dot)),
+                Span::styled(status, style),
+            ]))
+            .style(Style::default().bg(BACKGROUND)),
+            chunks[2],
+        );
+        return;
+    }
     let editor = editor_window(
         &app.input,
         app.cursor,
@@ -147,31 +181,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
         ])
         .split(area);
 
-    let title = Line::from(vec![
-        Span::styled(
-            "  GOSH",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "CODER",
-            Style::default().fg(VIOLET).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "  {}",
-                truncate(
-                    &sanitize(&app.title),
-                    area.width.saturating_sub(13) as usize
-                )
-            ),
-            Style::default().fg(MUTED),
-        ),
-    ]);
-    let header = Paragraph::new(vec![
-        title,
-        Line::from(Span::styled("  · · · · · ·", Style::default().fg(ACCENT))),
-    ]);
-    frame.render_widget(header, chunks[0]);
+    frame.render_widget(header(app, area.width), chunks[0]);
 
     let suggestions = app.suggestions();
     let visible_suggestions = suggestions.len().min(9) as u16;
@@ -199,6 +209,257 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
         Paragraph::new(status).style(Style::default().bg(BACKGROUND)),
         chunks[4],
     );
+}
+
+/// The two-row wordmark and session title.
+fn header(app: &App, width: u16) -> Paragraph<'static> {
+    let title = Line::from(vec![
+        Span::styled(
+            "  GOSH",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "CODER",
+            Style::default().fg(VIOLET).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "  {}",
+                truncate(&sanitize(&app.title), width.saturating_sub(13) as usize)
+            ),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+    Paragraph::new(vec![
+        title,
+        Line::from(Span::styled("  · · · · · ·", Style::default().fg(ACCENT))),
+    ])
+}
+
+fn tone_color(tone: Tone) -> Color {
+    match tone {
+        Tone::Normal => TEXT,
+        Tone::Muted => MUTED,
+        Tone::Good => GREEN,
+        Tone::Warn => AMBER,
+        Tone::Bad => RED,
+        Tone::Accent => ACCENT,
+    }
+}
+
+/// The advisor settings: what is in force at the top, the settings as a
+/// list of label and value, and the selected row's explanation beneath.
+/// Opening a setting replaces the list with its choices.
+fn render_advisor_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
+    let view = panel.view();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(VIOLET))
+        .title(
+            Line::from(format!(" {} ", sanitize(&view.title)))
+                .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        )
+        .title_bottom(
+            Line::from(format!(
+                " {} ",
+                truncate(&view.footer, usize::from(area.width.saturating_sub(6)))
+            ))
+            .style(Style::default().fg(MUTED)),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 24 || inner.height < 6 {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let text_width = width.saturating_sub(4).max(1);
+    let wrap = |lines: &[(Tone, String)], limit: usize| {
+        let mut rows = Vec::new();
+        for (tone, text) in lines {
+            for row in wrap_plain(&sanitize(text), text_width) {
+                rows.push((*tone, row));
+            }
+        }
+        if rows.len() > limit && limit > 0 {
+            rows.truncate(limit);
+            if let Some((_, last)) = rows.last_mut() {
+                *last = format!("{}…", truncate(last, text_width.saturating_sub(1)));
+            }
+        }
+        rows.into_iter()
+            .map(|(tone, row)| {
+                styled_line(format!("  {row}"), Style::default().fg(tone_color(tone)))
+            })
+            .collect::<Vec<_>>()
+    };
+    let height = usize::from(inner.height);
+    let top = wrap(&view.header, (height / 3).max(2));
+    // A fixed height, so the list does not move as the explanation changes.
+    let detail_rows = if height >= 26 { 5 } else { 3 };
+    let bottom = wrap(&view.detail, detail_rows);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top.len() as u16),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(view.input.is_some())),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(detail_rows as u16),
+        ])
+        .split(inner);
+    let rule = || {
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {}", "─".repeat(width.saturating_sub(2))),
+            Style::default().fg(FAINT),
+        )))
+    };
+    frame.render_widget(Paragraph::new(top), chunks[0]);
+    frame.render_widget(rule(), chunks[1]);
+    if let Some((label, typed)) = view.input.as_ref() {
+        let label = format!("  {}  ", sanitize(label));
+        let typed = truncate_left(
+            &sanitize(typed),
+            width.saturating_sub(label.width() + 2).max(1),
+        );
+        let cursor = chunks[2].x + (label.width() + typed.width()) as u16;
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, Style::default().fg(ACCENT)),
+                Span::styled(typed, Style::default().fg(TEXT)),
+            ])),
+            chunks[2],
+        );
+        frame.set_cursor_position(Position::new(
+            cursor.min(chunks[2].x + chunks[2].width.saturating_sub(1)),
+            chunks[2].y,
+        ));
+    }
+
+    // One visual line per row, plus a blank row above each heading.
+    let label_width = view
+        .rows
+        .iter()
+        .filter(|row| !row.section)
+        .map(|row| row.label.width())
+        .max()
+        .unwrap_or(0)
+        .min(width * 9 / 20)
+        .max(8);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_line = None;
+    for (index, row) in view.rows.iter().enumerate() {
+        if row.section {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(styled_line(
+                format!("  {}", sanitize(&row.label).to_uppercase()),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ));
+            continue;
+        }
+        let selected = view.selected == Some(index);
+        if selected {
+            selected_line = Some(lines.len());
+        }
+        let label = pad_to(&truncate(&sanitize(&row.label), label_width), label_width);
+        let tag = sanitize(&row.tag);
+        let tag_room = if tag.is_empty() { 0 } else { tag.width() + 2 };
+        let value_room = width.saturating_sub(label_width + 6 + tag_room).max(1);
+        let mut value = sanitize(&row.value).replace('\n', " ");
+        if selected && row.adjustable {
+            value = format!(
+                "‹ {} ›",
+                truncate(&value, value_room.saturating_sub(4).max(1))
+            );
+        }
+        let value = truncate(&value, value_room);
+        let used = 2 + label_width + 2 + value.width();
+        let gap = width.saturating_sub(used + tag.width() + 1);
+        let line = if selected {
+            let style = Style::default()
+                .bg(SELECTED_BACKGROUND)
+                .fg(SELECTED_TEXT)
+                .add_modifier(Modifier::BOLD);
+            Line::from(vec![
+                Span::styled("▌ ", Style::default().fg(ACCENT).bg(SELECTED_BACKGROUND)),
+                Span::styled(format!("{label}  "), style),
+                Span::styled(value, style),
+                Span::styled(" ".repeat(gap), style),
+                Span::styled(format!("{tag} "), style),
+            ])
+        } else {
+            let dim = row.dim;
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{label}  "),
+                    Style::default().fg(if dim { MUTED } else { TEXT }),
+                ),
+                Span::styled(
+                    value,
+                    Style::default().fg(if dim { FAINT } else { tone_color(row.tone) }),
+                ),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(
+                    format!("{tag} "),
+                    Style::default().fg(if tag == "project" { ACCENT } else { MUTED }),
+                ),
+            ])
+        };
+        lines.push(line);
+    }
+    let list_height = usize::from(chunks[3].height);
+    let mut first = panel.first_visible.get().min(lines.len().saturating_sub(1));
+    if let Some(selected) = selected_line {
+        // The heading of the selected row's section stays in view when the
+        // selection is its first row.
+        let anchor = if selected >= 1 && view.rows.iter().any(|row| row.section) {
+            let above = &lines[selected - 1];
+            let is_heading = above
+                .spans
+                .first()
+                .is_some_and(|span| span.style.add_modifier.contains(Modifier::BOLD))
+                && above.spans.len() == 1;
+            if is_heading { selected - 1 } else { selected }
+        } else {
+            selected
+        };
+        if anchor < first {
+            first = anchor;
+        }
+        if selected >= first + list_height {
+            first = selected + 1 - list_height;
+        }
+    }
+    first = first.min(lines.len().saturating_sub(list_height.min(lines.len())));
+    panel.first_visible.set(first);
+    let total = lines.len();
+    let mut visible = lines
+        .into_iter()
+        .skip(first)
+        .take(list_height)
+        .collect::<Vec<_>>();
+    // Rows above or below the window are announced, so the list does not
+    // look complete when it is not.
+    if first > 0
+        && let Some(line) = visible.first_mut()
+    {
+        *line = styled_line(format!("  ↑ {first} more"), Style::default().fg(MUTED));
+    }
+    let below = total.saturating_sub(first + list_height);
+    if below > 0
+        && let Some(line) = visible.last_mut()
+    {
+        *line = styled_line(format!("  ↓ {below} more"), Style::default().fg(MUTED));
+    }
+    frame.render_widget(
+        Paragraph::new(visible).style(Style::default().fg(TEXT).bg(BACKGROUND)),
+        chunks[3],
+    );
+    frame.render_widget(rule(), chunks[4]);
+    frame.render_widget(Paragraph::new(bottom), chunks[5]);
 }
 
 fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
@@ -831,7 +1092,7 @@ fn tool_card(lines: &mut Vec<Line<'static>>, message: &Message, full: usize, too
         )));
     }
 
-    let expanded = tools_expanded || message.is_error;
+    let expanded = tools_expanded || message.is_error || message.open;
     let full_detail = if message.detail.is_empty() {
         &message.text
     } else {
@@ -1174,7 +1435,13 @@ fn wrap_cells(cells: Vec<EditorCell>, width: usize) -> Vec<Vec<EditorCell>> {
 
 fn suggestion_title(input: &str) -> &'static str {
     let input = input.to_lowercase();
-    if input.starts_with("/model ") {
+    if input.starts_with("/advisor model ") {
+        " ADVISOR MODEL "
+    } else if input.starts_with("/advisor policy ") {
+        " ADVISOR POLICY "
+    } else if input.starts_with("/advisor ") {
+        " ADVISOR "
+    } else if input.starts_with("/model ") {
         " SELECT MODEL "
     } else if input.starts_with("/thinking ") {
         " THINKING LEVEL "

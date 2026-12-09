@@ -1,6 +1,7 @@
 pub mod advisor;
 pub mod advisor_policy;
 pub mod advisor_runtime;
+mod advisor_ui;
 pub mod agent;
 pub mod aperture;
 pub mod aperture_cli;
@@ -81,6 +82,7 @@ const SESSION_FLAGS: &str = r#"Flags:
   -thinking <level>     off, minimal, low, medium (default), high, xhigh, max
   -tools[=false]        Built-in file, shell and web tools (on in chat)
   -ralph[=false]        Long-running Ralph loops (on in chat unless -tools=false)
+  -advisor[=false]      Use the model advisor for this session, or not (default: as saved)
   -planner              Start in Planner review mode (-plan is an alias)
   -C <dir>              Workspace directory for tools
   -continue             Reopen the most recent session for this workspace
@@ -647,6 +649,22 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     prepared.runtime.sync()?;
     // Notices were printed as they arrived (`live_notices`); only clear them.
     let _ = runtime::drain_session_notices(&prepared.runtime);
+    // Nobody is here to decide about paused work, so the run did not finish
+    // what it was asked: say so and fail, instead of looking complete.
+    if let Some(reason) = prepared.advisor.paused() {
+        if prepared.advisor.overview().standoff.is_some() {
+            // Both positions were printed as a notice when the limit was
+            // reached. Nobody is here to choose between them.
+            eprintln!(
+                "advisor: the run stopped because the advisor and the primary model did not agree within the revision limit, and that decision is yours. Nothing was chosen for you.\nRun it interactively to decide, or with -advisor=false to go without the advisor."
+            );
+        } else {
+            eprintln!(
+                "advisor: the run stopped because a required consultation could not happen. {reason}\nRun it again when the advisor is reachable, or with -advisor=false to go without it."
+            );
+        }
+        return Err(Box::new(AlreadyReported));
+    }
     // pi's print mode exits 1 when the final turn failed, was aborted, or
     // stopped at the output token limit (pi #10799), so scripts can tell a
     // provider error or a cut-off answer from a complete one.
@@ -1233,6 +1251,7 @@ fn line_interactive_loop(
     let mut reader = stdin.lock();
     let mut raw = String::new();
     let mut history: Vec<String> = Vec::new();
+    let mut advisor_pause_said = false;
     if interactive {
         // Ctrl-C during a reply aborts the turn instead of killing chat; at
         // the prompt it is a key the editor handles (twice to exit).
@@ -1242,6 +1261,7 @@ fn line_interactive_loop(
         // A `/btw` question waits here as a main reply does, but on its own
         // cancellation: pi-btw's Ctrl+C cancels the side response too.
         let side_threads = prepared.btw.clone();
+        let advisor = prepared.advisor.worker();
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(50));
@@ -1252,12 +1272,14 @@ fn line_interactive_loop(
                     let _ = agent.take_queued_messages();
                     agent.abort();
                     side_threads.cancel_all();
+                    advisor.cancel();
                 }
                 if line_editor::take_interrupts() > 0 {
                     eprintln!("\n^C aborting the response");
                     let _ = agent.take_queued_messages();
                     agent.abort();
                     side_threads.cancel_all();
+                    advisor.cancel();
                 }
             }
         });
@@ -1325,6 +1347,16 @@ fn line_interactive_loop(
                 }
                 other => other,
             };
+            if let Some(job) = view.advisor_job.take() {
+                match job.receiver.recv() {
+                    Ok(result) => finish_advisor_job(&mut app, &mut view, prepared, result, false),
+                    Err(_) => append_view_message(
+                        &mut view,
+                        MessageRole::Error,
+                        "The advisor request stopped without reporting a result.",
+                    ),
+                }
+            }
             if let Some(background) = view.background.take() {
                 match background.receiver.recv() {
                     Ok(Ok(output)) if !output.is_empty() => {
@@ -1389,6 +1421,21 @@ fn line_interactive_loop(
         for notice in runtime::drain_session_notices(&prepared.runtime) {
             eprintln!("{}", dim(&format!("session: {notice}"), color_enabled()));
         }
+        // What the fullscreen interface asks as a question, line mode says
+        // once per pause.
+        match prepared.advisor.paused() {
+            Some(reason) if !advisor_pause_said => {
+                advisor_pause_said = true;
+                let overview = prepared.advisor.overview();
+                // Both positions were printed when the limit was reached.
+                if overview.standoff.is_none() {
+                    eprintln!("advisor: the task is paused. {reason}");
+                }
+                eprintln!("{}", advisor_ui::paused_hint(&overview));
+            }
+            Some(_) => {}
+            None => advisor_pause_said = false,
+        }
     }
     Ok(())
 }
@@ -1441,8 +1488,27 @@ struct InteractiveView {
     login_choices: Option<Vec<state::Suggestion>>,
     /// Saved sessions, cached while `/resume ` is being typed.
     resume_choices: Option<Vec<state::Suggestion>>,
+    /// Models the advisor could be, cached while `/advisor model ` is typed.
+    advisor_model_choices: Option<Vec<state::Suggestion>>,
     /// A `/login` running inside the interface.
     login: Option<tui_login::LoginFlow>,
+    /// A consultation or connection test the user started.
+    advisor_job: Option<AdvisorJob>,
+    /// The composer is asking what to do about paused work.
+    advisor_question: bool,
+    /// The current pause has been put to the user (or they left it).
+    advisor_pause_seen: bool,
+}
+
+/// The user's own request to the advisor, running on a worker thread.
+struct AdvisorJob {
+    receiver: Receiver<AdvisorJobResult>,
+    cancellation: agent::CancellationToken,
+}
+
+enum AdvisorJobResult {
+    Consulted(Box<Result<advisor_runtime::Consulted, advisor_runtime::Refused>>),
+    Tested(Box<Result<advisor::TestReport, advisor::Failure>>),
 }
 
 /// Reports a worker's outcome exactly once, including when the worker
@@ -1511,7 +1577,11 @@ impl Default for InteractiveView {
             model_choices: None,
             login_choices: None,
             resume_choices: None,
+            advisor_model_choices: None,
             login: None,
+            advisor_job: None,
+            advisor_question: false,
+            advisor_pause_seen: false,
         }
     }
 }
@@ -1587,10 +1657,14 @@ fn event_loop(
         }
         if drain_interactive_events(&mut view, prepared, &agent_events, &turn_results)
             | drain_login_events(&mut app, &mut view, prepared, catalog)
+            | drain_advisor_events(&mut app, &mut view, prepared, true)
         {
             dirty = true;
         }
-        let animating = app.streaming || view.turn_pending || view.background.is_some();
+        let animating = app.streaming
+            || view.turn_pending
+            || view.background.is_some()
+            || view.advisor_job.is_some();
         if dirty || (animating && last_draw.elapsed() >= SPINNER_FRAME) {
             refresh_runtime_app(&mut app, prepared, catalog, &mut view);
             terminal.draw(|frame| ui::draw(frame, &app))?;
@@ -1651,6 +1725,30 @@ fn event_loop(
             };
             match action {
                 Action::None => {}
+                Action::Answer(answer) if view.advisor_question => {
+                    view.advisor_question = false;
+                    app.prompt = None;
+                    let outcome = advisor_ui::pause_answer(prepared, &answer);
+                    let _ = finish_advisor_outcome(
+                        &mut app,
+                        &mut view,
+                        prepared,
+                        turn_sender.clone(),
+                        outcome,
+                    );
+                }
+                Action::CancelPrompt if view.advisor_question => {
+                    view.advisor_question = false;
+                    app.prompt = None;
+                    append_view_message(
+                        &mut view,
+                        MessageRole::Notice,
+                        advisor_ui::paused_hint(&prepared.advisor.overview()),
+                    );
+                }
+                Action::Advisor(command) => {
+                    run_advisor_panel_command(&mut app, &mut view, prepared, command);
+                }
                 Action::Answer(answer) => {
                     answer_composer_prompt(&mut app, &mut view, prepared, catalog, answer)
                 }
@@ -1666,6 +1764,12 @@ fn event_loop(
                     if let Some(thread) = view.pending_btw_thread.as_deref() {
                         let _ = prepared.btw.cancel(thread);
                     }
+                    // The user's own consultation, and one the primary model
+                    // is waiting on, stop with everything else.
+                    if let Some(job) = view.advisor_job.as_ref() {
+                        job.cancellation.cancel();
+                    }
+                    prepared.advisor.cancel();
                     // pi restores queued messages to the editor before the
                     // abort, so nothing queued runs after the interrupted
                     // turn and no text is lost.
@@ -1808,6 +1912,8 @@ fn drain_interactive_events(
         match event.kind {
             agent::EventKind::AgentStart => {
                 view.retry = None;
+                // A run that ends paused again is put to the user again.
+                view.advisor_pause_seen = false;
                 view.turn_pending = true;
                 view.activity = "Composing response".to_owned();
                 view.activity_since = Some(Instant::now());
@@ -1830,7 +1936,18 @@ fn drain_interactive_events(
                     .strip_prefix(event.tool_name.as_str())
                     .map(str::trim)
                     .unwrap_or_default();
-                view.activity = if detail.is_empty() {
+                view.activity = if event.tool_name == advisor::TOOL_NAME {
+                    // The implementation waits on this, so say so.
+                    let category = call
+                        .arguments
+                        .get("category")
+                        .and_then(|value| value.as_str())
+                        .and_then(advisor::Category::parse)
+                        .map_or("consultation", advisor::Category::title);
+                    format!("Waiting on the advisor · {category}")
+                } else if event.tool_name == advisor::RESPONSE_TOOL_NAME {
+                    "Recording the answer to the advisor".to_owned()
+                } else if detail.is_empty() {
                     format!("Running {}", event.tool_name)
                 } else {
                     format!(
@@ -1841,6 +1958,26 @@ fn drain_interactive_events(
                 };
                 view.recent_tool = format!("● {} running", event.tool_name);
                 view.activity_since.get_or_insert_with(Instant::now);
+            }
+            agent::EventKind::ToolExecutionEnd
+                if event.tool_name == advisor::RESPONSE_TOOL_NAME =>
+            {
+                if event.is_error {
+                    view.activity = "Answer to the advisor not recorded".to_owned();
+                    view.recent_tool = "× advisor: answer refused".to_owned();
+                } else {
+                    view.activity = "Answer to the advisor recorded".to_owned();
+                    view.recent_tool = "✓ answer to the advisor recorded".to_owned();
+                }
+            }
+            agent::EventKind::ToolExecutionEnd if event.tool_name == advisor::TOOL_NAME => {
+                if event.is_error {
+                    view.activity = "No advice from the advisor".to_owned();
+                    view.recent_tool = "× advisor: no advice".to_owned();
+                } else {
+                    view.activity = "Advisor answered".to_owned();
+                    view.recent_tool = "✓ advisor answered".to_owned();
+                }
             }
             agent::EventKind::ToolExecutionEnd => {
                 if event.is_error {
@@ -2182,6 +2319,7 @@ fn finish_login(
             // makes `image_gen` available, and a Muse login has a live model
             // list to fetch. Both check for the credential themselves.
             prepared.sync_image_tool();
+            prepared.sync_advisor();
             prepared.refresh_meta_muse_models();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
@@ -2421,6 +2559,8 @@ fn echoes_command(input: &str) -> bool {
     match command {
         "/model" | "/thinking" | "/clear" | "/new" | "/exit" | "/quit" => false,
         "/login" => !rest.trim().is_empty(),
+        // The panel and the two pickers show themselves.
+        "/advisor" => !matches!(rest.trim(), "" | "settings" | "config" | "model" | "policy"),
         _ => true,
     }
 }
@@ -2608,6 +2748,266 @@ fn dispatch_ralph_slash_command<'a>(
 /// Session changes wait for a side answer in flight: it belongs to the
 /// session it was asked in, which pi-btw enforces by ending the side flow
 /// with its session.
+/// Carries out what an `/advisor` command, or the answer to the pause
+/// question, decided.
+fn finish_advisor_outcome<'a>(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    turn_sender: Sender<Result<(), String>>,
+    outcome: advisor_ui::Outcome,
+) -> CommandDispatch<'a> {
+    match outcome {
+        advisor_ui::Outcome::Report(text) => {
+            append_view_message(view, MessageRole::Command, text);
+        }
+        advisor_ui::Outcome::Error(text) => append_view_message(view, MessageRole::Error, text),
+        advisor_ui::Outcome::OpenPanel => {
+            app.advisor_panel = Some(advisor_ui::Panel::open(&prepared.advisor));
+        }
+        advisor_ui::Outcome::Palette(input) => app.set_input(input),
+        advisor_ui::Outcome::Consult(question) => {
+            start_advisor_job(view, prepared, Some(question));
+        }
+        advisor_ui::Outcome::Test => start_advisor_job(view, prepared, None),
+        advisor_ui::Outcome::Resume { notice, prompt } => {
+            append_view_message(view, MessageRole::Notice, notice);
+            view.advisor_pause_seen = false;
+            let agent = prepared.runtime.agent().clone();
+            let state = agent.state();
+            // A response still running picks the decision up at its next
+            // gated call; only an idle agent needs to be told to go on.
+            if !state.is_streaming
+                && !view.turn_pending
+                && view.pending_btw_thread.is_none()
+                && runtime::model_is_selected(&state.model)
+            {
+                if let Err(error) = prepared.sync_extensions() {
+                    append_view_message(view, MessageRole::Error, error.to_string());
+                    return CommandDispatch::Handled;
+                }
+                begin_interactive_turn(
+                    view,
+                    agent,
+                    prepared.runtime.notice_sender(),
+                    turn_sender,
+                    prompt.to_owned(),
+                    "Starting response",
+                );
+                return CommandDispatch::NotCommand;
+            }
+        }
+    }
+    CommandDispatch::Handled
+}
+
+/// Puts the user's question (or, with none, a connection test) to the
+/// advisor on a worker thread, so the interface keeps drawing and Esc can
+/// stop it.
+fn start_advisor_job(
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    question: Option<String>,
+) {
+    if view.advisor_job.is_some() || prepared.advisor.is_consulting() {
+        append_view_message(
+            view,
+            MessageRole::Error,
+            "The advisor is already answering; wait for it, or /advisor cancel.",
+        );
+        return;
+    }
+    let worker = prepared.advisor.worker();
+    let cancellation = agent::CancellationToken::default();
+    let (sender, receiver) = mpsc::channel();
+    let testing = question.is_none();
+    thread::spawn({
+        let cancellation = cancellation.clone();
+        move || {
+            let result = match question {
+                Some(question) => {
+                    AdvisorJobResult::Consulted(Box::new(worker.consult(&question, &cancellation)))
+                }
+                None => AdvisorJobResult::Tested(Box::new(worker.test(None, &cancellation))),
+            };
+            let _ = sender.send(result);
+        }
+    });
+    view.advisor_job = Some(AdvisorJob {
+        receiver,
+        cancellation,
+    });
+    view.activity = if testing {
+        "Testing the advisor connection".to_owned()
+    } else {
+        "Consulting the advisor".to_owned()
+    };
+    view.activity_since = Some(Instant::now());
+}
+
+/// The settings panel asked for something.
+fn run_advisor_panel_command(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    command: advisor_ui::Command,
+) {
+    match command {
+        advisor_ui::Command::Close => app.advisor_panel = None,
+        advisor_ui::Command::Apply { scope, edits } => {
+            let result = advisor_ui::apply(prepared, scope, &edits);
+            if let Ok(applied) = &result
+                && let Some(privacy) = applied.privacy.as_ref()
+            {
+                // Said in the transcript too, where it stays on the record.
+                append_view_message(view, MessageRole::Notice, privacy.clone());
+            }
+            if let Some(panel) = app.advisor_panel.as_mut() {
+                panel.applied(&prepared.advisor, result.map(|_| ()));
+            }
+        }
+        advisor_ui::Command::Test => {
+            if view.advisor_job.is_some() || prepared.advisor.is_consulting() {
+                return;
+            }
+            start_advisor_job(view, prepared, None);
+            if let Some(panel) = app.advisor_panel.as_mut() {
+                panel.testing();
+            }
+        }
+    }
+}
+
+/// Collects a finished consultation or test, and asks the user what to do
+/// when required advice could not be had. In line mode (`fullscreen` false)
+/// the question is a printed hint.
+fn drain_advisor_events(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    fullscreen: bool,
+) -> bool {
+    let mut changed = false;
+    let finished = match view.advisor_job.as_ref() {
+        Some(job) => match job.receiver.try_recv() {
+            Ok(result) => Some(Ok(result)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        },
+        None => None,
+    };
+    if let Some(result) = finished {
+        changed = true;
+        view.advisor_job = None;
+        if !view.turn_pending {
+            view.activity = "Ready".to_owned();
+            view.activity_since = None;
+        }
+        match result {
+            Ok(result) => finish_advisor_job(app, view, prepared, result, fullscreen),
+            Err(()) => append_view_message(
+                view,
+                MessageRole::Error,
+                "The advisor request stopped without reporting a result.",
+            ),
+        }
+    }
+
+    let paused = prepared.advisor.paused();
+    if paused.is_none() {
+        view.advisor_pause_seen = false;
+        if view.advisor_question {
+            // Settled another way (/advisor override) while the question
+            // was open.
+            view.advisor_question = false;
+            app.prompt = None;
+            changed = true;
+        }
+    } else if let Some(reason) = paused
+        && !view.advisor_pause_seen
+        && !view.turn_pending
+        && !prepared.runtime.agent().state().is_streaming
+        && app.prompt.is_none()
+        && view.login.is_none()
+        && app.advisor_panel.is_none()
+    {
+        view.advisor_pause_seen = true;
+        changed = true;
+        // A failed consultation was already announced, and so were both
+        // positions of a disagreement; a pause from the limits or from
+        // repeated blocked attempts was not.
+        let overview = prepared.advisor.overview();
+        if overview.last_failure.is_none() && overview.standoff.is_none() {
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                format!("Advisor: the task is paused. {reason}"),
+            );
+        }
+        if fullscreen {
+            app.prompt = Some(advisor_ui::pause_prompt(&overview));
+            view.advisor_question = true;
+        } else {
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                advisor_ui::paused_hint(&overview),
+            );
+        }
+    }
+    changed
+}
+
+fn finish_advisor_job(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    result: AdvisorJobResult,
+    fullscreen: bool,
+) {
+    match result {
+        AdvisorJobResult::Tested(result) => {
+            let shown_in_panel = match app.advisor_panel.as_mut() {
+                Some(panel) => {
+                    panel.tested(&result);
+                    true
+                }
+                None => false,
+            };
+            if !shown_in_panel {
+                match advisor_ui::test_report(&result) {
+                    Ok(report) => append_view_message(view, MessageRole::Command, report),
+                    Err(report) => append_view_message(view, MessageRole::Error, report),
+                }
+            }
+        }
+        AdvisorJobResult::Consulted(result) => match *result {
+            Ok(consulted) => {
+                if fullscreen {
+                    let display = prepared.advisor.overview().settings.display;
+                    push_notice(view, advisor_ui::consulted_card(&consulted, display));
+                } else {
+                    append_view_message(
+                        view,
+                        MessageRole::Command,
+                        advisor_ui::consulted_report(&consulted),
+                    );
+                }
+            }
+            Err(refused) if refused.failure.kind == advisor::FailureKind::Cancelled => {
+                append_view_message(view, MessageRole::Notice, "Consultation cancelled.");
+            }
+            Err(refused) => {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    advisor_ui::refused_report(&refused),
+                );
+            }
+        },
+    }
+}
+
 fn btw_blocks_session_change(view: &mut InteractiveView) -> bool {
     if view.pending_btw_thread.is_none() {
         return false;
@@ -3033,6 +3433,7 @@ fn dispatch_login_command<'a>(
         catalog.clear_oauth_refresh_failure(&provider_id);
         // A Grok CLI login is what makes `image_gen` available.
         prepared.sync_image_tool();
+        prepared.sync_advisor();
         Ok(after_login_message(prepared, catalog, &provider_id))
     }))
 }
@@ -3251,7 +3652,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -3259,6 +3660,12 @@ fn dispatch_runtime_slash_command<'a>(
         "/hotkeys" => {
             append_view_message(view, MessageRole::Command, hotkeys_text(fullscreen));
             CommandDispatch::Handled
+        }
+        "/advisor" => {
+            // Credentials may have changed in another terminal.
+            prepared.advisor.refresh_target();
+            let outcome = advisor_ui::command(prepared, rest, fullscreen);
+            finish_advisor_outcome(app, view, prepared, turn_sender, outcome)
         }
         "/clear" | "/new" => {
             if btw_blocks_session_change(view) {
@@ -3876,6 +4283,7 @@ fn dispatch_runtime_slash_command<'a>(
                         run_self_subprocess(&child)?;
                         catalog.clear_oauth_refresh_failure(grok_cli::PROVIDER_ID);
                         prepared.sync_image_tool();
+                        prepared.sync_advisor();
                         Ok("Grok CLI accounts updated; /grok-cli-accounts lists them.".to_owned())
                     }));
                 }
@@ -4656,6 +5064,7 @@ fn refresh_runtime_app(
     // to abort.
     app.streaming = state.is_streaming
         || view.turn_pending
+        || view.advisor_job.is_some()
         || view
             .login
             .as_ref()
@@ -4674,6 +5083,16 @@ fn refresh_runtime_app(
         .collect();
     view.queued_count = app.queued.len();
     app.status = interactive_status(view, &state, app.streaming || view.background.is_some());
+    if let Some(panel) = app.advisor_panel.as_mut()
+        && panel.is_testing()
+        && view.advisor_job.is_none()
+    {
+        // The worker ended without reporting (it cannot, short of a panic).
+        panel.tested(&Err(advisor::Failure::new(
+            advisor::FailureKind::Provider,
+            "The test stopped without a result.",
+        )));
+    }
     let context = context_usage(&state);
     app.context_hint = format!("{}% context", context.percent);
     app.sidebar = runtime_sidebar(prepared, &state, view, &context);
@@ -4764,8 +5183,20 @@ fn palette_suggestions(
     if !input.starts_with("/resume ") {
         view.resume_choices = None;
     }
+    if !input.starts_with("/advisor model ") {
+        view.advisor_model_choices = None;
+    }
     if state::dynamic_palette_argument(input).is_none() {
         return Vec::new();
+    }
+    if input.starts_with("/advisor model ") {
+        return view
+            .advisor_model_choices
+            .get_or_insert_with(|| advisor_ui::model_suggestions(&prepared.advisor))
+            .clone();
+    }
+    if input.starts_with("/advisor policy ") {
+        return advisor_ui::policy_suggestions(&prepared.advisor);
     }
     if input.starts_with("/resume ") {
         return view
@@ -5241,6 +5672,12 @@ fn content_text(content: &[llm::ContentBlock]) -> String {
 }
 
 fn tool_view_message(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Message {
+    if call.name == advisor::TOOL_NAME {
+        return advisor_ui::card(call, result);
+    }
+    if call.name == advisor::RESPONSE_TOOL_NAME {
+        return advisor_ui::response_card(call, result);
+    }
     let detail = result.map_or_else(String::new, |result| content_text(&result.content));
     let is_error = result.is_some_and(|result| result.is_error);
     // A successful edit shows the change itself, as pi's edit renderer does,
@@ -5658,6 +6095,11 @@ fn runtime_sidebar(
             )));
         }
     }
+    let advisor_lines = advisor_ui::sidebar(&prepared.advisor.overview());
+    if !advisor_lines.is_empty() {
+        lines.push(state::SidebarLine::blank());
+        lines.extend(advisor_lines);
+    }
     if let Some(planner_state) = planner_state
         && !planner_state.items.is_empty()
     {
@@ -5722,8 +6164,27 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
         },
         None => "Ralph: disabled".to_owned(),
     };
+    let advisor = {
+        let overview = prepared.advisor.overview();
+        if !overview.settings.enabled {
+            "Advisor: off".to_owned()
+        } else if overview.settings.target().is_configured() {
+            format!(
+                "Advisor: {} · policy {} · {} this session (/advisor status)",
+                overview.settings.target().reference(),
+                overview.settings.policy.title(),
+                plural(
+                    overview.totals.consultations as usize,
+                    "consultation",
+                    "consultations"
+                )
+            )
+        } else {
+            "Advisor: on, no model chosen (/advisor)".to_owned()
+        }
+    };
     format!(
-        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
+        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\n{advisor}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
         prepared
             .runtime
             .id()

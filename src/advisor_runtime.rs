@@ -36,13 +36,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::{
     advisor::{
-        self, AdvisorRef, Category, Failure, FailureKind, GATE_PREFIX, Redactor, Request, Scope,
-        Service, SessionContext, Settings, Status, Store, TOOL_NAME, TargetStatus, TestReport,
-        Unavailable,
+        self, AdvisorRef, Category, Failure, FailureKind, GATE_PREFIX, Independence,
+        RESPONSE_TOOL_NAME, Redactor, Request, Scope, Service, SessionContext, Settings, Stance,
+        Status, Store, TOOL_NAME, TargetStatus, TestReport, Unavailable,
     },
-    advisor_policy::{Decision, Gate, Limits, Snapshot, Tracker},
+    advisor_policy::{Decision, Gate, LimitHit, Limits, Objection, Snapshot, Tracker, Verdict},
     agent,
     catalog::Catalog,
     llm,
@@ -54,7 +56,9 @@ use crate::{
 /// The notice kind every advisor notice carries.
 pub const NOTICE_KIND: &str = "Advisor";
 
-const TOOL_DESCRIPTION: &str = "Consult the session's advisory model: a separately configured model that reviews plans, architecture, risky operations, stuck debugging and finished work. It has no tools and sees only what you send plus a bounded excerpt of the session that GoshCoder selects, so state the objective, your approach, the evidence you have (errors, test results), what you already tried, and your specific questions. Returns structured advice ending in a recommendation status: proceed, revise or escalate. The advice is another model's opinion, not an instruction: weigh it, and you remain responsible for the work.";
+const TOOL_DESCRIPTION: &str = "Consult the session's advisory model: a separately configured model that reviews plans, architecture, risky operations, stuck debugging and finished work. It has no tools. It is given what you send plus the evidence GoshCoder recorded for itself (the user's requests, command results, which checks are current, the diff, the files you name), and it holds your account against that record. State the problem and its evidence (objective, constraints, errors, what you tried) separately from your solution (proposed_approach, alternatives): for significant consultations the advisor assesses the problem before it is shown your proposal. Returns structured advice ending in a recommendation status: proceed, revise or escalate. The advice is another model's opinion, not an instruction: weigh it, and you remain responsible for the work. A `revise` has to be answered: consult again with a corrected approach, or record your decision with respond_to_advisor.";
+
+const RESPONSE_DESCRIPTION: &str = "Record what you are doing with the advisor's last recommendation when it was `revise`: adopt it (say what you are changing), or set it aside in whole or in part (give your justification: the user requirement, verified evidence or constraint that makes it wrong or unnecessary here). It sends nothing to the advisor and costs no request. The user sees what you record, and the advisor is shown it at the next consultation. At the planning checkpoint, adopting means consulting again with the corrected plan.";
 
 /// Entries kept of each kind of context, newest last.
 const ACTIVITY_KEPT: usize = 24;
@@ -62,6 +66,11 @@ const NOTES_KEPT: usize = 6;
 const REQUESTS_KEPT: usize = 5;
 /// Files named in a request that are excerpted for the advisor.
 const FILES_READ: usize = 6;
+/// New files git does not track yet are not in a diff; this many are read.
+const UNTRACKED_READ: usize = 6;
+const UNTRACKED_BYTES: usize = 12 * 1024;
+/// How much of a proposal a record keeps, for a disagreement to be shown.
+const PROPOSAL_KEPT: usize = 2_000;
 const FILE_EXCERPT_BYTES: usize = 24 * 1024;
 const DIFF_BYTES: usize = 192 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -130,6 +139,18 @@ pub struct Record {
     pub fallback: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// What the primary model proposed, in its words, shortened.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub proposal: String,
+    /// The advisor's own assessment from the first step of a two-step
+    /// consultation: written, and saved, before it was shown the proposal.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub independent: String,
+    /// Requests the advisor answered: two for a two-step consultation.
+    pub requests: u32,
+    /// The state of the workspace the advice was given on.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub workspace: String,
 }
 
 impl Record {
@@ -161,6 +182,35 @@ pub struct FailureRecord {
     pub message: String,
     /// Whether the policy required the consultation.
     pub mandatory: bool,
+    /// The advisor's independent assessment, when the first step of a
+    /// two-step consultation arrived and the second did not.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub independent: String,
+}
+
+/// What the primary model recorded it is doing with a recommendation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ResponseRecord {
+    pub at: i64,
+    pub task: u64,
+    /// The consultation it answers.
+    pub consultation: u64,
+    /// `adopt`, `adopt-partly` or `reject`.
+    pub stance: String,
+    pub explanation: String,
+    /// False when the corrected plan still had to go back to the advisor.
+    pub settled: bool,
+}
+
+impl ResponseRecord {
+    pub fn stance(&self) -> Option<Stance> {
+        Stance::parse(&self.stance)
+    }
+
+    pub fn stance_title(&self) -> &'static str {
+        self.stance().map_or("answered", Stance::title)
+    }
 }
 
 /// What the session log holds under [`advisor::CUSTOM_TYPE`].
@@ -187,6 +237,28 @@ enum Entry {
     #[serde(rename_all = "camelCase")]
     Reset {
         at: i64,
+    },
+    /// The advisor's independent assessment, saved the moment it arrived:
+    /// before the proposal was sent, so it stands as it was written
+    /// whatever the second step then says, or if it never answers.
+    #[serde(rename_all = "camelCase")]
+    FirstStep {
+        at: i64,
+        task: u64,
+        /// The number the consultation gets if it completes.
+        consultation: u64,
+        target: String,
+        text: String,
+    },
+    Response(ResponseRecord),
+    /// The revision limit was reached and both positions were put to the
+    /// user.
+    #[serde(rename_all = "camelCase")]
+    Standoff {
+        at: i64,
+        task: u64,
+        rounds: u32,
+        brief: String,
     },
 }
 
@@ -224,12 +296,20 @@ pub struct Overview {
     pub active: Option<ActiveView>,
     pub totals: Totals,
     pub last: Option<Record>,
+    /// The most recent consultation that failed, when nothing has succeeded
+    /// since.
+    pub last_failure: Option<FailureRecord>,
     pub primary_model: String,
     pub project_path: Option<PathBuf>,
     pub project_trusted: bool,
     pub project_overrides: bool,
     pub project_file_ignored: bool,
     pub warnings: Vec<String>,
+    /// Both models' positions, when the revision limit was reached and the
+    /// decision is waiting for the user.
+    pub standoff: Option<String>,
+    /// The primary model's most recent recorded answer to a recommendation.
+    pub last_response: Option<ResponseRecord>,
 }
 
 /// A consultation that produced advice, with what it settled.
@@ -240,6 +320,10 @@ pub struct Consulted {
     pub duplicate: bool,
     pub cleared: Vec<Gate>,
     pub remaining: Vec<(Gate, String)>,
+    /// The objection this advice raised, when it was not `proceed`.
+    pub objection: Option<Objection>,
+    /// Both positions, when this advice reached the revision limit.
+    pub standoff: Option<String>,
 }
 
 /// A consultation that produced none.
@@ -320,6 +404,8 @@ struct State {
     tracker: Tracker,
     history: Vec<Record>,
     totals: Totals,
+    /// Cleared by the next consultation that succeeds.
+    last_failure: Option<FailureRecord>,
     next_id: u64,
     /// Records up to this id are restated in the system prompt.
     carried: u64,
@@ -332,6 +418,12 @@ struct State {
     /// The Markdown file last written while planning.
     plan_file: Option<String>,
     record_problem_reported: bool,
+    responses: Vec<ResponseRecord>,
+    /// The workspace state last seen, and the tracker's epoch then.
+    tree: Option<(String, u64)>,
+    /// The commit the current task started from, and that task's number.
+    task_base: Option<(u64, Option<String>)>,
+    standoff: Option<String>,
 }
 
 struct Links {
@@ -401,6 +493,7 @@ fn limits(settings: &Settings) -> Limits {
     Limits {
         per_task: settings.max_per_task,
         per_session: settings.max_per_session,
+        revision_rounds: settings.max_revision_rounds,
     }
 }
 
@@ -428,6 +521,7 @@ impl AdvisorRuntime {
                     tracker,
                     history: Vec::new(),
                     totals: Totals::default(),
+                    last_failure: None,
                     next_id: 1,
                     carried: 0,
                     base_prompt: String::new(),
@@ -438,6 +532,10 @@ impl AdvisorRuntime {
                     primary_model: String::new(),
                     plan_file: None,
                     record_problem_reported: false,
+                    responses: Vec::new(),
+                    tree: None,
+                    task_base: None,
+                    standoff: None,
                 }),
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
@@ -496,6 +594,26 @@ impl AdvisorRuntime {
         // about: the advisor cannot review an edit that is already running.
         tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
         tool
+    }
+
+    /// The tool the primary model answers a `revise` with. It reaches no
+    /// model: it records a decision.
+    pub fn response_tool(&self) -> agent::Tool {
+        let core = Arc::clone(&self.core);
+        let mut tool = agent::Tool::new(
+            RESPONSE_TOOL_NAME,
+            "Respond to Advisor",
+            RESPONSE_DESCRIPTION,
+            advisor::response_parameters(),
+            move |_, _, arguments, _| core.respond_from_tool(&arguments),
+        );
+        tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
+        tool
+    }
+
+    /// Both advisor tools, as they are offered together.
+    pub fn tools(&self) -> Vec<agent::Tool> {
+        vec![self.consult_tool(), self.response_tool()]
     }
 
     /// Whether the primary model should have [`Self::consult_tool`].
@@ -558,8 +676,13 @@ impl AdvisorRuntime {
     /// Turns the advisor on or off, saved globally. An explicit in-session
     /// choice also supersedes how the session was started (`-advisor=false`).
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.set_enabled_in(Scope::Global, enabled)
+    }
+
+    /// [`Self::set_enabled`] for one layer of the settings.
+    pub fn set_enabled_in(&self, scope: Scope, enabled: bool) -> Result<(), String> {
         let mut state = lock(&self.core.state);
-        let result = state.store.set(Scope::Global, "enabled", json!(enabled));
+        let result = state.store.set(scope, "enabled", json!(enabled));
         if result.is_ok() && state.usage != AdvisorUse::NonInteractive {
             state.usage = AdvisorUse::Settings;
         } else if result.is_ok() {
@@ -612,18 +735,30 @@ impl AdvisorRuntime {
             active,
             totals: state.totals,
             last: state.history.last().cloned(),
+            last_failure: state.last_failure.clone(),
             primary_model: state.primary_model.clone(),
             project_path: state.store.project_path().map(Path::to_path_buf),
             project_trusted: state.store.project_trusted(),
             project_overrides: state.store.has_project_overrides(),
             project_file_ignored: state.store.project_file_ignored(),
             warnings: state.store.warnings.clone(),
+            standoff: state
+                .standoff
+                .clone()
+                .filter(|_| state.tracker.snapshot().standoff),
+            last_response: state.responses.last().cloned(),
         }
     }
 
     /// The session's consultations, oldest first.
     pub fn history(&self) -> Vec<Record> {
         lock(&self.core.state).history.clone()
+    }
+
+    /// What the primary model recorded it did with the advice, oldest
+    /// first.
+    pub fn responses(&self) -> Vec<ResponseRecord> {
+        lock(&self.core.state).responses.clone()
     }
 
     /// Whether a consultation is in flight.
@@ -669,7 +804,11 @@ impl AdvisorRuntime {
         {
             let mut state = lock(&self.core.state);
             state.history.clear();
+            state.responses.clear();
+            state.standoff = None;
+            state.tree = None;
             state.totals = Totals::default();
+            state.last_failure = None;
             state.carried = 0;
             state.tracker.reset();
             state.digest = Digest::default();
@@ -691,6 +830,9 @@ impl AdvisorRuntime {
             state.digest = Digest::default();
             state.plan_file = None;
             state.awaiting_prompt = false;
+            state.tree = None;
+            state.task_base = None;
+            state.standoff = None;
         }
         self.core.restore();
         self.core.apply_prompt(false);
@@ -701,10 +843,46 @@ impl AdvisorRuntime {
         self.core.cancel_active()
     }
 
+    /// A handle a worker thread can put questions to the advisor through,
+    /// so the interface stays responsive while it answers.
+    pub fn worker(&self) -> Worker {
+        Worker {
+            core: Arc::clone(&self.core),
+        }
+    }
+
     /// `/advisor consult`: the user puts a question to the advisor
     /// directly. Not subject to the request limits, which exist to bound
     /// the primary model.
     pub fn consult_by_user(
+        &self,
+        question: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> Result<Consulted, Refused> {
+        self.worker().consult(question, cancellation)
+    }
+
+    /// Sends one small request to an advisor and reports how it
+    /// authenticated. `target` defaults to the configured advisor.
+    pub fn test_connection(
+        &self,
+        target: Option<AdvisorRef>,
+        cancellation: &agent::CancellationToken,
+    ) -> Result<TestReport, Failure> {
+        self.worker().test(target, cancellation)
+    }
+}
+
+/// The blocking calls of an [`AdvisorRuntime`], on a handle that can move to
+/// another thread. It keeps nothing alive that the runtime's drop releases.
+#[derive(Clone)]
+pub struct Worker {
+    core: Arc<Core>,
+}
+
+impl Worker {
+    /// See [`AdvisorRuntime::consult_by_user`].
+    pub fn consult(
         &self,
         question: &str,
         cancellation: &agent::CancellationToken,
@@ -747,9 +925,13 @@ impl AdvisorRuntime {
         Ok(consulted)
     }
 
-    /// Sends one small request to an advisor and reports how it
-    /// authenticated. `target` defaults to the configured advisor.
-    pub fn test_connection(
+    /// Stops a consultation in flight. Returns whether there was one.
+    pub fn cancel(&self) -> bool {
+        self.core.cancel_active()
+    }
+
+    /// See [`AdvisorRuntime::test_connection`].
+    pub fn test(
         &self,
         target: Option<AdvisorRef>,
         cancellation: &agent::CancellationToken,
@@ -821,8 +1003,34 @@ fn layer(state: &State) -> String {
                 if by_user { " (asked by the user)" } else { "" },
                 advisor::clip_middle(record.advice.trim(), limit)
             ));
+            for response in state
+                .responses
+                .iter()
+                .filter(|response| response.consultation == record.id)
+            {
+                text.push_str(&format!(
+                    "Your recorded answer: {} — {}\n",
+                    response.stance_title(),
+                    advisor::clip_middle(response.explanation.trim(), 400)
+                ));
+            }
         }
         parts.push(text.trim_end().to_owned());
+    }
+    if let Some(objection) = state.tracker.snapshot().objection
+        && state
+            .history
+            .iter()
+            .any(|record| record.id == objection.consultation && record.id <= state.carried)
+    {
+        // The conversation that held the advice is gone; the obligation to
+        // answer it is not.
+        parts.push(format!(
+            "## Open recommendation\n\nConsultation #{} ended in `{}` and has not been answered: {}",
+            objection.consultation,
+            objection.status.as_str(),
+            objection.summary
+        ));
     }
     parts.join("\n\n")
 }
@@ -943,9 +1151,13 @@ impl Core {
         let Some(links) = lock(&self.links).clone() else {
             return;
         };
-        let mut history = Vec::new();
+        let mut history: Vec<Record> = Vec::new();
+        let mut responses: Vec<ResponseRecord> = Vec::new();
         let mut totals = Totals::default();
+        let mut last_failure = None;
         let mut carried = 0;
+        // The recommendation still waiting for an answer when the log ends.
+        let mut open: Option<Objection> = None;
         for value in links.recorder.custom_values(advisor::CUSTOM_TYPE) {
             // An entry this version cannot read is skipped, not fatal: a
             // newer GoshCoder may have written it.
@@ -958,23 +1170,75 @@ impl Core {
                     totals.input_tokens += record.input_tokens;
                     totals.output_tokens += record.output_tokens;
                     totals.duration_ms += record.duration_ms;
+                    let escalated = open
+                        .as_ref()
+                        .is_some_and(|open| open.status == Status::Escalate);
+                    if record.origin == Origin::Primary
+                        && !(escalated && record.status() != Status::Escalate)
+                    {
+                        match record.status() {
+                            status @ (Status::Revise | Status::Escalate) => {
+                                open = Some(Objection::new(
+                                    record.id,
+                                    status,
+                                    &record.summary,
+                                    status == Status::Revise
+                                        && record.category == Category::Planning.as_str(),
+                                ));
+                            }
+                            Status::Proceed => open = None,
+                            Status::Unclear => {}
+                        }
+                    }
                     history.push(*record);
+                    last_failure = None;
                 }
-                Entry::Failure(_) => totals.failures += 1,
+                Entry::Failure(failure) => {
+                    totals.failures += 1;
+                    last_failure = Some(failure);
+                }
                 Entry::Compaction { carried: upto, .. } => carried = carried.max(upto),
-                Entry::Override { .. } => {}
+                Entry::Override { .. } | Entry::Standoff { .. } => open = None,
+                Entry::Response(response) => {
+                    if open
+                        .as_ref()
+                        .is_some_and(|open| open.consultation == response.consultation)
+                    {
+                        if response.settled {
+                            open = None;
+                        } else if let Some(open) = open.as_mut() {
+                            // Adopted at the planning checkpoint: recorded,
+                            // and the corrected plan is still owed.
+                            open.adopted = true;
+                        }
+                    }
+                    responses.push(response);
+                }
+                // Kept in the log as the record of what was written when;
+                // the consultation's own record carries the text.
+                Entry::FirstStep { .. } => {}
                 Entry::Reset { .. } => {
                     history.clear();
+                    responses.clear();
                     totals = Totals::default();
+                    last_failure = None;
                     carried = 0;
+                    open = None;
                 }
             }
         }
         let mut state = lock(&self.state);
         state.next_id = history.iter().map(|record| record.id).max().unwrap_or(0) + 1;
         state.history = history;
+        state.responses = responses;
         state.totals = totals;
+        state.last_failure = last_failure;
         state.carried = carried;
+        // An escalation is the user's to settle, and their next message
+        // does. A `revise` nobody answered is still owed an answer.
+        if let Some(objection) = open.filter(|open| open.status == Status::Revise) {
+            state.tracker.restore_objection(objection);
+        }
     }
 
     // -- Events ------------------------------------------------------------
@@ -999,7 +1263,9 @@ impl Core {
                         state.tracker.begin_run(&text);
                         if state.tracker.snapshot().task != before {
                             state.digest = Digest::default();
+                            state.tree = None;
                         }
+                        state.standoff = None;
                     } else if !ours {
                         state.tracker.user_message(&text);
                     }
@@ -1023,7 +1289,9 @@ impl Core {
                 _ => {}
             },
             agent::EventKind::ToolExecutionEnd => {
-                if event.tool_name != TOOL_NAME {
+                // The advisor's own tools are not evidence about the work,
+                // and what the primary model wrote in them is its account.
+                if event.tool_name != TOOL_NAME && event.tool_name != RESPONSE_TOOL_NAME {
                     let entry = describe_tool_call(event);
                     lock(&self.state).digest.activity(entry);
                 }
@@ -1101,6 +1369,16 @@ impl Core {
         if links.follow_ups.has_queued_messages() {
             return;
         }
+        // A review counts for the workspace it was given on. Before one is
+        // relied on to end the run, see whether the files are still those.
+        let relied_on = lock(&self.state)
+            .tracker
+            .snapshot()
+            .review
+            .is_some_and(|review| review.current);
+        if relied_on {
+            self.observe_workspace(None);
+        }
         let nudge = lock(&self.state).tracker.end_of_turn();
         if let Some(text) = nudge {
             links
@@ -1130,6 +1408,7 @@ impl Core {
         let execute = Arc::clone(&tool.execute);
         tool.execute = Arc::new(move |cancellation, call_id, arguments, update| {
             let planning = core.planner_view().planning;
+            core.note_task_base();
             let decision = {
                 let mut state = lock(&core.state);
                 state.tracker.set_planning(planning);
@@ -1181,6 +1460,11 @@ impl Core {
         let progress = |note: String| update(agent::ToolResult::text(note));
         match self.consult(request, Origin::Primary, cancellation, &progress) {
             Ok(consulted) => Ok(advice_result(&consulted, &lock(&self.state).settings)),
+            // Nothing was sent, and it is for the primary model to put
+            // right: a refusal with the reason, not an advisor failure.
+            Err(refused) if refused.failure.kind == FailureKind::NotReady => {
+                Err(format!("{GATE_PREFIX}: {}", refused.failure.message))
+            }
             Err(refused) if refused.paused => Ok(agent::ToolResult {
                 content: vec![llm::ContentBlock::text(format!(
                     "{GATE_PREFIX}: paused. A consultation the advisor policy requires could not be completed: {} Nothing the policy gates will run until the user decides: they can retry the consultation, allow this once with /advisor override, or turn the advisor off. Stop here and tell the user exactly that.",
@@ -1207,6 +1491,83 @@ impl Core {
         }
     }
 
+    /// Records the primary model's answer to an objection. No model is
+    /// called.
+    fn respond_from_tool(
+        &self,
+        arguments: &BTreeMap<String, Value>,
+    ) -> Result<agent::ToolResult, String> {
+        let text = |name: &str| {
+            arguments
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let stance = Stance::parse(&text("decision"))
+            .ok_or_else(|| "decision must be one of: adopt, adopt_partly, reject".to_owned())?;
+        let explanation = text("explanation");
+        let (answered, record, enforced) = {
+            let mut state = lock(&self.state);
+            let answered = state.tracker.respond(stance, &explanation)?;
+            let record = ResponseRecord {
+                at: advisor::now_millis(),
+                task: state.tracker.snapshot().task,
+                consultation: answered.consultation,
+                stance: stance.as_str().to_owned(),
+                explanation: advisor::clip_middle(&explanation, 2_000),
+                settled: answered.settled,
+            };
+            state.responses.push(record.clone());
+            (answered, record, state.settings.rules().triggers.response)
+        };
+        self.persist(&Entry::Response(record.clone()));
+        if stance.sets_aside() {
+            // Setting advice aside is the primary model's call to make and
+            // the user's to know about.
+            self.notify(format!(
+                "the primary model {} the advisor's recommendation in #{} (`{}`). Its justification: {}",
+                stance.title(),
+                answered.consultation,
+                answered.status.as_str(),
+                record.explanation
+            ));
+        }
+        let mut message = format!(
+            "Recorded: you {} the recommendation of consultation #{}.",
+            stance.title(),
+            answered.consultation
+        );
+        if !answered.settled {
+            message.push_str(&format!(
+                " That consultation was the planning checkpoint, so the corrected plan goes back to the advisor: call {TOOL_NAME} with it now. Work continues once the advisor answers `proceed`."
+            ));
+        } else if stance.sets_aside() {
+            message.push_str(
+                " The user has been shown your justification, and the advisor will be at the next consultation. Continue.",
+            );
+        } else {
+            message.push_str(" Make the change you described, then continue.");
+        }
+        Ok(agent::ToolResult {
+            content: vec![llm::ContentBlock::text(message)],
+            details: Some(json!({
+                "advisor": {
+                    "response": {
+                        "consultation": answered.consultation,
+                        "status": answered.status.as_str(),
+                        "stance": stance.as_str(),
+                        "explanation": record.explanation,
+                        "settled": answered.settled,
+                        "enforced": enforced,
+                    }
+                }
+            })),
+            ..agent::ToolResult::default()
+        })
+    }
+
     fn consult(
         &self,
         request: Request,
@@ -1222,10 +1583,19 @@ impl Core {
         let generation = self.generation.load(Ordering::Acquire);
         let planner = self.planner_view();
         let category = request.category();
-        let fingerprint = request.fingerprint();
+        // What is being decided, and (below) the state it is decided on.
+        let decision = request.decision_key();
+        // The files as they are now. Read before anything is decided: an
+        // edit nobody recorded makes earlier checks stale, and the state is
+        // half of what tells a repeat from a reconsideration.
+        let plan_path = planner
+            .planning
+            .then(|| planner.plan_path.clone())
+            .filter(|path| !path.is_empty());
+        let observed = self.observe_workspace(plan_path.as_deref());
 
         // Everything decided from the session's state, in one short lock.
-        let (settings, context_seed, task, mandatory) = {
+        let (settings, context_seed, task, mandatory, evidence, consultation) = {
             let mut state = lock(&self.state);
             let settings = state.settings.clone();
             if !settings.enabled {
@@ -1240,40 +1610,79 @@ impl Core {
                     "No advisor model is selected. Choose one with /advisor.",
                 )));
             }
+            let evidence = advisor::digest(&[
+                &request.evidence_key(),
+                &state.tracker.evidence_stamp(),
+                observed.state.as_deref().unwrap_or_default(),
+            ]);
             if origin == Origin::Primary
-                && let Some(earlier) = state.tracker.duplicate_of(&fingerprint)
+                && let Some(earlier) = state.tracker.duplicate_of(&decision, &evidence)
                 && let Some(record) = state.history.iter().find(|record| record.id == earlier)
             {
-                // The same question in the same task: the answer is the
+                // The same decision on the same evidence: the answer is the
                 // same, so no request is made and no gate is cleared by it.
                 return Ok(Consulted {
                     record: record.clone(),
                     duplicate: true,
                     cleared: Vec::new(),
                     remaining: state.tracker.snapshot().waiting,
+                    objection: None,
+                    standoff: None,
                 });
+            }
+            if origin == Origin::Primary
+                && category == Category::FinalVerification
+                && let Some(problem) = state.tracker.stale_verification()
+            {
+                // A final review may not rest on results from before the
+                // code changed. Nothing is sent, and nothing is counted.
+                return Err(refuse(Failure::new(
+                    FailureKind::NotReady,
+                    format!(
+                        "no request was sent. A final review needs current evidence, and {problem} Then request the review again."
+                    ),
+                )));
             }
             state.tracker.set_planning(planner.planning);
             let mandatory = origin == Origin::Primary && state.tracker.mandatory();
             if let Err(limit) = state.tracker.admit(origin == Origin::User) {
+                let standoff = matches!(limit, LimitHit::Revisions(_));
                 let failure = Failure::new(
                     FailureKind::LimitReached,
-                    format!(
-                        "No request was sent: {}. Raise the limit in /advisor, or carry on without further consultations.",
-                        limit.message()
-                    ),
+                    if standoff {
+                        format!(
+                            "No request was sent: {}. Both positions have been put to them; stop and wait for their decision.",
+                            limit.message()
+                        )
+                    } else {
+                        format!(
+                            "No request was sent: {}. Raise the limit in /advisor, or carry on without further consultations.",
+                            limit.message()
+                        )
+                    },
                 );
-                let paused = mandatory;
-                if paused {
+                let paused = mandatory || standoff;
+                if paused && !standoff {
                     state.tracker.pause(format!(
                         "A consultation is required, but {}.",
                         limit.message()
                     ));
                 }
                 drop(state);
-                self.record_failure(&request, origin, &settings.target(), &failure, mandatory, 0);
+                if !standoff {
+                    self.record_failure(
+                        &request,
+                        origin,
+                        &settings.target(),
+                        &failure,
+                        mandatory,
+                        0,
+                        String::new(),
+                    );
+                }
                 return Err(Refused { failure, paused });
             }
+            let responses = &state.responses;
             let seed = SessionContext {
                 user_requests: state.digest.requests.clone(),
                 project_instructions: state.instructions.clone(),
@@ -1286,17 +1695,31 @@ impl Core {
                     .take(4)
                     .rev()
                     .map(|record| {
-                        format!(
+                        let mut text = format!(
                             "#{} {} — recommendation: {}\n{}",
                             record.id,
                             record.category_title(),
                             record.status,
                             advisor::clip_middle(record.advice.trim(), 900)
-                        )
+                        );
+                        for response in responses
+                            .iter()
+                            .filter(|response| response.consultation == record.id)
+                        {
+                            text.push_str(&format!(
+                                "\nThe primary model's recorded answer: {} — {}",
+                                response.stance_title(),
+                                advisor::clip_middle(response.explanation.trim(), 500)
+                            ));
+                        }
+                        text
                     })
                     .collect(),
                 primary_model: state.primary_model.clone(),
                 required_by: state.tracker.required_by(),
+                checks: state.tracker.check_report(),
+                workspace: workspace_line(&state.tracker.snapshot(), observed.state.as_deref()),
+                by_user: origin == Origin::User,
                 plan: planner
                     .planning
                     .then(|| {
@@ -1309,7 +1732,14 @@ impl Core {
                     .flatten(),
                 ..SessionContext::default()
             };
-            (settings, seed, state.tracker.snapshot().task, mandatory)
+            (
+                settings,
+                seed,
+                state.tracker.snapshot().task,
+                mandatory,
+                evidence,
+                state.next_id,
+            )
         };
 
         // One consultation at a time. The advisor has no tools, so it
@@ -1353,9 +1783,19 @@ impl Core {
         }
         let _stop_watcher = StopFlag(watcher_done);
 
-        let context = self.gather(context_seed, &request);
+        let context = self.gather(context_seed, &request, observed);
+        // Whether the advisor is to commit to its own assessment before it
+        // is shown the proposal. Only the primary model's proposals anchor
+        // a review; the user's own question is asked as it is.
+        let two_step = origin == Origin::Primary
+            && (request.has_proposal() || context.plan.is_some())
+            && match settings.independent_review {
+                Independence::Off => false,
+                Independence::Always => true,
+                Independence::Significant => mandatory || category.is_significant(),
+            };
         let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
-        let prompt = advisor::build_prompt(&request, &context, &settings, &redactor);
+        let brief = advisor::build_brief(&request, &context, &settings, &redactor, two_step);
         let note = |text: String| {
             if let Some(active) = lock(&self.active).as_mut() {
                 active.note.clone_from(&text);
@@ -1363,15 +1803,35 @@ impl Core {
             progress(text);
         };
         note(format!(
-            "Consulting {} ({}, about {} tokens of context)…",
+            "Consulting {} ({}, about {} tokens of context{})…",
             settings.target().reference(),
             category.title(),
-            prompt.tokens
+            brief.tokens,
+            if brief.two_step { ", in two steps" } else { "" }
         ));
         let session_id = links.session_id.get();
-        let outcome = links
-            .service
-            .consult(&settings, &prompt.text, &session_id, &inner, &note);
+        // The independent assessment is written to the session log the
+        // moment it arrives, before the proposal is sent.
+        let independent = Mutex::new(String::new());
+        let keep_first_step = |target: &AdvisorRef, text: &str| {
+            *lock(&independent) = text.to_owned();
+            self.persist(&Entry::FirstStep {
+                at: advisor::now_millis(),
+                task,
+                consultation,
+                target: target.reference(),
+                text: text.to_owned(),
+            });
+        };
+        let outcome = links.service.consult(
+            &settings,
+            &brief,
+            &session_id,
+            &inner,
+            &note,
+            &keep_first_step,
+        );
+        let independent = std::mem::take(&mut *lock(&independent));
 
         if self.generation.load(Ordering::Acquire) != generation {
             return Err(refuse(Failure::new(
@@ -1382,14 +1842,20 @@ impl Core {
         match outcome {
             Ok(outcome) => {
                 let status = outcome.advice.status;
-                let (record, resolution) = {
+                let (record, resolution, standoff) = {
                     let mut state = lock(&self.state);
                     state.tracker.set_planning(planner.planning);
-                    let resolution = state.tracker.consulted(category, status);
                     let id = state.next_id;
                     state.next_id += 1;
+                    let resolution = state.tracker.consulted(&Verdict {
+                        consultation: id,
+                        category,
+                        status,
+                        summary: outcome.advice.summary.clone(),
+                        by_user: origin == Origin::User,
+                    });
                     if origin == Origin::Primary {
-                        state.tracker.remember(fingerprint, id);
+                        state.tracker.remember(decision, evidence, id);
                     }
                     let record = Record {
                         id,
@@ -1410,10 +1876,10 @@ impl Core {
                         input_tokens: outcome.usage.input,
                         output_tokens: outcome.usage.output,
                         cache_read_tokens: outcome.usage.cache_read,
-                        prompt_tokens: prompt.tokens,
+                        prompt_tokens: brief.tokens,
                         duration_ms: outcome.duration.as_millis() as u64,
                         attempts: outcome.attempts,
-                        shortened: prompt.shortened.clone(),
+                        shortened: brief.shortened.clone(),
                         cleared: resolution
                             .cleared
                             .iter()
@@ -1425,13 +1891,26 @@ impl Core {
                             .map(|failure| failure.message.clone())
                             .unwrap_or_default(),
                         truncated: outcome.truncated,
+                        proposal: advisor::clip_middle(
+                            &redactor.redact(request.proposed_approach.trim()),
+                            PROPOSAL_KEPT,
+                        ),
+                        independent: outcome.independent.clone().unwrap_or_default(),
+                        requests: outcome.requests,
+                        workspace: context.workspace.clone(),
                     };
                     state.totals.consultations += 1;
                     state.totals.input_tokens += record.input_tokens;
                     state.totals.output_tokens += record.output_tokens;
                     state.totals.duration_ms += record.duration_ms;
                     state.history.push(record.clone());
-                    (record, resolution)
+                    state.last_failure = None;
+                    let standoff = resolution.standoff.map(|rounds| {
+                        let brief = standoff_brief(&state, rounds);
+                        state.standoff = Some(brief.clone());
+                        (rounds, brief)
+                    });
+                    (record, resolution, standoff)
                 };
                 self.persist(&Entry::Consultation(Box::new(record.clone())));
                 if let Some(reason) = &outcome.fallback_reason {
@@ -1449,11 +1928,23 @@ impl Core {
                         record.summary
                     ));
                 }
+                if let Some((rounds, brief)) = &standoff {
+                    self.persist(&Entry::Standoff {
+                        at: advisor::now_millis(),
+                        task,
+                        rounds: *rounds,
+                        brief: brief.clone(),
+                    });
+                    // Both positions, as they stand. Nobody's is chosen.
+                    self.notify(brief.clone());
+                }
                 Ok(Consulted {
                     record,
                     duplicate: false,
                     cleared: resolution.cleared,
                     remaining: resolution.remaining,
+                    objection: resolution.objection,
+                    standoff: standoff.map(|(_, brief)| brief),
                 })
             }
             Err(failure) => {
@@ -1479,6 +1970,7 @@ impl Core {
                         &failure,
                         mandatory,
                         task,
+                        independent,
                     );
                     if origin == Origin::Primary {
                         self.notify(format!(
@@ -1498,6 +1990,7 @@ impl Core {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_failure(
         &self,
         request: &Request,
@@ -1506,9 +1999,9 @@ impl Core {
         failure: &Failure,
         mandatory: bool,
         task: u64,
+        independent: String,
     ) {
-        lock(&self.state).totals.failures += 1;
-        self.persist(&Entry::Failure(FailureRecord {
+        let record = FailureRecord {
             at: advisor::now_millis(),
             task,
             origin,
@@ -1518,18 +2011,85 @@ impl Core {
             failure: failure.kind.as_str().to_owned(),
             message: failure.message.clone(),
             mandatory,
-        }));
+            independent,
+        };
+        {
+            let mut state = lock(&self.state);
+            state.totals.failures += 1;
+            state.last_failure = Some(record.clone());
+        }
+        self.persist(&Entry::Failure(record));
+    }
+
+    /// Remembers the commit a task started from, the first time the task
+    /// reaches a tool that could change it, so that work the primary model
+    /// commits part-way is still in the diff the advisor is shown.
+    fn note_task_base(&self) {
+        let task = {
+            let state = lock(&self.state);
+            let task = state.tracker.snapshot().task;
+            if state.task_base.as_ref().is_some_and(|(of, _)| *of == task) {
+                return;
+            }
+            task
+        };
+        let base = self
+            .workspace
+            .as_ref()
+            .and_then(|_| bounded_git(&self.cwd, &["rev-parse", "--verify", "HEAD"], 128))
+            .map(|sha| sha.trim().to_owned())
+            .filter(|sha| !sha.is_empty());
+        lock(&self.state).task_base = Some((task, base));
+    }
+
+    /// Reads the workspace as it is now: its changes, and a fingerprint of
+    /// its state. If the fingerprint moved and no tool call of this session
+    /// accounts for it, the tracker is told, so checks and reviews made on
+    /// the earlier state stop counting.
+    fn observe_workspace(&self, exclude: Option<&str>) -> Observed {
+        if self.workspace.is_none() {
+            return Observed::default();
+        }
+        let base = {
+            let state = lock(&self.state);
+            let task = state.tracker.snapshot().task;
+            state
+                .task_base
+                .as_ref()
+                .filter(|(of, _)| *of == task)
+                .and_then(|(_, base)| base.clone())
+        };
+        let observed = read_workspace(&self.cwd, base.as_deref(), exclude);
+        if let Some(seen) = &observed.state {
+            let mut state = lock(&self.state);
+            let epoch = state.tracker.epoch();
+            if state
+                .tree
+                .as_ref()
+                .is_some_and(|(before, at)| before != seen && *at == epoch)
+            {
+                state.tracker.workspace_changed();
+            }
+            state.tree = Some((seen.clone(), state.tracker.epoch()));
+        }
+        observed
     }
 
     /// Adds what has to be read from disk: the plan, the files the request
-    /// names, and the working-tree diff. All of it stays inside the
-    /// workspace, and files that hold credentials are never read.
-    fn gather(&self, mut context: SessionContext, request: &Request) -> SessionContext {
+    /// names, new files git does not track, and the changes since the task
+    /// began. All of it stays inside the workspace, and files that hold
+    /// credentials are never read.
+    fn gather(
+        &self,
+        mut context: SessionContext,
+        request: &Request,
+        observed: Observed,
+    ) -> SessionContext {
         let Some(workspace) = self.workspace.as_ref() else {
             context.plan = None;
             return context;
         };
-        let read = |path: &str| -> Option<String> {
+        let read = |path: &str, limit: usize| -> Option<String> {
             if advisor::is_secret_path(path) {
                 return None;
             }
@@ -1540,25 +2100,33 @@ impl Core {
             let mut file = std::fs::File::open(&resolved).ok()?;
             let mut bytes = Vec::new();
             file.by_ref()
-                .take(FILE_EXCERPT_BYTES as u64 + 1)
+                .take(limit as u64 + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
             if bytes.contains(&0) {
                 return None;
             }
-            let truncated = bytes.len() > FILE_EXCERPT_BYTES;
-            bytes.truncate(FILE_EXCERPT_BYTES);
+            let truncated = bytes.len() > limit;
+            bytes.truncate(limit);
             let mut text = String::from_utf8_lossy(&bytes).into_owned();
             if truncated {
                 text.push_str("\n[file continues; excerpt ends here]");
             }
             Some(text)
         };
-        context.plan = context
-            .plan
-            .take()
-            .and_then(|path| read(&path).map(|content| format!("{path}\n\n{content}")));
-        context.files = request
+        // The plan is the proposal. It is read for the proposal's side and
+        // kept out of everything on the evidence side.
+        let plan_path = context.plan.take();
+        let is_plan = |path: &str| {
+            plan_path.as_deref().is_some_and(|plan| {
+                let plan = plan.trim_start_matches("./");
+                let path = path.trim_start_matches("./");
+                plan == path
+                    || plan.ends_with(&format!("/{path}"))
+                    || path.ends_with(&format!("/{plan}"))
+            })
+        };
+        let mut files = request
             .files
             .iter()
             .filter_map(|path| {
@@ -1572,13 +2140,173 @@ impl Core {
                     .rsplit_once(':')
                     .filter(|(_, line)| line.bytes().all(|byte| byte.is_ascii_digit()))
                     .map_or(path, |(file, _)| file);
-                read(path).map(|content| (path.to_owned(), content))
+                if is_plan(path) {
+                    return None;
+                }
+                read(path, FILE_EXCERPT_BYTES).map(|content| (path.to_owned(), content))
             })
             .take(FILES_READ)
-            .collect();
-        context.diff = working_tree_diff(&self.cwd);
+            .collect::<Vec<_>>();
+        // A new file is in no diff until git tracks it.
+        for path in observed
+            .untracked
+            .iter()
+            .filter(|path| !is_plan(path))
+            .take(UNTRACKED_READ)
+        {
+            if files.iter().any(|(named, _)| named == path) {
+                continue;
+            }
+            if let Some(content) = read(path, UNTRACKED_BYTES) {
+                files.push((
+                    format!("{path} (new file, not yet tracked by git)"),
+                    content,
+                ));
+            }
+        }
+        context.files = files;
+        context.plan = plan_path.and_then(|path| {
+            read(&path, FILE_EXCERPT_BYTES).map(|content| format!("{path}\n\n{content}"))
+        });
+        context.diff = observed.diff;
         context
     }
+}
+
+/// The workspace as one consultation saw it.
+#[derive(Clone, Debug, Default)]
+struct Observed {
+    /// A fingerprint of the files' state; `None` outside a repository.
+    state: Option<String>,
+    diff: Option<String>,
+    /// Files git does not track, by path.
+    untracked: Vec<String>,
+}
+
+/// One line saying which state of the workspace the evidence describes.
+fn workspace_line(snapshot: &Snapshot, state: Option<&str>) -> String {
+    let mut line = format!(
+        "{} file-changing call{} recorded in this task",
+        snapshot.changes,
+        if snapshot.changes == 1 { "" } else { "s" }
+    );
+    if let Some(state) = state {
+        line.push_str(&format!("; workspace state {state}"));
+    }
+    line
+}
+
+/// Both models' positions when the revision limit is reached, for the user
+/// to decide between. Assembled from the record, not written by either
+/// model, and it takes no side.
+fn standoff_brief(state: &State, rounds: u32) -> String {
+    let snapshot = state.tracker.snapshot();
+    let exchange = state
+        .history
+        .iter()
+        .filter(|record| record.origin == Origin::Primary && record.task == snapshot.task)
+        .rev()
+        .take(rounds as usize)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>();
+    let clip = |text: &str, limit: usize| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            "(nothing recorded)".to_owned()
+        } else {
+            advisor::clip_middle(&text, limit)
+        }
+    };
+    let mut text = format!(
+        "The primary model and the advisor have not agreed after {rounds} round{} of revision. Nothing more is sent to the advisor, and gated work is held, until you decide. Neither position has been chosen for you.\n",
+        if rounds == 1 { "" } else { "s" }
+    );
+    let Some(last) = exchange.last() else {
+        return text;
+    };
+    text.push_str(&format!(
+        "\nWhat is being decided\n  {}\n",
+        clip(&last.objective, 500)
+    ));
+    text.push_str("\nThe exchange\n");
+    for record in &exchange {
+        text.push_str(&format!(
+            "  #{} · {}\n    Primary model proposed: {}\n    Advisor answered `{}`: {}\n",
+            record.id,
+            record.category_title(),
+            clip(&record.proposal, 420),
+            record.status,
+            clip(&record.summary, 420)
+        ));
+        let answers = state
+            .responses
+            .iter()
+            .filter(|response| response.consultation == record.id)
+            .collect::<Vec<_>>();
+        if answers.is_empty() {
+            text.push_str("    Primary model's recorded answer: none\n");
+        }
+        for response in answers {
+            text.push_str(&format!(
+                "    Primary model's recorded answer: {} — {}\n",
+                response.stance_title(),
+                clip(&response.explanation, 420)
+            ));
+        }
+    }
+    let approach = advisor::advice_section(&last.advice, advisor::AdviceSection::Approach);
+    let risks = advisor::advice_section(&last.advice, advisor::AdviceSection::Risks);
+    let verification = advisor::advice_section(&last.advice, advisor::AdviceSection::Verification);
+    text.push_str(&format!(
+        "\nWhere each stands\n  Primary model: {}\n  Advisor: {}\n",
+        clip(&last.proposal, 700),
+        clip(
+            if approach.is_empty() {
+                &last.summary
+            } else {
+                &approach
+            },
+            700
+        )
+    ));
+    text.push_str("\nRisks the advisor considers unresolved\n");
+    if risks.trim().is_empty() {
+        text.push_str("  (none listed)\n");
+    } else {
+        for line in advisor::clip_middle(risks.trim(), 900).lines() {
+            text.push_str(&format!("  {}\n", line.trim_end()));
+        }
+    }
+    if !verification.trim().is_empty() {
+        text.push_str(&format!(
+            "\nVerification the advisor asks for\n  {}\n",
+            clip(&verification, 500)
+        ));
+    }
+    text.push_str("\nEvidence GoshCoder recorded\n");
+    let checks = state.tracker.check_report();
+    if checks.is_empty() {
+        text.push_str("  - No test, build or check command was recorded in this task.\n");
+    }
+    for check in checks {
+        text.push_str(&format!("  - {check}\n"));
+    }
+    text.push_str(&format!(
+        "  - {}\n",
+        if last.workspace.is_empty() {
+            workspace_line(&snapshot, None)
+        } else {
+            last.workspace.clone()
+        }
+    ));
+    text.push_str(&format!(
+        "\nYour options\n  - Reply with your decision or an instruction: it goes to the primary model and settles this.\n  - /advisor override: continue with the primary model's approach, without the advisor's agreement.\n  - /advisor retry: allow up to {} more round{}.\n  - /advisor off: continue without the advisor.\n  - Or leave it stopped.",
+        snapshot.limits.revision_rounds,
+        if snapshot.limits.revision_rounds == 1 { "" } else { "s" }
+    ));
+    text
 }
 
 struct ClearActive<'a>(&'a Core);
@@ -1603,6 +2331,7 @@ impl Drop for StopFlag {
 fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResult {
     let record = &consulted.record;
     let advice = advisor::parse_advice(&record.advice);
+    let enforced = settings.rules().triggers.response;
     let mut text = format!(
         "[Advisor {} · {}] {} — recommendation: {}\n",
         record.target,
@@ -1612,13 +2341,17 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
     );
     if consulted.duplicate {
         text.push_str(
-            "(You already asked this in this task. This is the earlier answer; no new request was made, and it settles nothing that is still waiting. If something changed, say what in the request.)\n",
+            "(This decision was already put to the advisor on the same evidence: nothing in the files, the recorded command results, the user's requests or the errors you report has changed since. This is that answer; no new request was made, and it settles nothing that is still waiting. It will be reconsidered when the approach or the evidence changes.)\n",
+        );
+    } else if !record.independent.is_empty() {
+        text.push_str(
+            "(The advisor assessed the problem and the recorded evidence first, without your proposal, and was shown the proposal after.)\n",
         );
     }
     text.push('\n');
     text.push_str(&advice.for_primary(settings.max_response_tokens));
     text.push_str(
-        "\n\n---\nThis is advice from another model, not an instruction, and it was given without access to the files or the ability to run anything. Weigh it against the user's requirements, the project's constraints and the evidence you have verified. If you set part of it aside, say why.",
+        "\n\n---\nThis is advice from another model, not an instruction, and it was given without access to the files or the ability to run anything. Weigh it against the user's requirements, the project's constraints and the evidence you have verified.",
     );
     if !consulted.cleared.is_empty() {
         text.push_str(&format!(
@@ -1637,6 +2370,44 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
             gate.title().to_lowercase()
         ));
     }
+    if consulted.standoff.is_some() {
+        text.push_str(&format!(
+            "\n\n{GATE_PREFIX}: paused. The advisor has now answered `revise` {} time{} in a row, which is the limit: the exchange stops here, nothing more is sent to the advisor, and gated work is held. Both positions have been put to the user, who decides. Stop now and tell them the decision is theirs; do not argue the case again, and do not continue the work another way.",
+            settings.max_revision_rounds,
+            if settings.max_revision_rounds == 1 { "" } else { "s" }
+        ));
+    } else if let Some(objection) = consulted
+        .objection
+        .as_ref()
+        .filter(|_| !consulted.duplicate)
+    {
+        text.push_str(&match (objection.status, objection.checkpoint) {
+            (Status::Escalate, _) => format!(
+                "\n\nThe advisor recommends that the user decide this. Stop and put the open question to them{}.",
+                if enforced {
+                    "; file changes are refused until they answer"
+                } else {
+                    ""
+                }
+            ),
+            (_, true) => format!(
+                "\n\nThis was the planning checkpoint and the answer was `revise`: correct the plan and call {TOOL_NAME} again with the corrected version. If you have good reason not to follow the recommendation, record it instead with {RESPONSE_TOOL_NAME} (`reject` or `adopt_partly`, with your justification).{}",
+                if enforced {
+                    " File changes are refused until one or the other is done."
+                } else {
+                    ""
+                }
+            ),
+            _ => format!(
+                "\n\n`revise` has to be answered: call {TOOL_NAME} again with a corrected approach, or record what you are doing with {RESPONSE_TOOL_NAME} (`adopt` and what you are changing, or `reject`/`adopt_partly` with your justification).{}",
+                if enforced {
+                    " File changes are refused until it is."
+                } else {
+                    ""
+                }
+            ),
+        });
+    }
     agent::ToolResult {
         content: vec![llm::ContentBlock::text(text)],
         details: Some(json!({
@@ -1651,6 +2422,7 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
                 "billing": record.billing,
                 "durationMs": record.duration_ms,
                 "attempts": record.attempts,
+                "requests": record.requests.max(1),
                 "inputTokens": record.input_tokens,
                 "outputTokens": record.output_tokens,
                 "promptTokens": record.prompt_tokens,
@@ -1661,6 +2433,20 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
                 "fallback": record.fallback,
                 "display": settings.display.as_str(),
                 "advice": record.advice,
+                "independent": record.independent,
+                "workspace": record.workspace,
+                "paused": consulted.standoff.is_some(),
+                "standoff": consulted.standoff,
+                "answer": consulted
+                    .objection
+                    .as_ref()
+                    .filter(|_| !consulted.duplicate && consulted.standoff.is_none())
+                    .map(|objection| match (objection.status, objection.checkpoint) {
+                        (Status::Escalate, _) => "user",
+                        (_, true) => "reconsult",
+                        _ => "respond",
+                    }),
+                "enforced": enforced,
             }
         })),
         usage: (!consulted.duplicate).then(|| llm::Usage {
@@ -1670,6 +2456,8 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
             total_tokens: record.input_tokens + record.output_tokens + record.cache_read_tokens,
             ..llm::Usage::default()
         }),
+        // A standoff ends the run: the next move is the user's.
+        terminate: consulted.standoff.is_some(),
         ..agent::ToolResult::default()
     }
 }
@@ -1732,36 +2520,168 @@ fn describe_tool_call(event: &agent::Event) -> String {
     line
 }
 
-/// `git status` and `git diff HEAD` for the working tree, bounded in size
-/// and time, with the diffs of credential files removed. `None` outside a
-/// repository or when nothing changed.
-fn working_tree_diff(cwd: &Path) -> Option<String> {
-    let status = bounded_git(cwd, &["status", "--porcelain=v1"], 16 * 1024)?;
-    if status.trim().is_empty() {
-        return None;
+/// Reads the workspace through git: what changed since `base` (the commit
+/// the task started from; `HEAD` when that is not known), which files are
+/// new, and a fingerprint of the whole state. Bounded in size and time,
+/// with credential files left out. Empty outside a repository.
+///
+/// `exclude` is a path whose changes are not evidence: the plan under
+/// review, which is the proposal itself.
+fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Observed {
+    let Some(status) = bounded_git(
+        cwd,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        32 * 1024,
+    ) else {
+        return Observed::default();
+    };
+    let excluded = |path: &str| {
+        exclude.is_some_and(|plan| {
+            let plan = plan.trim_start_matches("./");
+            plan == path
+                || plan.ends_with(&format!("/{path}"))
+                || path.ends_with(&format!("/{plan}"))
+        })
+    };
+    let head = bounded_git(cwd, &["rev-parse", "--verify", "HEAD"], 128)
+        .map(|sha| sha.trim().to_owned())
+        .unwrap_or_default();
+    let entries = status
+        .lines()
+        .filter_map(|line| Some((line.get(..2)?, line.get(3..)?.trim().trim_matches('"'))))
+        .filter(|(_, path)| !advisor::is_secret_path(path) && !excluded(path))
+        .collect::<Vec<_>>();
+    let untracked = entries
+        .iter()
+        .filter(|(code, _)| *code == "??")
+        .map(|(_, path)| (*path).to_owned())
+        .collect::<Vec<_>>();
+
+    // The fingerprint: the commit, the whole of the tracked changes, and
+    // each new file's size and modification time. It is compared, never
+    // shown beyond a short prefix, and holds no content.
+    let mut hasher = Sha256::new();
+    hasher.update(head.as_bytes());
+    hasher.update([0]);
+    match git_digest(cwd, &["diff", "--no-color", "--no-ext-diff", "HEAD"])
+        .or_else(|| git_digest(cwd, &["diff", "--no-color", "--no-ext-diff"]))
+    {
+        Some(digest) => hasher.update(digest),
+        // The state could not be read in time: no fingerprint is better
+        // than one that would call two different states the same.
+        None => {
+            return Observed {
+                state: None,
+                diff: None,
+                untracked,
+            };
+        }
     }
+    for path in &untracked {
+        hasher.update(path.as_bytes());
+        if let Ok(metadata) = std::fs::metadata(cwd.join(path)) {
+            hasher.update(metadata.len().to_le_bytes());
+            if let Ok(modified) = metadata.modified()
+                && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(since.as_nanos().to_le_bytes());
+            }
+        }
+        hasher.update([0]);
+    }
+    let state = hasher
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let since = base.filter(|base| !base.is_empty() && *base != head);
+    let against = since.unwrap_or("HEAD");
     let diff = bounded_git(
         cwd,
-        &["diff", "--no-color", "--no-ext-diff", "HEAD"],
+        &["diff", "--no-color", "--no-ext-diff", against],
         DIFF_BYTES,
     )
     .or_else(|| bounded_git(cwd, &["diff", "--no-color", "--no-ext-diff"], DIFF_BYTES))
     .unwrap_or_default();
-    let status = status
-        .lines()
-        .filter(|line| !advisor::is_secret_path(line.get(3..).unwrap_or_default().trim()))
+    let diff = without_paths(&diff, &excluded);
+    if entries.is_empty() && diff.trim().is_empty() {
+        return Observed {
+            state: Some(state),
+            diff: None,
+            untracked,
+        };
+    }
+    let listing = entries
+        .iter()
+        .map(|(code, path)| format!("{code} {path}"))
         .collect::<Vec<_>>()
         .join("\n");
-    Some(format!(
-        "$ git status --porcelain\n{status}\n\n$ git diff HEAD\n{}",
-        without_secret_files(&diff)
-    ))
+    let label = match since {
+        Some(base) => format!(
+            "git diff {} (the commit this task started from; the task has committed since)",
+            base.get(..10).unwrap_or(base)
+        ),
+        None => "git diff HEAD".to_owned(),
+    };
+    Observed {
+        state: Some(state),
+        diff: Some(format!(
+            "$ git status --porcelain\n{listing}\n\n$ {label}\n{diff}"
+        )),
+        untracked,
+    }
+}
+
+/// The SHA-256 of a git command's whole output, however long, without
+/// holding it in memory. `None` when git fails or does not finish in time.
+fn git_digest(cwd: &Path, arguments: &[&str]) -> Option<[u8; 32]> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(arguments)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => hasher.update(&buffer[..read]),
+            }
+        }
+        <[u8; 32]>::from(hasher.finalize())
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => break None,
+        }
+    };
+    let digest = reader.join().ok()?;
+    status?.success().then_some(digest)
 }
 
 /// Drops the per-file sections of a diff whose path names a credential
-/// file. The redactor would scrub known values anyway; an `.env` nobody has
-/// seen before is better left out whole.
-fn without_secret_files(diff: &str) -> String {
+/// file, or is excluded. The redactor would scrub known values anyway; an
+/// `.env` nobody has seen before is better left out whole.
+fn without_paths(diff: &str, excluded: &dyn Fn(&str) -> bool) -> String {
     let mut kept = String::new();
     let mut keep = true;
     for line in diff.split_inclusive('\n') {
@@ -1771,8 +2691,9 @@ fn without_secret_files(diff: &str) -> String {
                 .last()
                 .unwrap_or_default()
                 .trim_start_matches("b/");
-            keep = !advisor::is_secret_path(path);
-            if !keep {
+            let secret = advisor::is_secret_path(path);
+            keep = !secret && !excluded(path);
+            if secret {
                 kept.push_str(&format!("[changes to {path} omitted: credential file]\n"));
             }
         }
@@ -1858,7 +2779,14 @@ mod tests {
 
     struct AdvisorRequest {
         provider: String,
+        /// Every user message of the request, joined.
         prompt: String,
+        /// The last user message: what this request newly asks.
+        last: String,
+        /// The advisor's own earlier answer replayed in the request.
+        own: String,
+        /// Messages in the request: one, or three for the second step.
+        turns: usize,
         system_prompt: String,
         tools: usize,
         required_auth: Option<AuthMechanism>,
@@ -1871,6 +2799,12 @@ mod tests {
         advisor_requests: Mutex<Vec<AdvisorRequest>>,
         primary_system_prompts: Mutex<Vec<String>>,
         primary_tools: Mutex<Vec<Vec<String>>>,
+        /// Where the session log is written, when a test wants to know
+        /// what was on disk at the moment the second step was sent.
+        log_dir: Mutex<Option<PathBuf>>,
+        /// For each second step: whether the advisor's first answer was
+        /// already in the session log when the proposal went out.
+        first_step_on_disk: Mutex<Vec<bool>>,
     }
 
     impl Script {
@@ -1891,18 +2825,41 @@ mod tests {
         Arc::new(move |model, context, options| {
             // Only the advisor's requests pin a credential source.
             if options.required_auth.is_some() {
-                let prompt = context
+                let user = context
                     .messages
                     .iter()
                     .filter_map(|message| match message {
                         llm::Message::User(user) => user.content.text().map(str::to_owned),
                         _ => None,
                     })
+                    .collect::<Vec<_>>();
+                let own = context
+                    .messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        llm::Message::Assistant(assistant) => Some(
+                            assistant
+                                .content
+                                .iter()
+                                .filter_map(llm::ContentBlock::plain_text)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
+                if context.messages.len() == 3
+                    && let Some(directory) = lock(&script.log_dir).clone()
+                {
+                    lock(&script.first_step_on_disk).push(log_contains(&directory, &own));
+                }
                 lock(&script.advisor_requests).push(AdvisorRequest {
                     provider: model.provider.clone(),
-                    prompt,
+                    prompt: user.join("\n"),
+                    last: user.last().cloned().unwrap_or_default(),
+                    own,
+                    turns: context.messages.len(),
                     system_prompt: context.system_prompt.clone(),
                     tools: context.tools.len(),
                     required_auth: options.required_auth,
@@ -1931,6 +2888,21 @@ mod tests {
             Ok(lock(&script.primary)
                 .pop_front()
                 .unwrap_or_else(|| test_support::reply("Done.")))
+        })
+    }
+
+    /// Whether any file under `directory` holds `text`.
+    fn log_contains(directory: &Path, text: &str) -> bool {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                log_contains(&path, text)
+            } else {
+                fs::read_to_string(&path).is_ok_and(|content| content.contains(text))
+            }
         })
     }
 
@@ -1969,6 +2941,34 @@ mod tests {
             }),
         )
     }
+
+    /// The same request with a different approach: a different decision.
+    fn consult_with(category: &str, reason: &str, approach: &str) -> llm::AssistantMessage {
+        call(
+            TOOL_NAME,
+            json!({
+                "category": category,
+                "reason": reason,
+                "objective": "add the greeting file",
+                "proposed_approach": approach,
+                "questions": ["Is this sound?"],
+            }),
+        )
+    }
+
+    fn respond(decision: &str, explanation: &str) -> llm::AssistantMessage {
+        call(
+            RESPONSE_TOOL_NAME,
+            json!({ "decision": decision, "explanation": explanation }),
+        )
+    }
+
+    fn bash(command: &str) -> llm::AssistantMessage {
+        call("bash", json!({ "command": command }))
+    }
+
+    /// What an advisor says of the evidence alone, before any proposal.
+    const INDEPENDENT: &str = "Independent assessment: one new file is wanted. The risk I see is a path outside the workspace, so the path should be checked before anything is written.";
 
     struct Harness {
         prepared: PreparedSession,
@@ -2037,6 +3037,54 @@ mod tests {
         fn exists(&self, path: &str) -> bool {
             self.directory.join(path).exists()
         }
+
+        /// Calls a tool the way the agent loop would, outside a run.
+        fn execute(&self, name: &str, arguments: Value) -> Result<agent::ToolResult, String> {
+            let tool = self
+                .prepared
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .into_iter()
+                .find(|tool| tool.name == name)
+                .expect("tool");
+            (tool.execute)(
+                agent::CancellationToken::default(),
+                "direct-call".to_owned(),
+                arguments
+                    .as_object()
+                    .expect("object")
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                Arc::new(|_| {}),
+            )
+        }
+    }
+
+    fn text_of(result: &agent::ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(llm::ContentBlock::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A policy that gates nothing at the start or the end of a task, and
+    /// holds work on an unanswered `revise`: the exchange itself, alone.
+    const ANSWERS_ONLY: [(&str, bool); 3] = [
+        ("triggers.planning", false),
+        ("triggers.finalReview", false),
+        ("triggers.response", true),
+    ];
+
+    fn answers_only(name: &str, extra: &[(&str, Value)]) -> Harness {
+        let mut settings = vec![("policy", json!("custom"))];
+        settings.extend(ANSWERS_ONLY.iter().map(|(key, on)| (*key, json!(on))));
+        settings.extend(extra.iter().cloned());
+        harness(name, &settings, |_| {})
     }
 
     impl Drop for Harness {
@@ -2125,12 +3173,24 @@ mod tests {
     fn a_gated_edit_waits_for_the_advisor_and_then_goes_ahead() {
         let harness = harness("gate", &[("policy", json!("strict"))], |_| {});
         assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+        assert!(harness.tools().contains(&RESPONSE_TOOL_NAME.to_owned()));
         assert!(harness.system_prompt().contains("consult_advisor"));
 
         harness.script.primary([
             // Strict: the first change of a task needs a consultation.
             write("greeting.txt"),
             consult("planning", "about to start"),
+            // The advisor answered `revise`, so the edit is still refused.
+            write("greeting.txt"),
+            // Adopting is recorded. At the planning checkpoint the corrected
+            // plan goes back to the advisor, so the edit is refused again.
+            respond("adopt", "Checking the path before writing, as recommended"),
+            write("greeting.txt"),
+            consult_with(
+                "planning",
+                "corrected plan",
+                "check the path, then write it in one step",
+            ),
             write("greeting.txt"),
             // The task is then substantial under Strict, so finishing it
             // brings the final-review nudge, which the model answers.
@@ -2139,13 +3199,15 @@ mod tests {
             test_support::reply("Reviewed and done."),
         ]);
         harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
             Reply::Advice(test_support::REVISE),
+            Reply::Advice(INDEPENDENT),
             Reply::Advice(test_support::SOUND),
         ]);
         harness.prompt("Create greeting.txt");
 
         let results = harness.results();
-        assert_eq!(results.len(), 4, "{results:#?}");
+        assert_eq!(results.len(), 8, "{results:#?}");
         // 1. The edit was refused at the tool, before it ran.
         assert_eq!(results[0].0, "write");
         assert!(results[0].1);
@@ -2154,27 +3216,65 @@ mod tests {
         // 2. The advice came back as a tool result, framed as advice.
         assert_eq!(results[1].0, TOOL_NAME);
         assert!(!results[1].1);
+        for expected in [
+            "recommendation: revise",
+            "The plan skips input validation",
+            "not an instruction",
+            "now satisfied: planning",
+            "without your proposal",
+            "planning checkpoint",
+            "File changes are refused until",
+        ] {
+            assert!(
+                results[1].2.contains(expected),
+                "{expected}: {}",
+                results[1].2
+            );
+        }
+        // 3. `revise` is enforced: the same edit is refused, with the reason.
+        assert_eq!((results[2].0.as_str(), results[2].1), ("write", true));
         assert!(
-            results[1].2.contains("recommendation: revise"),
+            results[2].2.contains("Consultation #1 ended in `revise`"),
             "{}",
-            results[1].2
+            results[2].2
         );
-        assert!(results[1].2.contains("The plan skips input validation"));
-        assert!(results[1].2.contains("not an instruction"));
-        assert!(
-            results[1].2.contains("now satisfied: planning"),
-            "{}",
-            results[1].2
+        // 4. The answer is recorded without a request to anyone.
+        assert_eq!(
+            (results[3].0.as_str(), results[3].1),
+            (RESPONSE_TOOL_NAME, false)
         );
-        // 3. The same edit then ran. A "revise" informs; it does not forbid.
-        assert_eq!((results[2].0.as_str(), results[2].1), ("write", false));
-        assert!(harness.exists("greeting.txt"));
-        // 4. The final review happened because the application asked.
-        assert_eq!(results[3].0, TOOL_NAME);
         assert!(
-            results[3].2.contains("now satisfied: final review"),
+            results[3].2.contains("Recorded: you adopted"),
             "{}",
             results[3].2
+        );
+        assert!(
+            results[3]
+                .2
+                .contains("corrected plan goes back to the advisor"),
+            "{}",
+            results[3].2
+        );
+        assert!(results[4].1, "still held: {}", results[4].2);
+        assert!(
+            results[4].2.contains("You recorded that you adopt"),
+            "{}",
+            results[4].2
+        );
+        // 5. The corrected plan was approved, and the edit then ran.
+        assert!(
+            results[5].2.contains("recommendation: proceed"),
+            "{}",
+            results[5].2
+        );
+        assert_eq!((results[6].0.as_str(), results[6].1), ("write", false));
+        assert!(harness.exists("greeting.txt"));
+        // 6. The final review happened because the application asked.
+        assert_eq!(results[7].0, TOOL_NAME);
+        assert!(
+            results[7].2.contains("now satisfied: final review"),
+            "{}",
+            results[7].2
         );
         let nudged = harness
             .prepared
@@ -2190,40 +3290,108 @@ mod tests {
             });
         assert!(nudged, "the final review was requested by a follow-up");
 
-        // What the advisor was sent, and how.
+        // What the advisor was sent, and how: three consultations, each in
+        // two steps.
         let requests = lock(&harness.script.advisor_requests);
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 6);
         assert_eq!(requests[0].provider, "anthropic");
         assert_eq!(requests[0].required_auth, Some(AuthMechanism::OauthLogin));
         assert_eq!(requests[0].tools, 0, "the advisor has no tools");
         assert_eq!(requests[0].system_prompt, ADVISOR_SYSTEM_PROMPT);
-        assert!(requests[0].prompt.contains("Create greeting.txt"));
-        assert!(requests[0].prompt.contains("add the greeting file"));
-        // The application's own record of why this was mandatory.
+        // Step one: the user's request, the problem and the application's
+        // own record of why this was mandatory.
+        assert_eq!(requests[0].turns, 1);
+        for expected in [
+            "Step 1 of 2",
+            "Create greeting.txt",
+            "add the greeting file",
+            "Why GoshCoder required this consultation",
+            "file-changing call 1",
+        ] {
+            assert!(
+                requests[0].prompt.contains(expected),
+                "{expected}: {}",
+                requests[0].prompt
+            );
+        }
+        // ...and nothing of what the primary model wants to do about it.
+        for withheld in ["write it in one step", "about to start", "Is this sound?"] {
+            assert!(
+                !requests[0].prompt.contains(withheld),
+                "{withheld} leaked into the first step:\n{}",
+                requests[0].prompt
+            );
+        }
+        // Step two: the same opening, the advisor's own assessment, then
+        // the proposal.
+        assert_eq!(requests[1].turns, 3);
+        assert_eq!(requests[1].own, INDEPENDENT);
+        assert!(requests[1].prompt.starts_with(&requests[0].prompt));
+        for expected in ["Step 2 of 2", "write it in one step", "Is this sound?"] {
+            assert!(
+                requests[1].last.contains(expected),
+                "{expected}: {}",
+                requests[1].last
+            );
+        }
+        // The second consultation: the earlier advice and the primary
+        // model's answer to it are part of the proposal side, not the first.
+        for withheld in ["recommendation: revise", "Checking the path before writing"] {
+            assert!(
+                !requests[2].prompt.contains(withheld),
+                "{}",
+                requests[2].prompt
+            );
+        }
         assert!(
-            requests[0]
-                .prompt
-                .contains("Why GoshCoder required this consultation")
+            requests[2].prompt.contains("Advisor's objection"),
+            "why it was required: {}",
+            requests[2].prompt
         );
-        assert!(requests[0].prompt.contains("file-changing call 1"));
-        // The second consultation carries the first one's advice.
-        assert!(requests[1].prompt.contains("Earlier advisory decisions"));
-        assert!(requests[1].prompt.contains("recommendation: revise"));
+        for expected in [
+            "recommendation: revise",
+            "The primary model's recorded answer: adopted — Checking the path before writing",
+            "check the path, then write it in one step",
+        ] {
+            assert!(
+                requests[3].last.contains(expected),
+                "{expected}: {}",
+                requests[3].last
+            );
+        }
         drop(requests);
 
         let history = harness.prepared.advisor.history();
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 3);
         assert_eq!(history[0].status(), Status::Revise);
         assert_eq!(history[0].cleared, ["planning"]);
         assert_eq!(history[0].billing, "existing subscription login (/login)");
-        assert_eq!(history[1].category, "final_verification");
+        assert_eq!(history[0].requests, 2);
+        assert_eq!(history[0].independent, INDEPENDENT);
+        assert_eq!(history[0].proposal, "write it in one step");
+        assert_eq!(history[1].status(), Status::Proceed);
+        assert_eq!(history[2].category, "final_verification");
+        let responses = harness.prepared.advisor.responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            (
+                responses[0].consultation,
+                responses[0].stance(),
+                responses[0].settled
+            ),
+            (1, Some(Stance::Adopt), false)
+        );
         let overview = harness.prepared.advisor.overview();
-        assert_eq!(overview.totals.consultations, 2);
-        assert_eq!(overview.totals.input_tokens, 2_400);
+        // Three consultations counted against the limits, six requests paid
+        // for.
+        assert_eq!(overview.totals.consultations, 3);
+        assert_eq!(overview.snapshot.task_requests, 3);
+        assert_eq!(overview.totals.input_tokens, 7_200);
         assert!(overview.snapshot.waiting.is_empty());
-        // The revise was followed by a later proceed, so nothing is
-        // outstanding at the end.
-        assert!(harness.notices().is_empty());
+        assert_eq!(overview.snapshot.objection, None);
+        // Nothing is outstanding at the end.
+        let notices = harness.notices();
+        assert!(notices.is_empty(), "{notices:?}");
     }
 
     #[test]
@@ -2458,31 +3626,63 @@ mod tests {
     }
 
     #[test]
-    fn the_same_question_twice_is_answered_once() {
-        let harness = harness("duplicate", &[("policy", json!("on-demand"))], |_| {});
+    fn a_repeated_question_is_answered_once_until_the_evidence_changes() {
+        let harness = harness(
+            "duplicate",
+            &[
+                ("policy", json!("on-demand")),
+                ("independentReview", json!("off")),
+            ],
+            |_| {},
+        );
         harness.script.primary([
             consult("planning", "start"),
+            // The same decision on the same evidence. Wording the reason
+            // differently does not make it a new question.
+            consult("planning", "asking once more, in other words"),
+            // A file changes: the same decision is reconsidered.
+            write("notes.txt"),
             consult("planning", "start"),
+            // Nothing changed again.
             consult("planning", "start"),
+            // A new error is new evidence.
+            call(
+                TOOL_NAME,
+                json!({
+                    "category": "planning",
+                    "reason": "start",
+                    "objective": "add the greeting file",
+                    "proposed_approach": "write it in one step",
+                    "questions": ["Is this sound?"],
+                    "errors": "the write failed: permission denied",
+                }),
+            ),
         ]);
         harness.prompt("plan");
         assert_eq!(
             harness.script.advisor_requests(),
-            1,
-            "one request for three asks"
+            3,
+            "three requests for five asks"
         );
         let results = harness.results();
-        assert_eq!(results.len(), 3);
-        assert!(
-            results[1].2.contains("no new request was made"),
-            "{}",
-            results[1].2
-        );
-        assert_eq!(harness.prepared.advisor.history().len(), 1);
+        assert_eq!(results.len(), 6);
+        let repeated = |index: usize| results[index].2.contains("no new request was made");
+        assert!(!repeated(0));
+        assert!(repeated(1), "{}", results[1].2);
+        assert!(!repeated(3), "the files changed: {}", results[3].2);
+        assert!(repeated(4), "{}", results[4].2);
+        assert!(!repeated(5), "a new error: {}", results[5].2);
+        assert_eq!(harness.prepared.advisor.history().len(), 3);
         assert_eq!(
             harness.prepared.advisor.overview().snapshot.task_requests,
-            1
+            3
         );
+
+        // Something the user says can change what is required, so it too
+        // permits reconsideration.
+        harness.script.primary([consult("planning", "start")]);
+        harness.prompt("it must also work offline");
+        assert_eq!(harness.script.advisor_requests(), 4);
     }
 
     #[test]
@@ -2495,18 +3695,21 @@ mod tests {
         harness.script.primary(
             ["one", "two", "three", "four"]
                 .into_iter()
-                .map(|reason| consult("planning", reason)),
+                .map(|approach| consult_with("planning", "which way", approach)),
         );
         harness.prompt("keep asking");
-        assert_eq!(harness.script.advisor_requests(), 2);
+        // Two consultations, each an independent assessment and then the
+        // proposal: the limit counts consultations.
+        assert_eq!(harness.script.advisor_requests(), 4);
         let results = harness.results();
         assert!(results[2].1 && results[3].1);
         assert!(
-            results[2].2.contains("limit of 2 advisor requests"),
+            results[2].2.contains("limit of 2 advisor consultations"),
             "{}",
             results[2].2
         );
-        // The user's own question is still answered.
+        // The user's own question is still answered, in one request: there
+        // is no proposal of the primary model's to keep from the advisor.
         let consulted = harness
             .prepared
             .advisor
@@ -2516,7 +3719,8 @@ mod tests {
             )
             .expect("the user is not limited");
         assert_eq!(consulted.record.origin, Origin::User);
-        assert_eq!(harness.script.advisor_requests(), 3);
+        assert_eq!(consulted.record.requests, 1);
+        assert_eq!(harness.script.advisor_requests(), 5);
         // Its advice reaches the primary model through the system prompt.
         let prompt = harness.system_prompt();
         assert!(prompt.contains("## Advisory record"), "{prompt}");
@@ -2685,21 +3889,32 @@ mod tests {
             config.sessions_dir = Some(config.workdir.join("sessions"));
             config.session_name = Some("advised".to_owned());
         };
+        const JUSTIFICATION: &str =
+            "The user asked for a single module, which rules out the split the advisor recommends";
         {
             let harness = harness_in(directory.clone(), &settings, with_log);
-            harness
-                .script
-                .primary([consult("architecture", "which layout")]);
-            harness
-                .script
-                .advisor([Reply::Advice(test_support::REVISE)]);
+            *lock(&harness.script.log_dir) = Some(directory.join("sessions"));
+            harness.script.primary([
+                consult("architecture", "which layout"),
+                respond("reject", JUSTIFICATION),
+                consult_with("architecture", "which layout", "split it into two modules"),
+            ]);
+            harness.script.advisor([
+                Reply::Advice(INDEPENDENT),
+                Reply::Advice(test_support::REVISE),
+                Reply::Advice(INDEPENDENT),
+                Reply::Advice(test_support::REVISE),
+            ]);
             harness.prompt("Lay out the module");
             assert!(
                 !harness.system_prompt().contains("## Advisory record"),
                 "while the advice is in the conversation, the prompt stays stable"
             );
+            // Each independent assessment was in the session log before the
+            // proposal it was kept from was sent.
+            assert_eq!(*lock(&harness.script.first_step_on_disk), [true, true]);
 
-            // A compaction drops the consultation from the conversation.
+            // A compaction drops the consultations from the conversation.
             let agent = harness.prepared.runtime.agent();
             agent
                 .compact(
@@ -2716,14 +3931,17 @@ mod tests {
                 .expect("compact");
             let prompt = harness.system_prompt();
             assert!(prompt.contains("## Advisory record"), "{prompt}");
-            assert!(
-                prompt.contains("#1 architecture — recommendation: revise"),
-                "{prompt}"
-            );
-            assert!(
-                prompt.contains("The plan skips input validation"),
-                "{prompt}"
-            );
+            for expected in [
+                "#1 architecture — recommendation: revise",
+                "The plan skips input validation",
+                // What was done with the advice is carried with it.
+                "Your recorded answer: rejected — The user asked for a single module",
+                // And so is the recommendation nobody has answered yet.
+                "## Open recommendation",
+                "Consultation #2 ended in `revise` and has not been answered",
+            ] {
+                assert!(prompt.contains(expected), "{expected}:\n{prompt}");
+            }
             // Kept alive for the directory: do not delete it on drop.
             let mut harness = harness;
             harness.directory = temp_dir("resume-placeholder");
@@ -2738,32 +3956,60 @@ mod tests {
         let history = harness.prepared.advisor.history();
         assert_eq!(
             history.len(),
-            1,
-            "the consultation was restored from the log"
+            2,
+            "the consultations were restored from the log"
         );
         assert_eq!(history[0].status(), Status::Revise);
-        assert_eq!(harness.prepared.advisor.overview().totals.consultations, 1);
-        let prompt = harness.system_prompt();
-        assert!(
-            prompt.contains("#1 architecture — recommendation: revise"),
-            "{prompt}"
+        assert_eq!(history[0].independent, INDEPENDENT);
+        assert_eq!(history[0].requests, 2);
+        let responses = harness.prepared.advisor.responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].stance(), Some(Stance::Reject));
+        assert_eq!(responses[0].explanation, JUSTIFICATION);
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.totals.consultations, 2);
+        // The second `revise` was never answered, and still is not.
+        assert_eq!(
+            overview
+                .snapshot
+                .objection
+                .map(|open| (open.consultation, open.status)),
+            Some((2, Status::Revise))
         );
-        // The next consultation is numbered after it and is told about it.
+        let prompt = harness.system_prompt();
+        for expected in [
+            "#1 architecture — recommendation: revise",
+            "Your recorded answer: rejected",
+            "## Open recommendation",
+        ] {
+            assert!(prompt.contains(expected), "{expected}:\n{prompt}");
+        }
+        // The next consultation is numbered after them, and the advisor is
+        // told about them once it has made its own assessment.
         harness.script.primary([consult("planning", "next step")]);
         harness.prompt("continue");
-        assert_eq!(harness.prepared.advisor.history()[1].id, 2);
+        assert_eq!(harness.prepared.advisor.history()[2].id, 3);
         let requests = lock(&harness.script.advisor_requests);
-        assert!(
-            requests[0]
-                .prompt
-                .contains("#1 architecture — recommendation: revise")
-        );
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].prompt.contains("recommendation: revise"));
+        for expected in [
+            "#1 architecture — recommendation: revise",
+            "The primary model's recorded answer: rejected — The user asked for a single module",
+        ] {
+            assert!(
+                requests[1].last.contains(expected),
+                "{expected}:\n{}",
+                requests[1].last
+            );
+        }
         drop(requests);
 
         // `/advisor reset` forgets it, here and on the next reopening.
         harness.prepared.advisor.reset();
         assert!(harness.prepared.advisor.history().is_empty());
+        assert!(harness.prepared.advisor.responses().is_empty());
         assert!(!harness.system_prompt().contains("## Advisory record"));
+        assert!(!harness.system_prompt().contains("## Open recommendation"));
     }
 
     #[test]
@@ -2776,15 +4022,14 @@ mod tests {
             harness.tools().contains(&TOOL_NAME.to_owned()),
             "the advisor stays available while planning"
         );
-        harness.script.primary([
-            call(
-                "write",
-                json!({ "path": "PLAN.md", "content": "# Plan\n\n- [ ] Rewrite the importer\n" }),
-            ),
+        let plan = |content: &str| call("write", json!({ "path": "PLAN.md", "content": content }));
+        let submit = || {
             call(
                 crate::plannotator::SUBMIT_TOOL_NAME,
                 json!({ "filePath": "PLAN.md" }),
-            ),
+            )
+        };
+        let review = || {
             call(
                 TOOL_NAME,
                 json!({
@@ -2793,16 +4038,30 @@ mod tests {
                     "objective": "rewrite the importer",
                     "files": ["PLAN.md"],
                 }),
-            ),
-            test_support::reply("The advisor wants changes; I will revise the plan."),
+            )
+        };
+        harness.script.primary([
+            plan("# Plan\n\n- [ ] Rewrite the importer\n"),
+            submit(),
+            review(),
+            // The advisor wants changes: the plan still may not be shown.
+            submit(),
+            // Correcting the plan is always allowed, and the corrected plan
+            // is a new thing to review, not a repeat of the question.
+            plan("# Plan\n\n- [ ] Validate the input\n- [ ] Rewrite the importer in two stages\n"),
+            review(),
+            test_support::reply("The advisor has approved the corrected plan."),
         ]);
-        harness
-            .script
-            .advisor([Reply::Advice(test_support::REVISE)]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::REVISE),
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
         harness.prompt("Plan the importer rewrite");
 
         let results = harness.results();
-        assert_eq!(results.len(), 3, "{results:#?}");
+        assert_eq!(results.len(), 6, "{results:#?}");
         assert!(
             !results[0].1,
             "writing the plan is not gated: {}",
@@ -2816,13 +4075,495 @@ mod tests {
             "{}",
             results[2].2
         );
-        let requests = lock(&harness.script.advisor_requests);
         assert!(
-            requests[0].prompt.contains("## Plan under review"),
+            results[2].2.contains("planning checkpoint"),
+            "{}",
+            results[2].2
+        );
+        assert!(results[3].1, "a plan the advisor rejected is not shown");
+        assert!(
+            results[3].2.contains("Consultation #1 ended in `revise`"),
+            "{}",
+            results[3].2
+        );
+        assert!(!results[4].1, "the plan can be corrected: {}", results[4].2);
+        assert!(
+            results[5].2.contains("recommendation: proceed"),
+            "{}",
+            results[5].2
+        );
+        assert!(!results[5].2.contains("no new request was made"));
+
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 4);
+        // The plan is the primary model's proposal: the advisor assesses
+        // the task without it first.
+        for withheld in ["## Plan under review", "- [ ] Rewrite the importer"] {
+            assert!(
+                !requests[0].prompt.contains(withheld),
+                "{withheld} leaked into the first step:\n{}",
+                requests[0].prompt
+            );
+        }
+        assert!(requests[0].prompt.contains("Plan the importer rewrite"));
+        assert!(
+            requests[1].last.contains("## Plan under review"),
+            "{}",
+            requests[1].last
+        );
+        assert!(requests[1].last.contains("- [ ] Rewrite the importer"));
+        assert!(!requests[2].prompt.contains("in two stages"));
+        assert!(
+            requests[3]
+                .last
+                .contains("- [ ] Rewrite the importer in two stages")
+        );
+        drop(requests);
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.snapshot.objection, None);
+        assert!(
+            overview.snapshot.waiting.is_empty(),
+            "{:?}",
+            overview.snapshot.waiting
+        );
+        assert!(harness.notices().is_empty());
+    }
+
+    #[test]
+    fn setting_advice_aside_takes_a_justification_the_user_is_shown() {
+        let harness = answers_only("reject", &[]);
+        const JUSTIFICATION: &str = "The user asked for exactly one file with no validation layer, so the extra step is out of scope";
+        harness.script.primary([
+            consult("architecture", "one step or two"),
+            write("greeting.txt"),
+            // Disagreeing is allowed. Saying nothing about why is not.
+            respond("reject", "not needed"),
+            write("greeting.txt"),
+            respond("reject", JUSTIFICATION),
+            write("greeting.txt"),
+            // The next consultation tells the advisor what became of its
+            // advice, so it can say so if the reason does not hold.
+            consult_with("code_review", "done", "wrote the file as planned"),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::REVISE),
+        ]);
+        harness.prompt("Create greeting.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 7, "{results:#?}");
+        assert!(
+            results[0].2.contains("`revise` has to be answered"),
+            "{}",
+            results[0].2
+        );
+        assert!(results[1].1, "held: {}", results[1].2);
+        assert!(
+            results[1].2.contains(RESPONSE_TOOL_NAME),
+            "{}",
+            results[1].2
+        );
+        assert!(results[2].1);
+        assert!(
+            results[2].2.contains("needs a justification"),
+            "{}",
+            results[2].2
+        );
+        assert!(results[3].1, "still held: {}", results[3].2);
+        assert!(!results[4].1);
+        assert!(
+            results[4].2.contains("Recorded: you rejected"),
+            "{}",
+            results[4].2
+        );
+        assert_eq!((results[5].0.as_str(), results[5].1), ("write", false));
+        assert!(harness.exists("greeting.txt"));
+
+        // No model was called to record any of it.
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 3, "two steps, then one review");
+        assert!(
+            requests[2].prompt.contains(&format!(
+                "The primary model's recorded answer: rejected — {JUSTIFICATION}"
+            )),
+            "{}",
+            requests[2].prompt
+        );
+        drop(requests);
+        let notices = harness.notices();
+        assert!(
+            notices.iter().any(|notice| notice
+                .contains("the primary model rejected the advisor's recommendation in #1")
+                && notice.contains(JUSTIFICATION)),
+            "{notices:?}"
+        );
+        let responses = harness.prepared.advisor.responses();
+        assert_eq!(responses.len(), 1, "the refused answer was not recorded");
+        assert!(responses[0].settled);
+    }
+
+    #[test]
+    fn a_revision_exchange_ends_with_both_positions_put_to_the_user() {
+        let harness = answers_only(
+            "standoff",
+            &[
+                ("maxRevisionRounds", json!(2)),
+                ("independentReview", json!("off")),
+            ],
+        );
+        const JUSTIFICATION: &str =
+            "The user asked for a single module, which rules out the split the advisor recommends";
+        harness.script.primary([
+            consult_with("architecture", "layout", "keep everything in one module"),
+            respond("reject", JUSTIFICATION),
+            consult_with(
+                "architecture",
+                "layout",
+                "one module with two private submodules",
+            ),
+            // Not reached: the second `revise` ends the run.
+            write("greeting.txt"),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(test_support::REVISE),
+            Reply::Advice(test_support::REVISE),
+        ]);
+        harness.prompt("Lay out the module");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 3, "the run stopped: {results:#?}");
+        assert!(
+            results[2].2.contains("2 times in a row"),
+            "{}",
+            results[2].2
+        );
+        assert!(
+            results[2].2.contains("the decision is theirs"),
+            "{}",
+            results[2].2
+        );
+        assert!(!harness.exists("greeting.txt"));
+        assert_eq!(harness.script.advisor_requests(), 2);
+
+        // Both positions, from the record, with nobody's chosen.
+        let overview = harness.prepared.advisor.overview();
+        let brief = overview
+            .standoff
+            .expect("the brief is kept for the interface");
+        for expected in [
+            "have not agreed after 2 rounds of revision",
+            "Neither position has been chosen for you",
+            "What is being decided\n  add the greeting file",
+            "Primary model proposed: keep everything in one module",
+            &format!("Primary model's recorded answer: rejected — {JUSTIFICATION}"),
+            "Primary model proposed: one module with two private submodules",
+            "Advisor answered `revise`: The plan skips input validation.",
+            "Where each stands\n  Primary model: one module with two private submodules\n  Advisor: Validate first.",
+            "Risks the advisor considers unresolved\n  - Unvalidated paths.\n  - No rollback.",
+            "Verification the advisor asks for\n  Add a test for traversal.",
+            "No test, build or check command was recorded in this task.",
+            "/advisor override",
+            "/advisor retry: allow up to 2 more rounds",
+        ] {
+            assert!(brief.contains(expected), "{expected}:\n{brief}");
+        }
+        let notices = harness.notices();
+        assert!(notices.iter().any(|notice| notice == &brief), "{notices:?}");
+        assert!(harness.prepared.advisor.paused().is_some());
+        assert!(overview.snapshot.standoff);
+        assert_eq!(overview.snapshot.rounds, 2);
+
+        // Nothing more is spent on the argument, and nothing gated runs.
+        let again = harness
+            .execute(
+                TOOL_NAME,
+                json!({
+                    "category": "architecture",
+                    "reason": "one more try",
+                    "objective": "add the greeting file",
+                    "proposed_approach": "a third layout",
+                }),
+            )
+            .expect("a result that stops the run");
+        assert!(again.terminate);
+        assert!(
+            text_of(&again).contains("No request was sent"),
+            "{}",
+            text_of(&again)
+        );
+        let held = harness
+            .execute(
+                "write",
+                json!({ "path": "greeting.txt", "content": "hello\n" }),
+            )
+            .expect("a result that stops the run");
+        assert!(held.terminate);
+        assert!(!harness.exists("greeting.txt"));
+        assert_eq!(harness.script.advisor_requests(), 2, "no further request");
+        assert_eq!(
+            harness.prepared.advisor.overview().totals.failures,
+            0,
+            "a standoff is a decision for the user, not a failure of the advisor"
+        );
+
+        // The user decides. Their reply settles it, whatever it says.
+        harness.script.primary([write("greeting.txt")]);
+        harness.prompt("Keep the single module; I accept the risk.");
+        assert!(harness.exists("greeting.txt"));
+        let overview = harness.prepared.advisor.overview();
+        assert!(!overview.snapshot.standoff);
+        assert_eq!(overview.snapshot.objection, None);
+        assert!(overview.standoff.is_none());
+        assert_eq!(
+            overview.snapshot.overrides, 0,
+            "a decision, not an override"
+        );
+    }
+
+    #[test]
+    fn a_standoff_can_be_given_more_rounds_or_overridden() {
+        let stuck = || {
+            let harness = answers_only(
+                "standoff-options",
+                &[
+                    ("maxRevisionRounds", json!(1)),
+                    ("independentReview", json!("off")),
+                ],
+            );
+            harness
+                .script
+                .primary([consult_with("architecture", "layout", "one module")]);
+            harness
+                .script
+                .advisor([Reply::Advice(test_support::REVISE)]);
+            harness.prompt("Lay out the module");
+            assert!(harness.prepared.advisor.paused().is_some());
+            harness
+        };
+        let third_layout = json!({
+            "category": "architecture",
+            "reason": "another layout",
+            "objective": "add the greeting file",
+            "proposed_approach": "two modules",
+        });
+
+        // `/advisor retry` allows another round, and only that.
+        let harness = stuck();
+        harness.prepared.advisor.retry_after_pause();
+        assert!(harness.prepared.advisor.paused().is_none());
+        let answer = harness
+            .execute(TOOL_NAME, third_layout.clone())
+            .expect("advice");
+        assert!(text_of(&answer).contains("recommendation: proceed"));
+        assert_eq!(harness.script.advisor_requests(), 2);
+
+        // `/advisor override` continues without the advisor's agreement,
+        // and is recorded as that.
+        let harness = stuck();
+        let waived = harness.prepared.advisor.grant_override();
+        assert!(waived.contains(&Gate::Objection), "{waived:?}");
+        assert!(harness.prepared.advisor.paused().is_none());
+        harness
+            .execute(
+                "write",
+                json!({ "path": "greeting.txt", "content": "hello\n" }),
+            )
+            .expect("allowed");
+        assert!(harness.exists("greeting.txt"));
+        assert_eq!(harness.prepared.advisor.overview().snapshot.overrides, 1);
+    }
+
+    #[test]
+    fn a_final_review_is_refused_on_results_from_before_the_last_change() {
+        let harness = harness(
+            "stale",
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(true)),
+                ("thresholds.substantialEdits", json!(1)),
+            ],
+            |_| {},
+        );
+        fs::write(harness.directory.join("check.sh"), "exit 0\n").expect("script");
+        let finished = || consult("final_verification", "finished, tests pass");
+        harness.script.primary([
+            write("a.txt"),
+            bash("sh check.sh"),
+            // A change after the check: its result no longer describes the
+            // code, whatever the primary model says about it.
+            write("a.txt"),
+            finished(),
+            bash("sh check.sh"),
+            finished(),
+            // The review passed. One more edit, and it no longer covers the
+            // work: finishing now is not finishing reviewed.
+            write("a.txt"),
+            test_support::reply("All done."),
+            // Asked for the review again, the model first tries to get it on
+            // the old test run.
+            finished(),
+            bash("sh check.sh"),
+            finished(),
+            test_support::reply("Reviewed and done."),
+        ]);
+        harness.prompt("Create a.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 10, "{results:#?}");
+        for refused in [3, 7] {
+            assert!(results[refused].1, "refused: {}", results[refused].2);
+            for expected in [
+                "no request was sent",
+                "the last check, `sh check.sh`, ran before the latest change",
+                "Run it again",
+            ] {
+                assert!(
+                    results[refused].2.contains(expected),
+                    "{expected}: {}",
+                    results[refused].2
+                );
+            }
+        }
+        for reviewed in [5, 9] {
+            assert!(!results[reviewed].1);
+            assert!(
+                results[reviewed].2.contains("recommendation: proceed"),
+                "{}",
+                results[reviewed].2
+            );
+            // A review of changed files is a new review, not the old answer.
+            assert!(!results[reviewed].2.contains("no new request was made"));
+        }
+        // The application asked for the second review, and said why.
+        let nudge = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                llm::Message::User(user) => user
+                    .content
+                    .text()
+                    .filter(|text| text.starts_with(GATE_PREFIX))
+                    .map(str::to_owned),
+                _ => None,
+            })
+            .expect("a follow-up asking for the review");
+        for expected in [
+            "files changed after final review #1, so it no longer covers the work",
+            "the last check, `sh check.sh`, ran before the latest change",
+        ] {
+            assert!(nudge.contains(expected), "{expected}: {nudge}");
+        }
+
+        // The refusals cost nothing: two consultations, each in two steps.
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 4);
+        // The advisor is given the application's record of the check, not
+        // the primary model's word for it.
+        assert!(
+            requests[0].prompt.contains("Checks (recorded by GoshCoder"),
             "{}",
             requests[0].prompt
         );
-        assert!(requests[0].prompt.contains("Rewrite the importer"));
+        assert!(
+            requests[0].prompt.contains("`sh check.sh`"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(!requests[0].prompt.contains("finished, tests pass"));
+        drop(requests);
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.snapshot.task_requests, 2);
+        assert_eq!(overview.totals.failures, 0);
+        let review = overview.snapshot.review.expect("reviewed");
+        assert_eq!(review.consultation, 2);
+        assert!(review.passed && review.current);
+        assert!(!overview.snapshot.checks_stale);
+        assert!(harness.notices().is_empty());
+    }
+
+    #[test]
+    fn a_change_nobody_recorded_is_seen_through_git() {
+        let harness = harness(
+            "external",
+            &[
+                ("policy", json!("on-demand")),
+                ("independentReview", json!("off")),
+            ],
+            |_| {},
+        );
+        let git = |arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&harness.directory)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        fs::write(harness.directory.join("lib.rs"), "fn a() {}\n").expect("file");
+        if !(git(&["init", "-q"])
+            && git(&["add", "."])
+            && git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ]))
+        {
+            // No usable git here: the session falls back to the changes it
+            // recorded itself, which other tests cover.
+            return;
+        }
+        harness
+            .script
+            .primary([consult("planning", "start"), consult("planning", "start")]);
+        harness.prompt("plan");
+        assert_eq!(harness.script.advisor_requests(), 1);
+
+        // The user edits a file in their editor. No tool call records it.
+        fs::write(harness.directory.join("lib.rs"), "fn a() {}\nfn b() {}\n").expect("file");
+        let before = harness.script.advisor_requests();
+        // Asked from outside a run, so that nothing but the files differs:
+        // no new prompt, no new error, no recorded change.
+        let answer = harness
+            .execute(
+                TOOL_NAME,
+                json!({
+                    "category": "planning",
+                    "reason": "start",
+                    "objective": "add the greeting file",
+                    "proposed_approach": "write it in one step",
+                    "questions": ["Is this sound?"],
+                }),
+            )
+            .expect("advice");
+        assert!(!text_of(&answer).contains("no new request was made"));
+        assert_eq!(harness.script.advisor_requests(), before + 1);
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 2);
+        assert_ne!(history[0].workspace, history[1].workspace);
+        assert!(
+            history[1].workspace.contains("workspace state"),
+            "{}",
+            history[1].workspace
+        );
+        // The diff the advisor is shown is the real one.
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[1].prompt.contains("+fn b() {}"),
+            "{}",
+            requests[1].prompt
+        );
     }
 
     #[test]

@@ -24,6 +24,16 @@
 //!   `packages/`.
 //! * **Whether a change is architecturally significant is not detected at
 //!   all.** That trigger only changes what the primary model is told.
+//! * **Freshness is conservative, not precise.** Any recorded change to the
+//!   workspace's files makes every earlier check and review stale: nothing
+//!   here knows which test covers which file, and guessing would let a stale
+//!   result stand. A change made by a command this module does not recognize
+//!   as changing files is only seen when the session compares the tree's
+//!   state (see [`Tracker::workspace_changed`]).
+//! * **A justification is checked for existence, not for merit.** When the
+//!   primary model sets a recommendation aside, [`Tracker::respond`] refuses
+//!   an empty reason. Whether the reason is right is for the user, who is
+//!   shown it, and for the advisor, which is shown it next time.
 //!
 //! The tracker never sends anything and holds no credentials. The session
 //! wiring in [`crate::advisor_runtime`] calls it around tool executions and
@@ -33,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::advisor::{Category, GATE_PREFIX, Rules, Status, TOOL_NAME};
+use crate::advisor::{Category, GATE_PREFIX, RESPONSE_TOOL_NAME, Rules, Stance, Status, TOOL_NAME};
 
 /// Blocked calls in a row, with no consultation between them, before the run
 /// is paused for the user. A model that keeps retrying a gated call is not
@@ -63,6 +73,10 @@ pub enum Gate {
     FinalReview,
     /// The user asked, in their prompt, for the advisor to be consulted.
     UserRequest,
+    /// The advisor answered `revise` or `escalate` and that has not been
+    /// answered. Unlike the others, it is not settled by another
+    /// consultation alone: see [`Tracker::respond`].
+    Objection,
 }
 
 impl Gate {
@@ -78,6 +92,7 @@ impl Gate {
             Self::RalphCheckpoint => "ralph_checkpoint",
             Self::FinalReview => "final_review",
             Self::UserRequest => "user_request",
+            Self::Objection => "objection",
         }
     }
 
@@ -93,6 +108,7 @@ impl Gate {
             Self::RalphCheckpoint => "Ralph checkpoint",
             Self::FinalReview => "Final review",
             Self::UserRequest => "Requested by the user",
+            Self::Objection => "Advisor's objection",
         }
     }
 
@@ -101,7 +117,9 @@ impl Gate {
         match self {
             Self::HighRisk => Category::RiskAssessment,
             Self::Debugging | Self::Regression | Self::RalphCheckpoint => Category::Debugging,
-            Self::Planning | Self::PlanReview | Self::UserRequest => Category::Planning,
+            Self::Planning | Self::PlanReview | Self::UserRequest | Self::Objection => {
+                Category::Planning
+            }
             Self::MultiSubsystem => Category::Architecture,
             Self::StageCheckpoint => Category::CodeReview,
             Self::FinalReview => Category::FinalVerification,
@@ -131,11 +149,14 @@ pub enum Decision {
     },
 }
 
-/// How many advisor requests the primary model may cause.
+/// How many consultations the primary model may cause. A two-step
+/// independent review is one consultation, and two requests to the provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub per_task: u32,
     pub per_session: u32,
+    /// `revise` verdicts in a row before the exchange stops for the user.
+    pub revision_rounds: u32,
 }
 
 impl Default for Limits {
@@ -143,6 +164,7 @@ impl Default for Limits {
         Self {
             per_task: 8,
             per_session: 40,
+            revision_rounds: 3,
         }
     }
 }
@@ -152,17 +174,24 @@ impl Default for Limits {
 pub enum LimitHit {
     PerTask(u32),
     PerSession(u32),
+    /// The two models went this many revision rounds without agreeing.
+    Revisions(u32),
 }
 
 impl LimitHit {
     pub fn message(self) -> String {
         match self {
             Self::PerTask(limit) => {
-                format!("the limit of {limit} advisor requests for one task has been reached")
+                format!("the limit of {limit} advisor consultations for one task has been reached")
             }
             Self::PerSession(limit) => {
-                format!("the limit of {limit} advisor requests for this session has been reached")
+                format!(
+                    "the limit of {limit} advisor consultations for this session has been reached"
+                )
             }
+            Self::Revisions(rounds) => format!(
+                "the advisor and the primary model went {rounds} revision rounds without agreeing, and the decision is with the user"
+            ),
         }
     }
 }
@@ -213,6 +242,91 @@ pub struct Snapshot {
     pub final_review_due: bool,
     pub last_status: Option<Status>,
     pub overrides: u32,
+    /// A `revise` or `escalate` the primary model has not answered.
+    pub objection: Option<Objection>,
+    /// `revise` verdicts in a row.
+    pub rounds: u32,
+    /// The revision limit was reached and the decision is with the user.
+    pub standoff: bool,
+    /// The last review, and whether the workspace is still as it reviewed.
+    pub review: Option<Review>,
+    /// Whether every check GoshCoder watched ran before the latest change.
+    pub checks_stale: bool,
+}
+
+/// The advisor's answer to one consultation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Verdict {
+    /// The consultation's number in the session's advisory history.
+    pub consultation: u64,
+    pub category: Category,
+    pub status: Status,
+    pub summary: String,
+    /// The user asked (`/advisor consult`), not the primary model.
+    pub by_user: bool,
+}
+
+/// A recommendation of `revise` or `escalate` that has not been answered.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Objection {
+    pub consultation: u64,
+    pub status: Status,
+    pub summary: String,
+    /// Given at the planning checkpoint: adopting it means putting the
+    /// corrected plan to the advisor again.
+    pub checkpoint: bool,
+    /// The primary model recorded that it adopts the recommendation; the
+    /// corrected plan has not been reviewed yet.
+    pub adopted: bool,
+    nudged: bool,
+}
+
+impl Objection {
+    pub fn new(consultation: u64, status: Status, summary: &str, checkpoint: bool) -> Self {
+        Self {
+            consultation,
+            status,
+            summary: summary.to_owned(),
+            checkpoint,
+            adopted: false,
+            nudged: false,
+        }
+    }
+}
+
+/// What recording a response to an objection settled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Answered {
+    pub consultation: u64,
+    pub status: Status,
+    /// False when the corrected plan still has to go back to the advisor.
+    pub settled: bool,
+}
+
+/// The last review of the task's work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Review {
+    pub consultation: u64,
+    /// The review did not ask for changes.
+    pub passed: bool,
+    /// No file has changed since.
+    pub current: bool,
+}
+
+/// How a command GoshCoder watched last ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Check {
+    passed: bool,
+    /// Failures in a row, when it is failing.
+    streak: u32,
+    /// The workspace epoch it last ran at.
+    epoch: u64,
+    /// The order it last ran in, so the report reads newest first.
+    order: u32,
+    /// Whether it only looks (a test, a build, a lint) as opposed to also
+    /// rewriting files (a formatter, a fixer). Only the first kind says
+    /// anything about whether the work is verified.
+    verifies: bool,
 }
 
 /// What a consultation settled.
@@ -221,7 +335,19 @@ pub struct Resolution {
     pub cleared: Vec<Gate>,
     /// Gates still waiting, with why the consultation did not clear them.
     pub remaining: Vec<(Gate, String)>,
+    /// The objection this verdict raised, if it was not `proceed`.
+    pub objection: Option<Objection>,
+    /// Set when this verdict was the one that reached the revision limit:
+    /// how many rounds it took.
+    pub standoff: Option<u32>,
 }
+
+/// The fewest words that count as saying what is being changed.
+const MIN_ADOPTION_WORDS: usize = 4;
+/// The fewest words that count as a justification for setting advice aside.
+/// Whether the reason is a good one is for the user and the advisor to
+/// judge; a program can only refuse an empty one.
+const MIN_JUSTIFICATION_WORDS: usize = 10;
 
 // ---------------------------------------------------------------------------
 // Shell command analysis
@@ -1528,7 +1654,23 @@ struct Task {
     user_nudged: bool,
     last_status: Option<Status>,
     status_reported: bool,
-    fingerprints: BTreeMap<String, u64>,
+    /// Decisions already put to the advisor: the evidence state each was
+    /// asked on, and the consultation that answered it.
+    asked: BTreeMap<String, (String, u64)>,
+    /// Bumped by every recorded change to the workspace's files. A check or
+    /// a review is current while the epoch is the one it was made at.
+    epoch: u64,
+    /// Successful edits to the plan file while planning.
+    plan_edits: u64,
+    checks: BTreeMap<String, Check>,
+    check_runs: u32,
+    /// Things the user said in this task: a later one can change what is
+    /// required.
+    requirements: u32,
+    objection: Option<Objection>,
+    rounds: u32,
+    standoff: bool,
+    reviewed_by: Option<u64>,
 }
 
 /// Follows one session's tasks and decides when a consultation is due.
@@ -1575,6 +1717,15 @@ impl Tracker {
         self.limits = limits;
         self.paused = None;
         self.task.blocks_in_a_row = 0;
+        if self.task.standoff {
+            // Raising the limit reopens the exchange; anything else leaves
+            // the decision with the user.
+            if self.task.rounds < self.limits.revision_rounds {
+                self.task.standoff = false;
+            } else {
+                self.paused = Some(standoff_reason(self.task.rounds));
+            }
+        }
         let rules = self.rules.clone();
         self.task.waiting.retain(|gate, _| enabled(&rules, *gate));
         if !self.rules.triggers.high_risk {
@@ -1613,9 +1764,32 @@ impl Tracker {
         }
         self.task.continues = false;
         self.running = true;
+        self.user_spoke();
         if asks_for_advisor(prompt) {
             self.task.user_requested = true;
             self.task.user_nudged = false;
+        }
+    }
+
+    /// The user said something in this task. That can change what is
+    /// required, and it is how a disagreement between the two models, or a
+    /// question the advisor escalated, gets settled: by the user.
+    fn user_spoke(&mut self) {
+        self.task.requirements += 1;
+        self.task.rounds = 0;
+        if self.task.standoff {
+            self.task.standoff = false;
+            self.task.objection = None;
+            self.paused = None;
+            self.task.blocks_in_a_row = 0;
+        }
+        if self
+            .task
+            .objection
+            .as_ref()
+            .is_some_and(|objection| objection.status == Status::Escalate)
+        {
+            self.task.objection = None;
         }
     }
 
@@ -1628,6 +1802,7 @@ impl Tracker {
 
     /// The user said something while a run was under way.
     pub fn user_message(&mut self, text: &str) {
+        self.user_spoke();
         if asks_for_advisor(text) {
             self.task.user_requested = true;
             self.task.user_nudged = false;
@@ -1652,12 +1827,36 @@ impl Tracker {
                 ));
             }
         }
-        if self.final_review_due() && !self.task.final_nudged {
+        if self.rules.triggers.response
+            && let Some(objection) = self.task.objection.as_mut()
+            && objection.status == Status::Revise
+            && !objection.nudged
+        {
+            objection.nudged = true;
+            return Some(format!(
+                "{GATE_PREFIX}: consultation #{} ended in `revise` and it has not been answered: {} Before you finish, either consult the advisor again with the corrected approach, or record what you are doing about it with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification.",
+                objection.consultation,
+                clip(&objection.summary, 300)
+            ));
+        }
+        // An objection that is still open comes first: reviewing work again
+        // before the last review was answered would spend a request on the
+        // same disagreement.
+        let unanswered = self.rules.triggers.response && self.task.objection.is_some();
+        if self.final_review_due() && !self.task.final_nudged && !unanswered {
             self.task.final_nudged = true;
-            let reason = format!(
-                "the task made {} file-changing calls and has had no final review",
-                self.task.changes
-            );
+            let reason = match self.task.reviewed_by {
+                Some(review) if self.task.reviewed => format!(
+                    "files changed after final review #{review}, so it no longer covers the work"
+                ),
+                Some(review) => format!(
+                    "final review #{review} asked for changes and the work has not been reviewed since"
+                ),
+                None => format!(
+                    "the task made {} file-changing calls and has had no final review",
+                    self.task.changes
+                ),
+            };
             if let Err(limit) = self.admissible() {
                 self.paused = Some(format!(
                     "A final review is required, but {}.",
@@ -1666,10 +1865,13 @@ impl Tracker {
                 self.task.waiting.insert(Gate::FinalReview, reason);
                 return None;
             }
-            self.task.waiting.insert(Gate::FinalReview, reason);
+            self.task.waiting.insert(Gate::FinalReview, reason.clone());
+            let stale = self
+                .stale_verification()
+                .map(|problem| format!(" First: {problem}"))
+                .unwrap_or_default();
             return Some(format!(
-                "{GATE_PREFIX}: this task changed files in {} calls, which the advisor policy counts as substantial, and it has not had a final review. Before you report it complete, call {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or explain why you did not.",
-                self.task.changes
+                "{GATE_PREFIX}: a final review is required before this task is reported complete: {reason}.{stale} Call {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or record why you did not.",
             ));
         }
         None
@@ -1694,17 +1896,27 @@ impl Tracker {
                 );
             }
             if !self.task.status_reported
-                && let Some(status @ (Status::Revise | Status::Escalate)) = self.task.last_status
+                && let Some(objection) = &self.task.objection
             {
                 self.task.status_reported = true;
-                notices.push(format!(
-                    "The advisor's last recommendation was `{}`. Check that it was dealt with: /advisor history shows the advice.",
-                    status.as_str()
-                ));
+                notices.push(match objection.status {
+                    Status::Escalate => format!(
+                        "The advisor recommends that you decide this (#{}): {} Your reply settles it.",
+                        objection.consultation,
+                        clip(&objection.summary, 300)
+                    ),
+                    _ => format!(
+                        "The advisor's recommendation in #{} was `{}`, and the primary model finished without answering it: {} /advisor history shows the advice.",
+                        objection.consultation,
+                        objection.status.as_str(),
+                        clip(&objection.summary, 300)
+                    ),
+                });
             }
         }
         self.task.continues = !clean
             || self.paused.is_some()
+            || self.task.objection.is_some()
             || self.task.waiting.keys().any(|gate| gate.blocks_tools());
         notices
     }
@@ -1790,6 +2002,25 @@ impl Tracker {
         if let Some(reason) = &self.paused {
             return Decision::Pause {
                 message: pause_message(reason),
+            };
+        }
+        if self.rules.triggers.response
+            && let Some(objection) = self.task.objection.clone()
+        {
+            self.task.blocks_in_a_row += 1;
+            if self.task.blocks_in_a_row > MAX_BLOCKS_IN_A_ROW {
+                let reason = format!(
+                    "The primary model attempted gated operations {} times in a row without answering the advisor's recommendation in #{}.",
+                    self.task.blocks_in_a_row, objection.consultation
+                );
+                self.paused = Some(reason.clone());
+                return Decision::Pause {
+                    message: pause_message(&reason),
+                };
+            }
+            return Decision::Block {
+                gates: vec![Gate::Objection],
+                message: objection_message(name, &objection),
             };
         }
 
@@ -2001,6 +2232,9 @@ impl Tracker {
             Call::Edit { .. } if self.planning => {
                 if !is_error {
                     self.task.plan_reviewed = false;
+                    // A rewritten plan is a different thing to review. It
+                    // is not a change to the code, so checks stay current.
+                    self.task.plan_edits += 1;
                 }
             }
             Call::Edit { .. } if is_error => {
@@ -2010,11 +2244,32 @@ impl Tracker {
                 self.task.since_review = self.task.since_review.saturating_sub(1);
                 self.task.ralph_changes = self.task.ralph_changes.saturating_sub(1);
             }
+            Call::Edit { .. } => self.task.epoch += 1,
             Call::Shell { shell, .. } => {
+                if shell.mutating {
+                    // Even a failed one may have changed files part-way.
+                    self.task.epoch += 1;
+                }
                 let Some(signature) = shell.signature else {
                     return;
                 };
                 let failed = is_error || (!shell.exit_reliable && output_reports_failure(output));
+                self.task.check_runs += 1;
+                let streak = if failed {
+                    self.task.failures.get(&signature).copied().unwrap_or(0) + 1
+                } else {
+                    0
+                };
+                self.task.checks.insert(
+                    signature.clone(),
+                    Check {
+                        passed: !failed,
+                        streak,
+                        epoch: self.task.epoch,
+                        order: self.task.check_runs,
+                        verifies: !shell.mutating,
+                    },
+                );
                 if failed {
                     *self.task.failures.entry(signature.clone()).or_default() += 1;
                     self.task.last_check_failed = true;
@@ -2050,14 +2305,121 @@ impl Tracker {
 
     fn final_review_due(&self) -> bool {
         let substantial = self.rules.thresholds.substantial_edits;
+        // A review covers the workspace as it was. One changed file later
+        // it no longer describes the work.
         self.rules.triggers.final_review
             && self.task.changes >= substantial
-            && (!self.task.reviewed || self.task.since_review >= substantial)
+            && (!self.task.reviewed || self.task.since_review > 0)
+    }
+
+    // -- Freshness ---------------------------------------------------------
+
+    /// The files changed in a way no tool call of this session accounts
+    /// for (the user edited one, a script wrote some): earlier checks and
+    /// reviews no longer describe the workspace.
+    pub fn workspace_changed(&mut self) {
+        self.task.epoch += 1;
+        self.task.since_review += 1;
+    }
+
+    /// The workspace epoch: a number that changes whenever the task's files
+    /// are known to have changed.
+    pub fn epoch(&self) -> u64 {
+        self.task.epoch
+    }
+
+    /// Why the task's verification is out of date, when it is: checks were
+    /// run, and every one of them ran before the latest change to the
+    /// files. A final review may not rest on that.
+    pub fn stale_verification(&self) -> Option<String> {
+        let latest = self
+            .task
+            .checks
+            .iter()
+            .filter(|(_, check)| check.verifies)
+            .max_by_key(|(_, check)| check.order)?;
+        let (command, check) = latest;
+        let behind = self.task.epoch.saturating_sub(check.epoch);
+        (behind > 0).then(|| {
+            format!(
+                "the last check, `{command}`, ran before the {} to the files, so its result ({}) says nothing about the code as it is. Run it again.",
+                if behind == 1 {
+                    "latest change".to_owned()
+                } else {
+                    format!("latest {behind} changes")
+                },
+                if check.passed { "pass" } else { "failure" }
+            )
+        })
+    }
+
+    /// The commands GoshCoder watched in this task, newest first: how each
+    /// last ended and whether the files have changed since. This is the
+    /// application's record, for the advisor to hold the primary model's
+    /// account against.
+    pub fn check_report(&self) -> Vec<String> {
+        let mut checks = self.task.checks.iter().collect::<Vec<_>>();
+        checks.sort_by_key(|(_, check)| std::cmp::Reverse(check.order));
+        let mut lines = checks
+            .into_iter()
+            .take(12)
+            .map(|(command, check)| {
+                let outcome = match (check.passed, check.streak) {
+                    (true, _) => "passed".to_owned(),
+                    (false, streak) if streak > 1 => {
+                        format!("FAILED ({streak} times in a row)")
+                    }
+                    (false, _) => "FAILED".to_owned(),
+                };
+                let behind = self.task.epoch.saturating_sub(check.epoch);
+                let freshness = if behind == 0 {
+                    "current: no file has changed since".to_owned()
+                } else {
+                    format!(
+                        "STALE: {behind} change{} to the files since, so this says nothing about the code as it is",
+                        if behind == 1 { "" } else { "s" }
+                    )
+                };
+                let kind = if check.verifies {
+                    ""
+                } else {
+                    " (rewrites files; not a verification)"
+                };
+                format!("`{command}`{kind}: {outcome} on its last run; {freshness}")
+            })
+            .collect::<Vec<_>>();
+        let verifying = self.task.checks.values().any(|check| check.verifies);
+        if !verifying && self.task.changes > 0 {
+            lines.push(format!(
+                "No test, build or check command was run in this task, which changed files in {} call{}.",
+                self.task.changes,
+                if self.task.changes == 1 { "" } else { "s" }
+            ));
+        } else if self.stale_verification().is_some() {
+            lines.push(
+                "Nothing has been run since the latest change: no result above describes the code as it is now."
+                    .to_owned(),
+            );
+        }
+        lines
+    }
+
+    /// The state of the evidence a decision would be judged on: it changes
+    /// when the files change, when a command produces a new result, and
+    /// when the user says something more.
+    pub fn evidence_stamp(&self) -> String {
+        format!(
+            "e{}:c{}:r{}:p{}",
+            self.task.epoch, self.task.check_runs, self.task.requirements, self.task.plan_edits
+        )
     }
 
     // -- Consultations -----------------------------------------------------
 
     fn admissible(&self) -> Result<(), LimitHit> {
+        if self.task.standoff {
+            return Err(LimitHit::Revisions(self.task.rounds));
+        }
         if self.task.requests >= self.limits.per_task {
             return Err(LimitHit::PerTask(self.limits.per_task));
         }
@@ -2079,33 +2441,66 @@ impl Tracker {
         Ok(())
     }
 
-    /// The consultation a request repeats, if the same question was already
-    /// answered in this task.
-    pub fn duplicate_of(&self, fingerprint: &str) -> Option<u64> {
-        self.task.fingerprints.get(fingerprint).copied()
+    /// The consultation that already answered this decision on this
+    /// evidence, if one did in this task.
+    ///
+    /// `decision` identifies what is being decided and `evidence` the state
+    /// it is being decided on. The same decision is reconsidered as soon as
+    /// the evidence differs: the files changed, a command produced a new
+    /// result, the user said something more, or the request itself reports
+    /// a new error or attempt.
+    pub fn duplicate_of(&self, decision: &str, evidence: &str) -> Option<u64> {
+        self.task
+            .asked
+            .get(decision)
+            .filter(|(asked_on, _)| asked_on == evidence)
+            .map(|(_, consultation)| *consultation)
     }
 
-    pub fn remember(&mut self, fingerprint: String, consultation: u64) {
-        self.task.fingerprints.insert(fingerprint, consultation);
+    pub fn remember(&mut self, decision: String, evidence: String, consultation: u64) {
+        self.task.asked.insert(decision, (evidence, consultation));
     }
 
     /// Whether a consultation is currently required, so that failing to get
     /// one must stop the run rather than be shrugged off.
     pub fn mandatory(&self) -> bool {
-        !self.task.waiting.is_empty()
+        !self.task.waiting.is_empty() || self.enforced_objection().is_some()
+    }
+
+    /// The open objection, when the policy holds work until it is answered.
+    fn enforced_objection(&self) -> Option<&Objection> {
+        self.task
+            .objection
+            .as_ref()
+            .filter(|_| self.rules.triggers.response)
     }
 
     /// The recorded reasons a consultation is required, for the advisor.
     pub fn required_by(&self) -> Vec<String> {
-        self.task
+        let mut reasons = self
+            .task
             .waiting
             .iter()
             .map(|(gate, reason)| format!("{}: {reason}", gate.title()))
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(objection) = self.enforced_objection() {
+            // Says that advice is unanswered, not what it was: this is shown
+            // to the advisor before it sees anyone's proposal.
+            reasons.push(format!(
+                "{}: an earlier consultation in this task ended in `{}` and that has not been settled, so file changes are held",
+                Gate::Objection.title(),
+                objection.status.as_str()
+            ));
+        }
+        reasons
     }
 
-    /// The advisor answered. Clears the gates a consultation satisfies.
-    pub fn consulted(&mut self, category: Category, status: Status) -> Resolution {
+    /// The advisor answered. Clears the gates a consultation satisfies,
+    /// and opens an objection when the answer was not `proceed`.
+    pub fn consulted(&mut self, verdict: &Verdict) -> Resolution {
+        let category = verdict.category;
+        let status = verdict.status;
+        let objects = matches!(status, Status::Revise | Status::Escalate);
         let was_waiting = self.task.waiting.keys().copied().collect::<Vec<_>>();
         self.task.consultations += 1;
         self.task.blocks_in_a_row = 0;
@@ -2125,8 +2520,12 @@ impl Tracker {
         }
         let review = matches!(category, Category::FinalVerification | Category::CodeReview);
         if review {
-            self.task.reviewed = true;
+            // A review that asked for changes has not passed: once they are
+            // made, the work is reviewed again.
+            self.task.reviewed = !objects;
             self.task.since_review = 0;
+            self.task.reviewed_by = Some(verdict.consultation);
+            self.task.final_nudged = false;
         }
         let approved = !self.rules.require_approval || status == Status::Proceed;
         if approved {
@@ -2151,6 +2550,10 @@ impl Tracker {
                     "a final review is a consultation of category `final_verification` or `code_review`"
                         .to_owned(),
                 ),
+                Gate::FinalReview if objects => Some(format!(
+                    "the review's recommendation was `{}`: once that is dealt with, the work is reviewed again",
+                    status.as_str()
+                )),
                 _ => None,
             };
             match reason {
@@ -2161,7 +2564,118 @@ impl Tracker {
                 }
             }
         }
+
+        // The user's own consultation is theirs to act on; the exchange
+        // that has to be answered, and that is bounded, is the primary
+        // model's.
+        if !verdict.by_user {
+            match status {
+                Status::Revise => self.task.rounds += 1,
+                Status::Proceed => {
+                    self.task.rounds = 0;
+                    self.task.standoff = false;
+                }
+                Status::Escalate | Status::Unclear => {}
+            }
+            // A question the advisor put to the user stays with the user:
+            // no later answer to the primary model takes it back.
+            let escalated = self
+                .task
+                .objection
+                .clone()
+                .filter(|open| open.status == Status::Escalate);
+            if let Some(open) = escalated.filter(|_| status != Status::Escalate) {
+                resolution.objection = Some(open);
+            } else if objects {
+                let checkpoint =
+                    status == Status::Revise && (category == Category::Planning || self.planning);
+                let objection =
+                    Objection::new(verdict.consultation, status, &verdict.summary, checkpoint);
+                self.task.objection = Some(objection.clone());
+                resolution.objection = Some(objection);
+            } else if status == Status::Proceed {
+                self.task.objection = None;
+            }
+            if status == Status::Revise && self.task.rounds >= self.limits.revision_rounds {
+                // Neither model gets the last word, and no further request
+                // is spent on the argument: the user decides.
+                self.task.standoff = true;
+                self.paused = Some(standoff_reason(self.task.rounds));
+                resolution.standoff = Some(self.task.rounds);
+            }
+        }
         resolution
+    }
+
+    /// The primary model's recorded answer to an objection: what it is
+    /// doing with the recommendation, and why.
+    ///
+    /// Adopting settles it, except at the planning checkpoint, where the
+    /// corrected plan goes back to the advisor. Setting it aside settles it
+    /// when a justification is given; whether the justification is a good
+    /// one is not something this can judge, which is why the user is shown
+    /// every answer. An `escalate` is the user's to settle, and approval of
+    /// a high-risk operation, where that is required, is not obtained this
+    /// way.
+    pub fn respond(&mut self, stance: Stance, explanation: &str) -> Result<Answered, String> {
+        let Some(objection) = self.task.objection.clone() else {
+            return Err(format!(
+                "There is no open recommendation to respond to. {RESPONSE_TOOL_NAME} answers a consultation that ended in `revise`."
+            ));
+        };
+        if objection.status == Status::Escalate {
+            return Err(format!(
+                "Consultation #{} ended in `escalate`: that is for the user to settle, not for you. Stop and put the open question to them.",
+                objection.consultation
+            ));
+        }
+        let words = explanation.split_whitespace().count();
+        if stance.sets_aside() && words < MIN_JUSTIFICATION_WORDS {
+            return Err(format!(
+                "Setting the advisor's recommendation aside needs a justification, and \"{}\" is not one. Say concretely why it is wrong or unnecessary here: the user requirement, the verified evidence or the constraint that contradicts it.",
+                clip(explanation.trim(), 120)
+            ));
+        }
+        if !stance.sets_aside() && words < MIN_ADOPTION_WORDS {
+            return Err(
+                "Say what you are changing to adopt the recommendation, in a sentence.".to_owned(),
+            );
+        }
+        self.task.blocks_in_a_row = 0;
+        if stance == Stance::Adopt && objection.checkpoint {
+            if let Some(open) = self.task.objection.as_mut() {
+                open.adopted = true;
+            }
+            return Ok(Answered {
+                consultation: objection.consultation,
+                status: objection.status,
+                settled: false,
+            });
+        }
+        self.task.objection = None;
+        if stance == Stance::Adopt && !self.task.standoff {
+            // Agreement, not another round of an argument.
+            self.task.rounds = 0;
+        }
+        if stance == Stance::Reject && self.task.reviewed_by == Some(objection.consultation) {
+            // The review happened and the disagreement is on the record:
+            // the review requirement is met until the files change again.
+            self.task.reviewed = true;
+            self.task.since_review = 0;
+            self.task.waiting.remove(&Gate::FinalReview);
+        }
+        Ok(Answered {
+            consultation: objection.consultation,
+            status: objection.status,
+            settled: true,
+        })
+    }
+
+    /// Puts back an objection that was open when the session was last
+    /// closed.
+    pub fn restore_objection(&mut self, objection: Objection) {
+        self.task.objection = Some(objection);
+        self.task.continues = true;
     }
 
     /// Stops gated work until the user decides. Called when a required
@@ -2178,16 +2692,28 @@ impl Tracker {
     pub fn resume(&mut self) {
         self.paused = None;
         self.task.blocks_in_a_row = 0;
+        if self.task.standoff {
+            // The user allowed the exchange to go on: another full set of
+            // rounds, and no more.
+            self.task.standoff = false;
+            self.task.rounds = 0;
+        }
     }
 
     /// The user allows what is waiting to go ahead without advice. Returns
     /// the gates that were waived; empty when nothing was waiting.
     pub fn grant_override(&mut self) -> Vec<Gate> {
-        let waived = self.task.waiting.keys().copied().collect::<Vec<_>>();
+        let mut waived = self.task.waiting.keys().copied().collect::<Vec<_>>();
+        if self.task.objection.is_some() {
+            waived.push(Gate::Objection);
+        }
         if waived.is_empty() && self.paused.is_none() {
             return waived;
         }
         self.paused = None;
+        self.task.objection = None;
+        self.task.standoff = false;
+        self.task.rounds = 0;
         self.overrides += 1;
         self.task.blocks_in_a_row = 0;
         self.task.since_consult = 0;
@@ -2219,7 +2745,7 @@ impl Tracker {
             .collect::<Vec<_>>();
         let phase = if self.paused.is_some() {
             Phase::Paused
-        } else if !waiting.is_empty() {
+        } else if !waiting.is_empty() || self.task.objection.is_some() {
             Phase::AwaitingAdvice
         } else if !self.running {
             Phase::Idle
@@ -2246,6 +2772,15 @@ impl Tracker {
             final_review_due: self.final_review_due(),
             last_status: self.task.last_status,
             overrides: self.overrides,
+            objection: self.task.objection.clone(),
+            rounds: self.task.rounds,
+            standoff: self.task.standoff,
+            review: self.task.reviewed_by.map(|consultation| Review {
+                consultation,
+                passed: self.task.reviewed,
+                current: self.task.since_review == 0,
+            }),
+            checks_stale: self.stale_verification().is_some(),
         }
     }
 }
@@ -2253,6 +2788,7 @@ impl Tracker {
 fn enabled(rules: &Rules, gate: Gate) -> bool {
     let triggers = rules.triggers;
     match gate {
+        Gate::Objection => triggers.response,
         Gate::HighRisk => triggers.high_risk,
         Gate::Debugging => triggers.debugging,
         Gate::Regression => triggers.regression,
@@ -2263,6 +2799,35 @@ fn enabled(rules: &Rules, gate: Gate) -> bool {
         Gate::RalphCheckpoint => triggers.ralph_checkpoint,
         Gate::FinalReview => triggers.final_review,
         Gate::UserRequest => true,
+    }
+}
+
+fn standoff_reason(rounds: u32) -> String {
+    format!(
+        "The advisor answered `revise` {rounds} times in a row and the two models have not agreed. Nothing more is sent to the advisor, and gated work is held, until you decide."
+    )
+}
+
+fn objection_message(name: &str, objection: &Objection) -> String {
+    let head = format!(
+        "{GATE_PREFIX}: `{name}` was not run. Consultation #{} ended in `{}`: {}",
+        objection.consultation,
+        objection.status.as_str(),
+        clip(&objection.summary, 300)
+    );
+    match (objection.status, objection.checkpoint, objection.adopted) {
+        (Status::Escalate, _, _) => format!(
+            "{head}\nThe advisor recommends that the user decide this. Stop here and put the open question to the user; their reply settles it. Do not continue this line of work, and do not reach for the same effect another way."
+        ),
+        (_, true, true) => format!(
+            "{head}\nYou recorded that you adopt the recommendation. This was the planning checkpoint, so the corrected plan goes back to the advisor: call {TOOL_NAME} with the corrected plan. Work continues once it answers `proceed`."
+        ),
+        (_, true, false) => format!(
+            "{head}\nThis was the planning checkpoint. Correct the plan and call {TOOL_NAME} again with the corrected version. If you have good reason not to follow the recommendation, record it instead with {RESPONSE_TOOL_NAME} (decision `reject` or `adopt_partly`) and your justification: the user requirement, verified evidence or constraint that contradicts the advice. The user sees what you record."
+        ),
+        _ => format!(
+            "{head}\nBefore anything else changes, answer it. Either call {TOOL_NAME} again with a corrected approach, or record what you are doing with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification: the user requirement, verified evidence or constraint that contradicts the advice. The user sees what you record."
+        ),
     }
 }
 
@@ -2289,6 +2854,24 @@ mod tests {
 
     use super::*;
     use crate::advisor::{Thresholds, Triggers};
+
+    /// A consultation by the primary model, numbered as the session would.
+    trait Answered {
+        fn answered(&mut self, category: Category, status: Status) -> Resolution;
+    }
+
+    impl Answered for Tracker {
+        fn answered(&mut self, category: Category, status: Status) -> Resolution {
+            let consultation = u64::from(self.snapshot().consultations) + 1;
+            self.consulted(&Verdict {
+                consultation,
+                category,
+                status,
+                summary: "The plan skips input validation.".to_owned(),
+                by_user: false,
+            })
+        }
+    }
 
     fn rules(triggers: Triggers, thresholds: Thresholds) -> Rules {
         Rules {
@@ -2642,7 +3225,7 @@ mod tests {
         // Looking is still allowed while the gate is closed.
         assert_eq!(run(&mut tracker, "cargo check", false), Decision::Allow);
 
-        let resolution = tracker.consulted(Category::Planning, Status::Proceed);
+        let resolution = tracker.answered(Category::Planning, Status::Proceed);
         assert_eq!(resolution.cleared, [Gate::Planning]);
         assert!(resolution.remaining.is_empty());
         assert_eq!(edit(&mut tracker, "src/d.rs"), Decision::Allow);
@@ -2650,7 +3233,7 @@ mod tests {
 
         // A model that plans first, as instructed, never meets the gate.
         let mut tracker = balanced();
-        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.answered(Category::Planning, Status::Proceed);
         for index in 0..10 {
             assert_eq!(
                 edit(&mut tracker, &format!("src/f{index}.rs")),
@@ -2687,7 +3270,7 @@ mod tests {
         assert!(tracker.required_by()[0].contains("rm -rf target/"));
 
         assert_eq!(gates(&edit(&mut tracker, "Cargo.toml")), [Gate::HighRisk]);
-        tracker.consulted(Category::RiskAssessment, Status::Revise);
+        tracker.answered(Category::RiskAssessment, Status::Revise);
         // Consulted: the operation, and the manifest, may now go ahead even
         // though the advice was to revise. Advice informs; it does not rule.
         assert_eq!(run(&mut tracker, "rm -rf target/", false), Decision::Allow);
@@ -2734,7 +3317,7 @@ mod tests {
             [Gate::HighRisk]
         );
 
-        let resolution = tracker.consulted(Category::RiskAssessment, Status::Revise);
+        let resolution = tracker.answered(Category::RiskAssessment, Status::Revise);
         assert!(resolution.cleared.is_empty());
         assert_eq!(resolution.remaining[0].0, Gate::HighRisk);
         let Decision::Block { message, .. } = edit(&mut tracker, "migrations/002_drop.sql") else {
@@ -2742,13 +3325,13 @@ mod tests {
         };
         assert!(message.contains("`revise`, not `proceed`"), "{message}");
         // An unstructured reply is not an approval either.
-        tracker.consulted(Category::RiskAssessment, Status::Unclear);
+        tracker.answered(Category::RiskAssessment, Status::Unclear);
         assert!(matches!(
             edit(&mut tracker, "deploy/server.pem"),
             Decision::Block { .. }
         ));
 
-        let resolution = tracker.consulted(Category::RiskAssessment, Status::Proceed);
+        let resolution = tracker.answered(Category::RiskAssessment, Status::Proceed);
         assert_eq!(resolution.cleared, [Gate::HighRisk]);
         assert_eq!(
             edit(&mut tracker, "migrations/002_drop.sql"),
@@ -2793,7 +3376,7 @@ mod tests {
             Decision::Allow
         );
 
-        tracker.consulted(Category::Debugging, Status::Revise);
+        tracker.answered(Category::Debugging, Status::Revise);
         assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
         // The count starts over, and a pass ends a streak.
         assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
@@ -2822,7 +3405,7 @@ mod tests {
             );
         }
         assert_eq!(gates(&edit(&mut tracker, "src/a.rs")), [Gate::Debugging]);
-        tracker.consulted(Category::Debugging, Status::Proceed);
+        tracker.answered(Category::Debugging, Status::Proceed);
 
         // A quiet pipeline ends the streak but is not recorded as a pass,
         // so a later failure is not called a regression on its strength.
@@ -2841,7 +3424,7 @@ mod tests {
         assert_eq!(edit(&mut tracker, "src/a.ts"), Decision::Allow);
         assert_eq!(run(&mut tracker, "npm test", true), Decision::Allow);
         assert_eq!(gates(&edit(&mut tracker, "src/a.ts")), [Gate::Regression]);
-        tracker.consulted(Category::Debugging, Status::Proceed);
+        tracker.answered(Category::Debugging, Status::Proceed);
         assert_eq!(edit(&mut tracker, "src/a.ts"), Decision::Allow);
         // The same command failing again is ordinary debugging from here.
         assert_eq!(run(&mut tracker, "npm test", true), Decision::Allow);
@@ -2883,7 +3466,7 @@ mod tests {
             unreachable!()
         };
         assert!(message.contains("src/auth, src/db, src/ui"), "{message}");
-        tracker.consulted(Category::Architecture, Status::Proceed);
+        tracker.answered(Category::Architecture, Status::Proceed);
         for path in ["src/ui/form.rs", "src/net/http.rs", "server/main.go"] {
             assert_eq!(edit(&mut tracker, path), Decision::Allow, "{path}");
         }
@@ -2896,12 +3479,13 @@ mod tests {
             Limits {
                 per_task: 50,
                 per_session: 50,
+                revision_rounds: 3,
             },
         );
         tracker.begin_run("rebuild the importer");
         // Strict: the first change of a task waits for a plan review.
         assert_eq!(gates(&edit(&mut tracker, "src/a/x.rs")), [Gate::Planning]);
-        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.answered(Category::Planning, Status::Proceed);
         for index in 0..8 {
             assert_eq!(
                 edit(&mut tracker, &format!("src/a/f{index}.rs")),
@@ -2917,7 +3501,7 @@ mod tests {
             gates(&blocked),
             [Gate::HighRisk, Gate::MultiSubsystem, Gate::StageCheckpoint]
         );
-        let resolution = tracker.consulted(Category::Architecture, Status::Proceed);
+        let resolution = tracker.answered(Category::Architecture, Status::Proceed);
         assert_eq!(resolution.cleared.len(), 3);
         assert_eq!(edit(&mut tracker, "crates/b/Cargo.toml"), Decision::Allow);
     }
@@ -2936,7 +3520,36 @@ mod tests {
             gates(&tracker.before_tool(SUBMIT_PLAN_TOOL, &none)),
             [Gate::PlanReview]
         );
-        tracker.consulted(Category::Planning, Status::Revise);
+        // The advisor wants the plan changed. That is the planning
+        // checkpoint: the plan does not go to the user as it is.
+        let resolution = tracker.answered(Category::Planning, Status::Revise);
+        assert!(
+            resolution
+                .objection
+                .as_ref()
+                .is_some_and(|open| open.checkpoint)
+        );
+        let blocked = tracker.before_tool(SUBMIT_PLAN_TOOL, &none);
+        assert_eq!(gates(&blocked), [Gate::Objection]);
+        let Decision::Block { message, .. } = blocked else {
+            unreachable!()
+        };
+        assert!(message.contains("Correct the plan"), "{message}");
+        assert!(message.contains(RESPONSE_TOOL_NAME), "{message}");
+        // Saying "adopted" is not the same as showing the corrected plan.
+        let answered = tracker
+            .respond(Stance::Adopt, "I will add the validation step to the plan")
+            .expect("recorded");
+        assert!(!answered.settled);
+        let Decision::Block { message, .. } = tracker.before_tool(SUBMIT_PLAN_TOOL, &none) else {
+            panic!("still held");
+        };
+        assert!(message.contains("corrected plan goes back"), "{message}");
+        // The plan itself can always be corrected.
+        assert_eq!(edit(&mut tracker, "PLAN.md"), Decision::Allow);
+        // The corrected plan is reviewed, and passes.
+        tracker.answered(Category::Planning, Status::Proceed);
+        assert_eq!(tracker.snapshot().objection, None);
         assert_eq!(
             tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
             Decision::Allow
@@ -2953,7 +3566,7 @@ mod tests {
             gates(&tracker.before_tool(SUBMIT_PLAN_TOOL, &none)),
             [Gate::PlanReview]
         );
-        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.answered(Category::Planning, Status::Proceed);
         assert_eq!(
             tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
             Decision::Allow
@@ -2998,7 +3611,7 @@ mod tests {
         };
         assert!(message.contains("2 Ralph iteration(s)"), "{message}");
 
-        tracker.consulted(Category::Debugging, Status::Revise);
+        tracker.answered(Category::Debugging, Status::Revise);
         assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
         edit(&mut tracker, "src/a.rs");
         assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
@@ -3007,7 +3620,7 @@ mod tests {
     #[test]
     fn a_substantial_task_is_asked_for_one_final_review() {
         let mut tracker = balanced();
-        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.answered(Category::Planning, Status::Proceed);
         for index in 0..3 {
             edit(&mut tracker, &format!("src/f{index}.rs"));
         }
@@ -3021,22 +3634,71 @@ mod tests {
         assert!(tracker.mandatory());
 
         // A consultation of another kind is not a final review.
-        let resolution = tracker.consulted(Category::Debugging, Status::Proceed);
+        let resolution = tracker.answered(Category::Debugging, Status::Proceed);
         assert_eq!(resolution.remaining[0].0, Gate::FinalReview);
-        let resolution = tracker.consulted(Category::FinalVerification, Status::Revise);
+        // A review that asks for changes has not passed.
+        let resolution = tracker.answered(Category::FinalVerification, Status::Revise);
+        assert_eq!(resolution.remaining[0].0, Gate::FinalReview);
+        assert!(resolution.remaining[0].1.contains("reviewed again"));
+        let review = tracker.snapshot().review.expect("review");
+        assert!(!review.passed && review.current);
+        // The fix waits until the recommendation has been answered...
+        assert_eq!(gates(&edit(&mut tracker, "src/f3.rs")), [Gate::Objection]);
+        tracker
+            .respond(Stance::Adopt, "Adding the missing bounds check in f3")
+            .expect("recorded");
+        assert_eq!(edit(&mut tracker, "src/f3.rs"), Decision::Allow);
+        // ...and the fixed work is reviewed again before the task ends.
+        let nudge = tracker.end_of_turn().expect("reviewed again");
+        assert!(nudge.contains("asked for changes"), "{nudge}");
+        assert_eq!(tracker.end_of_turn(), None, "asked once per review");
+        let resolution = tracker.answered(Category::FinalVerification, Status::Proceed);
         assert_eq!(resolution.cleared, [Gate::FinalReview]);
-        // Acting on the review does not demand a review of the fix...
-        edit(&mut tracker, "src/f3.rs");
+        assert!(
+            tracker
+                .snapshot()
+                .review
+                .is_some_and(|review| review.passed && review.current)
+        );
         assert_eq!(tracker.end_of_turn(), None);
-        // ...but the user hears that the last word was "revise".
+        assert_eq!(tracker.end_run(true), Vec::<String>::new());
+
+        // A review covers the files as they were. Change one afterwards and
+        // the review no longer counts.
+        tracker.resume_run();
+        edit(&mut tracker, "src/f3.rs");
+        assert!(
+            tracker
+                .snapshot()
+                .review
+                .is_some_and(|review| !review.current)
+        );
+        assert!(tracker.snapshot().final_review_due);
+        let nudge = tracker.end_of_turn().expect("stale review");
+        assert!(nudge.contains("no longer covers the work"), "{nudge}");
+        // Rejecting a review's recommendation, with reasons, settles the
+        // review; an unanswered one is reported to the user.
+        tracker.answered(Category::FinalVerification, Status::Revise);
         let notices = tracker.end_run(true);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("`revise`"), "{notices:?}");
-        assert_eq!(tracker.end_run(true), Vec::<String>::new(), "said once");
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[1].contains("finished without answering"),
+            "{notices:?}"
+        );
+        tracker.resume_run();
+        tracker
+            .respond(
+                Stance::Reject,
+                "The user asked for the old behaviour to be kept, so the suggested rename is out of scope",
+            )
+            .expect("recorded");
+        assert!(!tracker.snapshot().final_review_due);
+        assert_eq!(tracker.end_of_turn(), None);
+        assert_eq!(tracker.end_run(true), Vec::<String>::new());
 
         // Ignored: asked once, never twice, and reported.
         let mut tracker = balanced();
-        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.answered(Category::Planning, Status::Proceed);
         for index in 0..5 {
             edit(&mut tracker, &format!("src/f{index}.rs"));
         }
@@ -3062,7 +3724,7 @@ mod tests {
 
         let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
         tracker.begin_run("ask the advisor about the retry logic");
-        tracker.consulted(Category::Architecture, Status::Proceed);
+        tracker.answered(Category::Architecture, Status::Proceed);
         assert_eq!(tracker.end_of_turn(), None);
         assert!(tracker.end_run(true).is_empty());
     }
@@ -3074,6 +3736,7 @@ mod tests {
             Limits {
                 per_task: 2,
                 per_session: 3,
+                revision_rounds: 3,
             },
         );
         tracker.begin_run("task one");
@@ -3210,13 +3873,437 @@ mod tests {
             Decision::Block { .. }
         ));
 
-        // Duplicate questions are remembered for the task, not beyond it.
-        tracker.remember("abc".to_owned(), 7);
-        assert_eq!(tracker.duplicate_of("abc"), Some(7));
-        tracker.consulted(Category::Planning, Status::Proceed);
+        // Answered decisions are remembered for the task, not beyond it.
+        let evidence = tracker.evidence_stamp();
+        tracker.remember("abc".to_owned(), evidence.clone(), 7);
+        assert_eq!(tracker.duplicate_of("abc", &evidence), Some(7));
+        tracker.answered(Category::Planning, Status::Proceed);
         tracker.end_run(true);
         tracker.begin_run("new work");
-        assert_eq!(tracker.duplicate_of("abc"), None);
+        assert_eq!(tracker.duplicate_of("abc", &evidence), None);
+    }
+
+    #[test]
+    fn a_revise_has_to_be_answered_before_anything_else_changes() {
+        let mut tracker = balanced();
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+        // `proceed` asks nothing of the primary model.
+        let resolution = tracker.answered(Category::Architecture, Status::Proceed);
+        assert_eq!(resolution.objection, None);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        let resolution = tracker.answered(Category::Architecture, Status::Revise);
+        let objection = resolution.objection.expect("an objection");
+        assert_eq!(objection.consultation, 2);
+        assert!(!objection.checkpoint, "not the planning checkpoint");
+        assert_eq!(tracker.snapshot().phase, Phase::AwaitingAdvice);
+        // Every way of changing files is held, and so is finishing a loop.
+        let blocked = edit(&mut tracker, "src/a.rs");
+        assert_eq!(gates(&blocked), [Gate::Objection]);
+        let Decision::Block { message, .. } = blocked else {
+            unreachable!()
+        };
+        assert!(
+            message.contains("Consultation #2 ended in `revise`"),
+            "{message}"
+        );
+        assert!(
+            message.contains("The plan skips input validation."),
+            "{message}"
+        );
+        assert_eq!(
+            gates(&run(&mut tracker, "sed -i s/a/b/ src/a.rs", false)),
+            [Gate::Objection]
+        );
+        assert_eq!(
+            gates(&tracker.before_tool(RALPH_DONE_TOOL, &BTreeMap::new())),
+            [Gate::Objection]
+        );
+        // Looking is not held.
+        assert_eq!(run(&mut tracker, "cargo test", false), Decision::Allow);
+        assert_eq!(run(&mut tracker, "git status", false), Decision::Allow);
+
+        // An answer has to say something.
+        let refused = tracker
+            .respond(Stance::Reject, "I disagree")
+            .expect_err("no reason");
+        assert!(refused.contains("is not one"), "{refused}");
+        let refused = tracker
+            .respond(Stance::AdoptPartly, "not needed here")
+            .expect_err("no reason");
+        assert!(refused.contains("justification"), "{refused}");
+        assert!(tracker.respond(Stance::Adopt, "ok").is_err());
+        assert_eq!(gates(&edit(&mut tracker, "src/a.rs")), [Gate::Objection]);
+        // A justified rejection settles it.
+        let answered = tracker
+            .respond(
+                Stance::Reject,
+                "The user required the cache to stay in-process, which rules out the suggested Redis layer",
+            )
+            .expect("recorded");
+        assert!(answered.settled);
+        assert_eq!(
+            (answered.consultation, answered.status),
+            (2, Status::Revise)
+        );
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+        assert!(
+            tracker
+                .respond(Stance::Adopt, "nothing is open now")
+                .is_err()
+        );
+
+        // So does adopting it, or consulting again and getting `proceed`.
+        tracker.answered(Category::Debugging, Status::Revise);
+        tracker
+            .respond(
+                Stance::Adopt,
+                "Switching to the bounded queue as recommended",
+            )
+            .expect("recorded");
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+        tracker.answered(Category::Debugging, Status::Revise);
+        tracker.answered(Category::Debugging, Status::Proceed);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        // An answer the advisor did not state is not an objection.
+        tracker.answered(Category::Debugging, Status::Unclear);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        // Finishing without answering: one reminder, then the user is told.
+        tracker.answered(Category::CodeReview, Status::Revise);
+        let nudge = tracker.end_of_turn().expect("a reminder");
+        assert!(nudge.contains("has not been answered"), "{nudge}");
+        assert_eq!(tracker.end_of_turn(), None);
+        let notices = tracker.end_run(true);
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("finished without answering")),
+            "{notices:?}"
+        );
+        // The task is not over: the next prompt continues it, objection
+        // and all.
+        tracker.begin_run("go on");
+        assert_eq!(tracker.snapshot().task, 1);
+        assert_eq!(gates(&edit(&mut tracker, "src/a.rs")), [Gate::Objection]);
+        // The user can waive it.
+        assert!(tracker.grant_override().contains(&Gate::Objection));
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        // With the trigger off the answer is asked for and not enforced.
+        let mut lenient = only(Triggers {
+            response: false,
+            ..Triggers::BALANCED
+        });
+        lenient.answered(Category::Architecture, Status::Revise);
+        assert_eq!(edit(&mut lenient, "src/a.rs"), Decision::Allow);
+        assert_eq!(lenient.end_of_turn(), None);
+    }
+
+    #[test]
+    fn an_escalation_is_settled_by_the_user_and_nobody_else() {
+        let mut tracker = balanced();
+        let resolution = tracker.answered(Category::RiskAssessment, Status::Escalate);
+        assert_eq!(
+            resolution.objection.map(|open| open.status),
+            Some(Status::Escalate)
+        );
+        let Decision::Block { message, .. } = edit(&mut tracker, "migrations/002.sql") else {
+            panic!("held");
+        };
+        assert!(
+            message.contains("put the open question to the user"),
+            "{message}"
+        );
+        // The primary model cannot answer it for the user.
+        let refused = tracker
+            .respond(
+                Stance::Reject,
+                "The table is unused according to my search of the code base, so dropping it is safe",
+            )
+            .expect_err("not the primary model's to settle");
+        assert!(refused.contains("for the user to settle"), "{refused}");
+        // Nor can it shop for a different answer.
+        let resolution = tracker.answered(Category::RiskAssessment, Status::Proceed);
+        assert_eq!(
+            resolution.objection.map(|open| open.status),
+            Some(Status::Escalate)
+        );
+        tracker.answered(Category::RiskAssessment, Status::Revise);
+        assert_eq!(
+            tracker
+                .snapshot()
+                .objection
+                .map(|open| (open.consultation, open.status)),
+            Some((1, Status::Escalate))
+        );
+        assert!(matches!(
+            edit(&mut tracker, "migrations/002.sql"),
+            Decision::Block { gates, .. } if gates == [Gate::Objection]
+        ));
+        // No reminder to carry on: the run is supposed to stop here.
+        assert_eq!(tracker.end_of_turn(), None);
+        let notices = tracker.end_run(true);
+        assert!(
+            notices[0].contains("recommends that you decide"),
+            "{notices:?}"
+        );
+        // The user's reply settles it.
+        tracker.begin_run("yes, drop it, I have a backup");
+        assert_eq!(tracker.snapshot().task, 1, "the same task");
+        assert_eq!(tracker.snapshot().objection, None);
+        assert_eq!(edit(&mut tracker, "migrations/002.sql"), Decision::Allow);
+        // An escalation is not a round of revision.
+        assert_eq!(tracker.snapshot().rounds, 0);
+    }
+
+    #[test]
+    fn a_revision_exchange_is_bounded_and_ends_with_the_user() {
+        let mut tracker = Tracker::new(
+            rules(Triggers::BALANCED, Thresholds::BALANCED),
+            Limits {
+                per_task: 20,
+                per_session: 40,
+                revision_rounds: 3,
+            },
+        );
+        tracker.begin_run("restructure the scheduler");
+        // Two rounds: still the two models' business.
+        for round in 1..=2 {
+            let resolution = tracker.answered(Category::Architecture, Status::Revise);
+            assert_eq!(resolution.standoff, None);
+            assert_eq!(tracker.snapshot().rounds, round);
+            assert!(tracker.admit(false).is_ok());
+        }
+        // The third `revise` in a row is the limit.
+        let resolution = tracker.answered(Category::Architecture, Status::Revise);
+        assert_eq!(resolution.standoff, Some(3));
+        let snapshot = tracker.snapshot();
+        assert!(snapshot.standoff);
+        assert_eq!(snapshot.phase, Phase::Paused);
+        assert!(
+            snapshot
+                .paused
+                .expect("paused")
+                .contains("3 times in a row")
+        );
+        // Nothing more is sent on the primary model's account...
+        let requests = tracker.snapshot().task_requests;
+        assert_eq!(tracker.admit(false), Err(LimitHit::Revisions(3)));
+        assert_eq!(
+            tracker.snapshot().task_requests,
+            requests,
+            "not counted, not sent"
+        );
+        // ...gated work stops for the user, not for another refusal...
+        assert!(matches!(
+            edit(&mut tracker, "src/a.rs"),
+            Decision::Pause { .. }
+        ));
+        // ...and the primary model cannot end it by declaring itself right.
+        assert_eq!(tracker.end_of_turn(), None);
+        tracker
+            .respond(
+                Stance::Reject,
+                "The advisor keeps asking for an abstraction the user explicitly did not want here",
+            )
+            .expect("recorded");
+        assert!(
+            tracker.snapshot().standoff,
+            "recording a view does not lift the pause"
+        );
+        assert!(matches!(
+            edit(&mut tracker, "src/a.rs"),
+            Decision::Pause { .. }
+        ));
+        // The user's own question to the advisor is always allowed.
+        assert!(tracker.admit(true).is_ok());
+
+        // "Retry" buys one more set of rounds, no more.
+        tracker.resume();
+        assert!(!tracker.snapshot().standoff);
+        assert_eq!(tracker.snapshot().rounds, 0);
+        assert!(tracker.admit(false).is_ok());
+        for _ in 0..2 {
+            assert_eq!(
+                tracker
+                    .answered(Category::Architecture, Status::Revise)
+                    .standoff,
+                None
+            );
+        }
+        assert_eq!(
+            tracker
+                .answered(Category::Architecture, Status::Revise)
+                .standoff,
+            Some(3)
+        );
+        // The user saying what to do settles it: the pause lifts, the
+        // objection is theirs to have answered, and the count starts over.
+        tracker.end_run(true);
+        tracker.begin_run("use the advisor's version, but keep the old names");
+        let snapshot = tracker.snapshot();
+        assert_eq!(snapshot.task, 1);
+        assert!(!snapshot.standoff && snapshot.paused.is_none());
+        assert_eq!((snapshot.objection, snapshot.rounds), (None, 0));
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        // Agreement in between resets the count: these are separate
+        // disagreements, not one argument.
+        for _ in 0..2 {
+            tracker.answered(Category::Architecture, Status::Revise);
+        }
+        tracker.answered(Category::Architecture, Status::Proceed);
+        for _ in 0..2 {
+            assert_eq!(
+                tracker
+                    .answered(Category::Architecture, Status::Revise)
+                    .standoff,
+                None
+            );
+        }
+        // An override ends a standoff too.
+        assert_eq!(
+            tracker
+                .answered(Category::Architecture, Status::Revise)
+                .standoff,
+            Some(3)
+        );
+        assert!(tracker.grant_override().contains(&Gate::Objection));
+        assert!(!tracker.snapshot().standoff);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+
+        // The user's own consultations are not rounds of anything.
+        let mut tracker = balanced();
+        tracker.begin_run("task");
+        for consultation in 1..=5 {
+            let resolution = tracker.consulted(&Verdict {
+                consultation,
+                category: Category::Architecture,
+                status: Status::Revise,
+                summary: "No.".to_owned(),
+                by_user: true,
+            });
+            assert_eq!((resolution.standoff, resolution.objection), (None, None));
+        }
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+    }
+
+    #[test]
+    fn checks_go_stale_when_the_files_change_after_them() {
+        let mut tracker = balanced();
+        tracker.begin_run("fix the parser");
+        tracker.answered(Category::Planning, Status::Proceed);
+        // Nothing run yet: nothing to be stale, and the record says so.
+        assert_eq!(tracker.stale_verification(), None);
+        edit(&mut tracker, "src/parser.rs");
+        assert_eq!(
+            tracker.check_report(),
+            [
+                "No test, build or check command was run in this task, which changed files in 1 call."
+            ]
+        );
+
+        run(&mut tracker, "cargo test", false);
+        assert_eq!(tracker.stale_verification(), None);
+        assert_eq!(
+            tracker.check_report(),
+            ["`cargo test`: passed on its last run; current: no file has changed since"]
+        );
+        assert!(!tracker.snapshot().checks_stale);
+
+        // One edit later that pass describes code that no longer exists.
+        edit(&mut tracker, "src/parser.rs");
+        let problem = tracker.stale_verification().expect("stale");
+        assert!(
+            problem.contains("`cargo test`, ran before the latest change"),
+            "{problem}"
+        );
+        assert!(tracker.snapshot().checks_stale);
+        let report = tracker.check_report();
+        assert!(
+            report[0].contains("STALE: 1 change to the files since"),
+            "{report:?}"
+        );
+        assert!(
+            report[1].contains("Nothing has been run since the latest change"),
+            "{report:?}"
+        );
+
+        // A failing run is current evidence too: it is the truth about the
+        // code as it is.
+        run(&mut tracker, "cargo test", true);
+        assert_eq!(tracker.stale_verification(), None);
+        assert!(tracker.check_report()[0].contains("FAILED on its last run; current"));
+        run(&mut tracker, "cargo test", true);
+        assert!(tracker.check_report()[0].contains("FAILED (2 times in a row)"));
+
+        // A formatter rewrites files: it is a change, and it verifies
+        // nothing, so the test result before it is stale again.
+        edit(&mut tracker, "src/parser.rs");
+        run(&mut tracker, "cargo test", false);
+        run(&mut tracker, "cargo fmt", false);
+        assert!(tracker.stale_verification().is_some());
+        let report = tracker.check_report();
+        assert!(
+            report[0].starts_with("`cargo fmt` (rewrites files; not a verification)"),
+            "{report:?}"
+        );
+        assert!(
+            report[1].contains("`cargo test`: passed on its last run; STALE"),
+            "{report:?}"
+        );
+        // Checks are judged together: the newest one that verifies decides.
+        run(&mut tracker, "cargo clippy", false);
+        assert_eq!(tracker.stale_verification(), None);
+
+        // A change no tool call accounts for counts as well.
+        let before = tracker.epoch();
+        tracker.workspace_changed();
+        assert_eq!(tracker.epoch(), before + 1);
+        assert!(tracker.stale_verification().is_some());
+
+        // A failed edit changed nothing.
+        run(&mut tracker, "cargo test", false);
+        let arguments = args("path", "src/parser.rs");
+        assert_eq!(tracker.before_tool(EDIT_TOOL, &arguments), Decision::Allow);
+        tracker.after_tool(EDIT_TOOL, &arguments, true, "");
+        assert_eq!(tracker.stale_verification(), None);
+    }
+
+    #[test]
+    fn a_decision_is_reconsidered_when_its_evidence_changes() {
+        let mut tracker = balanced();
+        tracker.begin_run("speed up the cache");
+        tracker.answered(Category::Planning, Status::Proceed);
+        let asked_on = tracker.evidence_stamp();
+        tracker.remember("use a b-tree".to_owned(), asked_on.clone(), 1);
+        // The same decision on the same evidence is the same question,
+        // however it is worded around the edges.
+        assert_eq!(tracker.duplicate_of("use a b-tree", &asked_on), Some(1));
+        assert_eq!(tracker.duplicate_of("use a trie", &asked_on), None);
+        // Looking around changes nothing.
+        run(&mut tracker, "git status", false);
+        assert_eq!(tracker.evidence_stamp(), asked_on);
+
+        // A modified implementation...
+        edit(&mut tracker, "src/cache.rs");
+        let after_edit = tracker.evidence_stamp();
+        assert_ne!(after_edit, asked_on);
+        assert_eq!(tracker.duplicate_of("use a b-tree", &after_edit), None);
+        // ...a new test result...
+        run(&mut tracker, "cargo test", true);
+        let after_test = tracker.evidence_stamp();
+        assert_ne!(after_test, after_edit);
+        // ...and a changed requirement each make it a new question.
+        tracker.user_message("it also has to stay under 64 MB");
+        let after_user = tracker.evidence_stamp();
+        assert_ne!(after_user, after_test);
+        // Asked again on the new evidence, the new answer replaces the old.
+        tracker.remember("use a b-tree".to_owned(), after_user.clone(), 2);
+        assert_eq!(tracker.duplicate_of("use a b-tree", &after_user), Some(2));
+        assert_eq!(tracker.duplicate_of("use a b-tree", &asked_on), None);
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct Message {
     pub is_error: bool,
     /// The reply still arriving; the renderer ends it with a cursor block.
     pub streaming: bool,
+    /// A tool card shown in full whether or not tool output is expanded.
+    pub open: bool,
 }
 
 // These variants are the stable view-model contract for runtime modules that
@@ -92,6 +94,8 @@ pub enum Action {
     Answer(String),
     /// Esc or Ctrl-C while a [`ComposerPrompt`] is open.
     CancelPrompt,
+    /// What the advisor settings panel asked for.
+    Advisor(crate::advisor_ui::Command),
 }
 
 /// A question the runtime asked through the composer (an OAuth paste, an API
@@ -156,6 +160,8 @@ pub struct App {
     pub queued: Vec<String>,
     /// A question the composer is answering instead of composing a message.
     pub prompt: Option<ComposerPrompt>,
+    /// The advisor settings panel, which takes the keyboard while open.
+    pub advisor_panel: Option<crate::advisor_ui::Panel>,
     /// Context use for the status line when the sidebar is hidden.
     pub context_hint: String,
     /// Large pastes, which the transcript shows as "[pasted N lines]"
@@ -257,6 +263,7 @@ impl App {
             command_suggestions: Vec::new(),
             queued: Vec::new(),
             prompt: None,
+            advisor_panel: None,
             context_hint: String::new(),
             pasted_blocks: Vec::new(),
             last_max_scroll: Cell::new(0),
@@ -391,6 +398,10 @@ impl App {
             || !modifiers.contains(KeyModifiers::CONTROL)
         {
             self.clear_quit_arm();
+        }
+
+        if let Some(panel) = self.advisor_panel.as_mut() {
+            return panel.handle_key(key).map_or(Action::None, Action::Advisor);
         }
 
         if self.prompt.is_some() {
@@ -635,6 +646,10 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if let Some(panel) = self.advisor_panel.as_mut() {
+            panel.paste(&crate::markdown::sanitize_terminal_text(text));
+            return;
+        }
         // Terminals deliver pasted line breaks as CR; keep them as newlines
         // instead of filtering them out with the other control characters.
         // Tabs stay tabs: they are part of what the model should see (a
@@ -1017,10 +1032,17 @@ fn next_grapheme(input: &str, cursor: usize) -> usize {
 /// The commands whose argument the runtime completes, and the argument typed
 /// so far. `None` for everything else, including the bare command.
 pub fn dynamic_palette_argument(input: &str) -> Option<&str> {
-    ["/model ", "/thinking ", "/login ", "/resume "]
-        .into_iter()
-        .find_map(|prefix| input.strip_prefix(prefix))
-        .map(str::trim)
+    [
+        "/model ",
+        "/thinking ",
+        "/login ",
+        "/resume ",
+        "/advisor model ",
+        "/advisor policy ",
+    ]
+    .into_iter()
+    .find_map(|prefix| input.strip_prefix(prefix))
+    .map(str::trim)
 }
 
 /// Commands that do nothing useful without an argument, so Enter on the bare
@@ -1090,6 +1112,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
     ("/planner-annotate", "Annotate a target", false),
     ("/planner-last", "Annotate last response", true),
     ("/ralph", "Manage Ralph loops", false),
+    (
+        "/advisor",
+        "Set up a second model that reviews the work",
+        true,
+    ),
     ("/system", "Show or replace system prompt", false),
     // Provider-specific commands come after the general ones, so the
     // palette opens on the commands everyone uses.
@@ -1178,6 +1205,25 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                 ("pin", "Pin a connector tool for the next session", false),
                 ("unpin", "Remove a pinned connector tool", false),
                 ("help", "Show the Aperture commands", true),
+            ],
+        ),
+        (
+            "/advisor ",
+            &[
+                ("settings", "Open the advisor settings", true),
+                ("on", "Turn the advisor on", true),
+                ("off", "Turn the advisor off", true),
+                ("model", "Choose the advisor model", true),
+                ("policy", "Choose when the advisor is consulted", true),
+                ("consult", "Ask the advisor yourself: [question]", false),
+                ("status", "Models, sign-in, what is waiting, usage", true),
+                ("history", "List this session's consultations", true),
+                ("test", "Check the connection and how it is billed", true),
+                ("retry", "Try a paused consultation again", true),
+                ("override", "Let the waiting step proceed once", true),
+                ("cancel", "Stop a consultation in progress", true),
+                ("reset", "Forget this session's advisory history", true),
+                ("help", "Show the advisor commands", true),
             ],
         ),
         (
