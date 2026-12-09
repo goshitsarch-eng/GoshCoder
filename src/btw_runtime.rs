@@ -949,6 +949,7 @@ impl Runtime {
                     cache_retention: None,
                     session_id,
                     assistant_event_listener: None,
+                    required_auth: None,
                 },
             )
         }));

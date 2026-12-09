@@ -252,6 +252,10 @@ pub struct RequestOptions {
     /// Streaming responders call this for each normalized provider event.
     /// Responders that only return a completed message can leave it unused.
     pub assistant_event_listener: Option<AssistantEventListener>,
+    /// The credential source this request must be sent with. A responder
+    /// that resolves credentials itself refuses the request rather than use
+    /// another; `None` takes whatever the provider resolves to.
+    pub required_auth: Option<crate::catalog::AuthMechanism>,
 }
 
 impl fmt::Debug for RequestOptions {
@@ -270,6 +274,7 @@ impl fmt::Debug for RequestOptions {
                 "has_assistant_event_listener",
                 &self.assistant_event_listener.is_some(),
             )
+            .field("required_auth", &self.required_auth)
             .finish()
     }
 }
@@ -1288,6 +1293,7 @@ impl Agent {
                     cache_retention: self.inner.cache_retention,
                     session_id: self.inner.session_id.get(),
                     assistant_event_listener: Some(assistant_event_listener),
+                    required_auth: None,
                 },
             )
         }));

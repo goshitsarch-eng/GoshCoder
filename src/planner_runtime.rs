@@ -649,6 +649,23 @@ impl PlannerRuntime {
         self.sync_agent();
     }
 
+    /// A callback that performs [`Self::set_base_system_prompt`] from a
+    /// thread that does not hold the session.
+    #[must_use]
+    pub fn base_prompt_setter(&self) -> SystemPromptSync {
+        let agent = self.agent.clone();
+        let manager = self.manager.clone();
+        let normal_tools = Arc::clone(&self.normal_tools);
+        let base_system_prompt = Arc::clone(&self.base_system_prompt);
+        let persistence = Arc::clone(&self.persistence);
+        Arc::new(move |prompt| {
+            *lock(&base_system_prompt) = prompt;
+            persistence.adopt_external_change(&manager);
+            let snapshot = lock(&normal_tools).clone();
+            sync_agent(&agent, &manager, &snapshot, &base_system_prompt);
+        })
+    }
+
     /// Rebuilds prompt and tools after an external integration changes base
     /// state, adopting another window's planner change first. The method is
     /// idempotent and is safe to call from a UI loop.

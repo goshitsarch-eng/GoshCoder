@@ -1,3 +1,6 @@
+pub mod advisor;
+pub mod advisor_policy;
+pub mod advisor_runtime;
 pub mod agent;
 pub mod aperture;
 pub mod aperture_cli;

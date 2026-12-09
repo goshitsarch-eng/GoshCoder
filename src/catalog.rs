@@ -153,6 +153,13 @@ pub enum CatalogError {
     CredentialLockTimeout {
         wait: Duration,
     },
+    /// A request that named how it must be authenticated found the provider
+    /// resolving some other way. Nothing was sent.
+    AuthMechanismMismatch {
+        provider_id: String,
+        required: AuthMechanism,
+        actual: Option<AuthMechanism>,
+    },
 }
 
 impl fmt::Display for CatalogError {
@@ -238,6 +245,25 @@ impl fmt::Display for CatalogError {
                 "timed out after {}s waiting for another process to release auth.json",
                 wait.as_secs()
             ),
+            Self::AuthMechanismMismatch {
+                provider_id,
+                required,
+                actual: Some(actual),
+            } => write!(
+                formatter,
+                "provider {provider_id:?} was to be used through {}, but it now resolves to {}; nothing was sent",
+                required.label(),
+                actual.label()
+            ),
+            Self::AuthMechanismMismatch {
+                provider_id,
+                required,
+                actual: None,
+            } => write!(
+                formatter,
+                "provider {provider_id:?} was to be used through {}, but no such credential is available; nothing was sent",
+                required.label()
+            ),
         }
     }
 }
@@ -249,6 +275,84 @@ impl Error for CatalogError {
             _ => None,
         }
     }
+}
+
+/// Where the credential a request carries comes from, and so who is billed
+/// for it.
+///
+/// A caller that must not drift between these (the advisor, which may run on
+/// a subscription while an API key for the same provider sits in the
+/// environment) names the one it expects with
+/// [`Catalog::resolve_model_requiring`]; resolution then fails instead of
+/// quietly using another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMechanism {
+    /// A stored OAuth login (`/login`), refreshed as it expires: the
+    /// provider's plan or subscription account.
+    OauthLogin,
+    /// An API key saved in `auth.json`.
+    StoredKey,
+    /// A key or token read from an environment variable.
+    Environment,
+    /// A gateway (Aperture, OmniRoute) that supplies the upstream credential.
+    Gateway,
+    /// Ambient cloud credentials (the AWS chain, Google ADC).
+    Ambient,
+    /// A key handed to the resolver directly.
+    Override,
+}
+
+impl AuthMechanism {
+    /// The value written to configuration files.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OauthLogin => "oauth-login",
+            Self::StoredKey => "stored-key",
+            Self::Environment => "environment",
+            Self::Gateway => "gateway",
+            Self::Ambient => "ambient",
+            Self::Override => "override",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            Self::OauthLogin,
+            Self::StoredKey,
+            Self::Environment,
+            Self::Gateway,
+            Self::Ambient,
+            Self::Override,
+        ]
+        .into_iter()
+        .find(|mechanism| mechanism.as_str() == value)
+    }
+
+    /// A short phrase for messages: "a stored login", "an environment key".
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OauthLogin => "a stored login (OAuth)",
+            Self::StoredKey => "an API key saved in auth.json",
+            Self::Environment => "a key from the environment",
+            Self::Gateway => "a gateway",
+            Self::Ambient => "ambient cloud credentials",
+            Self::Override => "a directly supplied key",
+        }
+    }
+}
+
+/// What [`Catalog::auth_overview`] found for one provider, without touching
+/// the network.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthOverview {
+    /// The mechanism an ordinary request would use right now.
+    pub active: Option<AuthMechanism>,
+    /// Credential environment variables that are set for the provider.
+    pub environment: Vec<String>,
+    /// Whether an environment key exists that a stored credential shadows,
+    /// and that [`Catalog::resolve_model_requiring`] can be asked for.
+    pub environment_shadowed: bool,
 }
 
 /// Selects a provider's non-OAuth authentication strategy.
@@ -2231,6 +2335,8 @@ pub struct Auth {
     source: String,
     /// Replaces the model's base URL when the credential names its own.
     base_url: Option<String>,
+    /// Set by [`Catalog::resolve_auth`] for the path that produced this.
+    mechanism: AuthMechanism,
 }
 
 impl Auth {
@@ -2246,6 +2352,7 @@ impl Auth {
             headers,
             source: source.into(),
             base_url: None,
+            mechanism: AuthMechanism::Environment,
         }
     }
 
@@ -2260,7 +2367,18 @@ impl Auth {
             headers,
             source: source.into(),
             base_url: None,
+            mechanism: AuthMechanism::Environment,
         }
+    }
+
+    fn via(mut self, mechanism: AuthMechanism) -> Self {
+        self.mechanism = mechanism;
+        self
+    }
+
+    /// Where this credential came from. Not a secret.
+    pub fn mechanism(&self) -> AuthMechanism {
+        self.mechanism
     }
 
     /// The `-` key a gateway-authenticated request carries: Aperture injects
@@ -2730,7 +2848,7 @@ impl Catalog {
 
     /// Resolves stored or ambient authentication for a known provider.
     pub fn resolve_auth(&self, provider_id: &str) -> Result<Option<Auth>, CatalogError> {
-        self.resolve_auth_with_optional_key(provider_id, None)
+        self.resolve_auth_with_optional_key(provider_id, None, false)
     }
 
     /// Resolves auth, giving a direct API-key override precedence over stored
@@ -2740,13 +2858,134 @@ impl Catalog {
         provider_id: &str,
         api_key: &str,
     ) -> Result<Option<Auth>, CatalogError> {
-        self.resolve_auth_with_optional_key(provider_id, (!api_key.is_empty()).then_some(api_key))
+        self.resolve_auth_with_optional_key(
+            provider_id,
+            (!api_key.is_empty()).then_some(api_key),
+            false,
+        )
     }
 
+    /// Resolves auth that must come from `required`, or fails without
+    /// offering anything else.
+    ///
+    /// Ordinary resolution takes the first credential in its precedence
+    /// order, which is right for the session's own model and wrong for a
+    /// caller the user gave a billing choice to: a stored subscription login
+    /// that is removed would otherwise hand the request to an API key that
+    /// happens to be in the environment. The one mechanism that can be asked
+    /// for from behind another is the environment key, which a stored
+    /// credential shadows.
+    pub fn resolve_auth_requiring(
+        &self,
+        provider_id: &str,
+        required: AuthMechanism,
+    ) -> Result<Auth, CatalogError> {
+        if required == AuthMechanism::Environment {
+            // Looked up first and past the stored credential, so a broken
+            // stored login cannot fail a request that never meant to use it.
+            return match self.resolve_auth_with_optional_key(provider_id, None, true)? {
+                Some(auth) if auth.mechanism() == required => Ok(auth),
+                other => Err(CatalogError::AuthMechanismMismatch {
+                    provider_id: provider_id.to_owned(),
+                    required,
+                    actual: other.map(|auth| auth.mechanism()),
+                }),
+            };
+        }
+        match self.resolve_auth(provider_id)? {
+            Some(auth) if auth.mechanism() == required => Ok(auth),
+            other => Err(CatalogError::AuthMechanismMismatch {
+                provider_id: provider_id.to_owned(),
+                required,
+                actual: other.map(|auth| auth.mechanism()),
+            }),
+        }
+    }
+
+    /// Which mechanism [`Self::resolve_auth`] would use for a provider right
+    /// now, decided as [`Self::has_credential`] is: without refreshing an
+    /// OAuth token, so a settings screen can ask about every provider.
+    pub fn auth_overview(&self, provider_id: &str) -> AuthOverview {
+        let Some(definition) = provider_definition(provider_id) else {
+            return AuthOverview::default();
+        };
+        let environment = if provider_id == grok_cli::PROVIDER_ID {
+            environment_value(&self.environment, grok_cli::TOKEN_ENV)
+                .map(|_| vec![grok_cli::TOKEN_ENV.to_owned()])
+                .unwrap_or_default()
+        } else {
+            self.find_environment_keys(provider_id)
+        };
+        let stored = self
+            .credentials
+            .as_ref()
+            .and_then(|store| store.read_raw(provider_id).ok().flatten())
+            .map(|credential| credential.kind().clone());
+        let stored_mechanism = match stored {
+            Some(CredentialKind::OAuth) => Some(AuthMechanism::OauthLogin),
+            Some(CredentialKind::ApiKey) if definition.auth_kind != AuthKind::OAuthOnly => {
+                Some(AuthMechanism::StoredKey)
+            }
+            _ => None,
+        };
+
+        let layer = self.dynamic();
+        let grok_environment = provider_id == grok_cli::PROVIDER_ID && !environment.is_empty();
+        let active = if grok_environment {
+            Some(AuthMechanism::Environment)
+        } else if provider_id == aperture::DEDICATED_PROVIDER_ID {
+            layer.dedicated.is_some().then_some(AuthMechanism::Gateway)
+        } else if layer
+            .aperture
+            .routes
+            .get(provider_id)
+            .is_some_and(|route| !route.passthrough)
+        {
+            if definition.supports_oauth && stored_mechanism == Some(AuthMechanism::OauthLogin) {
+                Some(AuthMechanism::OauthLogin)
+            } else {
+                Some(AuthMechanism::Gateway)
+            }
+        } else if stored.is_some() {
+            // A stored entry owns the provider even when it is of a kind the
+            // provider cannot use, exactly as resolution treats it.
+            stored_mechanism
+        } else if provider_id == grok_cli::PROVIDER_ID {
+            crate::grok_accounts::Accounts::new(self)
+                .has_saved_login()
+                .then_some(AuthMechanism::OauthLogin)
+        } else if definition.auth_kind == AuthKind::OAuthOnly {
+            None
+        } else {
+            // No stored entry: only the environment and the gateway files
+            // are consulted, neither of which blocks.
+            self.resolve_auth_with_optional_key(provider_id, None, true)
+                .ok()
+                .flatten()
+                .map(|auth| auth.mechanism())
+        };
+        let environment_shadowed = !environment.is_empty()
+            && definition.auth_kind != AuthKind::OAuthOnly
+            && matches!(
+                active,
+                Some(AuthMechanism::OauthLogin | AuthMechanism::StoredKey)
+            )
+            && provider_id != grok_cli::PROVIDER_ID;
+        AuthOverview {
+            active,
+            environment,
+            environment_shadowed,
+        }
+    }
+
+    /// `skip_stored` resolves as though `auth.json` held nothing for the
+    /// provider, which is how an environment key is reached from behind a
+    /// stored credential.
     fn resolve_auth_with_optional_key(
         &self,
         provider_id: &str,
         override_key: Option<&str>,
+        skip_stored: bool,
     ) -> Result<Option<Auth>, CatalogError> {
         let Some(definition) = provider_definition(provider_id) else {
             return Ok(None);
@@ -2757,7 +2996,9 @@ impl Catalog {
                 return Ok(None);
             }
             let override_credential = Credential::api_key(override_key);
-            return Ok(self.build_api_key_auth(definition, Some(&override_credential), "override"));
+            return Ok(self
+                .build_api_key_auth(definition, Some(&override_credential), "override")
+                .map(|auth| auth.via(AuthMechanism::Override)));
         }
 
         // pi-grok-cli's environment bypass: a bearer token with no refresh
@@ -2765,12 +3006,10 @@ impl Catalog {
         if provider_id == grok_cli::PROVIDER_ID
             && let Some(token) = environment_value(&self.environment, grok_cli::TOKEN_ENV)
         {
-            return Ok(Some(Auth::with_api_key(
-                token,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                grok_cli::TOKEN_ENV,
-            )));
+            return Ok(Some(
+                Auth::with_api_key(token, BTreeMap::new(), BTreeMap::new(), grok_cli::TOKEN_ENV)
+                    .via(AuthMechanism::Environment),
+            ));
         }
 
         let layer = self.dynamic();
@@ -2782,7 +3021,7 @@ impl Catalog {
             return Ok(layer
                 .dedicated
                 .is_some()
-                .then(|| Auth::placeholder("aperture gateway")));
+                .then(|| Auth::placeholder("aperture gateway").via(AuthMechanism::Gateway)));
         }
         // A proxied non-passthrough provider replaces its api-key auth with
         // the gateway placeholder so it stays in the model picker without a
@@ -2796,18 +3035,22 @@ impl Catalog {
         if let Some(route) = layer.aperture.routes.get(provider_id)
             && !route.passthrough
         {
-            if definition.supports_oauth
+            if !skip_stored
+                && definition.supports_oauth
                 && let Some(store) = &self.credentials
                 && let Some(stored) = self.read_stored_credential(store, provider_id)
                 && matches!(stored.kind(), CredentialKind::OAuth)
                 && let Ok(Some(auth)) = self.resolve_stored_oauth(provider_id, &stored)
             {
-                return Ok(Some(auth));
+                return Ok(Some(auth.via(AuthMechanism::OauthLogin)));
             }
-            return Ok(Some(Auth::placeholder("aperture proxy")));
+            return Ok(Some(
+                Auth::placeholder("aperture proxy").via(AuthMechanism::Gateway),
+            ));
         }
 
-        if let Some(store) = &self.credentials
+        if !skip_stored
+            && let Some(store) = &self.credentials
             && let Some(stored) = self.read_stored_credential(store, provider_id)
         {
             match stored.kind() {
@@ -2815,16 +3058,16 @@ impl Catalog {
                     if definition.auth_kind == AuthKind::OAuthOnly {
                         return Ok(None);
                     }
-                    return Ok(self.build_api_key_auth(
-                        definition,
-                        Some(&stored),
-                        "stored credential",
-                    ));
+                    return Ok(self
+                        .build_api_key_auth(definition, Some(&stored), "stored credential")
+                        .map(|auth| auth.via(AuthMechanism::StoredKey)));
                 }
                 CredentialKind::OAuth => {
                     // An OAuth credential owns its provider. Do not silently
                     // fall back to an ambient API key if refresh fails.
-                    return self.resolve_stored_oauth(provider_id, &stored);
+                    return Ok(self
+                        .resolve_stored_oauth(provider_id, &stored)?
+                        .map(|auth| auth.via(AuthMechanism::OauthLogin)));
                 }
                 CredentialKind::Other(_) => return Ok(None),
             }
@@ -2834,26 +3077,40 @@ impl Catalog {
         // `/grok-cli-accounts` keeps the provider usable, as upstream's
         // vault does.
         if provider_id == grok_cli::PROVIDER_ID {
+            if skip_stored {
+                return Ok(None);
+            }
             return Ok(crate::grok_accounts::Accounts::new(self)
                 .fallback_token()
                 .map(|token| {
                     Auth::with_api_key(token, BTreeMap::new(), BTreeMap::new(), "Grok CLI account")
+                        .via(AuthMechanism::OauthLogin)
                 }));
         }
         if definition.auth_kind == AuthKind::OAuthOnly {
             return Ok(None);
         }
-        let auth = self.build_api_key_auth(definition, None, "");
+        let auth = self.build_api_key_auth(definition, None, "").map(|auth| {
+            let mechanism = if auth.is_ambient() {
+                AuthMechanism::Ambient
+            } else {
+                AuthMechanism::Environment
+            };
+            auth.via(mechanism)
+        });
         // A configured OmniRoute gateway needs no key: the upstream extension
         // registers the provider with the public placeholder, so the models
         // stay in the picker and requests carry that bearer value.
         if auth.is_none() && provider_id == omniroute::OMNI_PROVIDER_ID && layer.omni.is_some() {
-            return Ok(Some(Auth::with_api_key(
-                omniroute::PUBLIC_API_KEY.to_owned(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                "OmniRoute public gateway",
-            )));
+            return Ok(Some(
+                Auth::with_api_key(
+                    omniroute::PUBLIC_API_KEY.to_owned(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    "OmniRoute public gateway",
+                )
+                .via(AuthMechanism::Gateway),
+            ));
         }
         Ok(auth)
     }
@@ -3408,6 +3665,29 @@ impl Catalog {
                 provider_ids: matches,
             }),
         }
+    }
+
+    /// [`Self::resolve_model`] for a `provider/model` reference whose
+    /// credential must come from `required`; see
+    /// [`Self::resolve_auth_requiring`].
+    pub fn resolve_model_requiring(
+        &self,
+        reference: &str,
+        required: AuthMechanism,
+    ) -> Result<ResolvedModel, CatalogError> {
+        let (provider_id, model_id) =
+            reference
+                .split_once('/')
+                .ok_or_else(|| CatalogError::UnknownModel {
+                    reference: reference.to_owned(),
+                })?;
+        let model =
+            self.model(provider_id, model_id)
+                .ok_or_else(|| CatalogError::UnknownModel {
+                    reference: reference.to_owned(),
+                })?;
+        let auth = self.resolve_auth_requiring(provider_id, required)?;
+        Ok(self.resolved_model(model, auth))
     }
 
     fn resolved_model(&self, mut model: llm::Model, auth: Auth) -> ResolvedModel {
@@ -4593,6 +4873,168 @@ mod tests {
             Err(CatalogError::UnknownModel { .. }) => {}
             _ => panic!("unknown qualified model should fail"),
         }
+    }
+
+    fn catalog_with_store(store: Arc<CredentialStore>, values: &[(&str, &str)]) -> Catalog {
+        Catalog::with_environment_and_file_exists(
+            Some(store),
+            test_environment(values),
+            Arc::new(|_| false),
+        )
+        .expect("catalog")
+    }
+
+    #[test]
+    fn resolution_names_the_mechanism_each_credential_came_from() {
+        let store = Arc::new(CredentialStore::in_memory());
+        store
+            .put(
+                "anthropic",
+                Credential::oauth("access", "refresh", i64::MAX),
+            )
+            .expect("store OAuth credential");
+        store
+            .put("groq", Credential::api_key("stored-groq"))
+            .expect("store API key");
+        let catalog = catalog_with_store(
+            store,
+            &[
+                ("ANTHROPIC_API_KEY", "ambient-key"),
+                ("OPENAI_API_KEY", "openai-key"),
+                ("GROQ_API_KEY", "ambient-groq"),
+            ],
+        );
+        let mechanism = |provider: &str| {
+            catalog
+                .resolve_auth(provider)
+                .expect("resolve")
+                .map(|auth| auth.mechanism())
+        };
+        assert_eq!(mechanism("anthropic"), Some(AuthMechanism::OauthLogin));
+        assert_eq!(mechanism("groq"), Some(AuthMechanism::StoredKey));
+        assert_eq!(mechanism("openai"), Some(AuthMechanism::Environment));
+        assert_eq!(mechanism("mistral"), None);
+        assert_eq!(
+            catalog
+                .resolve_auth_with_key("openai", "direct")
+                .expect("resolve")
+                .map(|auth| auth.mechanism()),
+            Some(AuthMechanism::Override)
+        );
+
+        // The screen-safe overview agrees with what resolution does, and
+        // says when an environment key sits behind a stored credential.
+        for provider in ["anthropic", "groq", "openai", "mistral"] {
+            assert_eq!(
+                catalog.auth_overview(provider).active,
+                mechanism(provider),
+                "{provider}"
+            );
+        }
+        assert!(catalog.auth_overview("anthropic").environment_shadowed);
+        assert!(catalog.auth_overview("groq").environment_shadowed);
+        assert!(!catalog.auth_overview("openai").environment_shadowed);
+        assert_eq!(
+            catalog.auth_overview("openai").environment,
+            ["OPENAI_API_KEY"]
+        );
+    }
+
+    #[test]
+    fn a_required_mechanism_is_used_or_refused_and_never_substituted() {
+        let store = Arc::new(CredentialStore::in_memory());
+        store
+            .put(
+                "anthropic",
+                Credential::oauth("access", "refresh", i64::MAX),
+            )
+            .expect("store OAuth credential");
+        let catalog =
+            catalog_with_store(Arc::clone(&store), &[("ANTHROPIC_API_KEY", "ambient-key")]);
+        let login = catalog
+            .resolve_auth_requiring("anthropic", AuthMechanism::OauthLogin)
+            .expect("the stored login");
+        assert_eq!(login.api_key(), Some("access"));
+        // The environment key can be asked for explicitly from behind it.
+        let key = catalog
+            .resolve_auth_requiring("anthropic", AuthMechanism::Environment)
+            .expect("the environment key");
+        assert_eq!(key.api_key(), Some("ambient-key"));
+
+        // Logging out leaves the environment key as what ordinary
+        // resolution finds. A request pinned to the login is refused.
+        store.delete("anthropic").expect("log out");
+        assert_eq!(
+            catalog
+                .resolve_auth("anthropic")
+                .expect("resolve")
+                .map(|auth| auth.mechanism()),
+            Some(AuthMechanism::Environment)
+        );
+        match catalog.resolve_auth_requiring("anthropic", AuthMechanism::OauthLogin) {
+            Err(CatalogError::AuthMechanismMismatch {
+                required: AuthMechanism::OauthLogin,
+                actual: Some(AuthMechanism::Environment),
+                ..
+            }) => {}
+            _ => panic!("a pinned login must not become an environment key"),
+        }
+        let model_id = catalog
+            .provider("anthropic")
+            .expect("provider")
+            .models()
+            .into_iter()
+            .next()
+            .expect("a model")
+            .id;
+        let error = catalog
+            .resolve_model_requiring(&format!("anthropic/{model_id}"), AuthMechanism::OauthLogin)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(error.contains("nothing was sent"), "{error}");
+        assert!(!error.contains("ambient-key"), "{error}");
+
+        // Nothing configured at all is the same refusal, not a panic.
+        match catalog.resolve_auth_requiring("mistral", AuthMechanism::StoredKey) {
+            Err(CatalogError::AuthMechanismMismatch { actual: None, .. }) => {}
+            _ => panic!("an unconfigured provider is refused"),
+        }
+    }
+
+    #[test]
+    fn gateway_and_grok_credentials_are_classified() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-auth-mechanism-{}-{}",
+            process::id(),
+            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).expect("agent dir");
+        write_omni_config(&directory, &["auto"]);
+        let catalog = gateway_catalog(&directory, &[("GROK_CLI_OAUTH_TOKEN", "grok-token")]);
+        assert_eq!(
+            catalog
+                .resolve_auth(omniroute::OMNI_PROVIDER_ID)
+                .expect("resolve")
+                .map(|auth| auth.mechanism()),
+            Some(AuthMechanism::Gateway)
+        );
+        assert_eq!(
+            catalog.auth_overview(omniroute::OMNI_PROVIDER_ID).active,
+            Some(AuthMechanism::Gateway)
+        );
+        assert_eq!(
+            catalog
+                .resolve_auth(grok_cli::PROVIDER_ID)
+                .expect("resolve")
+                .map(|auth| auth.mechanism()),
+            Some(AuthMechanism::Environment)
+        );
+        assert_eq!(
+            catalog.auth_overview(grok_cli::PROVIDER_ID).active,
+            Some(AuthMechanism::Environment)
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// A token endpoint whose status the test flips between calls. It also

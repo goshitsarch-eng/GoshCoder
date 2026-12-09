@@ -1096,9 +1096,15 @@ impl ProviderResponderFactory {
         let transport = self.clone();
         Arc::new(move |model, context, options| {
             let reference = format!("{}/{}", model.provider, model.id);
-            let resolved = catalog
-                .resolve_model(&reference)
-                .map_err(|error| error.to_string())?;
+            // A request that names its credential source is resolved against
+            // exactly that source and refused otherwise: the advisor must
+            // never move from a subscription login to a metered key because
+            // one disappeared and the other was lying around.
+            let resolved = match options.required_auth {
+                Some(required) => catalog.resolve_model_requiring(&reference, required),
+                None => catalog.resolve_model(&reference),
+            }
+            .map_err(|error| error.to_string())?;
             let mut credentials = ProviderCredentials::from_resolved_model(&resolved);
             if model.provider == grok_cli::PROVIDER_ID {
                 credentials = credentials.with_grok_cli_settings(
@@ -8429,6 +8435,7 @@ mod tests {
             cache_retention: None,
             session_id: "session-1".to_owned(),
             assistant_event_listener: None,
+            required_auth: None,
         }
     }
 

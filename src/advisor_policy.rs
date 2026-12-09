@@ -1,0 +1,3263 @@
+//! When a consultation is required: the application-enforced half of the
+//! advisor.
+//!
+//! Telling a model to ask for advice is a request. This module is the part
+//! that does not depend on the model agreeing: a [`Tracker`] watches the tool
+//! calls of a task and, at the decision points the policy names, refuses the
+//! next gated call until the advisor has been consulted.
+//!
+//! Everything here is deterministic. A gate opens or closes on counts, exit
+//! statuses, file paths and fixed command patterns, never on a model's
+//! reading of the situation, so the same sequence of tool calls always gets
+//! the same decisions and the tests can state them exactly. That has a cost,
+//! and the limits are worth being plain about:
+//!
+//! * **A shell command is classified by pattern.** [`analyze_shell`] knows the
+//!   usual ways a command line deletes, rewrites or publishes, and the usual
+//!   ways it edits files. A script that does the same through `python -c`, a
+//!   Makefile target or a program this file has never heard of is not
+//!   recognized. The gate is a tripwire for the common cases, not a sandbox;
+//!   the sandbox and approval rules GoshCoder already has are unaffected by
+//!   it and are never relaxed by it.
+//! * **"Subsystem" is a path heuristic** ([`subsystem_of`]): a top-level
+//!   directory, or the directory under a container such as `src/` or
+//!   `packages/`.
+//! * **Whether a change is architecturally significant is not detected at
+//!   all.** That trigger only changes what the primary model is told.
+//!
+//! The tracker never sends anything and holds no credentials. The session
+//! wiring in [`crate::advisor_runtime`] calls it around tool executions and
+//! consultations.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::advisor::{Category, GATE_PREFIX, Rules, Status, TOOL_NAME};
+
+/// Blocked calls in a row, with no consultation between them, before the run
+/// is paused for the user. A model that keeps retrying a gated call is not
+/// going to be talked out of it by an eleventh refusal.
+pub const MAX_BLOCKS_IN_A_ROW: u32 = 6;
+
+const WRITE_TOOL: &str = "write";
+const EDIT_TOOL: &str = "edit";
+const SHELL_TOOL: &str = "bash";
+const SUBMIT_PLAN_TOOL: &str = crate::plannotator::SUBMIT_TOOL_NAME;
+const RALPH_DONE_TOOL: &str = crate::ralph::DONE_TOOL_NAME;
+
+// ---------------------------------------------------------------------------
+// Gates
+
+/// A decision point at which the policy requires a consultation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Gate {
+    HighRisk,
+    Debugging,
+    Regression,
+    Planning,
+    MultiSubsystem,
+    StageCheckpoint,
+    PlanReview,
+    RalphCheckpoint,
+    FinalReview,
+    /// The user asked, in their prompt, for the advisor to be consulted.
+    UserRequest,
+}
+
+impl Gate {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::HighRisk => "high_risk",
+            Self::Debugging => "debugging",
+            Self::Regression => "regression",
+            Self::Planning => "planning",
+            Self::MultiSubsystem => "multi_subsystem",
+            Self::StageCheckpoint => "stage_checkpoint",
+            Self::PlanReview => "plan_review",
+            Self::RalphCheckpoint => "ralph_checkpoint",
+            Self::FinalReview => "final_review",
+            Self::UserRequest => "user_request",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::HighRisk => "High-risk operation",
+            Self::Debugging => "Repeated failures",
+            Self::Regression => "Regression",
+            Self::Planning => "Planning",
+            Self::MultiSubsystem => "Multiple subsystems",
+            Self::StageCheckpoint => "Stage checkpoint",
+            Self::PlanReview => "Plan review",
+            Self::RalphCheckpoint => "Ralph checkpoint",
+            Self::FinalReview => "Final review",
+            Self::UserRequest => "Requested by the user",
+        }
+    }
+
+    /// The consultation category that fits the gate.
+    pub const fn category(self) -> Category {
+        match self {
+            Self::HighRisk => Category::RiskAssessment,
+            Self::Debugging | Self::Regression | Self::RalphCheckpoint => Category::Debugging,
+            Self::Planning | Self::PlanReview | Self::UserRequest => Category::Planning,
+            Self::MultiSubsystem => Category::Architecture,
+            Self::StageCheckpoint => Category::CodeReview,
+            Self::FinalReview => Category::FinalVerification,
+        }
+    }
+
+    /// Whether the gate holds a tool call back, as opposed to asking for one
+    /// more turn at the end of a run.
+    const fn blocks_tools(self) -> bool {
+        !matches!(self, Self::FinalReview | Self::UserRequest)
+    }
+}
+
+/// What the tracker decided about a tool call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Decision {
+    Allow,
+    /// The call is refused; the model can consult and try again.
+    Block {
+        gates: Vec<Gate>,
+        message: String,
+    },
+    /// The call is refused and the run should stop for the user: a required
+    /// consultation cannot be had.
+    Pause {
+        message: String,
+    },
+}
+
+/// How many advisor requests the primary model may cause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub per_task: u32,
+    pub per_session: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            per_task: 8,
+            per_session: 40,
+        }
+    }
+}
+
+/// Which request limit was reached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitHit {
+    PerTask(u32),
+    PerSession(u32),
+}
+
+impl LimitHit {
+    pub fn message(self) -> String {
+        match self {
+            Self::PerTask(limit) => {
+                format!("the limit of {limit} advisor requests for one task has been reached")
+            }
+            Self::PerSession(limit) => {
+                format!("the limit of {limit} advisor requests for this session has been reached")
+            }
+        }
+    }
+}
+
+/// Where a task is, for display.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Idle,
+    Planning,
+    Implementing,
+    Debugging,
+    Reviewed,
+    /// A gate is waiting on a consultation.
+    AwaitingAdvice,
+    Paused,
+}
+
+impl Phase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Planning => "planning",
+            Self::Implementing => "implementing",
+            Self::Debugging => "debugging",
+            Self::Reviewed => "reviewed",
+            Self::AwaitingAdvice => "waiting on the advisor",
+            Self::Paused => "paused for you",
+        }
+    }
+}
+
+/// The tracker's state, for the status display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub task: u64,
+    pub phase: Phase,
+    /// File-changing calls in the task.
+    pub changes: u32,
+    pub consultations: u32,
+    pub task_requests: u32,
+    pub session_requests: u32,
+    pub limits: Limits,
+    /// The longest current run of failures of one command.
+    pub failure_streak: u32,
+    /// Gates waiting on a consultation, with the recorded reason.
+    pub waiting: Vec<(Gate, String)>,
+    pub paused: Option<String>,
+    pub final_review_due: bool,
+    pub last_status: Option<Status>,
+    pub overrides: u32,
+}
+
+/// What a consultation settled.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Resolution {
+    pub cleared: Vec<Gate>,
+    /// Gates still waiting, with why the consultation did not clear them.
+    pub remaining: Vec<(Gate, String)>,
+}
+
+// ---------------------------------------------------------------------------
+// Shell command analysis
+
+/// Why an operation is treated as high-risk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Risk {
+    /// A stable identifier for the kind of operation.
+    pub kind: &'static str,
+    /// What it does, for the gate's message.
+    pub what: &'static str,
+}
+
+/// What [`analyze_shell`] could tell about a command line.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Shell {
+    /// Whether it changes files in a way this module recognizes.
+    pub mutating: bool,
+    pub risk: Option<Risk>,
+    /// The commands whose outcome is worth following across runs, such as
+    /// `cargo test`. `None` for a line of nothing but look-ups.
+    pub signature: Option<String>,
+    /// Whether a zero exit status means those commands succeeded. It does
+    /// not when their output is piped into something else.
+    pub exit_reliable: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Segment {
+    words: Vec<String>,
+    /// Files the command's output is redirected into.
+    redirects: Vec<String>,
+    /// Whether its output is piped into the next command.
+    piped: bool,
+    /// Whether it reads the previous command's output.
+    fed: bool,
+}
+
+/// Splits a command line into simple commands.
+///
+/// This is a reading aid, not a shell: it understands quoting, the command
+/// separators, redirections, comments and here-documents (whose bodies are
+/// data, not commands), and nothing about expansion.
+fn segments(command: &str) -> Vec<Segment> {
+    struct Lexer {
+        out: Vec<Segment>,
+        current: Segment,
+        word: String,
+        in_word: bool,
+        redirect_next: bool,
+        skip_next: bool,
+        heredoc_next: Option<bool>,
+        heredocs: Vec<(String, bool)>,
+    }
+    impl Lexer {
+        fn flush_word(&mut self) {
+            if !self.in_word {
+                return;
+            }
+            let word = std::mem::take(&mut self.word);
+            self.in_word = false;
+            if let Some(strip) = self.heredoc_next.take() {
+                self.heredocs.push((word, strip));
+            } else if self.skip_next {
+                self.skip_next = false;
+            } else if self.redirect_next {
+                self.redirect_next = false;
+                self.current.redirects.push(word);
+            } else {
+                self.current.words.push(word);
+            }
+        }
+
+        fn flush_segment(&mut self, piped: bool) {
+            self.flush_word();
+            self.redirect_next = false;
+            self.skip_next = false;
+            let mut finished = std::mem::take(&mut self.current);
+            if !finished.words.is_empty() || !finished.redirects.is_empty() {
+                finished.piped = piped;
+                self.out.push(finished);
+            }
+            self.current.fed = piped;
+        }
+
+        /// Drops a file-descriptor number written directly before a
+        /// redirection (`2>`), which is not an argument.
+        fn before_redirect(&mut self) {
+            if self.in_word && self.word.bytes().all(|byte| byte.is_ascii_digit()) {
+                self.word.clear();
+                self.in_word = false;
+            } else {
+                self.flush_word();
+            }
+        }
+    }
+
+    let chars = command.chars().collect::<Vec<_>>();
+    let at = |index: usize| chars.get(index).copied();
+    let mut lexer = Lexer {
+        out: Vec::new(),
+        current: Segment::default(),
+        word: String::new(),
+        in_word: false,
+        redirect_next: false,
+        skip_next: false,
+        heredoc_next: None,
+        heredocs: Vec::new(),
+    };
+    let mut index = 0;
+    while let Some(character) = at(index) {
+        match character {
+            '\\' => {
+                if let Some(next) = at(index + 1) {
+                    if next != '\n' {
+                        lexer.word.push(next);
+                        lexer.in_word = true;
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            '\'' => {
+                lexer.in_word = true;
+                index += 1;
+                while let Some(inner) = at(index) {
+                    index += 1;
+                    if inner == '\'' {
+                        break;
+                    }
+                    lexer.word.push(inner);
+                }
+            }
+            '"' => {
+                lexer.in_word = true;
+                index += 1;
+                while let Some(inner) = at(index) {
+                    index += 1;
+                    if inner == '"' {
+                        break;
+                    }
+                    if inner == '\\'
+                        && let Some(escaped) = at(index)
+                    {
+                        lexer.word.push(escaped);
+                        index += 1;
+                        continue;
+                    }
+                    lexer.word.push(inner);
+                }
+            }
+            '#' if !lexer.in_word => {
+                while at(index).is_some_and(|inner| inner != '\n') {
+                    index += 1;
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                lexer.flush_word();
+                index += 1;
+            }
+            '\n' => {
+                lexer.flush_segment(false);
+                index += 1;
+                for (delimiter, strip_tabs) in std::mem::take(&mut lexer.heredocs) {
+                    while index < chars.len() {
+                        let end = chars[index..]
+                            .iter()
+                            .position(|inner| *inner == '\n')
+                            .map_or(chars.len(), |offset| index + offset);
+                        let line = chars[index..end].iter().collect::<String>();
+                        index = (end + 1).min(chars.len());
+                        let line = if strip_tabs {
+                            line.trim_start_matches('\t')
+                        } else {
+                            line.as_str()
+                        };
+                        if line.trim_end_matches('\r') == delimiter {
+                            break;
+                        }
+                    }
+                }
+            }
+            ';' => {
+                lexer.flush_segment(false);
+                index += 1;
+            }
+            '&' => match at(index + 1) {
+                Some('&') => {
+                    lexer.flush_segment(false);
+                    index += 2;
+                }
+                Some('>') => {
+                    lexer.flush_word();
+                    lexer.redirect_next = true;
+                    index += 2;
+                    if at(index) == Some('>') {
+                        index += 1;
+                    }
+                }
+                _ => {
+                    lexer.flush_segment(false);
+                    index += 1;
+                }
+            },
+            '|' => {
+                if at(index + 1) == Some('|') {
+                    lexer.flush_segment(false);
+                    index += 2;
+                } else {
+                    lexer.flush_segment(true);
+                    index += 1;
+                    if at(index) == Some('&') {
+                        index += 1;
+                    }
+                }
+            }
+            '(' | ')' | '`' => {
+                lexer.flush_segment(false);
+                index += 1;
+            }
+            '>' => {
+                lexer.before_redirect();
+                index += 1;
+                if at(index) == Some('>') {
+                    index += 1;
+                }
+                if at(index) == Some('|') {
+                    index += 1;
+                }
+                if at(index) == Some('&') {
+                    // `>&2` duplicates a descriptor; `>&file` writes a file.
+                    index += 1;
+                    let start = index;
+                    while at(index).is_some_and(|inner| inner.is_ascii_digit() || inner == '-') {
+                        index += 1;
+                    }
+                    if index == start {
+                        lexer.redirect_next = true;
+                    }
+                } else {
+                    lexer.redirect_next = true;
+                }
+            }
+            '<' => {
+                lexer.before_redirect();
+                if at(index + 1) == Some('<') {
+                    if at(index + 2) == Some('<') {
+                        // A here-string: the next word is ordinary data.
+                        index += 3;
+                        lexer.skip_next = true;
+                    } else {
+                        index += 2;
+                        let strip_tabs = at(index) == Some('-');
+                        if strip_tabs {
+                            index += 1;
+                        }
+                        lexer.heredoc_next = Some(strip_tabs);
+                    }
+                } else {
+                    index += 1;
+                    if at(index) != Some('(') {
+                        lexer.skip_next = true;
+                    }
+                }
+            }
+            other => {
+                lexer.word.push(other);
+                lexer.in_word = true;
+                index += 1;
+            }
+        }
+    }
+    lexer.flush_segment(false);
+    lexer.out
+}
+
+/// A simple command with its wrappers (`sudo`, `env`, `VAR=value`) removed.
+struct Simple<'a> {
+    program: String,
+    args: &'a [String],
+    elevated: bool,
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.as_bytes()[0].is_ascii_digit()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+fn simple(segment: &Segment) -> Option<Simple<'_>> {
+    let mut words = segment.words.as_slice();
+    let mut elevated = false;
+    loop {
+        let first = words.first()?;
+        if is_assignment(first) {
+            words = &words[1..];
+            continue;
+        }
+        let skip_options = |rest: &mut &[String]| {
+            while rest.first().is_some_and(|word| {
+                word.starts_with('-') || word.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                *rest = &rest[1..];
+            }
+        };
+        match basename(first) {
+            "sudo" | "doas" => {
+                elevated = true;
+                words = &words[1..];
+                skip_options(&mut words);
+            }
+            "env" | "time" | "nohup" | "command" | "builtin" | "exec" | "nice" | "ionice"
+            | "stdbuf" | "xargs" | "watch" | "then" | "do" | "else" | "elif" | "if" | "while"
+            | "until" | "{" | "!" => {
+                words = &words[1..];
+                skip_options(&mut words);
+            }
+            "timeout" => {
+                words = &words[1..];
+                skip_options(&mut words);
+                // The duration, when it has a unit (`30s`).
+                if words
+                    .first()
+                    .is_some_and(|word| word.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                {
+                    words = &words[1..];
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(Simple {
+        program: basename(&words[0]).to_ascii_lowercase(),
+        args: &words[1..],
+        elevated,
+    })
+}
+
+impl Simple<'_> {
+    /// The words that are not options.
+    fn plain(&self) -> impl Iterator<Item = &str> {
+        self.args
+            .iter()
+            .map(String::as_str)
+            .filter(|word| !word.starts_with('-'))
+    }
+
+    /// The subcommand: the first word that is not an option. For `git`,
+    /// options that take a value (`-C dir`, `-c key=value`) are skipped with
+    /// it.
+    fn sub(&self) -> Option<&str> {
+        let mut args = self.args.iter().map(String::as_str);
+        while let Some(word) = args.next() {
+            if self.program == "git" && matches!(word, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                args.next();
+                continue;
+            }
+            if !word.starts_with('-') {
+                return Some(word);
+            }
+        }
+        None
+    }
+
+    /// The plain words after the subcommand.
+    fn operands(&self) -> Vec<&str> {
+        let sub = self.sub();
+        let mut seen = false;
+        self.plain()
+            .filter(|word| {
+                if !seen && Some(*word) == sub {
+                    seen = true;
+                    return false;
+                }
+                seen
+            })
+            .collect()
+    }
+
+    fn has(&self, long: &[&str]) -> bool {
+        self.args.iter().any(|word| {
+            long.iter().any(|flag| {
+                word == flag
+                    || word
+                        .strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+    }
+
+    /// Whether a short option is present, alone or in a cluster (`-rf`).
+    fn short(&self, letters: &[char]) -> bool {
+        self.args.iter().any(|word| {
+            word.starts_with('-')
+                && !word.starts_with("--")
+                && word.chars().skip(1).any(|letter| letters.contains(&letter))
+        })
+    }
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+/// Programs whose non-zero exit is an answer, not a failure.
+const ROUTINE: &[&str] = &[
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "diff", "cmp", "comm", "test", "[", "[[", "find",
+    "fd", "ls", "cat", "head", "tail", "wc", "stat", "file", "which", "whereis", "type", "hash",
+    "pgrep", "pidof", "ps", "kill", "pkill", "killall", "true", "false", ":", "sleep", "echo",
+    "printf", "cd", "pushd", "popd", "pwd", "export", "set", "unset", "source", ".", "read",
+    "wait", "lsof", "ss", "netstat", "nc", "ping", "curl", "wget", "sort", "uniq", "cut", "tr",
+    "awk", "sed", "jq", "xxd", "less", "more", "tee", "mkdir", "touch", "date", "env", "tree",
+    "du", "df", "basename", "dirname", "realpath", "readlink", "column", "nl", "rev", "tac",
+];
+
+const GIT_QUERIES: &[&str] = &[
+    "diff",
+    "grep",
+    "status",
+    "log",
+    "show",
+    "ls-files",
+    "ls-remote",
+    "rev-parse",
+    "branch",
+    "merge-base",
+    "cat-file",
+    "remote",
+    "config",
+    "describe",
+    "blame",
+    "shortlog",
+    "tag",
+    "reflog",
+    "stash",
+    "fetch",
+];
+
+/// Programs whose first plain word names what they do.
+const WITH_SUBCOMMANDS: &[&str] = &[
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "go",
+    "make",
+    "gmake",
+    "just",
+    "git",
+    "docker",
+    "podman",
+    "kubectl",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "mvnw",
+    "dotnet",
+    "deno",
+    "poetry",
+    "uv",
+    "pip",
+    "pip3",
+    "bundle",
+    "rake",
+    "mix",
+    "swift",
+    "zig",
+    "nx",
+    "turbo",
+    "task",
+    "tox",
+    "nox",
+    "composer",
+    "terraform",
+    "helm",
+    "rails",
+    "php",
+    "npx",
+    "bunx",
+    "pnpx",
+];
+
+const INTERPRETERS: &[&str] = &[
+    "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh", "php", "lua", "tsx",
+    "ts-node",
+];
+
+/// The label a command is followed by across runs.
+fn label(command: &Simple<'_>) -> String {
+    let program = command.program.as_str();
+    let plain = |word: &str| {
+        word.len() <= 48
+            && !word.contains('=')
+            && word.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.' | b'/')
+            })
+    };
+    if program.starts_with("python")
+        && let Some(position) = command.args.iter().position(|word| word == "-m")
+        && let Some(module) = command.args.get(position + 1)
+    {
+        return format!("{program} -m {module}");
+    }
+    if WITH_SUBCOMMANDS.contains(&program) {
+        let mut words = vec![program];
+        let sub = command.sub().filter(|word| plain(word));
+        words.extend(sub);
+        // `npm run test` and `cargo xtask ci` are named by the second word.
+        if matches!(sub, Some("run" | "run-script" | "exec" | "xtask" | "x"))
+            && let Some(script) = command
+                .operands()
+                .first()
+                .copied()
+                .filter(|word| plain(word))
+        {
+            words.push(script);
+        }
+        return words.join(" ");
+    }
+    if INTERPRETERS.contains(&program)
+        && let Some(script) = command.plain().next().filter(|word| plain(word))
+    {
+        return format!("{program} {script}");
+    }
+    program.to_owned()
+}
+
+fn is_routine(command: &Simple<'_>) -> bool {
+    let program = command.program.as_str();
+    if program == "git" {
+        return command.sub().is_none_or(|sub| GIT_QUERIES.contains(&sub));
+    }
+    ROUTINE.contains(&program)
+}
+
+fn scratch_target(target: &str) -> bool {
+    target == "-"
+        || target.starts_with("/dev/")
+        || target.starts_with("/tmp/")
+        || target.starts_with("/var/tmp/")
+        || target.starts_with("/proc/")
+        || target.starts_with("$TMPDIR")
+        || target.starts_with("${TMPDIR")
+}
+
+/// Whether a command changes files in a way this module recognizes.
+fn mutates(command: &Simple<'_>, segment: &Segment) -> bool {
+    if segment
+        .redirects
+        .iter()
+        .any(|target| !scratch_target(target))
+    {
+        return true;
+    }
+    let sub = command.sub().unwrap_or_default();
+    let checking = command.has(&["--check", "--diff", "--dry-run", "-n", "--list-different"]);
+    match command.program.as_str() {
+        "rm" | "mv" | "cp" | "rmdir" | "chmod" | "chown" | "chgrp" | "ln" | "dd" | "truncate"
+        | "install" | "patch" | "rsync" | "shred" | "unzip" => true,
+        "mkdir" | "touch" | "tee" => command.plain().any(|target| !scratch_target(target)),
+        "tar" => {
+            command.has(&["--extract", "--get"])
+                || command
+                    .args
+                    .first()
+                    .is_some_and(|word| !word.starts_with("--") && word.contains('x'))
+        }
+        "sed" => command.has(&["--in-place"]) || command.short(&['i']),
+        "perl" | "ruby" => command.short(&['i']),
+        "awk" | "gawk" => command
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "-i" && pair[1] == "inplace"),
+        "git" => {
+            matches!(
+                sub,
+                "commit"
+                    | "apply"
+                    | "am"
+                    | "checkout"
+                    | "switch"
+                    | "restore"
+                    | "reset"
+                    | "merge"
+                    | "rebase"
+                    | "cherry-pick"
+                    | "revert"
+                    | "pull"
+                    | "mv"
+                    | "rm"
+                    | "clean"
+            ) || (sub == "stash"
+                && !matches!(command.operands().first().copied(), Some("list" | "show")))
+        }
+        "cargo" => match sub {
+            "fmt" => !checking && !command.args.iter().any(|word| word == "--check"),
+            "clippy" => command.has(&["--fix"]),
+            "fix" | "add" | "remove" | "rm" | "update" | "init" | "new" | "generate" => true,
+            _ => false,
+        },
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(
+            sub,
+            "install"
+                | "i"
+                | "add"
+                | "remove"
+                | "rm"
+                | "uninstall"
+                | "un"
+                | "update"
+                | "upgrade"
+                | "up"
+                | "init"
+                | "ci"
+                | "dedupe"
+                | "link"
+        ),
+        "go" => {
+            matches!(sub, "get" | "fmt" | "generate")
+                || (sub == "mod"
+                    && matches!(
+                        command.operands().first().copied(),
+                        Some("tidy" | "init" | "edit" | "vendor")
+                    ))
+        }
+        "poetry" | "uv" | "pipenv" => {
+            matches!(sub, "add" | "remove" | "lock" | "update" | "init" | "sync")
+        }
+        "composer" => matches!(sub, "require" | "remove" | "update" | "install"),
+        "bundle" => matches!(sub, "add" | "remove" | "update" | "install"),
+        "rustfmt" | "black" | "isort" | "autopep8" | "yapf" | "swiftformat" | "stylua" => !checking,
+        "gofmt" | "goimports" | "shfmt" => command.short(&['w']),
+        "clang-format" => command.short(&['i']),
+        "prettier" => command.has(&["--write"]) || command.short(&['w']),
+        "ruff" => (sub == "format" && !checking) || command.has(&["--fix", "--unsafe-fixes"]),
+        "eslint" | "stylelint" | "biome" | "rubocop" | "oxlint" | "tslint" | "standard" => {
+            command.has(&[
+                "--fix",
+                "--write",
+                "--apply",
+                "--autocorrect",
+                "--autocorrect-all",
+            ]) || (command.program == "rubocop" && command.short(&['a', 'A']))
+        }
+        "deno" | "zig" | "terraform" | "dprint" | "mix" | "dart" => {
+            matches!(sub, "fmt" | "format") && !checking
+        }
+        _ => false,
+    }
+}
+
+const PUBLISHERS: &[(&str, &[&str])] = &[
+    ("npm", &["publish", "unpublish", "deprecate"]),
+    ("pnpm", &["publish"]),
+    ("yarn", &["publish"]),
+    ("bun", &["publish"]),
+    ("cargo", &["publish", "yank"]),
+    ("twine", &["upload"]),
+    ("poetry", &["publish"]),
+    ("uv", &["publish"]),
+    ("gem", &["push", "yank"]),
+    ("docker", &["push"]),
+    ("podman", &["push"]),
+    ("vsce", &["publish"]),
+    ("terraform", &["apply", "destroy", "import", "taint"]),
+    ("tofu", &["apply", "destroy"]),
+    ("pulumi", &["up", "destroy", "refresh"]),
+    (
+        "kubectl",
+        &[
+            "apply", "delete", "replace", "patch", "scale", "rollout", "drain", "cordon", "create",
+            "edit", "set",
+        ],
+    ),
+    (
+        "helm",
+        &["install", "upgrade", "uninstall", "delete", "rollback"],
+    ),
+    ("ansible-playbook", &[]),
+    ("dropdb", &[]),
+    ("shutdown", &[]),
+    ("reboot", &[]),
+    ("halt", &[]),
+    ("poweroff", &[]),
+];
+
+const DATABASE_CLIENTS: &[&str] = &[
+    "psql",
+    "mysql",
+    "mariadb",
+    "sqlite3",
+    "sqlcmd",
+    "mongosh",
+    "mongo",
+    "clickhouse-client",
+    "duckdb",
+    "cqlsh",
+    "bq",
+];
+
+const DESTRUCTIVE_SQL: &[&str] = &[
+    "drop table",
+    "drop database",
+    "drop schema",
+    "drop index",
+    "drop column",
+    "truncate table",
+    "truncate ",
+    "dropdatabase(",
+    ".drop(",
+    "delete from",
+];
+
+/// The recognized high-risk shapes of one simple command.
+fn risk_of(
+    command: &Simple<'_>,
+    previous: Option<&str>,
+    segment: &Segment,
+    lowered: &str,
+) -> Option<Risk> {
+    let risk = |kind, what| Some(Risk { kind, what });
+    if command.elevated {
+        return risk("elevated", "runs with elevated privileges (sudo)");
+    }
+    let program = command.program.as_str();
+    let sub = command.sub().unwrap_or_default();
+    let operands = command.operands();
+    match program {
+        "rm" if command.short(&['r', 'R']) || command.has(&["--recursive"]) => {
+            return risk("recursive-delete", "deletes a directory tree");
+        }
+        "git" => match sub {
+            "push"
+                if command.has(&[
+                    "--force",
+                    "--force-with-lease",
+                    "--mirror",
+                    "--delete",
+                    "--prune",
+                ]) || command.short(&['f', 'd'])
+                    || operands
+                        .iter()
+                        .any(|word| word.starts_with('+') || word.starts_with(':')) =>
+            {
+                return risk("git-force-push", "rewrites or deletes history on a remote");
+            }
+            "reset" if command.has(&["--hard"]) => {
+                return risk("git-reset-hard", "discards commits and uncommitted work");
+            }
+            "clean" if command.short(&['f']) || command.has(&["--force"]) => {
+                return risk("git-clean", "deletes untracked files");
+            }
+            "checkout" | "restore" | "switch"
+                if command.short(&['f'])
+                    || command.has(&["--force", "--discard-changes"])
+                    || operands.iter().any(|word| matches!(*word, "." | ":/")) =>
+            {
+                return risk("git-discard", "discards uncommitted work across the tree");
+            }
+            "branch" if command.short(&['D']) => {
+                return risk("git-branch-delete", "force-deletes a branch");
+            }
+            "stash" if matches!(operands.first().copied(), Some("drop" | "clear")) => {
+                return risk("git-stash-drop", "deletes stashed work");
+            }
+            "rebase" | "filter-branch" | "filter-repo" => {
+                return risk("git-history-rewrite", "rewrites commit history");
+            }
+            _ => {}
+        },
+        "dd" if command.args.iter().any(|word| word.starts_with("of=")) => {
+            return risk("raw-write", "writes raw data over a file or device");
+        }
+        "shred" | "wipefs" | "fdisk" | "parted" | "sfdisk" => {
+            return risk("disk", "destroys data on a file or disk");
+        }
+        "chmod" | "chown" | "chgrp" if command.short(&['R']) || command.has(&["--recursive"]) => {
+            return risk(
+                "recursive-permissions",
+                "changes permissions across a directory tree",
+            );
+        }
+        "find"
+            if command.args.iter().any(|word| word == "-delete")
+                || command.args.windows(2).any(|pair| {
+                    matches!(pair[0].as_str(), "-exec" | "-execdir" | "-ok")
+                        && basename(&pair[1]) == "rm"
+                }) =>
+        {
+            return risk("find-delete", "deletes every file a search matches");
+        }
+        "docker" | "podman"
+            if operands.first().copied() == Some("prune")
+                || sub == "prune"
+                || (sub == "volume" && operands.first().copied() == Some("rm")) =>
+        {
+            return risk("container-prune", "deletes container data");
+        }
+        "gh" if matches!(
+            (sub, operands.first().copied()),
+            ("release", Some("create" | "delete"))
+                | ("pr", Some("merge"))
+                | ("repo", Some("delete" | "archive" | "rename"))
+        ) =>
+        {
+            return risk(
+                "publish",
+                "publishes or changes something outside this machine",
+            );
+        }
+        "cargo" if matches!(sub, "add" | "remove" | "rm") => {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "npm" | "pnpm" | "yarn" | "bun"
+            if matches!(sub, "add" | "remove" | "uninstall" | "un" | "rm")
+                || (matches!(sub, "install" | "i") && !operands.is_empty()) =>
+        {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "go" if sub == "get" && !operands.is_empty() => {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "poetry" | "uv" | "pipenv" | "bundle" if matches!(sub, "add" | "remove") => {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "composer" if matches!(sub, "require" | "remove") => {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "dotnet" if sub == "add" && operands.contains(&"package") => {
+            return risk("dependency", "changes the project's dependencies");
+        }
+        "redis-cli"
+            if command.args.iter().any(|word| {
+                matches!(word.to_ascii_lowercase().as_str(), "flushall" | "flushdb")
+            }) =>
+        {
+            return risk("database", "deletes database contents");
+        }
+        "prisma" | "rails" | "rake" | "diesel" | "sqlx"
+            if command.args.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "reset" | "drop" | "db:drop" | "db:reset" | "--force-reset" | "db:schema:load"
+                )
+            }) =>
+        {
+            return risk("database", "drops or resets a database");
+        }
+        _ => {}
+    }
+    if DATABASE_CLIENTS.contains(&program)
+        && DESTRUCTIVE_SQL
+            .iter()
+            .any(|needle| lowered.contains(needle))
+    {
+        return risk("database", "runs destructive SQL");
+    }
+    if SHELLS.contains(&program)
+        && segment.fed
+        && previous.is_some_and(|program| matches!(program, "curl" | "wget" | "fetch"))
+    {
+        return risk("remote-script", "runs a script downloaded from the network");
+    }
+    if let Some((_, subs)) = PUBLISHERS.iter().find(|(name, _)| *name == program)
+        && (subs.is_empty() || subs.contains(&sub))
+    {
+        return risk(
+            "publish",
+            "publishes, deploys or changes something outside this workspace",
+        );
+    }
+    if sub == "deploy" || (program == "gcloud" && operands.contains(&"deploy")) {
+        return risk("publish", "deploys outside this workspace");
+    }
+    None
+}
+
+/// Classifies a shell command line by pattern. See the module documentation
+/// for what this can and cannot see.
+pub fn analyze_shell(command: &str) -> Shell {
+    analyze_shell_at(command, 0)
+}
+
+fn analyze_shell_at(command: &str, depth: usize) -> Shell {
+    let lowered = command.to_ascii_lowercase();
+    let segments = segments(command);
+    let mut shell = Shell {
+        exit_reliable: true,
+        ..Shell::default()
+    };
+    let mut labels = Vec::new();
+    let mut previous: Option<String> = None;
+    for segment in &segments {
+        let Some(command) = simple(segment) else {
+            // Nothing but assignments, or a bare redirection (`> file`).
+            if segment
+                .redirects
+                .iter()
+                .any(|target| !scratch_target(target))
+            {
+                shell.mutating = true;
+            }
+            previous = None;
+            continue;
+        };
+        // `bash -c '…'` and `eval '…'` are read as the command they run.
+        let nested = if SHELLS.contains(&command.program.as_str()) {
+            command
+                .args
+                .iter()
+                .position(|word| word == "-c" || (word.starts_with('-') && word.ends_with('c')))
+                .and_then(|position| command.args.get(position + 1))
+                .cloned()
+        } else if command.program == "eval" {
+            Some(command.args.join(" "))
+        } else {
+            None
+        };
+        if let Some(script) = nested.filter(|_| depth < 3) {
+            let inner = analyze_shell_at(&script, depth + 1);
+            shell.mutating |= inner.mutating;
+            shell.exit_reliable &= inner.exit_reliable && !segment.piped;
+            if shell.risk.is_none() {
+                shell.risk = inner.risk;
+            }
+            if let Some(signature) = inner.signature {
+                labels.push(signature);
+            }
+            if command.elevated && shell.risk.is_none() {
+                shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
+            }
+        } else {
+            shell.mutating |= mutates(&command, segment);
+            if shell.risk.is_none() {
+                shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
+            }
+            if !is_routine(&command) {
+                labels.push(label(&command));
+                shell.exit_reliable &= !segment.piped;
+            }
+        }
+        previous = Some(command.program);
+    }
+    labels.dedup();
+    if !labels.is_empty() {
+        labels.truncate(3);
+        shell.signature = Some(labels.join(" && "));
+    }
+    shell
+}
+
+/// Whether output carries one of the unmistakable failure lines of a common
+/// toolchain.
+///
+/// Used only where the exit status says nothing, which is when a command's
+/// output was piped into `tail` or `grep`. It is a fixed list of markers, so
+/// it misses what it does not list.
+pub fn output_reports_failure(output: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "test result: FAILED",
+        "error: could not compile",
+        "error[E",
+        "Traceback (most recent call last)",
+        "FAILED (failures=",
+        "FAILED (errors=",
+        "npm ERR!",
+        "error TS",
+        "--- FAIL:",
+        "make: *** [",
+        "BUILD FAILED",
+        "Segmentation fault",
+        "panicked at",
+        "FAILURE: Build failed",
+        "Compilation failed",
+    ];
+    if MARKERS.iter().any(|marker| output.contains(marker)) {
+        return true;
+    }
+    output.lines().any(|line| {
+        let line = line.trim();
+        let counted = |word: &str| {
+            line.split(word).next().is_some_and(|before| {
+                line.contains(word)
+                    && before
+                        .trim_end()
+                        .rsplit(|character: char| !character.is_ascii_digit())
+                        .next()
+                        .is_some_and(|digits| digits.parse::<u32>().is_ok_and(|count| count > 0))
+            })
+        };
+        // pytest's `== 1 failed, 3 passed ==`, jest's `Tests: 1 failed`,
+        // vitest's `Test Files  1 failed`, mocha's `1 failing`, go's `FAIL`.
+        (line.starts_with('=') && (counted(" failed") || counted(" error")))
+            || ((line.starts_with("Tests:")
+                || line.starts_with("Test Files")
+                || line.starts_with("Test Suites:"))
+                && counted(" failed"))
+            || (counted(" failing") && line.split_whitespace().count() == 2)
+            || line == "FAIL"
+            || line.starts_with("FAIL\t")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+/// A path as the workspace sees it: relative to a root when it is under one,
+/// with `.` and `..` resolved lexically.
+pub fn normalize_path(path: &str, roots: &[String]) -> String {
+    let path = path.trim().replace('\\', "/");
+    let relative = roots
+        .iter()
+        .filter(|root| !root.is_empty())
+        .find_map(|root| {
+            let root = root.trim_end_matches('/');
+            path.strip_prefix(root)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+        .unwrap_or(&path);
+    let absolute = relative.starts_with('/') && relative.len() == path.len();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+const CONTAINER_DIRS: &[&str] = &[
+    "src",
+    "lib",
+    "app",
+    "packages",
+    "apps",
+    "crates",
+    "libs",
+    "services",
+    "modules",
+    "pkg",
+    "cmd",
+    "internal",
+    "components",
+    "plugins",
+];
+
+const ANCILLARY_DIRS: &[&str] = &[
+    "docs",
+    "doc",
+    "test",
+    "tests",
+    "spec",
+    "specs",
+    "__tests__",
+    "examples",
+    "example",
+    "benches",
+    "fixtures",
+    "testdata",
+    "scripts",
+    ".github",
+    ".vscode",
+    ".goshcoder",
+    ".pi",
+];
+
+/// The part of the project a file belongs to, as far as its path says.
+///
+/// A top-level directory is an area; under a container directory (`src/`,
+/// `packages/`, …) the next level is. Root-level files, and the directories
+/// that accompany code rather than divide it (tests, docs, examples), count
+/// for nothing, so that "code plus its tests plus its docs" is one area.
+pub fn subsystem_of(path: &str) -> Option<String> {
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    if parts.len() < 2 || parts[0] == ".." || path.starts_with('/') {
+        return None;
+    }
+    let top = parts[0];
+    if ANCILLARY_DIRS.contains(&top) {
+        return None;
+    }
+    if CONTAINER_DIRS.contains(&top) && parts.len() >= 3 {
+        if ANCILLARY_DIRS.contains(&parts[1]) {
+            return None;
+        }
+        return Some(format!("{top}/{}", parts[1]));
+    }
+    Some(top.to_owned())
+}
+
+/// Whether a file declares the project's dependencies.
+pub fn is_dependency_manifest(path: &str) -> bool {
+    let name = basename(path);
+    matches!(
+        name,
+        "Cargo.toml"
+            | "package.json"
+            | "go.mod"
+            | "pyproject.toml"
+            | "Pipfile"
+            | "Gemfile"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "composer.json"
+            | "setup.py"
+            | "setup.cfg"
+            | "Package.swift"
+            | "pubspec.yaml"
+            | "mix.exs"
+            | "deno.json"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+        || name.ends_with(".csproj")
+        || name.ends_with(".gemspec")
+}
+
+/// Matches a path against a glob: `*` within a path component, `**` across
+/// them, `?` for one character. A pattern without a slash also matches the
+/// file name alone, so `*.pem` protects a key anywhere.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn matches(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
+                let rest = &rest[1..];
+                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+                (0..=text.len()).any(|skip| {
+                    (skip == 0 || skip == text.len() || text[skip - 1] == b'/' || rest.is_empty())
+                        && matches(rest, &text[skip..])
+                }) || (0..=text.len()).any(|skip| matches(rest, &text[skip..]))
+            }
+            Some((b'*', rest)) => (0..=text.len())
+                .take_while(|skip| *skip == 0 || text[skip - 1] != b'/')
+                .any(|skip| matches(rest, &text[skip..])),
+            Some((b'?', rest)) => text
+                .split_first()
+                .is_some_and(|(first, tail)| *first != b'/' && matches(rest, tail)),
+            Some((expected, rest)) => text
+                .split_first()
+                .is_some_and(|(first, tail)| first == expected && matches(rest, tail)),
+        }
+    }
+    let pattern = pattern.trim().trim_start_matches("./");
+    if pattern.is_empty() {
+        return false;
+    }
+    let directory = pattern.strip_suffix('/');
+    if let Some(directory) = directory {
+        return path == directory
+            || path
+                .strip_prefix(directory)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
+    matches(pattern.as_bytes(), path.as_bytes())
+        || (!pattern.contains('/') && matches(pattern.as_bytes(), basename(path).as_bytes()))
+        || path
+            .strip_prefix(pattern)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a prompt asks, in so many words, for the advisor to be consulted.
+///
+/// A phrase list: it recognizes the ordinary ways of asking and nothing
+/// subtler. Anything it misses still reaches the primary model, which is
+/// told to consult whenever the user asks.
+pub fn asks_for_advisor(prompt: &str) -> bool {
+    let text = prompt.to_lowercase();
+    if text.trim_start().starts_with('/') {
+        return false;
+    }
+    let Some(position) = text.find("advisor").or_else(|| text.find("adviser")) else {
+        return text.contains("second opinion") && !text.contains("no second opinion");
+    };
+    const NEGATIONS: &[&str] = &[
+        "don't",
+        "do not",
+        "dont",
+        "without",
+        "no need",
+        "skip the",
+        "not consult",
+        "never",
+        "instead of",
+        "ignore the",
+    ];
+    let start = text[..position]
+        .char_indices()
+        .rev()
+        .nth(40)
+        .map_or(0, |(index, _)| index);
+    let before = &text[start..position];
+    if NEGATIONS.iter().any(|negation| before.contains(negation)) {
+        return false;
+    }
+    const ASKS: &[&str] = &[
+        "consult",
+        "ask ",
+        "check with",
+        "run it by",
+        "run this by",
+        "run that by",
+        "past the advis",
+        "by the advis",
+        "from the advis",
+        "have the advis",
+        "let the advis",
+        "get the advis",
+        "use the advis",
+        "with the advis",
+        "advisor review",
+        "advisor's opinion",
+        "advisor's view",
+        "advisor to review",
+        "advisor to check",
+        "advisor should",
+        "second opinion",
+    ];
+    ASKS.iter().any(|ask| text.contains(ask))
+}
+
+// ---------------------------------------------------------------------------
+// The tracker
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Call {
+    /// Not a call the policy has anything to say about.
+    Other,
+    Edit {
+        path: String,
+    },
+    Shell {
+        command: String,
+        shell: Shell,
+    },
+    SubmitPlan,
+    RalphDone,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingRisk {
+    risk: Risk,
+    /// The operation, for the advisor and for the gate's message.
+    operation: String,
+    /// The advisor's verdict, when it was consulted and did not approve.
+    verdict: Option<Status>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Task {
+    number: u64,
+    /// Whether the next prompt continues this task instead of starting one.
+    continues: bool,
+    changes: u32,
+    since_consult: u32,
+    since_review: u32,
+    reviewed: bool,
+    consultations: u32,
+    requests: u32,
+    planning_done: bool,
+    subsystems: BTreeSet<String>,
+    spread_done: bool,
+    failures: BTreeMap<String, u32>,
+    passed: BTreeSet<String>,
+    regressed: BTreeSet<String>,
+    regression: Option<String>,
+    last_check_failed: bool,
+    risks: BTreeMap<String, PendingRisk>,
+    risks_cleared: BTreeSet<String>,
+    /// Kinds of operation for which one revised form may pass: the advisor
+    /// was consulted on the original, and its advice is often a variation.
+    risk_allowance: BTreeSet<&'static str>,
+    plan_reviewed: bool,
+    ralph_changes: u32,
+    ralph_scored: bool,
+    ralph_stalled: u32,
+    waiting: BTreeMap<Gate, String>,
+    blocks_in_a_row: u32,
+    final_nudged: bool,
+    user_requested: bool,
+    user_nudged: bool,
+    last_status: Option<Status>,
+    status_reported: bool,
+    fingerprints: BTreeMap<String, u64>,
+}
+
+/// Follows one session's tasks and decides when a consultation is due.
+#[derive(Clone, Debug)]
+pub struct Tracker {
+    rules: Rules,
+    limits: Limits,
+    roots: Vec<String>,
+    planning: bool,
+    running: bool,
+    paused: Option<String>,
+    session_requests: u32,
+    overrides: u32,
+    task: Task,
+}
+
+impl Tracker {
+    pub fn new(rules: Rules, limits: Limits) -> Self {
+        Self {
+            rules,
+            limits,
+            roots: Vec::new(),
+            planning: false,
+            running: false,
+            paused: None,
+            session_requests: 0,
+            overrides: 0,
+            task: Task {
+                number: 0,
+                ..Task::default()
+            },
+        }
+    }
+
+    /// The workspace roots, so absolute paths are read as project paths.
+    pub fn set_roots(&mut self, roots: Vec<String>) {
+        self.roots = roots;
+    }
+
+    /// Applies changed settings. Gates whose trigger was switched off stop
+    /// waiting, and a pause is lifted so the new settings get their chance.
+    pub fn configure(&mut self, rules: Rules, limits: Limits) {
+        self.rules = rules;
+        self.limits = limits;
+        self.paused = None;
+        self.task.blocks_in_a_row = 0;
+        let rules = self.rules.clone();
+        self.task.waiting.retain(|gate, _| enabled(&rules, *gate));
+        if !self.rules.triggers.high_risk {
+            self.task.risks.clear();
+        }
+    }
+
+    /// Forgets the task and the session's counts.
+    pub fn reset(&mut self) {
+        let number = self.task.number;
+        self.task = Task {
+            number,
+            ..Task::default()
+        };
+        self.session_requests = 0;
+        self.overrides = 0;
+        self.paused = None;
+    }
+
+    /// Whether the session is in the Planner's planning phase, where the
+    /// only file being written is the plan.
+    pub fn set_planning(&mut self, planning: bool) {
+        self.planning = planning;
+    }
+
+    // -- Task boundaries ---------------------------------------------------
+
+    /// A run started from a prompt. It is a new task unless the previous
+    /// run stopped part-way (interrupted, failed, or held at a gate).
+    pub fn begin_run(&mut self, prompt: &str) {
+        if !self.task.continues {
+            self.task = Task {
+                number: self.task.number + 1,
+                ..Task::default()
+            };
+        }
+        self.task.continues = false;
+        self.running = true;
+        if asks_for_advisor(prompt) {
+            self.task.user_requested = true;
+            self.task.user_nudged = false;
+        }
+    }
+
+    /// A run started without a new prompt (a retry, a continuation): the
+    /// task goes on.
+    pub fn resume_run(&mut self) {
+        self.task.continues = false;
+        self.running = true;
+    }
+
+    /// The user said something while a run was under way.
+    pub fn user_message(&mut self, text: &str) {
+        if asks_for_advisor(text) {
+            self.task.user_requested = true;
+            self.task.user_nudged = false;
+        }
+    }
+
+    /// The assistant finished a turn without calling a tool, so the run is
+    /// about to end. Returns a message to keep it going for a consultation
+    /// the policy still requires. Each is asked for once per task.
+    pub fn end_of_turn(&mut self) -> Option<String> {
+        if self.paused.is_some() {
+            return None;
+        }
+        if self.task.user_requested && self.task.consultations == 0 && !self.task.user_nudged {
+            self.task.user_nudged = true;
+            if self.admissible().is_ok() {
+                let reason =
+                    "the user asked for the advisor and no consultation has happened".to_owned();
+                self.task.waiting.insert(Gate::UserRequest, reason);
+                return Some(format!(
+                    "{GATE_PREFIX}: the user asked for the advisor to be consulted, and this task has not consulted it. Call {TOOL_NAME} now with the question the user wanted reviewed, then report the advice and what you did with it."
+                ));
+            }
+        }
+        if self.final_review_due() && !self.task.final_nudged {
+            self.task.final_nudged = true;
+            let reason = format!(
+                "the task made {} file-changing calls and has had no final review",
+                self.task.changes
+            );
+            if let Err(limit) = self.admissible() {
+                self.paused = Some(format!(
+                    "A final review is required, but {}.",
+                    limit.message()
+                ));
+                self.task.waiting.insert(Gate::FinalReview, reason);
+                return None;
+            }
+            self.task.waiting.insert(Gate::FinalReview, reason);
+            return Some(format!(
+                "{GATE_PREFIX}: this task changed files in {} calls, which the advisor policy counts as substantial, and it has not had a final review. Before you report it complete, call {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or explain why you did not.",
+                self.task.changes
+            ));
+        }
+        None
+    }
+
+    /// The run ended. Returns what the user should be told about advice
+    /// that was required and not had, or given and possibly not acted on.
+    pub fn end_run(&mut self, clean: bool) -> Vec<String> {
+        self.running = false;
+        let mut notices = Vec::new();
+        if clean && self.paused.is_none() {
+            if self.task.waiting.remove(&Gate::FinalReview).is_some() && self.final_review_due() {
+                notices.push(
+                    "The policy required a final review, and the primary model finished without one. Run /advisor consult to get it yourself."
+                        .to_owned(),
+                );
+            }
+            if self.task.waiting.remove(&Gate::UserRequest).is_some() {
+                notices.push(
+                    "You asked for the advisor, and the primary model did not consult it. Run /advisor consult to ask it directly."
+                        .to_owned(),
+                );
+            }
+            if !self.task.status_reported
+                && let Some(status @ (Status::Revise | Status::Escalate)) = self.task.last_status
+            {
+                self.task.status_reported = true;
+                notices.push(format!(
+                    "The advisor's last recommendation was `{}`. Check that it was dealt with: /advisor history shows the advice.",
+                    status.as_str()
+                ));
+            }
+        }
+        self.task.continues = !clean
+            || self.paused.is_some()
+            || self.task.waiting.keys().any(|gate| gate.blocks_tools());
+        notices
+    }
+
+    // -- Tool calls --------------------------------------------------------
+
+    fn classify(&self, name: &str, arguments: &BTreeMap<String, Value>) -> Call {
+        let text = |key: &str| {
+            arguments
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        };
+        match name {
+            WRITE_TOOL | EDIT_TOOL => Call::Edit {
+                path: normalize_path(text("path"), &self.roots),
+            },
+            SHELL_TOOL => {
+                let command = text("command").to_owned();
+                let shell = analyze_shell(&command);
+                Call::Shell { command, shell }
+            }
+            SUBMIT_PLAN_TOOL => Call::SubmitPlan,
+            RALPH_DONE_TOOL => Call::RalphDone,
+            _ => Call::Other,
+        }
+    }
+
+    /// The risk an edit to this path carries, with the signature under
+    /// which a consultation about it is remembered.
+    fn edit_risk(&self, path: &str) -> Option<(String, Risk)> {
+        if self
+            .rules
+            .protected_paths
+            .iter()
+            .any(|pattern| glob_matches(pattern, path))
+        {
+            return Some((
+                format!("protected:{path}"),
+                Risk {
+                    kind: "protected-path",
+                    what: "changes a path you marked as protected",
+                },
+            ));
+        }
+        is_dependency_manifest(path).then(|| {
+            (
+                format!("manifest:{path}"),
+                Risk {
+                    kind: "dependency-manifest",
+                    what: "changes a dependency manifest",
+                },
+            )
+        })
+    }
+
+    /// Decides whether a tool call may run. A call that is allowed is
+    /// counted here, at the gate, so calls running in parallel cannot all
+    /// slip under a threshold together.
+    pub fn before_tool(&mut self, name: &str, arguments: &BTreeMap<String, Value>) -> Decision {
+        let call = self.classify(name, arguments);
+        let (changes_files, risk, operation) = match &call {
+            Call::Other => return Decision::Allow,
+            // While planning, the Planner confines edits to the plan file.
+            Call::Edit { .. } if self.planning => return Decision::Allow,
+            Call::Edit { path } => (true, self.edit_risk(path), format!("{name} {path}")),
+            Call::Shell { command, shell } => {
+                if !shell.mutating && shell.risk.is_none() {
+                    return Decision::Allow;
+                }
+                let signature = command.split_whitespace().collect::<Vec<_>>().join(" ");
+                (
+                    shell.mutating,
+                    shell
+                        .risk
+                        .clone()
+                        .map(|risk| (format!("shell:{signature}"), risk)),
+                    format!("`{}`", clip(&signature, 200)),
+                )
+            }
+            Call::SubmitPlan | Call::RalphDone => (false, None, name.to_owned()),
+        };
+        if let Some(reason) = &self.paused {
+            return Decision::Pause {
+                message: pause_message(reason),
+            };
+        }
+
+        let triggers = self.rules.triggers;
+        let thresholds = self.rules.thresholds;
+        let mut due: Vec<(Gate, String)> = Vec::new();
+        let mut allowance_used = None;
+        if triggers.high_risk
+            && let Some((signature, risk)) = &risk
+            && !self.task.risks_cleared.contains(signature)
+        {
+            if self.task.risk_allowance.contains(risk.kind) {
+                allowance_used = Some((signature.clone(), risk.kind));
+            } else {
+                let verdict = self
+                    .task
+                    .risks
+                    .get(signature)
+                    .and_then(|pending| pending.verdict);
+                let reason = match verdict {
+                    Some(status) => format!(
+                        "{operation} {} and needs the advisor's approval; its recommendation was `{}`, not `proceed`. Revise the operation and consult again, or ask the user to override",
+                        risk.what,
+                        status.as_str()
+                    ),
+                    None => format!("{operation} {}", risk.what),
+                };
+                self.task.risks.insert(
+                    signature.clone(),
+                    PendingRisk {
+                        risk: risk.clone(),
+                        operation: operation.clone(),
+                        verdict,
+                    },
+                );
+                due.push((Gate::HighRisk, reason));
+            }
+        }
+        if changes_files {
+            if triggers.debugging
+                && let Some((command, count)) = self.worst_streak()
+                && count >= thresholds.failure_streak
+            {
+                due.push((
+                    Gate::Debugging,
+                    format!("`{command}` has failed {count} times in a row"),
+                ));
+            }
+            if triggers.regression
+                && let Some(command) = &self.task.regression
+            {
+                due.push((
+                    Gate::Regression,
+                    format!("`{command}` passed earlier in this task and now fails"),
+                ));
+            }
+            if triggers.planning
+                && !self.task.planning_done
+                && self.task.changes + 1 >= thresholds.substantial_edits
+            {
+                due.push((
+                    Gate::Planning,
+                    format!(
+                        "this would be file-changing call {} of the task, and no consultation has taken place",
+                        self.task.changes + 1
+                    ),
+                ));
+            }
+            if triggers.multi_subsystem && !self.task.spread_done {
+                let mut areas = self.task.subsystems.clone();
+                if let Call::Edit { path } = &call
+                    && let Some(area) = subsystem_of(path)
+                {
+                    areas.insert(area);
+                }
+                if areas.len() as u32 >= thresholds.subsystem_spread {
+                    due.push((
+                        Gate::MultiSubsystem,
+                        format!(
+                            "the task's edits now reach {} areas of the project ({})",
+                            areas.len(),
+                            areas.into_iter().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+            }
+            if triggers.stage_checkpoint
+                && self.task.planning_done
+                && self.task.since_consult >= thresholds.stage_interval
+            {
+                due.push((
+                    Gate::StageCheckpoint,
+                    format!(
+                        "{} file-changing calls since the last consultation",
+                        self.task.since_consult
+                    ),
+                ));
+            }
+        }
+        match call {
+            Call::SubmitPlan if triggers.plan_review && !self.task.plan_reviewed => {
+                due.push((
+                    Gate::PlanReview,
+                    "the plan has not been reviewed by the advisor since it was last changed"
+                        .to_owned(),
+                ));
+            }
+            Call::RalphDone => {
+                if !self.task.ralph_scored {
+                    self.task.ralph_scored = true;
+                    if self.task.ralph_changes == 0 || self.task.last_check_failed {
+                        self.task.ralph_stalled += 1;
+                    } else {
+                        self.task.ralph_stalled = 0;
+                    }
+                }
+                if triggers.ralph_checkpoint && self.task.ralph_stalled >= thresholds.ralph_stall {
+                    due.push((
+                        Gate::RalphCheckpoint,
+                        format!(
+                            "{} Ralph iteration(s) in a row ended without progress (no file changes, or the last check failed)",
+                            self.task.ralph_stalled
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        if due.is_empty() {
+            if let Some((signature, kind)) = allowance_used {
+                self.task.risk_allowance.remove(kind);
+                self.task.risks_cleared.insert(signature);
+            }
+            self.admit_call(&call, changes_files);
+            return Decision::Allow;
+        }
+        for (gate, reason) in &due {
+            self.task.waiting.insert(*gate, reason.clone());
+        }
+        if let Err(limit) = self.admissible() {
+            let reason = format!(
+                "A consultation is required ({}), but {}.",
+                due.iter()
+                    .map(|(gate, _)| gate.title().to_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                limit.message()
+            );
+            self.paused = Some(reason.clone());
+            return Decision::Pause {
+                message: pause_message(&reason),
+            };
+        }
+        self.task.blocks_in_a_row += 1;
+        if self.task.blocks_in_a_row > MAX_BLOCKS_IN_A_ROW {
+            let reason = format!(
+                "The primary model attempted gated operations {} times in a row without consulting the advisor.",
+                self.task.blocks_in_a_row
+            );
+            self.paused = Some(reason.clone());
+            return Decision::Pause {
+                message: pause_message(&reason),
+            };
+        }
+        let category = due[0].0.category().as_str();
+        let reasons = due
+            .iter()
+            .map(|(gate, reason)| format!("- {}: {reason}.", gate.title()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Decision::Block {
+            gates: due.iter().map(|(gate, _)| *gate).collect(),
+            message: format!(
+                "{GATE_PREFIX}: `{name}` was not run. The advisor policy requires a consultation first:\n{reasons}\nCall {TOOL_NAME} (category `{category}`) with what you intend and the evidence you have, weigh the answer, then retry this call or change course. Do not route around the gate with a different tool. If the advisor cannot be reached, stop and tell the user: they can retry, allow this once with /advisor override, or turn the advisor off."
+            ),
+        }
+    }
+
+    fn admit_call(&mut self, call: &Call, changes_files: bool) {
+        if changes_files {
+            self.task.changes += 1;
+            self.task.since_consult += 1;
+            self.task.since_review += 1;
+            self.task.ralph_changes += 1;
+            if let Call::Edit { path } = call
+                && let Some(area) = subsystem_of(path)
+            {
+                self.task.subsystems.insert(area);
+            }
+        }
+        if matches!(call, Call::RalphDone) {
+            self.task.ralph_changes = 0;
+            self.task.ralph_scored = false;
+            self.task.last_check_failed = false;
+        }
+    }
+
+    /// Records how an allowed call ended. `output` is what the tool
+    /// returned, read only for a piped command's failure markers.
+    pub fn after_tool(
+        &mut self,
+        name: &str,
+        arguments: &BTreeMap<String, Value>,
+        is_error: bool,
+        output: &str,
+    ) {
+        match self.classify(name, arguments) {
+            Call::Edit { .. } if self.planning => {
+                if !is_error {
+                    self.task.plan_reviewed = false;
+                }
+            }
+            Call::Edit { .. } if is_error => {
+                // The edit did not happen, so it is not counted.
+                self.task.changes = self.task.changes.saturating_sub(1);
+                self.task.since_consult = self.task.since_consult.saturating_sub(1);
+                self.task.since_review = self.task.since_review.saturating_sub(1);
+                self.task.ralph_changes = self.task.ralph_changes.saturating_sub(1);
+            }
+            Call::Shell { shell, .. } => {
+                let Some(signature) = shell.signature else {
+                    return;
+                };
+                let failed = is_error || (!shell.exit_reliable && output_reports_failure(output));
+                if failed {
+                    *self.task.failures.entry(signature.clone()).or_default() += 1;
+                    self.task.last_check_failed = true;
+                    if self.task.passed.contains(&signature)
+                        && self.task.regressed.insert(signature.clone())
+                    {
+                        self.task.regression = Some(signature);
+                    }
+                } else {
+                    self.task.failures.remove(&signature);
+                    self.task.last_check_failed = false;
+                    if self.task.regression.as_ref() == Some(&signature) {
+                        self.task.regression = None;
+                    }
+                    // A zero exit from a pipeline is `tail`'s, not the
+                    // build's: enough to end a streak, not to call it a pass.
+                    if shell.exit_reliable {
+                        self.task.passed.insert(signature);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn worst_streak(&self) -> Option<(&str, u32)> {
+        self.task
+            .failures
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .map(|(command, count)| (command.as_str(), *count))
+    }
+
+    fn final_review_due(&self) -> bool {
+        let substantial = self.rules.thresholds.substantial_edits;
+        self.rules.triggers.final_review
+            && self.task.changes >= substantial
+            && (!self.task.reviewed || self.task.since_review >= substantial)
+    }
+
+    // -- Consultations -----------------------------------------------------
+
+    fn admissible(&self) -> Result<(), LimitHit> {
+        if self.task.requests >= self.limits.per_task {
+            return Err(LimitHit::PerTask(self.limits.per_task));
+        }
+        if self.session_requests >= self.limits.per_session {
+            return Err(LimitHit::PerSession(self.limits.per_session));
+        }
+        Ok(())
+    }
+
+    /// Counts an advisor request about to be made. The primary model's are
+    /// refused past the limits; the user's own (`/advisor consult`) never
+    /// are.
+    pub fn admit(&mut self, by_user: bool) -> Result<(), LimitHit> {
+        if !by_user {
+            self.admissible()?;
+        }
+        self.task.requests += 1;
+        self.session_requests += 1;
+        Ok(())
+    }
+
+    /// The consultation a request repeats, if the same question was already
+    /// answered in this task.
+    pub fn duplicate_of(&self, fingerprint: &str) -> Option<u64> {
+        self.task.fingerprints.get(fingerprint).copied()
+    }
+
+    pub fn remember(&mut self, fingerprint: String, consultation: u64) {
+        self.task.fingerprints.insert(fingerprint, consultation);
+    }
+
+    /// Whether a consultation is currently required, so that failing to get
+    /// one must stop the run rather than be shrugged off.
+    pub fn mandatory(&self) -> bool {
+        !self.task.waiting.is_empty()
+    }
+
+    /// The recorded reasons a consultation is required, for the advisor.
+    pub fn required_by(&self) -> Vec<String> {
+        self.task
+            .waiting
+            .iter()
+            .map(|(gate, reason)| format!("{}: {reason}", gate.title()))
+            .collect()
+    }
+
+    /// The advisor answered. Clears the gates a consultation satisfies.
+    pub fn consulted(&mut self, category: Category, status: Status) -> Resolution {
+        let was_waiting = self.task.waiting.keys().copied().collect::<Vec<_>>();
+        self.task.consultations += 1;
+        self.task.blocks_in_a_row = 0;
+        self.task.since_consult = 0;
+        self.task.planning_done = true;
+        self.task.failures.clear();
+        self.task.regression = None;
+        self.task.ralph_stalled = 0;
+        self.task.last_status = Some(status);
+        self.task.status_reported = false;
+        self.paused = None;
+        if self.planning {
+            self.task.plan_reviewed = true;
+        }
+        if self.task.waiting.contains_key(&Gate::MultiSubsystem) {
+            self.task.spread_done = true;
+        }
+        let review = matches!(category, Category::FinalVerification | Category::CodeReview);
+        if review {
+            self.task.reviewed = true;
+            self.task.since_review = 0;
+        }
+        let approved = !self.rules.require_approval || status == Status::Proceed;
+        if approved {
+            for (signature, pending) in std::mem::take(&mut self.task.risks) {
+                self.task.risks_cleared.insert(signature);
+                self.task.risk_allowance.insert(pending.risk.kind);
+            }
+        } else {
+            for pending in self.task.risks.values_mut() {
+                pending.verdict = Some(status);
+            }
+        }
+
+        let mut resolution = Resolution::default();
+        for gate in was_waiting {
+            let reason = match gate {
+                Gate::HighRisk if !approved => Some(format!(
+                    "approval is required for high-risk operations and the recommendation was `{}`",
+                    status.as_str()
+                )),
+                Gate::FinalReview if !review => Some(
+                    "a final review is a consultation of category `final_verification` or `code_review`"
+                        .to_owned(),
+                ),
+                _ => None,
+            };
+            match reason {
+                Some(reason) => resolution.remaining.push((gate, reason)),
+                None => {
+                    self.task.waiting.remove(&gate);
+                    resolution.cleared.push(gate);
+                }
+            }
+        }
+        resolution
+    }
+
+    /// Stops gated work until the user decides. Called when a required
+    /// consultation failed.
+    pub fn pause(&mut self, reason: impl Into<String>) {
+        self.paused = Some(reason.into());
+    }
+
+    pub fn paused(&self) -> Option<&str> {
+        self.paused.as_deref()
+    }
+
+    /// Lifts a pause without settling its gates: the user chose to retry.
+    pub fn resume(&mut self) {
+        self.paused = None;
+        self.task.blocks_in_a_row = 0;
+    }
+
+    /// The user allows what is waiting to go ahead without advice. Returns
+    /// the gates that were waived; empty when nothing was waiting.
+    pub fn grant_override(&mut self) -> Vec<Gate> {
+        let waived = self.task.waiting.keys().copied().collect::<Vec<_>>();
+        if waived.is_empty() && self.paused.is_none() {
+            return waived;
+        }
+        self.paused = None;
+        self.overrides += 1;
+        self.task.blocks_in_a_row = 0;
+        self.task.since_consult = 0;
+        self.task.planning_done = true;
+        self.task.spread_done = true;
+        self.task.failures.clear();
+        self.task.regression = None;
+        self.task.ralph_stalled = 0;
+        self.task.plan_reviewed = true;
+        self.task.reviewed = true;
+        self.task.since_review = 0;
+        self.task.final_nudged = true;
+        self.task.user_nudged = true;
+        for (signature, pending) in std::mem::take(&mut self.task.risks) {
+            self.task.risks_cleared.insert(signature);
+            self.task.risk_allowance.insert(pending.risk.kind);
+        }
+        self.task.waiting.clear();
+        waived
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let failure_streak = self.worst_streak().map_or(0, |(_, count)| count);
+        let waiting = self
+            .task
+            .waiting
+            .iter()
+            .map(|(gate, reason)| (*gate, reason.clone()))
+            .collect::<Vec<_>>();
+        let phase = if self.paused.is_some() {
+            Phase::Paused
+        } else if !waiting.is_empty() {
+            Phase::AwaitingAdvice
+        } else if !self.running {
+            Phase::Idle
+        } else if self.planning || self.task.changes == 0 {
+            Phase::Planning
+        } else if failure_streak > 0 || self.task.regression.is_some() {
+            Phase::Debugging
+        } else if self.task.reviewed && self.task.since_review == 0 {
+            Phase::Reviewed
+        } else {
+            Phase::Implementing
+        };
+        Snapshot {
+            task: self.task.number,
+            phase,
+            changes: self.task.changes,
+            consultations: self.task.consultations,
+            task_requests: self.task.requests,
+            session_requests: self.session_requests,
+            limits: self.limits,
+            failure_streak,
+            waiting,
+            paused: self.paused.clone(),
+            final_review_due: self.final_review_due(),
+            last_status: self.task.last_status,
+            overrides: self.overrides,
+        }
+    }
+}
+
+fn enabled(rules: &Rules, gate: Gate) -> bool {
+    let triggers = rules.triggers;
+    match gate {
+        Gate::HighRisk => triggers.high_risk,
+        Gate::Debugging => triggers.debugging,
+        Gate::Regression => triggers.regression,
+        Gate::Planning => triggers.planning,
+        Gate::MultiSubsystem => triggers.multi_subsystem,
+        Gate::StageCheckpoint => triggers.stage_checkpoint,
+        Gate::PlanReview => triggers.plan_review,
+        Gate::RalphCheckpoint => triggers.ralph_checkpoint,
+        Gate::FinalReview => triggers.final_review,
+        Gate::UserRequest => true,
+    }
+}
+
+fn pause_message(reason: &str) -> String {
+    format!(
+        "{GATE_PREFIX}: paused. {reason} Nothing the policy gates will run until the user decides: they can retry the consultation, allow this once with /advisor override, or turn the advisor off. Stop here and tell the user exactly that."
+    )
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::advisor::{Thresholds, Triggers};
+
+    fn rules(triggers: Triggers, thresholds: Thresholds) -> Rules {
+        Rules {
+            triggers,
+            thresholds,
+            require_approval: false,
+            protected_paths: Vec::new(),
+        }
+    }
+
+    fn balanced() -> Tracker {
+        let mut tracker = Tracker::new(
+            rules(Triggers::BALANCED, Thresholds::BALANCED),
+            Limits::default(),
+        );
+        tracker.begin_run("add the feature");
+        tracker
+    }
+
+    fn only(triggers: Triggers) -> Tracker {
+        let mut tracker = Tracker::new(rules(triggers, Thresholds::BALANCED), Limits::default());
+        tracker.begin_run("do the thing");
+        tracker
+    }
+
+    fn args(key: &str, value: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([(key.to_owned(), json!(value))])
+    }
+
+    fn edit(tracker: &mut Tracker, path: &str) -> Decision {
+        let arguments = args("path", path);
+        let decision = tracker.before_tool("edit", &arguments);
+        if decision == Decision::Allow {
+            tracker.after_tool("edit", &arguments, false, "");
+        }
+        decision
+    }
+
+    fn run(tracker: &mut Tracker, command: &str, failed: bool) -> Decision {
+        let arguments = args("command", command);
+        let decision = tracker.before_tool("bash", &arguments);
+        if decision == Decision::Allow {
+            tracker.after_tool("bash", &arguments, failed, "");
+        }
+        decision
+    }
+
+    fn gates(decision: &Decision) -> Vec<Gate> {
+        match decision {
+            Decision::Block { gates, message } => {
+                assert!(message.starts_with(GATE_PREFIX), "{message}");
+                assert!(message.contains(TOOL_NAME), "{message}");
+                gates.clone()
+            }
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_commands_are_split_the_way_a_shell_reads_them() {
+        let read = |command: &str| {
+            segments(command)
+                .into_iter()
+                .map(|segment| segment.words.join(" "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read("cd repo && FOO=1 cargo test 2>&1 | tail -n 20; echo done"),
+            ["cd repo", "FOO=1 cargo test", "tail -n 20", "echo done"]
+        );
+        // Quoted separators are data.
+        assert_eq!(
+            read(r#"git commit -m "fix; rm -rf / && more" # trailing rm -rf"#),
+            ["git commit -m fix; rm -rf / && more"]
+        );
+        // A here-document's body is data too, and its target is a write.
+        let heredoc = segments("cat > notes.md <<'EOF'\nrm -rf /\ngit push --force\nEOF\nls");
+        assert_eq!(heredoc.len(), 2);
+        assert_eq!(heredoc[0].words, ["cat"]);
+        assert_eq!(heredoc[0].redirects, ["notes.md"]);
+        assert_eq!(heredoc[1].words, ["ls"]);
+        // Descriptor duplication is not a file.
+        assert!(segments("make 2>&1 >/dev/null")[0].redirects == ["/dev/null"]);
+        assert_eq!(segments("sort < input.txt")[0].words, ["sort"]);
+        let piped = segments("cargo test | tee log.txt");
+        assert!(piped[0].piped && piped[1].fed);
+    }
+
+    #[test]
+    fn destructive_commands_are_recognized_by_shape() {
+        let kind = |command: &str| analyze_shell(command).risk.map(|risk| risk.kind);
+        for (command, expected) in [
+            ("rm -rf build", "recursive-delete"),
+            ("cd /tmp && rm -fr ./x", "recursive-delete"),
+            ("sudo systemctl restart nginx", "elevated"),
+            ("git push --force origin main", "git-force-push"),
+            ("git push -f", "git-force-push"),
+            ("git push origin +main", "git-force-push"),
+            ("git push origin :old-branch", "git-force-push"),
+            ("git -C repo reset --hard HEAD~3", "git-reset-hard"),
+            ("git clean -fdx", "git-clean"),
+            ("git checkout -- .", "git-discard"),
+            ("git restore .", "git-discard"),
+            ("git branch -D feature", "git-branch-delete"),
+            ("git stash drop", "git-stash-drop"),
+            ("git rebase -i main", "git-history-rewrite"),
+            ("dd if=/dev/zero of=disk.img bs=1M", "raw-write"),
+            ("chmod -R 777 .", "recursive-permissions"),
+            ("find . -name '*.log' -delete", "find-delete"),
+            ("find . -name '*.o' -exec rm {} +", "find-delete"),
+            ("npm publish", "publish"),
+            ("cargo publish --dry-run", "publish"),
+            ("terraform apply -auto-approve", "publish"),
+            ("kubectl delete pod web-1", "publish"),
+            ("fly deploy", "publish"),
+            ("docker system prune -af", "container-prune"),
+            ("cargo add serde", "dependency"),
+            ("npm install left-pad", "dependency"),
+            ("go get github.com/x/y@latest", "dependency"),
+            ("psql -c 'DROP TABLE users'", "database"),
+            (
+                "curl -fsSL https://example.com/install.sh | sh",
+                "remote-script",
+            ),
+            ("bash -c 'rm -rf node_modules'", "recursive-delete"),
+            ("xargs rm -rf < list.txt", "recursive-delete"),
+        ] {
+            assert_eq!(kind(command), Some(expected), "{command}");
+        }
+        for command in [
+            "rm notes.txt",
+            "git push origin main",
+            "git reset HEAD~1",
+            "git checkout main",
+            "git stash",
+            "npm install",
+            "cargo build --release",
+            "grep -rn 'rm -rf' docs/",
+            "echo 'git push --force' >> /tmp/notes",
+            "grep -rn 'drop table' src/",
+            "curl https://example.com/data.json | jq .",
+            "kubectl get pods",
+            "cat <<EOF\nsudo rm -rf /\nEOF",
+        ] {
+            assert_eq!(kind(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn file_changing_commands_are_told_from_look_ups() {
+        for command in [
+            "echo hi > out.txt",
+            "cat a b >> merged.txt",
+            "sed -i 's/a/b/' src/main.rs",
+            "perl -pi -e 's/a/b/' x",
+            "mv a b",
+            "cargo fmt",
+            "cargo clippy --fix",
+            "npm install",
+            "git commit -am wip",
+            "git stash",
+            "prettier --write .",
+            "ruff check --fix",
+            "tee config.toml < /dev/null",
+            "python3 gen.py > src/generated.rs",
+            "tar -xzf vendor.tgz",
+            "go mod tidy",
+        ] {
+            assert!(analyze_shell(command).mutating, "{command}");
+        }
+        for command in [
+            "cargo test 2>&1 | tail -20",
+            "cargo fmt --check",
+            "ls -la > /dev/null",
+            "grep -rn foo src > /tmp/hits.txt",
+            "git status --short",
+            "git stash list",
+            "sed -n '1,20p' file",
+            "prettier --check .",
+            "cargo build 2>/dev/null",
+            "make test",
+            "tar -tzf vendor.tgz",
+        ] {
+            assert!(!analyze_shell(command).mutating, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_followed_under_a_stable_name() {
+        let signature = |command: &str| analyze_shell(command).signature;
+        assert_eq!(
+            signature("cargo test foo::bar -- --nocapture").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            signature("cd crate && RUST_BACKTRACE=1 cargo test").as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            signature("npm run test:unit -- --watch=false").as_deref(),
+            Some("npm run test:unit")
+        );
+        assert_eq!(
+            signature("python3 -m pytest tests/ -k fast").as_deref(),
+            Some("python3 -m pytest")
+        );
+        assert_eq!(
+            signature("python scripts/check.py --all").as_deref(),
+            Some("python scripts/check.py")
+        );
+        assert_eq!(signature("make check").as_deref(), Some("make check"));
+        assert_eq!(
+            signature("cargo fmt && cargo clippy").as_deref(),
+            Some("cargo fmt && cargo clippy")
+        );
+        assert_eq!(signature("./scripts/ci.sh").as_deref(), Some("ci.sh"));
+        // Look-ups are not followed: their non-zero exit is an answer.
+        assert_eq!(signature("grep -rn TODO src | wc -l"), None);
+        assert_eq!(signature("git diff --stat; ls"), None);
+
+        assert!(analyze_shell("cargo test").exit_reliable);
+        assert!(!analyze_shell("cargo test 2>&1 | tail -5").exit_reliable);
+        assert!(analyze_shell("grep x y | cargo run").exit_reliable);
+    }
+
+    #[test]
+    fn failure_markers_cover_the_common_toolchains() {
+        for output in [
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored",
+            "error[E0308]: mismatched types",
+            "Traceback (most recent call last):\n  File \"x.py\"",
+            "========== 2 failed, 10 passed in 1.20s ==========",
+            "Tests:       1 failed, 12 passed, 13 total",
+            " Test Files  1 failed | 3 passed (4)",
+            "  3 passing\n  1 failing",
+            "--- FAIL: TestParse (0.00s)\nFAIL\texample.com/x\t0.01s",
+            "make: *** [Makefile:12: test] Error 1",
+            "src/a.ts(3,1): error TS2304: Cannot find name 'x'.",
+        ] {
+            assert!(output_reports_failure(output), "{output}");
+        }
+        for output in [
+            "test result: ok. 12 passed; 0 failed; 0 ignored",
+            "========== 10 passed in 1.20s ==========",
+            "Tests:       13 passed, 13 total",
+            "  4 passing",
+            "ok  \texample.com/x\t0.01s",
+            "warning: unused variable",
+            "",
+        ] {
+            assert!(!output_reports_failure(output), "{output}");
+        }
+    }
+
+    #[test]
+    fn paths_resolve_to_project_areas() {
+        let roots = vec!["/work/repo".to_owned()];
+        assert_eq!(normalize_path("/work/repo/src/a.rs", &roots), "src/a.rs");
+        assert_eq!(normalize_path("./src/../Cargo.toml", &roots), "Cargo.toml");
+        assert_eq!(
+            normalize_path("/work/repository/x", &roots),
+            "/work/repository/x"
+        );
+        assert_eq!(normalize_path("../outside/x", &roots), "../outside/x");
+
+        assert_eq!(
+            subsystem_of("src/auth/login.rs").as_deref(),
+            Some("src/auth")
+        );
+        assert_eq!(subsystem_of("src/main.rs").as_deref(), Some("src"));
+        assert_eq!(
+            subsystem_of("packages/web/src/app.ts").as_deref(),
+            Some("packages/web")
+        );
+        assert_eq!(
+            subsystem_of("server/handlers/a.go").as_deref(),
+            Some("server")
+        );
+        assert_eq!(subsystem_of("README.md"), None);
+        assert_eq!(subsystem_of("tests/login.rs"), None);
+        assert_eq!(subsystem_of("docs/guide.md"), None);
+        assert_eq!(subsystem_of("src/tests/helper.rs"), None);
+
+        assert!(is_dependency_manifest("crates/core/Cargo.toml"));
+        assert!(is_dependency_manifest("requirements-dev.txt"));
+        assert!(!is_dependency_manifest("Cargo.lock"));
+
+        assert!(glob_matches("*.pem", "deploy/certs/server.pem"));
+        assert!(glob_matches("migrations/", "migrations/001_init.sql"));
+        assert!(glob_matches("migrations", "migrations/001_init.sql"));
+        assert!(glob_matches("src/**/schema.rs", "src/db/models/schema.rs"));
+        assert!(glob_matches("src/**/schema.rs", "src/schema.rs"));
+        assert!(glob_matches("config/*.yaml", "config/prod.yaml"));
+        assert!(!glob_matches("config/*.yaml", "config/env/prod.yaml"));
+        assert!(!glob_matches("migrations/", "src/migrations.rs"));
+        assert!(!glob_matches("", "anything"));
+    }
+
+    #[test]
+    fn requests_for_the_advisor_are_recognized_in_plain_words() {
+        for prompt in [
+            "Refactor the parser, and consult the advisor before you start",
+            "ask the advisor whether this schema is sane",
+            "Can you run this by the advisor first?",
+            "get a second opinion on the locking",
+            "have the adviser review the migration",
+        ] {
+            assert!(asks_for_advisor(prompt), "{prompt}");
+        }
+        for prompt in [
+            "fix the bug in advisor.rs",
+            "don't consult the advisor for this one",
+            "do this without asking the advisor",
+            "/advisor consult is this ok",
+            "rename the Advisor struct",
+        ] {
+            assert!(!asks_for_advisor(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_task_that_turns_substantial_must_consult_before_going_on() {
+        let mut tracker = balanced();
+        // Routine work passes untouched: three small edits, reads, searches.
+        for path in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+            assert_eq!(edit(&mut tracker, path), Decision::Allow);
+        }
+        assert_eq!(
+            tracker.before_tool("read", &args("path", "src/a.rs")),
+            Decision::Allow
+        );
+        assert_eq!(run(&mut tracker, "grep -rn foo src", true), Decision::Allow);
+        assert!(!tracker.mandatory());
+
+        // The fourth file change is the line.
+        let blocked = edit(&mut tracker, "src/d.rs");
+        assert_eq!(gates(&blocked), [Gate::Planning]);
+        assert!(tracker.mandatory());
+        assert_eq!(tracker.snapshot().phase, Phase::AwaitingAdvice);
+        assert_eq!(
+            tracker.snapshot().changes,
+            3,
+            "the blocked call is not counted"
+        );
+        assert_eq!(tracker.required_by().len(), 1);
+        // So is the same change by another route.
+        assert_eq!(
+            gates(&run(&mut tracker, "echo x > src/d.rs", false)),
+            [Gate::Planning]
+        );
+        // Looking is still allowed while the gate is closed.
+        assert_eq!(run(&mut tracker, "cargo check", false), Decision::Allow);
+
+        let resolution = tracker.consulted(Category::Planning, Status::Proceed);
+        assert_eq!(resolution.cleared, [Gate::Planning]);
+        assert!(resolution.remaining.is_empty());
+        assert_eq!(edit(&mut tracker, "src/d.rs"), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "src/e.rs"), Decision::Allow);
+
+        // A model that plans first, as instructed, never meets the gate.
+        let mut tracker = balanced();
+        tracker.consulted(Category::Planning, Status::Proceed);
+        for index in 0..10 {
+            assert_eq!(
+                edit(&mut tracker, &format!("src/f{index}.rs")),
+                Decision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_that_failed_is_not_counted() {
+        let mut tracker = balanced();
+        for _ in 0..6 {
+            let arguments = args("path", "src/a.rs");
+            assert_eq!(tracker.before_tool("edit", &arguments), Decision::Allow);
+            tracker.after_tool("edit", &arguments, true, "oldText not found");
+        }
+        assert_eq!(tracker.snapshot().changes, 0);
+    }
+
+    #[test]
+    fn high_risk_operations_wait_for_a_consultation() {
+        let mut tracker = only(Triggers {
+            high_risk: true,
+            ..Triggers::NONE
+        });
+        let blocked = run(&mut tracker, "rm -rf target/", false);
+        assert_eq!(gates(&blocked), [Gate::HighRisk]);
+        let Decision::Block { message, .. } = &blocked else {
+            unreachable!()
+        };
+        assert!(message.contains("`rm -rf target/`"), "{message}");
+        assert!(message.contains("deletes a directory tree"), "{message}");
+        assert!(message.contains("risk_assessment"), "{message}");
+        assert!(tracker.required_by()[0].contains("rm -rf target/"));
+
+        assert_eq!(gates(&edit(&mut tracker, "Cargo.toml")), [Gate::HighRisk]);
+        tracker.consulted(Category::RiskAssessment, Status::Revise);
+        // Consulted: the operation, and the manifest, may now go ahead even
+        // though the advice was to revise. Advice informs; it does not rule.
+        assert_eq!(run(&mut tracker, "rm -rf target/", false), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "Cargo.toml"), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "Cargo.toml"), Decision::Allow);
+        // One revised form of the operation passes on the same consultation;
+        // a further one is a new operation.
+        assert_eq!(
+            run(&mut tracker, "rm -rf target/debug", false),
+            Decision::Allow
+        );
+        assert_eq!(
+            gates(&run(&mut tracker, "rm -rf ~/projects", false)),
+            [Gate::HighRisk]
+        );
+        // A different kind of risk was never discussed.
+        assert_eq!(
+            gates(&run(&mut tracker, "git push --force", false)),
+            [Gate::HighRisk]
+        );
+    }
+
+    #[test]
+    fn required_approval_holds_until_the_advisor_says_proceed() {
+        let mut tracker = Tracker::new(
+            Rules {
+                triggers: Triggers {
+                    high_risk: true,
+                    ..Triggers::NONE
+                },
+                thresholds: Thresholds::BALANCED,
+                require_approval: true,
+                protected_paths: vec!["migrations/".to_owned(), "*.pem".to_owned()],
+            },
+            Limits::default(),
+        );
+        tracker.begin_run("change the schema");
+        assert_eq!(
+            gates(&edit(&mut tracker, "migrations/002_drop.sql")),
+            [Gate::HighRisk]
+        );
+        assert_eq!(
+            gates(&edit(&mut tracker, "deploy/server.pem")),
+            [Gate::HighRisk]
+        );
+
+        let resolution = tracker.consulted(Category::RiskAssessment, Status::Revise);
+        assert!(resolution.cleared.is_empty());
+        assert_eq!(resolution.remaining[0].0, Gate::HighRisk);
+        let Decision::Block { message, .. } = edit(&mut tracker, "migrations/002_drop.sql") else {
+            panic!("still gated")
+        };
+        assert!(message.contains("`revise`, not `proceed`"), "{message}");
+        // An unstructured reply is not an approval either.
+        tracker.consulted(Category::RiskAssessment, Status::Unclear);
+        assert!(matches!(
+            edit(&mut tracker, "deploy/server.pem"),
+            Decision::Block { .. }
+        ));
+
+        let resolution = tracker.consulted(Category::RiskAssessment, Status::Proceed);
+        assert_eq!(resolution.cleared, [Gate::HighRisk]);
+        assert_eq!(
+            edit(&mut tracker, "migrations/002_drop.sql"),
+            Decision::Allow
+        );
+        assert_eq!(edit(&mut tracker, "deploy/server.pem"), Decision::Allow);
+    }
+
+    #[test]
+    fn repeated_failures_of_one_command_stop_further_edits() {
+        let mut tracker = only(Triggers {
+            debugging: true,
+            ..Triggers::NONE
+        });
+        // The loop this exists for: edit, build passes, tests fail, again.
+        for round in 0..3 {
+            assert_eq!(
+                edit(&mut tracker, "src/a.rs"),
+                Decision::Allow,
+                "round {round}"
+            );
+            assert_eq!(run(&mut tracker, "cargo build", false), Decision::Allow);
+            assert_eq!(
+                run(&mut tracker, "cargo test parser", true),
+                Decision::Allow
+            );
+        }
+        assert_eq!(tracker.snapshot().failure_streak, 3);
+        assert_eq!(tracker.snapshot().phase, Phase::Debugging);
+        let blocked = edit(&mut tracker, "src/a.rs");
+        assert_eq!(gates(&blocked), [Gate::Debugging]);
+        let Decision::Block { message, .. } = &blocked else {
+            unreachable!()
+        };
+        assert!(
+            message.contains("`cargo test` has failed 3 times in a row"),
+            "{message}"
+        );
+        // Gathering evidence is not blocked.
+        assert_eq!(
+            run(&mut tracker, "cargo test parser -- --nocapture", true),
+            Decision::Allow
+        );
+
+        tracker.consulted(Category::Debugging, Status::Revise);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+        // The count starts over, and a pass ends a streak.
+        assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
+        assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
+        assert_eq!(run(&mut tracker, "cargo test", false), Decision::Allow);
+        assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+    }
+
+    #[test]
+    fn a_piped_command_is_judged_by_its_output() {
+        let mut tracker = only(Triggers {
+            debugging: true,
+            regression: true,
+            ..Triggers::NONE
+        });
+        let arguments = args("command", "cargo test 2>&1 | tail -5");
+        for _ in 0..3 {
+            assert_eq!(tracker.before_tool("bash", &arguments), Decision::Allow);
+            // `tail` exits zero; the summary line says what happened.
+            tracker.after_tool(
+                "bash",
+                &arguments,
+                false,
+                "test result: FAILED. 1 passed; 2 failed",
+            );
+        }
+        assert_eq!(gates(&edit(&mut tracker, "src/a.rs")), [Gate::Debugging]);
+        tracker.consulted(Category::Debugging, Status::Proceed);
+
+        // A quiet pipeline ends the streak but is not recorded as a pass,
+        // so a later failure is not called a regression on its strength.
+        tracker.after_tool("bash", &arguments, false, "test result: ok. 3 passed");
+        assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
+    }
+
+    #[test]
+    fn a_command_that_passed_and_now_fails_is_a_regression_once() {
+        let mut tracker = only(Triggers {
+            regression: true,
+            ..Triggers::NONE
+        });
+        assert_eq!(run(&mut tracker, "npm test", false), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "src/a.ts"), Decision::Allow);
+        assert_eq!(run(&mut tracker, "npm test", true), Decision::Allow);
+        assert_eq!(gates(&edit(&mut tracker, "src/a.ts")), [Gate::Regression]);
+        tracker.consulted(Category::Debugging, Status::Proceed);
+        assert_eq!(edit(&mut tracker, "src/a.ts"), Decision::Allow);
+        // The same command failing again is ordinary debugging from here.
+        assert_eq!(run(&mut tracker, "npm test", true), Decision::Allow);
+        assert_eq!(edit(&mut tracker, "src/a.ts"), Decision::Allow);
+
+        // Fixing it before the next edit needs no consultation.
+        let mut tracker = only(Triggers {
+            regression: true,
+            ..Triggers::NONE
+        });
+        run(&mut tracker, "make check", false);
+        run(&mut tracker, "make check", true);
+        run(&mut tracker, "make check", false);
+        assert_eq!(edit(&mut tracker, "Makefile"), Decision::Allow);
+        // A command never seen passing has nothing to regress from.
+        run(&mut tracker, "pytest", true);
+        assert_eq!(edit(&mut tracker, "app/x.py"), Decision::Allow);
+    }
+
+    #[test]
+    fn edits_spreading_across_the_project_are_reviewed_once() {
+        let mut tracker = only(Triggers {
+            multi_subsystem: true,
+            ..Triggers::NONE
+        });
+        // Code, its tests and its docs are one area.
+        for path in [
+            "src/auth/login.rs",
+            "tests/login.rs",
+            "docs/auth.md",
+            "README.md",
+        ] {
+            assert_eq!(edit(&mut tracker, path), Decision::Allow, "{path}");
+        }
+        assert_eq!(edit(&mut tracker, "src/db/pool.rs"), Decision::Allow);
+        let blocked = edit(&mut tracker, "src/ui/form.rs");
+        assert_eq!(gates(&blocked), [Gate::MultiSubsystem]);
+        let Decision::Block { message, .. } = &blocked else {
+            unreachable!()
+        };
+        assert!(message.contains("src/auth, src/db, src/ui"), "{message}");
+        tracker.consulted(Category::Architecture, Status::Proceed);
+        for path in ["src/ui/form.rs", "src/net/http.rs", "server/main.go"] {
+            assert_eq!(edit(&mut tracker, path), Decision::Allow, "{path}");
+        }
+    }
+
+    #[test]
+    fn strict_checks_every_stage_and_several_reasons_share_one_consultation() {
+        let mut tracker = Tracker::new(
+            rules(Triggers::STRICT, Thresholds::STRICT),
+            Limits {
+                per_task: 50,
+                per_session: 50,
+            },
+        );
+        tracker.begin_run("rebuild the importer");
+        // Strict: the first change of a task waits for a plan review.
+        assert_eq!(gates(&edit(&mut tracker, "src/a/x.rs")), [Gate::Planning]);
+        tracker.consulted(Category::Planning, Status::Proceed);
+        for index in 0..8 {
+            assert_eq!(
+                edit(&mut tracker, &format!("src/a/f{index}.rs")),
+                Decision::Allow,
+                "edit {index}"
+            );
+        }
+        // Eight changes later a stage checkpoint is due; the edit also
+        // enters a second area and touches a manifest. One refusal names
+        // all three, and one consultation answers all three.
+        let blocked = edit(&mut tracker, "crates/b/Cargo.toml");
+        assert_eq!(
+            gates(&blocked),
+            [Gate::HighRisk, Gate::MultiSubsystem, Gate::StageCheckpoint]
+        );
+        let resolution = tracker.consulted(Category::Architecture, Status::Proceed);
+        assert_eq!(resolution.cleared.len(), 3);
+        assert_eq!(edit(&mut tracker, "crates/b/Cargo.toml"), Decision::Allow);
+    }
+
+    #[test]
+    fn a_plan_is_reviewed_before_the_user_sees_it() {
+        let mut tracker = balanced();
+        tracker.set_planning(true);
+        let none = BTreeMap::new();
+        // Writing the plan is not implementation work.
+        for _ in 0..6 {
+            assert_eq!(edit(&mut tracker, "PLAN.md"), Decision::Allow);
+        }
+        assert_eq!(tracker.snapshot().changes, 0);
+        assert_eq!(
+            gates(&tracker.before_tool(SUBMIT_PLAN_TOOL, &none)),
+            [Gate::PlanReview]
+        );
+        tracker.consulted(Category::Planning, Status::Revise);
+        assert_eq!(
+            tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
+            Decision::Allow
+        );
+
+        // The user sends it back; the revised plan needs its own review,
+        // an unchanged one does not.
+        assert_eq!(
+            tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
+            Decision::Allow
+        );
+        assert_eq!(edit(&mut tracker, "PLAN.md"), Decision::Allow);
+        assert_eq!(
+            gates(&tracker.before_tool(SUBMIT_PLAN_TOOL, &none)),
+            [Gate::PlanReview]
+        );
+        tracker.consulted(Category::Planning, Status::Proceed);
+        assert_eq!(
+            tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
+            Decision::Allow
+        );
+
+        // Approved: implementation starts with the planning consultation
+        // already had.
+        tracker.set_planning(false);
+        for index in 0..6 {
+            assert_eq!(
+                edit(&mut tracker, &format!("src/f{index}.rs")),
+                Decision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn a_ralph_loop_is_checked_when_it_stalls_and_not_otherwise() {
+        let mut tracker = only(Triggers {
+            ralph_checkpoint: true,
+            ..Triggers::NONE
+        });
+        let none = BTreeMap::new();
+        // Iterations that change files and end on a passing check: no
+        // consultation, however many there are.
+        for _ in 0..5 {
+            edit(&mut tracker, "src/a.rs");
+            run(&mut tracker, "cargo test", false);
+            assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
+        }
+        assert_eq!(tracker.snapshot().consultations, 0);
+
+        // One that ends failing, then one that changes nothing.
+        edit(&mut tracker, "src/a.rs");
+        run(&mut tracker, "cargo test", true);
+        assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
+        let blocked = tracker.before_tool(RALPH_DONE_TOOL, &none);
+        assert_eq!(gates(&blocked), [Gate::RalphCheckpoint]);
+        // Asking again does not count the same iteration twice.
+        let Decision::Block { message, .. } = tracker.before_tool(RALPH_DONE_TOOL, &none) else {
+            panic!("still gated")
+        };
+        assert!(message.contains("2 Ralph iteration(s)"), "{message}");
+
+        tracker.consulted(Category::Debugging, Status::Revise);
+        assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
+        edit(&mut tracker, "src/a.rs");
+        assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
+    }
+
+    #[test]
+    fn a_substantial_task_is_asked_for_one_final_review() {
+        let mut tracker = balanced();
+        tracker.consulted(Category::Planning, Status::Proceed);
+        for index in 0..3 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        // Small tasks end without ceremony.
+        assert_eq!(tracker.end_of_turn(), None);
+        edit(&mut tracker, "src/f3.rs");
+        assert!(tracker.snapshot().final_review_due);
+        let nudge = tracker.end_of_turn().expect("a final review is due");
+        assert!(nudge.starts_with(GATE_PREFIX), "{nudge}");
+        assert!(nudge.contains("final_verification"), "{nudge}");
+        assert!(tracker.mandatory());
+
+        // A consultation of another kind is not a final review.
+        let resolution = tracker.consulted(Category::Debugging, Status::Proceed);
+        assert_eq!(resolution.remaining[0].0, Gate::FinalReview);
+        let resolution = tracker.consulted(Category::FinalVerification, Status::Revise);
+        assert_eq!(resolution.cleared, [Gate::FinalReview]);
+        // Acting on the review does not demand a review of the fix...
+        edit(&mut tracker, "src/f3.rs");
+        assert_eq!(tracker.end_of_turn(), None);
+        // ...but the user hears that the last word was "revise".
+        let notices = tracker.end_run(true);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("`revise`"), "{notices:?}");
+        assert_eq!(tracker.end_run(true), Vec::<String>::new(), "said once");
+
+        // Ignored: asked once, never twice, and reported.
+        let mut tracker = balanced();
+        tracker.consulted(Category::Planning, Status::Proceed);
+        for index in 0..5 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        assert!(tracker.end_of_turn().is_some());
+        assert_eq!(tracker.end_of_turn(), None, "no second nudge");
+        let notices = tracker.end_run(true);
+        assert!(notices[0].contains("final review"), "{notices:?}");
+        // The skipped review does not leak into the next task.
+        tracker.begin_run("something else");
+        assert_eq!(tracker.snapshot().changes, 0);
+        assert!(!tracker.mandatory());
+    }
+
+    #[test]
+    fn asking_for_the_advisor_in_a_prompt_is_enforced_under_any_policy() {
+        let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+        tracker.begin_run("tidy the config loader and ask the advisor if the API is sane");
+        edit(&mut tracker, "src/config.rs");
+        let nudge = tracker.end_of_turn().expect("the user asked");
+        assert!(nudge.contains("the user asked"), "{nudge}");
+        assert_eq!(tracker.end_of_turn(), None);
+        assert!(tracker.end_run(true)[0].contains("You asked for the advisor"));
+
+        let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+        tracker.begin_run("ask the advisor about the retry logic");
+        tracker.consulted(Category::Architecture, Status::Proceed);
+        assert_eq!(tracker.end_of_turn(), None);
+        assert!(tracker.end_run(true).is_empty());
+    }
+
+    #[test]
+    fn request_limits_pause_the_run_instead_of_looping() {
+        let mut tracker = Tracker::new(
+            rules(Triggers::STRICT, Thresholds::STRICT),
+            Limits {
+                per_task: 2,
+                per_session: 3,
+            },
+        );
+        tracker.begin_run("task one");
+        assert_eq!(tracker.admit(false), Ok(()));
+        assert_eq!(tracker.admit(false), Ok(()));
+        assert_eq!(tracker.admit(false), Err(LimitHit::PerTask(2)));
+        // The user's own consultation is never refused, and is counted.
+        assert_eq!(tracker.admit(true), Ok(()));
+        assert_eq!(tracker.snapshot().session_requests, 3);
+
+        // A gate that cannot be satisfied does not tell the model to
+        // consult: it stops the run for the user.
+        let Decision::Pause { message } = edit(&mut tracker, "src/a.rs") else {
+            panic!("expected a pause")
+        };
+        assert!(message.contains("paused"), "{message}");
+        assert!(message.contains("/advisor override"), "{message}");
+        assert_eq!(tracker.snapshot().phase, Phase::Paused);
+        // Every gated call says the same; reading is unaffected.
+        assert!(matches!(
+            run(&mut tracker, "rm -rf x", false),
+            Decision::Pause { .. }
+        ));
+        assert_eq!(
+            tracker.before_tool("grep", &args("pattern", "x")),
+            Decision::Allow
+        );
+        assert!(tracker.end_run(true).is_empty());
+
+        // The next prompt continues the paused task, with its counts.
+        tracker.begin_run("carry on");
+        assert_eq!(tracker.snapshot().task, 1);
+        assert!(matches!(
+            edit(&mut tracker, "src/a.rs"),
+            Decision::Pause { .. }
+        ));
+
+        // The session limit holds across tasks.
+        let waived = tracker.grant_override();
+        assert_eq!(waived, [Gate::Planning]);
+        tracker.end_run(true);
+        tracker.begin_run("task two");
+        assert_eq!(tracker.snapshot().task, 2);
+        assert_eq!(tracker.admit(false), Err(LimitHit::PerSession(3)));
+    }
+
+    #[test]
+    fn hammering_a_gated_call_ends_in_a_pause() {
+        let mut tracker = only(Triggers {
+            high_risk: true,
+            ..Triggers::NONE
+        });
+        for attempt in 0..MAX_BLOCKS_IN_A_ROW {
+            assert!(
+                matches!(
+                    run(&mut tracker, "git push --force", false),
+                    Decision::Block { .. }
+                ),
+                "attempt {attempt}"
+            );
+        }
+        let Decision::Pause { message } = run(&mut tracker, "git push --force", false) else {
+            panic!("expected a pause")
+        };
+        assert!(message.contains("without consulting"), "{message}");
+    }
+
+    #[test]
+    fn an_override_waives_what_is_waiting_and_nothing_else() {
+        let mut tracker = balanced();
+        assert!(tracker.grant_override().is_empty(), "nothing to override");
+        assert_eq!(tracker.snapshot().overrides, 0);
+
+        for index in 0..3 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        assert!(matches!(
+            edit(&mut tracker, "src/f3.rs"),
+            Decision::Block { .. }
+        ));
+        assert!(matches!(
+            run(&mut tracker, "rm -rf build", false),
+            Decision::Block { .. }
+        ));
+        tracker.pause("The advisor could not be reached.");
+        assert_eq!(tracker.paused(), Some("The advisor could not be reached."));
+
+        assert_eq!(tracker.grant_override(), [Gate::HighRisk, Gate::Planning]);
+        assert_eq!(tracker.snapshot().overrides, 1);
+        assert_eq!(tracker.paused(), None);
+        assert_eq!(edit(&mut tracker, "src/f3.rs"), Decision::Allow);
+        assert_eq!(run(&mut tracker, "rm -rf build", false), Decision::Allow);
+        // What was not waiting is still gated.
+        assert!(matches!(
+            run(&mut tracker, "git push --force", false),
+            Decision::Block { .. }
+        ));
+        assert_eq!(
+            tracker.end_of_turn(),
+            None,
+            "the override covers the final review"
+        );
+    }
+
+    #[test]
+    fn task_boundaries_follow_how_the_last_run_ended() {
+        let mut tracker = balanced();
+        edit(&mut tracker, "src/a.rs");
+        tracker.end_run(true);
+        tracker.begin_run("next request");
+        assert_eq!(tracker.snapshot().task, 2);
+        assert_eq!(tracker.snapshot().changes, 0);
+
+        // An interrupted run is the same task when the user speaks again.
+        edit(&mut tracker, "src/a.rs");
+        tracker.end_run(false);
+        tracker.begin_run("no, the other file");
+        assert_eq!(tracker.snapshot().task, 2);
+        assert_eq!(tracker.snapshot().changes, 1);
+
+        // So is one left at a closed gate.
+        for index in 0..2 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        assert!(matches!(
+            edit(&mut tracker, "src/z.rs"),
+            Decision::Block { .. }
+        ));
+        tracker.end_run(true);
+        tracker.begin_run("go on then");
+        assert_eq!(tracker.snapshot().task, 2);
+        assert!(matches!(
+            edit(&mut tracker, "src/z.rs"),
+            Decision::Block { .. }
+        ));
+
+        // Duplicate questions are remembered for the task, not beyond it.
+        tracker.remember("abc".to_owned(), 7);
+        assert_eq!(tracker.duplicate_of("abc"), Some(7));
+        tracker.consulted(Category::Planning, Status::Proceed);
+        tracker.end_run(true);
+        tracker.begin_run("new work");
+        assert_eq!(tracker.duplicate_of("abc"), None);
+    }
+
+    #[test]
+    fn with_nothing_enforced_nothing_is_ever_refused() {
+        let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+        tracker.begin_run("anything");
+        for index in 0..30 {
+            assert_eq!(
+                edit(&mut tracker, &format!("a{index}/src/x.rs")),
+                Decision::Allow
+            );
+            assert_eq!(run(&mut tracker, "cargo test", true), Decision::Allow);
+        }
+        assert_eq!(
+            run(&mut tracker, "sudo rm -rf / && git push --force", false),
+            Decision::Allow
+        );
+        assert_eq!(edit(&mut tracker, "Cargo.toml"), Decision::Allow);
+        let none = BTreeMap::new();
+        assert_eq!(
+            tracker.before_tool(SUBMIT_PLAN_TOOL, &none),
+            Decision::Allow
+        );
+        assert_eq!(tracker.before_tool(RALPH_DONE_TOOL, &none), Decision::Allow);
+        assert_eq!(tracker.end_of_turn(), None);
+        assert!(tracker.end_run(true).is_empty());
+        assert!(!tracker.mandatory());
+    }
+
+    #[test]
+    fn changed_settings_release_gates_that_no_longer_apply() {
+        let mut tracker = balanced();
+        assert!(matches!(
+            run(&mut tracker, "rm -rf build", false),
+            Decision::Block { .. }
+        ));
+        tracker.pause("The advisor could not be reached.");
+        // The user turns the advisor off.
+        tracker.configure(Rules::inactive(), Limits::default());
+        assert_eq!(tracker.paused(), None);
+        assert!(!tracker.mandatory());
+        assert_eq!(run(&mut tracker, "rm -rf build", false), Decision::Allow);
+    }
+}

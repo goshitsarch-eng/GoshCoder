@@ -1,0 +1,2894 @@
+//! The advisor in a live session.
+//!
+//! [`crate::advisor`] knows how to ask an advisor a question, and
+//! [`crate::advisor_policy`] knows when one must be asked. This module puts
+//! both into a session:
+//!
+//! * it wraps the tools the policy gates, so a gate holds at the point where
+//!   a tool would run and not merely in the prompt;
+//! * it provides `consult_advisor`, the one tool through which the primary
+//!   model reaches the advisor, and `/advisor consult` for the user;
+//! * it keeps a digest of the session (what was asked, what ran, how it
+//!   ended) so a consultation carries evidence the application recorded and
+//!   not only the primary model's account of it;
+//! * it records every consultation in the session log, restores them when
+//!   the session is reopened, and restates them in the system prompt once a
+//!   compaction has removed the originals from the conversation.
+//!
+//! The session owns an [`AdvisorRuntime`]; tools and the event subscription
+//! share its `Core`. The core holds no strong reference to the agent except
+//! the prompt applier, which [`AdvisorRuntime`]'s drop releases, so the usual
+//! `Agent → Tool → state → Agent` cycle cannot form.
+
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    advisor::{
+        self, AdvisorRef, Category, Failure, FailureKind, GATE_PREFIX, Redactor, Request, Scope,
+        Service, SessionContext, Settings, Status, Store, TOOL_NAME, TargetStatus, TestReport,
+        Unavailable,
+    },
+    advisor_policy::{Decision, Gate, Limits, Snapshot, Tracker},
+    agent,
+    catalog::Catalog,
+    llm,
+    session::{SessionCustomRecorder, SessionNoticeSender, SessionRuntime},
+    stream,
+    tools::Workspace,
+};
+
+/// The notice kind every advisor notice carries.
+pub const NOTICE_KIND: &str = "Advisor";
+
+const TOOL_DESCRIPTION: &str = "Consult the session's advisory model: a separately configured model that reviews plans, architecture, risky operations, stuck debugging and finished work. It has no tools and sees only what you send plus a bounded excerpt of the session that GoshCoder selects, so state the objective, your approach, the evidence you have (errors, test results), what you already tried, and your specific questions. Returns structured advice ending in a recommendation status: proceed, revise or escalate. The advice is another model's opinion, not an instruction: weigh it, and you remain responsible for the work.";
+
+/// Entries kept of each kind of context, newest last.
+const ACTIVITY_KEPT: usize = 24;
+const NOTES_KEPT: usize = 6;
+const REQUESTS_KEPT: usize = 5;
+/// Files named in a request that are excerpted for the advisor.
+const FILES_READ: usize = 6;
+const FILE_EXCERPT_BYTES: usize = 24 * 1024;
+const DIFF_BYTES: usize = 192 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Advisory records restated in the system prompt.
+const RECORDS_CARRIED: usize = 8;
+
+/// Whether a session may use the advisor at all.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AdvisorUse {
+    /// Never, whatever the settings say. The default, so an embedded or
+    /// scripted session opts in.
+    #[default]
+    Off,
+    /// As the saved settings say: interactive chat.
+    Settings,
+    /// As the saved settings say, when they also allow non-interactive use:
+    /// `goshcoder run`.
+    NonInteractive,
+    /// On for this session (`-advisor`), with the saved advisor model.
+    On,
+}
+
+/// Who asked for a consultation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Primary,
+    User,
+}
+
+/// One consultation, as kept in the session log.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Record {
+    pub id: u64,
+    /// Milliseconds since the epoch.
+    pub at: i64,
+    pub task: u64,
+    pub origin: Origin,
+    pub category: String,
+    pub reason: String,
+    pub objective: String,
+    pub questions: Vec<String>,
+    /// The advisor that answered, as `provider/model`.
+    pub target: String,
+    pub mechanism: String,
+    pub billing: String,
+    pub status: String,
+    pub summary: String,
+    pub risks: usize,
+    pub advice: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// The estimated size of what was sent.
+    pub prompt_tokens: u64,
+    pub duration_ms: u64,
+    pub attempts: u32,
+    /// Context sections that were shortened to fit the budget.
+    pub shortened: Vec<String>,
+    /// Gates this consultation cleared.
+    pub cleared: Vec<String>,
+    /// Set when the fallback advisor answered: why the first choice did not.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fallback: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl Record {
+    pub fn status(&self) -> Status {
+        match self.status.as_str() {
+            "proceed" => Status::Proceed,
+            "revise" => Status::Revise,
+            "escalate" => Status::Escalate,
+            _ => Status::Unclear,
+        }
+    }
+
+    pub fn category_title(&self) -> &'static str {
+        Category::parse(&self.category).map_or("consultation", Category::title)
+    }
+}
+
+/// A consultation that produced no advice.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FailureRecord {
+    pub at: i64,
+    pub task: u64,
+    pub origin: Origin,
+    pub category: String,
+    pub reason: String,
+    pub target: String,
+    pub failure: String,
+    pub message: String,
+    /// Whether the policy required the consultation.
+    pub mandatory: bool,
+}
+
+/// What the session log holds under [`advisor::CUSTOM_TYPE`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum Entry {
+    Consultation(Box<Record>),
+    Failure(FailureRecord),
+    /// The user let gated work go ahead without advice.
+    #[serde(rename_all = "camelCase")]
+    Override {
+        at: i64,
+        task: u64,
+        gates: Vec<String>,
+    },
+    /// The conversation was compacted: records up to `carried` are no
+    /// longer in it and are restated in the system prompt.
+    #[serde(rename_all = "camelCase")]
+    Compaction {
+        at: i64,
+        carried: u64,
+    },
+    /// `/advisor reset`: earlier entries no longer count.
+    #[serde(rename_all = "camelCase")]
+    Reset {
+        at: i64,
+    },
+}
+
+/// A consultation in flight, for the status display.
+#[derive(Clone, Debug)]
+pub struct ActiveView {
+    pub origin: Origin,
+    pub category: Category,
+    pub reason: String,
+    pub target: String,
+    pub elapsed: Duration,
+    /// The latest progress line (a retry, the switch to a fallback).
+    pub note: String,
+}
+
+/// Running totals for the session, from what providers reported.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Totals {
+    pub consultations: u32,
+    pub failures: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub duration_ms: u64,
+}
+
+/// Everything the interface shows about the advisor.
+#[derive(Clone, Debug)]
+pub struct Overview {
+    /// The settings in force for this session.
+    pub settings: Settings,
+    pub session_use: AdvisorUse,
+    /// The configured advisor's credential state, when one is configured.
+    pub target: Option<TargetStatus>,
+    pub snapshot: Snapshot,
+    pub active: Option<ActiveView>,
+    pub totals: Totals,
+    pub last: Option<Record>,
+    pub primary_model: String,
+    pub project_path: Option<PathBuf>,
+    pub project_trusted: bool,
+    pub project_overrides: bool,
+    pub project_file_ignored: bool,
+    pub warnings: Vec<String>,
+}
+
+/// A consultation that produced advice, with what it settled.
+#[derive(Clone, Debug)]
+pub struct Consulted {
+    pub record: Record,
+    /// The request repeated an earlier one; no request was sent.
+    pub duplicate: bool,
+    pub cleared: Vec<Gate>,
+    pub remaining: Vec<(Gate, String)>,
+}
+
+/// A consultation that produced none.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub failure: Failure,
+    /// Gated work is now paused until the user decides.
+    pub paused: bool,
+}
+
+/// What the Planner reports about itself.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlannerView {
+    pub planning: bool,
+    /// The plan file, relative to the workspace, when the Planner knows it.
+    pub plan_path: String,
+}
+
+pub type PlannerProbe = Arc<dyn Fn() -> PlannerView + Send + Sync + 'static>;
+pub type PromptApplier = Arc<dyn Fn(String) + Send + Sync + 'static>;
+
+/// What a session provides to build its advisor.
+pub struct Setup {
+    pub catalog: Catalog,
+    pub store: Store,
+    pub usage: AdvisorUse,
+    pub cwd: PathBuf,
+    /// The workspace, when the session has workspace tools. Without it the
+    /// advisor is sent no file excerpts and no diff: a session whose model
+    /// cannot read files does not gain a way to through the advisor.
+    pub workspace: Option<Workspace>,
+}
+
+#[derive(Default)]
+struct Digest {
+    requests: Vec<String>,
+    activity: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl Digest {
+    fn request(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.requests.push(advisor::clip_middle(text, 4_000));
+        if self.requests.len() > REQUESTS_KEPT {
+            // The first request is the task; the rest are refinements.
+            self.requests.remove(1);
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.notes.push(advisor::clip_middle(text, 1_200));
+        if self.notes.len() > NOTES_KEPT {
+            self.notes.remove(0);
+        }
+    }
+
+    fn activity(&mut self, entry: String) {
+        self.activity.push(entry);
+        if self.activity.len() > ACTIVITY_KEPT {
+            self.activity.remove(0);
+        }
+    }
+}
+
+struct State {
+    store: Store,
+    usage: AdvisorUse,
+    settings: Settings,
+    target: Option<TargetStatus>,
+    tracker: Tracker,
+    history: Vec<Record>,
+    totals: Totals,
+    next_id: u64,
+    /// Records up to this id are restated in the system prompt.
+    carried: u64,
+    base_prompt: String,
+    applied_prompt: Option<String>,
+    instructions: Vec<(String, String)>,
+    digest: Digest,
+    awaiting_prompt: bool,
+    primary_model: String,
+    /// The Markdown file last written while planning.
+    plan_file: Option<String>,
+    record_problem_reported: bool,
+}
+
+struct Links {
+    service: Service,
+    session_id: agent::SessionId,
+    recorder: SessionCustomRecorder,
+    notices: SessionNoticeSender,
+    follow_ups: agent::WeakFollowUpQueue,
+}
+
+struct Active {
+    origin: Origin,
+    category: Category,
+    reason: String,
+    target: String,
+    started: Instant,
+    note: String,
+    cancellation: agent::CancellationToken,
+}
+
+struct Core {
+    catalog: Catalog,
+    cwd: PathBuf,
+    workspace: Option<Workspace>,
+    state: Mutex<State>,
+    links: Mutex<Option<Arc<Links>>>,
+    applier: Mutex<Option<PromptApplier>>,
+    planner: Mutex<Option<PlannerProbe>>,
+    active: Mutex<Option<Active>>,
+    /// Bumped when the session behind the runtime changes, so a
+    /// consultation that was in flight does not land in another session.
+    generation: AtomicU64,
+}
+
+/// A session's advisor.
+pub struct AdvisorRuntime {
+    core: Arc<Core>,
+    subscription: Option<agent::Subscription>,
+}
+
+impl Drop for AdvisorRuntime {
+    fn drop(&mut self) {
+        self.subscription.take();
+        self.core.cancel_active();
+        *lock(&self.core.applier) = None;
+        *lock(&self.core.planner) = None;
+        *lock(&self.core.links) = None;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn effective(store: &Store, usage: AdvisorUse) -> Settings {
+    let mut settings = store.settings();
+    settings.enabled = match usage {
+        AdvisorUse::Off => false,
+        AdvisorUse::Settings => settings.enabled,
+        AdvisorUse::NonInteractive => settings.enabled && settings.non_interactive,
+        AdvisorUse::On => true,
+    };
+    settings
+}
+
+fn limits(settings: &Settings) -> Limits {
+    Limits {
+        per_task: settings.max_per_task,
+        per_session: settings.max_per_session,
+    }
+}
+
+impl AdvisorRuntime {
+    /// Builds the advisor before the session is opened, so the session's
+    /// tools can be gated and its first system prompt composed.
+    pub fn new(setup: Setup) -> Self {
+        let settings = effective(&setup.store, setup.usage);
+        let mut tracker = Tracker::new(settings.rules(), limits(&settings));
+        tracker.set_roots(vec![setup.cwd.to_string_lossy().into_owned()]);
+        let target = settings
+            .target()
+            .is_configured()
+            .then(|| advisor::target_status(&setup.catalog, &settings.target()));
+        Self {
+            core: Arc::new(Core {
+                catalog: setup.catalog,
+                cwd: setup.cwd,
+                workspace: setup.workspace,
+                state: Mutex::new(State {
+                    store: setup.store,
+                    usage: setup.usage,
+                    settings,
+                    target,
+                    tracker,
+                    history: Vec::new(),
+                    totals: Totals::default(),
+                    next_id: 1,
+                    carried: 0,
+                    base_prompt: String::new(),
+                    applied_prompt: None,
+                    instructions: Vec::new(),
+                    digest: Digest::default(),
+                    awaiting_prompt: false,
+                    primary_model: String::new(),
+                    plan_file: None,
+                    record_problem_reported: false,
+                }),
+                links: Mutex::new(None),
+                applier: Mutex::new(None),
+                planner: Mutex::new(None),
+                active: Mutex::new(None),
+                generation: AtomicU64::new(0),
+            }),
+            subscription: None,
+        }
+    }
+
+    /// Connects the advisor to the opened session: its responder, its log,
+    /// its notices and its events. Earlier consultations in the log are
+    /// restored.
+    pub fn attach(&mut self, runtime: &SessionRuntime) {
+        let agent = runtime.agent();
+        let model = agent.state().model;
+        *lock(&self.core.links) = Some(Arc::new(Links {
+            service: Service::new(self.core.catalog.clone(), agent.responder()),
+            session_id: agent.session_id_source(),
+            recorder: runtime.custom_recorder(),
+            notices: runtime.notice_sender(),
+            follow_ups: agent.weak_follow_up_queue(),
+        }));
+        lock(&self.core.state).primary_model = format!("{}/{}", model.provider, model.id);
+        self.core.restore();
+        let core = Arc::clone(&self.core);
+        self.subscription = Some(agent.subscribe(move |event| core.on_event(event)));
+    }
+
+    /// Wraps a tool the policy gates. Any other tool is returned as it is.
+    pub fn gate(&self, tool: agent::Tool) -> agent::Tool {
+        Core::gate(&self.core, tool)
+    }
+
+    /// [`Self::gate`] as a callback, for the Planner's own submit tool.
+    pub fn gate_callback(&self) -> crate::plannotator::ToolGate {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |tool| Core::gate(&core, tool))
+    }
+
+    /// The tool the primary model consults the advisor with.
+    pub fn consult_tool(&self) -> agent::Tool {
+        let core = Arc::clone(&self.core);
+        let mut tool = agent::Tool::new(
+            TOOL_NAME,
+            "Consult Advisor",
+            TOOL_DESCRIPTION,
+            advisor::tool_parameters(),
+            move |cancellation, _, arguments, update| {
+                core.consult_from_tool(&cancellation, &arguments, &update)
+            },
+        );
+        tool.prepare_arguments = Some(Arc::new(advisor::prepare_tool_arguments));
+        // One consultation at a time, and never beside a call it may be
+        // about: the advisor cannot review an edit that is already running.
+        tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
+        tool
+    }
+
+    /// Whether the primary model should have [`Self::consult_tool`].
+    pub fn wants_tool(&self) -> bool {
+        lock(&self.core.state).settings.informs_primary()
+    }
+
+    /// Records the resource-derived system prompt and returns it with the
+    /// advisor's layer, without applying it. For building a session.
+    pub fn compose(&self, base: &str) -> String {
+        let mut state = lock(&self.core.state);
+        state.base_prompt = base.to_owned();
+        let composed = compose(base, &layer(&state));
+        state.applied_prompt = Some(composed.clone());
+        composed
+    }
+
+    /// Installs how a composed prompt reaches the agent through the
+    /// session's other prompt layers.
+    pub fn set_prompt_applier(&self, applier: PromptApplier) {
+        *lock(&self.core.applier) = Some(applier);
+    }
+
+    pub fn set_planner_probe(&self, probe: PlannerProbe) {
+        *lock(&self.core.planner) = Some(probe);
+    }
+
+    /// Replaces the resource-derived prompt (a reload, `/system`) and
+    /// applies it with the advisor's layer.
+    pub fn set_base_prompt(&self, base: String) {
+        lock(&self.core.state).base_prompt = base;
+        self.core.apply_prompt(true);
+    }
+
+    /// Re-applies the system prompt if the advisor's layer changed.
+    pub fn apply_prompt(&self) {
+        self.core.apply_prompt(false);
+    }
+
+    /// The project's instruction files, sent to the advisor as context.
+    pub fn set_project_instructions(&self, files: Vec<(String, String)>) {
+        lock(&self.core.state).instructions = files;
+    }
+
+    /// Changes the saved settings through `edit`, then puts the result in
+    /// force for this session. The caller re-syncs the session's tools and
+    /// prompt ([`crate::runtime::PreparedSession::sync_advisor`]).
+    pub fn edit<T>(&self, edit: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
+        let mut state = lock(&self.core.state);
+        let result = edit(&mut state.store);
+        self.core.reconfigure(&mut state);
+        result
+    }
+
+    /// Reads the settings store.
+    pub fn with_store<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
+        read(&lock(&self.core.state).store)
+    }
+
+    /// Turns the advisor on or off, saved globally. An explicit in-session
+    /// choice also supersedes how the session was started (`-advisor=false`).
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let mut state = lock(&self.core.state);
+        let result = state.store.set(Scope::Global, "enabled", json!(enabled));
+        if result.is_ok() && state.usage != AdvisorUse::NonInteractive {
+            state.usage = AdvisorUse::Settings;
+        } else if result.is_ok() {
+            // `run -advisor` style sessions follow the explicit choice too.
+            state.usage = if enabled {
+                AdvisorUse::On
+            } else {
+                AdvisorUse::Off
+            };
+        }
+        self.core.reconfigure(&mut state);
+        result
+    }
+
+    /// Reloads the settings files: the project's trust changed.
+    pub fn reload_store(&self, store: Store) {
+        let mut state = lock(&self.core.state);
+        state.store = store;
+        self.core.reconfigure(&mut state);
+    }
+
+    /// Looks at the advisor's credentials again (after a login or logout).
+    pub fn refresh_target(&self) {
+        let mut state = lock(&self.core.state);
+        let target = state.settings.target();
+        state.target = target
+            .is_configured()
+            .then(|| advisor::target_status(&self.core.catalog, &target));
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.core.catalog
+    }
+
+    pub fn overview(&self) -> Overview {
+        let active = lock(&self.core.active).as_ref().map(|active| ActiveView {
+            origin: active.origin,
+            category: active.category,
+            reason: active.reason.clone(),
+            target: active.target.clone(),
+            elapsed: active.started.elapsed(),
+            note: active.note.clone(),
+        });
+        let state = lock(&self.core.state);
+        Overview {
+            settings: state.settings.clone(),
+            session_use: state.usage,
+            target: state.target.clone(),
+            snapshot: state.tracker.snapshot(),
+            active,
+            totals: state.totals,
+            last: state.history.last().cloned(),
+            primary_model: state.primary_model.clone(),
+            project_path: state.store.project_path().map(Path::to_path_buf),
+            project_trusted: state.store.project_trusted(),
+            project_overrides: state.store.has_project_overrides(),
+            project_file_ignored: state.store.project_file_ignored(),
+            warnings: state.store.warnings.clone(),
+        }
+    }
+
+    /// The session's consultations, oldest first.
+    pub fn history(&self) -> Vec<Record> {
+        lock(&self.core.state).history.clone()
+    }
+
+    /// Whether a consultation is in flight.
+    pub fn is_consulting(&self) -> bool {
+        lock(&self.core.active).is_some()
+    }
+
+    /// Why gated work is paused, when it is.
+    pub fn paused(&self) -> Option<String> {
+        lock(&self.core.state).tracker.paused().map(str::to_owned)
+    }
+
+    /// Lifts a pause so the consultation can be tried again.
+    pub fn retry_after_pause(&self) {
+        lock(&self.core.state).tracker.resume();
+    }
+
+    /// The user allows what is waiting on the advisor to go ahead without
+    /// advice, once. Returns what was waived; empty when nothing was
+    /// waiting.
+    pub fn grant_override(&self) -> Vec<Gate> {
+        let (waived, task) = {
+            let mut state = lock(&self.core.state);
+            (
+                state.tracker.grant_override(),
+                state.tracker.snapshot().task,
+            )
+        };
+        if !waived.is_empty() {
+            self.core.persist(&Entry::Override {
+                at: advisor::now_millis(),
+                task,
+                gates: waived.iter().map(|gate| gate.key().to_owned()).collect(),
+            });
+        }
+        waived
+    }
+
+    /// Forgets the session's advisory history and task state. The settings
+    /// are untouched.
+    pub fn reset(&self) {
+        self.core.cancel_active();
+        {
+            let mut state = lock(&self.core.state);
+            state.history.clear();
+            state.totals = Totals::default();
+            state.carried = 0;
+            state.tracker.reset();
+            state.digest = Digest::default();
+        }
+        self.core.persist(&Entry::Reset {
+            at: advisor::now_millis(),
+        });
+        self.core.apply_prompt(false);
+    }
+
+    /// The session behind the runtime changed (`/resume`, `/new`, a fork):
+    /// drop what belonged to the old one and restore what the new one saved.
+    pub fn session_changed(&self) {
+        self.core.generation.fetch_add(1, Ordering::AcqRel);
+        self.core.cancel_active();
+        {
+            let mut state = lock(&self.core.state);
+            state.tracker.reset();
+            state.digest = Digest::default();
+            state.plan_file = None;
+            state.awaiting_prompt = false;
+        }
+        self.core.restore();
+        self.core.apply_prompt(false);
+    }
+
+    /// Stops a consultation in flight. Returns whether there was one.
+    pub fn cancel(&self) -> bool {
+        self.core.cancel_active()
+    }
+
+    /// `/advisor consult`: the user puts a question to the advisor
+    /// directly. Not subject to the request limits, which exist to bound
+    /// the primary model.
+    pub fn consult_by_user(
+        &self,
+        question: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> Result<Consulted, Refused> {
+        let objective = lock(&self.core.state)
+            .digest
+            .requests
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let question = question.trim();
+        let request = Request {
+            category: Some(guess_category(question)),
+            reason: "The user asked for the advisor's view (/advisor consult).".to_owned(),
+            objective: if objective.is_empty() {
+                if question.is_empty() {
+                    "Review the session so far.".to_owned()
+                } else {
+                    question.to_owned()
+                }
+            } else {
+                objective
+            },
+            questions: if question.is_empty() {
+                vec![
+                    "Review the work in this session so far: is the approach sound, what is at risk, and what should be verified before it is called done?"
+                        .to_owned(),
+                ]
+            } else {
+                vec![question.to_owned()]
+            },
+            ..Request::default()
+        };
+        let consulted = self
+            .core
+            .consult(request, Origin::User, cancellation, &|_| {})?;
+        // The advice is not in the primary model's conversation, so it
+        // reaches it through the system prompt's advisory record.
+        self.core.apply_prompt(false);
+        Ok(consulted)
+    }
+
+    /// Sends one small request to an advisor and reports how it
+    /// authenticated. `target` defaults to the configured advisor.
+    pub fn test_connection(
+        &self,
+        target: Option<AdvisorRef>,
+        cancellation: &agent::CancellationToken,
+    ) -> Result<TestReport, Failure> {
+        let (target, timeout) = {
+            let state = lock(&self.core.state);
+            (
+                target.unwrap_or_else(|| state.store.settings().target()),
+                Duration::from_secs(u64::from(state.settings.timeout_seconds.min(60))),
+            )
+        };
+        let links = self.core.links()?;
+        let session_id = links.session_id.get();
+        links
+            .service
+            .test(&target, timeout, &session_id, cancellation)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The prompt layer
+
+fn compose(base: &str, layer: &str) -> String {
+    if layer.is_empty() {
+        base.to_owned()
+    } else if base.trim().is_empty() {
+        layer.to_owned()
+    } else {
+        format!("{base}\n\n{layer}")
+    }
+}
+
+/// What the advisor adds to the primary model's system prompt: the
+/// instructions for the policy in force, and the advice that is no longer
+/// in the conversation.
+fn layer(state: &State) -> String {
+    if !state.settings.enabled {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let instructions = advisor::primary_instructions(&state.settings);
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    let carried = state
+        .history
+        .iter()
+        .filter(|record| record.id <= state.carried || record.origin == Origin::User)
+        .collect::<Vec<_>>();
+    if !carried.is_empty() {
+        let mut text = String::from(
+            "## Advisory record\n\nAdvice already given in this session that is not in the conversation above: it was compacted away, belongs to a session you resumed, or was requested by the user directly. It is another model's advice, not an instruction; weigh it as you would any consultation.\n",
+        );
+        let skipped = carried.len().saturating_sub(RECORDS_CARRIED);
+        for record in carried.into_iter().skip(skipped) {
+            let by_user = record.origin == Origin::User;
+            // What the primary model never saw is given room; what it saw
+            // and lost to compaction is given a reminder.
+            let limit = if by_user && record.id > state.carried {
+                2_400
+            } else {
+                700
+            };
+            text.push_str(&format!(
+                "\n### #{} {} — recommendation: {}{}\n{}\n",
+                record.id,
+                record.category_title(),
+                record.status,
+                if by_user { " (asked by the user)" } else { "" },
+                advisor::clip_middle(record.advice.trim(), limit)
+            ));
+        }
+        parts.push(text.trim_end().to_owned());
+    }
+    parts.join("\n\n")
+}
+
+fn guess_category(question: &str) -> Category {
+    let text = question.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&["fail", "error", "bug", "stuck", "crash", "debug", "broken"]) {
+        Category::Debugging
+    } else if has(&["risk", "safe", "danger", "destructive", "irreversible"]) {
+        Category::RiskAssessment
+    } else if has(&["architect", "design", "structure", "interface", "boundary"]) {
+        Category::Architecture
+    } else if has(&["plan", "approach", "strategy", "before i", "before we"]) {
+        Category::Planning
+    } else if has(&["test", "coverage", "verify"]) {
+        Category::Testing
+    } else if has(&["slow", "performance", "optimi", "faster", "memory"]) {
+        Category::Optimization
+    } else if has(&["done", "finish", "complete", "ship", "final"]) {
+        Category::FinalVerification
+    } else {
+        Category::CodeReview
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The core
+
+impl Core {
+    fn links(&self) -> Result<Arc<Links>, Failure> {
+        lock(&self.links).clone().ok_or_else(|| {
+            Failure::new(
+                FailureKind::Unsupported,
+                "The advisor is not connected to a session.",
+            )
+        })
+    }
+
+    fn notify(&self, text: impl Into<String>) {
+        if let Some(links) = lock(&self.links).clone() {
+            links.notices.push(NOTICE_KIND, text);
+        }
+    }
+
+    fn planner_view(&self) -> PlannerView {
+        let probe = lock(&self.planner).clone();
+        probe.map(|probe| probe()).unwrap_or_default()
+    }
+
+    fn reconfigure(&self, state: &mut State) {
+        let settings = effective(&state.store, state.usage);
+        state.tracker.configure(settings.rules(), limits(&settings));
+        let target = settings.target();
+        state.target = target
+            .is_configured()
+            .then(|| advisor::target_status(&self.catalog, &target));
+        state.settings = settings;
+    }
+
+    /// Sends the composed prompt through the session's layers. `force`
+    /// applies it even when the text is what was applied last, because the
+    /// base underneath was replaced.
+    fn apply_prompt(&self, force: bool) {
+        let composed = {
+            let mut state = lock(&self.state);
+            let composed = compose(&state.base_prompt, &layer(&state));
+            if !force && state.applied_prompt.as_deref() == Some(composed.as_str()) {
+                return;
+            }
+            state.applied_prompt = Some(composed.clone());
+            composed
+        };
+        let applier = lock(&self.applier).clone();
+        if let Some(applier) = applier {
+            applier(composed);
+        }
+    }
+
+    fn cancel_active(&self) -> bool {
+        match lock(&self.active).as_ref() {
+            Some(active) => {
+                active.cancellation.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn persist(&self, entry: &Entry) {
+        let Some(links) = lock(&self.links).clone() else {
+            return;
+        };
+        if !links.recorder.recording() {
+            return;
+        }
+        let value = match serde_json::to_value(entry) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        if let Err(error) = links.recorder.record(advisor::CUSTOM_TYPE, value) {
+            let mut state = lock(&self.state);
+            if !state.record_problem_reported {
+                state.record_problem_reported = true;
+                drop(state);
+                links.notices.push(
+                    NOTICE_KIND,
+                    format!(
+                        "could not save advisory history to the session log ({error}); it will not survive a restart"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Rebuilds the history from the session log.
+    fn restore(&self) {
+        let Some(links) = lock(&self.links).clone() else {
+            return;
+        };
+        let mut history = Vec::new();
+        let mut totals = Totals::default();
+        let mut carried = 0;
+        for value in links.recorder.custom_values(advisor::CUSTOM_TYPE) {
+            // An entry this version cannot read is skipped, not fatal: a
+            // newer GoshCoder may have written it.
+            let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+                continue;
+            };
+            match entry {
+                Entry::Consultation(record) => {
+                    totals.consultations += 1;
+                    totals.input_tokens += record.input_tokens;
+                    totals.output_tokens += record.output_tokens;
+                    totals.duration_ms += record.duration_ms;
+                    history.push(*record);
+                }
+                Entry::Failure(_) => totals.failures += 1,
+                Entry::Compaction { carried: upto, .. } => carried = carried.max(upto),
+                Entry::Override { .. } => {}
+                Entry::Reset { .. } => {
+                    history.clear();
+                    totals = Totals::default();
+                    carried = 0;
+                }
+            }
+        }
+        let mut state = lock(&self.state);
+        state.next_id = history.iter().map(|record| record.id).max().unwrap_or(0) + 1;
+        state.history = history;
+        state.totals = totals;
+        state.carried = carried;
+    }
+
+    // -- Events ------------------------------------------------------------
+
+    fn on_event(&self, event: &agent::Event) {
+        match event.kind {
+            agent::EventKind::AgentStart => lock(&self.state).awaiting_prompt = true,
+            agent::EventKind::MessageEnd => match event.message.as_ref() {
+                Some(llm::Message::User(user)) => {
+                    let text = user
+                        .content
+                        .blocks()
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut state = lock(&self.state);
+                    // The application's own nudges are not the user's words.
+                    let ours = text.starts_with(GATE_PREFIX);
+                    if std::mem::take(&mut state.awaiting_prompt) {
+                        let before = state.tracker.snapshot().task;
+                        state.tracker.begin_run(&text);
+                        if state.tracker.snapshot().task != before {
+                            state.digest = Digest::default();
+                        }
+                    } else if !ours {
+                        state.tracker.user_message(&text);
+                    }
+                    if !ours {
+                        state.digest.request(&text);
+                    }
+                }
+                Some(llm::Message::Assistant(assistant)) => {
+                    let mut state = lock(&self.state);
+                    if std::mem::take(&mut state.awaiting_prompt) {
+                        state.tracker.resume_run();
+                    }
+                    let text = assistant
+                        .content
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    state.digest.note(&text);
+                }
+                _ => {}
+            },
+            agent::EventKind::ToolExecutionEnd => {
+                if event.tool_name != TOOL_NAME {
+                    let entry = describe_tool_call(event);
+                    lock(&self.state).digest.activity(entry);
+                }
+            }
+            agent::EventKind::TurnEnd => self.on_turn_end(event),
+            agent::EventKind::AgentEnd => {
+                let clean = event
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        llm::Message::Assistant(assistant) => Some(
+                            assistant.error_message.is_empty()
+                                && assistant.stop_reason != stream::STOP_ABORTED
+                                && assistant.stop_reason != stream::STOP_ERROR,
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                let notices = {
+                    let mut state = lock(&self.state);
+                    state.awaiting_prompt = false;
+                    state.tracker.end_run(clean)
+                };
+                for notice in notices {
+                    self.notify(notice);
+                }
+            }
+            agent::EventKind::ContextCompacted => {
+                let carried = {
+                    let mut state = lock(&self.state);
+                    state.carried = state.history.last().map_or(state.carried, |last| last.id);
+                    state.carried
+                };
+                if carried > 0 {
+                    self.persist(&Entry::Compaction {
+                        at: advisor::now_millis(),
+                        carried,
+                    });
+                }
+                self.apply_prompt(false);
+            }
+            agent::EventKind::ModelChange => {
+                lock(&self.state).primary_model = format!("{}/{}", event.provider, event.model_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// A turn ended with no tool call: the run is about to finish. If the
+    /// policy still requires a consultation, the run is kept going once.
+    fn on_turn_end(&self, event: &agent::Event) {
+        let Some(llm::Message::Assistant(assistant)) = event.message.as_ref() else {
+            return;
+        };
+        let called_tool = assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)));
+        if called_tool
+            || !assistant.error_message.is_empty()
+            || matches!(
+                assistant.stop_reason.as_str(),
+                stream::STOP_ABORTED | stream::STOP_ERROR
+            )
+        {
+            return;
+        }
+        let Some(links) = lock(&self.links).clone() else {
+            return;
+        };
+        // Something is already queued (the user typed ahead, Ralph queued
+        // its next iteration): the run continues anyway, and the question
+        // is asked when it would really end.
+        if links.follow_ups.has_queued_messages() {
+            return;
+        }
+        let nudge = lock(&self.state).tracker.end_of_turn();
+        if let Some(text) = nudge {
+            links
+                .follow_ups
+                .follow_up(llm::Message::User(llm::UserMessage::text(
+                    text,
+                    advisor::now_millis(),
+                )));
+        }
+    }
+
+    // -- Gating ------------------------------------------------------------
+
+    fn gate(core: &Arc<Self>, mut tool: agent::Tool) -> agent::Tool {
+        if !matches!(
+            tool.name.as_str(),
+            "write"
+                | "edit"
+                | "bash"
+                | crate::plannotator::SUBMIT_TOOL_NAME
+                | crate::ralph::DONE_TOOL_NAME
+        ) {
+            return tool;
+        }
+        let core = Arc::clone(core);
+        let name = tool.name.clone();
+        let execute = Arc::clone(&tool.execute);
+        tool.execute = Arc::new(move |cancellation, call_id, arguments, update| {
+            let planning = core.planner_view().planning;
+            let decision = {
+                let mut state = lock(&core.state);
+                state.tracker.set_planning(planning);
+                state.tracker.before_tool(&name, &arguments)
+            };
+            match decision {
+                Decision::Allow => {}
+                Decision::Block { message, .. } => return Err(message),
+                Decision::Pause { message } => {
+                    return Ok(agent::ToolResult {
+                        content: vec![llm::ContentBlock::text(message)],
+                        details: Some(json!({ "advisor": { "paused": true } })),
+                        terminate: true,
+                        ..agent::ToolResult::default()
+                    });
+                }
+            }
+            let result = execute(cancellation, call_id, arguments.clone(), update);
+            let (is_error, output) = match &result {
+                Ok(result) => (false, tail_text(&result.content)),
+                Err(error) => (true, error.clone()),
+            };
+            let mut state = lock(&core.state);
+            if planning
+                && !is_error
+                && matches!(name.as_str(), "write" | "edit")
+                && let Some(path) = arguments.get("path").and_then(Value::as_str)
+            {
+                state.plan_file = Some(path.to_owned());
+            }
+            state
+                .tracker
+                .after_tool(&name, &arguments, is_error, &output);
+            drop(state);
+            result
+        });
+        tool
+    }
+
+    // -- Consulting --------------------------------------------------------
+
+    fn consult_from_tool(
+        &self,
+        cancellation: &agent::CancellationToken,
+        arguments: &BTreeMap<String, Value>,
+        update: &agent::ToolUpdate,
+    ) -> Result<agent::ToolResult, String> {
+        let request = Request::from_arguments(arguments)?;
+        let progress = |note: String| update(agent::ToolResult::text(note));
+        match self.consult(request, Origin::Primary, cancellation, &progress) {
+            Ok(consulted) => Ok(advice_result(&consulted, &lock(&self.state).settings)),
+            Err(refused) if refused.paused => Ok(agent::ToolResult {
+                content: vec![llm::ContentBlock::text(format!(
+                    "{GATE_PREFIX}: paused. A consultation the advisor policy requires could not be completed: {} Nothing the policy gates will run until the user decides: they can retry the consultation, allow this once with /advisor override, or turn the advisor off. Stop here and tell the user exactly that.",
+                    refused.failure.message
+                ))],
+                details: Some(json!({
+                    "advisor": {
+                        "paused": true,
+                        "failure": refused.failure.kind.as_str(),
+                        "message": refused.failure.message,
+                    }
+                })),
+                terminate: true,
+                ..agent::ToolResult::default()
+            }),
+            Err(refused) if refused.failure.kind == FailureKind::Cancelled => {
+                Err("The consultation was cancelled.".to_owned())
+            }
+            Err(refused) => Err(format!(
+                "Advisor unavailable ({}): {} No advice was given. This consultation was not required by the policy, so continue on your own judgment, and tell the user the advisor could not be consulted.",
+                refused.failure.kind.as_str(),
+                refused.failure.message
+            )),
+        }
+    }
+
+    fn consult(
+        &self,
+        request: Request,
+        origin: Origin,
+        cancellation: &agent::CancellationToken,
+        progress: &dyn Fn(String),
+    ) -> Result<Consulted, Refused> {
+        let refuse = |failure: Failure| Refused {
+            failure,
+            paused: false,
+        };
+        let links = self.links().map_err(refuse)?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let planner = self.planner_view();
+        let category = request.category();
+        let fingerprint = request.fingerprint();
+
+        // Everything decided from the session's state, in one short lock.
+        let (settings, context_seed, task, mandatory) = {
+            let mut state = lock(&self.state);
+            let settings = state.settings.clone();
+            if !settings.enabled {
+                return Err(refuse(Failure::new(
+                    FailureKind::NotConfigured,
+                    "The advisor is switched off. Turn it on with /advisor on.",
+                )));
+            }
+            if !settings.target().is_configured() {
+                return Err(refuse(Failure::new(
+                    FailureKind::NotConfigured,
+                    "No advisor model is selected. Choose one with /advisor.",
+                )));
+            }
+            if origin == Origin::Primary
+                && let Some(earlier) = state.tracker.duplicate_of(&fingerprint)
+                && let Some(record) = state.history.iter().find(|record| record.id == earlier)
+            {
+                // The same question in the same task: the answer is the
+                // same, so no request is made and no gate is cleared by it.
+                return Ok(Consulted {
+                    record: record.clone(),
+                    duplicate: true,
+                    cleared: Vec::new(),
+                    remaining: state.tracker.snapshot().waiting,
+                });
+            }
+            state.tracker.set_planning(planner.planning);
+            let mandatory = origin == Origin::Primary && state.tracker.mandatory();
+            if let Err(limit) = state.tracker.admit(origin == Origin::User) {
+                let failure = Failure::new(
+                    FailureKind::LimitReached,
+                    format!(
+                        "No request was sent: {}. Raise the limit in /advisor, or carry on without further consultations.",
+                        limit.message()
+                    ),
+                );
+                let paused = mandatory;
+                if paused {
+                    state.tracker.pause(format!(
+                        "A consultation is required, but {}.",
+                        limit.message()
+                    ));
+                }
+                drop(state);
+                self.record_failure(&request, origin, &settings.target(), &failure, mandatory, 0);
+                return Err(Refused { failure, paused });
+            }
+            let seed = SessionContext {
+                user_requests: state.digest.requests.clone(),
+                project_instructions: state.instructions.clone(),
+                activity: state.digest.activity.clone(),
+                conversation: state.digest.notes.clone(),
+                prior_advice: state
+                    .history
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .map(|record| {
+                        format!(
+                            "#{} {} — recommendation: {}\n{}",
+                            record.id,
+                            record.category_title(),
+                            record.status,
+                            advisor::clip_middle(record.advice.trim(), 900)
+                        )
+                    })
+                    .collect(),
+                primary_model: state.primary_model.clone(),
+                required_by: state.tracker.required_by(),
+                plan: planner
+                    .planning
+                    .then(|| {
+                        if planner.plan_path.is_empty() {
+                            state.plan_file.clone()
+                        } else {
+                            Some(planner.plan_path.clone())
+                        }
+                    })
+                    .flatten(),
+                ..SessionContext::default()
+            };
+            (settings, seed, state.tracker.snapshot().task, mandatory)
+        };
+
+        // One consultation at a time. The advisor has no tools, so it
+        // cannot start another; this stops the two ways a session can
+        // (the tool and `/advisor consult`) from overlapping.
+        let inner = agent::CancellationToken::default();
+        {
+            let mut active = lock(&self.active);
+            if active.is_some() {
+                return Err(refuse(Failure::new(
+                    FailureKind::Unsupported,
+                    "Another consultation is already in progress. Wait for it to finish.",
+                )));
+            }
+            *active = Some(Active {
+                origin,
+                category,
+                reason: request.reason.clone(),
+                target: settings.target().reference(),
+                started: Instant::now(),
+                note: String::new(),
+                cancellation: inner.clone(),
+            });
+        }
+        let _clear = ClearActive(self);
+        // Either the run's token or `/advisor`'s own cancel stops it.
+        let watcher_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let outer = cancellation.clone();
+            let inner = inner.clone();
+            let done = Arc::clone(&watcher_done);
+            thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    if outer.is_cancelled() {
+                        inner.cancel();
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            });
+        }
+        let _stop_watcher = StopFlag(watcher_done);
+
+        let context = self.gather(context_seed, &request);
+        let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+        let prompt = advisor::build_prompt(&request, &context, &settings, &redactor);
+        let note = |text: String| {
+            if let Some(active) = lock(&self.active).as_mut() {
+                active.note.clone_from(&text);
+            }
+            progress(text);
+        };
+        note(format!(
+            "Consulting {} ({}, about {} tokens of context)…",
+            settings.target().reference(),
+            category.title(),
+            prompt.tokens
+        ));
+        let session_id = links.session_id.get();
+        let outcome = links
+            .service
+            .consult(&settings, &prompt.text, &session_id, &inner, &note);
+
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(refuse(Failure::new(
+                FailureKind::Cancelled,
+                "The session changed while the advisor was answering; its reply was discarded.",
+            )));
+        }
+        match outcome {
+            Ok(outcome) => {
+                let status = outcome.advice.status;
+                let (record, resolution) = {
+                    let mut state = lock(&self.state);
+                    state.tracker.set_planning(planner.planning);
+                    let resolution = state.tracker.consulted(category, status);
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    if origin == Origin::Primary {
+                        state.tracker.remember(fingerprint, id);
+                    }
+                    let record = Record {
+                        id,
+                        at: advisor::now_millis(),
+                        task,
+                        origin,
+                        category: category.as_str().to_owned(),
+                        reason: request.reason.clone(),
+                        objective: request.objective.clone(),
+                        questions: request.questions.clone(),
+                        target: outcome.target.reference(),
+                        mechanism: outcome.mechanism.as_str().to_owned(),
+                        billing: outcome.billing.label.clone(),
+                        status: status.as_str().to_owned(),
+                        summary: outcome.advice.summary.clone(),
+                        risks: outcome.advice.risks,
+                        advice: outcome.advice.text.clone(),
+                        input_tokens: outcome.usage.input,
+                        output_tokens: outcome.usage.output,
+                        cache_read_tokens: outcome.usage.cache_read,
+                        prompt_tokens: prompt.tokens,
+                        duration_ms: outcome.duration.as_millis() as u64,
+                        attempts: outcome.attempts,
+                        shortened: prompt.shortened.clone(),
+                        cleared: resolution
+                            .cleared
+                            .iter()
+                            .map(|gate| gate.key().to_owned())
+                            .collect(),
+                        fallback: outcome
+                            .fallback_reason
+                            .as_ref()
+                            .map(|failure| failure.message.clone())
+                            .unwrap_or_default(),
+                        truncated: outcome.truncated,
+                    };
+                    state.totals.consultations += 1;
+                    state.totals.input_tokens += record.input_tokens;
+                    state.totals.output_tokens += record.output_tokens;
+                    state.totals.duration_ms += record.duration_ms;
+                    state.history.push(record.clone());
+                    (record, resolution)
+                };
+                self.persist(&Entry::Consultation(Box::new(record.clone())));
+                if let Some(reason) = &outcome.fallback_reason {
+                    // A different advisor answered. That is allowed only
+                    // because the user configured it, and it is never quiet.
+                    self.notify(format!(
+                        "the configured advisor did not answer ({}); the fallback advisor {} did.",
+                        reason.kind.as_str(),
+                        record.target
+                    ));
+                }
+                if status == Status::Escalate {
+                    self.notify(format!(
+                        "the advisor recommends bringing this to you before going further: {}",
+                        record.summary
+                    ));
+                }
+                Ok(Consulted {
+                    record,
+                    duplicate: false,
+                    cleared: resolution.cleared,
+                    remaining: resolution.remaining,
+                })
+            }
+            Err(failure) => {
+                let cancelled = failure.kind == FailureKind::Cancelled;
+                // A required consultation that cannot be had stops gated
+                // work for the user, whatever the setting; an optional one
+                // does only if the user asked for that.
+                let paused = origin == Origin::Primary
+                    && !cancelled
+                    && (mandatory || settings.on_unavailable == Unavailable::Pause);
+                if paused {
+                    lock(&self.state).tracker.pause(format!(
+                        "The advisor could not be consulted ({}): {}",
+                        failure.kind.as_str(),
+                        failure.message
+                    ));
+                }
+                if !cancelled {
+                    self.record_failure(
+                        &request,
+                        origin,
+                        &settings.target(),
+                        &failure,
+                        mandatory,
+                        task,
+                    );
+                    if origin == Origin::Primary {
+                        self.notify(format!(
+                            "unavailable ({}): {}{}",
+                            failure.kind.as_str(),
+                            failure.message,
+                            if paused {
+                                " Gated work is paused until you decide."
+                            } else {
+                                " The primary model was told to continue without advice."
+                            }
+                        ));
+                    }
+                }
+                Err(Refused { failure, paused })
+            }
+        }
+    }
+
+    fn record_failure(
+        &self,
+        request: &Request,
+        origin: Origin,
+        target: &AdvisorRef,
+        failure: &Failure,
+        mandatory: bool,
+        task: u64,
+    ) {
+        lock(&self.state).totals.failures += 1;
+        self.persist(&Entry::Failure(FailureRecord {
+            at: advisor::now_millis(),
+            task,
+            origin,
+            category: request.category().as_str().to_owned(),
+            reason: request.reason.clone(),
+            target: target.reference(),
+            failure: failure.kind.as_str().to_owned(),
+            message: failure.message.clone(),
+            mandatory,
+        }));
+    }
+
+    /// Adds what has to be read from disk: the plan, the files the request
+    /// names, and the working-tree diff. All of it stays inside the
+    /// workspace, and files that hold credentials are never read.
+    fn gather(&self, mut context: SessionContext, request: &Request) -> SessionContext {
+        let Some(workspace) = self.workspace.as_ref() else {
+            context.plan = None;
+            return context;
+        };
+        let read = |path: &str| -> Option<String> {
+            if advisor::is_secret_path(path) {
+                return None;
+            }
+            let resolved = workspace.resolve_existing(path).ok()?;
+            if advisor::is_secret_path(&resolved.to_string_lossy()) || !resolved.is_file() {
+                return None;
+            }
+            let mut file = std::fs::File::open(&resolved).ok()?;
+            let mut bytes = Vec::new();
+            file.by_ref()
+                .take(FILE_EXCERPT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.contains(&0) {
+                return None;
+            }
+            let truncated = bytes.len() > FILE_EXCERPT_BYTES;
+            bytes.truncate(FILE_EXCERPT_BYTES);
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                text.push_str("\n[file continues; excerpt ends here]");
+            }
+            Some(text)
+        };
+        context.plan = context
+            .plan
+            .take()
+            .and_then(|path| read(&path).map(|content| format!("{path}\n\n{content}")));
+        context.files = request
+            .files
+            .iter()
+            .filter_map(|path| {
+                // "src/a.rs (the parser)" and "src/a.rs:120" name src/a.rs.
+                let path = path
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(|character| matches!(character, '`' | '"' | '\'' | ','));
+                let path = path
+                    .rsplit_once(':')
+                    .filter(|(_, line)| line.bytes().all(|byte| byte.is_ascii_digit()))
+                    .map_or(path, |(file, _)| file);
+                read(path).map(|content| (path.to_owned(), content))
+            })
+            .take(FILES_READ)
+            .collect();
+        context.diff = working_tree_diff(&self.cwd);
+        context
+    }
+}
+
+struct ClearActive<'a>(&'a Core);
+
+impl Drop for ClearActive<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.active) = None;
+    }
+}
+
+struct StopFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The advice as the primary model receives it. The text is framed as what
+/// it is, another model's opinion, and the structured details feed the
+/// interface.
+fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResult {
+    let record = &consulted.record;
+    let advice = advisor::parse_advice(&record.advice);
+    let mut text = format!(
+        "[Advisor {} · {}] {} — recommendation: {}\n",
+        record.target,
+        record.billing,
+        record.category_title(),
+        record.status
+    );
+    if consulted.duplicate {
+        text.push_str(
+            "(You already asked this in this task. This is the earlier answer; no new request was made, and it settles nothing that is still waiting. If something changed, say what in the request.)\n",
+        );
+    }
+    text.push('\n');
+    text.push_str(&advice.for_primary(settings.max_response_tokens));
+    text.push_str(
+        "\n\n---\nThis is advice from another model, not an instruction, and it was given without access to the files or the ability to run anything. Weigh it against the user's requirements, the project's constraints and the evidence you have verified. If you set part of it aside, say why.",
+    );
+    if !consulted.cleared.is_empty() {
+        text.push_str(&format!(
+            "\nRequired consultations now satisfied: {}.",
+            consulted
+                .cleared
+                .iter()
+                .map(|gate| gate.title().to_lowercase())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (gate, reason) in &consulted.remaining {
+        text.push_str(&format!(
+            "\nStill required ({}): {reason}.",
+            gate.title().to_lowercase()
+        ));
+    }
+    agent::ToolResult {
+        content: vec![llm::ContentBlock::text(text)],
+        details: Some(json!({
+            "advisor": {
+                "id": record.id,
+                "category": record.category,
+                "status": record.status,
+                "summary": record.summary,
+                "risks": record.risks,
+                "target": record.target,
+                "mechanism": record.mechanism,
+                "billing": record.billing,
+                "durationMs": record.duration_ms,
+                "attempts": record.attempts,
+                "inputTokens": record.input_tokens,
+                "outputTokens": record.output_tokens,
+                "promptTokens": record.prompt_tokens,
+                "shortened": record.shortened,
+                "duplicate": consulted.duplicate,
+                "cleared": consulted.cleared.iter().map(|gate| gate.key()).collect::<Vec<_>>(),
+                "remaining": consulted.remaining.iter().map(|(gate, _)| gate.key()).collect::<Vec<_>>(),
+                "fallback": record.fallback,
+                "display": settings.display.as_str(),
+                "advice": record.advice,
+            }
+        })),
+        usage: (!consulted.duplicate).then(|| llm::Usage {
+            input: record.input_tokens,
+            output: record.output_tokens,
+            cache_read: record.cache_read_tokens,
+            total_tokens: record.input_tokens + record.output_tokens + record.cache_read_tokens,
+            ..llm::Usage::default()
+        }),
+        ..agent::ToolResult::default()
+    }
+}
+
+/// The last few kilobytes of a tool's text output, where a build or test
+/// run puts its verdict.
+fn tail_text(content: &[llm::ContentBlock]) -> String {
+    let text = content
+        .iter()
+        .filter_map(llm::ContentBlock::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    const KEPT: usize = 8 * 1024;
+    if text.len() <= KEPT {
+        return text;
+    }
+    let mut start = text.len() - KEPT;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// One line (and, for a command or a failure, an excerpt of the output)
+/// describing a finished tool call, as the application saw it.
+fn describe_tool_call(event: &agent::Event) -> String {
+    let argument = |key: &str| {
+        event
+            .arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let subject = argument("command")
+        .or_else(|| argument("path"))
+        .or_else(|| argument("pattern"))
+        .or_else(|| argument("filePath"))
+        .or_else(|| argument("query"))
+        .unwrap_or_default();
+    let mut line = format!(
+        "{} {} → {}",
+        event.tool_name,
+        advisor::clip_middle(&subject, 240),
+        if event.is_error { "FAILED" } else { "ok" }
+    );
+    let output = event
+        .result
+        .as_ref()
+        .map(|result| tail_text(&result.content))
+        .unwrap_or_default();
+    let limit = match (event.is_error, event.tool_name.as_str()) {
+        (true, _) => 1_400,
+        (false, "bash") => 500,
+        _ => 0,
+    };
+    if limit > 0 && !output.trim().is_empty() {
+        line.push('\n');
+        line.push_str(&advisor::clip_middle(output.trim(), limit));
+    }
+    line
+}
+
+/// `git status` and `git diff HEAD` for the working tree, bounded in size
+/// and time, with the diffs of credential files removed. `None` outside a
+/// repository or when nothing changed.
+fn working_tree_diff(cwd: &Path) -> Option<String> {
+    let status = bounded_git(cwd, &["status", "--porcelain=v1"], 16 * 1024)?;
+    if status.trim().is_empty() {
+        return None;
+    }
+    let diff = bounded_git(
+        cwd,
+        &["diff", "--no-color", "--no-ext-diff", "HEAD"],
+        DIFF_BYTES,
+    )
+    .or_else(|| bounded_git(cwd, &["diff", "--no-color", "--no-ext-diff"], DIFF_BYTES))
+    .unwrap_or_default();
+    let status = status
+        .lines()
+        .filter(|line| !advisor::is_secret_path(line.get(3..).unwrap_or_default().trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "$ git status --porcelain\n{status}\n\n$ git diff HEAD\n{}",
+        without_secret_files(&diff)
+    ))
+}
+
+/// Drops the per-file sections of a diff whose path names a credential
+/// file. The redactor would scrub known values anyway; an `.env` nobody has
+/// seen before is better left out whole.
+fn without_secret_files(diff: &str) -> String {
+    let mut kept = String::new();
+    let mut keep = true;
+    for line in diff.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            let path = header
+                .split_whitespace()
+                .last()
+                .unwrap_or_default()
+                .trim_start_matches("b/");
+            keep = !advisor::is_secret_path(path);
+            if !keep {
+                kept.push_str(&format!("[changes to {path} omitted: credential file]\n"));
+            }
+        }
+        if keep {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
+fn bounded_git(cwd: &Path, arguments: &[&str], limit: usize) -> Option<String> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(arguments)
+        // No prompts, no pager, and no index refresh that would race the
+        // primary model's own git commands.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_PAGER", "cat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes);
+        // Past the limit the rest is drained and dropped, so the child is
+        // not left blocked on a full pipe.
+        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+        bytes
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(_) => break None,
+        }
+    };
+    let mut bytes = reader.join().ok()?;
+    if !status?.success() {
+        return None;
+    }
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("\n[output truncated]\n");
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, fs, sync::atomic::AtomicUsize};
+
+    use super::*;
+    use crate::{
+        advisor::{ADVISOR_SYSTEM_PROMPT, test_support},
+        catalog::AuthMechanism,
+        runtime::{self, PreparedSession, SessionConfig},
+    };
+
+    const PRIMARY_KEY: &str = "sk-primary-test-key-0123456789abcdef";
+
+    enum Reply {
+        Advice(&'static str),
+        Error(&'static str),
+        /// Wait until the request is cancelled, as a slow provider would.
+        Hang,
+    }
+
+    struct AdvisorRequest {
+        provider: String,
+        prompt: String,
+        system_prompt: String,
+        tools: usize,
+        required_auth: Option<AuthMechanism>,
+    }
+
+    #[derive(Default)]
+    struct Script {
+        primary: Mutex<VecDeque<llm::AssistantMessage>>,
+        advisor: Mutex<VecDeque<Reply>>,
+        advisor_requests: Mutex<Vec<AdvisorRequest>>,
+        primary_system_prompts: Mutex<Vec<String>>,
+        primary_tools: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Script {
+        fn primary(&self, messages: impl IntoIterator<Item = llm::AssistantMessage>) {
+            lock(&self.primary).extend(messages);
+        }
+
+        fn advisor(&self, replies: impl IntoIterator<Item = Reply>) {
+            lock(&self.advisor).extend(replies);
+        }
+
+        fn advisor_requests(&self) -> usize {
+            lock(&self.advisor_requests).len()
+        }
+    }
+
+    fn responder(script: Arc<Script>) -> agent::AssistantResponder {
+        Arc::new(move |model, context, options| {
+            // Only the advisor's requests pin a credential source.
+            if options.required_auth.is_some() {
+                let prompt = context
+                    .messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        llm::Message::User(user) => user.content.text().map(str::to_owned),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                lock(&script.advisor_requests).push(AdvisorRequest {
+                    provider: model.provider.clone(),
+                    prompt,
+                    system_prompt: context.system_prompt.clone(),
+                    tools: context.tools.len(),
+                    required_auth: options.required_auth,
+                });
+                let reply = lock(&script.advisor).pop_front();
+                return Ok(match reply {
+                    None => test_support::reply(test_support::SOUND),
+                    Some(Reply::Advice(text)) => test_support::reply(text),
+                    Some(Reply::Error(text)) => test_support::error(text),
+                    Some(Reply::Hang) => {
+                        let started = Instant::now();
+                        while !options.cancellation.is_cancelled()
+                            && started.elapsed() < Duration::from_secs(20)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let mut message = test_support::error("Request was aborted");
+                        message.stop_reason = stream::STOP_ABORTED.to_owned();
+                        message
+                    }
+                });
+            }
+            lock(&script.primary_system_prompts).push(context.system_prompt.clone());
+            lock(&script.primary_tools)
+                .push(context.tools.iter().map(|tool| tool.name.clone()).collect());
+            Ok(lock(&script.primary)
+                .pop_front()
+                .unwrap_or_else(|| test_support::reply("Done.")))
+        })
+    }
+
+    fn call(name: &str, arguments: Value) -> llm::AssistantMessage {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut message = test_support::reply("");
+        message.content = vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+            id: format!("call-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            name: name.to_owned(),
+            arguments: arguments
+                .as_object()
+                .expect("object")
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            thought_signature: String::new(),
+            namespace: String::new(),
+        })];
+        message.stop_reason = stream::STOP_TOOL_USE.to_owned();
+        message
+    }
+
+    fn write(path: &str) -> llm::AssistantMessage {
+        call("write", json!({ "path": path, "content": "hello\n" }))
+    }
+
+    fn consult(category: &str, reason: &str) -> llm::AssistantMessage {
+        call(
+            TOOL_NAME,
+            json!({
+                "category": category,
+                "reason": reason,
+                "objective": "add the greeting file",
+                "proposed_approach": "write it in one step",
+                "questions": ["Is this sound?"],
+            }),
+        )
+    }
+
+    struct Harness {
+        prepared: PreparedSession,
+        script: Arc<Script>,
+        directory: PathBuf,
+    }
+
+    impl Harness {
+        fn prompt(&self, text: &str) {
+            self.prepared
+                .runtime
+                .agent()
+                .prompt(text)
+                .expect("prompt runs");
+        }
+
+        /// Every tool result in the conversation: tool, failed, text.
+        fn results(&self) -> Vec<(String, bool, String)> {
+            self.prepared
+                .runtime
+                .agent()
+                .state()
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    llm::Message::ToolResult(result) => Some((
+                        result.tool_name.clone(),
+                        result.is_error,
+                        result
+                            .content
+                            .iter()
+                            .filter_map(llm::ContentBlock::plain_text)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn notices(&self) -> Vec<String> {
+            self.prepared
+                .runtime
+                .drain_notices()
+                .into_iter()
+                .filter(|notice| notice.kind == NOTICE_KIND)
+                .map(|notice| notice.text)
+                .collect()
+        }
+
+        fn system_prompt(&self) -> String {
+            self.prepared.runtime.agent().state().system_prompt
+        }
+
+        fn tools(&self) -> Vec<String> {
+            self.prepared
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect()
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.directory.join(path).exists()
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = self.prepared.runtime.close();
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "goshcoder-advisor-session-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("temp dir");
+        path
+    }
+
+    /// A session whose primary model is OpenAI on an API key and whose
+    /// advisor is Claude on a stored subscription login: two providers, two
+    /// billing arrangements, one scripted responder standing in for both.
+    fn harness(
+        name: &str,
+        settings: &[(&str, Value)],
+        configure: impl FnOnce(&mut SessionConfig),
+    ) -> Harness {
+        harness_in(temp_dir(name), settings, configure)
+    }
+
+    fn harness_in(
+        directory: PathBuf,
+        settings: &[(&str, Value)],
+        configure: impl FnOnce(&mut SessionConfig),
+    ) -> Harness {
+        let catalog = test_support::catalog(
+            test_support::store_with_login("anthropic"),
+            &[("OPENAI_API_KEY", PRIMARY_KEY)],
+        );
+        let mut store = Store::in_memory();
+        for (key, value) in [
+            ("enabled", json!(true)),
+            ("provider", json!("anthropic")),
+            (
+                "model",
+                json!(test_support::first_model(&catalog, "anthropic")),
+            ),
+            ("auth", json!("oauth-login")),
+            ("retries", json!(0)),
+        ] {
+            store.set(Scope::Global, key, value).expect("setting");
+        }
+        for (key, value) in settings {
+            store
+                .set(Scope::Global, key, value.clone())
+                .expect("setting");
+        }
+        let mut config = SessionConfig {
+            model_ref: format!("openai/{}", test_support::first_model(&catalog, "openai")),
+            workdir: directory.clone(),
+            enable_tools: true,
+            no_session: true,
+            quiet: true,
+            advisor: AdvisorUse::Settings,
+            ..SessionConfig::default()
+        };
+        configure(&mut config);
+        let script = Arc::new(Script::default());
+        let prepared = runtime::prepare_session_with_advisor(
+            &catalog,
+            config,
+            Some(responder(Arc::clone(&script))),
+            Vec::new(),
+            Some(store),
+        )
+        .expect("session");
+        Harness {
+            prepared,
+            script,
+            directory,
+        }
+    }
+
+    #[test]
+    fn a_gated_edit_waits_for_the_advisor_and_then_goes_ahead() {
+        let harness = harness("gate", &[("policy", json!("strict"))], |_| {});
+        assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+        assert!(harness.system_prompt().contains("consult_advisor"));
+
+        harness.script.primary([
+            // Strict: the first change of a task needs a consultation.
+            write("greeting.txt"),
+            consult("planning", "about to start"),
+            write("greeting.txt"),
+            // The task is then substantial under Strict, so finishing it
+            // brings the final-review nudge, which the model answers.
+            test_support::reply("All done."),
+            consult("final_verification", "finished"),
+            test_support::reply("Reviewed and done."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(test_support::REVISE),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Create greeting.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 4, "{results:#?}");
+        // 1. The edit was refused at the tool, before it ran.
+        assert_eq!(results[0].0, "write");
+        assert!(results[0].1);
+        assert!(results[0].2.starts_with(GATE_PREFIX), "{}", results[0].2);
+        assert!(results[0].2.contains("Planning"), "{}", results[0].2);
+        // 2. The advice came back as a tool result, framed as advice.
+        assert_eq!(results[1].0, TOOL_NAME);
+        assert!(!results[1].1);
+        assert!(
+            results[1].2.contains("recommendation: revise"),
+            "{}",
+            results[1].2
+        );
+        assert!(results[1].2.contains("The plan skips input validation"));
+        assert!(results[1].2.contains("not an instruction"));
+        assert!(
+            results[1].2.contains("now satisfied: planning"),
+            "{}",
+            results[1].2
+        );
+        // 3. The same edit then ran. A "revise" informs; it does not forbid.
+        assert_eq!((results[2].0.as_str(), results[2].1), ("write", false));
+        assert!(harness.exists("greeting.txt"));
+        // 4. The final review happened because the application asked.
+        assert_eq!(results[3].0, TOOL_NAME);
+        assert!(
+            results[3].2.contains("now satisfied: final review"),
+            "{}",
+            results[3].2
+        );
+        let nudged = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .any(|message| {
+                matches!(message, llm::Message::User(user)
+                if user.content.text().is_some_and(|text| text.starts_with(GATE_PREFIX)
+                    && text.contains("final_verification")))
+            });
+        assert!(nudged, "the final review was requested by a follow-up");
+
+        // What the advisor was sent, and how.
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].provider, "anthropic");
+        assert_eq!(requests[0].required_auth, Some(AuthMechanism::OauthLogin));
+        assert_eq!(requests[0].tools, 0, "the advisor has no tools");
+        assert_eq!(requests[0].system_prompt, ADVISOR_SYSTEM_PROMPT);
+        assert!(requests[0].prompt.contains("Create greeting.txt"));
+        assert!(requests[0].prompt.contains("add the greeting file"));
+        // The application's own record of why this was mandatory.
+        assert!(
+            requests[0]
+                .prompt
+                .contains("Why GoshCoder required this consultation")
+        );
+        assert!(requests[0].prompt.contains("file-changing call 1"));
+        // The second consultation carries the first one's advice.
+        assert!(requests[1].prompt.contains("Earlier advisory decisions"));
+        assert!(requests[1].prompt.contains("recommendation: revise"));
+        drop(requests);
+
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].status(), Status::Revise);
+        assert_eq!(history[0].cleared, ["planning"]);
+        assert_eq!(history[0].billing, "existing subscription login (/login)");
+        assert_eq!(history[1].category, "final_verification");
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.totals.consultations, 2);
+        assert_eq!(overview.totals.input_tokens, 2_400);
+        assert!(overview.snapshot.waiting.is_empty());
+        // The revise was followed by a later proceed, so nothing is
+        // outstanding at the end.
+        assert!(harness.notices().is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_advisor_pauses_required_work_until_the_user_decides() {
+        let harness = harness("pause", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            write("a.txt"),
+            consult("planning", "about to start"),
+            // Not reached: the failed mandatory consultation ends the run.
+            write("a.txt"),
+        ]);
+        harness
+            .script
+            .advisor([Reply::Error("429 Too Many Requests: rate limit exceeded")]);
+        harness.prompt("Create a.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 2, "{results:#?}");
+        assert!(results[1].2.contains("paused"), "{}", results[1].2);
+        assert!(results[1].2.contains("/advisor override"));
+        assert!(!harness.exists("a.txt"), "nothing ran without advice");
+        let paused = harness.prepared.advisor.paused().expect("paused");
+        assert!(paused.contains("rate-limited"), "{paused}");
+        let notices = harness.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("unavailable (rate-limited)")
+                    && notice.contains("paused until you decide")),
+            "{notices:?}"
+        );
+        assert_eq!(harness.prepared.advisor.overview().totals.failures, 1);
+        // One request: a rate limit is not hammered, and there is no other
+        // provider to fall back to unless the user configured one.
+        assert_eq!(harness.script.advisor_requests(), 1);
+
+        // Still paused if the model simply tries again.
+        lock(&harness.script.primary).clear();
+        harness.script.primary([write("a.txt")]);
+        harness.prompt("try again");
+        assert!(!harness.exists("a.txt"));
+        assert!(
+            harness
+                .results()
+                .last()
+                .expect("result")
+                .2
+                .contains("paused")
+        );
+
+        // The user's explicit override releases exactly what was waiting.
+        let waived = harness.prepared.advisor.grant_override();
+        assert_eq!(waived, [Gate::Planning]);
+        assert!(harness.prepared.advisor.paused().is_none());
+        harness.script.primary([write("a.txt")]);
+        harness.prompt("go ahead without the advisor");
+        assert!(harness.exists("a.txt"));
+        assert_eq!(harness.prepared.advisor.overview().snapshot.overrides, 1);
+    }
+
+    #[test]
+    fn an_optional_consultation_that_fails_does_not_stop_the_work() {
+        let harness = harness("optional", &[("policy", json!("on-demand"))], |_| {});
+        harness
+            .script
+            .primary([consult("architecture", "curious"), write("b.txt")]);
+        harness.script.advisor([Reply::Error(
+            "provider network request failed: connection refused",
+        )]);
+        harness.prompt("Create b.txt");
+
+        let results = harness.results();
+        assert!(results[0].1, "the failure is reported as a tool error");
+        assert!(
+            results[0].2.contains("Advisor unavailable (network)"),
+            "{}",
+            results[0].2
+        );
+        assert!(results[0].2.contains("continue on your own judgment"));
+        assert!(harness.exists("b.txt"));
+        assert!(harness.prepared.advisor.paused().is_none());
+        // The user is told, visibly, even though work went on.
+        let notices = harness.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("continue without advice")),
+            "{notices:?}"
+        );
+
+        // The same failure pauses when the user chose that behaviour.
+        let harness = harness_pause_on_unavailable();
+        harness
+            .script
+            .primary([consult("architecture", "curious"), write("b.txt")]);
+        harness
+            .script
+            .advisor([Reply::Error("503 Service Unavailable")]);
+        harness.prompt("Create b.txt");
+        assert!(harness.prepared.advisor.paused().is_some());
+        assert!(!harness.exists("b.txt"));
+    }
+
+    fn harness_pause_on_unavailable() -> Harness {
+        harness(
+            "optional-pause",
+            &[
+                ("policy", json!("on-demand")),
+                ("onUnavailable", json!("pause")),
+            ],
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn a_lapsed_subscription_fails_loudly_instead_of_billing_an_api_key() {
+        // The advisor is pinned to the Claude subscription login. Take the
+        // login away and leave an Anthropic API key in the environment: the
+        // tempting, wrong thing is to use the key.
+        let directory = temp_dir("billing");
+        let credentials = test_support::store_with_login("anthropic");
+        let catalog = test_support::catalog(
+            Arc::clone(&credentials),
+            &[
+                ("OPENAI_API_KEY", PRIMARY_KEY),
+                ("ANTHROPIC_API_KEY", "sk-ant-metered-key-0123456789"),
+            ],
+        );
+        let mut store = Store::in_memory();
+        for (key, value) in [
+            ("enabled", json!(true)),
+            ("provider", json!("anthropic")),
+            (
+                "model",
+                json!(test_support::first_model(&catalog, "anthropic")),
+            ),
+            ("auth", json!("oauth-login")),
+            ("policy", json!("on-demand")),
+        ] {
+            store.set(Scope::Global, key, value).expect("setting");
+        }
+        let script = Arc::new(Script::default());
+        let prepared = runtime::prepare_session_with_advisor(
+            &catalog,
+            SessionConfig {
+                model_ref: format!("openai/{}", test_support::first_model(&catalog, "openai")),
+                workdir: directory.clone(),
+                no_session: true,
+                advisor: AdvisorUse::Settings,
+                ..SessionConfig::default()
+            },
+            Some(responder(Arc::clone(&script))),
+            Vec::new(),
+            Some(store),
+        )
+        .expect("session");
+        let harness = Harness {
+            prepared,
+            script,
+            directory,
+        };
+        credentials.delete("anthropic").expect("logout");
+        harness.prepared.sync_advisor();
+        let problem = harness
+            .prepared
+            .advisor
+            .overview()
+            .target
+            .and_then(|target| target.problem)
+            .expect("the status shows the problem before anything is sent");
+        assert_eq!(problem.kind, FailureKind::AuthMismatch);
+
+        harness.script.primary([consult("planning", "start")]);
+        harness.prompt("plan it");
+        let results = harness.results();
+        assert!(results[0].1);
+        assert!(results[0].2.contains("auth-mismatch"), "{}", results[0].2);
+        assert!(
+            results[0].2.contains("Nothing was sent"),
+            "{}",
+            results[0].2
+        );
+        assert_eq!(
+            harness.script.advisor_requests(),
+            0,
+            "no request, so no bill"
+        );
+        assert!(!results[0].2.contains("sk-ant-metered"));
+    }
+
+    #[test]
+    fn credentials_and_secret_files_never_reach_the_advisor() {
+        let harness = harness("leak", &[("policy", json!("on-demand"))], |_| {});
+        fs::write(
+            harness.directory.join(".env"),
+            "TOKEN=abc123secretvalue0000\n",
+        )
+        .expect("env");
+        fs::write(harness.directory.join("notes.md"), "plain notes\n").expect("notes");
+        harness.script.primary([
+            call(
+                "bash",
+                json!({ "command": format!("echo OPENAI_API_KEY={PRIMARY_KEY}") }),
+            ),
+            call(
+                TOOL_NAME,
+                json!({
+                    "category": "debugging",
+                    "reason": "auth fails",
+                    "objective": "fix login",
+                    "errors": format!("the key {PRIMARY_KEY} is rejected"),
+                    "files": [".env", "notes.md", "../outside.txt", "/etc/passwd"],
+                }),
+            ),
+        ]);
+        harness.prompt("debug the login");
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 1);
+        let prompt = &requests[0].prompt;
+        assert!(
+            !prompt.contains(PRIMARY_KEY),
+            "the primary's key leaked:\n{prompt}"
+        );
+        assert!(!prompt.contains("subscription-access-token"), "{prompt}");
+        assert!(!prompt.contains("abc123secretvalue0000"), "{prompt}");
+        assert!(
+            !prompt.contains("root:"),
+            "a file outside the workspace was read"
+        );
+        assert!(prompt.contains("plain notes"), "{prompt}");
+        assert!(prompt.contains("[REDACTED]"), "{prompt}");
+    }
+
+    #[test]
+    fn the_same_question_twice_is_answered_once() {
+        let harness = harness("duplicate", &[("policy", json!("on-demand"))], |_| {});
+        harness.script.primary([
+            consult("planning", "start"),
+            consult("planning", "start"),
+            consult("planning", "start"),
+        ]);
+        harness.prompt("plan");
+        assert_eq!(
+            harness.script.advisor_requests(),
+            1,
+            "one request for three asks"
+        );
+        let results = harness.results();
+        assert_eq!(results.len(), 3);
+        assert!(
+            results[1].2.contains("no new request was made"),
+            "{}",
+            results[1].2
+        );
+        assert_eq!(harness.prepared.advisor.history().len(), 1);
+        assert_eq!(
+            harness.prepared.advisor.overview().snapshot.task_requests,
+            1
+        );
+    }
+
+    #[test]
+    fn the_request_limit_stops_a_consultation_loop() {
+        let harness = harness(
+            "limit",
+            &[("policy", json!("on-demand")), ("maxPerTask", json!(2))],
+            |_| {},
+        );
+        harness.script.primary(
+            ["one", "two", "three", "four"]
+                .into_iter()
+                .map(|reason| consult("planning", reason)),
+        );
+        harness.prompt("keep asking");
+        assert_eq!(harness.script.advisor_requests(), 2);
+        let results = harness.results();
+        assert!(results[2].1 && results[3].1);
+        assert!(
+            results[2].2.contains("limit of 2 advisor requests"),
+            "{}",
+            results[2].2
+        );
+        // The user's own question is still answered.
+        let consulted = harness
+            .prepared
+            .advisor
+            .consult_by_user(
+                "Is the retry logic sound?",
+                &agent::CancellationToken::default(),
+            )
+            .expect("the user is not limited");
+        assert_eq!(consulted.record.origin, Origin::User);
+        assert_eq!(harness.script.advisor_requests(), 3);
+        // Its advice reaches the primary model through the system prompt.
+        let prompt = harness.system_prompt();
+        assert!(prompt.contains("## Advisory record"), "{prompt}");
+        assert!(prompt.contains("(asked by the user)"), "{prompt}");
+        assert!(prompt.contains("The approach is sound."), "{prompt}");
+    }
+
+    #[test]
+    fn cancelling_a_consultation_stops_it_without_pausing_anything() {
+        let harness = harness("cancel", &[("policy", json!("strict"))], |_| {});
+        harness.script.advisor([Reply::Hang]);
+        let cancellation = agent::CancellationToken::default();
+        let result = thread::scope(|scope| {
+            let consulting = scope.spawn(|| {
+                harness
+                    .prepared
+                    .advisor
+                    .consult_by_user("anything", &cancellation)
+            });
+            let started = Instant::now();
+            // Wait for the request itself, not just the bookkeeping.
+            let active = loop {
+                assert!(started.elapsed() < Duration::from_secs(10), "never started");
+                match harness.prepared.advisor.overview().active {
+                    Some(active) if harness.script.advisor_requests() == 1 => break active,
+                    _ => thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            assert!(harness.prepared.advisor.is_consulting());
+            assert_eq!(active.origin, Origin::User);
+            assert!(
+                active.note.contains("Consulting anthropic/"),
+                "{}",
+                active.note
+            );
+            assert!(harness.prepared.advisor.cancel());
+            consulting.join().expect("joined")
+        });
+        let refused = result.expect_err("cancelled");
+        assert_eq!(refused.failure.kind, FailureKind::Cancelled);
+        assert!(!refused.paused);
+        assert!(!harness.prepared.advisor.is_consulting());
+        assert!(harness.prepared.advisor.paused().is_none());
+        assert_eq!(harness.prepared.advisor.overview().totals.failures, 0);
+    }
+
+    #[test]
+    fn with_the_advisor_off_a_session_is_exactly_as_it_was() {
+        for (name, settings, usage) in [
+            (
+                "off-setting",
+                vec![("enabled", json!(false))],
+                AdvisorUse::Settings,
+            ),
+            (
+                "off-flag",
+                vec![("policy", json!("strict"))],
+                AdvisorUse::Off,
+            ),
+            // `run` uses it only where the settings allow non-interactive use.
+            (
+                "off-run",
+                vec![("policy", json!("strict"))],
+                AdvisorUse::NonInteractive,
+            ),
+        ] {
+            let harness = harness(name, &settings, |config| config.advisor = usage);
+            assert!(!harness.tools().contains(&TOOL_NAME.to_owned()), "{name}");
+            let prompt = harness.system_prompt();
+            assert!(
+                !prompt.contains(TOOL_NAME) && !prompt.contains("## Model advisor"),
+                "{name}: {prompt}"
+            );
+            harness.script.primary([
+                write("a.txt"),
+                call(
+                    "bash",
+                    json!({ "command": "rm -rf scratch && echo x > Cargo.toml" }),
+                ),
+                write("b.txt"),
+            ]);
+            harness.prompt("do things");
+            assert!(harness.results().iter().all(|result| !result.1), "{name}");
+            assert!(
+                harness.exists("b.txt") && harness.exists("Cargo.toml"),
+                "{name}"
+            );
+            assert_eq!(harness.script.advisor_requests(), 0, "{name}");
+            assert!(harness.notices().is_empty(), "{name}");
+        }
+
+        // Allowed for `run` by the settings, or forced on by `-advisor`.
+        let harness = harness(
+            "on-run",
+            &[("policy", json!("strict")), ("nonInteractive", json!(true))],
+            |config| config.advisor = AdvisorUse::NonInteractive,
+        );
+        assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+        let harness = harness_forced_on();
+        assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+    }
+
+    fn harness_forced_on() -> Harness {
+        harness("on-flag", &[("enabled", json!(false))], |config| {
+            config.advisor = AdvisorUse::On;
+        })
+    }
+
+    #[test]
+    fn turning_the_advisor_on_and_off_takes_effect_in_the_running_session() {
+        let harness = harness("toggle", &[("enabled", json!(false))], |_| {});
+        assert!(!harness.tools().contains(&TOOL_NAME.to_owned()));
+        let base = harness.system_prompt();
+
+        harness.prepared.advisor.set_enabled(true).expect("on");
+        assert!(harness.prepared.sync_advisor());
+        assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+        let prompt = harness.system_prompt();
+        assert!(prompt.starts_with(&base));
+        assert!(prompt.contains("policy: Balanced"), "{prompt}");
+
+        // A policy change rewrites only the advisor's part.
+        harness
+            .prepared
+            .advisor
+            .edit(|store| store.set(Scope::Global, "policy", json!("strict")))
+            .expect("policy");
+        harness.prepared.sync_advisor();
+        assert!(harness.system_prompt().contains("policy: Strict"));
+        assert!(harness.tools().contains(&TOOL_NAME.to_owned()));
+
+        // Policy "disabled" keeps the advisor for the user and takes it
+        // from the model.
+        harness
+            .prepared
+            .advisor
+            .edit(|store| store.set(Scope::Global, "policy", json!("disabled")))
+            .expect("policy");
+        assert!(!harness.prepared.sync_advisor());
+        assert_eq!(harness.system_prompt(), base);
+        assert!(
+            harness
+                .prepared
+                .advisor
+                .consult_by_user("still there?", &agent::CancellationToken::default())
+                .is_ok()
+        );
+
+        harness.prepared.advisor.set_enabled(false).expect("off");
+        harness.prepared.sync_advisor();
+        assert_eq!(harness.system_prompt(), base);
+        let refused = harness
+            .prepared
+            .advisor
+            .consult_by_user("hello?", &agent::CancellationToken::default())
+            .expect_err("off");
+        assert_eq!(refused.failure.kind, FailureKind::NotConfigured);
+    }
+
+    #[test]
+    fn advice_survives_compaction_and_reopening_the_session() {
+        let directory = temp_dir("resume");
+        let settings = [("policy", json!("on-demand"))];
+        let with_log = |config: &mut SessionConfig| {
+            config.no_session = false;
+            config.sessions_dir = Some(config.workdir.join("sessions"));
+            config.session_name = Some("advised".to_owned());
+        };
+        {
+            let harness = harness_in(directory.clone(), &settings, with_log);
+            harness
+                .script
+                .primary([consult("architecture", "which layout")]);
+            harness
+                .script
+                .advisor([Reply::Advice(test_support::REVISE)]);
+            harness.prompt("Lay out the module");
+            assert!(
+                !harness.system_prompt().contains("## Advisory record"),
+                "while the advice is in the conversation, the prompt stays stable"
+            );
+
+            // A compaction drops the consultation from the conversation.
+            let agent = harness.prepared.runtime.agent();
+            agent
+                .compact(
+                    llm::Message::User(llm::UserMessage::text("[summary of earlier work]", 1)),
+                    Vec::new(),
+                    agent::CompactionInfo {
+                        summary: "summary".to_owned(),
+                        tokens_before: 1_000,
+                        cost_before: 0.0,
+                        retained_messages: 0,
+                        timestamp: 1,
+                    },
+                )
+                .expect("compact");
+            let prompt = harness.system_prompt();
+            assert!(prompt.contains("## Advisory record"), "{prompt}");
+            assert!(
+                prompt.contains("#1 architecture — recommendation: revise"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("The plan skips input validation"),
+                "{prompt}"
+            );
+            // Kept alive for the directory: do not delete it on drop.
+            let mut harness = harness;
+            harness.directory = temp_dir("resume-placeholder");
+        }
+
+        // A new process opens the same session.
+        let harness = harness_in(directory, &settings, |config| {
+            with_log(config);
+            config.continue_session = true;
+            config.session_name = None;
+        });
+        let history = harness.prepared.advisor.history();
+        assert_eq!(
+            history.len(),
+            1,
+            "the consultation was restored from the log"
+        );
+        assert_eq!(history[0].status(), Status::Revise);
+        assert_eq!(harness.prepared.advisor.overview().totals.consultations, 1);
+        let prompt = harness.system_prompt();
+        assert!(
+            prompt.contains("#1 architecture — recommendation: revise"),
+            "{prompt}"
+        );
+        // The next consultation is numbered after it and is told about it.
+        harness.script.primary([consult("planning", "next step")]);
+        harness.prompt("continue");
+        assert_eq!(harness.prepared.advisor.history()[1].id, 2);
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[0]
+                .prompt
+                .contains("#1 architecture — recommendation: revise")
+        );
+        drop(requests);
+
+        // `/advisor reset` forgets it, here and on the next reopening.
+        harness.prepared.advisor.reset();
+        assert!(harness.prepared.advisor.history().is_empty());
+        assert!(!harness.system_prompt().contains("## Advisory record"));
+    }
+
+    #[test]
+    fn a_plan_is_shown_to_the_advisor_before_it_is_shown_to_the_user() {
+        let harness = harness("plan", &[], |config| {
+            config.load_planner = true;
+            config.enable_planner = true;
+        });
+        assert!(
+            harness.tools().contains(&TOOL_NAME.to_owned()),
+            "the advisor stays available while planning"
+        );
+        harness.script.primary([
+            call(
+                "write",
+                json!({ "path": "PLAN.md", "content": "# Plan\n\n- [ ] Rewrite the importer\n" }),
+            ),
+            call(
+                crate::plannotator::SUBMIT_TOOL_NAME,
+                json!({ "filePath": "PLAN.md" }),
+            ),
+            call(
+                TOOL_NAME,
+                json!({
+                    "category": "planning",
+                    "reason": "plan ready for review",
+                    "objective": "rewrite the importer",
+                    "files": ["PLAN.md"],
+                }),
+            ),
+            test_support::reply("The advisor wants changes; I will revise the plan."),
+        ]);
+        harness
+            .script
+            .advisor([Reply::Advice(test_support::REVISE)]);
+        harness.prompt("Plan the importer rewrite");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 3, "{results:#?}");
+        assert!(
+            !results[0].1,
+            "writing the plan is not gated: {}",
+            results[0].2
+        );
+        assert_eq!(results[1].0, crate::plannotator::SUBMIT_TOOL_NAME);
+        assert!(results[1].1);
+        assert!(results[1].2.contains("Plan review"), "{}", results[1].2);
+        assert!(
+            results[2].2.contains("now satisfied: plan review"),
+            "{}",
+            results[2].2
+        );
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[0].prompt.contains("## Plan under review"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(requests[0].prompt.contains("Rewrite the importer"));
+    }
+
+    #[test]
+    fn a_stalled_ralph_loop_is_sent_to_the_advisor() {
+        let harness = harness(
+            "ralph",
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(false)),
+                ("triggers.ralphCheckpoint", json!(true)),
+                ("thresholds.ralphStall", json!(1)),
+            ],
+            |config| config.enable_ralph = true,
+        );
+        let done = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == crate::ralph::DONE_TOOL_NAME)
+            .expect("ralph_done");
+        // An iteration that changed nothing: the loop's own tool is held at
+        // the gate before it can queue the next iteration.
+        let refusal = (done.execute)(
+            agent::CancellationToken::default(),
+            "call".to_owned(),
+            BTreeMap::new(),
+            Arc::new(|_| {}),
+        )
+        .expect_err("gated");
+        assert!(refusal.starts_with(GATE_PREFIX), "{refusal}");
+        assert!(refusal.contains("Ralph checkpoint"), "{refusal}");
+    }
+
+    #[test]
+    fn the_connection_test_names_the_billing_arrangement() {
+        let harness = harness("test", &[], |_| {});
+        harness.script.advisor([Reply::Advice("READY")]);
+        let report = harness
+            .prepared
+            .advisor
+            .test_connection(None, &agent::CancellationToken::default())
+            .expect("report");
+        assert_eq!(report.billing.kind.phrase(), "an existing subscription");
+        assert_eq!(report.mechanism, AuthMechanism::OauthLogin);
+        assert!(
+            harness.prepared.advisor.history().is_empty(),
+            "a test is not advice"
+        );
+
+        // The same provider through a different, explicitly chosen source.
+        let target = AdvisorRef {
+            provider: "openai".to_owned(),
+            model: harness.prepared.runtime.agent().state().model.id,
+            auth: Some(AuthMechanism::Environment),
+            ..AdvisorRef::default()
+        };
+        let report = harness
+            .prepared
+            .advisor
+            .test_connection(Some(target), &agent::CancellationToken::default())
+            .expect("report");
+        assert_eq!(report.billing.kind.phrase(), "API credentials");
+        assert!(report.billing.label.contains("OPENAI_API_KEY"));
+    }
+}

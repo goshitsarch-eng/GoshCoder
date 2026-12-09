@@ -61,6 +61,8 @@ pub const PLANNING_TOOLS: &[&str] = &[
     "aperture_connector_list",
     "aperture_connector_tool_search",
     "aperture_connector_tool_describe",
+    // Asking the advisor about a plan changes nothing in the workspace.
+    crate::advisor::TOOL_NAME,
     SUBMIT_TOOL_NAME,
 ];
 /// Largest Markdown plan that can be approved.
@@ -274,6 +276,8 @@ pub struct State {
 pub type StateCallback = Arc<dyn Fn(State) + Send + Sync + 'static>;
 /// Callback used for recoverable restored-state failures.
 pub type WarningCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
+/// Wraps a tool in a session-level check that runs before the tool does.
+pub type ToolGate = Arc<dyn Fn(agent::Tool) -> agent::Tool + Send + Sync + 'static>;
 
 /// Construction options for [`Manager`].
 #[derive(Default)]
@@ -512,6 +516,9 @@ struct ManagerInner {
     /// does not wait on a decision nothing would apply.
     review: Option<(u64, agent::CancellationToken)>,
     next_review: u64,
+    /// Wraps `planner_submit_plan` when the session has something to say
+    /// before a plan reaches the user (the advisor's plan review).
+    submit_gate: Option<ToolGate>,
 }
 
 impl ManagerInner {
@@ -610,6 +617,7 @@ impl Manager {
                 plan_mode_ended: false,
                 review: None,
                 next_review: 0,
+                submit_gate: None,
             })),
         };
 
@@ -776,7 +784,17 @@ impl Manager {
             },
         );
         tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
-        tool
+        let gate = lock(&self.inner).submit_gate.clone();
+        match gate {
+            Some(gate) => gate(tool),
+            None => tool,
+        }
+    }
+
+    /// Installs a check that runs before every plan submission. The model
+    /// advisor uses it to see a plan before the user is asked to approve it.
+    pub fn set_submit_gate(&self, gate: Option<ToolGate>) {
+        lock(&self.inner).submit_gate = gate;
     }
 
     /// Builds the executing-phase `planner_mark_done` tool, upstream's

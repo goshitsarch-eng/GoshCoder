@@ -141,16 +141,25 @@ impl RalphRuntime {
     /// lifecycle update between agent turns. The base prompt is installed
     /// even when the store cannot be read; the error is returned as well.
     pub fn sync_agent(&self) -> Result<()> {
-        let base_system_prompt = lock(&self.base_system_prompt).clone();
-        let current = self.store.current();
-        let system_prompt = match &current {
-            Ok(Some(state)) => ralph::inject_system_prompt(&base_system_prompt, state),
-            // Without a readable loop the agent still needs its base prompt,
-            // and Planner still needs to layer its own state on top of it.
-            Ok(None) | Err(_) => base_system_prompt,
-        };
-        (self.system_prompt_sync)(system_prompt);
-        current.map(|_| ()).map_err(Into::into)
+        sync_agent(
+            &self.store,
+            &self.base_system_prompt,
+            &self.system_prompt_sync,
+        )
+    }
+
+    /// A callback that performs [`Self::set_base_system_prompt`] from a
+    /// thread that does not hold the session.
+    #[must_use]
+    pub fn base_prompt_setter(&self) -> SystemPromptSync {
+        let store = self.store.clone();
+        let base_system_prompt = Arc::clone(&self.base_system_prompt);
+        let system_prompt_sync = Arc::clone(&self.system_prompt_sync);
+        let problems = self.problems.clone();
+        Arc::new(move |prompt| {
+            *lock(&base_system_prompt) = prompt;
+            sync_agent_reporting(&store, &base_system_prompt, &system_prompt_sync, &problems);
+        })
     }
 
     /// [`Self::sync_agent`] for the paths that must never fail because of
@@ -159,14 +168,12 @@ impl RalphRuntime {
     /// clears, rather than a refused prompt on every turn; upstream's
     /// extension errors likewise never block a turn.
     pub fn sync_agent_reporting(&self) {
-        let problem = self.sync_agent().err().map(|error| {
-            let detail = error.to_string();
-            (
-                detail.clone(),
-                format!("could not read the loop store, so no loop is active: {detail}"),
-            )
-        });
-        self.problems.report(problem);
+        sync_agent_reporting(
+            &self.store,
+            &self.base_system_prompt,
+            &self.system_prompt_sync,
+            &self.problems,
+        );
     }
 
     /// Replaces the prompt beneath the current Ralph and Planner layers.
@@ -189,6 +196,41 @@ impl RalphRuntime {
         }
         Ok(result)
     }
+}
+
+fn sync_agent(
+    store: &ralph::Store,
+    base_system_prompt: &Mutex<String>,
+    system_prompt_sync: &SystemPromptSync,
+) -> Result<()> {
+    let base_system_prompt = lock(base_system_prompt).clone();
+    let current = store.current();
+    let system_prompt = match &current {
+        Ok(Some(state)) => ralph::inject_system_prompt(&base_system_prompt, state),
+        // Without a readable loop the agent still needs its base prompt,
+        // and Planner still needs to layer its own state on top of it.
+        Ok(None) | Err(_) => base_system_prompt,
+    };
+    system_prompt_sync(system_prompt);
+    current.map(|_| ()).map_err(Into::into)
+}
+
+fn sync_agent_reporting(
+    store: &ralph::Store,
+    base_system_prompt: &Mutex<String>,
+    system_prompt_sync: &SystemPromptSync,
+    problems: &ProblemReporter,
+) {
+    let problem = sync_agent(store, base_system_prompt, system_prompt_sync)
+        .err()
+        .map(|error| {
+            let detail = error.to_string();
+            (
+                detail.clone(),
+                format!("could not read the loop store, so no loop is active: {detail}"),
+            )
+        });
+    problems.report(problem);
 }
 
 /// Shows each distinct store problem once. The key is the underlying error,

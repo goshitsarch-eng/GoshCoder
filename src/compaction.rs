@@ -587,6 +587,7 @@ fn summary_attempt(
                 cache_retention: Some(agent::CacheRetention::None),
                 session_id: source_agent.session_id(),
                 assistant_event_listener: None,
+                required_auth: None,
             },
         )
     }))

@@ -14,6 +14,8 @@ use std::{
 };
 
 use crate::{
+    advisor,
+    advisor_runtime::{self, AdvisorRuntime, AdvisorUse},
     agent, aperture, aperture_cli, aperture_mcp, aperture_tools, btw_runtime,
     catalog::Catalog,
     computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, meta_muse, oauth, omni_cli,
@@ -72,6 +74,10 @@ pub struct SessionConfig {
     /// Prints session notices to stderr as they happen. `run` has no screen
     /// to queue them on, and a retry's backoff otherwise passes in silence.
     pub live_notices: bool,
+    /// Whether the session may use the model advisor: as saved for `chat`,
+    /// only when the settings allow it for `run`, and never by default.
+    /// `-advisor` and `-advisor=false` decide it for one session.
+    pub advisor: AdvisorUse,
 }
 
 impl Default for SessionConfig {
@@ -99,6 +105,7 @@ impl Default for SessionConfig {
             model_from_flag: false,
             allow_unselected_model: false,
             live_notices: false,
+            advisor: AdvisorUse::Off,
         }
     }
 }
@@ -114,6 +121,10 @@ pub struct Invocation {
 
 /// An initialized session plus the objects whose lifetime must outlast tools.
 pub struct PreparedSession {
+    /// The model advisor: gates, the `consult_advisor` tool and the
+    /// session's advisory history. Declared before the agent runtime so its
+    /// event subscription and prompt applier are released first.
+    pub advisor: AdvisorRuntime,
     /// Session-local, in-memory side discussion runtime used by `/btw`.
     pub btw: btw_runtime::Runtime,
     /// Session-owned Ralph integration. It is dropped before the agent runtime
@@ -162,6 +173,8 @@ impl PreparedSession {
         if result.is_ok() {
             self.btw
                 .replace_threads(restored_btw_threads(&self.runtime));
+            // Advisory history belongs to the session it was given in.
+            self.advisor.session_changed();
         }
         result
     }
@@ -177,6 +190,7 @@ impl PreparedSession {
         let result = reset();
         if result.is_ok() {
             self.btw.discard_threads();
+            self.advisor.session_changed();
         }
         result
     }
@@ -247,6 +261,41 @@ impl PreparedSession {
             }
         }
         offered()
+    }
+
+    /// Brings the session in line with the advisor's settings: offers
+    /// `consult_advisor` to the primary model exactly when the advisor is on
+    /// and its policy involves the model, and re-applies the system prompt
+    /// when the advisor's part of it changed. Called at start and after
+    /// every change to the settings, a login, or the project's trust.
+    /// Returns whether the tool is offered.
+    pub fn sync_advisor(&self) -> bool {
+        self.advisor.refresh_target();
+        let wanted = self.advisor.wants_tool();
+        let offered = match self.planner.as_ref() {
+            Some(planner) => planner.has_normal_tool(advisor::TOOL_NAME),
+            None => self
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .iter()
+                .any(|tool| tool.name == advisor::TOOL_NAME),
+        };
+        if wanted && !offered {
+            self.register_tools(vec![self.advisor.consult_tool()]);
+        } else if !wanted && offered {
+            match self.planner.as_ref() {
+                Some(planner) => planner.remove_normal_tools(&[advisor::TOOL_NAME]),
+                None => {
+                    let mut tools = self.runtime.agent().state().tools;
+                    tools.retain(|tool| tool.name != advisor::TOOL_NAME);
+                    self.runtime.agent().set_tools(tools);
+                }
+            }
+        }
+        self.advisor.apply_prompt();
+        wanted
     }
 
     /// The session id this session's provider requests carry, which keys the
@@ -329,6 +378,8 @@ impl PreparedSession {
             .collect::<Vec<_>>();
         let system_prompt =
             updated.build_system_prompt(&explicit, &paths.workspace, tool_names.iter());
+        self.advisor
+            .set_project_instructions(project_instructions(&updated));
         self.apply_resource_system_prompt(system_prompt)?;
         *lock_resources(&self.resources) = updated.clone();
         Ok(updated)
@@ -349,20 +400,25 @@ impl PreparedSession {
         };
         config::set_project_trusted(&root, trusted)
             .map_err(|error| RuntimeError::Resource(format!("record project trust: {error}")))?;
-        self.reload_resources()
+        // A project's advisor overrides are read only while it is trusted.
+        self.advisor.reload_store(advisor::Store::load(
+            &config::agent_dir(),
+            Some(&root),
+            trusted,
+        ));
+        let resources = self.reload_resources()?;
+        self.sync_advisor();
+        Ok(resources)
     }
 
     /// Applies a complete resource-derived prompt while keeping active Ralph
     /// and Planner layers composed in their Go-compatible order.
+    ///
+    /// The advisor's layer sits directly on the resource prompt, beneath
+    /// both: the advisor composes it and hands the result to the applier
+    /// built by [`advisor_prompt_applier`], which does the layering above.
     fn apply_resource_system_prompt(&self, prompt: String) -> Result<()> {
-        if let Some(planner) = self.planner.as_ref() {
-            planner.set_base_system_prompt(prompt.clone());
-        }
-        if let Some(ralph) = self.ralph.as_ref() {
-            ralph.set_base_system_prompt(prompt);
-        } else if self.planner.is_none() {
-            self.runtime.agent().set_system_prompt(prompt);
-        }
+        self.advisor.set_base_prompt(prompt);
         Ok(())
     }
 
@@ -423,7 +479,12 @@ pub type Result<T> = std::result::Result<T, RuntimeError>;
 /// Like Go's `flag` package, parsing stops at the first non-flag argument.
 /// That keeps prompt text that happens to begin with a dash intact.
 pub fn parse_run(arguments: &[String]) -> Result<Invocation> {
-    let mut config = SessionConfig::default();
+    let mut config = SessionConfig {
+        // A script did not ask for a second model's bill: `run` uses the
+        // advisor only where the settings say non-interactive use is wanted.
+        advisor: AdvisorUse::NonInteractive,
+        ..SessionConfig::default()
+    };
     let positionals = parse_session_flags(arguments, &mut config)?;
     validate_session_config(&config)?;
 
@@ -459,6 +520,7 @@ pub fn parse_chat(arguments: &[String]) -> Result<Invocation> {
         enable_ralph: true,
         load_planner: true,
         fullscreen: true,
+        advisor: AdvisorUse::Settings,
         ..SessionConfig::default()
     };
     let positionals = parse_session_flags(arguments, &mut config)?;
@@ -856,6 +918,19 @@ pub fn prepare_session(
     responder: Option<agent::AssistantResponder>,
     extra_tools: Vec<agent::Tool>,
 ) -> Result<PreparedSession> {
+    prepare_session_with_advisor(catalog, config, responder, extra_tools, None)
+}
+
+/// [`prepare_session`] with the advisor's settings supplied instead of read
+/// from the agent directory and the project: for embedding, and for tests
+/// that must not depend on the files of whoever runs them.
+pub fn prepare_session_with_advisor(
+    catalog: &Catalog,
+    config: SessionConfig,
+    responder: Option<agent::AssistantResponder>,
+    extra_tools: Vec<agent::Tool>,
+    advisor_store: Option<advisor::Store>,
+) -> Result<PreparedSession> {
     let cwd = absolute_workdir(&config.workdir)?;
     let mut resource_paths = ResourcePaths::new(&cwd, config::agent_dir())
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
@@ -898,8 +973,47 @@ pub fn prepare_session(
         }
     }
     tools.extend(extra_tools);
+
+    // The advisor is built before the session is opened: the tools the
+    // policy gates are wrapped where they enter the session, and the first
+    // system prompt already carries the advisor's instructions.
+    let advisor_store = advisor_store.unwrap_or_else(|| {
+        advisor::Store::load(
+            &config::agent_dir(),
+            Some(&resource_paths.project_root()),
+            resource_paths.trust_project,
+        )
+    });
+    for warning in &advisor_store.warnings {
+        startup_notices.push((advisor_runtime::NOTICE_KIND, warning.clone()));
+    }
+    let mut advisor = AdvisorRuntime::new(advisor_runtime::Setup {
+        catalog: catalog.clone(),
+        store: advisor_store,
+        usage: config.advisor,
+        cwd: cwd.clone(),
+        workspace: workspace.clone().filter(|_| config.enable_tools),
+    });
+    advisor.set_project_instructions(project_instructions(&resources));
+    if config.advisor == AdvisorUse::On && !advisor.wants_tool() {
+        let overview = advisor.overview();
+        startup_notices.push((
+            advisor_runtime::NOTICE_KIND,
+            if overview.settings.target().is_configured() {
+                "-advisor was given, but the saved policy is Disabled, so the primary model will not consult; change it with /advisor policy.".to_owned()
+            } else {
+                "-advisor was given, but no advisor model is selected yet; choose one with /advisor.".to_owned()
+            },
+        ));
+    }
+    let tools = tools
+        .into_iter()
+        .map(|tool| advisor.gate(tool))
+        .collect::<Vec<_>>();
+
     let tool_names = tools.iter().map(|tool| tool.name.as_str());
-    let system_prompt = resources.build_system_prompt(&config.system_prompt, &cwd, tool_names);
+    let system_prompt =
+        advisor.compose(&resources.build_system_prompt(&config.system_prompt, &cwd, tool_names));
     let options = session_options(
         catalog,
         &config,
@@ -913,6 +1027,7 @@ pub fn prepare_session(
     for (kind, text) in startup_notices {
         runtime.notice_sender().push(kind, text);
     }
+    advisor.attach(&runtime);
     let btw = btw_runtime::Runtime::with_catalog(
         runtime.agent().responder(),
         catalog.clone(),
@@ -924,7 +1039,12 @@ pub fn prepare_session(
     if let Some(store) = ralph_store.as_ref() {
         let queue: ralph::SharedQueue = Arc::new(runtime.agent().weak_follow_up_queue());
         let mut runtime_tools = runtime.agent().state().tools;
-        runtime_tools.extend(store.tools(Some(queue)));
+        runtime_tools.extend(
+            store
+                .tools(Some(queue))
+                .into_iter()
+                .map(|tool| advisor.gate(tool)),
+        );
         runtime.agent().set_tools(runtime_tools);
     }
     let planner = if config.load_planner || config.enable_planner {
@@ -945,6 +1065,20 @@ pub fn prepare_session(
     } else {
         None
     };
+    if let Some(planner) = planner.as_ref() {
+        // A plan goes past the advisor before it goes to the user, and the
+        // advisor needs to know when the only file being written is a plan.
+        let manager = planner.manager().clone();
+        manager.set_submit_gate(Some(advisor.gate_callback()));
+        planner.sync_agent();
+        advisor.set_planner_probe(Arc::new(move || {
+            let state = manager.state();
+            advisor_runtime::PlannerView {
+                planning: state.phase == plannotator::Phase::Planning,
+                plan_path: state.plan_path,
+            }
+        }));
+    }
     let ralph = ralph_store
         .map(|store| {
             let system_prompt_sync: ralph_runtime::SystemPromptSync = planner.as_ref().map_or_else(
@@ -979,7 +1113,13 @@ pub fn prepare_session(
             runtime.notice_sender(),
         )
     });
+    advisor.set_prompt_applier(advisor_prompt_applier(
+        runtime.agent(),
+        planner.as_ref(),
+        ralph.as_ref(),
+    ));
     let prepared = PreparedSession {
+        advisor,
         btw,
         ralph,
         planner,
@@ -999,7 +1139,42 @@ pub fn prepare_session(
     prepared.omni_session_start();
     prepared.refresh_meta_muse_models();
     prepared.sync_image_tool();
+    prepared.sync_advisor();
     Ok(prepared)
+}
+
+/// The project's instruction files, as the advisor is shown them.
+fn project_instructions(resources: &ResourceSet) -> Vec<(String, String)> {
+    resources
+        .context_files
+        .iter()
+        .map(|file| (file.path.display().to_string(), file.content.clone()))
+        .collect()
+}
+
+/// How a prompt composed by the advisor reaches the agent: through the
+/// Planner and Ralph layers when they exist, in the order
+/// [`PreparedSession::apply_resource_system_prompt`] has always used, and
+/// straight to the agent otherwise. A callback, because a compaction on the
+/// agent's thread has to be able to re-apply the prompt too.
+fn advisor_prompt_applier(
+    agent: &agent::Agent,
+    planner: Option<&planner_runtime::PlannerRuntime>,
+    ralph: Option<&ralph_runtime::RalphRuntime>,
+) -> advisor_runtime::PromptApplier {
+    let planner = planner.map(planner_runtime::PlannerRuntime::base_prompt_setter);
+    let ralph = ralph.map(ralph_runtime::RalphRuntime::base_prompt_setter);
+    let agent = agent.clone();
+    Arc::new(move |prompt: String| {
+        if let Some(planner) = planner.as_ref() {
+            planner(prompt.clone());
+        }
+        if let Some(ralph) = ralph.as_ref() {
+            ralph(prompt);
+        } else if planner.is_none() {
+            agent.set_system_prompt(prompt);
+        }
+    })
 }
 
 impl Drop for PreparedSession {
@@ -1563,6 +1738,13 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
             "no-session" => config.no_session = bool_value(name, inline_value)?,
             "read-only" => config.read_only = bool_value(name, inline_value)?,
             "quiet" => config.quiet = bool_value(name, inline_value)?,
+            "advisor" => {
+                config.advisor = if bool_value(name, inline_value)? {
+                    AdvisorUse::On
+                } else {
+                    AdvisorUse::Off
+                };
+            }
             unknown => {
                 return Err(RuntimeError::Usage(format!("unknown flag -{unknown}")));
             }
@@ -1691,6 +1873,29 @@ mod tests {
 
         let invocation = parse_chat(&arguments(&[])).expect("parse");
         assert!(invocation.config.enable_ralph);
+    }
+
+    #[test]
+    fn the_advisor_follows_the_settings_unless_a_flag_decides() {
+        // Interactive sessions use it as saved; `run` only where the saved
+        // settings allow unattended use.
+        let chat = parse_chat(&arguments(&[])).expect("parse");
+        assert_eq!(chat.config.advisor, AdvisorUse::Settings);
+        let run = parse_run(&arguments(&["do it"])).expect("parse");
+        assert_eq!(run.config.advisor, AdvisorUse::NonInteractive);
+
+        for (flag, expected) in [
+            ("-advisor", AdvisorUse::On),
+            ("-advisor=true", AdvisorUse::On),
+            ("-advisor=false", AdvisorUse::Off),
+        ] {
+            let chat = parse_chat(&arguments(&[flag])).expect("parse");
+            assert_eq!(chat.config.advisor, expected, "{flag}");
+            let run = parse_run(&arguments(&[flag, "do it"])).expect("parse");
+            assert_eq!(run.config.advisor, expected, "{flag}");
+        }
+        // A session built without the command line never has one.
+        assert_eq!(SessionConfig::default().advisor, AdvisorUse::Off);
     }
 
     #[test]

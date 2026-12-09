@@ -782,6 +782,7 @@ mod tests {
             cache_retention: None,
             session_id: "session-1".to_owned(),
             assistant_event_listener: None,
+            required_auth: None,
         }
     }
 
