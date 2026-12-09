@@ -31,6 +31,7 @@ pub mod omni_prompt_tools;
 pub mod omniroute;
 pub mod planner_runtime;
 pub mod plannotator;
+pub mod process;
 pub mod prompts;
 pub mod provider_cli;
 pub mod providers;
@@ -70,7 +71,10 @@ use crossterm::{
         PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode,
+    },
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 
@@ -964,7 +968,10 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         restore_terminal_modes();
         return Err(error.into());
     }
-    let backend = CrosstermBackend::new(io::stderr());
+    // One write per frame. Unbuffered, every cell is its own write to the
+    // terminal, which on a Windows console is slow enough to watch: a scroll
+    // repainted the screen a piece at a time.
+    let backend = CrosstermBackend::new(io::BufWriter::with_capacity(1 << 16, io::stderr()));
     let mut terminal = match Terminal::new(backend) {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -1048,13 +1055,31 @@ fn restore_terminal_modes() {
     );
 }
 
+/// The fullscreen interface's terminal: stderr, written a frame at a time.
+type Screen = Terminal<CrosstermBackend<io::BufWriter<io::Stderr>>>;
+
+/// Draws one frame so that the terminal shows it whole: terminals that know
+/// synchronized output hold the screen until the frame is complete, and the
+/// rest ignore the request.
+fn draw_frame(terminal: &mut Screen, app: &App) -> io::Result<()> {
+    // A child process can leave the console unable to read colour codes
+    // (see `process`); what it printed meanwhile is wiped by a full repaint.
+    if process::restore_console_output() {
+        let _ = enable_raw_mode();
+        let _ = execute!(io::stderr(), EnableMouseCapture, EnableBracketedPaste);
+        terminal.clear()?;
+    }
+    crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let drawn = terminal.draw(|frame| ui::draw(frame, app)).map(|_| ());
+    // Always closed, or a failed frame would leave the screen frozen.
+    execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+    drawn
+}
+
 /// Steps the fullscreen interface aside for a command that needs the real
 /// terminal (an OAuth login, onboarding prompts, `$EDITOR`), then takes the
 /// screen back and redraws from scratch.
-fn with_suspended_terminal<T>(
-    terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
-    run: impl FnOnce() -> T,
-) -> io::Result<T> {
+fn with_suspended_terminal<T>(terminal: &mut Screen, run: impl FnOnce() -> T) -> io::Result<T> {
     restore_terminal_modes();
     let _ = terminal.show_cursor();
     let outcome = run();
@@ -1587,7 +1612,7 @@ impl Default for InteractiveView {
 }
 
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stderr>>,
+    terminal: &mut Screen,
     prepared: &runtime::PreparedSession,
     catalog: &catalog::Catalog,
     agent_events: Receiver<agent::Event>,
@@ -1667,7 +1692,7 @@ fn event_loop(
             || view.advisor_job.is_some();
         if dirty || (animating && last_draw.elapsed() >= SPINNER_FRAME) {
             refresh_runtime_app(&mut app, prepared, catalog, &mut view);
-            terminal.draw(|frame| ui::draw(frame, &app))?;
+            draw_frame(terminal, &app)?;
             dirty = false;
             last_draw = Instant::now();
         }

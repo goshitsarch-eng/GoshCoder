@@ -2637,7 +2637,7 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
 /// The SHA-256 of a git command's whole output, however long, without
 /// holding it in memory. `None` when git fails or does not finish in time.
 fn git_digest(cwd: &Path, arguments: &[&str]) -> Option<[u8; 32]> {
-    let mut child = Command::new("git")
+    let mut child = crate::process::detach_console(&mut Command::new("git"))
         .arg("-C")
         .arg(cwd)
         .args(arguments)
@@ -2705,7 +2705,7 @@ fn without_paths(diff: &str, excluded: &dyn Fn(&str) -> bool) -> String {
 }
 
 fn bounded_git(cwd: &Path, arguments: &[&str], limit: usize) -> Option<String> {
-    let mut child = Command::new("git")
+    let mut child = crate::process::detach_console(&mut Command::new("git"))
         .arg("-C")
         .arg(cwd)
         .args(arguments)

@@ -1045,7 +1045,7 @@ const REVIEW_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 fn run_bounded_command(command: &mut Command) -> std::result::Result<String, String> {
     // `git` and `gh` prompt on an inherited terminal (credentials, a pager)
     // and would then wait on the user behind the UI's back.
-    command
+    crate::process::detach_console(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

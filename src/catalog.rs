@@ -2270,7 +2270,7 @@ fn execute_command(command_config: &str) -> Option<String> {
         process.args(["-c", command]);
         process
     };
-    process
+    crate::process::detach_console(&mut process)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

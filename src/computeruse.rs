@@ -793,7 +793,7 @@ impl McpSession {
 
     fn spawn_server(&self) -> Result<ServerProcess> {
         let mut command = Command::new(&self.command.program);
-        command
+        crate::process::detach_console(&mut command)
             .args(&self.command.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

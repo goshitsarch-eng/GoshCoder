@@ -2371,7 +2371,7 @@ fn kill_process_tree(child: &mut Child) -> bool {
         let taskkill = Path::new(&system_root)
             .join("System32")
             .join("taskkill.exe");
-        Command::new(taskkill)
+        crate::process::detach_console(&mut Command::new(taskkill))
             .args(["/F", "/T", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3273,8 +3273,11 @@ fn run_process<S: OutputSink>(
     {
         use std::os::windows::process::CommandExt;
         // Detach from this console's Ctrl+C group so a Ctrl+C aimed at the
-        // agent does not also interrupt the command the model is running.
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // agent does not also interrupt the command the model is running,
+        // and from the console itself: a command that sets console modes
+        // (PowerShell does) would otherwise change them under the interface,
+        // which then shows its own colour codes as text.
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | crate::process::CREATE_NO_WINDOW);
     }
     let mut child = command.spawn()?;
     let stdout = child

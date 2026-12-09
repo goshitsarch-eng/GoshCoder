@@ -1160,7 +1160,7 @@ fn container_credentials(
 /// CLI and SDKs run it.
 fn process_credentials(command: &str, profile: &str) -> Result<AwsCredentials, BedrockError> {
     let output = if cfg!(windows) {
-        std::process::Command::new("cmd")
+        crate::process::detach_console(&mut std::process::Command::new("cmd"))
             .args(["/C", command])
             .stdin(std::process::Stdio::null())
             .output()
