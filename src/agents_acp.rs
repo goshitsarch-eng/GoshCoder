@@ -209,6 +209,11 @@ pub struct Profile {
     /// that change anything. Such a session reads because the requests to
     /// read and to search are allowed here and every other is declined.
     pub reads_by_asking: bool,
+    /// Whether a mode from `reading_modes` keeps the agent from changing
+    /// anything. OpenCode's stops its edits and leaves its shell to
+    /// permissions that allow everything unless the user changed them, so
+    /// it is a planning mode and no more.
+    pub reading_holds: bool,
     /// Whether the agent, left as it starts, asks before it writes a file
     /// or runs a command that changes something. One that does is held to
     /// reading by having every request declined, whatever mode it is in.
@@ -233,6 +238,7 @@ pub const ANTIGRAVITY: Profile = Profile {
     reading: &[],
     reading_modes: &PLANNING_MODES,
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: false,
     compact: None,
 };
@@ -255,6 +261,7 @@ pub const COPILOT: Profile = Profile {
     reading: &["--acp", "--deny-tool=shell", "--deny-tool=write"],
     reading_modes: &PLANNING_MODES,
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: false,
     compact: Some("/compact"),
 };
@@ -280,6 +287,7 @@ pub const KIRO: Profile = Profile {
     reading: &[],
     reading_modes: &PLANNING_MODES,
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: false,
     compact: None,
 };
@@ -302,6 +310,7 @@ pub const KIMI: Profile = Profile {
     reading: &[],
     reading_modes: &["plan"],
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: true,
     compact: Some("/compact"),
 };
@@ -323,6 +332,7 @@ pub const VIBE: Profile = Profile {
     reading: &[],
     reading_modes: &["ask"],
     reads_by_asking: true,
+    reading_holds: true,
     asks_before_changing: false,
     compact: Some("/compact"),
 };
@@ -346,6 +356,7 @@ pub const OPENCODE: Profile = Profile {
     reading: &[],
     reading_modes: &["plan"],
     reads_by_asking: false,
+    reading_holds: false,
     asks_before_changing: false,
     compact: Some("/compact"),
 };
@@ -369,6 +380,7 @@ pub const GROK: Profile = Profile {
     // and not the shell.
     reading_modes: &["ask", "plan"],
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: true,
     compact: Some("/compact"),
 };
@@ -389,6 +401,7 @@ pub const DEVIN: Profile = Profile {
     reading: &[],
     reading_modes: &["plan"],
     reads_by_asking: false,
+    reading_holds: true,
     asks_before_changing: true,
     compact: Some("/compact"),
 };
@@ -2131,7 +2144,10 @@ impl Session for AcpSession {
     /// or, with every request it makes declined, by its own habit of asking
     /// before it changes anything.
     fn holds_to_reading(&self) -> bool {
-        self.held || self.shared.profile.asks_before_changing
+        let profile = self.shared.profile;
+        self.serving == Serving::Reading
+            || (self.held && profile.reading_holds)
+            || profile.asks_before_changing
     }
 
     fn send_with(
@@ -3345,6 +3361,16 @@ mod tests {
             GROK.full,
             Full::Launch(&["agent", "--always-approve", "stdio"])
         );
+        // OpenCode's planning mode leaves its shell alone: it is not said
+        // to be held by it.
+        let held_by_mode = |provider: &str| {
+            PROFILES
+                .iter()
+                .find(|profile| profile.provider == provider)
+                .is_some_and(|profile| profile.reading_holds || profile.asks_before_changing)
+        };
+        assert!(!held_by_mode(OPENCODE_PROVIDER_ID));
+        assert!(held_by_mode(KIMI_PROVIDER_ID));
         // An agent whose full permissions are a mode has no second run,
         // and none of them is started with a switch for it.
         for profile in [KIMI, VIBE, DEVIN] {
