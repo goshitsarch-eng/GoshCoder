@@ -844,6 +844,11 @@ If the program is somewhere GoshCoder does not look, name it:
 `GOSHCODER_MUSE_BIN`, `GOSHCODER_AGY_BIN`, `GOSHCODER_CODEX_BIN`,
 `GOSHCODER_CLAUDE_BIN`.
 
+`goshcoder run` follows its own rule about tools. Without `-tools` the agent
+is opened read-only, as for a consultation, and answers from what it can
+read. With `-tools` it does the work, and a step it would have to ask you
+about is declined, since nobody is there.
+
 ### When the agent asks
 
 An agent that asks before a step, or has a question, asks you in GoshCoder.
