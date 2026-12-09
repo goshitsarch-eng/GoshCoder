@@ -153,7 +153,7 @@ pub fn target_edits(
                 provider_name(catalog, provider)
             ),
             None => format!(
-                "{} has no credentials yet. Sign in with /login {provider} first; the advisor uses the same login.",
+                "{} has no credentials yet. Add them with /login {provider} first; the advisor uses the same ones.",
                 provider_name(catalog, provider)
             ),
         });
@@ -808,7 +808,7 @@ impl Panel {
         }));
         rows.push(
             Row::new("test", "Test connection", "", Control::Action(Act::Test)).help(
-                "Sends one tiny request to the advisor and reports whether it answered through an existing subscription, API credentials or a gateway. It uses a few tokens of that plan or budget.",
+                "Sends one tiny request to the advisor and reports whether it answered through a stored login, a coding agent's own sign-in, API credentials or a gateway. It uses a few tokens of that plan or budget.",
             ),
         );
 
@@ -1110,7 +1110,7 @@ impl Panel {
                                     None => (
                                         format!("not signed in · /login {}", provider.id),
                                         format!(
-                                            "{} has no credentials. Close this panel and run /login {}; the advisor then uses that login.",
+                                            "{} has no credentials. Close this panel and run /login {}; the advisor then uses what it stores.",
                                             provider.name, provider.id
                                         ),
                                     ),
@@ -3700,19 +3700,20 @@ mod tests {
         path
     }
 
-    /// A session on OpenAI with an API key, where Grok is signed in with a
-    /// subscription and an xAI API key is also in the environment: the
-    /// case in which choosing the wrong credential would cost money.
+    /// A session on OpenAI with an API key, where OpenRouter is signed in
+    /// (the key that sign-in minted is stored) and another OpenRouter key is
+    /// also in the environment: two credentials for one provider, the case
+    /// in which taking the wrong one would bill the wrong account.
     fn fixture_with(name: &str, store: impl FnOnce(&PathBuf) -> Store) -> Fixture {
         let directory = temp_dir(name);
         let catalog = test_support::catalog(
-            test_support::store_with_login("xai"),
+            test_support::store_with_login("openrouter"),
             &[
                 ("OPENAI_API_KEY", PRIMARY_KEY),
-                ("XAI_API_KEY", "xai-metered-key-0123456789"),
+                ("OPENROUTER_API_KEY", "openrouter-metered-key-0123456789"),
             ],
         );
-        let model = test_support::first_model(&catalog, "xai");
+        let model = test_support::first_model(&catalog, "openrouter");
         let (responder, _) = test_support::responder(test_support::always(test_support::SOUND));
         let session = runtime::prepare_session_with_advisor(
             &catalog,
@@ -3847,13 +3848,13 @@ mod tests {
             view.input.as_ref().map(|(label, _)| label.as_str()),
             Some("Filter")
         );
-        let xai = view
+        let signed_in = view
             .rows
             .iter()
-            .find(|row| row.label.contains("xAI"))
-            .expect("xAI listed");
-        assert!(xai.value.contains("subscription login"), "{xai:?}");
-        assert!(!xai.dim);
+            .find(|row| row.label.contains("OpenRouter"))
+            .expect("OpenRouter listed");
+        assert!(signed_in.value.contains("stored login"), "{signed_in:?}");
+        assert!(!signed_in.dim);
         let unsigned = view
             .rows
             .iter()
@@ -3882,24 +3883,24 @@ mod tests {
         for _ in 0.."groq".len() {
             panel.handle_key(key(KeyCode::Backspace));
         }
-        type_text(&mut panel, "xai");
+        type_text(&mut panel, "openrouter");
         assert_eq!(panel.view().rows.len(), 1, "the filter narrows the list");
         // Choosing sets the provider, a model, and the sign-in together. The
         // advisor is still off, so nothing is sent anywhere yet and there is
         // nothing to warn about.
         assert_eq!(press(&fixture, &mut panel, KeyCode::Enter), None);
         let settings = advisor.overview().settings;
-        assert_eq!(settings.provider, "xai");
+        assert_eq!(settings.provider, "openrouter");
         assert!(!settings.model.is_empty());
         assert_eq!(
             settings.auth,
             Some(AuthMechanism::OauthLogin),
-            "pinned to the subscription although an API key is in the environment"
+            "pinned to the login although an API key is in the environment"
         );
-        assert_eq!(value(&panel, "provider"), "xAI");
+        assert_eq!(value(&panel, "provider"), "OpenRouter");
         assert_eq!(
             value(&panel, "auth"),
-            "Existing subscription login (/login)"
+            "Stored login that issues an API key (metered API usage)"
         );
         assert!(
             panel
@@ -3929,7 +3930,7 @@ mod tests {
         let privacy = press(&fixture, &mut panel, KeyCode::Char(' ')).expect("privacy notice");
         assert!(privacy.contains("different provider"), "{privacy}");
         assert!(
-            privacy.contains("xAI") && privacy.contains("OpenAI"),
+            privacy.contains("OpenRouter") && privacy.contains("OpenAI"),
             "{privacy}"
         );
         assert!(privacy.contains("working-tree diff"), "{privacy}");
@@ -3964,7 +3965,7 @@ mod tests {
         let advisor = &fixture.session.advisor;
         report(command(
             &fixture.session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         let mut panel = Panel::open(advisor);
@@ -3980,12 +3981,12 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert!(
-            labels[0].contains("Subscription") && labels[0].contains("/login"),
+            labels[0].contains("stored login that issues an API key"),
             "{labels:?}"
         );
         assert!(
             labels[1].contains("API key")
-                && labels[1].contains("XAI_API_KEY")
+                && labels[1].contains("OPENROUTER_API_KEY")
                 && labels[1].contains("metered"),
             "{labels:?}"
         );
@@ -3998,7 +3999,7 @@ mod tests {
             advisor.overview().settings.auth,
             Some(AuthMechanism::Environment)
         );
-        assert!(value(&panel, "auth").contains("XAI_API_KEY"));
+        assert!(value(&panel, "auth").contains("OPENROUTER_API_KEY"));
         let status = status_report(&advisor.overview());
         assert!(status.contains("Advisor: off"), "{status}");
 
@@ -4259,7 +4260,7 @@ mod tests {
 
         report(command(
             &fixture.session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         panel.refresh(advisor);
@@ -4275,9 +4276,15 @@ mod tests {
         panel.tested(&result);
         let shown = value_in_view(&panel, "Test connection");
         assert!(shown.starts_with('✓'), "{shown}");
-        assert!(shown.contains("existing subscription login"), "{shown}");
+        assert!(
+            shown.contains("stored login that issues an API key"),
+            "{shown}"
+        );
         let text = test_report(&result).expect("passed");
-        assert!(text.contains("existing subscription login"), "{text}");
+        assert!(
+            text.contains("stored login that issues an API key"),
+            "{text}"
+        );
         // The row has room for a few words; the whole outcome is in the
         // detail whichever row is selected, and once.
         let whole = |panel: &Panel| {
@@ -4285,7 +4292,9 @@ mod tests {
                 .view()
                 .detail
                 .iter()
-                .filter(|(_, line)| line.contains("existing subscription login (/login)"))
+                .filter(|(_, line)| {
+                    line.contains("stored login that issues an API key (metered API usage)")
+                })
                 .count()
         };
         assert_eq!(whole(&panel), 1);
@@ -4342,7 +4351,7 @@ mod tests {
         let fixture = fixture("draw");
         report(command(
             &fixture.session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(&fixture.session, "on", true));
@@ -4350,13 +4359,13 @@ mod tests {
         for expected in [
             "ADVISOR SETTINGS · global defaults",
             "Primary  openai/",
-            "Advisor  xai/",
+            "Advisor  openrouter/",
             "Different providers",
             "ADVISOR",
             "▌ Advisor",
             "● On",
             "Sign-in and billing",
-            "Existing subscription login (/login)",
+            "Stored login that issues an API key (metered API usage)",
             "CONSULTATION",
             "Balanced",
             "model-judged",
@@ -4412,7 +4421,7 @@ mod tests {
         );
         // Line mode has no panel: the same commands answer in text.
         assert!(report(command(session, "", false)).contains("Advisor: off"));
-        assert!(report(command(session, "model", false)).contains("xai/"));
+        assert!(report(command(session, "model", false)).contains("openrouter/"));
         assert!(report(command(session, "policy", false)).contains("on-demand"));
         let listed = report(command(session, "settings", false));
         for key in [
@@ -4431,11 +4440,14 @@ mod tests {
                 .iter()
                 .all(|model| model.value.starts_with("/advisor model "))
         );
-        let grok = models
+        let signed_in = models
             .iter()
-            .find(|model| model.label == format!("xai/{}", fixture.model))
+            .find(|model| model.label == format!("openrouter/{}", fixture.model))
             .expect("listed");
-        assert!(grok.description.contains("subscription"), "{grok:?}");
+        assert!(
+            signed_in.description.ends_with("· API key"),
+            "{signed_in:?}"
+        );
         let gpt = models
             .iter()
             .find(|model| model.label.starts_with("openai/"))
@@ -4450,7 +4462,7 @@ mod tests {
         // Choosing a model pins the sign-in.
         let chosen = report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         assert!(chosen.contains("pinned"), "{chosen}");
@@ -4467,11 +4479,11 @@ mod tests {
             refused.contains("groq/whatever") || refused.contains("/login"),
             "{refused}"
         );
-        assert_eq!(advisor.overview().settings.provider, "xai");
+        assert_eq!(advisor.overview().settings.provider, "openrouter");
 
         let on = report(command(session, "on", true));
-        assert!(on.contains("Advisor on: xai/"), "{on}");
-        assert!(on.contains("existing subscription login"), "{on}");
+        assert!(on.contains("Advisor on: openrouter/"), "{on}");
+        assert!(on.contains("stored login that issues an API key"), "{on}");
         assert!(on.contains("Privacy:"), "{on}");
         assert!(advisor.overview().settings.enabled);
         // Not repeated when nothing about where content goes has changed.
@@ -4518,8 +4530,8 @@ mod tests {
         for expected in [
             "Advisor: on · policy Strict",
             "Primary model   openai/",
-            "Advisor model   xai/",
-            "existing subscription login (/login) · pinned",
+            "Advisor model   openrouter/",
+            "stored login that issues an API key (metered API usage) · pinned",
             "0 consultations",
         ] {
             assert!(
@@ -4561,7 +4573,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4578,7 +4590,7 @@ mod tests {
         assert!(full.contains("→ proceed"), "{full}");
         assert!(full.contains("asked by you"), "{full}");
         assert!(
-            full.contains("Billed through: existing subscription login"),
+            full.contains("Billed through: stored login that issues an API key"),
             "{full}"
         );
         assert!(
@@ -4587,7 +4599,7 @@ mod tests {
         );
         assert!(full.contains("The approach is sound."), "{full}");
         // Usage is what the provider reported. No price is ever derived: a
-        // subscription has none to show.
+        // plan has none to show.
         assert!(full.contains("1,200 in / 300 out tokens"), "{full}");
         assert!(!full.contains('$'), "{full}");
         assert_eq!(
@@ -4614,8 +4626,8 @@ mod tests {
             .map(|line| line.value)
             .collect::<Vec<_>>();
         assert_eq!(lines[0], "Advisor");
-        assert!(lines[1].starts_with("xai/"), "{lines:?}");
-        assert_eq!(lines[2], "subscription · balanced");
+        assert!(lines[1].starts_with("openrouter/"), "{lines:?}");
+        assert_eq!(lines[2], "API key · balanced");
         assert!(
             lines.iter().any(|line| line.starts_with("1 consult ·")),
             "{lines:?}"
@@ -4679,7 +4691,7 @@ mod tests {
             "summary": "Do not force-push a shared branch.",
             "risks": 2,
             "target": "anthropic/claude",
-            "billing": "existing subscription login (/login)",
+            "billing": "stored login that issues an API key (metered API usage)",
             "durationMs": 3_200,
             "attempts": 1,
             "inputTokens": 2_400,
@@ -4701,7 +4713,7 @@ mod tests {
         assert!(answered.detail.starts_with("1. Assessment"));
         assert!(
             answered.detail.ends_with(
-                "— existing subscription login (/login) · 2,400 in / 600 out tokens · context shortened: diff"
+                "— stored login that issues an API key (metered API usage) · 2,400 in / 600 out tokens · context shortened: diff"
             ),
             "{}",
             answered.detail
@@ -4758,7 +4770,7 @@ mod tests {
         // Turning the advisor off is saved and tells the model to go on.
         report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4869,7 +4881,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -4944,7 +4956,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -5022,14 +5034,14 @@ mod tests {
     fn standoff(name: &str) -> Fixture {
         let directory = temp_dir(name);
         let catalog = test_support::catalog(
-            test_support::store_with_login("xai"),
+            test_support::store_with_login("openrouter"),
             &[("OPENAI_API_KEY", PRIMARY_KEY)],
         );
-        let model = test_support::first_model(&catalog, "xai");
+        let model = test_support::first_model(&catalog, "openrouter");
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("xai")),
+            ("provider", json!("openrouter")),
             ("model", json!(model)),
             ("auth", json!("oauth-login")),
             ("independentReview", json!("off")),
@@ -5185,7 +5197,7 @@ mod tests {
             "summary": "The plan skips input validation.",
             "risks": 1,
             "target": "anthropic/claude",
-            "billing": "existing subscription login (/login)",
+            "billing": "stored login that issues an API key (metered API usage)",
             "durationMs": 9_000,
             "attempts": 3,
             "requests": 2,
@@ -5333,7 +5345,7 @@ mod tests {
         let session = &fixture.session;
         report(command(
             session,
-            &format!("model xai/{}", fixture.model),
+            &format!("model openrouter/{}", fixture.model),
             true,
         ));
         report(command(session, "on", true));
@@ -5353,7 +5365,11 @@ mod tests {
                 .map(|line| line.value),
         );
         for text in shown {
-            for secret in [PRIMARY_KEY, "xai-metered", "subscription-access-token"] {
+            for secret in [
+                PRIMARY_KEY,
+                "openrouter-metered",
+                "subscription-access-token",
+            ] {
                 assert!(!text.contains(secret), "{secret} shown in:\n{text}");
             }
         }

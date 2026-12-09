@@ -594,20 +594,20 @@ pub fn session_selection(config: &SessionConfig) -> Result<SessionSelection> {
 /// run nobody is watching start.
 ///
 /// Such a run does not go ahead on some other provider when its default
-/// model is out of reach because of a sign-in GoshCoder no longer performs
-/// ([`retired_default_model`]): that would spend from an API key in place of
-/// the plan the user had chosen before anyone could read why. It is refused
-/// with the reason, and `-m` names the model to use instead.
+/// model is out of reach because GoshCoder no longer signs in to the plan it
+/// ran on ([`passed_over_default_model`]): that would spend from an API key
+/// in place of the plan the user had chosen before anyone could read why. It
+/// is refused with the reason, and `-m` names the model to use instead.
 pub fn default_chat_model_reference(
     catalog: &Catalog,
     environment_model: Option<&str>,
     remembered_model: &str,
 ) -> Result<String> {
-    if let Some((reference, retired)) =
-        retired_default_model(catalog, environment_model, remembered_model)
+    if let Some((reference, why)) =
+        passed_over_default_model(catalog, environment_model, remembered_model)
     {
         return Err(RuntimeError::Catalog(format!(
-            "{reference}, the default model, cannot be used. {retired} To run on another model, pass -m provider/model."
+            "{reference}, the default model, cannot be used. {why} To run on another model, pass -m provider/model."
         )));
     }
     optional_default_chat_model_reference(catalog, environment_model, remembered_model)?.ok_or_else(
@@ -621,16 +621,18 @@ pub fn default_chat_model_reference(
 }
 
 /// The default model (`GOSHCODER_MODEL`, then the remembered one) when it is
-/// passed over because its provider's credential belongs to a sign-in
-/// GoshCoder no longer performs, with [`Catalog::retired_login`]'s
-/// explanation. An interactive session then opens on another provider's
-/// model or on none, which must not happen without a word: it may change
-/// who is billed.
-pub fn retired_default_model(
+/// passed over because GoshCoder no longer signs in to the plan it ran on,
+/// with the explanation: its provider's credential belongs to a sign-in that
+/// is gone ([`Catalog::retired_login`]), or the provider itself is
+/// ([`crate::catalog::removed_provider`]). An interactive session then opens
+/// on another provider's model or on none, which must not happen without a
+/// word: it may change who is billed.
+pub fn passed_over_default_model(
     catalog: &Catalog,
     environment_model: Option<&str>,
     remembered_model: &str,
 ) -> Option<(String, String)> {
+    use crate::catalog::CatalogError;
     for reference in [environment_model.unwrap_or_default(), remembered_model] {
         let reference = reference.trim();
         if reference.is_empty() {
@@ -639,7 +641,13 @@ pub fn retired_default_model(
         match catalog.resolve_model(reference) {
             // This is the model the session starts on.
             Ok(_) => return None,
-            Err(crate::catalog::CatalogError::RetiredLogin { message, .. }) => {
+            Err(
+                CatalogError::RetiredLogin { message, .. }
+                | CatalogError::UnknownModel {
+                    removed: Some(message),
+                    ..
+                },
+            ) => {
                 return Some((reference.to_owned(), message));
             }
             Err(_) => {}
@@ -693,9 +701,7 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     // 2026-12-08 catalog check replaced it
     // (google, zai, moonshotai, minimax, mistral; sources in
     // data/catalog_sources.md). A provider may have several rows: the first
-    // one its listing offers wins, which matters for Copilot, whose plans
-    // differ in what they allow.
-    ("openai-codex", "gpt-6.2-sol"),
+    // one its listing offers wins.
     ("anthropic", "claude-opus-5-5"),
     ("kimi-coding", "kimi-for-coding"),
     ("openai", "gpt-6.2-sol"),
@@ -713,9 +719,6 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     ("minimax-cn", "MiniMax-M4"),
     ("mistral", "mistral-large-latest"),
     ("xiaomi", "mimo-v2.6-pro"),
-    // Copilot CLI's default, then pi's.
-    ("github-copilot", "claude-sonnet-5.5"),
-    ("github-copilot", "claude-sonnet-5"),
     ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
@@ -728,8 +731,8 @@ pub fn curated_model_reference(catalog: &Catalog, configured: &[String]) -> Opti
     CURATED_MODELS
         .iter()
         .find(|(provider, model)| {
-            // Listed, not merely known: a Copilot plan lists only the models
-            // it allows.
+            // Listed, not merely known: a gateway route may serve only some
+            // of a provider's models.
             configured.iter().any(|configured| configured == provider)
                 && catalog
                     .provider(provider)
@@ -1048,7 +1051,7 @@ pub fn prepare_session_with_advisor(
         ));
     }
     if config.model_ref.trim().is_empty()
-        && let Some((reference, retired)) = retired_default_model(
+        && let Some((reference, why)) = passed_over_default_model(
             catalog,
             env::var("GOSHCODER_MODEL").ok().as_deref(),
             &config::read_default_model(),
@@ -1056,9 +1059,7 @@ pub fn prepare_session_with_advisor(
     {
         startup_notices.push((
             LOGIN_NOTICE_KIND,
-            format!(
-                "{reference}, the default model, is not what this session starts on. {retired}"
-            ),
+            format!("{reference}, the default model, is not what this session starts on. {why}"),
         ));
     }
     let mut desktop = None;
@@ -1822,7 +1823,7 @@ fn restored_btw_threads(runtime: &SessionRuntime) -> btw_runtime::RestoredThread
     restored
 }
 
-/// Builds the native cited web-search tool with fresh OpenAI/Codex credential
+/// Builds the native cited web-search tool with a fresh OpenAI API key
 /// lookup for every call. The closure owns a clone of the catalog rather than
 /// a session-construction borrow, so the tool can remain live for the whole
 /// agent session and observe credentials added after startup.
@@ -1835,60 +1836,48 @@ fn native_web_search_tool(catalog: &Catalog) -> Result<agent::Tool> {
     Ok(service.tool())
 }
 
-/// Resolves the OpenAI/Codex credential for hosted web search, Codex first
-/// as in pi-web-access's default `openaiSearchProviders`.
+/// Resolves the `openai` provider's API key for hosted web search.
 fn resolve_web_search_auth(
     catalog: &Catalog,
     cancellation: &agent::CancellationToken,
 ) -> std::result::Result<Option<webaccess::OpenAIAuth>, String> {
+    const PROVIDER_ID: &str = "openai";
     if cancellation.is_cancelled() {
         return Err("web search was cancelled".to_owned());
     }
 
-    let mut lookup_failed = false;
-    for provider_id in ["openai-codex", "openai"] {
-        match catalog.resolve_auth(provider_id) {
-            Ok(Some(auth)) if !auth.is_ambient() => {
-                // Web search sends this credential to the official endpoint.
-                // A provider routed elsewhere (a gateway or proxy route, whose
-                // key may be a placeholder or the gateway's own) must not be
-                // paired with it (pi-web-access #370).
-                let base_url = auth.base_url().map(str::to_owned).unwrap_or_else(|| {
-                    catalog
-                        .provider(provider_id)
-                        .map(|provider| provider.base_url)
-                        .unwrap_or_default()
-                });
-                if !webaccess::is_official_openai_base_url(provider_id, &base_url) {
-                    continue;
-                }
-                let Some(api_key) = auth
-                    .api_key()
-                    .map(str::trim)
-                    .filter(|api_key| !api_key.is_empty())
-                else {
-                    continue;
-                };
-                return Ok(Some(webaccess::OpenAIAuth {
-                    provider: provider_id.to_owned(),
-                    api_key: api_key.to_owned(),
-                    model: web_search_model(catalog, provider_id),
-                    headers: auth.headers().clone(),
-                }));
-            }
-            Ok(_) => {}
-            // Catalog errors originate in credential/config lookup. Keep
-            // the model-visible result generic so this boundary cannot
-            // accidentally expose a secret-bearing error string.
-            Err(_) => lookup_failed = true,
-        }
+    // Catalog errors originate in credential/config lookup. Keep the
+    // model-visible result generic so this boundary cannot accidentally
+    // expose a secret-bearing error string.
+    let auth = catalog
+        .resolve_auth(PROVIDER_ID)
+        .map_err(|_| "resolve OpenAI web-search credentials failed".to_owned())?;
+    let Some(auth) = auth.filter(|auth| !auth.is_ambient()) else {
+        return Ok(None);
+    };
+    // Web search sends this credential to the official endpoint. A provider
+    // routed elsewhere (a gateway or proxy route, whose key may be a
+    // placeholder or the gateway's own) must not be paired with it
+    // (pi-web-access #370).
+    let base_url = catalog
+        .provider(PROVIDER_ID)
+        .map(|provider| provider.base_url)
+        .unwrap_or_default();
+    if !webaccess::is_official_openai_base_url(&base_url) {
+        return Ok(None);
     }
-
-    if lookup_failed {
-        Err("resolve OpenAI web-search credentials failed".to_owned())
-    } else {
-        Ok(None)
-    }
+    let Some(api_key) = auth
+        .api_key()
+        .map(str::trim)
+        .filter(|api_key| !api_key.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(webaccess::OpenAIAuth {
+        api_key: api_key.to_owned(),
+        model: web_search_model(catalog, PROVIDER_ID),
+        headers: auth.headers().clone(),
+    }))
 }
 
 /// The hosted-search model for a provider: its newest Luna model by
@@ -2506,22 +2495,25 @@ mod tests {
             .expect("a model");
         assert!(started.starts_with("openai/"), "{started}");
         assert_eq!(
-            retired_default_model(&catalog, None, &claude),
+            passed_over_default_model(&catalog, None, &claude),
             Some((claude.clone(), retired.clone()))
         );
         // `GOSHCODER_MODEL` is read first, and reported the same way.
         assert_eq!(
-            retired_default_model(&catalog, Some(&format!(" {claude} ")), &started),
+            passed_over_default_model(&catalog, Some(&format!(" {claude} ")), &started),
             Some((claude.clone(), retired.clone()))
         );
         // A default that resolves is the model used: nothing to report.
-        assert_eq!(retired_default_model(&catalog, None, &started), None);
+        assert_eq!(passed_over_default_model(&catalog, None, &started), None);
         assert_eq!(
-            retired_default_model(&catalog, Some(&started), &claude),
+            passed_over_default_model(&catalog, Some(&started), &claude),
             None
         );
-        assert_eq!(retired_default_model(&catalog, None, ""), None);
-        assert_eq!(retired_default_model(&catalog, None, "nope/missing"), None);
+        assert_eq!(passed_over_default_model(&catalog, None, ""), None);
+        assert_eq!(
+            passed_over_default_model(&catalog, None, "nope/missing"),
+            None
+        );
 
         // A run that must have a model, and that nobody watches start, is
         // refused rather than moved to OpenAI's key.
@@ -2567,10 +2559,140 @@ mod tests {
         assert!(error.contains(&retired), "{error}");
     }
 
+    /// The same holds for the two providers whose sign-in went in 2.0.0 and
+    /// that still take a key: a Grok or Kimi Code login left in `auth.json`
+    /// is why the default model is passed over, said with where the plan is
+    /// used now, and a run nobody watches is refused rather than moved to the
+    /// key in the environment or to another provider.
+    #[test]
+    fn a_default_model_behind_a_retired_grok_or_kimi_login_is_passed_over_out_loud() {
+        for (provider, variable, agent) in [
+            ("xai", "XAI_API_KEY", "grok-build/default"),
+            ("kimi-coding", "KIMI_API_KEY", "kimi-cli/default"),
+        ] {
+            let store = Arc::new(crate::catalog::CredentialStore::in_memory());
+            store
+                .put(
+                    provider,
+                    crate::catalog::Credential::oauth("access", "refresh", i64::MAX),
+                )
+                .expect("store");
+            let catalog = Catalog::with_environment(
+                Some(store),
+                Arc::new(move |name| {
+                    (name == variable || name == "OPENAI_API_KEY").then(|| "test-key".to_owned())
+                }),
+            )
+            .expect("catalog");
+            let reference = first_model_reference(&catalog, provider);
+            let retired = catalog.retired_login(provider).expect("explained");
+            assert!(retired.contains(&format!("`-m {agent}`")), "{retired}");
+
+            let started = optional_default_chat_model_reference(&catalog, None, &reference)
+                .expect("lookup")
+                .expect("a model");
+            assert!(started.starts_with("openai/"), "{started}");
+            assert_eq!(
+                passed_over_default_model(&catalog, None, &reference),
+                Some((reference.clone(), retired.clone()))
+            );
+            assert_eq!(
+                default_chat_model_reference(&catalog, None, &reference)
+                    .expect_err("refused")
+                    .to_string(),
+                format!(
+                    "{reference}, the default model, cannot be used. {retired} To run on another model, pass -m provider/model."
+                )
+            );
+        }
+    }
+
+    /// A default model on a provider this version no longer has is an
+    /// unknown model, and is passed over like one, but never without saying
+    /// so: the provider signed in to a plan, and the session would otherwise
+    /// start on an API key with nobody having chosen that.
+    #[test]
+    fn a_default_model_on_a_removed_provider_is_passed_over_out_loud() {
+        let catalog = catalog_with_keys(&["OPENAI_API_KEY"]);
+        let openai = first_model_reference(&catalog, "openai");
+        for (reference, agent) in [
+            ("openai-codex/gpt-6.2-sol", "codex-cli/default"),
+            ("github-copilot/claude-sonnet-5", "copilot-cli/default"),
+            ("grok-cli/grok-4.3", "grok-build/default"),
+            ("meta-muse/muse-spark-1.3", "muse-code/default"),
+        ] {
+            let provider = reference.split_once('/').expect("qualified").0;
+            let removed = crate::catalog::removed_provider(provider).expect("removed");
+            assert!(removed.ends_with(&format!("`-m {agent}`.")), "{removed}");
+
+            // An interactive session starts on what is configured.
+            let started = optional_default_chat_model_reference(&catalog, None, reference)
+                .expect("lookup")
+                .expect("a model");
+            assert!(started.starts_with("openai/"), "{started}");
+            // And is told why, whether the model was remembered or named in
+            // `GOSHCODER_MODEL`.
+            let said = Some((reference.to_owned(), removed.clone()));
+            assert_eq!(passed_over_default_model(&catalog, None, reference), said);
+            assert_eq!(
+                passed_over_default_model(&catalog, Some(reference), &openai),
+                said
+            );
+            // A default that resolves ahead of it is the model used.
+            assert_eq!(
+                passed_over_default_model(&catalog, Some(&openai), reference),
+                None
+            );
+
+            // `goshcoder run` without -m is refused, not moved to OpenAI.
+            for (environment, remembered) in [(None, reference), (Some(reference), openai.as_str())]
+            {
+                assert_eq!(
+                    default_chat_model_reference(&catalog, environment, remembered)
+                        .expect_err("refused")
+                        .to_string(),
+                    format!(
+                        "{reference}, the default model, cannot be used. {removed} To run on another model, pass -m provider/model."
+                    )
+                );
+            }
+            // Naming the model outright is an unknown model, with the same
+            // pointer.
+            let error = session_options(
+                &catalog,
+                &SessionConfig {
+                    model_ref: reference.to_owned(),
+                    no_session: true,
+                    ..SessionConfig::default()
+                },
+                std::env::temp_dir(),
+                String::new(),
+                Vec::new(),
+                None,
+            )
+            .err()
+            .expect("refused")
+            .to_string();
+            assert_eq!(error, format!("unknown model {reference:?}. {removed}"));
+        }
+        // An unknown model of a provider that exists, or of one that never
+        // did, is passed over as before.
+        for reference in ["openai/no-such-model", "acme/model"] {
+            assert_eq!(passed_over_default_model(&catalog, None, reference), None);
+            assert_eq!(
+                default_chat_model_reference(&catalog, None, reference).expect("the default"),
+                optional_default_chat_model_reference(&catalog, None, "")
+                    .expect("lookup")
+                    .expect("a model")
+            );
+        }
+    }
+
     /// A saved session opens whatever model it was held on. One on a model
     /// of a provider this version no longer has falls back to the session's
-    /// model and says so; one on a provider whose sign-in is gone opens on
-    /// its model and says why that cannot answer.
+    /// model and says so, with where that provider's plan is used now; one
+    /// on a provider whose sign-in is gone opens on its model and says why
+    /// that cannot answer.
     #[test]
     fn a_session_saved_on_a_removed_provider_or_a_retired_login_still_opens() {
         let directory = std::env::temp_dir().join(format!(
@@ -2605,13 +2727,34 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        let moved = |held_on: &str| {
+            let provider = held_on.split_once('/').expect("qualified").0;
+            format!(
+                "Session: this session was held on {held_on}, which is not available here; using {openai}. {}",
+                crate::catalog::removed_provider(provider).expect("removed")
+            )
+        };
+        assert_eq!(
+            moved("openai-codex/gpt-6.2-sol"),
+            format!(
+                "Session: this session was held on openai-codex/gpt-6.2-sol, which is not available here; using {openai}. The openai-codex provider was removed in 2.0.0: GoshCoder no longer signs in to a ChatGPT plan. To use the plan, install Codex and run GoshCoder with `-m codex-cli/default`."
+            )
+        );
         for (held_on, expected, said) in [
             (
                 "grok-cli/grok-4.3",
                 openai.as_str(),
-                format!(
-                    "Session: this session was held on grok-cli/grok-4.3, which is not available here; using {openai}"
-                ),
+                moved("grok-cli/grok-4.3"),
+            ),
+            (
+                "openai-codex/gpt-6.2-sol",
+                openai.as_str(),
+                moved("openai-codex/gpt-6.2-sol"),
+            ),
+            (
+                "github-copilot/claude-sonnet-5",
+                openai.as_str(),
+                moved("github-copilot/claude-sonnet-5"),
             ),
             (
                 claude.as_str(),
@@ -2760,10 +2903,8 @@ mod tests {
             }
         }
         // Cloudflare needs an account (and gateway) id, which `auth set`
-        // prompts for; Aperture is configured by its gateway; Codex is a
-        // subscription login only; Antigravity, Claude Code, Codex
-        // (`codex-cli`), Copilot CLI, Kiro and Muse Code are agents that
-        // have to be installed.
+        // prompts for; Aperture is configured by its gateway; the rest are
+        // coding agents, which have to be installed.
         assert_eq!(
             unconfigured,
             [
@@ -2780,7 +2921,6 @@ mod tests {
                 "kiro-cli",
                 "mistral-vibe",
                 "muse-code",
-                "openai-codex",
                 "opencode-cli"
             ]
         );
@@ -2869,7 +3009,6 @@ mod tests {
         let auth = resolve_web_search_auth(&catalog, &agent::CancellationToken::default())
             .expect("resolve")
             .expect("OpenAI key resolves");
-        assert_eq!(auth.provider, "openai");
         assert_eq!(auth.api_key, "test-key");
         assert!(
             auth.model.contains("luna"),

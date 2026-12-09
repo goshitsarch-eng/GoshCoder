@@ -1172,9 +1172,9 @@ fn tool_card(lines: &mut Vec<Line<'static>>, message: &Message, full: usize, too
     }
 }
 
-/// Notice text in muted prose. A line indented by four spaces is something
-/// to act on, as in a device-code login: an address in blue, a code in bold
-/// accent, both set apart by blank rows.
+/// Notice text in muted prose. A line indented by four spaces that holds an
+/// address is something to act on, as in a browser sign-in: it is shown in
+/// blue, set apart by blank rows.
 fn notice_body(lines: &mut Vec<Line<'static>>, text: &str, inner: usize) {
     let text = sanitize(text);
     if text.is_empty() {
@@ -1182,23 +1182,19 @@ fn notice_body(lines: &mut Vec<Line<'static>>, text: &str, inner: usize) {
         return;
     }
     for paragraph in text.split('\n') {
-        // Exactly four spaces before a single token mark a line to stand out
-        // (a sign-in URL, a device code). Deeper indentation is a column
-        // continuing, and an indented sentence is a report's detail line.
-        if let Some(emphasis) = paragraph.strip_prefix("    ")
-            && !emphasis.starts_with(' ')
-            && !emphasis.trim().is_empty()
-            && !emphasis.trim().contains(char::is_whitespace)
+        // Exactly four spaces before a lone address mark a line to stand out
+        // (a sign-in or review URL). Deeper indentation is a column
+        // continuing, and any other indented line is a report's detail line.
+        if let Some(address) = paragraph.strip_prefix("    ")
+            && (address.starts_with("http://") || address.starts_with("https://"))
+            && !address.trim().contains(char::is_whitespace)
         {
-            let emphasis = emphasis.trim();
-            let style = if emphasis.starts_with("http://") || emphasis.starts_with("https://") {
-                Style::default().fg(BLUE)
-            } else {
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            };
             lines.push(Line::from(""));
-            for row in wrap_plain(emphasis, inner.saturating_sub(4).max(1)) {
-                lines.push(styled_line(format!("      {row}"), style));
+            for row in wrap_plain(address.trim(), inner.saturating_sub(4).max(1)) {
+                lines.push(styled_line(
+                    format!("      {row}"),
+                    Style::default().fg(BLUE),
+                ));
             }
             lines.push(Line::from(""));
             continue;
@@ -2260,11 +2256,11 @@ mod tests {
     }
 
     #[test]
-    fn notices_set_device_code_addresses_and_codes_apart() {
+    fn notices_set_addresses_apart() {
         let lines = transcript_lines(
             &[message(
                 MessageRole::Notice,
-                "Open this address:\n    https://auth.example/device\nand enter the code\n    QWRT-8KDP",
+                "Open this address:\n    https://auth.example/review\nReviewed:\n    done",
             )],
             60,
             false,
@@ -2280,11 +2276,9 @@ mod tests {
                 .expect("row")
         };
         assert_eq!(find("https://").spans[0].style.fg, Some(BLUE));
-        let code = find("QWRT");
-        assert_eq!(code.spans[0].style.fg, Some(ACCENT));
-        assert!(code.spans[0].style.add_modifier.contains(Modifier::BOLD));
-        // Ordinary notice prose stays muted.
+        // Ordinary notice prose stays muted, a one-word detail line too.
         assert_eq!(find("Open this").spans[0].style.fg, Some(MUTED));
+        assert_eq!(find("done").spans[0].style.fg, Some(MUTED));
     }
 
     #[test]
@@ -2354,15 +2348,15 @@ mod tests {
     fn palette_rows_show_label_and_description() {
         let mut app = quiet_app();
         app.dynamic_suggestions = vec![Suggestion {
-            label: "openai-codex".to_owned(),
-            description: "ChatGPT Plus / Pro · OAuth".to_owned(),
-            value: "/login openai-codex".to_owned(),
+            label: "openrouter".to_owned(),
+            description: "OpenRouter account · mints an API key".to_owned(),
+            value: "/login openrouter".to_owned(),
             execute: true,
         }];
         app.set_input("/login ");
         let screen = rows(&render(&app, 100, 24)).join("\n");
         assert!(screen.contains("ADD PROVIDER"));
-        assert!(screen.contains("▌ openai-codex  ChatGPT Plus / Pro · OAuth"));
+        assert!(screen.contains("▌ openrouter  OpenRouter account · mints an API key"));
     }
 
     #[test]

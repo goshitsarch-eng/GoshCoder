@@ -83,8 +83,7 @@ pub const PREFIX: &str = "agy_";
 /// Overrides where the `agy` program is looked for.
 pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_AGY_BIN";
 
-/// The provider GitHub Copilot CLI's models belong to. (`github-copilot` is
-/// the Copilot API, signed in to from GoshCoder; this is the program.)
+/// The provider GitHub Copilot CLI's models belong to.
 pub const COPILOT_PROVIDER_ID: &str = "copilot-cli";
 pub const COPILOT_PREFIX: &str = "copilot_";
 pub const COPILOT_BINARY_ENVIRONMENT: &str = "GOSHCODER_COPILOT_BIN";

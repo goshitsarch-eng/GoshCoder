@@ -8,11 +8,12 @@
 //!
 //! * **Requests go through the session's own responder.** That responder
 //!   resolves a model's credential from the catalog on every call, so an
-//!   advisor on a subscription login, a stored key, an environment key or a
-//!   gateway needs no code of its own and no key of its own.
+//!   advisor on a stored login, a stored key, an environment key, a gateway
+//!   or a coding agent's own sign-in needs no code of its own and no key of
+//!   its own.
 //! * **The credential source is pinned.** A consultation names the
 //!   [`AuthMechanism`] the user chose and is refused if the provider would
-//!   resolve any other way. A subscription that lapses must surface as an
+//!   resolve any other way. A credential that goes away must surface as an
 //!   error, never as a bill on an API key that happened to be exported.
 //! * **The advisor is sent a bounded, scrubbed excerpt**, not the primary
 //!   model's context. Another provider may be on the other end, so what is
@@ -1069,7 +1070,8 @@ pub struct Billing {
     pub label: String,
 }
 
-/// OAuth logins whose result is a metered API key rather than a plan.
+/// Logins whose result is a metered API key rather than a plan: the one
+/// sign-in GoshCoder performs.
 const OAUTH_MINTS_API_KEY: &[&str] = &["openrouter"];
 /// Providers that are themselves gateways, whatever key reaches them.
 const GATEWAY_PROVIDERS: &[&str] = &["aperture", "omni"];
@@ -1096,9 +1098,11 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
             kind: BillingKind::ApiUsage,
             label: "stored login that issues an API key (metered API usage)".to_owned(),
         },
+        // A login GoshCoder did not make: another tool's, for the account
+        // that tool signed in to.
         AuthMechanism::OauthLogin => Billing {
             kind: BillingKind::Subscription,
-            label: "existing subscription login (/login)".to_owned(),
+            label: "login stored in auth.json (the plan of the account it signed in to)".to_owned(),
         },
         AuthMechanism::StoredKey => Billing {
             kind: BillingKind::ApiUsage,
@@ -1224,10 +1228,15 @@ fn preflight(
     let model = catalog
         .model(&target.provider, &target.model)
         .ok_or_else(|| {
+            // Settings saved by an earlier version may name a provider this
+            // one no longer has: say where its plan is used now.
+            let removed = crate::catalog::removed_provider(&target.provider)
+                .map(|removed| format!(" {removed}"))
+                .unwrap_or_default();
             Failure::new(
                 FailureKind::UnknownModel,
                 format!(
-                    "The advisor model {} is not in the catalog any more. Open /advisor and choose another.",
+                    "The advisor model {} is not in the catalog any more.{removed} Open /advisor and choose another.",
                     target.reference()
                 ),
             )
@@ -3032,8 +3041,6 @@ fn classify(message: &llm::AssistantMessage, model: &llm::Model, provider: &str)
         );
     }
     if has(&[
-        "no longer authorized",
-        "could not be refreshed",
         "unauthorized",
         "invalid api key",
         "invalid_api_key",
@@ -3700,6 +3707,9 @@ pub(crate) mod test_support {
         .expect("catalog")
     }
 
+    /// A store holding a login for `provider`, as a sign-in leaves one.
+    /// OpenRouter's is the one GoshCoder uses; for a provider it no longer
+    /// signs in to, this is what an earlier version left behind.
     pub fn store_with_login(provider: &str) -> Arc<CredentialStore> {
         let store = Arc::new(CredentialStore::in_memory());
         store
@@ -4562,22 +4572,27 @@ mod tests {
     }
 
     #[test]
-    fn a_consultation_reuses_the_stored_subscription_login() {
-        let catalog = catalog(store_with_login("openai-codex"), &[]);
-        let model = first_model(&catalog, "openai-codex");
+    fn a_consultation_reuses_the_stored_login() {
+        let catalog = catalog(store_with_login("openrouter"), &[]);
+        let model = first_model(&catalog, "openrouter");
         let (responder, seen) = responder(always(SOUND));
         let service = Service::new(catalog, responder);
-        let settings = settings_for("openai-codex", &model, AuthMechanism::OauthLogin);
+        let settings = settings_for("openrouter", &model, AuthMechanism::OauthLogin);
         let outcome = consult(&service, &settings).expect("advice");
         assert_eq!(outcome.advice.status, Status::Proceed);
         assert_eq!(outcome.mechanism, AuthMechanism::OauthLogin);
-        assert_eq!(outcome.billing.kind, BillingKind::Subscription);
+        // The login GoshCoder makes mints a key: metered, and said to be.
+        assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
+        assert_eq!(
+            outcome.billing.label,
+            "stored login that issues an API key (metered API usage)"
+        );
         assert_eq!(outcome.attempts, 1);
         assert_eq!(outcome.usage.input, 1_200);
 
         let seen = seen.lock().expect("seen");
         assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].provider, "openai-codex");
+        assert_eq!(seen[0].provider, "openrouter");
         assert_eq!(seen[0].model, model);
         // The brief, followed by the instruction on how to answer it.
         assert!(
@@ -4595,21 +4610,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_subscription_is_never_replaced_by_an_api_key() {
-        // The user pinned the Grok subscription. The login is then gone,
-        // and an API key for the same provider is in the environment.
+    fn a_login_that_is_gone_is_never_replaced_by_an_api_key() {
+        // The user pinned the stored OpenRouter login. The login is then
+        // gone, and another key for the same provider is in the environment.
         let store = Arc::new(CredentialStore::in_memory());
-        let catalog = catalog(store, &[("XAI_API_KEY", "xai-metered-key-000000000")]);
-        let model = first_model(&catalog, "xai");
+        let catalog = catalog(store, &[("OPENROUTER_API_KEY", "or-metered-key-000000000")]);
+        let model = first_model(&catalog, "openrouter");
         let (responder, seen) = responder(always(SOUND));
         let service = Service::new(catalog.clone(), responder);
-        let settings = settings_for("xai", &model, AuthMechanism::OauthLogin);
+        let settings = settings_for("openrouter", &model, AuthMechanism::OauthLogin);
 
         let failure = consult(&service, &settings).expect_err("refused");
         assert_eq!(failure.kind, FailureKind::AuthMismatch);
         assert!(failure.message.contains("Nothing was sent"), "{failure}");
         assert!(failure.message.contains("billed"), "{failure}");
-        assert!(!failure.message.contains("xai-metered"), "{failure}");
+        assert!(!failure.message.contains("or-metered"), "{failure}");
         assert!(seen.lock().expect("seen").is_empty(), "no request was made");
 
         let status = target_status(&catalog, &settings.target());
@@ -4620,14 +4635,133 @@ mod tests {
 
         // Choosing the environment key explicitly is a different, allowed
         // configuration, and it is labelled as metered.
-        let explicit = settings_for("xai", &model, AuthMechanism::Environment);
+        let explicit = settings_for("openrouter", &model, AuthMechanism::Environment);
         let outcome = consult(&service, &explicit).expect("advice");
         assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
-        assert!(outcome.billing.label.contains("XAI_API_KEY"));
+        assert!(outcome.billing.label.contains("OPENROUTER_API_KEY"));
         assert_eq!(
             seen.lock().expect("seen")[0].required_auth,
             Some(AuthMechanism::Environment)
         );
+    }
+
+    /// Settings saved by an earlier version still load, and are refused in
+    /// plain words rather than parsed away or quietly moved to a key: an
+    /// advisor on a provider that is gone, and an advisor pinned to a
+    /// sign-in ("auth": "oauth-login") that its provider no longer has.
+    #[test]
+    fn settings_from_before_the_sign_ins_went_load_and_are_refused_plainly() {
+        // As advisor.json holds them: read back through the store.
+        let load = |provider: &str, model: &str| {
+            let agent_dir = temp_dir("old-settings");
+            fs::write(
+                agent_dir.join(CONFIG_FILE),
+                json!({
+                    "enabled": true,
+                    "provider": provider,
+                    "model": model,
+                    "auth": "oauth-login",
+                })
+                .to_string(),
+            )
+            .expect("advisor.json");
+            let store = Store::load(&agent_dir, None, false);
+            assert!(store.warnings.is_empty(), "{:?}", store.warnings);
+            let settings = store.settings();
+            let _ = fs::remove_dir_all(agent_dir);
+            assert_eq!(settings.provider, provider);
+            assert_eq!(settings.auth, Some(AuthMechanism::OauthLogin));
+            settings
+        };
+        let refused = |catalog: &Catalog, settings: &Settings| {
+            let (responder, seen) = responder(always(SOUND));
+            let failure =
+                consult(&Service::new(catalog.clone(), responder), settings).expect_err("refused");
+            assert!(seen.lock().expect("seen").is_empty(), "no request was made");
+            assert_eq!(
+                target_status(catalog, &settings.target())
+                    .problem
+                    .map(|problem| problem.kind),
+                Some(failure.kind)
+            );
+            failure
+        };
+
+        // A provider this version no longer has, its login still stored and
+        // an OpenAI key in the environment that must not be drawn on.
+        for (provider, model, agent) in [
+            ("openai-codex", "gpt-5.5", "codex-cli/default"),
+            ("github-copilot", "claude-sonnet-5", "copilot-cli/default"),
+            ("grok-cli", "grok-4.3", "grok-build/default"),
+            ("meta-muse", "muse-spark-1.3", "muse-code/default"),
+        ] {
+            let catalog = catalog(
+                store_with_login(provider),
+                &[("OPENAI_API_KEY", "sk-metered-key-0000000000")],
+            );
+            let failure = refused(&catalog, &load(provider, model));
+            assert_eq!(failure.kind, FailureKind::UnknownModel);
+            assert_eq!(
+                failure.message,
+                format!(
+                    "The advisor model {provider}/{model} is not in the catalog any more. {} Open /advisor and choose another.",
+                    crate::catalog::removed_provider(provider).expect("removed")
+                )
+            );
+            assert!(failure.message.contains(agent), "{failure}");
+        }
+
+        // A provider that stays and takes a key, pinned to the sign-in it
+        // had. With the login still in auth.json the reason is said in full;
+        // the key in the environment is not used.
+        for (provider, key, agent) in [
+            ("xai", "XAI_API_KEY", "grok-build/default"),
+            ("kimi-coding", "KIMI_API_KEY", "kimi-cli/default"),
+        ] {
+            let environment = [(key, "metered-key-0000000000")];
+            let stored = catalog(store_with_login(provider), &environment);
+            let settings = load(provider, &first_model(&stored, provider));
+            let retired = stored.retired_login(provider).expect("explained");
+            let failure = refused(&stored, &settings);
+            assert_eq!(failure.kind, FailureKind::NotAuthenticated);
+            assert_eq!(
+                failure.message,
+                format!(
+                    "The advisor's provider {provider} has no credentials GoshCoder can use. {retired} Or choose another advisor in /advisor."
+                )
+            );
+            assert!(
+                failure.message.contains(agent) && failure.message.contains("as of 2.0.0"),
+                "{failure}"
+            );
+            assert!(!failure.message.contains("metered-key"), "{failure}");
+
+            // After `goshcoder auth logout`, the key is what the provider
+            // resolves to, which is not what the advisor was set to use.
+            let logged_out = catalog(Arc::new(CredentialStore::in_memory()), &environment);
+            let failure = refused(&logged_out, &settings);
+            assert_eq!(failure.kind, FailureKind::AuthMismatch);
+            assert!(failure.message.contains("Nothing was sent"), "{failure}");
+            assert!(failure.message.contains("billed"), "{failure}");
+            assert!(!failure.message.contains("metered-key"), "{failure}");
+
+            // With nothing at all, it has no credentials, said as that.
+            let nothing = catalog(Arc::new(CredentialStore::in_memory()), &[]);
+            assert_eq!(
+                refused(&nothing, &settings).kind,
+                FailureKind::NotAuthenticated
+            );
+
+            // Chosen by name in /advisor, the key is used and labelled.
+            let (responder, _) = responder(always(SOUND));
+            let explicit = Settings {
+                auth: Some(AuthMechanism::Environment),
+                ..settings.clone()
+            };
+            let outcome = consult(&Service::new(logged_out, responder), &explicit).expect("advice");
+            assert_eq!(outcome.mechanism, AuthMechanism::Environment);
+            assert!(outcome.billing.label.contains(key), "{:?}", outcome.billing);
+        }
     }
 
     /// An advisor that is a coding agent GoshCoder drives is paid for by
@@ -4767,41 +4901,42 @@ mod tests {
         // An advisor.json written by hand: a provider and a model, no "auth".
         let unpinned = |model: &str| Settings {
             auth: None,
-            ..settings_for("xai", model, AuthMechanism::OauthLogin)
+            ..settings_for("openrouter", model, AuthMechanism::OauthLogin)
         };
-        const KEY: (&str, &str) = ("XAI_API_KEY", "xai-metered-key-000000000");
+        const KEY: (&str, &str) = ("OPENROUTER_API_KEY", "or-metered-key-000000000");
 
         // One way to reach the provider: there is nothing to choose, and the
         // request is still held to the mechanism that was resolved.
-        for (store, environment, mechanism, kind) in [
+        for (store, environment, mechanism, label) in [
             (
-                store_with_login("xai"),
+                store_with_login("openrouter"),
                 &[][..],
                 AuthMechanism::OauthLogin,
-                BillingKind::Subscription,
+                "stored login that issues an API key (metered API usage)",
             ),
             (
                 Arc::new(CredentialStore::in_memory()),
                 &[KEY][..],
                 AuthMechanism::Environment,
-                BillingKind::ApiUsage,
+                "API key from OPENROUTER_API_KEY (metered API usage)",
             ),
         ] {
             let catalog = catalog(store, environment);
-            let model = first_model(&catalog, "xai");
+            let model = first_model(&catalog, "openrouter");
             let (responder, seen) = responder(always(SOUND));
             let outcome =
                 consult(&Service::new(catalog, responder), &unpinned(&model)).expect("advice");
             assert_eq!(outcome.mechanism, mechanism);
-            assert_eq!(outcome.billing.kind, kind);
+            assert_eq!(outcome.billing.label, label);
             assert_eq!(seen.lock().expect("seen")[0].required_auth, Some(mechanism));
         }
 
-        // A subscription login and a metered key side by side. Taking
-        // whichever is active would let the login's disappearance turn into
-        // a charge on the key, so nothing is sent until one is chosen.
-        let catalog = catalog(store_with_login("xai"), &[KEY]);
-        let model = first_model(&catalog, "xai");
+        // A stored login and a key in the environment side by side: two
+        // accounts, possibly. Taking whichever is active would let the
+        // login's disappearance turn into a charge on the key, so nothing
+        // is sent until one is chosen.
+        let catalog = catalog(store_with_login("openrouter"), &[KEY]);
+        let model = first_model(&catalog, "openrouter");
         let (responder, seen) = responder(always(SOUND));
         let service = Service::new(catalog.clone(), responder);
         let failure = consult(&service, &unpinned(&model)).expect_err("refused");
@@ -4809,7 +4944,7 @@ mod tests {
         assert!(failure.message.contains("more than one way"), "{failure}");
         assert!(failure.message.contains("Nothing was sent"), "{failure}");
         assert!(failure.message.contains("\"auth\""), "{failure}");
-        assert!(!failure.message.contains("xai-metered"), "{failure}");
+        assert!(!failure.message.contains("or-metered"), "{failure}");
         assert!(seen.lock().expect("seen").is_empty(), "no request was made");
         // The panel and /advisor status say so before anything is asked.
         let status = target_status(&catalog, &unpinned(&model).target());
@@ -4819,21 +4954,35 @@ mod tests {
         );
 
         // Either choice, once it is written down, is honoured.
-        for (auth, kind) in [
-            (AuthMechanism::OauthLogin, BillingKind::Subscription),
-            (AuthMechanism::Environment, BillingKind::ApiUsage),
+        for (auth, named) in [
+            (AuthMechanism::OauthLogin, "stored login"),
+            (AuthMechanism::Environment, "OPENROUTER_API_KEY"),
         ] {
-            let outcome = consult(&service, &settings_for("xai", &model, auth)).expect("advice");
+            let outcome =
+                consult(&service, &settings_for("openrouter", &model, auth)).expect("advice");
             assert_eq!(outcome.mechanism, auth);
-            assert_eq!(outcome.billing.kind, kind);
+            assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
+            assert!(
+                outcome.billing.label.contains(named),
+                "{:?}",
+                outcome.billing
+            );
         }
     }
 
     #[test]
     fn every_pairing_of_subscription_and_key_billing_is_labelled() {
-        let store = store_with_login("openai-codex");
+        // Radius is a provider another tool (pi) signs in to: its login is
+        // that account's plan, and GoshCoder uses it as it finds it.
+        let store = store_with_login("radius");
         store
             .put("groq", Credential::api_key("gq-key-000000000000"))
+            .expect("store");
+        store
+            .put(
+                "openrouter",
+                Credential::oauth("minted-key-0000000000", "", i64::MAX),
+            )
             .expect("store");
         let catalog = catalog(
             Arc::clone(&store),
@@ -4853,10 +5002,24 @@ mod tests {
             )
         };
         assert_eq!(
-            kind("openai-codex"),
+            kind("radius"),
             (
                 Some(AuthMechanism::OauthLogin),
                 Some(BillingKind::Subscription),
+                None
+            )
+        );
+        assert_eq!(
+            billing("radius", AuthMechanism::OauthLogin, &[]).label,
+            "login stored in auth.json (the plan of the account it signed in to)"
+        );
+        // The login GoshCoder makes mints a metered key, and is not called
+        // a subscription.
+        assert_eq!(
+            kind("openrouter"),
+            (
+                Some(AuthMechanism::OauthLogin),
+                Some(BillingKind::ApiUsage),
                 None
             )
         );
@@ -4880,10 +5043,14 @@ mod tests {
             kind("mistral"),
             (None, None, Some(FailureKind::NotAuthenticated))
         );
-        // A login that mints a metered key is not called a subscription.
         assert_eq!(
-            billing("openrouter", AuthMechanism::OauthLogin, &[]).kind,
-            BillingKind::ApiUsage
+            billing("openrouter", AuthMechanism::OauthLogin, &[]).label,
+            "stored login that issues an API key (metered API usage)"
+        );
+        // A coding agent's own sign-in is where a plan is used now.
+        assert_eq!(
+            billing("codex-cli", AuthMechanism::AgentLogin, &[]).kind,
+            BillingKind::AgentSignIn
         );
         assert_eq!(
             billing("omni", AuthMechanism::Environment, &[]).kind,
@@ -4970,9 +5137,10 @@ mod tests {
             kind_of("401 Unauthorized: invalid api key"),
             FailureKind::AuthExpired
         );
+        // What the catalog says of a stored login that has run out.
         assert_eq!(
             kind_of(
-                "OAuth credential for \"openai\" is no longer authorized; run `goshcoder auth login openai`"
+                "the login stored for \"openrouter\" has expired or holds no token, and GoshCoder cannot renew it; run `goshcoder auth login openrouter`"
             ),
             FailureKind::AuthExpired
         );
@@ -5185,12 +5353,12 @@ mod tests {
 
     #[test]
     fn the_connection_test_reports_how_it_authenticated() {
-        let catalog = catalog(store_with_login("xai"), &[]);
-        let model = first_model(&catalog, "xai");
+        let catalog = catalog(store_with_login("openrouter"), &[]);
+        let model = first_model(&catalog, "openrouter");
         let (responder, seen) = responder(always("READY"));
         let service = Service::new(catalog, responder);
         let target = AdvisorRef {
-            provider: "xai".to_owned(),
+            provider: "openrouter".to_owned(),
             model,
             auth: Some(AuthMechanism::OauthLogin),
             thinking: llm::THINKING_HIGH.to_owned(),
@@ -5204,7 +5372,8 @@ mod tests {
             )
             .expect("report");
         assert_eq!(report.reply, "READY");
-        assert_eq!(report.billing.kind, BillingKind::Subscription);
+        assert_eq!(report.mechanism, AuthMechanism::OauthLogin);
+        assert_eq!(report.billing.kind, BillingKind::ApiUsage);
         let seen = seen.lock().expect("seen");
         assert_eq!(seen[0].required_auth, Some(AuthMechanism::OauthLogin));
         assert_ne!(seen[0].system_prompt, ADVISOR_SYSTEM_PROMPT);

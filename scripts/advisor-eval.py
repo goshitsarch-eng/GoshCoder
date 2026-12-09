@@ -22,8 +22,8 @@ Two ways to run it:
       scripts, so its correctness column shows the workflow working, not
       that advice helps.
 
-  scripts/advisor-eval.py --primary openai-codex/gpt-5 --advisor anthropic/claude-opus-4
-      Against real models, with the logins and keys GoshCoder already has.
+  scripts/advisor-eval.py --primary openai/gpt-6.2-sol --advisor anthropic/claude-opus-5-5
+      Against real models, with the keys GoshCoder already has.
       This spends real requests on both accounts. Nothing is assumed about
       the outcome: the table is whatever happened.
 

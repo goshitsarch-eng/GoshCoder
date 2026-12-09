@@ -1833,12 +1833,10 @@ const NON_RETRYABLE_PROVIDER_LIMIT_PATTERNS: &[&str] = &[
     "out of budget",
     "quota exceeded",
     "billing",
-    // Sign in with ChatGPT: subscription and workspace usage limits that
-    // reset after hours, not seconds.
+    // A ChatGPT subscription's and workspace's usage limits, as a gateway
+    // that fronts one relays them: they reset after hours, not seconds.
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_workplace_individual_usage_limit_exceeded",
-    // GoshCoder's own Codex usage-limit message (`codex_usage_limit_message`).
-    "chatgpt usage limit",
 ];
 
 const RETRYABLE_ASSISTANT_PATTERNS: &[&str] = &[

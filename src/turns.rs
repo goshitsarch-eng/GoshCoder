@@ -974,7 +974,7 @@ mod tests {
             "litellm.ContextWindowExceededError: Context Window exceeded for given call.",
             "provider request failed with status 413",
             "provider request failed with status 413: failed to parse request",
-            "github-copilot API error (413): {\"message\":\"failed to parse request\"}",
+            "opencode-go API error (413): {\"message\":\"failed to parse request\"}",
         ] {
             assert!(
                 is_context_overflow(&assistant("error", "", message), 0),

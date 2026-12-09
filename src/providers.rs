@@ -12,7 +12,6 @@
 //! - OpenAI Chat Completions (`openai-completions`)
 //! - OpenAI Responses (`openai-responses`)
 //! - Azure OpenAI Responses (`azure-openai-responses`)
-//! - OpenAI Codex Responses (`openai-codex-responses`)
 //! - Anthropic Messages (`anthropic-messages`)
 //! - Google Generative AI (`google-generative-ai`)
 //! - Google Vertex AI (`google-vertex`)
@@ -38,7 +37,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{
     blocking::{Client, Response},
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -47,27 +45,24 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::{
-    agent, aperture, bedrock, catalog, copilot, google_auth, llm, mistral, oauth,
-    omni_prompt_tools, omniroute, stream,
+    agent, aperture, bedrock, catalog, google_auth, llm, mistral, oauth, omni_prompt_tools,
+    omniroute, stream,
 };
 
 pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 pub const API_OPENAI_RESPONSES: &str = "openai-responses";
 pub const API_AZURE_OPENAI_RESPONSES: &str = "azure-openai-responses";
-pub const API_OPENAI_CODEX_RESPONSES: &str = "openai-codex-responses";
 pub const API_ANTHROPIC_MESSAGES: &str = "anthropic-messages";
 pub const API_GOOGLE_GENERATIVE_AI: &str = "google-generative-ai";
 pub const API_GOOGLE_VERTEX: &str = "google-vertex";
 pub const API_MISTRAL_CONVERSATIONS: &str = "mistral-conversations";
 
 const DEFAULT_AZURE_OPENAI_API_VERSION: &str = "v1";
-const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const DEFAULT_GOOGLE_GENERATIVE_AI_BASE_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_VERTEX_API_VERSION: &str = "v1";
 const DEFAULT_MISTRAL_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const VERTEX_AMBIENT_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
-const CODEX_JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const AZURE_MANAGED_HOST_SUFFIXES: &[&str] = &[
     ".openai.azure.com",
     ".cognitiveservices.azure.com",
@@ -103,7 +98,6 @@ pub enum ProviderProtocol {
     OpenAiCompletions,
     OpenAiResponses,
     AzureOpenAiResponses,
-    OpenAiCodexResponses,
     AnthropicMessages,
     GoogleGenerativeAi,
     GoogleVertex,
@@ -126,7 +120,6 @@ impl ProviderProtocol {
             API_OPENAI_COMPLETIONS => Ok(Self::OpenAiCompletions),
             API_OPENAI_RESPONSES => Ok(Self::OpenAiResponses),
             API_AZURE_OPENAI_RESPONSES => Ok(Self::AzureOpenAiResponses),
-            API_OPENAI_CODEX_RESPONSES => Ok(Self::OpenAiCodexResponses),
             API_ANTHROPIC_MESSAGES => Ok(Self::AnthropicMessages),
             API_GOOGLE_GENERATIVE_AI => Ok(Self::GoogleGenerativeAi),
             API_GOOGLE_VERTEX => Ok(Self::GoogleVertex),
@@ -141,7 +134,6 @@ impl ProviderProtocol {
             Self::OpenAiCompletions => "chat/completions",
             Self::OpenAiResponses => "responses",
             Self::AzureOpenAiResponses => "responses",
-            Self::OpenAiCodexResponses => "codex/responses",
             Self::AnthropicMessages => "v1/messages",
             Self::MistralConversations => "v1/chat/completions",
             Self::GoogleGenerativeAi => {
@@ -178,7 +170,6 @@ pub enum ProviderAdapterError {
         provider: String,
     },
     AzureBaseUrlRequired,
-    InvalidCodexToken,
     InvalidConfiguration(&'static str),
     Request(reqwest::Error),
     Provider(stream::ProviderError),
@@ -227,7 +218,6 @@ impl fmt::Display for ProviderAdapterError {
             Self::AzureBaseUrlRequired => formatter.write_str(
                 "Azure OpenAI base URL is required; set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or configure model.baseUrl",
             ),
-            Self::InvalidCodexToken => formatter.write_str("failed to extract accountId from token"),
             Self::InvalidConfiguration(message) => formatter.write_str(message),
             Self::Request(error) => write!(formatter, "provider request failed: {error}"),
             Self::Provider(error) => error.fmt(formatter),
@@ -262,7 +252,6 @@ impl Error for ProviderAdapterError {
             | Self::MissingApiKey { .. }
             | Self::AmbientCredentialsUnsupported { .. }
             | Self::AzureBaseUrlRequired
-            | Self::InvalidCodexToken
             | Self::InvalidConfiguration(_)
             | Self::Protocol(_)
             | Self::Agent(_)
@@ -770,12 +759,10 @@ impl ProviderResponderFactory {
         let protocol = ProviderProtocol::from_api(&model.api)?;
         let anthropic_shape = anthropic_request_shape(model, &options);
         let responses_grammar_tool_input_properties = match protocol {
-            ProviderProtocol::AzureOpenAiResponses | ProviderProtocol::OpenAiCodexResponses => {
-                grammar_tool_input_properties(
-                    &context.tools,
-                    compat_bool(model, "supportsOpenAIGrammarTools", false),
-                )?
-            }
+            ProviderProtocol::AzureOpenAiResponses => grammar_tool_input_properties(
+                &context.tools,
+                compat_bool(model, "supportsOpenAIGrammarTools", false),
+            )?,
             ProviderProtocol::OpenAiCompletions
             | ProviderProtocol::OpenAiResponses
             | ProviderProtocol::AnthropicMessages
@@ -796,12 +783,6 @@ impl ProviderResponderFactory {
                 context,
                 &options,
                 &credentials,
-                &responses_grammar_tool_input_properties,
-            ),
-            ProviderProtocol::OpenAiCodexResponses => build_openai_codex_responses_request(
-                model,
-                context,
-                &options,
                 &responses_grammar_tool_input_properties,
             ),
             ProviderProtocol::AnthropicMessages => {
@@ -835,19 +816,6 @@ impl ProviderResponderFactory {
         let anthropic_beta = (protocol == ProviderProtocol::AnthropicMessages)
             .then(|| anthropic_beta_features(model, context, &anthropic_shape).join(","))
             .filter(|features| !features.is_empty());
-        // pi's `buildCopilotDynamicHeaders`: Copilot wants to know who started
-        // each request and whether it carries images, on every API it serves.
-        let copilot_model;
-        let model = if model.provider == copilot::PROVIDER_ID {
-            let mut with_headers = model.clone();
-            with_headers
-                .headers
-                .extend(copilot::dynamic_headers(context));
-            copilot_model = with_headers;
-            &copilot_model
-        } else {
-            model
-        };
         let response = self.send_streaming_request(
             protocol,
             model,
@@ -868,27 +836,14 @@ impl ProviderResponderFactory {
             ProviderProtocol::OpenAiCompletions => {
                 consume_openai_completions(response, model, &options.cancellation, emitter)?
             }
-            ProviderProtocol::OpenAiResponses => consume_openai_responses(
-                response,
-                model,
-                &options.cancellation,
-                emitter,
-                &responses_grammar_tool_input_properties,
-            )?,
-            ProviderProtocol::AzureOpenAiResponses => consume_openai_responses(
-                response,
-                model,
-                &options.cancellation,
-                emitter,
-                &responses_grammar_tool_input_properties,
-            )?,
-            ProviderProtocol::OpenAiCodexResponses => consume_codex_responses(
-                response,
-                model,
-                &options.cancellation,
-                emitter,
-                &responses_grammar_tool_input_properties,
-            )?,
+            ProviderProtocol::OpenAiResponses | ProviderProtocol::AzureOpenAiResponses => {
+                consume_openai_responses(
+                    response,
+                    &options.cancellation,
+                    emitter,
+                    &responses_grammar_tool_input_properties,
+                )?
+            }
             ProviderProtocol::AnthropicMessages => {
                 consume_anthropic_messages(response, &options.cancellation, emitter)?
             }
@@ -962,11 +917,8 @@ impl ProviderResponderFactory {
             match sent {
                 Ok(response) if response.status().is_success() => return Ok(response),
                 Ok(response) => {
-                    let error = provider_error_from_response(
-                        response,
-                        self.config.max_error_body_bytes,
-                        protocol,
-                    );
+                    let error =
+                        provider_error_from_response(response, self.config.max_error_body_bytes);
                     if !stream::is_retryable_provider_error(&error)
                         || retry_index >= self.config.max_retries
                     {
@@ -1065,29 +1017,19 @@ impl ProviderResponderFactory {
             let reference = format!("{}/{}", model.provider, model.id);
             // A request that names its credential source is resolved against
             // exactly that source and refused otherwise: the advisor must
-            // never move from a subscription login to a metered key because
-            // one disappeared and the other was lying around.
+            // never move from the credential the user chose to another
+            // because one disappeared and the other was lying around.
             let resolved = match options.required_auth {
                 Some(required) => catalog.resolve_model_requiring(&reference, required),
                 None => catalog.resolve_model(&reference),
             }
             .map_err(|error| error.to_string())?;
             let credentials = ProviderCredentials::from_resolved_model(&resolved);
-            // A credential that names its own API base URL wins over the one
-            // the session's model copy was created with, so a refreshed
-            // token is always sent to the host it belongs to.
-            let model = match resolved.auth().base_url() {
-                Some(base_url) if base_url != model.base_url => Cow::Owned(llm::Model {
-                    base_url: base_url.to_owned(),
-                    ..model.clone()
-                }),
-                _ => Cow::Borrowed(model),
-            };
             // Native Aperture adaptation: a gateway-routed request carries the
             // provider-qualified model id and the provenance headers, and a
             // transient gateway restart is tagged so the retry classifier
             // recognizes it (cmd/goshcoder/aperture_session.go).
-            let routed = catalog.aperture_request_model(&model, &options.session_id);
+            let routed = catalog.aperture_request_model(model, &options.session_id);
             let gateway_routed = matches!(routed, Cow::Owned(_));
             let result = transport
                 .respond_with_credentials(&routed, context, options, credentials)
@@ -1448,9 +1390,6 @@ fn protocol_endpoint(
         ProviderProtocol::AzureOpenAiResponses => {
             return azure_openai_responses_endpoint(model, credentials);
         }
-        ProviderProtocol::OpenAiCodexResponses => {
-            return codex_responses_endpoint(&model.base_url);
-        }
         ProviderProtocol::GoogleGenerativeAi => {
             return google_generate_content_endpoint(model);
         }
@@ -1747,53 +1686,9 @@ fn azure_deployment_name(model: &llm::Model, credentials: &ProviderCredentials) 
         .unwrap_or_else(|| model.id.clone())
 }
 
-fn codex_responses_endpoint(base_url: &str) -> Result<Url> {
-    let normalized = base_url.trim().trim_end_matches('/');
-    let base_url = if normalized.is_empty() {
-        DEFAULT_CODEX_BASE_URL
-    } else {
-        normalized
-    };
-    let mut endpoint = Url::parse(base_url).map_err(|_| ProviderAdapterError::InvalidBaseUrl)?;
-    if endpoint.host_str().is_none() {
-        return Err(ProviderAdapterError::InvalidBaseUrl);
-    }
-    let path = endpoint.path().trim_end_matches('/');
-    let path = if path.ends_with("/codex/responses") {
-        path.to_owned()
-    } else if path.ends_with("/codex") {
-        format!("{path}/responses")
-    } else {
-        format!("{path}/codex/responses")
-    };
-    endpoint.set_path(&path);
-    Ok(endpoint)
-}
-
-fn extract_codex_account_id(token: &str) -> Result<String> {
-    let parts = token.split('.').collect::<Vec<_>>();
-    let [_, payload, _] = parts.as_slice() else {
-        return Err(ProviderAdapterError::InvalidCodexToken);
-    };
-    let payload = URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .map_err(|_| ProviderAdapterError::InvalidCodexToken)?;
-    let payload = serde_json::from_slice::<Value>(&payload)
-        .map_err(|_| ProviderAdapterError::InvalidCodexToken)?;
-    payload
-        .get(CODEX_JWT_AUTH_CLAIM)
-        .and_then(Value::as_object)
-        .and_then(|claim| claim.get("chatgpt_account_id"))
-        .and_then(Value::as_str)
-        .filter(|account_id| !account_id.is_empty())
-        .map(str::to_owned)
-        .ok_or(ProviderAdapterError::InvalidCodexToken)
-}
-
 fn provider_error_from_response(
     mut response: Response,
     maximum_body_bytes: usize,
-    protocol: ProviderProtocol,
 ) -> stream::ProviderError {
     let status = response.status().as_u16();
     let headers = response
@@ -1831,11 +1726,7 @@ fn provider_error_from_response(
     } else {
         format!(": {detail}")
     };
-    let message = match protocol {
-        ProviderProtocol::OpenAiCodexResponses => codex_usage_limit_message(status, text),
-        _ => None,
-    }
-    .unwrap_or_else(|| format!("provider request failed with status {status}{suffix}"));
+    let message = format!("provider request failed with status {status}{suffix}");
     stream::ProviderError {
         status,
         headers,
@@ -1866,59 +1757,6 @@ fn provider_error_detail(text: &str) -> Option<String> {
         .or_else(|| string(value.get("detail")))
         .or_else(|| string(error))
         .map(|detail| truncate_error_text(&detail, MAX_PROVIDER_ERROR_BODY_CHARS))
-}
-
-/// pi's `parseErrorResponse` for Codex: a usage limit gets a sentence the
-/// user can act on, and since it carries no status code the turn policy does
-/// not retry a limit that will not lift for minutes or hours.
-fn codex_usage_limit_message(status: u16, text: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(text).ok()?;
-    let error = value.get("error")?;
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("type").and_then(Value::as_str))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let limited = [
-        "usage_limit_reached",
-        "usage_not_included",
-        "rate_limit_exceeded",
-    ]
-    .iter()
-    .any(|pattern| code.contains(pattern));
-    if !limited && status != 429 {
-        return None;
-    }
-    let plan = error
-        .get("plan_type")
-        .and_then(Value::as_str)
-        .map(|plan| format!(" ({} plan)", plan.to_lowercase()))
-        .unwrap_or_default();
-    let when = error
-        .get("resets_at")
-        .and_then(Value::as_f64)
-        .map(|resets_at| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
-            let minutes = ((resets_at - now) / 60.0).round().max(0.0);
-            // pi always says minutes; a weekly limit reads better in days.
-            if minutes >= 2.0 * 24.0 * 60.0 {
-                format!(
-                    " Try again in ~{:.0} days.",
-                    (minutes / (24.0 * 60.0)).round()
-                )
-            } else if minutes >= 90.0 {
-                format!(" Try again in ~{:.0} h.", (minutes / 60.0).round())
-            } else {
-                format!(" Try again in ~{minutes:.0} min.")
-            }
-        })
-        .unwrap_or_default();
-    Some(format!(
-        "You have hit your ChatGPT usage limit{plan}.{when}"
-    ))
 }
 
 /// pi's `truncateErrorText`: keeps the first `max_chars` characters and says
@@ -1952,7 +1790,6 @@ fn build_request_headers(
         ProviderProtocol::OpenAiCompletions
         | ProviderProtocol::OpenAiResponses
         | ProviderProtocol::AzureOpenAiResponses
-        | ProviderProtocol::OpenAiCodexResponses
         | ProviderProtocol::GoogleGenerativeAi
         | ProviderProtocol::GoogleVertex
         | ProviderProtocol::MistralConversations => {
@@ -1994,18 +1831,14 @@ fn build_request_headers(
     let api_key = credentials.api_key_value().unwrap_or_default();
     let ambient = api_key == catalog::AUTHENTICATED_SENTINEL;
     match protocol {
-        ProviderProtocol::AzureOpenAiResponses
-        | ProviderProtocol::OpenAiCodexResponses
-        | ProviderProtocol::GoogleGenerativeAi
+        ProviderProtocol::AzureOpenAiResponses | ProviderProtocol::GoogleGenerativeAi
             if ambient =>
         {
             return Err(ProviderAdapterError::AmbientCredentialsUnsupported {
                 provider: model.provider.clone(),
             });
         }
-        ProviderProtocol::AzureOpenAiResponses
-        | ProviderProtocol::OpenAiCodexResponses
-        | ProviderProtocol::GoogleGenerativeAi
+        ProviderProtocol::AzureOpenAiResponses | ProviderProtocol::GoogleGenerativeAi
             if api_key.is_empty() =>
         {
             return Err(ProviderAdapterError::MissingApiKey {
@@ -2020,10 +1853,6 @@ fn build_request_headers(
             provider: model.provider.clone(),
         });
     }
-    let codex_account_id = match protocol {
-        ProviderProtocol::OpenAiCodexResponses => Some(extract_codex_account_id(api_key)?),
-        _ => None,
-    };
     if protocol == ProviderProtocol::AzureOpenAiResponses {
         // The Azure default must be installed before configured model/auth
         // headers so a proxy can intentionally replace or suppress it.
@@ -2082,21 +1911,11 @@ fn build_request_headers(
                 );
             }
             ProviderProtocol::AnthropicMessages => {
-                if model.provider == copilot::PROVIDER_ID {
-                    // Copilot's Claude endpoint takes its token as a bearer
-                    // credential (pi's `createClient`).
-                    set_header_override(
-                        &mut overrides,
-                        "authorization".to_owned(),
-                        Some(format!("Bearer {api_key}")),
-                    );
-                } else {
-                    set_header_override(
-                        &mut overrides,
-                        "x-api-key".to_owned(),
-                        Some(api_key.to_owned()),
-                    );
-                }
+                set_header_override(
+                    &mut overrides,
+                    "x-api-key".to_owned(),
+                    Some(api_key.to_owned()),
+                );
             }
             ProviderProtocol::GoogleGenerativeAi => {
                 set_header_override(
@@ -2105,7 +1924,7 @@ fn build_request_headers(
                     Some(api_key.to_owned()),
                 );
             }
-            ProviderProtocol::AzureOpenAiResponses | ProviderProtocol::OpenAiCodexResponses => {}
+            ProviderProtocol::AzureOpenAiResponses => {}
             ProviderProtocol::GoogleVertex => unreachable!("Vertex is handled above"),
             ProviderProtocol::BedrockConverseStream => {
                 unreachable!("Bedrock uses its own signed request builder")
@@ -2147,72 +1966,6 @@ fn build_request_headers(
         }
     }
 
-    match protocol {
-        ProviderProtocol::OpenAiCodexResponses => {
-            let account_id = codex_account_id.expect("Codex account ID was validated");
-            set_header_override(
-                &mut overrides,
-                "authorization".to_owned(),
-                Some(format!("Bearer {api_key}")),
-            );
-            set_header_override(
-                &mut overrides,
-                "chatgpt-account-id".to_owned(),
-                Some(account_id),
-            );
-            set_header_override(
-                &mut overrides,
-                "originator".to_owned(),
-                Some("goshcoder".to_owned()),
-            );
-            set_header_override(
-                &mut overrides,
-                "user-agent".to_owned(),
-                Some(format!(
-                    "goshcoder ({}; {})",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )),
-            );
-            set_header_override(
-                &mut overrides,
-                "openai-beta".to_owned(),
-                Some("responses=experimental".to_owned()),
-            );
-            set_header_override(
-                &mut overrides,
-                "accept".to_owned(),
-                Some("text/event-stream".to_owned()),
-            );
-            set_header_override(
-                &mut overrides,
-                "content-type".to_owned(),
-                Some("application/json".to_owned()),
-            );
-            // pi's `cacheSessionId`: no session headers when caching is off.
-            if let Some(session_id) = cache_session_id.map(clamp_prompt_cache_key) {
-                set_header_override(
-                    &mut overrides,
-                    "session-id".to_owned(),
-                    Some(session_id.clone()),
-                );
-                set_header_override(
-                    &mut overrides,
-                    "x-client-request-id".to_owned(),
-                    Some(session_id),
-                );
-            }
-        }
-        ProviderProtocol::OpenAiCompletions
-        | ProviderProtocol::OpenAiResponses
-        | ProviderProtocol::AzureOpenAiResponses
-        | ProviderProtocol::AnthropicMessages
-        | ProviderProtocol::GoogleGenerativeAi
-        | ProviderProtocol::GoogleVertex
-        | ProviderProtocol::MistralConversations
-        | ProviderProtocol::BedrockConverseStream => {}
-    }
-
     let has_authorization = has_nonempty_header(&overrides, "authorization")
         || has_nonempty_header(&overrides, "cf-aig-authorization");
     let has_api_key_header = has_nonempty_header(&overrides, "x-api-key");
@@ -2226,7 +1979,6 @@ fn build_request_headers(
         // client behavior.
         ProviderProtocol::MistralConversations => true,
         ProviderProtocol::AzureOpenAiResponses
-        | ProviderProtocol::OpenAiCodexResponses
         | ProviderProtocol::GoogleGenerativeAi
         | ProviderProtocol::GoogleVertex => true,
         ProviderProtocol::AnthropicMessages => has_authorization || has_api_key_header,
@@ -4367,9 +4119,7 @@ fn build_openai_responses_request(
                 "reasoning.encrypted_content".to_owned(),
             )]),
         );
-    } else if model.provider != "github-copilot"
-        && let Some(effort) = responses_off_effort(model, &options.thinking_level)
-    {
+    } else if let Some(effort) = responses_off_effort(model, &options.thinking_level) {
         body.insert("reasoning".to_owned(), json!({"effort": effort}));
     }
     if model.reasoning && model.provider == "xai" {
@@ -4420,11 +4170,8 @@ fn build_azure_openai_responses_request(
 ) -> Result<Value> {
     let tool_options = ResponsesToolOptions {
         supports_strict_mode: compat_bool(model, "supportsStrictMode", true),
-        strict_null: false,
         supports_openai_grammar_tools: compat_bool(model, "supportsOpenAIGrammarTools", false),
-        defer_loading: false,
     };
-    let deferred_tools = BTreeMap::new();
     let mut body = Map::new();
     body.insert(
         "model".to_owned(),
@@ -4436,13 +4183,9 @@ fn build_azure_openai_responses_request(
             model,
             context,
             ResponsesInputOptions {
-                include_system_prompt: true,
                 supports_developer_role: compat_bool(model, "supportsDeveloperRole", true),
                 allowed_tool_call_providers: AZURE_TOOL_CALL_PROVIDERS,
                 grammar_tool_input_properties,
-                deferred_tools: &deferred_tools,
-                deferred_tools_mode: None,
-                tool_options,
             },
         )?),
     );
@@ -4548,116 +4291,17 @@ fn azure_reasoning_effort(model: &llm::Model, requested: &str) -> Option<String>
     }
 }
 
-fn build_openai_codex_responses_request(
-    model: &llm::Model,
-    context: &llm::Context,
-    options: &agent::RequestOptions,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<Value> {
-    let tool_options = ResponsesToolOptions {
-        supports_strict_mode: compat_bool(model, "supportsStrictMode", true),
-        strict_null: true,
-        supports_openai_grammar_tools: compat_bool(model, "supportsOpenAIGrammarTools", false),
-        defer_loading: false,
-    };
-    let deferred_tools_mode = if compat_bool(model, "supportsAdditionalTools", false) {
-        Some(ResponsesDeferredToolsMode::AdditionalTools)
-    } else if compat_bool(model, "supportsToolSearch", false) {
-        Some(ResponsesDeferredToolsMode::ToolSearch)
-    } else {
-        None
-    };
-    let (immediate_tools, deferred_tools) =
-        split_responses_deferred_tools(context, deferred_tools_mode.is_some());
-    let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(model.id.clone()));
-    // The system prompt is the leading developer item, never top-level
-    // `instructions`: GPT-6.2 places instructions after the input, so every
-    // turn missed the prompt cache for it (pi #12273).
-    body.insert(
-        "input".to_owned(),
-        Value::Array(responses_input(
-            model,
-            context,
-            ResponsesInputOptions {
-                include_system_prompt: true,
-                supports_developer_role: compat_bool(model, "supportsDeveloperRole", true),
-                allowed_tool_call_providers: CODEX_TOOL_CALL_PROVIDERS,
-                grammar_tool_input_properties,
-                deferred_tools: &deferred_tools,
-                deferred_tools_mode,
-                tool_options,
-            },
-        )?),
-    );
-    body.insert("stream".to_owned(), Value::Bool(true));
-    body.insert("store".to_owned(), Value::Bool(false));
-    body.insert("text".to_owned(), json!({"verbosity": "low"}));
-    body.insert(
-        "include".to_owned(),
-        Value::Array(vec![Value::String(
-            "reasoning.encrypted_content".to_owned(),
-        )]),
-    );
-    body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
-    body.insert("parallel_tool_calls".to_owned(), Value::Bool(true));
-    if let Some(session_id) = cache_session_id(options) {
-        body.insert(
-            "prompt_cache_key".to_owned(),
-            Value::String(clamp_prompt_cache_key(session_id)),
-        );
-    }
-    // pi sends `maxTokens` as `max_output_tokens`, at least 16, unless the
-    // model opts out (openai-codex-responses.ts `buildRequestBody`).
-    if compat_bool(model, "supportsMaxOutputTokens", true)
-        && let Some(max_tokens) = requested_max_tokens(model, context)
-    {
-        body.insert(
-            "max_output_tokens".to_owned(),
-            Value::Number(max_tokens.max(16).into()),
-        );
-    }
-    if !immediate_tools.is_empty() {
-        body.insert(
-            "tools".to_owned(),
-            Value::Array(responses_function_tools(&immediate_tools, tool_options)?),
-        );
-    }
-    if let Some(effort) = mapped_thinking_level(model, &options.thinking_level) {
-        body.insert(
-            "reasoning".to_owned(),
-            json!({"effort": effort, "summary": "auto"}),
-        );
-    } else if let Some(effort) = responses_off_effort(model, &options.thinking_level) {
-        body.insert("reasoning".to_owned(), json!({"effort": effort}));
-    }
-    merge_sampling_params(&mut body, model);
-    Ok(Value::Object(body))
-}
-
 #[derive(Clone, Copy)]
 struct ResponsesToolOptions {
     supports_strict_mode: bool,
-    strict_null: bool,
     supports_openai_grammar_tools: bool,
-    defer_loading: bool,
-}
-
-#[derive(Clone, Copy)]
-enum ResponsesDeferredToolsMode {
-    AdditionalTools,
-    ToolSearch,
 }
 
 struct ResponsesInputOptions<'a> {
-    include_system_prompt: bool,
     supports_developer_role: bool,
     /// Providers whose Responses endpoint validates `fc_` item ids.
     allowed_tool_call_providers: &'static [&'static str],
     grammar_tool_input_properties: &'a BTreeMap<String, String>,
-    deferred_tools: &'a BTreeMap<String, llm::Tool>,
-    deferred_tools_mode: Option<ResponsesDeferredToolsMode>,
-    tool_options: ResponsesToolOptions,
 }
 
 fn responses_function_tools(
@@ -4670,7 +4314,7 @@ fn responses_function_tools(
             if let Some(grammar) =
                 grammar_constrained_sampling(tool, options.supports_openai_grammar_tools)?
             {
-                let mut value = json!({
+                return Ok(json!({
                     "type": "custom",
                     "name": tool.name,
                     "description": tool.description,
@@ -4679,14 +4323,7 @@ fn responses_function_tools(
                         "syntax": grammar.syntax,
                         "definition": grammar.definition,
                     },
-                });
-                if options.defer_loading {
-                    value
-                        .as_object_mut()
-                        .expect("Responses custom tool is an object")
-                        .insert("defer_loading".to_owned(), Value::Bool(true));
-                }
-                return Ok(value);
+                }));
             }
             let requested_strict =
                 requested_json_schema_strict(tool, options.supports_strict_mode)?;
@@ -4696,25 +4333,13 @@ fn responses_function_tools(
                 "description": tool.description,
                 "parameters": schema_or_empty(&tool.parameters),
             });
-            if options.defer_loading {
-                value
-                    .as_object_mut()
-                    .expect("Responses function tool is an object")
-                    .insert("defer_loading".to_owned(), Value::Bool(true));
-            }
             if options.supports_strict_mode {
                 value
                     .as_object_mut()
                     .expect("Responses function tool is an object")
                     .insert(
                         "strict".to_owned(),
-                        requested_strict.map(Value::Bool).unwrap_or_else(|| {
-                            if options.strict_null {
-                                Value::Null
-                            } else {
-                                Value::Bool(false)
-                            }
-                        }),
+                        Value::Bool(requested_strict.unwrap_or(false)),
                     );
             }
             Ok(value)
@@ -4847,65 +4472,6 @@ fn grammar_tool_input_properties(
     Ok(properties)
 }
 
-fn split_responses_deferred_tools(
-    context: &llm::Context,
-    enabled: bool,
-) -> (Vec<llm::Tool>, BTreeMap<String, llm::Tool>) {
-    let mut order = Vec::new();
-    let mut tools = BTreeMap::new();
-    for tool in &context.tools {
-        if !tools.contains_key(&tool.name) {
-            order.push(tool.name.clone());
-        }
-        tools.insert(tool.name.clone(), tool.clone());
-    }
-    if !enabled {
-        return (
-            order
-                .into_iter()
-                .filter_map(|name| tools.get(&name).cloned())
-                .collect(),
-            BTreeMap::new(),
-        );
-    }
-
-    let mut deferred_names = BTreeSet::new();
-    let mut used_names = BTreeSet::new();
-    for message in &context.messages {
-        match message {
-            llm::Message::Assistant(assistant) => {
-                for block in &assistant.content {
-                    if let llm::ContentBlock::ToolCall(call) = block {
-                        used_names.insert(call.name.clone());
-                    }
-                }
-            }
-            llm::Message::ToolResult(result) => {
-                for name in &result.added_tool_names {
-                    if !used_names.contains(name) {
-                        deferred_names.insert(name.clone());
-                    }
-                }
-            }
-            llm::Message::User(_) => {}
-        }
-    }
-
-    let mut immediate = Vec::new();
-    let mut deferred = BTreeMap::new();
-    for name in order {
-        let Some(tool) = tools.get(&name) else {
-            continue;
-        };
-        if deferred_names.contains(&name) {
-            deferred.insert(name, tool.clone());
-        } else {
-            immediate.push(tool.clone());
-        }
-    }
-    (immediate, deferred)
-}
-
 fn responses_short_hash(value: &str) -> String {
     let mut first = 0xdead_beefu32;
     let mut second = 0x41c6_ce57u32;
@@ -4935,36 +4501,20 @@ fn responses_base36(mut value: u32) -> String {
     String::from_utf8(characters[index..].to_vec()).expect("base36 output is ASCII")
 }
 
-const OPENAI_TOOL_CALL_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
-const AZURE_TOOL_CALL_PROVIDERS: &[&str] = &[
-    "openai",
-    "openai-codex",
-    "opencode",
-    "azure-openai-responses",
-];
-const CODEX_TOOL_CALL_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
+const OPENAI_TOOL_CALL_PROVIDERS: &[&str] = &["openai", "opencode"];
+const AZURE_TOOL_CALL_PROVIDERS: &[&str] = &["openai", "opencode", "azure-openai-responses"];
 
 fn openai_responses_input(model: &llm::Model, context: &llm::Context) -> Result<Vec<Value>> {
     let grammar_tool_input_properties = BTreeMap::new();
-    let deferred_tools = BTreeMap::new();
     responses_input(
         model,
         context,
         ResponsesInputOptions {
-            include_system_prompt: true,
             // pi's `openai-responses.ts` reads this from compat (default
             // true); some providers reject the developer role.
             supports_developer_role: compat_bool(model, "supportsDeveloperRole", true),
             allowed_tool_call_providers: OPENAI_TOOL_CALL_PROVIDERS,
             grammar_tool_input_properties: &grammar_tool_input_properties,
-            deferred_tools: &deferred_tools,
-            deferred_tools_mode: None,
-            tool_options: ResponsesToolOptions {
-                supports_strict_mode: false,
-                strict_null: false,
-                supports_openai_grammar_tools: false,
-                defer_loading: false,
-            },
         },
     )
 }
@@ -4975,20 +4525,16 @@ fn responses_input(
     options: ResponsesInputOptions<'_>,
 ) -> Result<Vec<Value>> {
     let ResponsesInputOptions {
-        include_system_prompt,
         supports_developer_role,
         allowed_tool_call_providers,
         grammar_tool_input_properties,
-        deferred_tools,
-        deferred_tools_mode,
-        tool_options,
     } = options;
     let mut normalize = |id: &str, source: &llm::AssistantMessage| {
         normalize_responses_tool_call_id(id, model, source, allowed_tool_call_providers)
     };
     let transformed = transform_messages(&context.messages, model, Some(&mut normalize));
     let mut input = Vec::new();
-    if include_system_prompt && !context.system_prompt.is_empty() {
+    if !context.system_prompt.is_empty() {
         input.push(json!({
             "role": if model.reasoning && supports_developer_role {
                 "developer"
@@ -4999,7 +4545,6 @@ fn responses_input(
         }));
     }
 
-    let mut loaded_tools = BTreeSet::new();
     for (message_index, message) in transformed.iter().enumerate() {
         match message {
             llm::Message::User(user) => {
@@ -5100,9 +4645,7 @@ fn responses_input(
                                     .expect("Responses tool call is an object")
                                     .remove("id");
                             }
-                            if (same_model || deferred_tools.contains_key(&call.name))
-                                && !call.namespace.is_empty()
-                            {
+                            if same_model && !call.namespace.is_empty() {
                                 item.as_object_mut()
                                     .expect("Responses tool call is an object")
                                     .insert(
@@ -5127,63 +4670,6 @@ fn responses_input(
                     "call_id": call_id,
                     "output": responses_tool_result_output(model, &result.content),
                 }));
-                let Some(deferred_tools_mode) = deferred_tools_mode else {
-                    continue;
-                };
-                let mut announced_tools = Vec::new();
-                for name in &result.added_tool_names {
-                    if let Some(tool) = deferred_tools.get(name)
-                        && loaded_tools.insert(name.clone())
-                    {
-                        announced_tools.push(tool.clone());
-                    }
-                }
-                if announced_tools.is_empty() {
-                    continue;
-                }
-                match deferred_tools_mode {
-                    ResponsesDeferredToolsMode::AdditionalTools => {
-                        input.push(json!({
-                            "type": "additional_tools",
-                            "role": "developer",
-                            "tools": responses_function_tools(&announced_tools, tool_options)?,
-                        }));
-                    }
-                    ResponsesDeferredToolsMode::ToolSearch => {
-                        let names = announced_tools
-                            .iter()
-                            .map(|tool| tool.name.as_str())
-                            .collect::<Vec<_>>();
-                        let call_id = format!(
-                            "pi_tool_load_{}",
-                            responses_short_hash(&format!(
-                                "{}:{}",
-                                result.tool_call_id,
-                                names.join(",")
-                            ))
-                        );
-                        input.push(json!({
-                            "type": "tool_search_call",
-                            "call_id": call_id,
-                            "execution": "client",
-                            "status": "completed",
-                            "arguments": {"query": names.join(" "), "limit": names.len()},
-                        }));
-                        input.push(json!({
-                            "type": "tool_search_output",
-                            "call_id": call_id,
-                            "execution": "client",
-                            "status": "completed",
-                            "tools": responses_function_tools(
-                                &announced_tools,
-                                ResponsesToolOptions {
-                                    defer_loading: true,
-                                    ..tool_options
-                                },
-                            )?,
-                        }));
-                    }
-                }
             }
         }
     }
@@ -5955,7 +5441,6 @@ pub(crate) struct MessageEmitter {
     /// `Arc::make_mut`, so the message is copied only while a consumer still
     /// holds the previous snapshot rather than on every delta.
     message: Arc<llm::AssistantMessage>,
-    usage_cost_multiplier: f64,
 }
 
 impl MessageEmitter {
@@ -5969,7 +5454,6 @@ impl MessageEmitter {
             model: model.clone(),
             cancellation,
             message: Arc::new(initial_assistant_message(model)),
-            usage_cost_multiplier: 1.0,
         }
     }
 
@@ -6253,27 +5737,9 @@ impl MessageEmitter {
         })
     }
 
-    fn set_usage_cost_multiplier(&mut self, multiplier: f64) {
-        self.usage_cost_multiplier = multiplier;
-    }
-
     fn calculate_usage_cost(&mut self) {
-        let Self {
-            model,
-            message,
-            usage_cost_multiplier,
-            ..
-        } = self;
-        let usage = &mut Arc::make_mut(message).usage;
-        stream::calculate_usage_cost(model, usage);
-        if *usage_cost_multiplier != 1.0 {
-            let cost = &mut usage.cost;
-            cost.input *= *usage_cost_multiplier;
-            cost.output *= *usage_cost_multiplier;
-            cost.cache_read *= *usage_cost_multiplier;
-            cost.cache_write *= *usage_cost_multiplier;
-            cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write;
-        }
+        let Self { model, message, .. } = self;
+        stream::calculate_usage_cost(model, &mut Arc::make_mut(message).usage);
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -7506,7 +6972,6 @@ fn finalize_responses_response(
     response: &Value,
     reasoning_blocks: &BTreeMap<String, usize>,
     emitter: &mut MessageEmitter,
-    codex_requested_service_tier: Option<&str>,
 ) -> Result<()> {
     if let Some(id) = value_string(response, "id").filter(|id| !id.is_empty()) {
         emitter.message_mut().response_id = id.to_owned();
@@ -7516,16 +6981,6 @@ fn finalize_responses_response(
     }
     if let Some(end_turn) = response.get("end_turn").and_then(Value::as_bool) {
         emitter.message_mut().end_turn = Some(end_turn);
-    }
-    if let Some(requested_service_tier) = codex_requested_service_tier {
-        let service_tier = resolve_codex_service_tier(
-            value_string(response, "service_tier").unwrap_or_default(),
-            requested_service_tier,
-        );
-        emitter.set_usage_cost_multiplier(responses_service_tier_cost_multiplier(
-            &emitter.model,
-            &service_tier,
-        ));
     }
     backfill_responses_reasoning_signatures(response, reasoning_blocks, emitter)?;
     let status = value_string(response, "status").unwrap_or_default();
@@ -7585,46 +7040,9 @@ fn finalize_responses_response(
 
 fn consume_openai_responses(
     body: impl Read,
-    _model: &llm::Model,
     cancellation: &agent::CancellationToken,
     emitter: &mut MessageEmitter,
     grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<()> {
-    consume_responses(
-        body,
-        cancellation,
-        emitter,
-        false,
-        grammar_tool_input_properties,
-        None,
-    )
-}
-
-fn consume_codex_responses(
-    body: impl Read,
-    model: &llm::Model,
-    cancellation: &agent::CancellationToken,
-    emitter: &mut MessageEmitter,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<()> {
-    let requested_service_tier = requested_responses_service_tier(model);
-    consume_responses(
-        body,
-        cancellation,
-        emitter,
-        true,
-        grammar_tool_input_properties,
-        Some(requested_service_tier),
-    )
-}
-
-fn consume_responses(
-    body: impl Read,
-    cancellation: &agent::CancellationToken,
-    emitter: &mut MessageEmitter,
-    codex: bool,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-    codex_requested_service_tier: Option<&str>,
 ) -> Result<()> {
     let mut reader = stream::SseReader::new(body);
     let mut slots = BTreeMap::<usize, ResponsesSlot>::new();
@@ -7641,28 +7059,11 @@ fn consume_responses(
         if data.is_empty() || data == "[DONE]" {
             continue;
         }
-        let mut payload: Value = serde_json::from_str(data)?;
-        let mut event_type = value_string(&payload, "type")
+        let payload: Value = serde_json::from_str(data)?;
+        let event_type = value_string(&payload, "type")
             .filter(|value| !value.is_empty())
             .unwrap_or(&sse.event)
             .to_owned();
-        if codex
-            && matches!(
-                event_type.as_str(),
-                "response.done" | "response.completed" | "response.incomplete"
-            )
-        {
-            event_type = "response.completed".to_owned();
-            if let Some(response) = payload.get_mut("response")
-                && let Some(response) = response.as_object_mut()
-                && let Some(status) = response.get("status").and_then(Value::as_str)
-            {
-                response.insert(
-                    "status".to_owned(),
-                    Value::String(normalize_codex_response_status(status).to_owned()),
-                );
-            }
-        }
         let output_index = value_u64(&payload, "output_index")
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(0);
@@ -7839,45 +7240,19 @@ fn consume_responses(
                         "terminal Responses event omitted response".to_owned(),
                     ));
                 };
-                finalize_responses_response(
-                    response,
-                    &reasoning_blocks,
-                    emitter,
-                    codex_requested_service_tier,
-                )?;
+                finalize_responses_response(response, &reasoning_blocks, emitter)?;
             }
             "error" => {
-                let nested_error = codex.then(|| value_object(&payload, "error")).flatten();
-                let code = value_string(&payload, "code")
-                    .or_else(|| {
-                        nested_error
-                            .and_then(|error| error.get("code"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("unknown");
-                let message = value_string(&payload, "message")
-                    .or_else(|| {
-                        nested_error
-                            .and_then(|error| error.get("message"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or("no message");
+                let code = value_string(&payload, "code").unwrap_or("unknown");
+                let message = value_string(&payload, "message").unwrap_or("no message");
                 return Err(ProviderAdapterError::Protocol(format!("{code}: {message}")));
             }
             _ => {}
         }
-        if codex && saw_terminal_response {
-            break;
-        }
     }
     if !saw_terminal_response {
         return Err(ProviderAdapterError::Protocol(
-            if codex {
-                "Codex Responses stream ended before a terminal response event"
-            } else {
-                "OpenAI Responses stream ended before a terminal response event"
-            }
-            .to_owned(),
+            "OpenAI Responses stream ended before a terminal response event".to_owned(),
         ));
     }
     // pi refuses to hand over tool calls whose `output_item.done` never
@@ -7913,43 +7288,6 @@ fn consume_responses(
         ));
     }
     Ok(())
-}
-
-fn normalize_codex_response_status(status: &str) -> &str {
-    match status {
-        "completed" | "incomplete" | "failed" | "cancelled" | "queued" | "in_progress" => status,
-        _ => "",
-    }
-}
-
-fn requested_responses_service_tier(model: &llm::Model) -> &str {
-    model
-        .sampling_params
-        .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|parameters| parameters.get("service_tier"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-}
-
-fn resolve_codex_service_tier(response_tier: &str, request_tier: &str) -> String {
-    if response_tier == "default" && matches!(request_tier, "flex" | "priority") {
-        return request_tier.to_owned();
-    }
-    if response_tier.is_empty() {
-        request_tier.to_owned()
-    } else {
-        response_tier.to_owned()
-    }
-}
-
-fn responses_service_tier_cost_multiplier(model: &llm::Model, service_tier: &str) -> f64 {
-    match service_tier {
-        "flex" => 0.5,
-        "priority" if model.id == "gpt-5.5" => 2.5,
-        "priority" => 2.0,
-        _ => 1.0,
-    }
 }
 
 enum AnthropicSlot {
@@ -8388,7 +7726,6 @@ mod tests {
             provider: match api {
                 API_ANTHROPIC_MESSAGES => "anthropic".to_owned(),
                 API_AZURE_OPENAI_RESPONSES => "azure-openai-responses".to_owned(),
-                API_OPENAI_CODEX_RESPONSES => "openai-codex".to_owned(),
                 API_GOOGLE_GENERATIVE_AI => "google".to_owned(),
                 API_GOOGLE_VERTEX => "google-vertex".to_owned(),
                 API_MISTRAL_CONVERSATIONS => "mistral".to_owned(),
@@ -8400,14 +7737,6 @@ mod tests {
             max_tokens: 4_096,
             ..llm::Model::default()
         }
-    }
-
-    fn codex_test_jwt(account_id: &str) -> String {
-        let payload = serde_json::to_vec(&json!({
-            CODEX_JWT_AUTH_CLAIM: {"chatgpt_account_id": account_id},
-        }))
-        .expect("serialize Codex JWT payload");
-        format!("header.{}.signature", URL_SAFE_NO_PAD.encode(payload))
     }
 
     fn options(cancellation: agent::CancellationToken) -> agent::RequestOptions {
@@ -9286,7 +8615,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_variants_include_google_vertex_azure_and_codex_responses() {
+    fn protocol_variants_include_google_vertex_and_azure_responses() {
         assert_eq!(
             ProviderProtocol::from_api(API_GOOGLE_GENERATIVE_AI).expect("Google protocol"),
             ProviderProtocol::GoogleGenerativeAi
@@ -9299,10 +8628,10 @@ mod tests {
             ProviderProtocol::from_api(API_AZURE_OPENAI_RESPONSES).expect("Azure protocol"),
             ProviderProtocol::AzureOpenAiResponses
         );
-        assert_eq!(
-            ProviderProtocol::from_api(API_OPENAI_CODEX_RESPONSES).expect("Codex protocol"),
-            ProviderProtocol::OpenAiCodexResponses
-        );
+        // The protocol of the ChatGPT sign-in GoshCoder no longer performs
+        // is not one it speaks, through a gateway or otherwise.
+        assert!(ProviderProtocol::from_api("openai-codex-responses").is_err());
+        assert!(!supports_api("openai-codex-responses"));
     }
 
     #[test]
@@ -9831,177 +9160,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_responses_send_required_headers_and_normalize_response_done() {
-        let body = concat!(
-            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex\",\"status\":\"in_progress\"}}\n\n",
-            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_codex\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
-            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Codex says hi\"}\n\n",
-            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_codex\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"Codex says hi\",\"annotations\":[]}]}}\n\n",
-            "event: response.done\ndata: {\"type\":\"response.done\",\"response\":{\"id\":\"resp_codex\",\"status\":\"completed\",\"service_tier\":\"default\",\"end_turn\":true,\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"total_tokens\":15}}}\n\n"
-        );
-        let (base_url, requests, server) = test_server(vec![http_response(200, body)]);
-        let token = codex_test_jwt("account-1");
-        let mut request_model = model(API_OPENAI_CODEX_RESPONSES, base_url);
-        request_model.id = "gpt-5.4".to_owned();
-        request_model.reasoning = true;
-        request_model.sampling_params = Some(json!({"service_tier": "flex"}));
-        request_model.cost.rates = llm::ModelCostRates {
-            input: 1_000_000.0,
-            output: 1_000_000.0,
-            ..llm::ModelCostRates::default()
-        };
-        let response = factory_with_credentials(0, ProviderCredentials::api_key(token.clone()))
-            .respond(
-                &request_model,
-                &text_context(),
-                options(agent::CancellationToken::default()),
-            )
-            .expect("Codex Responses response");
-        let request = requests.recv().expect("captured Codex request");
-        server.join().expect("Codex test server finishes");
-
-        assert_eq!(request.target, "/codex/responses");
-        assert_eq!(
-            request.headers.get("authorization").map(String::as_str),
-            Some(format!("Bearer {token}").as_str())
-        );
-        assert_eq!(
-            request
-                .headers
-                .get("chatgpt-account-id")
-                .map(String::as_str),
-            Some("account-1")
-        );
-        assert_eq!(
-            request.headers.get("originator").map(String::as_str),
-            Some("goshcoder")
-        );
-        assert_eq!(
-            request.headers.get("user-agent").map(String::as_str),
-            Some(
-                format!(
-                    "goshcoder ({}; {})",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )
-                .as_str()
-            )
-        );
-        assert_eq!(
-            request.headers.get("openai-beta").map(String::as_str),
-            Some("responses=experimental")
-        );
-        assert_eq!(
-            request.headers.get("session-id").map(String::as_str),
-            Some("session-1")
-        );
-        assert_eq!(
-            request
-                .headers
-                .get("x-client-request-id")
-                .map(String::as_str),
-            Some("session-1")
-        );
-        let sent: Value = serde_json::from_slice(&request.body).expect("Codex JSON body");
-        assert_eq!(sent["model"], "gpt-5.4");
-        // The system prompt leads the input instead of `instructions`.
-        assert!(sent.get("instructions").is_none());
-        assert_eq!(sent["input"].as_array().map(Vec::len), Some(2));
-        assert_eq!(sent["input"][0]["content"], "be concise");
-        assert_eq!(sent["input"][1]["role"], "user");
-        assert_eq!(sent["text"]["verbosity"], "low");
-        assert_eq!(sent["include"][0], "reasoning.encrypted_content");
-        assert_eq!(sent["tool_choice"], "auto");
-        assert_eq!(sent["parallel_tool_calls"], true);
-        assert_eq!(sent["prompt_cache_key"], "session-1");
-        assert_eq!(sent["service_tier"], "flex");
-        assert_eq!(sent["tools"][0]["strict"], Value::Null);
-        assert_eq!(sent["reasoning"]["effort"], "high");
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-        assert_eq!(response.response_id, "resp_codex");
-        assert_eq!(response.end_turn, Some(true));
-        assert_eq!(response.content[0].plain_text(), Some("Codex says hi"));
-        assert_eq!(response.usage.total_tokens, 15);
-        assert_eq!(response.usage.cost.total, 7.5);
-    }
-
-    #[test]
-    fn codex_endpoint_token_errors_retries_and_nested_sse_errors_are_handled() {
-        assert_eq!(
-            codex_responses_endpoint("")
-                .expect("default Codex URL")
-                .as_str(),
-            "https://chatgpt.com/backend-api/codex/responses"
-        );
-        assert_eq!(
-            codex_responses_endpoint("https://example.test/backend-api/codex/")
-                .expect("normalized Codex URL")
-                .as_str(),
-            "https://example.test/backend-api/codex/responses"
-        );
-        let token_error = extract_codex_account_id("not-a-jwt").expect_err("invalid JWT");
-        assert_eq!(
-            token_error.to_string(),
-            "failed to extract accountId from token"
-        );
-
-        let success = "event: response.done\ndata: {\"type\":\"response.done\",\"response\":{\"id\":\"resp_retry\",\"status\":\"completed\"}}\n\n";
-        let (base_url, requests, server) = test_server(vec![
-            http_response_with_headers(
-                429,
-                r#"{"error":{"message":"slow down"}}"#,
-                &[("retry-after-ms", "0")],
-            ),
-            http_response(200, success),
-        ]);
-        let token = codex_test_jwt("retry-account");
-        let response = factory_with_credentials(1, ProviderCredentials::api_key(token.clone()))
-            .respond(
-                &model(API_OPENAI_CODEX_RESPONSES, base_url),
-                &llm::Context::default(),
-                options(agent::CancellationToken::default()),
-            )
-            .expect("retried Codex response");
-        let first = requests.recv().expect("first Codex request");
-        let second = requests.recv().expect("second Codex request");
-        server.join().expect("Codex retry server finishes");
-        assert_eq!(first.target, "/codex/responses");
-        assert_eq!(second.target, "/codex/responses");
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-
-        let (base_url, requests, server) = test_server(vec![http_response(
-            200,
-            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"limit reached\"}}\n\n",
-        )]);
-        let error_response = factory_with_credentials(0, ProviderCredentials::api_key(token))
-            .respond(
-                &model(API_OPENAI_CODEX_RESPONSES, base_url),
-                &llm::Context::default(),
-                options(agent::CancellationToken::default()),
-            )
-            .expect("normalized Codex SSE error");
-        let _request = requests.recv().expect("nested-error Codex request");
-        server.join().expect("Codex nested-error server finishes");
-        assert_eq!(error_response.stop_reason, stream::STOP_ERROR);
-        assert!(error_response.error_message.contains("limit reached"));
-
-        let cancellation = agent::CancellationToken::default();
-        cancellation.cancel();
-        let cancelled = factory_with_credentials(
-            0,
-            ProviderCredentials::api_key(codex_test_jwt("cancel-account")),
-        )
-        .respond(
-            &model(API_OPENAI_CODEX_RESPONSES, String::new()),
-            &llm::Context::default(),
-            options(cancellation),
-        )
-        .expect("normalized Codex cancellation");
-        assert_eq!(cancelled.stop_reason, stream::STOP_ABORTED);
-        assert!(cancelled.error_message.contains("request aborted"));
-    }
-
-    #[test]
     fn azure_grammar_custom_tools_use_schema_property_in_requests_and_streams() {
         let body = concat!(
             "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"id\":\"ctc_azure\",\"call_id\":\"call_azure\",\"name\":\"pattern\",\"input\":\"\"}}\n\n",
@@ -10100,79 +9258,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_deferred_tools_follow_additional_and_tool_search_compatibility() {
-        let body = "event: response.done\ndata: {\"type\":\"response.done\",\"response\":{\"id\":\"resp_deferred\",\"status\":\"completed\"}}\n\n";
-        let (base_url, requests, server) = test_server(vec![http_response(200, body)]);
-        let immediate = llm::Tool {
-            name: "immediate".to_owned(),
-            description: "Available now".to_owned(),
-            parameters: json!({"type": "object", "properties": {}}),
-            constrained_sampling: None,
-        };
-        let deferred = llm::Tool {
-            name: "later".to_owned(),
-            description: "Available after the first result".to_owned(),
-            parameters: json!({"type": "object", "properties": {}}),
-            constrained_sampling: None,
-        };
-        let context = llm::Context {
-            messages: vec![
-                llm::Message::User(llm::UserMessage::text("start", 1)),
-                llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
-                    tool_call_id: "call_immediate|fc_immediate".to_owned(),
-                    tool_name: immediate.name.clone(),
-                    content: vec![llm::ContentBlock::text("result")],
-                    added_tool_names: vec![deferred.name.clone()],
-                    timestamp: 2,
-                    ..llm::ToolResultMessage::default()
-                })),
-            ],
-            tools: vec![immediate.clone(), deferred.clone()],
-            ..llm::Context::default()
-        };
-        let mut request_model = model(API_OPENAI_CODEX_RESPONSES, base_url);
-        request_model.compat = Some(json!({"supportsAdditionalTools": true}));
-        let response = factory_with_credentials(
-            0,
-            ProviderCredentials::api_key(codex_test_jwt("deferred-account")),
-        )
-        .respond(
-            &request_model,
-            &context,
-            options(agent::CancellationToken::default()),
-        )
-        .expect("Codex deferred response");
-        let request = requests.recv().expect("captured Codex deferred request");
-        server.join().expect("Codex deferred server finishes");
-
-        let sent: Value = serde_json::from_slice(&request.body).expect("Codex deferred JSON");
-        assert_eq!(sent["tools"].as_array().map(Vec::len), Some(1));
-        assert_eq!(sent["tools"][0]["name"], "immediate");
-        assert_eq!(sent["input"][1]["type"], "function_call_output");
-        assert_eq!(sent["input"][2]["type"], "additional_tools");
-        assert_eq!(sent["input"][2]["tools"][0]["name"], "later");
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-
-        let mut search_model = model(API_OPENAI_CODEX_RESPONSES, String::new());
-        search_model.compat = Some(json!({"supportsToolSearch": true}));
-        let grammar_properties =
-            grammar_tool_input_properties(&context.tools, false).expect("grammar properties");
-        let params = build_openai_codex_responses_request(
-            &search_model,
-            &context,
-            &options(agent::CancellationToken::default()),
-            &grammar_properties,
-        )
-        .expect("Codex tool-search params");
-        assert_eq!(params["tools"].as_array().map(Vec::len), Some(1));
-        assert_eq!(params["tools"][0]["name"], "immediate");
-        assert_eq!(params["input"][2]["type"], "tool_search_call");
-        assert_eq!(params["input"][3]["type"], "tool_search_output");
-        assert_eq!(params["input"][3]["tools"][0]["name"], "later");
-        assert_eq!(params["input"][3]["tools"][0]["defer_loading"], true);
-    }
-
-    #[test]
     fn responses_requests_turn_reasoning_off_explicitly() {
         let context = llm::Context {
             messages: vec![llm::Message::User(llm::UserMessage::text("hi", 0))],
@@ -10187,17 +9272,6 @@ mod tests {
             .expect("responses body");
         assert_eq!(sent["reasoning"], json!({"effort": "none"}));
         assert!(sent.get("include").is_none());
-
-        let mut codex = model(API_OPENAI_CODEX_RESPONSES, String::new());
-        codex.reasoning = true;
-        let sent = build_openai_codex_responses_request(
-            &codex,
-            &context,
-            &request_options,
-            &BTreeMap::new(),
-        )
-        .expect("codex body");
-        assert_eq!(sent["reasoning"], json!({"effort": "none"}));
 
         // A model that maps off to its own value sends that; one that cannot
         // turn reasoning off is clamped up to its lowest real effort.
@@ -10227,7 +9301,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_errors_carry_the_providers_sentence_and_codex_limits_are_final() {
+    fn provider_errors_carry_the_providers_sentence() {
         assert_eq!(
             provider_error_detail(r#"{"error":{"message":"Invalid API key","type":"auth"}}"#)
                 .as_deref(),
@@ -10240,26 +9314,13 @@ mod tests {
         );
         assert_eq!(provider_error_detail("<html>Bad Gateway</html>"), None);
 
-        let limit = codex_usage_limit_message(
-            429,
-            r#"{"error":{"type":"usage_limit_reached","plan_type":"Plus"}}"#,
-        )
-        .expect("usage limit message");
-        assert_eq!(limit, "You have hit your ChatGPT usage limit (plus plan).");
-        let mut message = llm::AssistantMessage {
+        // The message keeps the status, so the retry classifier sees it.
+        let message = llm::AssistantMessage {
             stop_reason: stream::STOP_ERROR.to_owned(),
-            error_message: limit,
+            error_message: "provider request failed with status 429: slow down".to_owned(),
             ..llm::AssistantMessage::default()
         };
-        assert!(
-            !stream::is_retryable_assistant_error(&message),
-            "a usage limit does not lift within the retry window"
-        );
-        message.error_message = "provider request failed with status 429: slow down".to_owned();
         assert!(stream::is_retryable_assistant_error(&message));
-        assert!(
-            codex_usage_limit_message(400, r#"{"error":{"type":"invalid_request"}}"#).is_none()
-        );
     }
 
     /// Streams a chunked response with pauses so idle and total deadlines can
@@ -10521,8 +9582,8 @@ mod tests {
         let long_id = format!("call_{}", "x".repeat(60));
         let foreign = llm::Model {
             id: "gpt-foreign".to_owned(),
-            api: API_OPENAI_CODEX_RESPONSES.to_owned(),
-            provider: "openai-codex".to_owned(),
+            api: API_AZURE_OPENAI_RESPONSES.to_owned(),
+            provider: "azure-openai-responses".to_owned(),
             ..llm::Model::default()
         };
         let history = |source: &llm::Model, id: &str| {
@@ -11179,82 +10240,6 @@ mod tests {
         server.join().expect("Meta test server finishes");
     }
 
-    #[test]
-    fn copilot_subscription_requests_carry_copilots_headers_and_its_token() {
-        let token = "tid=t1;exp=4000000000;proxy-ep=proxy.individual.githubcopilot.com";
-        let anthropic_body = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":5}}}\n\n",
-            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"sunny\"}}\n\n",
-            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
-            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-        );
-        let (base_url, requests, server) = test_server(vec![
-            http_response(200, anthropic_body),
-            http_response(200, RESPONSES_TEXT_BODY),
-        ]);
-        let store = Arc::new(catalog::CredentialStore::in_memory());
-        let mut credential = catalog::Credential::oauth(token, "gho_github", i64::MAX);
-        credential
-            .set_extra(
-                copilot::AVAILABLE_MODELS_EXTRA,
-                json!(["claude-sonnet-5", "gpt-6-sol"]),
-            )
-            .expect("extra");
-        store.put("github-copilot", credential).expect("store");
-        let catalog = catalog::Catalog::with_environment(Some(store), Arc::new(|_| None))
-            .expect("catalog")
-            .with_dynamic_paths(catalog::DynamicPaths::disabled());
-
-        // The picker lists only what the account allows.
-        let mut listed = catalog
-            .provider("github-copilot")
-            .expect("Copilot provider")
-            .models()
-            .iter()
-            .map(|model| model.id.clone())
-            .collect::<Vec<_>>();
-        listed.sort();
-        assert_eq!(listed, ["claude-sonnet-5", "gpt-6-sol"]);
-
-        for (model_id, target) in [
-            ("claude-sonnet-5", "/v1/messages"),
-            ("gpt-6-sol", "/responses"),
-        ] {
-            let resolved = catalog
-                .resolve_model(&format!("github-copilot/{model_id}"))
-                .expect("Copilot model resolves");
-            assert_eq!(
-                resolved.model.base_url,
-                "https://api.individual.githubcopilot.com"
-            );
-            let mut request_model = resolved.model.clone();
-            request_model.base_url = base_url.clone();
-            factory_with_credentials(0, ProviderCredentials::from_resolved_model(&resolved))
-                .respond(
-                    &request_model,
-                    &text_context(),
-                    options(agent::CancellationToken::default()),
-                )
-                .expect("Copilot response");
-            let request = requests.recv().expect("captured Copilot request");
-            assert_eq!(request.target, target, "{model_id}");
-            let header = |name: &str| request.headers.get(name).map(String::as_str);
-            assert_eq!(
-                header("authorization"),
-                Some(format!("Bearer {token}").as_str())
-            );
-            assert!(!request.headers.contains_key("x-api-key"), "{model_id}");
-            assert_eq!(header("x-initiator"), Some("user"));
-            assert_eq!(header("openai-intent"), Some("conversation-edits"));
-            assert_eq!(header("copilot-integration-id"), Some("vscode-chat"));
-            assert_eq!(header("editor-version"), Some("vscode/1.107.0"));
-            assert!(!request.headers.contains_key("copilot-vision-request"));
-        }
-        server.join().expect("Copilot test server finishes");
-    }
-
     // ---- pi-ai 1.8.0 port (pi v0.84.3..HEAD) ----
 
     fn reply(
@@ -11605,46 +10590,6 @@ mod tests {
         let sent = build_openai_responses_request(&gpt, &context, &none_options).expect("body");
         assert_eq!(sent["prompt_cache_options"], json!({"mode": "explicit"}));
         assert!(sent.get("prompt_cache_key").is_none());
-    }
-
-    #[test]
-    fn codex_sends_the_system_prompt_as_the_first_input_item() {
-        let mut codex = model(
-            API_OPENAI_CODEX_RESPONSES,
-            "https://chatgpt.com/backend-api".to_owned(),
-        );
-        codex.reasoning = true;
-        let base = options(agent::CancellationToken::default());
-        let sent =
-            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
-                .expect("body");
-        assert!(sent.get("instructions").is_none());
-        assert_eq!(
-            sent["input"][0],
-            json!({"role": "developer", "content": "be concise"})
-        );
-        assert_eq!(sent["input"][1]["role"], "user");
-        assert_eq!(sent["max_output_tokens"], 4_096);
-        assert_eq!(sent["prompt_cache_key"], "session-1");
-        let sent = build_openai_codex_responses_request(
-            &codex,
-            &text_context(),
-            &retention(&base, agent::CacheRetention::None),
-            &BTreeMap::new(),
-        )
-        .expect("body");
-        assert!(sent.get("prompt_cache_key").is_none());
-        codex.compat = Some(json!({"supportsMaxOutputTokens": false}));
-        codex.max_tokens = 8;
-        let sent =
-            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
-                .expect("body");
-        assert!(sent.get("max_output_tokens").is_none());
-        codex.compat = None;
-        let sent =
-            build_openai_codex_responses_request(&codex, &text_context(), &base, &BTreeMap::new())
-                .expect("body");
-        assert_eq!(sent["max_output_tokens"], 16, "at least 16");
     }
 
     #[test]
@@ -12230,6 +11175,14 @@ mod tests {
             (
                 "allowedFallbackModels",
                 "Anthropic server-side fallback is not ported",
+            ),
+            (
+                "supportsAdditionalTools",
+                "tools are always declared in full at the top of the request; only the ChatGPT sign-in's protocol, which is gone, loaded them later",
+            ),
+            (
+                "supportsToolSearch",
+                "as supportsAdditionalTools: no tool is loaded after the request's first declaration",
             ),
         ];
         let sources = [

@@ -843,7 +843,7 @@ pub fn embeds_model_id_in_path(api: &str) -> bool {
 /// Whether the client must register against the gateway root rather than
 /// `gateway/v1`.
 pub fn should_use_gateway_root(api: &str, upstream_base_url: &str) -> bool {
-    if matches!(api, "anthropic-messages" | "openai-codex-responses") {
+    if api == "anthropic-messages" {
         return true;
     }
     matches!(api, "openai-completions" | "openai-responses")
@@ -2982,7 +2982,6 @@ mod tests {
         let gateway = "http://gw.example";
         let base = "http://gw.example/v1";
         assert!(should_use_gateway_root("anthropic-messages", ""));
-        assert!(should_use_gateway_root("openai-codex-responses", ""));
         assert!(!should_use_gateway_root(
             "openai-completions",
             "https://api.openai.com/v1"

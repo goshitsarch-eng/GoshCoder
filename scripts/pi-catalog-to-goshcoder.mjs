@@ -23,6 +23,12 @@
 // not read, compat keys new to GoshCoder, and which catalog_extra.json entries
 // pi now carries and which catalog_overrides.json fields it now restates or no
 // longer has a target for (both fail catalog.rs tests or loading).
+//
+// pi's providers are converted as they are. The ones GoshCoder no longer has
+// (REMOVED_PROVIDERS in src/catalog.rs: openai-codex, github-copilot) stay in
+// catalog.json and are dropped when it is loaded, so this file never needs
+// editing by hand for them; catalog_extra.json, catalog_overrides.json and
+// catalog_retired.json must not name them.
 
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";

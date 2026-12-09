@@ -1181,8 +1181,14 @@ impl ModelSelection {
         if self.fallback.provider == provider && self.fallback.id == model_id {
             return self.fallback.clone();
         }
+        // A provider this version no longer has is why, and the user is told
+        // where the plan it signed in to is used now: the session moves to
+        // another provider's model, which may be billed differently.
+        let removed = crate::catalog::removed_provider(provider)
+            .map(|removed| format!(". {removed}"))
+            .unwrap_or_default();
         notices.push(format!(
-            "this session was held on {provider}/{model_id}, which is not available here; using {}{}",
+            "this session was held on {provider}/{model_id}, which is not available here; using {}{}{removed}",
             self.fallback.provider,
             if self.fallback.id.is_empty() {
                 String::new()

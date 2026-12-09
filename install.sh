@@ -331,7 +331,7 @@ ok "installed $target"
 suggest_path
 
 printf '\n%sNext steps%s\n' "$C_BOLD" "$C_OFF"
-printf '  %s1.%s authenticate:  %sgoshcoder auth login anthropic%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
-printf '     %s(or: goshcoder auth set anthropic, or export ANTHROPIC_API_KEY)%s\n' "$C_DIM" "$C_OFF"
+printf '  %s1.%s authenticate:  %sgoshcoder auth set anthropic%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
+printf '     %s(or export ANTHROPIC_API_KEY; or run a coding agent you have: goshcoder -m claude-code/default)%s\n' "$C_DIM" "$C_OFF"
 printf '  %s2.%s check providers: %sgoshcoder providers%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"
 printf '  %s3.%s start coding:    %sgoshcoder%s\n' "$C_DIM" "$C_OFF" "$C_BOLD" "$C_OFF"

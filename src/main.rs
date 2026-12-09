@@ -22,7 +22,6 @@ pub mod catalog;
 pub mod compaction;
 pub mod computeruse;
 pub mod config;
-pub mod copilot;
 pub mod export_html;
 pub mod google_auth;
 mod line_editor;
@@ -198,9 +197,9 @@ Usage:
   goshcoder version                  Print the version
 
 `run` and `chat` speak `openai-completions`, `openai-responses`,
-`azure-openai-responses`, `openai-codex-responses`, `anthropic-messages`,
-`google-generative-ai`, `google-vertex`, `mistral-conversations`,
-`bedrock-converse-stream`, and the OmniRoute prompt-tools adapter. Gateways:
+`azure-openai-responses`, `anthropic-messages`, `google-generative-ai`,
+`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`, and the
+OmniRoute prompt-tools adapter, each with an API key. Gateways:
 `omni setup` or OMNIROUTE_URL for OmniRoute, `aperture onboarding` for
 Tailscale Aperture. They also run a coding agent you have installed and
 signed in to (Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
@@ -2484,9 +2483,6 @@ fn drain_login_events(
         match event {
             tui_login::LoginEvent::Notify(event) => {
                 match event.kind {
-                    oauth::OAuthEventKind::DeviceCode => {
-                        view.activity = format!("Waiting for {provider} approval");
-                    }
                     oauth::OAuthEventKind::AuthorizationUrl => {
                         view.activity = format!("Waiting for {provider} sign-in");
                     }
@@ -2498,50 +2494,21 @@ fn drain_login_events(
                 if let Some(mut notice) = tui_login::event_notice(&provider, &event) {
                     if let Some(text) = tui_login::clipboard_text(&event) {
                         copy_to_terminal_clipboard(text);
-                        notice.push_str(if event.kind == oauth::OAuthEventKind::DeviceCode {
-                            "\nThe code is also on your clipboard, where the terminal allows it."
-                        } else {
-                            "\nThe address is also on your clipboard, where the terminal allows it."
-                        });
+                        notice.push_str(
+                            "\nThe address is also on your clipboard, where the terminal allows it.",
+                        );
                     }
                     append_view_message(view, MessageRole::Notice, notice);
                 }
             }
             tui_login::LoginEvent::Prompt { prompt, .. } => {
-                // A choice is made in the palette, like any other picker;
-                // a paste goes into the composer.
-                let options = if prompt.select {
-                    prompt
-                        .options
-                        .iter()
-                        .map(|option| state::Suggestion {
-                            label: option.label.clone(),
-                            description: option.description.clone(),
-                            value: option.id.clone(),
-                            execute: true,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    if prompt.select {
-                        prompt.message.clone()
-                    } else {
-                        tui_login::prompt_notice(&prompt)
-                    },
-                );
+                // The paste goes into the composer.
+                append_view_message(view, MessageRole::Notice, prompt.message.clone());
                 app.prompt = Some(state::ComposerPrompt {
-                    label: if prompt.select {
-                        format!("{provider} login method")
-                    } else {
-                        format!("{provider} login")
-                    },
+                    label: format!("{provider} login"),
                     secret: false,
                     placeholder: prompt.placeholder.clone(),
-                    options,
+                    options: Vec::new(),
                 });
                 view.activity = "Waiting for your answer".to_owned();
             }
@@ -2569,7 +2536,6 @@ fn finish_login(
     view.activity_since = None;
     match result {
         Ok(()) => {
-            catalog.clear_oauth_refresh_failure(provider);
             prepared.sync_advisor();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
@@ -3752,7 +3718,7 @@ fn start_btw_question(
 /// Executes slash commands that can be served without leaving the fullscreen
 /// Ratatui program. Commands with an unavailable integration report that fact
 /// in the transcript rather than pretending they changed runtime state.
-/// `/login [provider]`: adds an OAuth subscription or an API key without
+/// `/login [provider]`: adds an API key, or OpenRouter's sign-in, without
 /// replacing any other stored credential. The prompts run in a child process
 /// that owns the terminal, exactly as the previous interface did.
 fn dispatch_login_command<'a>(
@@ -3774,7 +3740,7 @@ fn dispatch_login_command<'a>(
             view,
             MessageRole::Command,
             format!(
-                "Usage: /login <provider> [key]\nBrowser or device sign-in: {}\nAdd `key` to store an API key instead; other providers always prompt for one. Existing credentials are preserved.",
+                "Usage: /login <provider> [key]\nBrowser sign-in: {}\nAdd `key` to store an API key instead; other providers always prompt for one. A coding agent GoshCoder runs keeps its own sign-in. Existing credentials are preserved.",
                 oauth::implemented_provider_ids().join(", ")
             ),
         );
@@ -3793,7 +3759,7 @@ fn dispatch_login_command<'a>(
         append_view_message(
             view,
             MessageRole::Error,
-            format!("unknown provider {provider_id:?}"),
+            provider_cli::unknown_provider_message(provider_id),
         );
         return CommandDispatch::Handled;
     }
@@ -3819,16 +3785,6 @@ fn dispatch_login_command<'a>(
         return CommandDispatch::Handled;
     }
     let provider_id = (*provider_id).to_owned();
-    if use_key && !api_key_login_available(catalog, &provider_id) {
-        append_view_message(
-            view,
-            MessageRole::Error,
-            format!(
-                "{provider_id} has no API key; use /login {provider_id}, or /login openai key for the OpenAI API"
-            ),
-        );
-        return CommandDispatch::Handled;
-    }
     let oauth = login_flow_available(&provider_id) && !use_key;
     // A login GoshCoder cannot sign in to again is not replaced by a key in
     // passing; `goshcoder auth logout` gives it up on purpose.
@@ -3889,7 +3845,6 @@ fn dispatch_login_command<'a>(
     let subcommand = if oauth { "login" } else { "set" };
     CommandDispatch::Suspended(Box::new(move || {
         run_self_subprocess(&["auth", subcommand, &provider_id])?;
-        catalog.clear_oauth_refresh_failure(&provider_id);
         prepared.sync_advisor();
         Ok(after_login_message(prepared, catalog, &provider_id))
     }))
@@ -4005,18 +3960,9 @@ fn after_login_message(
     }
 }
 
-/// Whether a provider with a login flow also takes an API key. A ChatGPT
-/// subscription has none; the `openai` provider is the API-key route.
-fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> bool {
-    catalog
-        .provider(provider_id)
-        .is_some_and(|provider| provider.auth_kind != catalog::AuthKind::OAuthOnly)
-}
-
+/// Whether GoshCoder has a sign-in of its own for the provider.
 fn login_flow_available(provider_id: &str) -> bool {
-    oauth::OAuthProviderId::parse(provider_id).is_some_and(|provider| {
-        oauth::metadata_for(provider).flow_support != oauth::OAuthFlowSupport::MetadataOnly
-    })
+    oauth::login_flow(provider_id).is_some()
 }
 
 /// `/omni [status|setup [url]|sync|models|test|dashboard|config|help]`. Setup prompts for a URL and key,
@@ -5700,7 +5646,7 @@ fn refresh_runtime_app(
         }
     }
     memo.shown = Some((key, arriving.is_some()));
-    // A browser or device login is waited on like a reply: spinner, Esc
+    // A browser login is waited on like a reply: spinner, Esc
     // to abort.
     app.streaming = state.is_streaming
         || view.turn_pending
@@ -5829,9 +5775,9 @@ fn resource_command_suggestions(prepared: &runtime::PreparedSession) -> Vec<stat
 
 /// Fills the argument palette for `/model `, `/thinking `, and `/login `.
 ///
-/// Listing configured providers resolves credentials, which can refresh an
-/// OAuth token over the network, so those two lists are computed once per
-/// palette opening and reused until the composer leaves the command.
+/// Listing configured providers resolves credentials, which can run a
+/// `!command` key, so those two lists are computed once per palette opening
+/// and reused until the composer leaves the command.
 fn palette_suggestions(
     app: &App,
     prepared: &runtime::PreparedSession,
@@ -5998,12 +5944,10 @@ fn short_token_count(tokens: u64) -> String {
 /// rest follow alphabetically.
 const FEATURED_PROVIDERS: &[&str] = &[
     "anthropic",
-    "openai-codex",
+    "openai",
     "xai",
     "meta",
-    "github-copilot",
     "kimi-coding",
-    "openai",
     "google",
     "mistral",
     "omni",
@@ -6014,9 +5958,9 @@ const FEATURED_PROVIDERS: &[&str] = &[
     "groq",
 ];
 
-/// The `/login` picker: one row per way in. A provider with a browser or
-/// device login and an API key gets a second, key row right under it, so a
-/// developer key is never hidden behind a subscription flow.
+/// The `/login` picker: one row per way in. A provider with a browser
+/// sign-in and an API key gets a second, key row right under it, so a
+/// pasted key is never hidden behind the sign-in.
 fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
     let mut providers = catalog
         .providers()
@@ -6080,22 +6024,19 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
         }
         if login_flow_available(&provider.id) {
             primary.push(state::Suggestion {
-                description: mark(oauth_login_description(&provider.id, &provider.name)),
+                description: mark(sign_in_description(&provider.name)),
                 value: format!("/login {}", provider.id),
                 label: provider.id.clone(),
                 execute: true,
             });
-            // The key row sits right under the sign-in row, so a provider
-            // that also takes a pasted key (xAI's API, say) shows both ways
-            // in together instead of the key at the list's foot.
-            if api_key_login_available(catalog, &provider.id) {
-                primary.push(state::Suggestion {
-                    description: mark(api_key),
-                    value: format!("/login {} key", provider.id),
-                    label: provider.id,
-                    execute: true,
-                });
-            }
+            // The key row sits right under the sign-in row, so both ways in
+            // show together instead of the key at the list's foot.
+            primary.push(state::Suggestion {
+                description: mark(api_key),
+                value: format!("/login {} key", provider.id),
+                label: provider.id,
+                execute: true,
+            });
             continue;
         }
         primary.push(state::Suggestion {
@@ -6116,18 +6057,11 @@ fn gateway_name(provider: &catalog::Provider) -> String {
     }
 }
 
-/// How a browser or device login signs in, in the picker's words. Unknown
-/// providers (new logins added later) fall back to their display name.
-fn oauth_login_description(id: &str, name: &str) -> String {
-    match id {
-        "openai-codex" => "ChatGPT Plus / Pro · OAuth".to_owned(),
-        "xai" => "xAI account · device code or browser".to_owned(),
-        "openrouter" => "OpenRouter account · OAuth".to_owned(),
-        "kimi-coding" => "Kimi Code · OAuth".to_owned(),
-        "github-copilot" => "Copilot subscription · device code".to_owned(),
-        _ if name.is_empty() => "Browser sign-in · OAuth".to_owned(),
-        _ => format!("{} · OAuth", name),
-    }
+/// What the one sign-in GoshCoder has does, in the picker's words: the
+/// provider's own flow for applications, whose result is an API key in the
+/// user's account.
+fn sign_in_description(name: &str) -> String {
+    format!("{name} account · mints an API key")
 }
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
@@ -7130,7 +7064,7 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
 }
 
 /// First-run guidance shown when chat opens without an authenticated provider.
-const NO_MODEL_WELCOME: &str = "No provider is authenticated yet. Choose one and press Enter; the OAuth or API-key flow runs here, and the first login selects that provider's default model.";
+const NO_MODEL_WELCOME: &str = "No provider is authenticated yet. Choose one and press Enter; the API-key or sign-in flow runs here, and the first login selects that provider's default model.";
 
 const NO_MODEL_PROMPT_REFUSED: &str = "No model is selected yet. Choose a provider with /login first; the first login also selects a model.";
 
@@ -7365,18 +7299,89 @@ mod tests {
         assert_eq!(choices[meta].description, "API key · META_API_KEY");
         assert!(!values.contains(&"/login meta key"));
         assert!(!login_flow_available("meta"));
-        assert!(api_key_login_available(&catalog, "meta"));
-        // A subscription-only login has no key row.
-        assert!(values.contains(&"/login openai-codex"));
-        assert!(!values.contains(&"/login openai-codex key"));
-        assert!(!api_key_login_available(&catalog, "openai-codex"));
-        // Nor does a provider this version no longer has.
-        assert!(!values.iter().any(|value| value.contains("grok-cli")));
+        // A provider this version no longer has is not offered at all.
+        for removed in ["grok-cli", "openai-codex", "github-copilot"] {
+            assert!(
+                !values.iter().any(|value| value.contains(removed)),
+                "{removed}: {values:?}"
+            );
+            assert!(catalog.provider(removed).is_none());
+        }
     }
 
-    /// Anthropic and Meta take an API key and have no sign-in. A login an
-    /// earlier version stored is not used, is not replaced in passing, and
-    /// its row says what to do instead of how to sign in.
+    /// The picker has one sign-in, OpenRouter's, with its key row beneath
+    /// it. Every other provider is a key, a gateway to set up, or a coding
+    /// agent that signs in by itself: there is no row that signs in to a
+    /// ChatGPT, Copilot, Grok or Kimi plan from here.
+    #[test]
+    fn the_login_picker_has_one_sign_in_and_it_mints_a_key() {
+        let catalog = catalog::Catalog::with_environment(
+            Some(std::sync::Arc::new(catalog::CredentialStore::in_memory())),
+            std::sync::Arc::new(|_| None),
+        )
+        .expect("catalog")
+        .with_dynamic_paths(catalog::DynamicPaths::disabled());
+        let choices = login_choices(&catalog);
+        let row = |value: &str| {
+            choices
+                .iter()
+                .find(|choice| choice.value == value)
+                .map(|choice| choice.description.as_str())
+        };
+        // A sign-in is a provider with a second row for its key.
+        let sign_ins = choices
+            .iter()
+            .filter_map(|choice| choice.value.strip_suffix(" key"))
+            .collect::<Vec<_>>();
+        assert_eq!(sign_ins, ["/login openrouter"]);
+        assert_eq!(
+            row("/login openrouter"),
+            Some("OpenRouter account · mints an API key")
+        );
+        assert_eq!(
+            row("/login openrouter key"),
+            Some("API key · OPENROUTER_API_KEY")
+        );
+        assert!(login_flow_available("openrouter"));
+        // xAI and Kimi For Coding take a key, like any other provider.
+        for (provider, variable) in [("xai", "XAI_API_KEY"), ("kimi-coding", "KIMI_API_KEY")] {
+            assert!(!login_flow_available(provider));
+            assert_eq!(
+                row(&format!("/login {provider}")),
+                Some(format!("API key · {variable}").as_str())
+            );
+            assert_eq!(row(&format!("/login {provider} key")), None);
+        }
+        assert!(!login_flow_available("radius"));
+        // The plans are reached through the agents, which have their rows.
+        for agent in [
+            "codex-cli",
+            "copilot-cli",
+            "grok-build",
+            "kimi-cli",
+            "claude-code",
+            "muse-code",
+        ] {
+            let description = row(&format!("/login {agent}")).expect("an agent row");
+            assert!(description.contains("on this computer"), "{description}");
+        }
+        // No row promises a sign-in that is gone.
+        for choice in &choices {
+            for gone in ["ChatGPT", "device code", "subscription · OAuth"] {
+                assert!(
+                    !choice.description.contains(gone),
+                    "{}: {}",
+                    choice.value,
+                    choice.description
+                );
+            }
+        }
+    }
+
+    /// Anthropic, Meta, xAI and Kimi For Coding take an API key and have no
+    /// sign-in. A login an earlier version stored is not used, is not
+    /// replaced in passing, and its row says what to do instead of how to
+    /// sign in.
     #[test]
     fn the_login_picker_explains_a_login_goshcoder_no_longer_uses() {
         let catalog_with = |store: catalog::CredentialStore, values: &'static [(&str, &str)]| {
@@ -7418,6 +7423,8 @@ mod tests {
         for (provider, variable, agent) in [
             ("anthropic", "ANTHROPIC_API_KEY", "claude-code/default"),
             ("meta", "META_API_KEY", "muse-code/default"),
+            ("xai", "XAI_API_KEY", "grok-build/default"),
+            ("kimi-coding", "KIMI_API_KEY", "kimi-cli/default"),
         ] {
             let store = catalog::CredentialStore::in_memory();
             store
@@ -7428,7 +7435,9 @@ mod tests {
                 .expect("store");
             let values: &'static [(&str, &str)] = match provider {
                 "anthropic" => &[("ANTHROPIC_API_KEY", "sk-ant-api03-key")],
-                _ => &[("META_API_KEY", "meta-key")],
+                "meta" => &[("META_API_KEY", "meta-key")],
+                "xai" => &[("XAI_API_KEY", "xai-key")],
+                _ => &[("KIMI_API_KEY", "kimi-key")],
             };
             let catalog = catalog_with(store, values);
             let description = row(&catalog, &format!("/login {provider}"));
@@ -7439,6 +7448,13 @@ mod tests {
             assert!(description.contains(agent), "{description}");
             assert!(description.contains(variable), "{description}");
             assert!(!description.contains("configured"), "{description}");
+            assert!(!login_flow_available(provider));
+            assert!(
+                !login_choices(&catalog)
+                    .iter()
+                    .any(|choice| choice.value == format!("/login {provider} key")),
+                "{provider} has one row"
+            );
             // Storing a key over it is refused until it is removed.
             let refusal =
                 provider_cli::stored_login_to_remove_first(&catalog, provider).expect("refused");
@@ -8321,14 +8337,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_providers_get_a_generic_login_description() {
+    fn picker_rows_are_described_in_plain_words() {
         assert_eq!(
-            oauth_login_description("openai-codex", "OpenAI Codex"),
-            "ChatGPT Plus / Pro · OAuth"
-        );
-        assert_eq!(
-            oauth_login_description("acme-cloud", "Acme Cloud"),
-            "Acme Cloud · OAuth"
+            sign_in_description("OpenRouter"),
+            "OpenRouter account · mints an API key"
         );
         assert_eq!(thinking_level_description("medium"), "Balanced");
     }

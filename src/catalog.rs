@@ -10,7 +10,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     error::Error,
     ffi::OsStr,
@@ -33,9 +33,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
-use crate::{aperture, bedrock, config, copilot, llm, oauth, omniroute};
+use crate::{aperture, bedrock, config, llm, oauth, omniroute};
 
 const CATALOG_JSON: &str = include_str!("../data/catalog.json");
 const CATALOG_EXTRA_JSON: &str = include_str!("../data/catalog_extra.json");
@@ -59,17 +58,10 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// How long a writer waits for another writer to release auth.json before
 /// failing with [`CatalogError::CredentialLockTimeout`]. The lock is only held
-/// across one bounded token refresh or a single write, so waiting this long
-/// means the holder is wedged, not busy.
+/// across a single write, so waiting this long means the holder is wedged,
+/// not busy.
 const AUTH_LOCK_WAIT: Duration = Duration::from_secs(60);
 const AUTH_LOCK_RETRY: Duration = Duration::from_millis(20);
-/// Budget for a refresh nobody asked for explicitly: provider enumeration and
-/// model resolution must not hang on a slow token endpoint.
-const INCIDENTAL_OAUTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
-/// A transient refresh failure (network, 5xx, timeout) is remembered briefly
-/// so picker rebuilds do not each spend the refresh budget again; an
-/// unauthorized failure is remembered until the stored credential changes.
-const TRANSIENT_OAUTH_FAILURE_TTL: Duration = Duration::from_secs(30);
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// Marker returned for credentials that the wire implementation must discover
@@ -133,6 +125,10 @@ pub enum CatalogError {
     },
     UnknownModel {
         reference: String,
+        /// When the reference names a provider this version no longer has
+        /// ([`removed_provider`]): that it was removed, and what the plan it
+        /// signed in to is used with now.
+        removed: Option<String>,
     },
     ProviderNotConfigured {
         provider_id: String,
@@ -151,11 +147,11 @@ pub enum CatalogError {
         model_id: String,
         provider_ids: Vec<String>,
     },
-    OAuthClientUnavailable,
-    OAuthRefreshFailed {
+    /// The login `auth.json` holds for the provider can no longer be used: it
+    /// has expired, or holds no token. Nothing here renews one, and no key
+    /// in the environment takes its place.
+    StoredLoginExpired {
         provider_id: String,
-        /// The provider rejected the refresh token; only a new login helps.
-        unauthorized: bool,
     },
     CredentialLockTimeout {
         wait: Duration,
@@ -209,7 +205,14 @@ impl fmt::Display for CatalogError {
                     "failed to resolve {description} from its shell command"
                 )
             }
-            Self::UnknownModel { reference } => write!(formatter, "unknown model {reference:?}"),
+            Self::UnknownModel {
+                reference,
+                removed: None,
+            } => write!(formatter, "unknown model {reference:?}"),
+            Self::UnknownModel {
+                reference,
+                removed: Some(removed),
+            } => write!(formatter, "unknown model {reference:?}. {removed}"),
             Self::ProviderNotConfigured { provider_id } => {
                 // A coding agent GoshCoder runs has nothing to configure
                 // here: it is there or it is not.
@@ -252,23 +255,21 @@ impl fmt::Display for CatalogError {
                 "model {model_id:?} is ambiguous; qualify it as one of {}",
                 provider_ids.join(", ")
             ),
-            Self::OAuthClientUnavailable => {
-                formatter.write_str("could not initialize the OAuth client")
+            Self::StoredLoginExpired { provider_id } => {
+                // Only where GoshCoder has a sign-in can it be made again
+                // here; any other login was another tool's to renew.
+                let again = if oauth::login_flow(provider_id).is_some() {
+                    format!("run `goshcoder auth login {provider_id}`")
+                } else {
+                    format!(
+                        "sign in again with the tool that stored it, or run `goshcoder auth logout {provider_id}` and use an API key"
+                    )
+                };
+                write!(
+                    formatter,
+                    "the login stored for {provider_id:?} has expired or holds no token, and GoshCoder cannot renew it; {again}"
+                )
             }
-            Self::OAuthRefreshFailed {
-                provider_id,
-                unauthorized: true,
-            } => write!(
-                formatter,
-                "OAuth credential for {provider_id:?} is no longer authorized; run `goshcoder auth login {provider_id}`"
-            ),
-            Self::OAuthRefreshFailed {
-                provider_id,
-                unauthorized: false,
-            } => write!(
-                formatter,
-                "OAuth credential for {provider_id:?} could not be refreshed right now; retry shortly or run `goshcoder auth login {provider_id}`"
-            ),
             Self::CredentialLockTimeout { wait } => write!(
                 formatter,
                 "timed out after {}s waiting for another process to release auth.json",
@@ -317,8 +318,7 @@ impl Error for CatalogError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthMechanism {
-    /// A stored OAuth login (`/login`), refreshed as it expires: the
-    /// provider's plan or subscription account.
+    /// A login stored in `auth.json`: the account that was signed in to.
     OauthLogin,
     /// An API key saved in `auth.json`.
     StoredKey,
@@ -390,7 +390,7 @@ pub struct AuthOverview {
     pub environment_shadowed: bool,
 }
 
-/// Selects a provider's non-OAuth authentication strategy.
+/// Selects how a provider's API key is found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthKind {
     /// A stored API key, then the first configured environment key.
@@ -405,8 +405,6 @@ pub enum AuthKind {
     AmbientBedrock,
     /// Google Cloud API key or Application Default Credentials.
     Vertex,
-    /// OAuth credentials are the only supported credential type.
-    OAuthOnly,
     /// Meta Model API key sent in an Authorization bearer header.
     MetaBearer,
     /// No credential of GoshCoder's: the provider is a coding agent
@@ -532,15 +530,6 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         supports_oauth: false,
     },
     ProviderDefinition {
-        id: "github-copilot",
-        name: "GitHub Copilot",
-        base_url: "https://api.individual.githubcopilot.com",
-        key_name: "GitHub Copilot token",
-        env_keys: &["COPILOT_GITHUB_TOKEN"],
-        auth_kind: AuthKind::EnvKey,
-        supports_oauth: true,
-    },
-    ProviderDefinition {
         id: "google",
         name: "Google",
         base_url: "https://generativelanguage.googleapis.com/v1beta",
@@ -583,7 +572,7 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         key_name: "Kimi API key",
         env_keys: &["KIMI_API_KEY"],
         auth_kind: AuthKind::EnvKey,
-        supports_oauth: true,
+        supports_oauth: false,
     },
     ProviderDefinition {
         id: "meta",
@@ -787,15 +776,6 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         supports_oauth: false,
     },
     ProviderDefinition {
-        id: "openai-codex",
-        name: "OpenAI Codex",
-        base_url: "https://chatgpt.com/backend-api",
-        key_name: "",
-        env_keys: &[],
-        auth_kind: AuthKind::OAuthOnly,
-        supports_oauth: true,
-    },
-    ProviderDefinition {
         id: "opencode",
         name: "OpenCode Zen",
         base_url: "",
@@ -912,7 +892,7 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         key_name: "xAI API key",
         env_keys: &["XAI_API_KEY"],
         auth_kind: AuthKind::EnvKey,
-        supports_oauth: true,
+        supports_oauth: false,
     },
     ProviderDefinition {
         id: "xiaomi",
@@ -976,9 +956,6 @@ fn provider_definition(id: &str) -> Option<&'static ProviderDefinition> {
         .find(|definition| definition.id == id)
 }
 
-/// The release in which GoshCoder stopped signing in to the subscriptions in
-/// [`RETIRED_LOGINS`].
-const RETIRED_LOGINS_SINCE: &str = "1.3.0";
 /// What every Claude subscription token carries, wherever it is held; an
 /// Anthropic API key starts `sk-ant-api`.
 const CLAUDE_SUBSCRIPTION_TOKEN_MARK: &str = "sk-ant-oat";
@@ -992,7 +969,7 @@ const ANTHROPIC_ENVIRONMENT: [&str; 3] = [
     "ANTHROPIC_API_KEY",
 ];
 
-/// A subscription sign-in GoshCoder performed until [`RETIRED_LOGINS_SINCE`]
+/// A subscription sign-in GoshCoder performed until the release in `since`
 /// and no longer does.
 ///
 /// What such a sign-in left behind (a login in `auth.json`, a token in a
@@ -1004,6 +981,8 @@ const ANTHROPIC_ENVIRONMENT: [&str; 3] = [
 /// here removes or rewrites the credential, which another tool may be using.
 struct RetiredLogin {
     provider_id: &'static str,
+    /// The release that stopped signing in.
+    since: &'static str,
     /// The stored login, as its sentence begins.
     login: &'static str,
     /// A token of that sign-in held as a key, as its sentence begins.
@@ -1015,7 +994,10 @@ struct RetiredLogin {
     /// The vendor's own agent, which GoshCoder runs, and its model reference.
     agent: &'static str,
     agent_model: &'static str,
-    api: &'static str,
+    /// What an API key of the provider reaches, as the object of "to use".
+    key_route: &'static str,
+    /// Whether such a key is billed per use, where the sign-in was a plan.
+    key_billed_per_use: bool,
     api_key_variable: &'static str,
     /// What marks a key value as a token of the sign-in.
     token_mark: Option<&'static str>,
@@ -1026,27 +1008,63 @@ struct RetiredLogin {
 const RETIRED_LOGINS: &[RetiredLogin] = &[
     RetiredLogin {
         provider_id: "anthropic",
+        since: "1.3.0",
         login: "The Claude subscription login",
         token: "The Claude subscription token",
         signed_in_to: "a Claude Pro/Max subscription",
         plan: "the plan",
         agent: "Claude Code",
         agent_model: "claude-code/default",
-        api: "Anthropic API",
+        key_route: "the Anthropic API",
+        key_billed_per_use: true,
         api_key_variable: "ANTHROPIC_API_KEY",
         token_mark: Some(CLAUDE_SUBSCRIPTION_TOKEN_MARK),
         token_variable: Some(CLAUDE_SUBSCRIPTION_TOKEN_VARIABLE),
     },
     RetiredLogin {
         provider_id: "meta",
+        since: "1.3.0",
         login: "The Meta login",
         token: "The Meta login token",
         signed_in_to: "a Meta account",
         plan: "a Muse Code subscription",
         agent: "Muse Code",
         agent_model: "muse-code/default",
-        api: "Meta Model API",
+        key_route: "the Meta Model API",
+        key_billed_per_use: true,
         api_key_variable: "META_API_KEY",
+        token_mark: None,
+        token_variable: None,
+    },
+    RetiredLogin {
+        provider_id: "xai",
+        since: "2.0.0",
+        login: "The Grok subscription login",
+        token: "The Grok subscription token",
+        signed_in_to: "a Grok subscription",
+        plan: "the plan",
+        agent: "Grok Build",
+        agent_model: "grok-build/default",
+        key_route: "the xAI API",
+        key_billed_per_use: true,
+        api_key_variable: "XAI_API_KEY",
+        token_mark: None,
+        token_variable: None,
+    },
+    // A Kimi Code API key belongs to the same membership as the sign-in
+    // did: it is not billed per use.
+    RetiredLogin {
+        provider_id: "kimi-coding",
+        since: "2.0.0",
+        login: "The Kimi Code login",
+        token: "The Kimi Code login token",
+        signed_in_to: "a Kimi Code plan",
+        plan: "the plan",
+        agent: "Kimi Code CLI",
+        agent_model: "kimi-cli/default",
+        key_route: "a Kimi Code API key",
+        key_billed_per_use: false,
+        api_key_variable: "KIMI_API_KEY",
         token_mark: None,
         token_variable: None,
     },
@@ -1083,8 +1101,8 @@ impl RetiredLogin {
     /// That there is no sign-in now, and where the plan is used instead.
     fn no_sign_in(&self) -> String {
         format!(
-            "as of {RETIRED_LOGINS_SINCE} GoshCoder no longer signs in to {}. To use {}, install {} and run GoshCoder with `-m {}`.",
-            self.signed_in_to, self.plan, self.agent, self.agent_model,
+            "as of {} GoshCoder no longer signs in to {}. To use {}, install {} and run GoshCoder with `-m {}`.",
+            self.since, self.signed_in_to, self.plan, self.agent, self.agent_model,
         )
     }
 
@@ -1108,10 +1126,15 @@ impl RetiredLogin {
                 format!("unset {name}, then set {variable} or run `goshcoder auth set {provider}`")
             }
         };
+        let billed = if self.key_billed_per_use {
+            ", which is billed per use"
+        } else {
+            ""
+        };
         format!(
-            "{held} is not used: {} To use the {} instead, which is billed per use, {switch}.",
+            "{held} is not used: {} To use {} instead{billed}, {switch}.",
             self.no_sign_in(),
-            self.api,
+            self.key_route,
         )
     }
 }
@@ -1120,6 +1143,86 @@ impl RetiredLogin {
 /// where the plan is used instead. `None` for every other provider.
 pub fn retired_sign_in(provider_id: &str) -> Option<String> {
     RetiredLogin::of(provider_id).map(RetiredLogin::no_sign_in)
+}
+
+/// For a provider GoshCoder used to sign in to: whether an API key for it
+/// is billed per use, which the plan was not. `None` for every other
+/// provider.
+pub fn retired_key_billed_per_use(provider_id: &str) -> Option<bool> {
+    RetiredLogin::of(provider_id).map(|retired| retired.key_billed_per_use)
+}
+
+/// A provider an earlier release had and this one does not: it existed only
+/// to sign in to a subscription as the vendor's own program, which is now
+/// run instead.
+///
+/// Nothing of such a provider is left but its name, which old settings,
+/// saved sessions and `auth.json` entries still carry. A model reference on
+/// it is an unknown model, and a stored credential for it is neither read
+/// nor removed (`goshcoder auth logout` removes it); [`removed_provider`]
+/// is what tells the user where the plan went.
+struct RemovedProvider {
+    id: &'static str,
+    /// The release that removed it.
+    since: &'static str,
+    /// What it signed in to.
+    signed_in_to: &'static str,
+    /// The vendor's own agent, which GoshCoder runs, and its model reference.
+    agent: &'static str,
+    agent_model: &'static str,
+}
+
+const REMOVED_PROVIDERS: &[RemovedProvider] = &[
+    RemovedProvider {
+        id: "meta-muse",
+        since: "1.2.0",
+        signed_in_to: "a Muse Code subscription",
+        agent: "Muse Code",
+        agent_model: "muse-code/default",
+    },
+    RemovedProvider {
+        id: "grok-cli",
+        since: "1.3.0",
+        signed_in_to: "a Grok subscription",
+        agent: "Grok Build",
+        agent_model: "grok-build/default",
+    },
+    RemovedProvider {
+        id: "openai-codex",
+        since: "2.0.0",
+        signed_in_to: "a ChatGPT plan",
+        agent: "Codex",
+        agent_model: "codex-cli/default",
+    },
+    RemovedProvider {
+        id: "github-copilot",
+        since: "2.0.0",
+        signed_in_to: "a GitHub Copilot plan",
+        agent: "GitHub Copilot CLI",
+        agent_model: "copilot-cli/default",
+    },
+];
+
+impl RemovedProvider {
+    fn of(provider_id: &str) -> Option<&'static Self> {
+        REMOVED_PROVIDERS
+            .iter()
+            .find(|removed| removed.id == provider_id)
+    }
+
+    fn message(&self) -> String {
+        format!(
+            "The {} provider was removed in {}: GoshCoder no longer signs in to {}. To use the plan, install {} and run GoshCoder with `-m {}`.",
+            self.id, self.since, self.signed_in_to, self.agent, self.agent_model,
+        )
+    }
+}
+
+/// For a provider an earlier release had and this one does not: that it was
+/// removed and in which release, and how the plan it signed in to is used
+/// now. `None` for every other name, known or not.
+pub fn removed_provider(provider_id: &str) -> Option<String> {
+    RemovedProvider::of(provider_id).map(RemovedProvider::message)
 }
 
 /// A provider and its catalog models. Model accessors always return copies.
@@ -1180,16 +1283,6 @@ fn builtin_data() -> Result<&'static BuiltinData, CatalogError> {
         .map_err(|message| CatalogError::EmbeddedCatalog(message.clone()))
 }
 
-/// The ids of a provider's built-in models (the embedded catalog with its
-/// extras and overrides), empty when the provider has none.
-pub fn builtin_model_ids(provider_id: &str) -> BTreeSet<String> {
-    builtin_data()
-        .ok()
-        .and_then(|data| data.models.get(provider_id))
-        .map(|models| models.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 fn parse_raw_catalog(document: &str, description: &str) -> Result<RawCatalog, CatalogError> {
     serde_json::from_str(document).map_err(|_| {
         CatalogError::EmbeddedCatalog(format!("could not parse {description} as a model catalog"))
@@ -1202,6 +1295,11 @@ fn parse_raw_catalog(document: &str, description: &str) -> Result<RawCatalog, Ca
 /// results do not depend on JSON object iteration order. Generated models win
 /// over duplicate extra models; an override may only target a generated model
 /// and may not rewrite its `id` or `provider` identity.
+///
+/// The generated catalog is pi's, and pi still has the providers in
+/// [`REMOVED_PROVIDERS`]: their models are dropped here, whole, so that a
+/// regenerated `catalog.json` cannot bring one back. The hand-maintained
+/// files may not name such a provider at all.
 fn merge_catalog_documents(
     generated_json: &str,
     extras_json: &str,
@@ -1209,6 +1307,7 @@ fn merge_catalog_documents(
     retired_json: &str,
 ) -> Result<BuiltinData, CatalogError> {
     let mut generated = parse_raw_catalog(generated_json, "catalog.json")?;
+    generated.retain(|provider_id, _| RemovedProvider::of(provider_id).is_none());
     let overrides = parse_raw_catalog(overrides_json, "catalog_overrides.json")?;
 
     for (provider_id, provider_overrides) in overrides {
@@ -1240,6 +1339,11 @@ fn merge_catalog_documents(
 
     let extras = parse_raw_catalog(extras_json, "catalog_extra.json")?;
     for (provider_id, provider_extras) in extras {
+        if RemovedProvider::of(&provider_id).is_some() {
+            return Err(CatalogError::EmbeddedCatalog(format!(
+                "catalog_extra.json lists models for removed provider {provider_id:?}"
+            )));
+        }
         let target = generated.entry(provider_id).or_default();
         for (model_id, model) in provider_extras {
             // Extras exist only for models absent from the generated source.
@@ -1360,9 +1464,9 @@ impl Credential {
         }
     }
 
-    /// Creates an OAuth credential. Login, expiry, and refresh live in
-    /// [`crate::oauth`]; resolution consults them through
-    /// [`Catalog::resolve_auth`].
+    /// Creates a login credential: what a sign-in stores. The one sign-in
+    /// GoshCoder performs lives in [`crate::oauth`], which also says what a
+    /// stored login is worth to a request; [`Catalog::resolve_auth`] asks it.
     pub fn oauth(
         access: impl Into<String>,
         refresh: impl Into<String>,
@@ -1632,10 +1736,10 @@ struct CachedAuthFile {
 
 /// In-memory or auth.json-backed credential storage.
 ///
-/// Reads never wait on writers: a token refresh inside [`Self::modify`] can
-/// take seconds, and provider enumeration keeps working meanwhile. Writers are
-/// serialized in-process by `writer` and across processes by an OS lock on the
-/// sibling `auth.json.lock` file, both with one bounded wait. File writes use
+/// Reads never wait on writers, so provider enumeration keeps working while
+/// another process holds the file. Writers are serialized in-process by
+/// `writer` and across processes by an OS lock on the sibling
+/// `auth.json.lock` file, both with one bounded wait. File writes use
 /// a same-directory private temporary file, `fsync`, and atomic rename; the
 /// final auth.json mode is forced to `0600` on Unix.
 pub struct CredentialStore {
@@ -1793,8 +1897,8 @@ impl CredentialStore {
     /// current entry, matching the prior storage API; use [`Self::delete`] to
     /// remove it deliberately.
     ///
-    /// `update` runs with both writer locks held, so a token refresh inside it
-    /// cannot race another process refreshing the same entry.
+    /// `update` runs with both writer locks held, so two writers never both
+    /// act on the entry as it was.
     pub fn modify<F>(
         &self,
         provider_id: &str,
@@ -1810,9 +1914,9 @@ impl CredentialStore {
             return Ok(current);
         };
 
-        // `update` may have run a long token exchange. Serialize from a fresh
-        // read so a write that reached the file meanwhile (a foreign writer
-        // does not share this lock) is not rolled back for other providers.
+        // `update` may have taken a while. Serialize from a fresh read so a
+        // write that reached the file meanwhile (a foreign writer does not
+        // share this lock) is not rolled back for other providers.
         let mut credentials = self.load_for_update()?;
         credentials.insert(provider_id.to_owned(), next.clone());
         self.store(credentials)?;
@@ -2614,8 +2718,6 @@ pub struct Auth {
     environment: BTreeMap<String, String>,
     headers: AuthHeaders,
     source: String,
-    /// Replaces the model's base URL when the credential names its own.
-    base_url: Option<String>,
     /// Set by [`Catalog::resolve_auth`] for the path that produced this.
     mechanism: AuthMechanism,
 }
@@ -2632,7 +2734,6 @@ impl Auth {
             environment,
             headers,
             source: source.into(),
-            base_url: None,
             mechanism: AuthMechanism::Environment,
         }
     }
@@ -2647,7 +2748,6 @@ impl Auth {
             environment,
             headers,
             source: source.into(),
-            base_url: None,
             mechanism: AuthMechanism::Environment,
         }
     }
@@ -2701,13 +2801,6 @@ impl Auth {
     pub fn is_ambient(&self) -> bool {
         self.api_key.as_deref() == Some(AUTHENTICATED_SENTINEL)
     }
-
-    /// The API base URL the stored credential carries, which requests use
-    /// instead of the model's. Meta returns one with every Muse Code key, so
-    /// it travels with the key rather than living in the catalog.
-    pub fn base_url(&self) -> Option<&str> {
-        self.base_url.as_deref()
-    }
 }
 
 /// The result of model resolution, carrying a model copy and secret-bearing
@@ -2748,45 +2841,12 @@ pub struct Catalog {
     credentials: Option<Arc<CredentialStore>>,
     environment: EnvironmentLookup,
     file_exists: FileExists,
-    oauth_client: Arc<oauth::OAuthClient>,
-    oauth_refresh_failures: Arc<Mutex<BTreeMap<String, OAuthRefreshFailure>>>,
     credential_warning: Arc<Mutex<Option<String>>>,
     dynamic_paths: DynamicPaths,
     /// The gateway-integration state layered over the embedded snapshot.
     /// Clones share it, so a sync performed through one handle is visible to
     /// every other handle on the next read.
     dynamic: Arc<Mutex<Option<Arc<DynamicLayer>>>>,
-}
-
-/// A remembered refresh failure. `fingerprint` ties it to the exact stored
-/// credential that failed, so a login completed by another process (or a
-/// rotation under a non-rotating refresh token) is honoured without a restart.
-struct OAuthRefreshFailure {
-    unauthorized: bool,
-    fingerprint: [u8; 32],
-    /// `None` for an unauthorized failure, which only a new credential fixes.
-    expires_at: Option<Instant>,
-}
-
-impl OAuthRefreshFailure {
-    fn applies_to(&self, fingerprint: &[u8; 32]) -> bool {
-        self.fingerprint == *fingerprint
-            && self
-                .expires_at
-                .is_none_or(|expires_at| Instant::now() < expires_at)
-    }
-}
-
-/// Hashes the fields a refresh depends on, so the failure cache can recognise
-/// the credential without holding a copy of its tokens.
-fn credential_fingerprint(credential: &Credential) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for field in [credential.refresh(), credential.access()] {
-        hasher.update((field.len() as u64).to_le_bytes());
-        hasher.update(field.as_bytes());
-    }
-    hasher.update(credential.expires_at_ms().to_le_bytes());
-    hasher.finalize().into()
 }
 
 impl Catalog {
@@ -2821,16 +2881,12 @@ impl Catalog {
         environment: EnvironmentLookup,
         file_exists: FileExists,
     ) -> Result<Self, CatalogError> {
-        let oauth_client =
-            oauth::OAuthClient::system().map_err(|_| CatalogError::OAuthClientUnavailable)?;
         let dynamic_paths = DynamicPaths::from_environment(&environment);
         Ok(Self {
             data: builtin_data()?,
             credentials,
             environment,
             file_exists,
-            oauth_client: Arc::new(oauth_client),
-            oauth_refresh_failures: Arc::new(Mutex::new(BTreeMap::new())),
             credential_warning: Arc::new(Mutex::new(None)),
             dynamic_paths,
             dynamic: Arc::new(Mutex::new(None)),
@@ -2897,13 +2953,6 @@ impl Catalog {
         layer
     }
 
-    /// Replaces the OAuth client used for stored-credential refreshes, so an
-    /// embedder or test can supply its own transport, clock, and endpoints.
-    pub fn with_oauth_client(mut self, oauth_client: Arc<oauth::OAuthClient>) -> Self {
-        self.oauth_client = oauth_client;
-        self
-    }
-
     pub fn credentials(&self) -> Option<&CredentialStore> {
         self.credentials.as_deref()
     }
@@ -2913,12 +2962,6 @@ impl Catalog {
     /// this so the user learns their auth.json was ignored rather than empty.
     pub fn credential_store_warning(&self) -> Option<String> {
         lock_unpoisoned(&self.credential_warning).clone()
-    }
-
-    /// Clears a cached OAuth-refresh failure after an interactive login
-    /// updates the credential store. Clones of this catalog share the cache.
-    pub fn clear_oauth_refresh_failure(&self, provider_id: &str) {
-        lock_unpoisoned(&self.oauth_refresh_failures).remove(provider_id);
     }
 
     /// Returns every statically known provider ID in lexical order.
@@ -2976,13 +3019,6 @@ impl Catalog {
                 .iter()
                 .filter_map(|model| aperture::apply_proxy_route(model, route))
                 .collect();
-        }
-        // pi's `filterModels`: a Copilot login lists only the models the
-        // account's plan and policies allow; a pasted token lists them all.
-        if id == copilot::PROVIDER_ID
-            && let Some(available) = self.copilot_account_models()
-        {
-            models.retain(|model| available.contains(&model.id));
         }
         let raw_compat = self.data.raw_compat.get(id).cloned().unwrap_or_default();
         Some(Provider {
@@ -3096,18 +3132,6 @@ impl Catalog {
         }
     }
 
-    /// The chat models a stored Copilot login recorded, if it recorded any.
-    fn copilot_account_models(&self) -> Option<BTreeSet<String>> {
-        let stored = self
-            .credentials
-            .as_ref()?
-            .read_raw(copilot::PROVIDER_ID)
-            .ok()??;
-        (*stored.kind() == CredentialKind::OAuth)
-            .then(|| copilot::available_model_ids(&stored))
-            .flatten()
-    }
-
     /// Reads the catalog's injected environment, so request-path settings
     /// follow the same lookup tests substitute.
     pub fn environment_value(&self, name: &str) -> Option<String> {
@@ -3147,8 +3171,8 @@ impl Catalog {
     ///
     /// Ordinary resolution takes the first credential in its precedence
     /// order, which is right for the session's own model and wrong for a
-    /// caller the user gave a billing choice to: a stored subscription login
-    /// that is removed would otherwise hand the request to an API key that
+    /// caller the user gave a billing choice to: a stored credential that
+    /// is removed would otherwise hand the request to an API key that
     /// happens to be in the environment. The one mechanism that can be asked
     /// for from behind another is the environment key, which a stored
     /// credential shadows.
@@ -3158,7 +3182,7 @@ impl Catalog {
         required: AuthMechanism,
     ) -> Result<Auth, CatalogError> {
         if required == AuthMechanism::Environment {
-            // Looked up first and past the stored credential, so a broken
+            // Looked up first and past the stored credential, so an expired
             // stored login cannot fail a request that never meant to use it.
             return match self.resolve_auth_with_optional_key(provider_id, None, true)? {
                 Some(auth) if auth.mechanism() == required => Ok(auth),
@@ -3183,8 +3207,8 @@ impl Catalog {
     }
 
     /// Which mechanism [`Self::resolve_auth`] would use for a provider right
-    /// now, decided as [`Self::has_credential`] is: without refreshing an
-    /// OAuth token, so a settings screen can ask about every provider.
+    /// now, decided as [`Self::has_credential`] is: without running a
+    /// `!command` key, so a settings screen can ask about every provider.
     pub fn auth_overview(&self, provider_id: &str) -> AuthOverview {
         let Some(definition) = provider_definition(provider_id) else {
             return AuthOverview::default();
@@ -3216,9 +3240,7 @@ impl Catalog {
             Some(CredentialKind::OAuth) if definition.supports_oauth => {
                 Some(AuthMechanism::OauthLogin)
             }
-            Some(CredentialKind::ApiKey) if definition.auth_kind != AuthKind::OAuthOnly => {
-                Some(AuthMechanism::StoredKey)
-            }
+            Some(CredentialKind::ApiKey) => Some(AuthMechanism::StoredKey),
             _ => None,
         };
 
@@ -3242,8 +3264,6 @@ impl Catalog {
             // A stored entry owns the provider even when it is of a kind the
             // provider cannot use, exactly as resolution treats it.
             stored_mechanism
-        } else if definition.auth_kind == AuthKind::OAuthOnly {
-            None
         } else {
             // No stored entry: only the environment and the gateway files
             // are consulted, neither of which blocks.
@@ -3257,7 +3277,6 @@ impl Catalog {
         // Nor is one in the variable resolution would read: there is then no
         // environment key to ask for.
         let environment_shadowed = !environment.is_empty()
-            && definition.auth_kind != AuthKind::OAuthOnly
             && matches!(
                 active,
                 Some(AuthMechanism::OauthLogin | AuthMechanism::StoredKey)
@@ -3294,9 +3313,6 @@ impl Catalog {
         }
 
         if let Some(override_key) = override_key {
-            if definition.auth_kind == AuthKind::OAuthOnly {
-                return Ok(None);
-            }
             let override_credential = Credential::api_key(override_key);
             return Ok(self
                 .build_api_key_auth(definition, Some(&override_credential), "override")
@@ -3316,13 +3332,11 @@ impl Catalog {
         }
         // A proxied non-passthrough provider replaces its api-key auth with
         // the gateway placeholder so it stays in the model picker without a
-        // local key. A stored OAuth credential is still sent: upstream only
-        // replaces the api-key resolver on the wrapped provider
-        // (`proxy/runtime.ts`), and some adapters need the real token to
-        // build their request (Codex reads its account id from the JWT), so
-        // a placeholder would fail them before the gateway sees anything. A
-        // refresh failure falls back to the placeholder rather than
-        // surfacing, because the gateway can still serve the request.
+        // local key. A stored login is still sent: upstream only replaces
+        // the api-key resolver on the wrapped provider
+        // (`proxy/runtime.ts`). One that has expired falls back to the
+        // placeholder rather than surfacing, because the gateway can still
+        // serve the request.
         if let Some(route) = layer.aperture.routes.get(provider_id)
             && !route.passthrough
         {
@@ -3338,7 +3352,7 @@ impl Catalog {
                 if !definition.supports_oauth {
                     return Ok(None);
                 }
-                if let Ok(Some(auth)) = self.resolve_stored_oauth(provider_id, &stored) {
+                if let Ok(Some(auth)) = self.resolve_stored_login(provider_id, &stored) {
                     return Ok(Some(auth.via(AuthMechanism::OauthLogin)));
                 }
             }
@@ -3353,29 +3367,23 @@ impl Catalog {
         {
             match stored.kind() {
                 CredentialKind::ApiKey => {
-                    if definition.auth_kind == AuthKind::OAuthOnly {
-                        return Ok(None);
-                    }
                     return Ok(self
                         .build_api_key_auth(definition, Some(&stored), "stored credential")
                         .map(|auth| auth.via(AuthMechanism::StoredKey)));
                 }
                 CredentialKind::OAuth => {
-                    // An OAuth credential owns its provider. Do not silently
-                    // fall back to an ambient API key if refresh fails, or
+                    // A stored login owns its provider. Do not silently
+                    // fall back to an ambient API key if it has expired, or
                     // if the provider has no sign-in (any more) to use the
                     // login with: that resolves to nothing, here.
                     return Ok(self
-                        .resolve_stored_oauth(provider_id, &stored)?
+                        .resolve_stored_login(provider_id, &stored)?
                         .map(|auth| auth.via(AuthMechanism::OauthLogin)));
                 }
                 CredentialKind::Other(_) => return Ok(None),
             }
         }
 
-        if definition.auth_kind == AuthKind::OAuthOnly {
-            return Ok(None);
-        }
         let auth = self.build_api_key_auth(definition, None, "").map(|auth| {
             let mechanism = if auth.is_ambient() {
                 AuthMechanism::Ambient
@@ -3421,7 +3429,12 @@ impl Catalog {
         }
     }
 
-    fn resolve_stored_oauth(
+    /// The auth a login stored for the provider gives a request. `Ok(None)`
+    /// is a login for a provider GoshCoder has no use of one for (another
+    /// tool's, or a sign-in it no longer performs); an error is one it would
+    /// use that has run out. Nothing is renewed and nothing is written:
+    /// [`oauth::stored_login_key`] says what each kind of login is worth.
+    fn resolve_stored_login(
         &self,
         provider_id: &str,
         stored: &Credential,
@@ -3429,69 +3442,16 @@ impl Catalog {
         let Some(provider) = oauth::OAuthProviderId::parse(provider_id) else {
             return Ok(None);
         };
-        let Some(store) = self.credentials.as_deref() else {
-            return Ok(None);
-        };
-
-        let fingerprint = credential_fingerprint(stored);
-        if self.oauth_client.credential_needs_refresh(stored) {
-            let mut failures = lock_unpoisoned(&self.oauth_refresh_failures);
-            let remembered = failures
-                .get(provider_id)
-                .map(|failure| (failure.applies_to(&fingerprint), failure.unauthorized));
-            match remembered {
-                Some((true, unauthorized)) => {
-                    return Err(CatalogError::OAuthRefreshFailed {
-                        provider_id: provider_id.to_owned(),
-                        unauthorized,
-                    });
-                }
-                Some((false, _)) => {
-                    failures.remove(provider_id);
-                }
-                None => {}
-            }
-        }
-
-        let environment = oauth::CatalogEnvironment::new(Arc::clone(&self.environment));
-        // Nobody is waiting on this refresh interactively, so it gets a fixed
-        // budget rather than the transport's full retry allowance.
-        let cancellation = oauth::CancellationToken::with_timeout(INCIDENTAL_OAUTH_REFRESH_TIMEOUT);
-        match self
-            .oauth_client
-            .resolve_stored_oauth(provider, store, &environment, &cancellation)
-        {
-            Ok(Some(auth)) => {
-                self.clear_oauth_refresh_failure(provider_id);
-                let base_url = auth.base_url().map(str::to_owned);
-                let (api_key, headers, source) = auth.into_parts();
-                let mut auth = match api_key {
-                    Some(api_key) => Auth::with_api_key(api_key, BTreeMap::new(), headers, source),
-                    None => Auth::without_api_key(BTreeMap::new(), headers, source),
-                };
-                auth.base_url = base_url;
-                Ok(Some(auth))
-            }
-            Ok(None) => {
-                self.clear_oauth_refresh_failure(provider_id);
-                Ok(None)
-            }
-            Err(error) => {
-                let unauthorized = error.is_unauthorized();
-                lock_unpoisoned(&self.oauth_refresh_failures).insert(
-                    provider_id.to_owned(),
-                    OAuthRefreshFailure {
-                        unauthorized,
-                        fingerprint,
-                        expires_at: (!unauthorized)
-                            .then(|| Instant::now() + TRANSIENT_OAUTH_FAILURE_TTL),
-                    },
-                );
-                Err(CatalogError::OAuthRefreshFailed {
-                    provider_id: provider_id.to_owned(),
-                    unauthorized,
-                })
-            }
+        match oauth::stored_login_key(provider, stored, SystemTime::now()) {
+            Some(key) => Ok(Some(Auth::with_api_key(
+                key.to_owned(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                "OAuth",
+            ))),
+            None => Err(CatalogError::StoredLoginExpired {
+                provider_id: provider_id.to_owned(),
+            }),
         }
     }
 
@@ -3511,8 +3471,8 @@ impl Catalog {
             AuthKind::AmbientBedrock => self.resolve_bedrock_auth(credential, source),
             AuthKind::Vertex => self.resolve_vertex_auth(credential, source),
             AuthKind::MetaBearer => self.resolve_meta_auth(definition, credential, source),
-            // Neither kind takes a key of GoshCoder's.
-            AuthKind::OAuthOnly | AuthKind::Agent => None,
+            // A coding agent takes no key of GoshCoder's.
+            AuthKind::Agent => None,
         }
     }
 
@@ -3862,25 +3822,23 @@ impl Catalog {
 
     /// Reports whether the provider has a usable credential.
     ///
-    /// A stored OAuth credential that cannot be refreshed counts as not
-    /// configured here; [`Self::resolve_auth`] still reports that failure for
-    /// the provider itself, so one dead login never hides every other provider.
+    /// A stored login that has expired counts as not configured here;
+    /// [`Self::resolve_auth`] still reports that failure for the provider
+    /// itself, so one dead login never hides every other provider.
     pub fn is_configured(&self, provider_id: &str) -> Result<bool, CatalogError> {
         match self.resolve_auth(provider_id) {
             Ok(auth) => Ok(auth.is_some()),
-            Err(CatalogError::OAuthRefreshFailed { .. }) => Ok(false),
+            Err(CatalogError::StoredLoginExpired { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    /// Whether a provider has a credential, decided without refreshing an
-    /// OAuth token or running a `!command` key. [`Self::is_configured`] can do
-    /// both, which is too slow for the interface thread: the `/login` picker
-    /// asks about every provider at once, and each refresh may wait up to its
-    /// whole timeout. A stored login counts even when its access token has
-    /// expired, since using it refreshes it; one for a provider GoshCoder
-    /// has no sign-in for does not, and neither does a token of a sign-in
-    /// it no longer performs ([`Self::retired_login`]).
+    /// Whether a provider has a credential, decided without running a
+    /// `!command` key. [`Self::is_configured`] can run one, which is too
+    /// slow for the interface thread: the `/login` picker asks about every
+    /// provider at once. A stored login counts while it can be used; one for
+    /// a provider GoshCoder has no sign-in for does not, and neither does a
+    /// token of a sign-in it no longer performs ([`Self::retired_login`]).
     pub fn has_credential(&self, provider_id: &str) -> bool {
         let Some(definition) = provider_definition(provider_id) else {
             return false;
@@ -3892,8 +3850,11 @@ impl Catalog {
             && let Ok(Some(stored)) = store.read_raw(provider_id)
         {
             return match stored.kind() {
-                CredentialKind::ApiKey => definition.auth_kind != AuthKind::OAuthOnly,
-                CredentialKind::OAuth => definition.supports_oauth,
+                CredentialKind::ApiKey => true,
+                CredentialKind::OAuth => {
+                    definition.supports_oauth
+                        && matches!(self.resolve_stored_login(provider_id, &stored), Ok(Some(_)))
+                }
                 CredentialKind::Other(_) => false,
             };
         }
@@ -3909,9 +3870,8 @@ impl Catalog {
     ///
     /// This is the reason behind a provider that reads as not configured
     /// while a key for it sits in the environment. The order is
-    /// [`Self::resolve_auth`]'s, walked without the network: a stored login
-    /// is recognised by its type and never refreshed, and a `!command` key
-    /// is looked at only once a request has run it.
+    /// [`Self::resolve_auth`]'s: a stored login is recognised by its type,
+    /// and a `!command` key is looked at only once a request has run it.
     pub fn retired_login(&self, provider_id: &str) -> Option<String> {
         self.retired_holder(provider_id, false)
             .map(|(retired, holder)| retired.message(holder))
@@ -4026,11 +3986,9 @@ impl Catalog {
     /// exactly one configured provider offers it.
     pub fn resolve_model(&self, reference: &str) -> Result<ResolvedModel, CatalogError> {
         if let Some((provider_id, model_id)) = reference.split_once('/') {
-            let model =
-                self.model(provider_id, model_id)
-                    .ok_or_else(|| CatalogError::UnknownModel {
-                        reference: reference.to_owned(),
-                    })?;
+            let model = self
+                .model(provider_id, model_id)
+                .ok_or_else(|| unknown_model(reference))?;
             let auth = self
                 .resolve_auth(provider_id)?
                 .ok_or_else(|| self.not_configured(provider_id, false))?;
@@ -4087,25 +4045,17 @@ impl Catalog {
         reference: &str,
         required: AuthMechanism,
     ) -> Result<ResolvedModel, CatalogError> {
-        let (provider_id, model_id) =
-            reference
-                .split_once('/')
-                .ok_or_else(|| CatalogError::UnknownModel {
-                    reference: reference.to_owned(),
-                })?;
-        let model =
-            self.model(provider_id, model_id)
-                .ok_or_else(|| CatalogError::UnknownModel {
-                    reference: reference.to_owned(),
-                })?;
+        let (provider_id, model_id) = reference
+            .split_once('/')
+            .ok_or_else(|| unknown_model(reference))?;
+        let model = self
+            .model(provider_id, model_id)
+            .ok_or_else(|| unknown_model(reference))?;
         let auth = self.resolve_auth_requiring(provider_id, required)?;
         Ok(self.resolved_model(model, auth))
     }
 
-    fn resolved_model(&self, mut model: llm::Model, auth: Auth) -> ResolvedModel {
-        if let Some(base_url) = auth.base_url() {
-            model.base_url = base_url.to_owned();
-        }
+    fn resolved_model(&self, model: llm::Model, auth: Auth) -> ResolvedModel {
         let mut effective_headers: AuthHeaders =
             resolve_headers(&model.headers, auth.environment(), &self.environment)
                 .into_iter()
@@ -4119,6 +4069,17 @@ impl Catalog {
             auth,
             effective_headers,
         }
+    }
+}
+
+/// The error for a model reference the catalog has no model for, with what
+/// became of its provider when that is one this version no longer has.
+fn unknown_model(reference: &str) -> CatalogError {
+    CatalogError::UnknownModel {
+        reference: reference.to_owned(),
+        removed: reference
+            .split_once('/')
+            .and_then(|(provider_id, _)| removed_provider(provider_id)),
     }
 }
 
@@ -4255,12 +4216,13 @@ impl DynamicLayer {
 }
 
 /// The provider that serves, over its API, the models a driven agent runs.
+/// GitHub Copilot CLI has none: its models are other vendors', served by
+/// GitHub under its own names and sizes.
 fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         crate::agents_muse::PROVIDER_ID => Some("meta"),
-        crate::agents_codex::PROVIDER_ID => Some("openai-codex"),
+        crate::agents_codex::PROVIDER_ID => Some("openai"),
         crate::agents_claude::PROVIDER_ID => Some("anthropic"),
-        crate::agents_acp::COPILOT_PROVIDER_ID => Some("github-copilot"),
         crate::agents_acp::PROVIDER_ID => Some("google"),
         crate::agents_acp::KIMI_PROVIDER_ID => Some("kimi-coding"),
         crate::agents_acp::VIBE_PROVIDER_ID => Some("mistral"),
@@ -4444,7 +4406,7 @@ mod tests {
     use serde_json::json;
     use std::{
         fs, process,
-        sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
+        sync::{Arc, atomic::AtomicU64, mpsc},
     };
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -4953,6 +4915,50 @@ mod tests {
         );
         let unknown = json!({"example": {"no-such-model": "typo"}}).to_string();
         assert!(merge_catalog_documents(&generated, &extras, &overrides, &unknown).is_err());
+
+        // pi's catalog still lists the providers this version removed. Their
+        // models are dropped whole, and the hand-maintained files may not
+        // bring one back or correct one.
+        let model = |provider: &str| {
+            json!({
+                "model": {
+                    "id": "model",
+                    "name": "generated",
+                    "api": "openai-completions",
+                    "provider": provider,
+                    "baseUrl": "https://example.test/v1",
+                    "reasoning": false,
+                    "input": ["text"],
+                    "cost": {},
+                    "contextWindow": 1,
+                    "maxTokens": 1
+                }
+            })
+        };
+        for removed in ["meta-muse", "grok-cli", "openai-codex", "github-copilot"] {
+            let upstream = json!({"example": model("example"), removed: model(removed)});
+            let merged = merge_catalog_documents(&upstream.to_string(), "{}", "{}", "{}")
+                .expect("merge catalog");
+            assert_eq!(
+                merged.models.keys().cloned().collect::<Vec<_>>(),
+                ["example"],
+                "{removed}"
+            );
+            let named = json!({removed: model(removed)}).to_string();
+            let patch = json!({removed: {"model": {"name": "patched"}}}).to_string();
+            let retire = json!({removed: {"model": "gone"}}).to_string();
+            for (extras, overrides, retired) in [
+                (named.as_str(), "{}", "{}"),
+                ("{}", patch.as_str(), "{}"),
+                ("{}", "{}", retire.as_str()),
+            ] {
+                assert!(
+                    merge_catalog_documents(&upstream.to_string(), extras, overrides, retired)
+                        .is_err(),
+                    "{removed}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5294,24 +5300,27 @@ mod tests {
         );
     }
 
+    /// The one login GoshCoder makes, OpenRouter's, stores the key it
+    /// minted. It owns the provider ahead of a key in the environment.
     #[test]
-    fn stored_oauth_is_resolved_without_falling_back_to_ambient_auth() {
+    fn a_stored_login_is_used_ahead_of_an_environment_key() {
         let store = Arc::new(CredentialStore::in_memory());
         store
-            .put("xai", Credential::oauth("access", "refresh", i64::MAX))
-            .expect("store OAuth credential");
+            .put("openrouter", Credential::oauth("minted-key", "", i64::MAX))
+            .expect("store the login");
         let catalog = Catalog::with_environment_and_file_exists(
             Some(store),
-            test_environment(&[("XAI_API_KEY", "ambient-key")]),
+            test_environment(&[("OPENROUTER_API_KEY", "ambient-key")]),
             Arc::new(|_| false),
         )
         .expect("catalog");
         let auth = catalog
-            .resolve_auth("xai")
+            .resolve_auth("openrouter")
             .expect("resolve auth")
-            .expect("stored OAuth auth");
+            .expect("the stored login");
         assert_eq!(auth.source(), "OAuth");
-        assert_eq!(auth.api_key(), Some("access"));
+        assert_eq!(auth.api_key(), Some("minted-key"));
+        assert!(auth.headers().is_empty());
     }
 
     #[test]
@@ -5363,15 +5372,15 @@ mod tests {
     fn resolution_names_the_mechanism_each_credential_came_from() {
         let store = Arc::new(CredentialStore::in_memory());
         store
-            .put("xai", Credential::oauth("access", "refresh", i64::MAX))
-            .expect("store OAuth credential");
+            .put("openrouter", Credential::oauth("access", "", i64::MAX))
+            .expect("store the login");
         store
             .put("groq", Credential::api_key("stored-groq"))
             .expect("store API key");
         let catalog = catalog_with_store(
             store,
             &[
-                ("XAI_API_KEY", "ambient-key"),
+                ("OPENROUTER_API_KEY", "ambient-key"),
                 ("OPENAI_API_KEY", "openai-key"),
                 ("GROQ_API_KEY", "ambient-groq"),
             ],
@@ -5382,7 +5391,7 @@ mod tests {
                 .expect("resolve")
                 .map(|auth| auth.mechanism())
         };
-        assert_eq!(mechanism("xai"), Some(AuthMechanism::OauthLogin));
+        assert_eq!(mechanism("openrouter"), Some(AuthMechanism::OauthLogin));
         assert_eq!(mechanism("groq"), Some(AuthMechanism::StoredKey));
         assert_eq!(mechanism("openai"), Some(AuthMechanism::Environment));
         assert_eq!(mechanism("mistral"), None);
@@ -5396,14 +5405,14 @@ mod tests {
 
         // The screen-safe overview agrees with what resolution does, and
         // says when an environment key sits behind a stored credential.
-        for provider in ["xai", "groq", "openai", "mistral"] {
+        for provider in ["openrouter", "groq", "openai", "mistral"] {
             assert_eq!(
                 catalog.auth_overview(provider).active,
                 mechanism(provider),
                 "{provider}"
             );
         }
-        assert!(catalog.auth_overview("xai").environment_shadowed);
+        assert!(catalog.auth_overview("openrouter").environment_shadowed);
         assert!(catalog.auth_overview("groq").environment_shadowed);
         assert!(!catalog.auth_overview("openai").environment_shadowed);
         assert_eq!(
@@ -5416,30 +5425,31 @@ mod tests {
     fn a_required_mechanism_is_used_or_refused_and_never_substituted() {
         let store = Arc::new(CredentialStore::in_memory());
         store
-            .put("xai", Credential::oauth("access", "refresh", i64::MAX))
-            .expect("store OAuth credential");
-        let catalog = catalog_with_store(Arc::clone(&store), &[("XAI_API_KEY", "ambient-key")]);
+            .put("openrouter", Credential::oauth("minted-key", "", i64::MAX))
+            .expect("store the login");
+        let catalog =
+            catalog_with_store(Arc::clone(&store), &[("OPENROUTER_API_KEY", "ambient-key")]);
         let login = catalog
-            .resolve_auth_requiring("xai", AuthMechanism::OauthLogin)
+            .resolve_auth_requiring("openrouter", AuthMechanism::OauthLogin)
             .expect("the stored login");
-        assert_eq!(login.api_key(), Some("access"));
+        assert_eq!(login.api_key(), Some("minted-key"));
         // The environment key can be asked for explicitly from behind it.
         let key = catalog
-            .resolve_auth_requiring("xai", AuthMechanism::Environment)
+            .resolve_auth_requiring("openrouter", AuthMechanism::Environment)
             .expect("the environment key");
         assert_eq!(key.api_key(), Some("ambient-key"));
 
         // Logging out leaves the environment key as what ordinary
         // resolution finds. A request pinned to the login is refused.
-        store.delete("xai").expect("log out");
+        store.delete("openrouter").expect("log out");
         assert_eq!(
             catalog
-                .resolve_auth("xai")
+                .resolve_auth("openrouter")
                 .expect("resolve")
                 .map(|auth| auth.mechanism()),
             Some(AuthMechanism::Environment)
         );
-        match catalog.resolve_auth_requiring("xai", AuthMechanism::OauthLogin) {
+        match catalog.resolve_auth_requiring("openrouter", AuthMechanism::OauthLogin) {
             Err(CatalogError::AuthMechanismMismatch {
                 required: AuthMechanism::OauthLogin,
                 actual: Some(AuthMechanism::Environment),
@@ -5448,7 +5458,7 @@ mod tests {
             _ => panic!("a pinned login must not become an environment key"),
         }
         let model_id = catalog
-            .provider("xai")
+            .provider("openrouter")
             .expect("provider")
             .models()
             .into_iter()
@@ -5456,7 +5466,7 @@ mod tests {
             .expect("a model")
             .id;
         let error = catalog
-            .resolve_model_requiring(&format!("xai/{model_id}"), AuthMechanism::OauthLogin)
+            .resolve_model_requiring(&format!("openrouter/{model_id}"), AuthMechanism::OauthLogin)
             .err()
             .expect("refused")
             .to_string();
@@ -5494,80 +5504,21 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// A token endpoint whose status the test flips between calls. It also
-    /// records the deadline each request arrived with.
-    struct ScriptedTransport {
-        status: Mutex<u16>,
-        calls: AtomicU64,
-        budgets: Mutex<Vec<Option<Duration>>>,
-    }
-
-    impl ScriptedTransport {
-        fn with_status(status: u16) -> Arc<Self> {
-            Arc::new(Self {
-                status: Mutex::new(status),
-                calls: AtomicU64::new(0),
-                budgets: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn calls(&self) -> u64 {
-            self.calls.load(Ordering::Relaxed)
-        }
-    }
-
-    impl oauth::OAuthTransport for ScriptedTransport {
-        fn execute(
-            &self,
-            _: oauth::OAuthRequest,
-            cancellation: &oauth::CancellationToken,
-        ) -> oauth::Result<oauth::OAuthResponse> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            lock_unpoisoned(&self.budgets).push(cancellation.remaining());
-            let status = *lock_unpoisoned(&self.status);
-            let body = if status == 200 {
-                br#"{"access_token":"fresh-access","refresh_token":"fresh-refresh","expires_in":3600}"#
-                    .to_vec()
-            } else {
-                br#"{"error":"server_error"}"#.to_vec()
-            };
-            Ok(oauth::OAuthResponse { status, body })
-        }
-    }
-
-    fn scripted_catalog(
-        store: Arc<CredentialStore>,
-        transport: Arc<ScriptedTransport>,
-        values: &[(&str, &str)],
-    ) -> Catalog {
-        let client = oauth::OAuthClient::new(
-            transport,
-            Arc::new(oauth::SystemClock),
-            Arc::new(oauth::NoopBrowser),
-            oauth::OAuthEndpoints::default(),
-        );
-        Catalog::with_environment_and_file_exists(
-            Some(store),
-            test_environment(values),
-            Arc::new(|_| false),
-        )
-        .expect("catalog")
-        .with_oauth_client(Arc::new(client))
-    }
-
+    /// Nothing renews a login. One another tool stored that has run out is
+    /// that provider's problem, said plainly: it does not hide the other
+    /// providers, and no key in the environment takes its place.
     #[test]
-    fn oauth_refresh_failure_leaves_other_providers_configured() {
-        // xAI's refresh looks up its endpoints and then asks for the token.
-        const CALLS_PER_REFRESH: u64 = 2;
+    fn an_expired_stored_login_is_reported_and_leaves_other_providers_configured() {
         let store = Arc::new(CredentialStore::in_memory());
         store
-            .put("xai", Credential::oauth("stale", "dead-refresh", 0))
+            .put("radius", Credential::oauth("stale", "pi-refresh", 1))
             .expect("store expired credential");
-        let transport = ScriptedTransport::with_status(401);
-        let catalog = scripted_catalog(
+        let catalog = catalog_with_store(
             Arc::clone(&store),
-            Arc::clone(&transport),
-            &[("OPENAI_API_KEY", "openai-key")],
+            &[
+                ("OPENAI_API_KEY", "openai-key"),
+                ("RADIUS_API_KEY", "radius-key"),
+            ],
         );
 
         assert_eq!(
@@ -5576,76 +5527,69 @@ mod tests {
                 .expect("one dead login does not fail enumeration"),
             vec!["openai"]
         );
-        match catalog.resolve_auth("xai") {
-            Err(CatalogError::OAuthRefreshFailed {
-                provider_id,
-                unauthorized: true,
-            }) => assert_eq!(provider_id, "xai"),
-            _ => panic!("a rejected refresh token is reported as unauthorized"),
-        }
+        let error = match catalog.resolve_auth("radius") {
+            Err(error @ CatalogError::StoredLoginExpired { .. }) => error.to_string(),
+            _ => panic!("an expired login is reported as one"),
+        };
         assert_eq!(
-            transport.calls(),
-            CALLS_PER_REFRESH,
-            "an unauthorized failure is not retried"
+            error,
+            "the login stored for \"radius\" has expired or holds no token, and GoshCoder cannot renew it; sign in again with the tool that stored it, or run `goshcoder auth logout radius` and use an API key"
         );
-        assert!(
-            lock_unpoisoned(&transport.budgets)[0]
-                .is_some_and(|budget| budget <= INCIDENTAL_OAUTH_REFRESH_TIMEOUT),
-            "an incidental refresh carries a bounded deadline"
-        );
-
-        // A login completed elsewhere replaces the credential; the remembered
-        // failure belongs to the old one and must not mask the new login.
-        store
-            .put(
-                "xai",
-                Credential::oauth("relogin-access", "relogin-refresh", i64::MAX),
-            )
-            .expect("store fresh credential");
-        let auth = catalog
-            .resolve_auth("xai")
-            .expect("resolve")
-            .expect("fresh credential resolves");
-        assert_eq!(auth.api_key(), Some("relogin-access"));
-        assert_eq!(transport.calls(), CALLS_PER_REFRESH);
-
-        // A transient failure is remembered only for a while.
-        *lock_unpoisoned(&transport.status) = 503;
-        store
-            .put("xai", Credential::oauth("stale", "flaky-refresh", 0))
-            .expect("store expiring credential");
-        match catalog.resolve_auth("xai") {
-            Err(CatalogError::OAuthRefreshFailed {
-                unauthorized: false,
-                ..
-            }) => {}
-            _ => panic!("a 5xx is reported as transient"),
-        }
+        assert!(!catalog.is_configured("radius").expect("configured"));
+        assert!(!catalog.has_credential("radius"));
+        // The stored entry is as it was: nothing was refreshed or written.
+        let kept = store.read_raw("radius").expect("read").expect("kept");
+        assert_eq!((kept.access(), kept.refresh()), ("stale", "pi-refresh"));
+        assert_eq!(kept.expires_at_ms(), 1);
+        // The environment key is used when asked for by name, and only then.
         assert_eq!(
             catalog
-                .configured_provider_ids()
-                .expect("enumeration survives a transient failure"),
-            vec!["openai"]
+                .resolve_auth_requiring("radius", AuthMechanism::Environment)
+                .expect("asked for explicitly")
+                .api_key(),
+            Some("radius-key")
         );
-        assert_eq!(
-            transport.calls(),
-            2 * CALLS_PER_REFRESH,
-            "a transient failure is not retried inside its TTL"
-        );
-        {
-            let mut failures = lock_unpoisoned(&catalog.oauth_refresh_failures);
-            let failure = failures.get_mut("xai").expect("failure is remembered");
-            assert!(failure.expires_at.is_some(), "transient failures expire");
-            failure.expires_at = Some(Instant::now());
-        }
-        *lock_unpoisoned(&transport.status) = 200;
+
+        // The tool that owns the login renews it; that is used at once.
+        store
+            .put(
+                "radius",
+                Credential::oauth("renewed", "pi-refresh", i64::MAX),
+            )
+            .expect("store renewed credential");
         let auth = catalog
-            .resolve_auth("xai")
+            .resolve_auth("radius")
             .expect("resolve")
-            .expect("refresh is retried once the TTL passes");
-        assert_eq!(auth.api_key(), Some("fresh-access"));
-        assert_eq!(transport.calls(), 3 * CALLS_PER_REFRESH);
-        assert!(lock_unpoisoned(&catalog.oauth_refresh_failures).is_empty());
+            .expect("the renewed login");
+        assert_eq!(auth.api_key(), Some("renewed"));
+        assert_eq!(auth.mechanism(), AuthMechanism::OauthLogin);
+        assert!(catalog.has_credential("radius"));
+
+        // OpenRouter's login is a key, which no expiry applies to; one
+        // without a key in it is said to be unusable, with the way back.
+        store
+            .put("openrouter", Credential::oauth("minted-key", "", 1))
+            .expect("store");
+        assert_eq!(
+            catalog
+                .resolve_auth("openrouter")
+                .expect("resolve")
+                .expect("the minted key")
+                .api_key(),
+            Some("minted-key")
+        );
+        store
+            .put("openrouter", Credential::oauth("", "", i64::MAX))
+            .expect("store");
+        let error = catalog
+            .resolve_auth("openrouter")
+            .err()
+            .expect("no key to use")
+            .to_string();
+        assert!(
+            error.ends_with("run `goshcoder auth login openrouter`"),
+            "{error}"
+        );
     }
 
     // Ageing the lock opens a directory as a file, which Windows refuses.
@@ -6098,10 +6042,14 @@ mod tests {
         let catalog = muse_catalog(store.clone(), &agent_dir);
 
         assert!(catalog.provider("meta-muse").is_none());
-        assert!(matches!(
-            catalog.resolve_model("meta-muse/muse-spark-1.3"),
-            Err(CatalogError::UnknownModel { .. })
-        ));
+        assert_eq!(
+            catalog
+                .resolve_model("meta-muse/muse-spark-1.3")
+                .err()
+                .expect("an unknown model")
+                .to_string(),
+            "unknown model \"meta-muse/muse-spark-1.3\". The meta-muse provider was removed in 1.2.0: GoshCoder no longer signs in to a Muse Code subscription. To use the plan, install Muse Code and run GoshCoder with `-m muse-code/default`."
+        );
         // It does not sign anything else in, the Meta API least of all.
         assert!(!catalog.is_configured("meta").expect("status"));
         assert!(
@@ -6139,8 +6087,17 @@ mod tests {
         // does not have, which is an error to report and not a panic.
         assert!(matches!(
             catalog.resolve_model("grok-cli/grok-4.3"),
-            Err(CatalogError::UnknownModel { .. })
+            Err(CatalogError::UnknownModel {
+                removed: Some(_),
+                ..
+            })
         ));
+        assert_eq!(
+            removed_provider("grok-cli").as_deref(),
+            Some(
+                "The grok-cli provider was removed in 1.3.0: GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`."
+            )
+        );
         assert!(catalog.model("grok-cli", "grok-4.3").is_none());
         assert!(catalog.resolve_auth("grok-cli").expect("resolve").is_none());
         assert!(!catalog.has_credential("grok-cli"));
@@ -6155,6 +6112,169 @@ mod tests {
                 .is_empty()
         );
         assert!(store.read_raw("grok-cli").expect("read").is_some());
+    }
+
+    /// The `openai-codex` and `github-copilot` providers are gone, as
+    /// `grok-cli` and `meta-muse` are: a ChatGPT or Copilot plan is used by
+    /// running Codex or GitHub Copilot CLI. pi's catalog still lists their
+    /// models and none of them is offered; what a login left in `auth.json`
+    /// signs nothing in and stays where it is; and a reference to one of
+    /// their models is an unknown model that says where the plan went.
+    #[test]
+    fn the_codex_and_copilot_providers_are_gone_and_say_what_replaced_them() {
+        let generated = parse_raw_catalog(CATALOG_JSON, "catalog.json").expect("generated");
+        let store = Arc::new(CredentialStore::in_memory());
+        let mut codex = Credential::oauth("chatgpt-access", "chatgpt-refresh", i64::MAX);
+        codex
+            .set_extra("accountId", json!("acct-1"))
+            .expect("extra");
+        store.put("openai-codex", codex).expect("store");
+        let mut copilot = Credential::oauth("tid=t1;exp=4000000000", "gho_token", i64::MAX);
+        copilot
+            .set_extra("availableModelIds", json!(["gpt-6.2-sol"]))
+            .expect("extra");
+        store.put("github-copilot", copilot).expect("store");
+        let catalog = catalog_with_store(
+            store.clone(),
+            &[
+                ("COPILOT_GITHUB_TOKEN", "gho_environment"),
+                ("OPENAI_API_KEY", "openai-key"),
+            ],
+        );
+
+        for (removed, agent, plan) in [
+            ("openai-codex", "codex-cli", "a ChatGPT plan"),
+            ("github-copilot", "copilot-cli", "a GitHub Copilot plan"),
+        ] {
+            let upstream = generated
+                .get(removed)
+                .unwrap_or_else(|| panic!("pi's catalog lists {removed}"));
+            assert!(!upstream.is_empty(), "{removed}");
+            assert!(catalog.provider(removed).is_none(), "{removed}");
+            assert!(!catalog.provider_ids().iter().any(|id| id == removed));
+            assert!(
+                !catalog
+                    .builtin_provider_ids()
+                    .iter()
+                    .any(|id| id == removed)
+            );
+            let message = format!(
+                "The {removed} provider was removed in 2.0.0: GoshCoder no longer signs in to {plan}. To use the plan, install {} and run GoshCoder with `-m {agent}/default`.",
+                catalog.provider(agent).expect("the agent").name
+            );
+            assert_eq!(removed_provider(removed), Some(message.clone()));
+            for model_id in upstream.keys().map(String::as_str).chain(["no-such"]) {
+                let reference = format!("{removed}/{model_id}");
+                assert!(catalog.model(removed, model_id).is_none(), "{reference}");
+                assert_eq!(
+                    catalog
+                        .resolve_model(&reference)
+                        .err()
+                        .unwrap_or_else(|| panic!("{reference} resolved"))
+                        .to_string(),
+                    format!("unknown model {reference:?}. {message}")
+                );
+                assert_eq!(
+                    catalog
+                        .resolve_model_requiring(&reference, AuthMechanism::OauthLogin)
+                        .err()
+                        .unwrap_or_else(|| panic!("{reference} resolved"))
+                        .to_string(),
+                    format!("unknown model {reference:?}. {message}")
+                );
+            }
+            // The stored login signs nothing in, here or anywhere else.
+            assert!(catalog.resolve_auth(removed).expect("resolve").is_none());
+            assert!(!catalog.has_credential(removed));
+            assert_eq!(catalog.auth_overview(removed), AuthOverview::default());
+            assert!(catalog.retired_login(removed).is_none());
+            assert!(retired_sign_in(removed).is_none());
+            // And it is still where it was, for whatever put it there.
+            let kept = store.read_raw(removed).expect("read").expect("kept");
+            assert_eq!(*kept.kind(), CredentialKind::OAuth);
+        }
+        // Neither login, nor the token variable Copilot's API read, signs
+        // another provider in: only the OpenAI key does, for `openai`.
+        assert_eq!(
+            catalog.configured_provider_ids().expect("configured"),
+            ["openai"]
+        );
+        // The agents take their models' sizes from providers that exist.
+        assert_eq!(agent_api_provider("codex-cli"), Some("openai"));
+        assert_eq!(agent_api_provider("copilot-cli"), None);
+        for provider in catalog.providers() {
+            if let Some(api_provider) = agent_api_provider(&provider.id) {
+                assert!(
+                    catalog.provider(api_provider).is_some(),
+                    "{} takes sizes from {api_provider}",
+                    provider.id
+                );
+            }
+        }
+        // A model of any other provider, known or not, says nothing of it.
+        assert!(matches!(
+            catalog.resolve_model("openai/no-such-model"),
+            Err(CatalogError::UnknownModel { removed: None, .. })
+        ));
+        assert_eq!(removed_provider("openai"), None);
+        assert_eq!(removed_provider("codex-cli"), None);
+        assert!(matches!(
+            catalog.resolve_model_requiring("gpt-6.2-sol", AuthMechanism::Environment),
+            Err(CatalogError::UnknownModel { removed: None, .. })
+        ));
+    }
+
+    /// Every model the catalog bundles belongs to a provider that exists,
+    /// and no provider or model speaks a protocol GoshCoder does not.
+    #[test]
+    fn no_bundled_model_belongs_to_a_provider_that_is_gone() {
+        let data = builtin_data().expect("embedded catalog");
+        for (provider_id, models) in &data.models {
+            assert!(
+                provider_definition(provider_id).is_some(),
+                "bundled models for unknown provider {provider_id}"
+            );
+            assert!(RemovedProvider::of(provider_id).is_none(), "{provider_id}");
+            for model in models.values() {
+                assert_ne!(model.api, "openai-codex-responses", "{}", model.id);
+                // No model asks for requests that name another program as
+                // their sender, as the Copilot entries did (VS Code's
+                // Copilot Chat).
+                for name in model.headers.keys() {
+                    let name = name.to_ascii_lowercase();
+                    assert!(
+                        name != "user-agent"
+                            && !name.starts_with("editor-")
+                            && !name.starts_with("copilot-"),
+                        "{provider_id}/{} sends {name}",
+                        model.id
+                    );
+                }
+            }
+        }
+        for removed in REMOVED_PROVIDERS {
+            assert!(provider_definition(removed.id).is_none(), "{}", removed.id);
+            let agent = removed
+                .agent_model
+                .split_once('/')
+                .expect("a model reference")
+                .0;
+            let definition = provider_definition(agent).expect("the agent that replaced it");
+            assert_eq!(definition.auth_kind, AuthKind::Agent);
+            assert_eq!(definition.name, removed.agent);
+            assert!(
+                data.models[agent].contains_key(crate::agents::DEFAULT_MODEL),
+                "{agent}"
+            );
+        }
+        // The only sign-in left is the one that mints a key the user owns.
+        let with_login = PROVIDER_DEFINITIONS
+            .iter()
+            .filter(|definition| definition.supports_oauth)
+            .map(|definition| definition.id)
+            .collect::<Vec<_>>();
+        assert_eq!(with_login, ["openrouter", "radius"]);
+        assert_eq!(oauth::implemented_provider_ids(), ["openrouter"]);
     }
 
     // -- Sign-ins GoshCoder no longer performs ----------------------------------
@@ -6585,6 +6705,134 @@ mod tests {
         assert!(catalog.retired_login("meta").is_none());
     }
 
+    /// xAI and Kimi For Coding take an API key, as they always did, and
+    /// have no sign-in any more: GoshCoder signed in to them as the Grok CLI
+    /// and the Kimi CLI. A login an earlier version left behind is not sent,
+    /// not renewed, not removed, and not passed over for the key behind it.
+    #[test]
+    fn stored_grok_and_kimi_logins_are_not_used_and_no_api_key_takes_their_place() {
+        for (provider, variable, expected) in [
+            (
+                "xai",
+                "XAI_API_KEY",
+                "The Grok subscription login stored in auth.json is not used: as of 2.0.0 GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`. To use the xAI API instead, which is billed per use, run `goshcoder auth logout xai`, then set XAI_API_KEY or run `goshcoder auth set xai`.",
+            ),
+            (
+                "kimi-coding",
+                "KIMI_API_KEY",
+                "The Kimi Code login stored in auth.json is not used: as of 2.0.0 GoshCoder no longer signs in to a Kimi Code plan. To use the plan, install Kimi Code CLI and run GoshCoder with `-m kimi-cli/default`. To use a Kimi Code API key instead, run `goshcoder auth logout kimi-coding`, then set KIMI_API_KEY or run `goshcoder auth set kimi-coding`.",
+            ),
+        ] {
+            let store = Arc::new(CredentialStore::in_memory());
+            // Expired long ago: nothing looks at the expiry, or renews it.
+            let mut login = Credential::oauth("stored-access", "stored-refresh", 1);
+            login
+                .set_extra("idToken", json!("id-token"))
+                .expect("extra");
+            store.put(provider, login).expect("store");
+            let catalog = catalog_with_store(Arc::clone(&store), &[(variable, "environment-key")]);
+            let definition = catalog.provider(provider).expect("provider");
+            assert!(!definition.supports_oauth, "{provider}");
+            assert_eq!(definition.auth_kind, AuthKind::EnvKey);
+            assert_eq!(definition.env_keys, [variable]);
+            assert!(oauth::OAuthProviderId::parse(provider).is_none());
+
+            assert_eq!(assert_blocked(&catalog, provider), expected);
+            assert_eq!(catalog.auth_overview(provider).environment, [variable]);
+            // Selecting one of its models says why, and names no secret.
+            let model = catalog
+                .provider(provider)
+                .expect("provider")
+                .models()
+                .into_iter()
+                .next()
+                .expect("a model");
+            let reference = format!("{provider}/{}", model.id);
+            let error = match catalog.resolve_model(&reference) {
+                Err(error @ CatalogError::RetiredLogin { .. }) => error.to_string(),
+                _ => panic!("a retired login is reported as one"),
+            };
+            assert_eq!(
+                error,
+                format!("provider {provider:?} has no credentials GoshCoder can use. {expected}")
+            );
+            assert!(!error.contains("stored-access") && !error.contains("environment-key"));
+
+            // The key is reachable by name, and only by name.
+            let key = catalog
+                .resolve_auth_requiring(provider, AuthMechanism::Environment)
+                .expect("asked for explicitly");
+            assert_eq!(key.api_key(), Some("environment-key"));
+            assert!(catalog.retired_environment_login(provider).is_none());
+            // Asking for the login is refused: there is no such sign-in.
+            match catalog.resolve_auth_requiring(provider, AuthMechanism::OauthLogin) {
+                Err(CatalogError::AuthMechanismMismatch { actual: None, .. }) => {}
+                _ => panic!("the stored login is not a credential"),
+            }
+            match catalog.resolve_model_requiring(&reference, AuthMechanism::OauthLogin) {
+                Err(CatalogError::AuthMechanismMismatch { actual: None, .. }) => {}
+                _ => panic!("the stored login is not a credential"),
+            }
+
+            // Nothing touched the stored login, which pi may still be using.
+            let kept = store.read_raw(provider).expect("read").expect("kept");
+            assert_eq!(*kept.kind(), CredentialKind::OAuth);
+            assert_eq!(kept.access(), "stored-access");
+            assert_eq!(kept.refresh(), "stored-refresh");
+            assert_eq!(kept.expires_at_ms(), 1);
+            assert_eq!(kept.extra_string("idToken"), Some("id-token"));
+
+            // After `goshcoder auth logout` the key is what is used, exactly
+            // as for someone who never signed in.
+            store.delete(provider).expect("log out");
+            let auth = catalog
+                .resolve_auth(provider)
+                .expect("resolve")
+                .expect("the key");
+            assert_eq!(auth.source(), variable);
+            assert_eq!(auth.mechanism(), AuthMechanism::Environment);
+            assert_eq!(auth.api_key(), Some("environment-key"));
+            assert!(auth.headers().is_empty());
+            assert!(catalog.retired_login(provider).is_none());
+            assert!(catalog.has_credential(provider));
+
+            // A stored key works as it did, ahead of the variable.
+            store
+                .put(provider, Credential::api_key("stored-key"))
+                .expect("store");
+            let auth = catalog
+                .resolve_auth(provider)
+                .expect("resolve")
+                .expect("the stored key");
+            assert_eq!(auth.mechanism(), AuthMechanism::StoredKey);
+            assert_eq!(auth.api_key(), Some("stored-key"));
+            assert!(catalog.retired_login(provider).is_none());
+            assert!(catalog.auth_overview(provider).environment_shadowed);
+        }
+
+        // With no key anywhere the login is still the reason, and the
+        // explanation is the same.
+        let store = Arc::new(CredentialStore::in_memory());
+        store
+            .put(
+                "xai",
+                Credential::oauth("stored-access", "stored-refresh", 1),
+            )
+            .expect("store");
+        let alone = catalog_with_store(store, &[]);
+        assert!(assert_blocked(&alone, "xai").starts_with("The Grok subscription login stored"));
+        // Without a stored login there is nothing to explain.
+        let plain = test_catalog(&[("XAI_API_KEY", "environment-key")]);
+        assert!(plain.retired_login("xai").is_none());
+        assert_eq!(
+            plain
+                .resolve_auth("xai")
+                .expect("resolve")
+                .map(|auth| auth.mechanism()),
+            Some(AuthMechanism::Environment)
+        );
+    }
+
     /// Through an Aperture gateway a provider needs no key of the user's.
     /// A login stored for a provider GoshCoder has no sign-in for still
     /// owns it: the gateway's account does not quietly take over.
@@ -6596,7 +6844,7 @@ mod tests {
         configuration.proxy = Some(aperture::ProxyConfig {
             enabled: Some(true),
             upstream_providers: Some(
-                ["anthropic", "openai", "xai"]
+                ["anthropic", "openai", "openrouter", "xai"]
                     .into_iter()
                     .map(|id| aperture::ProxiedProviderConfig {
                         id: id.to_owned(),
@@ -6628,7 +6876,7 @@ mod tests {
         assert_eq!(source("anthropic"), gateway);
         assert!(catalog.retired_login("anthropic").is_none());
 
-        for provider in ["anthropic", "openai"] {
+        for provider in ["anthropic", "openai", "xai"] {
             store
                 .put(
                     provider,
@@ -6644,6 +6892,11 @@ mod tests {
                 .retired_login("anthropic")
                 .is_some_and(|retired| retired.starts_with("The Claude subscription login stored"))
         );
+        assert!(
+            catalog
+                .retired_login("xai")
+                .is_some_and(|retired| retired.starts_with("The Grok subscription login stored"))
+        );
         // Asked to look past the stored entry, it is the gateway again.
         assert_eq!(
             catalog
@@ -6654,15 +6907,13 @@ mod tests {
         );
 
         // A provider that has a sign-in keeps sending its login through.
+        assert_eq!(source("openrouter"), gateway);
         store
-            .put(
-                "xai",
-                Credential::oauth("xai-access", "xai-refresh", i64::MAX),
-            )
+            .put("openrouter", Credential::oauth("minted-key", "", i64::MAX))
             .expect("store");
         assert_eq!(
-            source("xai"),
-            Some((AuthMechanism::OauthLogin, Some("xai-access".to_owned())))
+            source("openrouter"),
+            Some((AuthMechanism::OauthLogin, Some("minted-key".to_owned())))
         );
         // And a stored API key was never read here: the gateway stands.
         store

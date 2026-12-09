@@ -324,8 +324,8 @@ try {
 
     Write-Host ''
     Write-Host 'Next steps' -ForegroundColor White
-    Write-Host '  1. authenticate:    goshcoder auth login anthropic'
-    Write-Host '     (or: goshcoder auth set anthropic, or $env:ANTHROPIC_API_KEY = "...")'
+    Write-Host '  1. authenticate:    goshcoder auth set anthropic'
+    Write-Host '     (or $env:ANTHROPIC_API_KEY = "..."; or run a coding agent you have: goshcoder -m claude-code/default)'
     Write-Host '  2. check providers: goshcoder providers'
     Write-Host '  3. start coding:    goshcoder'
 } finally {

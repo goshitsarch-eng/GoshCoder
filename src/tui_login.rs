@@ -3,9 +3,9 @@
 //! pi runs its OAuth and API-key logins in its own interface
 //! (`packages/coding-agent/src/modes/interactive/components/login-dialog.ts`)
 //! instead of handing the terminal to a child process. This module is the
-//! equivalent: the provider-neutral flow in `oauth` runs on a worker thread,
+//! equivalent: the browser sign-in in `oauth` runs on a worker thread,
 //! talking to the interface through [`TuiInteraction`]; its notifications
-//! become transcript notices and its prompts become composer questions. An
+//! become transcript notices and its prompt becomes a composer question. An
 //! API key is typed into the composer, masked, and stored the way
 //! `goshcoder auth set` stores it.
 
@@ -33,11 +33,9 @@ pub enum LoginEvent {
     Finished(Result<(), String>),
 }
 
-/// A question from the flow, without its cancellation token.
+/// The flow's question, without its cancellation token.
 pub struct PromptRequest {
     pub message: String,
-    pub options: Vec<oauth::OAuthPromptOption>,
-    pub select: bool,
     /// An example of what to paste (a redirect URL), not a label.
     pub placeholder: String,
 }
@@ -58,14 +56,10 @@ impl oauth::OAuthInteraction for TuiInteraction {
     fn prompt(&self, prompt: oauth::OAuthPrompt) -> oauth::Result<String> {
         prompt.cancellation.check()?;
         let (reply, answers) = mpsc::channel();
-        let select = prompt.kind == oauth::OAuthPromptKind::Select;
-        let options = prompt.options.clone();
         self.events
             .send(LoginEvent::Prompt {
                 prompt: PromptRequest {
                     message: prompt.message.clone(),
-                    options: prompt.options.clone(),
-                    select,
                     placeholder: prompt.placeholder.clone(),
                 },
                 reply,
@@ -76,7 +70,6 @@ impl oauth::OAuthInteraction for TuiInteraction {
         loop {
             prompt.cancellation.check()?;
             match answers.recv_timeout(Duration::from_millis(100)) {
-                Ok(Some(answer)) if select => return Ok(select_option(&answer, &options)),
                 Ok(Some(answer)) => return Ok(answer),
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => {
                     return Err(oauth::OAuthError::Cancelled);
@@ -89,16 +82,6 @@ impl oauth::OAuthInteraction for TuiInteraction {
     fn notify(&self, event: oauth::OAuthEvent) {
         let _ = self.events.send(LoginEvent::Notify(event));
     }
-}
-
-/// A numbered answer picks that option; anything else is passed through.
-fn select_option(input: &str, options: &[oauth::OAuthPromptOption]) -> String {
-    if let Ok(index) = input.trim().parse::<usize>()
-        && let Some(option) = index.checked_sub(1).and_then(|index| options.get(index))
-    {
-        return option.id.clone();
-    }
-    input.trim().to_owned()
 }
 
 /// A login in progress.
@@ -128,10 +111,10 @@ impl LoginFlow {
         }
     }
 
-    /// Starts an OAuth login on a worker thread.
+    /// Starts a browser sign-in on a worker thread.
     pub fn start_oauth(provider_id: &str, store: CredentialStore) -> Result<Self, String> {
-        let provider = oauth::OAuthProviderId::parse(provider_id)
-            .ok_or_else(|| format!("{provider_id} has no browser or device login"))?;
+        let provider = oauth::login_flow(provider_id)
+            .ok_or_else(|| format!("{provider_id} has no browser login"))?;
         config::ensure_agent_dir().map_err(|error| error.to_string())?;
         let client = oauth::OAuthClient::system().map_err(|error| error.to_string())?;
         let cancellation = oauth::CancellationToken::new();
@@ -299,38 +282,21 @@ impl LoginFlow {
     }
 }
 
-/// What of an OAuth event belongs on the clipboard: the device code to type,
-/// or the address to open when the browser did not. The fullscreen interface
-/// wraps a long address over several rows, which a terminal cannot select as
-/// one piece or recognise as one link.
+/// What of a sign-in event belongs on the clipboard: the address to open
+/// when the browser did not. The fullscreen interface wraps a long address
+/// over several rows, which a terminal cannot select as one piece or
+/// recognise as one link.
 pub fn clipboard_text(event: &oauth::OAuthEvent) -> Option<&str> {
     match event.kind {
-        oauth::OAuthEventKind::DeviceCode => {
-            Some(event.user_code.as_str()).filter(|code| !code.is_empty())
-        }
         oauth::OAuthEventKind::AuthorizationUrl => event.authorization_url.as_deref(),
-        _ => None,
+        oauth::OAuthEventKind::Info | oauth::OAuthEventKind::Progress => None,
     }
 }
 
-/// The transcript notice for an OAuth event. Indented lines are what the
-/// interface renders as an address (blue) or a code (bold accent).
+/// The transcript notice for a sign-in event. The indented line is what the
+/// interface renders as an address (blue).
 pub fn event_notice(provider: &str, event: &oauth::OAuthEvent) -> Option<String> {
     match event.kind {
-        oauth::OAuthEventKind::DeviceCode => {
-            let minutes = event.expires_in_seconds.div_ceil(60);
-            let mut text = format!(
-                "Signing in to {provider} with a device code. Open this address on any device:\n    {}\nand enter the code\n    {}",
-                event.verification_uri, event.user_code
-            );
-            if minutes > 0 {
-                text.push_str(&format!(
-                    "\nThe code expires in {minutes} minute{}. Esc cancels.",
-                    if minutes == 1 { "" } else { "s" }
-                ));
-            }
-            Some(text)
-        }
         oauth::OAuthEventKind::AuthorizationUrl => {
             let url = event.authorization_url.as_deref()?;
             let mut text = format!(
@@ -346,25 +312,6 @@ pub fn event_notice(provider: &str, event: &oauth::OAuthEvent) -> Option<String>
         // Progress updates the status line instead of piling up notices.
         oauth::OAuthEventKind::Progress => None,
     }
-}
-
-/// The transcript notice for a flow question, with numbered options.
-pub fn prompt_notice(prompt: &PromptRequest) -> String {
-    let mut text = prompt.message.clone();
-    for (index, option) in prompt.options.iter().enumerate() {
-        text.push('\n');
-        if option.description.is_empty() {
-            text.push_str(&format!("{}. {}", index + 1, option.label));
-        } else {
-            text.push_str(&format!(
-                "{}. {} · {}",
-                index + 1,
-                option.label,
-                option.description
-            ));
-        }
-    }
-    text
 }
 
 #[cfg(test)]
@@ -383,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn prompts_round_trip_through_the_channel_and_select_by_number() {
+    fn the_prompt_round_trips_through_the_channel() {
         let (sender, events) = mpsc::channel();
         let interaction = TuiInteraction::new(sender);
         let cancellation = oauth::CancellationToken::new();
@@ -391,21 +338,8 @@ mod tests {
             let cancellation = cancellation.clone();
             move || {
                 interaction.prompt(oauth::OAuthPrompt {
-                    kind: oauth::OAuthPromptKind::Select,
-                    message: "Pick a method".to_owned(),
-                    placeholder: String::new(),
-                    options: vec![
-                        oauth::OAuthPromptOption {
-                            id: "device".to_owned(),
-                            label: "Device code".to_owned(),
-                            description: String::new(),
-                        },
-                        oauth::OAuthPromptOption {
-                            id: "browser".to_owned(),
-                            label: "Browser".to_owned(),
-                            description: "opens a tab".to_owned(),
-                        },
-                    ],
+                    message: "Paste the redirect URL".to_owned(),
+                    placeholder: "http://127.0.0.1:1/callback".to_owned(),
                     cancellation,
                 })
             }
@@ -413,12 +347,15 @@ mod tests {
         let LoginEvent::Prompt { prompt, reply } = events.recv().expect("prompt event") else {
             panic!("expected a prompt");
         };
+        assert_eq!(prompt.message, "Paste the redirect URL");
+        assert_eq!(prompt.placeholder, "http://127.0.0.1:1/callback");
+        reply
+            .send(Some("http://127.0.0.1:1/callback?code=abc".to_owned()))
+            .expect("reply");
         assert_eq!(
-            prompt_notice(&prompt),
-            "Pick a method\n1. Device code\n2. Browser · opens a tab"
+            worker.join().expect("worker").expect("answer"),
+            "http://127.0.0.1:1/callback?code=abc"
         );
-        reply.send(Some("2".to_owned())).expect("reply");
-        assert_eq!(worker.join().expect("worker").expect("answer"), "browser");
     }
 
     #[test]
@@ -430,10 +367,8 @@ mod tests {
             let cancellation = cancellation.clone();
             move || {
                 interaction.prompt(oauth::OAuthPrompt {
-                    kind: oauth::OAuthPromptKind::ManualCode,
                     message: "Paste the code".to_owned(),
                     placeholder: String::new(),
-                    options: Vec::new(),
                     cancellation,
                 })
             }
@@ -446,50 +381,32 @@ mod tests {
     }
 
     #[test]
-    fn device_code_notice_sets_the_address_and_code_apart() {
+    fn the_sign_in_notice_sets_the_address_apart_and_puts_it_on_the_clipboard() {
         let event = oauth::OAuthEvent {
-            kind: oauth::OAuthEventKind::DeviceCode,
+            kind: oauth::OAuthEventKind::AuthorizationUrl,
             message: String::new(),
-            authorization_url: None,
-            instructions: String::new(),
-            user_code: "QWRT-8KDP".to_owned(),
-            verification_uri: "https://auth.example/device".to_owned(),
-            interval_seconds: 5,
-            expires_in_seconds: 900,
+            authorization_url: Some("https://auth.example/authorize?x=1".to_owned()),
+            instructions: "Complete login in your browser.".to_owned(),
         };
-        let notice = event_notice("xai", &event).expect("notice");
-        assert!(notice.starts_with("Signing in to xai with a device code."));
-        assert!(notice.contains("\n    https://auth.example/device\n"));
-        assert!(notice.contains("\n    QWRT-8KDP"));
-        assert!(notice.contains("expires in 15 minutes"));
-        let progress = oauth::OAuthEvent {
-            kind: oauth::OAuthEventKind::Progress,
-            message: "polling".to_owned(),
-            ..event
-        };
-        assert!(event_notice("xai", &progress).is_none());
-        assert_eq!(clipboard_text(&progress), None);
-    }
-
-    #[test]
-    fn the_code_or_the_address_goes_on_the_clipboard() {
-        let mut event = oauth::OAuthEvent {
-            kind: oauth::OAuthEventKind::DeviceCode,
-            message: String::new(),
-            authorization_url: None,
-            instructions: String::new(),
-            user_code: "QWRT-8KDP".to_owned(),
-            verification_uri: "https://auth.example/device".to_owned(),
-            interval_seconds: 5,
-            expires_in_seconds: 900,
-        };
-        assert_eq!(clipboard_text(&event), Some("QWRT-8KDP"));
-        event.kind = oauth::OAuthEventKind::AuthorizationUrl;
-        event.authorization_url = Some("https://auth.example/authorize?x=1".to_owned());
+        let notice = event_notice("openrouter", &event).expect("notice");
+        assert!(notice.starts_with("Signing in to openrouter in the browser."));
+        assert!(notice.contains("\n    https://auth.example/authorize?x=1\n"));
+        assert!(notice.ends_with("Complete login in your browser."));
         assert_eq!(
             clipboard_text(&event),
             Some("https://auth.example/authorize?x=1")
         );
+        let progress = oauth::OAuthEvent {
+            kind: oauth::OAuthEventKind::Progress,
+            message: "exchanging".to_owned(),
+            authorization_url: None,
+            instructions: String::new(),
+        };
+        assert!(event_notice("openrouter", &progress).is_none());
+        assert_eq!(clipboard_text(&progress), None);
+        // Only GoshCoder's own sign-in starts here.
+        assert!(LoginFlow::start_oauth("xai", CredentialStore::in_memory()).is_err());
+        assert!(LoginFlow::start_oauth("radius", CredentialStore::in_memory()).is_err());
     }
 
     #[test]

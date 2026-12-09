@@ -3417,8 +3417,8 @@ mod tests {
     }
 
     /// A session whose primary model is OpenAI on an API key and whose
-    /// advisor is Grok on a stored subscription login: two providers, two
-    /// billing arrangements, one scripted responder standing in for both.
+    /// advisor is on OpenRouter through a stored login: two providers, two
+    /// credentials, one scripted responder standing in for both.
     fn harness(
         name: &str,
         settings: &[(&str, Value)],
@@ -3446,12 +3446,16 @@ mod tests {
         environment: &[(&str, &str)],
         configure: impl FnOnce(&mut SessionConfig),
     ) -> Harness {
-        let catalog = test_support::catalog(test_support::store_with_login("xai"), environment);
+        let catalog =
+            test_support::catalog(test_support::store_with_login("openrouter"), environment);
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("xai")),
-            ("model", json!(test_support::first_model(&catalog, "xai"))),
+            ("provider", json!("openrouter")),
+            (
+                "model",
+                json!(test_support::first_model(&catalog, "openrouter")),
+            ),
             ("auth", json!("oauth-login")),
             ("retries", json!(0)),
         ] {
@@ -3755,7 +3759,7 @@ mod tests {
         // two steps.
         let requests = lock(&harness.script.advisor_requests);
         assert_eq!(requests.len(), 6);
-        assert_eq!(requests[0].provider, "xai");
+        assert_eq!(requests[0].provider, "openrouter");
         assert_eq!(requests[0].required_auth, Some(AuthMechanism::OauthLogin));
         assert_eq!(requests[0].tools, 0, "the advisor has no tools");
         assert_eq!(requests[0].system_prompt, ADVISOR_SYSTEM_PROMPT);
@@ -3826,7 +3830,10 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert_eq!(history[0].status(), Status::Revise);
         assert_eq!(history[0].cleared, ["planning"]);
-        assert_eq!(history[0].billing, "existing subscription login (/login)");
+        assert_eq!(
+            history[0].billing,
+            "stored login that issues an API key (metered API usage)"
+        );
         assert_eq!(history[0].requests, 2);
         assert_eq!(history[0].independent, INDEPENDENT);
         assert_eq!(history[0].proposal, "write it in one step");
@@ -3968,24 +3975,27 @@ mod tests {
     }
 
     #[test]
-    fn a_lapsed_subscription_fails_loudly_instead_of_billing_an_api_key() {
-        // The advisor is pinned to the Grok subscription login. Take the
-        // login away and leave an xAI API key in the environment: the
-        // tempting, wrong thing is to use the key.
+    fn a_login_that_is_gone_fails_loudly_instead_of_billing_an_api_key() {
+        // The advisor is pinned to the stored OpenRouter login. Take the
+        // login away and leave another OpenRouter key in the environment:
+        // the tempting, wrong thing is to use the key.
         let directory = temp_dir("billing");
-        let credentials = test_support::store_with_login("xai");
+        let credentials = test_support::store_with_login("openrouter");
         let catalog = test_support::catalog(
             Arc::clone(&credentials),
             &[
                 ("OPENAI_API_KEY", PRIMARY_KEY),
-                ("XAI_API_KEY", "xai-metered-key-0123456789"),
+                ("OPENROUTER_API_KEY", "openrouter-metered-key-0123456789"),
             ],
         );
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
-            ("provider", json!("xai")),
-            ("model", json!(test_support::first_model(&catalog, "xai"))),
+            ("provider", json!("openrouter")),
+            (
+                "model",
+                json!(test_support::first_model(&catalog, "openrouter")),
+            ),
             ("auth", json!("oauth-login")),
             ("policy", json!("on-demand")),
         ] {
@@ -4011,7 +4021,7 @@ mod tests {
             script,
             directory,
         };
-        credentials.delete("xai").expect("logout");
+        credentials.delete("openrouter").expect("logout");
         harness.prepared.sync_advisor();
         let problem = harness
             .prepared
@@ -4037,7 +4047,7 @@ mod tests {
             0,
             "no request, so no bill"
         );
-        assert!(!results[0].2.contains("xai-metered"));
+        assert!(!results[0].2.contains("openrouter-metered"));
     }
 
     #[test]
@@ -4209,7 +4219,11 @@ mod tests {
             };
             assert!(harness.prepared.advisor.is_consulting());
             assert_eq!(active.origin, Origin::User);
-            assert!(active.note.contains("Consulting xai/"), "{}", active.note);
+            assert!(
+                active.note.contains("Consulting openrouter/"),
+                "{}",
+                active.note
+            );
             assert!(harness.prepared.advisor.cancel());
             consulting.join().expect("joined")
         });
@@ -5188,7 +5202,7 @@ mod tests {
             .advisor
             .test_connection(None, &agent::CancellationToken::default())
             .expect("report");
-        assert_eq!(report.billing.kind, advisor::BillingKind::Subscription);
+        assert_eq!(report.billing.kind, advisor::BillingKind::ApiUsage);
         assert_eq!(report.mechanism, AuthMechanism::OauthLogin);
         assert!(
             harness.prepared.advisor.history().is_empty(),

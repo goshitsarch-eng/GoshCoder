@@ -59,9 +59,9 @@ pub fn providers_command() -> Result<(), Box<dyn Error>> {
                     .retired_login(&provider.id)
                     .unwrap_or_else(|| provider_setup_hint(&provider)),
             ),
-            // One dead OAuth login is that provider's problem, not a reason to
+            // One dead login is that provider's problem, not a reason to
             // abandon the listing for every other provider.
-            Err(error @ CatalogError::OAuthRefreshFailed { .. }) => ("!", error.to_string()),
+            Err(error @ CatalogError::StoredLoginExpired { .. }) => ("!", error.to_string()),
             Err(error) => return Err(error.into()),
         };
         rows.push((status, provider.id.clone(), provider.name.clone(), detail));
@@ -90,7 +90,7 @@ pub fn models_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let catalog = Catalog::with_default_credentials()?;
     if let Some(provider_id) = arguments.first() {
         let Some(provider) = catalog.provider(provider_id) else {
-            return Err(command_error(format!("unknown provider {provider_id:?}")));
+            return Err(command_error(unknown_provider_message(provider_id)));
         };
         print_models(&provider);
         return Ok(());
@@ -111,13 +111,13 @@ pub fn models_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
 const AUTH_USAGE: &str = "usage: goshcoder auth <subcommand>
 
-  login <provider>   Sign in through the browser or a device code
-                     (openai-codex, xai, kimi-coding, openrouter,
-                     github-copilot)
+  login <provider>   Sign in through the browser (openrouter)
   set <provider>     Store an API key for any provider
   list               Show stored credentials
   logout <provider>  Remove a stored credential
 
+A coding agent GoshCoder runs (claude-code, codex-cli, copilot-cli, ...) keeps
+its own sign-in: sign in with the agent itself, then choose one of its models.
 `goshcoder providers` shows which providers are configured and how to set up the rest.";
 
 /// Executes `goshcoder auth set|login|list|logout`.
@@ -167,20 +167,10 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             }
             let catalog = Catalog::with_default_credentials()?;
             let Some(provider) = catalog.provider(provider_id) else {
-                return Err(command_error(format!("unknown provider {provider_id:?}")));
+                return Err(command_error(unknown_provider_message(provider_id)));
             };
             if provider.auth_kind == AuthKind::Agent {
                 return Err(command_error(agent_sign_in_note(&provider)));
-            }
-            if provider.auth_kind == AuthKind::OAuthOnly {
-                let alternative = if provider_id == "openai-codex" {
-                    "; for the OpenAI API use `goshcoder auth set openai`"
-                } else {
-                    ""
-                };
-                return Err(command_error(format!(
-                    "{provider_id} signs in with a subscription and takes no API key; run `goshcoder auth login {provider_id}`{alternative}"
-                )));
             }
             config::ensure_agent_dir()?;
             if store
@@ -193,9 +183,13 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 if let Some(retired) = stored_login_to_remove_first(&catalog, provider_id) {
                     return Err(command_error(retired));
                 }
-                eprintln!(
-                    "note: this replaces your {provider_id} sign-in with an API key; `goshcoder auth login {provider_id}` signs in again."
-                );
+                // Only where GoshCoder has a sign-in can it be made again.
+                let again = if oauth::login_flow(provider_id).is_some() {
+                    format!("; `goshcoder auth login {provider_id}` signs in again")
+                } else {
+                    String::new()
+                };
+                eprintln!("note: this replaces your {provider_id} sign-in with an API key{again}.");
             }
             let key = read_secret(&format!("Enter the API key for {provider_id}: "))?;
             if key.is_empty() {
@@ -253,26 +247,14 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             };
             let catalog = Catalog::with_default_credentials()?;
             let Some(listed) = catalog.provider(provider_id) else {
-                return Err(command_error(format!("unknown provider {provider_id:?}")));
+                return Err(command_error(unknown_provider_message(provider_id)));
             };
             if listed.auth_kind == AuthKind::Agent {
                 return Err(command_error(agent_sign_in_note(&listed)));
             }
-            let Some(provider) = oauth::OAuthProviderId::parse(provider_id) else {
-                // Someone who signed in here before is told where the plan
-                // went, not only that a key is wanted.
-                let retired = catalog::retired_sign_in(provider_id)
-                    .map(|note| format!(" ({note})"))
-                    .unwrap_or_default();
-                return Err(command_error(format!(
-                    "{provider_id:?} does not support OAuth login; use `goshcoder auth set {provider_id}`{retired}"
-                )));
+            let Some(provider) = oauth::login_flow(provider_id) else {
+                return Err(command_error(no_sign_in_message(provider_id)));
             };
-            if oauth::metadata_for(provider).flow_support == oauth::OAuthFlowSupport::MetadataOnly {
-                return Err(command_error(format!(
-                    "no OAuth login flow is available for {provider_id:?}; use `goshcoder auth set {provider_id}`"
-                )));
-            }
             config::ensure_agent_dir()?;
             let client = oauth::OAuthClient::system()?;
             let cancellation = oauth::CancellationToken::new();
@@ -283,7 +265,6 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 &oauth::ProcessEnvironment,
                 &cancellation,
             )?;
-            catalog.clear_oauth_refresh_failure(provider_id);
             println!(
                 "Logged in to {provider_id} with OAuth; credentials are stored in {}",
                 config::auth_path().display()
@@ -300,7 +281,7 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             // A credential stored for a provider this version does not have
             // (an earlier version's, or pi's) can still be removed.
             if provider.is_none() && !stored {
-                return Err(command_error(format!("unknown provider {provider_id:?}")));
+                return Err(command_error(unknown_provider_message(provider_id)));
             }
             let was_blocked = catalog.retired_login(provider_id).is_some();
             if stored {
@@ -320,11 +301,10 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Blocking CLI presentation for the provider-neutral OAuth flow.
+/// Blocking CLI presentation for the browser sign-in.
 ///
-/// Browser and device authorization remain owned by `oauth`; this adapter only
-/// renders their safe instructions and turns a user selection or pasted
-/// redirect into the value expected by the selected provider.
+/// The authorization itself remains owned by `oauth`; this adapter only
+/// renders its safe instructions and reads a pasted redirect.
 struct TerminalOAuthInteraction;
 
 impl oauth::OAuthInteraction for TerminalOAuthInteraction {
@@ -332,13 +312,6 @@ impl oauth::OAuthInteraction for TerminalOAuthInteraction {
         prompt.cancellation.check()?;
         eprintln!();
         eprintln!("{}", prompt.message);
-        for (index, option) in prompt.options.iter().enumerate() {
-            if option.description.is_empty() {
-                eprintln!("  {}. {}", index + 1, option.label);
-            } else {
-                eprintln!("  {}. {} — {}", index + 1, option.label, option.description);
-            }
-        }
         // The placeholder is an example of what to paste (the redirect URL),
         // not a label; printed as one it reads like something to type.
         eprint!("> ");
@@ -352,11 +325,7 @@ impl oauth::OAuthInteraction for TerminalOAuthInteraction {
             .read_line(&mut input)
             .map_err(|error| oauth::OAuthError::Callback(format!("read prompt: {error}")))?;
         prompt.cancellation.check()?;
-        let input = input.trim().to_owned();
-        if prompt.kind == oauth::OAuthPromptKind::Select {
-            return Ok(select_oauth_option(&input, &prompt.options));
-        }
-        Ok(input)
+        Ok(input.trim().to_owned())
     }
 
     fn notify(&self, event: oauth::OAuthEvent) {
@@ -369,14 +338,6 @@ impl oauth::OAuthInteraction for TerminalOAuthInteraction {
                     eprintln!("{}", event.instructions);
                 }
             }
-            oauth::OAuthEventKind::DeviceCode => {
-                eprintln!(
-                    "Open {} and enter code {} (expires in {} minutes).",
-                    event.verification_uri,
-                    event.user_code,
-                    event.expires_in_seconds.div_ceil(60)
-                );
-            }
             oauth::OAuthEventKind::Info | oauth::OAuthEventKind::Progress => {
                 if !event.message.is_empty() {
                     eprintln!("{}", event.message);
@@ -384,15 +345,6 @@ impl oauth::OAuthInteraction for TerminalOAuthInteraction {
             }
         }
     }
-}
-
-fn select_oauth_option(input: &str, options: &[oauth::OAuthPromptOption]) -> String {
-    if let Ok(index) = input.parse::<usize>()
-        && let Some(option) = index.checked_sub(1).and_then(|index| options.get(index))
-    {
-        return option.id.clone();
-    }
-    input.to_owned()
 }
 
 fn print_models(provider: &Provider) {
@@ -436,8 +388,12 @@ fn stored_credential_label(known_provider: bool, provider_id: &str, kind: &str) 
         other => other,
     };
     if !known_provider {
+        // Where an earlier version had the provider, what became of its plan.
+        let removed = catalog::removed_provider(provider_id)
+            .map(|removed| format!(". {removed}"))
+            .unwrap_or_default();
         return format!(
-            "{what} for a provider this version does not have; not used (`goshcoder auth logout {provider_id}` removes it)"
+            "{what} for a provider this version does not have; not used (`goshcoder auth logout {provider_id}` removes it){removed}"
         );
     }
     match kind {
@@ -454,10 +410,16 @@ fn stored_credential_label(known_provider: bool, provider_id: &str, kind: &str) 
 /// the logout did not work; where the removed credential was a login
 /// GoshCoder no longer uses, that key is what the provider is billed to from
 /// here on, and the note says so. `was_blocked` is whether such a login (or
-/// token) stood in the provider's way before the removal.
+/// token) stood in the provider's way before the removal. For a provider
+/// this version no longer has, the note is where its plan is used now.
 fn after_logout_note(catalog: &Catalog, provider_id: &str, was_blocked: bool) -> Option<String> {
     if let Some(retired) = catalog.retired_login(provider_id) {
         return Some(retired);
+    }
+    // The credential of a provider this version no longer has: nothing was
+    // using it, and the plan it belonged to is used another way.
+    if let Some(removed) = catalog::removed_provider(provider_id) {
+        return Some(removed);
     }
     if !catalog.is_configured(provider_id).unwrap_or(false) {
         return None;
@@ -467,8 +429,13 @@ fn after_logout_note(catalog: &Catalog, provider_id: &str, was_blocked: bool) ->
         .into_iter()
         .next()?;
     Some(if was_blocked {
+        let billed = if catalog::retired_key_billed_per_use(provider_id).unwrap_or(true) {
+            ", billed per use"
+        } else {
+            ""
+        };
         format!(
-            "{name} is set in your environment, so {provider_id} uses that key from now on, billed per use."
+            "{name} is set in your environment, so {provider_id} uses that key from now on{billed}."
         )
     } else {
         format!("{name} is still set in your environment, so {provider_id} remains configured.")
@@ -489,6 +456,27 @@ pub(crate) fn stored_login_to_remove_first(catalog: &Catalog, provider_id: &str)
                 .unwrap_or_else(|| format!("Remove it first with `goshcoder auth logout {provider_id}`."))
         )
     })
+}
+
+/// The error for a provider id this version does not know, with what became
+/// of the provider when an earlier version had it.
+pub(crate) fn unknown_provider_message(provider_id: &str) -> String {
+    match catalog::removed_provider(provider_id) {
+        Some(removed) => format!("unknown provider {provider_id:?}. {removed}"),
+        None => format!("unknown provider {provider_id:?}"),
+    }
+}
+
+/// What `auth login` says for a provider GoshCoder has no sign-in for.
+/// Someone who signed in here before is told where the plan went, not only
+/// that a key is wanted.
+fn no_sign_in_message(provider_id: &str) -> String {
+    let retired = catalog::retired_sign_in(provider_id)
+        .map(|note| format!(" ({note})"))
+        .unwrap_or_default();
+    format!(
+        "{provider_id:?} does not support OAuth login; use `goshcoder auth set {provider_id}`{retired}"
+    )
 }
 
 /// What to say to someone who tries to give GoshCoder a credential for a
@@ -514,25 +502,11 @@ pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
     let environment = provider.env_keys.join(" or ");
     // Some providers are marked OAuth-capable without a login GoshCoder can
     // run; pointing at `auth login` there only leads to a refusal.
-    let login_available = provider.supports_oauth
-        && oauth::OAuthProviderId::parse(&provider.id).is_some_and(|id| {
-            oauth::metadata_for(id).flow_support == oauth::OAuthFlowSupport::Implemented
-        });
-    if login_available {
-        return match (environment.is_empty(), provider.id.as_str()) {
-            // A ChatGPT subscription has no API key; that is `openai`.
-            (_, "openai-codex") => {
-                format!("run: goshcoder auth login {}", provider.id)
-            }
-            (true, _) => format!(
-                "run: goshcoder auth login {id}, or goshcoder auth set {id} for an API key",
-                id = provider.id
-            ),
-            (false, _) => format!(
-                "run: goshcoder auth login {id}, or set {environment} / goshcoder auth set {id}",
-                id = provider.id
-            ),
-        };
+    if provider.supports_oauth && oauth::login_flow(&provider.id).is_some() {
+        return format!(
+            "run: goshcoder auth login {id}, or set {environment} / goshcoder auth set {id}",
+            id = provider.id
+        );
     }
     if provider.id == "azure-openai-responses" {
         return format!(
@@ -668,12 +642,18 @@ mod tests {
             provider_setup_hint(&catalog.provider("amazon-bedrock").expect("Bedrock"))
                 .contains("AWS_ACCESS_KEY_ID")
         );
-        // A subscription-only provider must not suggest `auth set`.
         assert_eq!(
-            provider_setup_hint(&catalog.provider("openai-codex").expect("Codex")),
-            "run: goshcoder auth login openai-codex"
+            provider_setup_hint(&catalog.provider("openrouter").expect("OpenRouter")),
+            "run: goshcoder auth login openrouter, or set OPENROUTER_API_KEY / goshcoder auth set openrouter"
         );
-        // Anthropic and Meta take an API key and have no sign-in to offer.
+        // Radius is marked as a provider a login may be stored for, and has
+        // no sign-in here to point at.
+        assert_eq!(
+            provider_setup_hint(&catalog.provider("radius").expect("Radius")),
+            "set RADIUS_API_KEY, or run: goshcoder auth set radius"
+        );
+        // Anthropic, Meta, xAI and Kimi take an API key and have no sign-in
+        // to offer.
         assert_eq!(
             provider_setup_hint(&catalog.provider("meta").expect("Meta")),
             "set META_API_KEY, or run: goshcoder auth set meta"
@@ -682,19 +662,85 @@ mod tests {
             provider_setup_hint(&catalog.provider("anthropic").expect("Anthropic")),
             "set ANTHROPIC_API_KEY, or run: goshcoder auth set anthropic"
         );
-        for provider in ["anthropic", "meta"] {
-            assert!(oauth::OAuthProviderId::parse(provider).is_none());
+        assert_eq!(
+            provider_setup_hint(&catalog.provider("xai").expect("xAI")),
+            "set XAI_API_KEY, or run: goshcoder auth set xai"
+        );
+        assert_eq!(
+            provider_setup_hint(&catalog.provider("kimi-coding").expect("Kimi")),
+            "set KIMI_API_KEY, or run: goshcoder auth set kimi-coding"
+        );
+        for (provider, since) in [
+            ("anthropic", "1.3.0"),
+            ("meta", "1.3.0"),
+            ("xai", "2.0.0"),
+            ("kimi-coding", "2.0.0"),
+        ] {
+            assert!(oauth::login_flow(provider).is_none());
             let note = catalog::retired_sign_in(provider).expect("a note");
-            assert!(note.starts_with("as of 1.3.0 GoshCoder no longer signs in to "));
+            assert!(
+                note.starts_with(&format!("as of {since} GoshCoder no longer signs in to ")),
+                "{note}"
+            );
+            // `auth login` says where the plan went, not only that a key is
+            // wanted.
+            assert_eq!(
+                no_sign_in_message(provider),
+                format!(
+                    "{provider:?} does not support OAuth login; use `goshcoder auth set {provider}` ({note})"
+                )
+            );
         }
+        assert_eq!(
+            no_sign_in_message("mistral"),
+            "\"mistral\" does not support OAuth login; use `goshcoder auth set mistral`"
+        );
         assert_eq!(
             catalog::retired_sign_in("anthropic").as_deref(),
             Some(
                 "as of 1.3.0 GoshCoder no longer signs in to a Claude Pro/Max subscription. To use the plan, install Claude Code and run GoshCoder with `-m claude-code/default`."
             )
         );
+        assert_eq!(
+            catalog::retired_sign_in("xai").as_deref(),
+            Some(
+                "as of 2.0.0 GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`."
+            )
+        );
+        assert_eq!(
+            catalog::retired_sign_in("kimi-coding").as_deref(),
+            Some(
+                "as of 2.0.0 GoshCoder no longer signs in to a Kimi Code plan. To use the plan, install Kimi Code CLI and run GoshCoder with `-m kimi-cli/default`."
+            )
+        );
         assert_eq!(catalog::retired_sign_in("openai"), None);
-        assert_eq!(catalog::retired_sign_in("grok-cli"), None);
+        // A provider that is gone has no sign-in to have retired: what is
+        // said of it is that it was removed, and what is used instead.
+        for (removed, since, agent) in [
+            ("meta-muse", "1.2.0", "muse-code/default"),
+            ("grok-cli", "1.3.0", "grok-build/default"),
+            ("openai-codex", "2.0.0", "codex-cli/default"),
+            ("github-copilot", "2.0.0", "copilot-cli/default"),
+        ] {
+            assert!(catalog.provider(removed).is_none());
+            assert_eq!(catalog::retired_sign_in(removed), None);
+            let message = unknown_provider_message(removed);
+            assert!(
+                message.starts_with(&format!(
+                    "unknown provider {removed:?}. The {removed} provider was removed in {since}: "
+                )),
+                "{message}"
+            );
+            assert!(message.ends_with(&format!("`-m {agent}`.")), "{message}");
+        }
+        assert_eq!(
+            unknown_provider_message("openai-codex"),
+            "unknown provider \"openai-codex\". The openai-codex provider was removed in 2.0.0: GoshCoder no longer signs in to a ChatGPT plan. To use the plan, install Codex and run GoshCoder with `-m codex-cli/default`."
+        );
+        assert_eq!(
+            unknown_provider_message("acme"),
+            "unknown provider \"acme\""
+        );
         // A coding agent GoshCoder runs is installed, not configured: its
         // hint names the program and never a variable to set or a key to
         // store, even where variables are listed to say who pays.
@@ -745,13 +791,32 @@ mod tests {
         };
         let login = || Credential::oauth("access", "refresh", i64::MAX);
 
-        for (provider, values, variable) in [
+        for (provider, values, variable, billed) in [
             (
                 "anthropic",
                 &[("ANTHROPIC_API_KEY", "sk-ant-api03-key")][..],
                 "ANTHROPIC_API_KEY",
+                ", billed per use",
             ),
-            ("meta", &[("META_API_KEY", "meta-key")][..], "META_API_KEY"),
+            (
+                "meta",
+                &[("META_API_KEY", "meta-key")][..],
+                "META_API_KEY",
+                ", billed per use",
+            ),
+            (
+                "xai",
+                &[("XAI_API_KEY", "xai-key")][..],
+                "XAI_API_KEY",
+                ", billed per use",
+            ),
+            // A Kimi Code key draws on the same membership.
+            (
+                "kimi-coding",
+                &[("KIMI_API_KEY", "kimi-key")][..],
+                "KIMI_API_KEY",
+                "",
+            ),
         ] {
             let store = Arc::new(CredentialStore::in_memory());
             store.put(provider, login()).expect("store");
@@ -768,7 +833,7 @@ mod tests {
             assert_eq!(
                 after_logout_note(&catalog, provider, was_blocked),
                 Some(format!(
-                    "{variable} is set in your environment, so {provider} uses that key from now on, billed per use."
+                    "{variable} is set in your environment, so {provider} uses that key from now on{billed}."
                 ))
             );
             assert!(stored_login_to_remove_first(&catalog, provider).is_none());
@@ -799,17 +864,36 @@ mod tests {
             Some("OPENAI_API_KEY is still set in your environment, so openai remains configured.")
         );
         assert_eq!(after_logout_note(&ordinary, "mistral", false), None);
-        // A provider this version no longer has: removed, and nothing to add.
-        assert_eq!(after_logout_note(&ordinary, "grok-cli", false), None);
-        // Only a login is guarded; a provider with a sign-in is not.
-        store.put("xai", login()).expect("store");
-        assert!(stored_login_to_remove_first(&ordinary, "xai").is_none());
+        // A provider this version no longer has: its credential is removed,
+        // and the note is where its plan is used now.
+        for removed in ["meta-muse", "grok-cli", "openai-codex", "github-copilot"] {
+            assert_eq!(
+                after_logout_note(&ordinary, removed, false),
+                catalog::removed_provider(removed)
+            );
+        }
+        assert_eq!(
+            after_logout_note(&ordinary, "github-copilot", false).as_deref(),
+            Some(
+                "The github-copilot provider was removed in 2.0.0: GoshCoder no longer signs in to a GitHub Copilot plan. To use the plan, install GitHub Copilot CLI and run GoshCoder with `-m copilot-cli/default`."
+            )
+        );
+        // Only a retired login is guarded; a provider with a sign-in is not.
+        store.put("openrouter", login()).expect("store");
+        assert!(stored_login_to_remove_first(&ordinary, "openrouter").is_none());
 
         // `auth list` says which stored entries this version uses.
         assert_eq!(
-            stored_credential_label(true, "xai", "oauth"),
+            stored_credential_label(true, "openrouter", "oauth"),
             "signed in (OAuth)"
         );
+        for retired in ["anthropic", "meta", "xai", "kimi-coding"] {
+            assert_eq!(
+                stored_credential_label(true, retired, "oauth"),
+                "a login GoshCoder no longer uses (`goshcoder providers` says why)"
+            );
+            assert_eq!(stored_credential_label(true, retired, "api_key"), "API key");
+        }
         assert_eq!(
             stored_credential_label(true, "openai", "api_key"),
             "API key"
@@ -823,8 +907,16 @@ mod tests {
             "API key"
         );
         assert_eq!(
+            stored_credential_label(false, "pi-only", "oauth"),
+            "login (OAuth) for a provider this version does not have; not used (`goshcoder auth logout pi-only` removes it)"
+        );
+        assert_eq!(
             stored_credential_label(false, "grok-cli", "oauth"),
-            "login (OAuth) for a provider this version does not have; not used (`goshcoder auth logout grok-cli` removes it)"
+            "login (OAuth) for a provider this version does not have; not used (`goshcoder auth logout grok-cli` removes it). The grok-cli provider was removed in 1.3.0: GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`."
+        );
+        assert_eq!(
+            stored_credential_label(false, "openai-codex", "oauth"),
+            "login (OAuth) for a provider this version does not have; not used (`goshcoder auth logout openai-codex` removes it). The openai-codex provider was removed in 2.0.0: GoshCoder no longer signs in to a ChatGPT plan. To use the plan, install Codex and run GoshCoder with `-m codex-cli/default`."
         );
         assert_eq!(stored_credential_label(true, "openai", "future"), "future");
     }
@@ -852,24 +944,5 @@ mod tests {
                 .expect("resolve auth")
                 .is_some()
         );
-    }
-
-    #[test]
-    fn oauth_numbered_selections_resolve_to_provider_method_ids() {
-        let options = vec![
-            oauth::OAuthPromptOption {
-                id: "browser".to_owned(),
-                label: "Browser".to_owned(),
-                description: String::new(),
-            },
-            oauth::OAuthPromptOption {
-                id: "device_code".to_owned(),
-                label: "Device code".to_owned(),
-                description: String::new(),
-            },
-        ];
-        assert_eq!(select_oauth_option("2", &options), "device_code");
-        assert_eq!(select_oauth_option("browser", &options), "browser");
-        assert_eq!(select_oauth_option("3", &options), "3");
     }
 }

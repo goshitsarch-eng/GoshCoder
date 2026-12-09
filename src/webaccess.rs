@@ -2,8 +2,8 @@
 //!
 //! A Rust adaptation of the `pi-web-access` provider shapes, by way of
 //! GoshCoder's earlier Go implementation. It intentionally owns
-//! only search transport and normalization: callers supply OpenAI/Codex
-//! credentials through [`ResolveOpenAIAuth`], then register [`Service::tool`]
+//! only search transport and normalization: callers supply an OpenAI API
+//! key through [`ResolveOpenAIAuth`], then register [`Service::tool`]
 //! with the public [`crate::agent`] runtime.
 //!
 //! The module reads the existing `web-search.json` path from
@@ -33,7 +33,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Method, blocking::Client};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -43,7 +42,6 @@ use url::Url;
 use crate::{agent, config, llm};
 
 pub const DEFAULT_OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
-pub const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const DEFAULT_EXA_MCP_URL: &str = "https://mcp.exa.ai/mcp";
 pub const DEFAULT_EXA_SEARCH_URL: &str = "https://api.exa.ai/search";
 pub const DEFAULT_KAGI_SEARCH_URL: &str = "https://kagi.com/api/v1/search";
@@ -56,8 +54,6 @@ pub const DEFAULT_SEARCH_MODEL: &str = "gpt-5.6-luna";
 /// `x-exa-integration` (API key) attribution headers.  Upstream sends
 /// `pi-web-access`; these requests come from GoshCoder, so they say so.
 pub const EXA_CLIENT_NAME: &str = "goshcoder";
-/// Value of the Codex `originator` header, for the same reason.
-pub const CODEX_ORIGINATOR: &str = "goshcoder";
 
 /// Maximum size of `web-search.json`.
 pub const MAX_CONFIG_BYTES: usize = 1 << 20;
@@ -84,7 +80,6 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const EXA_MCP_BASIC_TOOL: &str = "web_search_exa";
 const EXA_MCP_ADVANCED_TOOL: &str = "web_search_advanced_exa";
 const OFFICIAL_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-const OFFICIAL_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const SUPPORTED_PROVIDERS: [&str; 3] = ["openai", "exa", "kagi"];
 const USER_AGENT: &str = "goshcoder-web-access/1.0 (+https://github.com/goshitsarch-eng/GoshCoder)";
 
@@ -161,15 +156,13 @@ pub type WebAccessResult<T> = std::result::Result<T, WebAccessError>;
 /// on the catalog implementation.
 pub type ProviderHeaders = BTreeMap<String, Option<String>>;
 
-/// OpenAI or Codex credentials supplied by the active runtime/session.
+/// An OpenAI API key supplied by the active runtime/session.
 ///
-/// This intentionally does not implement `Debug` or `Display`: all fields
-/// except `provider` can contain credentials or credential-derived values.
+/// This intentionally does not implement `Debug` or `Display`: its fields
+/// can contain credentials or credential-derived values.
 #[derive(Clone, Default)]
 pub struct OpenAIAuth {
-    /// Usually `openai` or `openai-codex`.
-    pub provider: String,
-    /// API key or OAuth access token.  Never log or render this value.
+    /// The API key.  Never log or render this value.
     pub api_key: String,
     /// Search-capable model selected by the credential resolver.
     pub model: String,
@@ -177,11 +170,11 @@ pub struct OpenAIAuth {
     pub headers: ProviderHeaders,
 }
 
-/// Resolves current OpenAI/Codex credentials for a single search.
+/// Resolves the current OpenAI API key for a single search.
 ///
-/// The resolver is called for every search, allowing a surrounding session to
-/// refresh OAuth tokens without coupling this module to any non-public runtime
-/// state.  Resolver failures are deliberately reduced to a safe generic
+/// The resolver is called for every search, so a key stored or changed while
+/// the session runs is the one used, without coupling this module to any
+/// non-public runtime state.  Resolver failures are deliberately reduced to a safe generic
 /// diagnostic; an arbitrary resolver error must not be able to leak a token.
 pub type ResolveOpenAIAuth = Arc<
     dyn Fn(&agent::CancellationToken) -> std::result::Result<Option<OpenAIAuth>, String>
@@ -263,7 +256,6 @@ pub enum JsonCompatibility {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoints {
     pub openai_responses_url: String,
-    pub codex_responses_url: String,
     pub exa_mcp_url: String,
     pub exa_search_url: String,
     pub kagi_search_url: String,
@@ -273,7 +265,6 @@ impl Default for Endpoints {
     fn default() -> Self {
         Self {
             openai_responses_url: DEFAULT_OPENAI_RESPONSES_URL.to_owned(),
-            codex_responses_url: DEFAULT_CODEX_RESPONSES_URL.to_owned(),
             exa_mcp_url: DEFAULT_EXA_MCP_URL.to_owned(),
             exa_search_url: DEFAULT_EXA_SEARCH_URL.to_owned(),
             kagi_search_url: DEFAULT_KAGI_SEARCH_URL.to_owned(),
@@ -348,7 +339,7 @@ where
     })
 }
 
-/// A service that routes one query to OpenAI/Codex, Exa, or Kagi.
+/// A service that routes one query to OpenAI, Exa, or Kagi.
 ///
 /// No background task is started.  Configuration is re-read for each query so
 /// edits to `web-search.json` take effect without restarting Ratatui.
@@ -430,7 +421,7 @@ impl Service {
             "web_search",
             "Web Search",
             "Search the web for sources or answers with cited results. Prefer 2-4 varied \
-             queries. Supports OpenAI/Codex authentication, zero-config Exa, and Kagi; the \
+             queries. Supports an OpenAI API key, zero-config Exa, and Kagi; the \
              configured provider is used when provider is omitted or auto.",
             web_search_schema(),
             move |cancellation, _call_id, parameters, on_update| {
@@ -659,13 +650,11 @@ impl Service {
     }
 
     /// Automatic selection follows pi-web-access's `search()` in
-    /// `gemini-search.ts`: OpenAI first only for a ChatGPT/Codex subscription,
-    /// then Exa (keyed, or the keyless MCP endpoint), then OpenAI if it was
-    /// not tried first, then Kagi when a key is configured.  Upstream decides
-    /// "subscription" from the session's active model; this module only sees
-    /// the resolved credential, so a resolved `openai-codex` login stands in
-    /// for it, and an OpenAI API key no longer spends paid credits ahead of
-    /// free Exa.  Filters and result counts no longer steer the order
+    /// `gemini-search.ts` for a session without a ChatGPT subscription,
+    /// which GoshCoder never signs in to: Exa (keyed, or the keyless MCP
+    /// endpoint), then OpenAI with an API key, then Kagi when a key is
+    /// configured.  An OpenAI API key does not spend paid credits ahead of
+    /// free Exa.  Filters and result counts do not steer the order
     /// (upstream #426).  Cancellation stops the chain instead of falling
     /// through; a timeout or provider error moves on.
     fn search_auto(
@@ -676,7 +665,7 @@ impl Service {
         options: &Options,
     ) -> WebAccessResult<Response> {
         let mut diagnostics = Vec::new();
-        let mut openai = match self.resolve_openai(cancellation, configuration) {
+        let openai = match self.resolve_openai(cancellation, configuration) {
             Ok(auth) => auth,
             Err(error) => {
                 check_cancelled(cancellation)?;
@@ -684,18 +673,6 @@ impl Service {
                 None
             }
         };
-
-        if openai.as_ref().is_some_and(is_subscription_auth)
-            && let Some(auth) = openai.take()
-        {
-            match self.search_openai(cancellation, configuration, auth, query, options) {
-                Ok(response) => return Ok(response),
-                Err(error) => {
-                    check_cancelled(cancellation)?;
-                    diagnostics.push(format!("OpenAI: {error}"));
-                }
-            }
-        }
 
         match self.search_exa(cancellation, configuration, query, options) {
             Ok(response) => return Ok(response),
@@ -705,7 +682,7 @@ impl Service {
             }
         }
 
-        if let Some(auth) = openai.take() {
+        if let Some(auth) = openai {
             match self.search_openai(cancellation, configuration, auth, query, options) {
                 Ok(response) => return Ok(response),
                 Err(error) => {
@@ -746,8 +723,8 @@ impl Service {
             "openai" => match self.resolve_openai(cancellation, configuration)? {
                 Some(auth) => self.search_openai(cancellation, configuration, auth, query, options),
                 None => Err(WebAccessError::new(format!(
-                    "OpenAI web search is unavailable; log in to openai-codex, set \
-                     OPENAI_API_KEY, or configure openaiApiKey in {}",
+                    "OpenAI web search is unavailable; set OPENAI_API_KEY, run `goshcoder \
+                     auth set openai`, or configure openaiApiKey in {}",
                     self.config_path.display()
                 ))),
             },
@@ -1034,7 +1011,7 @@ impl Service {
             .map_err(|problem| WebAccessError::new(format!("{source} {problem}")))
     }
 
-    /// Searches with already-resolved OpenAI/Codex credentials.
+    /// Searches with an already-resolved OpenAI API key.
     fn search_openai(
         &self,
         cancellation: &agent::CancellationToken,
@@ -1048,11 +1025,7 @@ impl Service {
             return Err(WebAccessError::new("OpenAI credentials are empty"));
         }
 
-        let codex = auth.provider.trim().eq_ignore_ascii_case("openai-codex")
-            || is_codex_jwt(&auth.api_key);
-        let endpoint = if codex {
-            self.endpoints.codex_responses_url.clone()
-        } else if configuration.openai_responses_url.trim().is_empty() {
+        let endpoint = if configuration.openai_responses_url.trim().is_empty() {
             self.endpoints.openai_responses_url.clone()
         } else {
             parse_http_url(
@@ -1082,12 +1055,6 @@ impl Service {
                 Some(value) => insert_header_fold(&mut headers, name, value),
                 None => delete_header_fold(&mut headers, name),
             }
-        }
-        if codex {
-            if let Some(account_id) = codex_account_id(&auth.api_key) {
-                insert_header_fold(&mut headers, "chatgpt-account-id", &account_id);
-            }
-            insert_header_fold(&mut headers, "originator", CODEX_ORIGINATOR);
         }
         let body = json!({
             "model": model,
@@ -1160,7 +1127,6 @@ impl Service {
         let api_key = self.credential(&configuration.openai_api_key, "OPENAI_API_KEY");
         if !api_key.is_empty() {
             return Ok(Some(OpenAIAuth {
-                provider: "openai".to_owned(),
                 api_key,
                 model: first_nonempty(&[&configuration.openai_search_model, DEFAULT_SEARCH_MODEL])
                     .to_owned(),
@@ -1354,28 +1320,16 @@ fn request_error(error: &reqwest::Error) -> WebAccessError {
     }
 }
 
-/// Whether `auth` draws on a ChatGPT subscription (a Codex login, or a
-/// ChatGPT access token), which upstream searches with before free Exa.
-fn is_subscription_auth(auth: &OpenAIAuth) -> bool {
-    auth.provider.trim().eq_ignore_ascii_case("openai-codex") || is_codex_jwt(auth.api_key.trim())
-}
-
-/// Whether `base_url` is the official API base for an OpenAI search
-/// credential provider (`openai` or `openai-codex`).
+/// Whether `base_url` is OpenAI's own API base.
 ///
-/// This module sends `openai` credentials to `api.openai.com` and
-/// `openai-codex` credentials to the Codex Responses endpoint.  A credential
-/// whose provider points somewhere else (a gateway or proxy route) belongs to
-/// that destination, so upstream (`openai-search.ts` `resolvePiAuth`, #370)
-/// refuses to pair it with the official endpoint; callers resolving
-/// credentials should skip it.
-pub fn is_official_openai_base_url(provider_id: &str, base_url: &str) -> bool {
-    let expected = match provider_id {
-        "openai" => OFFICIAL_OPENAI_BASE_URL,
-        "openai-codex" => OFFICIAL_CODEX_BASE_URL,
-        _ => return false,
-    };
-    Url::parse(base_url.trim()).is_ok_and(|url| url.as_str().trim_end_matches('/') == expected)
+/// This module sends the `openai` provider's key to `api.openai.com`.  A
+/// provider that points somewhere else (a gateway or proxy route) holds a
+/// credential that belongs to that destination, so upstream
+/// (`openai-search.ts` `resolvePiAuth`, #370) refuses to pair it with the
+/// official endpoint; callers resolving credentials should skip it.
+pub fn is_official_openai_base_url(base_url: &str) -> bool {
+    Url::parse(base_url.trim())
+        .is_ok_and(|url| url.as_str().trim_end_matches('/') == OFFICIAL_OPENAI_BASE_URL)
 }
 
 /// Picks the model that runs hosted web search from a provider's model ids,
@@ -1978,31 +1932,6 @@ pub fn normalize_citation_url(value: &str) -> Option<String> {
         );
     }
     Some(parsed.to_string())
-}
-
-/// Parses the account id encoded in an OpenAI Codex JWT's payload.
-///
-/// Invalid/malformed tokens are intentionally indistinguishable from
-/// non-Codex tokens and return `None`.
-pub fn codex_account_id(token: &str) -> Option<String> {
-    let mut parts = token.split('.');
-    let _header = parts.next()?;
-    let payload = parts.next()?;
-    if parts.next().is_none() || parts.next().is_some() {
-        return None;
-    }
-    let payload = URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('=').as_bytes())
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&payload).ok()?;
-    claims
-        .get("https://api.openai.com/auth")
-        .and_then(Value::as_object)
-        .and_then(|authentication| authentication.get("chatgpt_account_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|account_id| !account_id.is_empty())
-        .map(str::to_owned)
 }
 
 /// Replaces every exact occurrence of one known credential.
@@ -2790,10 +2719,6 @@ fn parse_http_url(value: &str, label: &str) -> WebAccessResult<Url> {
     Ok(parsed)
 }
 
-fn is_codex_jwt(token: &str) -> bool {
-    codex_account_id(token).is_some()
-}
-
 fn delete_header_fold(headers: &mut BTreeMap<String, String>, target: &str) {
     headers.retain(|name, _| !name.eq_ignore_ascii_case(target));
 }
@@ -3140,11 +3065,10 @@ mod tests {
         service
     }
 
-    fn api_key_resolver(provider: &str, api_key: &str) -> ResolveOpenAIAuth {
-        let (provider, api_key) = (provider.to_owned(), api_key.to_owned());
+    fn api_key_resolver(api_key: &str) -> ResolveOpenAIAuth {
+        let api_key = api_key.to_owned();
         Arc::new(move |_| {
             Ok(Some(OpenAIAuth {
-                provider: provider.clone(),
                 api_key: api_key.clone(),
                 ..OpenAIAuth::default()
             }))
@@ -3171,7 +3095,9 @@ mod tests {
         path
     }
 
-    fn test_codex_jwt(account_id: &str) -> String {
+    /// An access token of the shape a ChatGPT sign-in issues.
+    fn chatgpt_access_token(account_id: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let payload = serde_json::to_vec(&json!({
             "https://api.openai.com/auth": {"chatgpt_account_id": account_id}
         }))
@@ -3466,56 +3392,67 @@ mod tests {
         assert_eq!(request.json()["limit"], 2);
     }
 
+    /// OpenAI search goes to the Responses API with the key it was given,
+    /// and to nowhere else: a ChatGPT access token found where a key belongs
+    /// is sent there like any key, with nothing that names a ChatGPT account
+    /// or a Codex client.
     #[test]
-    fn openai_codex_search_reuses_oauth_headers_and_parses_sse() {
-        let jwt = test_codex_jwt("acct-search");
-        let server = TestServer::new(|_| {
-            TestResponse::sse(
-                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"action\":{\"sources\":[{\"url\":\"https://go.dev/\",\"title\":\"Go\"}]}}}\n\
-                 data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Go is a programming language [Go](https://go.dev/).\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://go.dev/?utm_source=openai\",\"title\":\"The Go Programming Language\"}]}]}}\n\
-                 data: [DONE]\n",
-            )
-        });
-        let resolver: ResolveOpenAIAuth = Arc::new(move |_| {
-            Ok(Some(OpenAIAuth {
-                provider: "openai-codex".to_owned(),
-                api_key: jwt.clone(),
-                model: "gpt-5.6-terra".to_owned(),
-                headers: ProviderHeaders::new(),
-            }))
-        });
-        let mut service = test_service(Some(resolver));
-        service.set_endpoints(endpoints_with(|endpoints| {
-            endpoints.codex_responses_url = server.url();
-        }));
-        let response = service
-            .search(
-                "what is Go",
-                Options {
-                    provider: "openai".to_owned(),
-                    ..Options::default()
-                },
-            )
-            .expect("Codex search");
+    fn openai_search_sends_the_key_to_the_responses_api_and_parses_sse() {
+        for key in ["sk-search".to_owned(), chatgpt_access_token("acct-search")] {
+            let server = TestServer::new(|_| {
+                TestResponse::sse(
+                    "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"action\":{\"sources\":[{\"url\":\"https://go.dev/\",\"title\":\"Go\"}]}}}\n\
+                     data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Go is a programming language [Go](https://go.dev/).\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://go.dev/?utm_source=openai\",\"title\":\"The Go Programming Language\"}]}]}}\n\
+                     data: [DONE]\n",
+                )
+            });
+            let api_key = key.clone();
+            let resolver: ResolveOpenAIAuth = Arc::new(move |_| {
+                Ok(Some(OpenAIAuth {
+                    api_key: api_key.clone(),
+                    model: "gpt-5.6-terra".to_owned(),
+                    headers: ProviderHeaders::new(),
+                }))
+            });
+            let mut service = test_service(Some(resolver));
+            let base = server.url();
+            service.set_endpoints(endpoints_with(|endpoints| {
+                endpoints.openai_responses_url = format!("{base}/openai");
+            }));
+            let response = service
+                .search(
+                    "what is Go",
+                    Options {
+                        provider: "openai".to_owned(),
+                        ..Options::default()
+                    },
+                )
+                .expect("OpenAI search");
 
-        assert!(!response.answer.is_empty());
-        assert_eq!(response.results.len(), 1);
-        assert_eq!(response.results[0].url, "https://go.dev/");
-        let request = server.requests().pop().expect("Codex request");
-        assert_eq!(request.header("chatgpt-account-id"), Some("acct-search"));
-        assert_eq!(request.header("originator"), Some("goshcoder"));
-        assert_eq!(request.json()["tool_choice"], "required");
+            assert!(!response.answer.is_empty());
+            assert_eq!(response.results.len(), 1);
+            assert_eq!(response.results[0].url, "https://go.dev/");
+            assert_eq!(request_paths(&server), ["openai"]);
+            let request = server.requests().pop().expect("OpenAI request");
+            assert_eq!(
+                request.header("authorization"),
+                Some(format!("Bearer {key}").as_str())
+            );
+            assert_eq!(request.header("chatgpt-account-id"), None);
+            assert_eq!(request.header("originator"), None);
+            assert_eq!(request.json()["tool_choice"], "required");
+        }
     }
 
-    /// Answers `/codex` and `/openai` with `openai`, `/exa` with `exa`, and
-    /// `/kagi` with `kagi`, recording the order they were asked in.
+    /// Answers `/openai` with `openai`, `/exa` with `exa`, and `/kagi` with
+    /// `kagi`, recording the order they were asked in.
     fn auto_server(
         openai: TestResponse,
         exa: TestResponse,
         kagi: TestResponse,
     ) -> (TestServer, Service) {
         let server = TestServer::new(move |request| {
-            if request.path.starts_with("/codex") || request.path.starts_with("/openai") {
+            if request.path.starts_with("/openai") {
                 openai.clone()
             } else if request.path.starts_with("/exa") {
                 exa.clone()
@@ -3526,7 +3463,6 @@ mod tests {
         let mut service = test_service(None);
         let base = server.url();
         service.set_endpoints(endpoints_with(|endpoints| {
-            endpoints.codex_responses_url = format!("{base}/codex");
             endpoints.openai_responses_url = format!("{base}/openai");
             endpoints.exa_mcp_url = format!("{base}/exa");
             endpoints.kagi_search_url = format!("{base}/kagi");
@@ -3554,32 +3490,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_tries_a_codex_subscription_first_even_with_filters_then_exa() {
-        let (server, service) = auto_server(
-            TestResponse::status(503, "temporarily unavailable"),
-            exa_hit(),
-            TestResponse::status(500, "unused"),
-        );
-        let service = Service {
-            resolve_openai: Some(api_key_resolver("openai-codex", &test_codex_jwt("acct"))),
-            ..service
-        };
-        let response = service
-            .search(
-                "fallback",
-                Options {
-                    recency_filter: "week".to_owned(),
-                    num_results: 7,
-                    ..Options::default()
-                },
-            )
-            .expect("auto fallback");
-
-        assert_eq!(response.provider, "exa");
-        assert_eq!(request_paths(&server), ["codex", "exa"]);
-    }
-
-    #[test]
     fn auto_prefers_free_exa_over_an_openai_api_key_and_falls_back_to_it() {
         let (server, service) = auto_server(
             TestResponse::sse(OPENAI_SEARCH_SSE),
@@ -3587,7 +3497,7 @@ mod tests {
             TestResponse::status(500, "unused"),
         );
         let service = Service {
-            resolve_openai: Some(api_key_resolver("openai", "sk-test")),
+            resolve_openai: Some(api_key_resolver("sk-test")),
             ..service
         };
         let response = service
@@ -3602,7 +3512,7 @@ mod tests {
             TestResponse::status(500, "unused"),
         );
         let service = Service {
-            resolve_openai: Some(api_key_resolver("openai", "sk-test")),
+            resolve_openai: Some(api_key_resolver("sk-test")),
             ..service
         };
         let response = service
@@ -3718,7 +3628,7 @@ mod tests {
                 "data: {\"type\":\"error\",\"error\":{\"message\":\"quota for sk-secret exhausted\"}}\n",
             )
         });
-        let mut service = test_service(Some(api_key_resolver("openai", "sk-secret")));
+        let mut service = test_service(Some(api_key_resolver("sk-secret")));
         service.set_endpoints(endpoints_with(|endpoints| {
             endpoints.openai_responses_url = server.url();
         }));
@@ -3744,7 +3654,7 @@ mod tests {
                 "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"From memory.\"}]}}\n",
             )
         });
-        let mut service = test_service(Some(api_key_resolver("openai", "sk-test")));
+        let mut service = test_service(Some(api_key_resolver("sk-test")));
         service.set_endpoints(endpoints_with(|endpoints| {
             endpoints.openai_responses_url = server.url();
         }));
@@ -4216,26 +4126,13 @@ mod tests {
         assert_eq!(pick(&["gpt-5-ultra"]), None);
         assert_eq!(pick(&[]), None);
 
-        assert!(is_official_openai_base_url(
-            "openai",
-            "https://api.openai.com/v1/"
-        ));
-        assert!(is_official_openai_base_url(
-            "openai-codex",
+        assert!(is_official_openai_base_url("https://api.openai.com/v1/"));
+        assert!(is_official_openai_base_url("https://api.openai.com/v1"));
+        assert!(!is_official_openai_base_url("http://127.0.0.1:20998"));
+        assert!(!is_official_openai_base_url(
             "https://chatgpt.com/backend-api"
         ));
-        assert!(!is_official_openai_base_url(
-            "openai",
-            "http://127.0.0.1:20998"
-        ));
-        assert!(!is_official_openai_base_url(
-            "openai",
-            "https://chatgpt.com/backend-api"
-        ));
-        assert!(!is_official_openai_base_url(
-            "mistral",
-            "https://api.openai.com/v1"
-        ));
+        assert!(!is_official_openai_base_url("not a url"));
     }
 
     #[test]
@@ -4290,11 +4187,6 @@ mod tests {
             normalize_citation_url("https://go.dev/?utm_source=openai&q=a\tb"),
             Some("https://go.dev/?q=ab".to_owned())
         );
-        assert_eq!(
-            codex_account_id(&test_codex_jwt("acct")),
-            Some("acct".to_owned())
-        );
-        assert_eq!(codex_account_id("not.a.jwt.extra"), None);
         assert_eq!(redact("key=secret", "secret"), "key=[REDACTED]");
 
         let server = TestServer::new(|_| TestResponse {
