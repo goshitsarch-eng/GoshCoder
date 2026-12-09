@@ -1669,6 +1669,9 @@ fn event_loop(
     // tenth of a second.
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    // Events read ahead while looking for a paste, and when one last ended.
+    let mut replay = std::collections::VecDeque::<Event>::new();
+    let mut last_paste: Option<Instant> = None;
     loop {
         if termination::requested().is_some() {
             leave_chat(prepared, &view, &turn_results);
@@ -1705,7 +1708,26 @@ fn event_loop(
         // applied before the next draw instead of costing one frame each.
         loop {
             let status_before = app.status.clone();
-            let action = match event::read()? {
+            let next = match replay.pop_front() {
+                Some(event) => event,
+                None => match event::read()? {
+                    // Keys arriving faster than anyone types are a paste
+                    // from a terminal that does not mark one (see
+                    // `collect_paste`).
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let recent = last_paste.is_some_and(|at| at.elapsed() < PASTE_FOLLOW_ON);
+                        match collect_paste(key, recent, &mut replay)? {
+                            Some(text) => {
+                                last_paste = Some(Instant::now());
+                                Event::Paste(text)
+                            }
+                            None => replay.pop_front().expect("the key that was read"),
+                        }
+                    }
+                    other => other,
+                },
+            };
+            let action = match next {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     dirty = true;
                     app.handle_key(key)
@@ -1866,11 +1888,97 @@ fn event_loop(
                     }
                 }
             }
-            if !event::poll(Duration::ZERO)? {
+            if replay.is_empty() && !event::poll(Duration::ZERO)? {
                 break;
             }
         }
     }
+}
+
+/// How close together the keys of a paste arrive. Nobody types this fast;
+/// a terminal feeding a paste in as keystrokes is far faster.
+const PASTE_KEY_GAP: Duration = Duration::from_millis(8);
+/// A paste comes in several pieces when it is long. Keys that start within
+/// this long of one are more of the same.
+const PASTE_FOLLOW_ON: Duration = Duration::from_millis(150);
+/// A run of keys this long with no pause is a paste even on one line.
+const PASTE_MIN_CHARACTERS: usize = 32;
+
+/// The character a key types, when typing is all it does.
+fn typed_character(key: &event::KeyEvent) -> Option<char> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(character) => Some(character),
+        KeyCode::Enter if key.modifiers.is_empty() => Some('\n'),
+        KeyCode::Tab if key.modifiers.is_empty() => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Whether a run of keys that arrived without a pause was pasted rather
+/// than typed. Text typed ahead while the interface was busy also arrives at
+/// once, and its Enter must still send it: that is one line, and its Enter
+/// comes last. A paste has a line break with more after it, or is long, or
+/// continues one that has just been taken.
+fn is_paste(text: &str, follows_paste: bool) -> bool {
+    follows_paste
+        || text.trim_end_matches('\n').contains('\n')
+        || text.chars().count() >= PASTE_MIN_CHARACTERS
+}
+
+/// A Windows console has no bracketed paste: pasted text arrives as the
+/// keys that would type it, and every line break as Enter, which sent each
+/// line of a pasted prompt as its own message. Given a key just read, this
+/// reads on for as long as more keys follow without a pause. If the run is
+/// a paste it is returned as text, line breaks included. Otherwise the keys
+/// go to `replay` to be handled one at a time as usual, as does whatever
+/// event ended the run.
+fn collect_paste(
+    first: event::KeyEvent,
+    follows_paste: bool,
+    replay: &mut std::collections::VecDeque<Event>,
+) -> io::Result<Option<String>> {
+    let Some(character) = typed_character(&first) else {
+        replay.push_back(Event::Key(first));
+        return Ok(None);
+    };
+    // Ordinary typing: nothing else is waiting.
+    if !follows_paste && !event::poll(Duration::ZERO)? {
+        replay.push_back(Event::Key(first));
+        return Ok(None);
+    }
+    let mut keys = vec![first];
+    let mut text = String::from(character);
+    let mut ended_by = None;
+    while event::poll(PASTE_KEY_GAP)? {
+        match event::read()? {
+            // A console reports each key going up as well as down.
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(key) => match typed_character(&key) {
+                Some(character) => {
+                    keys.push(key);
+                    text.push(character);
+                }
+                None => {
+                    ended_by = Some(Event::Key(key));
+                    break;
+                }
+            },
+            other => {
+                ended_by = Some(other);
+                break;
+            }
+        }
+    }
+    let pasted = is_paste(&text, follows_paste);
+    if !pasted {
+        replay.extend(keys.into_iter().map(Event::Key));
+    }
+    replay.extend(ended_by);
+    Ok(pasted.then_some(text))
 }
 
 /// `/queue`: what will run after the active response, in order.
@@ -6495,6 +6603,56 @@ mod tests {
         assert_eq!(restore_queued_messages_to_editor(&mut app, &agent), 2);
         assert_eq!(app.input, "steer this\n\nthen this\n\nhalf-typed draft");
         assert!(!agent.has_queued_messages());
+    }
+
+    #[test]
+    fn keys_that_arrive_without_a_pause_are_told_apart_as_pasted_or_typed_ahead() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        // What a key types: letters with or without Shift, a bare Enter or
+        // Tab. Anything with Control or Alt is a command.
+        assert_eq!(
+            typed_character(&key(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Some('a')
+        );
+        assert_eq!(
+            typed_character(&key(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            Some('A')
+        );
+        assert_eq!(
+            typed_character(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            Some('\n')
+        );
+        assert_eq!(
+            typed_character(&key(KeyCode::Tab, KeyModifiers::NONE)),
+            Some('\t')
+        );
+        for command in [
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            key(KeyCode::Enter, KeyModifiers::ALT),
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            key(KeyCode::Up, KeyModifiers::NONE),
+        ] {
+            assert_eq!(typed_character(&command), None, "{command:?}");
+        }
+
+        // A line typed ahead while the interface was busy: its Enter comes
+        // last and still sends it.
+        assert!(!is_paste("run the tests\n", false));
+        assert!(!is_paste("y", false));
+        // A pasted prompt: a line break with more after it. Every line stays
+        // in one message, a final line break included.
+        assert!(is_paste(
+            "You are a QA engineer.\n\n## Core requirement\n",
+            false
+        ));
+        assert!(is_paste("line one\nline two", false));
+        // One long line with no pause between keys.
+        assert!(is_paste(&"x".repeat(PASTE_MIN_CHARACTERS), false));
+        assert!(!is_paste(&"x".repeat(PASTE_MIN_CHARACTERS - 1), false));
+        // The next piece of a long paste, whatever it looks like on its own.
+        assert!(is_paste("tail\n", true));
     }
 
     #[test]
