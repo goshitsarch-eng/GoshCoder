@@ -840,7 +840,8 @@ If the program is somewhere GoshCoder does not look, name it:
 `goshcoder run` follows its own rule about tools. Without `-tools` the agent
 is opened read-only, as for a consultation, and answers from what it can
 read. With `-tools` it does the work, and a step it would have to ask you
-about is declined, since nobody is there.
+about is declined, since nobody is there. With `-yolo` it does the work and
+has nothing to ask: see [Full permissions](#full-permissions).
 
 ### When the agent asks
 
@@ -859,8 +860,8 @@ The choices are the agent's own.
   output says it happened. `Esc` on a question declines it. Stopping a turn
   withdraws what is open.
 - **GoshCoder never answers for you**, and never answers yes on its own.
-  The one mode in which nothing is asked is the one you turn on yourself:
-  [full permissions](#full-permissions).
+  The one mode in which nothing is asked is the agent's own, which you turn
+  on yourself: [full permissions](#full-permissions).
 - **It does not widen what an agent may do.** A request from Codex for wider
   permissions is granted nothing; those are set in Codex. A question marked
   as a secret is not put to you here.
@@ -879,46 +880,63 @@ returns `allow` or `deny`. See [Security notes](#security-notes).
 
 ### Full permissions
 
-An agent can be run in its own no-asking mode ("yolo"). It is off unless you
-turn it on for a session, and nothing else turns it on: not a settings file,
-not a project's configuration, not an environment variable.
+An agent can be run in its own allow-everything mode ("yolo"): every tool it
+has, nothing asked first, and no sandbox where the mode lifts one. This is
+the agent's mode, not GoshCoder answering yes on your behalf. It is off
+unless you turn it on for a session, and nothing else turns it on: not a
+settings file, not a project's configuration, not an environment variable.
 
 ```sh
 goshcoder -m claude-code/default -yolo            # or -agent-permissions full
-goshcoder run -m muse-code/default -tools -yolo "..."
+goshcoder run -m muse-code/default -yolo "..."
 ```
 
 In a session, `/permissions full` turns it on from the next message and
 `/permissions ask` turns it off; `/permissions` says which it is. While it is
-on the sidebar says `full permissions · not asking`, and each time an agent
+on the sidebar says `full permissions · allow all`, and each time an agent
 session starts in it the reply begins by saying so.
 
-Each agent is put in the mode it has for this, which is the agent's to
+Each agent is put in the mode it documents for this, which is the agent's to
 enforce and to limit:
 
-| Agent | What `full` is |
-| --- | --- |
-| Claude Code | its `bypassPermissions` permission mode (what `--dangerously-skip-permissions` sets) |
-| Muse Code | its Unrestricted permission profile: no approvals, no sandbox. A host that will not give the profile gets approvals switched off with its sandbox left on, and the reply says which you got |
-| Codex | approval policy `never` with the `danger-full-access` sandbox, for each turn |
-| Antigravity | it has no such mode over ACP, so GoshCoder answers each permission request it makes with its allow-once option |
+| Agent | What `full` is | What the agent still keeps |
+| --- | --- | --- |
+| Claude Code | `--permission-mode bypassPermissions`, which is what `--dangerously-skip-permissions` sets, with no limit on its tools | deny rules; a tool you gave an explicit ask rule; removing a critical path such as `/` or your home directory. It refuses the mode as root outside a sandbox it recognises, and where an administrator has disabled it |
+| Muse Code | its Unrestricted permission profile: no approvals, no sandbox | a host that will not give the profile: every approval is then given with its sandbox left on, and the reply says that this is less |
+| Codex | approval policy `never` with the `danger-full-access` sandbox policy, for each turn (what its `--dangerously-bypass-approvals-and-sandbox` sets) | nothing GoshCoder knows of |
+| Antigravity | started as `agy acp --dangerously-skip-permissions` ("Auto-approve all tool permission requests") | its deny rules, and its terminal sandbox if your Antigravity settings turn that on |
 
-- **Where it does not apply.** A consultation (the advisor, `goshcoder run`
-  without `-tools`) and a Planner planning phase are read-only whatever this
-  is set to. Turning it on while a plan is being made changes nothing until
-  the plan is approved.
+- **With an agent, full permissions bring tools.** `goshcoder run` leaves
+  tools off unless `-tools` is given, and an agent without tools is only
+  consulted, read-only. `-yolo` with an agent's model therefore acts as
+  though `-tools` were given too. `-yolo` with `-tools=false` is refused as
+  a contradiction. It gives no other model any tools.
+- **Where it does not apply.** A consultation (the advisor) and a Planner
+  planning phase are read-only whatever this is set to. Turning it on while
+  a plan is being made changes nothing until the plan is approved.
+- **Antigravity's switch is for a whole run of the agent**, every session of
+  it. So full-permission work is served by a run of its own, started with
+  the flag, and a session that asks, plans or is consulted is always served
+  by the ordinary one. Changing the level moves the session between them
+  (closed in one, continued in the other).
 - **Changing it mid-conversation** keeps the agent's session where the agent
-  can change a session's permissions (Claude Code, Codex, Antigravity). Muse
-  Code takes a permission profile only when a session starts, so it gets a
-  new session, told the conversation so far. A session left in one mode is
-  never resumed later in the other.
-- **What is still the agent's.** Its own safeguards for the mode, and
-  whatever its administrator has forbidden: where the agent refuses the mode,
-  its refusal is what you see. Questions the agent asks you (as opposed to
-  permission for a step) are still asked.
+  can carry it over (Claude Code, Codex, Antigravity). Muse Code takes a
+  permission profile only when a session starts, so it gets a new session,
+  told the conversation so far. A session left at one level is never resumed
+  later at the other.
+- **A refused mode is a failed turn, not a lesser mode.** If the agent will
+  not start in it, you see the agent's own message (Claude Code as root:
+  "cannot be used with root/sudo privileges") and nothing runs. GoshCoder
+  does not quietly fall back to asking, and does not set anything to get
+  round the refusal.
+- **What an agent still asks is still asked.** In this mode Claude Code
+  still wants an answer for the cases in the table; they are put to you, and
+  in `goshcoder run`, where nobody is there, declined. Questions an agent
+  asks you (as opposed to permission for a step) are asked as always.
 - **Use it where a mistake cannot hurt**: a container, or a checkout you can
   throw away. What an agent reads can tell it to do things, and in this mode
-  nothing asks you first.
+  nothing asks you first. Anthropic's own advice for its mode is "Isolated
+  containers and VMs only".
 
 ### Planning
 
@@ -1113,9 +1131,9 @@ are theirs.
 | Each interface's requests, events, approvals, questions, interrupts, failures, resumed sessions | unit tests against an in-memory agent that speaks the interface |
 | The bridge: one turn across several requests, ordering, asking, declining with nobody there, cancelling, lost agents, continued and forgotten sessions, deferred messages | unit tests with a scripted driver |
 | The permission helper: the MCP server, the socket, the token, cancelled calls | unit tests over real pipes and sockets |
-| Full permissions, planning's read-only phase, compaction on request, context sizes, a model or level changed mid-conversation | unit tests of the bridge and of each driver |
+| Full permissions (each agent's own mode, Antigravity's separate run, tools brought with it, the contradiction with `-tools=false`), planning's read-only phase, compaction on request, context sizes, a model or level changed mid-conversation | unit tests of the bridge, of each driver and of the flags |
 | The advisor's review of an agent's plan before the user's | unit test with scripted primary and advisor |
-| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions, a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
+| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions as each agent's own mode (and a refused mode failing rather than falling back), a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
 | The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the same stand-ins |
 | **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex or Claude Code themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
 | Windows | compiled for, not run |

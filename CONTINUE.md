@@ -429,7 +429,23 @@ compaction**.
   not let a consultation or a planning phase have it. Each driver maps the
   three levels to the agent's own modes (`Session::set_permissions` where a
   session can change, a new session where it cannot); a remembered session
-  is resumed only at the level it was left at.
+  is resumed only at the level it was left at. **`Full` means the agent's
+  own allow-everything mode** (the user was explicit: "not just no prompts
+  but it's allow all and full tool access"): Claude Code
+  `--permission-mode bypassPermissions` with no tool limits, Muse Code's
+  `:unrestricted` profile, Codex `never` + `dangerFullAccess`, and
+  Antigravity `agy acp --dangerously-skip-permissions`. That last flag is
+  for a whole run of the agent, so `agents_acp::Runs` keeps two (`asking`,
+  `approving`) and only `Role::Coding` at `Full` is ever served by the
+  second; a session moves between them by `session/close` and
+  `session/resume`. Do not serve a consultation or a planning session from
+  the approving run. A mode the agent refuses fails the turn; never fall
+  back to a lesser one or set anything (`IS_SANDBOX` and the like) to get
+  round a refusal. What an agent still asks in its mode (Claude Code: ask
+  rules, critical-path removals) goes to the user as any ask does; the
+  bridge has no blanket "yes". With an agent's model, `Full` brings tools
+  (`runtime::starts_on_a_driven_agent`), since an agent without tools is
+  only consulted; `-yolo -tools=false` is a usage error.
 - **Planning with an agent.** The agent has no Planner tools. In
   `planner_runtime::submit_for_agent`, a planning turn that ends with a
   checklist is filed as `PLAN.md` (`plans/agent-plan.md` when the user has a

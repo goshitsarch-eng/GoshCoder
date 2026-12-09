@@ -305,47 +305,160 @@ fn an_agent_that_is_not_signed_in_or_out_of_allowance_says_what_to_do() {
     }
 }
 
+/// A file the stand-in for an agent can log to, and never one left over.
+fn log_file() -> PathBuf {
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    let log = std::env::temp_dir().join(format!(
+        "goshcoder-driven-log-{}-{}.jsonl",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_file(&log);
+    log
+}
+
+/// Full permissions ("yolo") are the agent's own mode for allowing
+/// everything, not GoshCoder answering yes for it: each agent is started or
+/// set the way it documents for that.
 #[test]
-fn with_yolo_an_agent_runs_the_step_it_would_have_asked_about() {
+fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
     if !python_is_here() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    for (provider, _) in AGENTS {
+    for (provider, variable) in [
+        ("muse-code", "FAKE_MUSE_LOG"),
+        ("antigravity", "FAKE_AGY_LOG"),
+        ("codex-cli", "FAKE_CODEX_LOG"),
+        ("claude-code", "FAKE_CLAUDE_LOG"),
+    ] {
         let model = format!("{provider}/default");
-        for flag in ["-yolo", "-agent-permissions=full"] {
-            let run = goshcoder(
-                &[
-                    "-m",
-                    &model,
-                    "-tools",
-                    flag,
-                    "please approve: make a hello file",
-                ],
-                &[],
-            );
+        // Said either way, with tools or with nothing said of them: with an
+        // agent, full permissions bring its tools.
+        for flags in [
+            &["-tools", "-yolo"][..],
+            &["-tools", "-agent-permissions=full"],
+            &["-yolo"],
+        ] {
+            let log = log_file();
+            let mut arguments = vec!["-m", model.as_str()];
+            arguments.extend(flags);
+            arguments.push("please approve: make a hello file");
+            let run = goshcoder(&arguments, &[(variable, log.to_str().expect("a path"))]);
             assert_eq!(
                 run.file("hello.txt").as_deref(),
                 Some("hello\n"),
-                "{provider} {flag}: {}",
+                "{provider} {flags:?}: {}",
                 run.output
             );
-            // It is said, in the reply, that nothing is being asked.
+            // It is said, in the reply, that everything is allowed.
             assert!(
                 run.output.contains("is running with full permissions"),
-                "{provider} {flag}: {}",
+                "{provider} {flags:?}: {}",
                 run.output
             );
+            // Nothing was put to anybody: the agent did not ask.
+            assert!(
+                !run.output.contains("nobody is here"),
+                "{provider} {flags:?}: {}",
+                run.output
+            );
+            let lines = recorded(&log);
+            let _ = fs::remove_file(&log);
+            let sent = |method: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                    .map(|line| line["msg"]["params"].clone())
+                    .collect::<Vec<_>>()
+            };
+            match provider {
+                // Its Unrestricted profile: no approvals, no sandbox.
+                "muse-code" => assert_eq!(
+                    sent("session/start")[0]["permissionProfile"],
+                    ":unrestricted",
+                    "{lines:?}"
+                ),
+                // Started with the flag it documents, and so asking for
+                // nothing: no request for permission was answered here.
+                "antigravity" => {
+                    let started = lines
+                        .iter()
+                        .find(|line| line["dir"] == "args")
+                        .map(|line| line["msg"].clone())
+                        .expect("its arguments");
+                    assert_eq!(
+                        started,
+                        serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                    );
+                    assert!(
+                        !lines.iter().any(|line| line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"),
+                        "{lines:?}"
+                    );
+                }
+                // No approvals, and no sandbox.
+                "codex-cli" => {
+                    let turn = &sent("turn/start")[0];
+                    assert_eq!(turn["approvalPolicy"], "never", "{turn}");
+                    assert_eq!(turn["sandboxPolicy"]["type"], "dangerFullAccess", "{turn}");
+                }
+                // The mode --dangerously-skip-permissions sets, and every
+                // tool: nothing narrows what it may use.
+                _ => {
+                    let arguments = lines
+                        .iter()
+                        .find(|line| line["kind"] == "args")
+                        .and_then(|line| line["value"].as_array().cloned())
+                        .expect("its arguments");
+                    let has = |flag: &str| arguments.iter().any(|argument| argument == flag);
+                    let mode = arguments
+                        .iter()
+                        .position(|argument| argument == "--permission-mode")
+                        .and_then(|at| arguments.get(at + 1).cloned());
+                    assert_eq!(mode, Some("bypassPermissions".into()), "{arguments:?}");
+                    assert!(
+                        !has("--tools") && !has("--disallowedTools"),
+                        "{arguments:?}"
+                    );
+                }
+            }
         }
-        // A consultation never gets it: without tools the agent only reads.
+        // Tools switched off and full permissions are opposite wishes.
         let run = goshcoder(
-            &["-m", &model, "-yolo", "please approve: make a hello file"],
+            &[
+                "-m",
+                &model,
+                "-tools=false",
+                "-yolo",
+                "please approve: make a hello file",
+            ],
             &[],
         );
         assert_eq!(run.file("hello.txt"), None, "{provider}: {}", run.output);
+        assert!(
+            run.output.contains("drop one"),
+            "{provider}: {}",
+            run.output
+        );
     }
+    // Without full permissions and without tools an agent is consulted, and
+    // touches nothing: Antigravity's ordinary run, not the one that approves.
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "antigravity/default", "make a hello file"],
+        &[("FAKE_AGY_LOG", log.to_str().expect("a path"))],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    let started = recorded(&log)
+        .into_iter()
+        .find(|line| line["dir"] == "args")
+        .map(|line| line["msg"].clone());
+    let _ = fs::remove_file(&log);
+    assert_eq!(started, Some(serde_json::json!(["acp"])));
+
     // Muse Code on a host that will not give its Unrestricted profile runs
-    // with approvals off instead, and says which the user got.
+    // with every approval given instead, and says that it is less.
     let run = goshcoder(
         &[
             "-m",
@@ -363,6 +476,25 @@ fn with_yolo_an_agent_runs_the_step_it_would_have_asked_about() {
         run.output
     );
     assert!(run.output.contains("sandbox still on"), "{}", run.output);
+
+    // An agent that refuses the mode (Claude Code does as root) is not run
+    // in a lesser one instead: the turn fails with what the agent said.
+    let run = goshcoder(
+        &[
+            "-m",
+            "claude-code/default",
+            "-yolo",
+            "please approve: make a hello file",
+        ],
+        &[("FAKE_CLAUDE_ROOT", "1")],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    assert!(
+        run.output
+            .contains("cannot be used with root/sudo privileges"),
+        "{}",
+        run.output
+    );
 }
 
 #[test]
@@ -428,19 +560,13 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
     for (provider, model, variable) in [
         ("muse-code", "muse-ember-1.1", "FAKE_MUSE_LOG"),
         ("antigravity", "gemini-3-pro", "FAKE_AGY_LOG"),
         ("codex-cli", "gpt-6-luna", "FAKE_CODEX_LOG"),
         ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
     ] {
-        let log = std::env::temp_dir().join(format!(
-            "goshcoder-driven-log-{}-{}.jsonl",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_file(&log);
+        let log = log_file();
         let reference = format!("{provider}/{model}");
         let run = goshcoder(
             &[

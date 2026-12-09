@@ -102,7 +102,9 @@ pub enum Permissions {
     /// The agent's own rules, and what it asks is put to the user.
     #[default]
     Ask,
-    /// The agent's own way of running without asking, which the user chose.
+    /// The agent's own mode for allowing everything, which the user chose:
+    /// all of its tools, nothing asked first, and no sandbox where the mode
+    /// lifts one. Not answers of yes given here on the user's behalf.
     Full,
 }
 
@@ -1025,8 +1027,9 @@ impl Bridge {
     }
 
     /// Whether agents ask before a step in their work (`Ask`) or run in
-    /// their own no-asking mode (`Full`). The user's choice, for this
-    /// process; it takes effect with the next message. Planning and
+    /// their own mode for allowing everything (`Full`): every tool, nothing
+    /// asked, no sandbox where the mode lifts one. The user's choice, for
+    /// this process; it takes effect with the next message. Planning and
     /// consultations stay read-only whatever it is.
     pub fn set_permissions(&self, permissions: Permissions) {
         *lock(&self.permissions) = match permissions {
@@ -1572,7 +1575,7 @@ impl Bridge {
         // Said each time a session starts to run without asking.
         if widened && role == Role::Coding {
             turn.apply(Event::Notice(format!(
-                "{} is running with full permissions: it does not ask before a step, and its own safeguards for that mode are all there is. `/permissions ask` turns this off.",
+                "{} is running with full permissions: every tool is allowed and nothing is asked first, in its own mode for that, whose safeguards are all there is. `/permissions ask` turns this off.",
                 driver.name()
             )));
         }

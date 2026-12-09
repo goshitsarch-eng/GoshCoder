@@ -95,8 +95,10 @@ const SESSION_FLAGS: &str = r#"Flags:
   -advisor[=false]      Use the model advisor for this session, or not (default: as saved)
   -agent-permissions <ask|full>
                         Whether a coding agent GoshCoder runs asks before a step (ask,
-                        the default) or runs in its own no-asking mode (full; -yolo is
-                        the same). Planning and the advisor stay read-only
+                        the default) or runs in its own allow-everything mode: every
+                        tool, nothing asked, no sandbox (full; -yolo is the same, and
+                        with an agent it brings -tools). Planning and the advisor stay
+                        read-only
   -planner              Start in Planner review mode (-plan is an alias)
   -C <dir>              Workspace directory for tools
   -continue             Reopen the most recent session for this workspace
@@ -4371,6 +4373,7 @@ fn dispatch_runtime_slash_command<'a>(
                 agent_permissions_message(
                     bridge.permissions(),
                     agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                    prepared.config.enable_tools,
                 ),
             );
             CommandDispatch::Handled
@@ -6415,15 +6418,21 @@ fn home_relative(path: &str) -> String {
 }
 
 /// What `/permissions` says: what holds now, and what that means.
-fn agent_permissions_message(permissions: agents::Permissions, agent_selected: bool) -> String {
-    let applies = if agent_selected {
-        ""
-    } else {
+fn agent_permissions_message(
+    permissions: agents::Permissions,
+    agent_selected: bool,
+    tools: bool,
+) -> String {
+    let applies = if !agent_selected {
         "\nThis applies to the coding agents GoshCoder runs for you (claude-code, muse-code, codex-cli, antigravity). The model selected now is not one of them."
+    } else if !tools {
+        "\nTools are off in this session (-tools=false), so an agent here is only consulted, read-only, and this changes nothing. Start without -tools=false to let it act."
+    } else {
+        ""
     };
     match permissions {
         agents::Permissions::Full => format!(
-            "Agent permissions: full. A coding agent GoshCoder runs does not ask before a step, from your next message on. Each uses its own mode for that: Claude Code its bypassPermissions mode, Muse Code its Unrestricted profile (no approval, no sandbox), Codex no approvals with full access, Antigravity every request it makes allowed.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{applies}"
+            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{applies}"
         ),
         _ => format!(
             "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{applies}"
@@ -6475,11 +6484,11 @@ fn runtime_sidebar(
         )),
         state::SidebarLine::meta(storage),
     ];
-    // Said for as long as it holds: the agent is not asking.
+    // Said for as long as it holds: the agent is allowed everything.
     if agents::is_agent_api(&state.model.api)
         && agents::bridge().is_some_and(|bridge| bridge.permissions() == agents::Permissions::Full)
     {
-        lines.push(state::SidebarLine::accent("full permissions · not asking"));
+        lines.push(state::SidebarLine::accent("full permissions · allow all"));
     }
     lines.extend([
         state::SidebarLine::blank(),

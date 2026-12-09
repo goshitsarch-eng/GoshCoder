@@ -19,7 +19,8 @@ What a turn does is chosen by words in the prompt:
 A run started with only the reading tools never touches anything: asked to
 plan ("[Planning] ..."), it answers with a plan; otherwise (a consultation) it
 answers in the advisor's format. A run started with --permission-mode
-bypassPermissions asks for nothing.
+bypassPermissions asks for nothing. With FAKE_CLAUDE_ROOT set it refuses that
+mode the way Claude Code does when it runs as root.
 """
 import json, os, signal, subprocess, sys, threading, time, uuid
 import re
@@ -113,6 +114,10 @@ def main():
     session = resumed or option("--session-id") or str(uuid.uuid4())
     consult = option("--tools") == "Read,Glob,Grep"
     bypass = option("--permission-mode") == "bypassPermissions"
+    if bypass and os.environ.get("FAKE_CLAUDE_ROOT"):
+        print("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
+              file=sys.stderr)
+        return 1
     permission = None
     if option("--permission-prompt-tool"):
         permission = PermissionTool(option("--mcp-config"), option("--permission-prompt-tool"))

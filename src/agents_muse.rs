@@ -1134,7 +1134,7 @@ impl Driver for MuseDriver {
                                 params.insert("approvalMode".to_owned(), json!("allowAll"));
                             }
                             notice = Some(format!(
-                                "Muse Code would not start this session with its Unrestricted profile ({}). It runs with approvals off and Muse Code's sandbox still on.",
+                                "Muse Code would not start this session with its Unrestricted profile ({}). It runs with every approval given but Muse Code's sandbox still on, which is less than the full access asked for.",
                                 refusal.message
                             ));
                         }

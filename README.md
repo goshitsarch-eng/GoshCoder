@@ -159,9 +159,12 @@ Worth knowing:
   it carries out what you approved. `/compact` asks the agent to compact its
   own context, and `/model` and the thinking level are passed on to it. Any
   model the agent knows can be named: `-m claude-code/opus[1m]`.
-- `-yolo` (or `/permissions full`) runs the agent in its own no-asking mode,
-  for that session only. Planning and the advisor stay read-only. Use it in
-  a container or a checkout you can throw away.
+- `-yolo` (or `/permissions full`) runs the agent in its own
+  allow-everything mode: every tool, nothing asked, no sandbox (Claude
+  Code's `--dangerously-skip-permissions`, and each other agent's
+  equivalent). It is for that session only, and nothing but you turns it
+  on. Planning and the advisor stay read-only. Use it in a container or a
+  checkout you can throw away.
 - The agent pays the way it is signed in. If a variable such as
   `ANTHROPIC_API_KEY` or `META_API_KEY` would make it bill a key instead,
   GoshCoder tells you, and leaves it as it is.
