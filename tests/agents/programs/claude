@@ -24,6 +24,9 @@ bypassPermissions asks for nothing. With FAKE_CLAUDE_ROOT set it refuses that
 mode the way Claude Code does when it runs as root.
 """
 import json, os, signal, subprocess, sys, threading, time, uuid
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import advisor_call
 import re
 
 
@@ -206,6 +209,10 @@ def main():
                 + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
             return result()
 
+        if wants("consult", lower):
+            # The servers the run was pointed at, as an agent would use them.
+            servers = json.load(open(option("--mcp-config"))).get("mcpServers") if option("--mcp-config") else {}
+            message("Before I start, " + advisor_call.consult_through(servers))
         listing = "\n".join(sorted(os.listdir(cwd))) or "(empty)"
         call = "toolu_" + uuid.uuid4().hex[:10]
         message("I'll look at what is here.", thinking="Looking at the workspace first.",

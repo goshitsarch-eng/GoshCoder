@@ -48,6 +48,9 @@ What differs between them is in FLAVOURS below:
 import json, os, sys, threading, time, uuid
 import re
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import advisor_call
+
 
 def wants(word, text):
     """Whether the prompt has the word, as a word."""
@@ -240,49 +243,11 @@ def read_first(session, info):
 
 
 def consult_advisor(info):
-    """Starts the `goshcoder` MCP server the session was given and calls its
-    advisor tool, as an agent does with any MCP server: what the tool said,
-    or why it could not be called."""
-    import subprocess
-    server = next((entry for entry in info.get("mcp", []) if entry.get("name") == "goshcoder"), None)
-    if server is None:
-        return "no advisor: this session was given no server called goshcoder"
-    environment = dict(os.environ)
-    environment.update({pair["name"]: pair["value"] for pair in server.get("env") or []})
-    child = subprocess.Popen([server["command"]] + list(server.get("args") or []), env=environment,
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-
-    def call(identifier, method, params):
-        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params}) + "\n")
-        child.stdin.flush()
-        while True:
-            line = child.stdout.readline()
-            if not line:
-                return {"error": {"message": "the server left"}}
-            answer = json.loads(line)
-            if answer.get("id") == identifier:
-                return answer
-
-    try:
-        call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                               "clientInfo": {"name": "fake-agent", "version": "0"}})
-        tools = [tool["name"] for tool in call(2, "tools/list", {}).get("result", {}).get("tools", [])]
-        if "consult_advisor" not in tools:
-            return "no advisor: the server offers " + ", ".join(tools)
-        answer = call(3, "tools/call", {"name": "consult_advisor", "arguments": {
-            "category": "planning",
-            "reason": "Checking the approach before writing anything.",
-            "objective": "A greeting file for the project.",
-            "proposed_approach": "Write hello.txt with one line.",
-            "questions": ["Is one line enough?"]}})
-        if "error" in answer:
-            return "the advisor could not be asked: " + answer["error"].get("message", "")
-        result = answer["result"]
-        text = "\n".join(part.get("text", "") for part in result.get("content", []))
-        return ("the advisor could not be asked: " if result.get("isError") else "the advisor answered: ") + text
-    finally:
-        child.stdin.close()
-        child.wait(timeout=10)
+    """Calls the advisor through the `goshcoder` server the session was given."""
+    servers = {entry.get("name"): {"command": entry.get("command"), "args": entry.get("args"),
+                                   "env": {pair["name"]: pair["value"] for pair in entry.get("env") or []}}
+               for entry in info.get("mcp", [])}
+    return advisor_call.consult_through(servers)
 
 
 def run_prompt(request, session, text):

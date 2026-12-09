@@ -21,6 +21,9 @@ full access asks for nothing.
 import json, os, sys, threading, time, uuid
 import re
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import advisor_call
+
 
 def wants(word, text):
     """Whether the prompt has the word, as a word."""
@@ -131,6 +134,8 @@ def run_turn(thread, turn, text):
         notify(thread, turn, "item/reasoning/summaryTextDelta", itemId=reasoning, delta="Looking at the workspace first.", summaryIndex=0)
         notify(thread, turn, "item/completed", item={"type": "reasoning", "id": reasoning,
                                                       "summary": ["Looking at the workspace first."], "content": []})
+        if wants("consult", lower):
+            say(thread, turn, "Before I start, " + advisor_call.consult_through(info["mcp"]) + "\n\n")
         say(thread, turn, "I'll look at what is here.")
         listing = "\n".join(sorted(os.listdir(info["cwd"]))) or "(empty)"
         command(thread, turn, "ls", listing)
@@ -212,7 +217,8 @@ def handle(message):
             return send({"id": number, "error": {"code": -32600, "message": "thread not found"}})
         thread = params.get("threadId") or "thr_" + uuid.uuid4().hex[:12]
         threads[thread] = {"cwd": params.get("cwd") or os.getcwd(), "sandbox": params.get("sandbox"),
-                           "instructions": params.get("developerInstructions"), "interrupted": False, "turns": 0, "turn": None}
+                           "instructions": params.get("developerInstructions"), "interrupted": False, "turns": 0, "turn": None,
+                           "mcp": (params.get("config") or {}).get("mcp_servers") or {}}
         send({"id": number, "result": {"thread": {"id": thread, "sessionId": thread, "preview": "", "ephemeral": False,
                                                  "modelProvider": "openai", "createdAt": int(time.time())},
                                        "approvalPolicy": params.get("approvalPolicy") or "on-request",

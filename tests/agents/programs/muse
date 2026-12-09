@@ -21,6 +21,9 @@ nothing. Set FAKE_MUSE_NO_PROFILES to refuse every permission profile.
 import json, os, sys, threading, time, uuid
 import re
 
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import advisor_call
+
 
 def wants(word, text):
     """Whether the prompt has the word, as a word."""
@@ -135,6 +138,8 @@ def run_turn(session, turn, text):
         notify("item/delta", {"sessionId": session, "itemId": reasoning, "field": "summary.0", "delta": "Looking at the workspace first.", "viewCursor": "c"})
         notify("item/completed", item(session, turn, reasoning, "reasoning", "completed", summary=["Looking at the workspace first."]))
 
+        if wants("consult", lower):
+            say(session, turn, "Before I start, " + advisor_call.consult_through(info["mcp"]) + "\n\n")
         say(session, turn, "I'll look at what is here.")
         listing = "\n".join(sorted(os.listdir(info["cwd"]))) or "(empty)"
         tool(session, turn, "shell", {"command": "ls"}, listing, bashTitle="List files")
@@ -219,6 +224,10 @@ def run_turn(session, turn, text):
         os._exit(0)
 
 
+# The capabilities the connection was begun with.
+GRANTED = []
+
+
 def handle(message):
     method = message.get("method")
     params = message.get("params") or {}
@@ -226,7 +235,12 @@ def handle(message):
     if method is None:
         return                      # the receipt for one of our requests
     if method == "initialize":
-        send({"id": request, "result": {"experimentalApi": False, "grantedCapabilities": [], "museHome": "/tmp/fake-muse",
+        asked = (params.get("capabilities") or {}).get("requestedCapabilities") or []
+        # An older host knows no capabilities to ask for, and says so.
+        if asked and os.environ.get("FAKE_MUSE_NO_CAPABILITIES"):
+            return send({"id": request, "error": {"code": -32602, "message": "unknown field requestedCapabilities"}})
+        GRANTED[:] = [name for name in asked if name == "sessionMcp"]
+        send({"id": request, "result": {"experimentalApi": False, "grantedCapabilities": list(GRANTED), "museHome": "/tmp/fake-muse",
                                         "platformFamily": "unix", "platformOs": "linux", "sandboxAvailability": "available",
                                         "schema": {"version": 1, "fingerprint": "sha256:" + "0" * 64},
                                         "serverInfo": {"name": "fake-muse", "version": "0.0.0"}, "sessionDurability": "durable",
@@ -234,6 +248,10 @@ def handle(message):
     elif method == "initialized":
         pass
     elif method in ("session/start", "session/resume"):
+        # Servers of a session's own need the capability asked for at the start.
+        if (params.get("config") or {}).get("mcpServers") and "sessionMcp" not in GRANTED:
+            return send({"id": request, "error": {"code": -32010, "message": "capability required: sessionMcp",
+                                                  "data": {"kind": "capabilityRequired"}}})
         if params.get("permissionProfile") and os.environ.get("FAKE_MUSE_NO_PROFILES"):
             return send({"id": request, "error": {"code": -32030, "message": "the host policy excludes that profile", "data": {"kind": "commandRejected", "reason": "permission_profile_unavailable"}}})
         if params.get("permissionProfile") == ":unknown":
@@ -242,7 +260,8 @@ def handle(message):
         if method == "session/resume" and os.environ.get("FAKE_MUSE_FORGETS"):
             return send({"id": request, "error": {"code": -32011, "message": "no such session", "data": {"kind": "notFound"}}})
         sessions[session] = {"cwd": params.get("workspaceRoot") or os.getcwd(), "approvalMode": params.get("approvalMode"),
-                             "model": params.get("modelId"), "profile": params.get("permissionProfile")}
+                             "model": params.get("modelId"), "profile": params.get("permissionProfile"),
+                             "mcp": (params.get("config") or {}).get("mcpServers") or {}}
         send({"id": request, "result": {"session": {"sessionId": session, "status": "idle", "modelId": params.get("modelId")}, "viewCursor": "0"}})
     elif method == "turn/start":
         session = params["sessionId"]

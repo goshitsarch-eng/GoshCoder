@@ -1105,23 +1105,26 @@ fn an_agent_that_asks_before_every_tool_reads_and_does_nothing_else() {
 /// A coding agent runs its own tools and cannot call one of GoshCoder's, so
 /// with the advisor on it is given a helper with one tool, told so, and can
 /// ask the advisor in the middle of its work. Here the agent is each of the
-/// ones that speak the Agent Client Protocol, and the advisor is another
-/// agent: the question goes from the first, through the helper and
-/// GoshCoder, to the second, and the answer comes back the same way.
+/// eleven in turn and the advisor is another agent: the question goes from
+/// the first, through the helper and GoshCoder, to the second, and the
+/// answer comes back the same way.
 #[test]
 fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
     if !python_is_here() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    const ADVISOR: &str = r#"{"enabled": true, "provider": "claude-code", "model": "default",
-        "auth": "agent-login", "nonInteractive": true}"#;
     for (provider, variable) in LOGGED {
-        // Codex and Muse Code are given no servers, so no helper either:
-        // their work is reviewed when a turn ends, as before.
-        if ["codex-cli", "muse-code", "claude-code"].contains(&provider) {
-            continue;
-        }
+        // The advisor is an agent other than the one doing the work.
+        let advisor = if provider == "claude-code" {
+            "antigravity"
+        } else {
+            "claude-code"
+        };
+        let settings = format!(
+            r#"{{"enabled": true, "provider": "{advisor}", "model": "default",
+                "auth": "agent-login", "nonInteractive": true}}"#
+        );
         let log = log_file();
         let model = format!("{provider}/default");
         let run = goshcoder(
@@ -1133,7 +1136,7 @@ fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
             ],
             &[
                 (variable, log.to_str().expect("a path")),
-                ("@agent:advisor.json", ADVISOR),
+                ("@agent:advisor.json", &settings),
             ],
         );
         assert_eq!(
@@ -1149,27 +1152,44 @@ fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
             "{provider}: {}",
             run.output
         );
-        // The agent was given the helper, and told once what it is for.
+        // The agent was given the helper, in the way it takes servers, and
+        // told once what it is for.
         let lines = recorded(&log);
+        let sent = fs::read_to_string(&log).expect("what was sent");
         let _ = fs::remove_file(&log);
-        let opened = lines
-            .iter()
-            .find(|line| line["dir"] == "in" && line["msg"]["method"] == "session/new")
-            .map(|line| line["msg"]["params"]["mcpServers"].clone())
-            .expect("a session");
-        let helper = opened
-            .as_array()
-            .and_then(|servers| servers.iter().find(|server| server["name"] == "goshcoder"))
-            .unwrap_or_else(|| panic!("{provider}: no helper among {opened}"));
-        assert_eq!(helper["args"], serde_json::json!(["agent-relay"]));
-        let prompts = lines
-            .iter()
-            .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "session/prompt")
-            .map(|line| line["msg"]["params"]["prompt"].to_string())
-            .collect::<Vec<_>>();
+        let params = |method: &str| {
+            lines
+                .iter()
+                .find(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                .map(|line| line["msg"]["params"].clone())
+                .unwrap_or_else(|| panic!("{provider}: no {method}"))
+        };
+        let helper = match provider {
+            "muse-code" => params("session/start")["config"]["mcpServers"]["goshcoder"].clone(),
+            "codex-cli" => params("thread/start")["config"]["mcp_servers"]["goshcoder"].clone(),
+            "claude-code" => lines
+                .iter()
+                .find(|line| line["kind"] == "mcp")
+                .map(|line| line["value"]["goshcoder"].clone())
+                .expect("the servers it was pointed at"),
+            _ => params("session/new")["mcpServers"]
+                .as_array()
+                .and_then(|servers| {
+                    servers
+                        .iter()
+                        .find(|server| server["name"] == "goshcoder")
+                        .cloned()
+                })
+                .unwrap_or_default(),
+        };
+        assert_eq!(
+            helper["args"],
+            serde_json::json!(["agent-relay"]),
+            "{provider}: {helper}"
+        );
         assert!(
-            prompts[0].contains("this session has an advisor"),
-            "{provider}: {prompts:?}"
+            sent.contains("this session has an advisor"),
+            "{provider}: {sent}"
         );
     }
 }
@@ -1455,33 +1475,32 @@ fn the_users_mcp_servers_go_to_an_agent_for_its_work_and_never_for_a_consultatio
     }
 }
 
-/// Codex and Muse Code have no documented way to be handed servers for one
-/// session, so they are handed none, and the user is told, once, that the
-/// agent uses the ones set up in the agent itself.
+/// With servers set up, a plan is still made without them. Muse Code and
+/// Codex take servers when a session begins and keep them, so the plan is
+/// made in a session of its own that was begun with none, and the work in
+/// one that was begun with them.
 #[test]
-fn an_agent_with_no_way_to_take_servers_uses_its_own_and_says_so() {
+fn a_plan_is_made_without_the_servers_and_carried_out_with_them() {
     if !python_is_here() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    for (provider, variable, name) in [
-        ("codex-cli", "FAKE_CODEX_LOG", "Codex"),
-        ("muse-code", "FAKE_MUSE_LOG", "Muse Code"),
+    for (provider, variable) in [
+        ("muse-code", "FAKE_MUSE_LOG"),
+        ("codex-cli", "FAKE_CODEX_LOG"),
     ] {
         let model = format!("{provider}/default");
         let log = log_file();
-        let run = goshcoder(
-            &["-m", &model, "-tools", "make a hello file"],
+        let run = goshcoder_reviewing(
+            &["-planner", "-m", &model, "-tools", "add a greeting file"],
             &[
                 ("@agent:mcp.json", USERS_SERVERS),
                 ("MCP_E2E_TOKEN", TOKEN),
                 (variable, log.to_str().expect("a path")),
             ],
+            &[("approve", "")],
         );
-        let sent = recorded(&log)
-            .iter()
-            .map(ToString::to_string)
-            .collect::<String>();
+        let lines = recorded(&log);
         let _ = fs::remove_file(&log);
         assert_eq!(
             run.file("hello.txt").as_deref(),
@@ -1489,34 +1508,209 @@ fn an_agent_with_no_way_to_take_servers_uses_its_own_and_says_so() {
             "{provider}: {}",
             run.output
         );
-        assert!(
-            run.output.contains(&format!(
-                "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it."
-            )),
-            "{provider}: {}",
-            run.output
-        );
-        assert_eq!(
-            run.output.matches("uses the MCP servers set up in").count(),
-            1,
-            "{provider}: {}",
-            run.output
-        );
-        // Nothing of them reached the agent, and nothing was started here.
-        assert!(
-            !sent.contains("files-mcp-server") && !sent.contains(TOKEN),
-            "{provider}: {sent}"
-        );
-        assert!(
-            !run.output.contains("did not start"),
-            "{provider}: {}",
-            run.output
-        );
-
-        // With no server set up there is nothing to say.
-        let run = goshcoder(&["-m", &model, "-tools", "make a hello file"], &[]);
-        assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
+        let sent = |method: &str| {
+            lines
+                .iter()
+                .filter(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                .map(|line| line["msg"]["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        if provider == "muse-code" {
+            // A session begun to read only has no servers; one begun to
+            // act has them.
+            let starts = sent("session/start");
+            let (reading, acting): (Vec<_>, Vec<_>) = starts
+                .iter()
+                .partition(|start| start["permissionProfile"] == ":read-only");
+            assert!(!reading.is_empty() && !acting.is_empty(), "{starts:?}");
+            assert!(
+                reading.iter().all(|start| start.get("config").is_none()),
+                "{reading:?}"
+            );
+            assert!(
+                acting
+                    .iter()
+                    .all(|start| start["config"]["mcpServers"]["files"].is_object()),
+                "{acting:?}"
+            );
+        } else {
+            // Which threads were begun with servers, and which turns ran
+            // able only to read: no such turn ran in such a thread.
+            let lines_of = |method: &str| {
+                lines
+                    .iter()
+                    .filter(|line| line["msg"]["method"] == method)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let started = lines_of("thread/started")
+                .iter()
+                .map(|line| line["msg"]["params"]["thread"]["id"].clone())
+                .collect::<Vec<_>>();
+            let starts = sent("thread/start");
+            assert_eq!(started.len(), starts.len(), "{lines:?}");
+            let with_servers = started
+                .iter()
+                .zip(&starts)
+                .filter(|(_, start)| start["config"]["mcp_servers"]["files"].is_object())
+                .map(|(thread, _)| thread.clone())
+                .collect::<Vec<_>>();
+            assert!(!with_servers.is_empty(), "{starts:?}");
+            let turns = sent("turn/start");
+            let reading = turns
+                .iter()
+                .filter(|turn| turn["sandboxPolicy"]["type"] == "readOnly")
+                .collect::<Vec<_>>();
+            assert!(!reading.is_empty(), "{turns:?}");
+            assert!(
+                reading
+                    .iter()
+                    .all(|turn| !with_servers.contains(&turn["threadId"])),
+                "{turns:?}"
+            );
+            assert!(
+                turns
+                    .iter()
+                    .any(|turn| with_servers.contains(&turn["threadId"])),
+                "{turns:?}"
+            );
+        }
     }
+}
+
+/// Muse Code and Codex are given the user's servers in their own forms:
+/// Muse Code as the configuration of a session, on a connection that asked
+/// for the capability; Codex as the configuration of a thread. Neither is
+/// given any for a consultation.
+#[test]
+fn muse_code_and_codex_are_given_servers_as_configuration_of_the_session() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let bearer = format!("Bearer {TOKEN}");
+    for (provider, variable, start) in [
+        ("muse-code", "FAKE_MUSE_LOG", "session/start"),
+        ("codex-cli", "FAKE_CODEX_LOG", "thread/start"),
+    ] {
+        let model = format!("{provider}/default");
+        let run_with = |arguments: &[&str], more: &[(&str, &str)]| {
+            let log = log_file();
+            let mut environment = vec![
+                ("@agent:mcp.json", USERS_SERVERS),
+                ("MCP_E2E_TOKEN", TOKEN),
+                (variable, log.to_str().expect("a path")),
+            ];
+            environment.extend_from_slice(more);
+            let mut all = vec!["-m", model.as_str()];
+            all.extend_from_slice(arguments);
+            let run = goshcoder(&all, &environment);
+            let lines = recorded(&log);
+            let _ = fs::remove_file(&log);
+            let started = lines
+                .iter()
+                .rfind(|line| line["dir"] == "in" && line["msg"]["method"] == start)
+                .map(|line| line["msg"]["params"].clone())
+                .unwrap_or_else(|| panic!("{provider}: no {start}"));
+            (run, lines, started)
+        };
+
+        // The work itself.
+        let (run, lines, started) = run_with(&["-tools", "make a hello file"], &[]);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        if provider == "muse-code" {
+            // Asked for when the connection began, as its documentation
+            // requires of a client that gives a session servers.
+            let hello = lines
+                .iter()
+                .find(|line| line["dir"] == "in" && line["msg"]["method"] == "initialize")
+                .map(|line| line["msg"]["params"]["capabilities"].clone())
+                .expect("a greeting");
+            assert_eq!(
+                hello["requestedCapabilities"],
+                serde_json::json!(["sessionMcp"])
+            );
+            assert_eq!(
+                started["config"]["mcpServers"],
+                serde_json::json!({
+                    "files": {"transport": "stdio", "command": "files-mcp-server",
+                              "args": ["--root", "."], "env": {"FILES_TOKEN": TOKEN},
+                              "mode": "optional"},
+                    "search": {"transport": "streamableHttp",
+                               "url": "https://mcp.example.com/mcp",
+                               "headers": {"Authorization": bearer}, "mode": "optional"},
+                }),
+                "{provider}"
+            );
+        } else {
+            assert_eq!(
+                started["config"]["mcp_servers"],
+                serde_json::json!({
+                    "files": {"command": "files-mcp-server", "args": ["--root", "."],
+                              "env": {"FILES_TOKEN": TOKEN},
+                              "startup_timeout_sec": 30, "tool_timeout_sec": 120},
+                    "search": {"url": "https://mcp.example.com/mcp",
+                               "http_headers": {"Authorization": bearer},
+                               "startup_timeout_sec": 30, "tool_timeout_sec": 120},
+                }),
+                "{provider}"
+            );
+        }
+        // Nothing is said of servers left out, nothing of them is started
+        // here, and nothing in them is printed.
+        assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
+        assert!(!run.output.contains(TOKEN), "{provider}: {}", run.output);
+
+        // A consultation is given none.
+        let (run, lines, started) = run_with(&["is it fine to strip hyphens from slugs?"], &[]);
+        assert!(
+            run.output.contains("Recommendation status: revise"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(started.get("config").is_none(), "{provider}: {started}");
+        let sent = lines.iter().map(ToString::to_string).collect::<String>();
+        assert!(!sent.contains("files-mcp-server"), "{provider}");
+        assert!(!sent.contains(TOKEN), "{provider}");
+    }
+
+    // A Muse Code that knows no capabilities to ask for is begun without
+    // them, works, and the user is told its servers did not go with it.
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "muse-code/default", "-tools", "make a hello file"],
+        &[
+            ("@agent:mcp.json", USERS_SERVERS),
+            ("MCP_E2E_TOKEN", TOKEN),
+            ("FAKE_MUSE_LOG", log.to_str().expect("a path")),
+            ("FAKE_MUSE_NO_CAPABILITIES", "1"),
+        ],
+    );
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    assert_eq!(
+        run.file("hello.txt").as_deref(),
+        Some("hello\n"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output
+            .contains("files (this Muse Code does not take a session's own servers)"),
+        "{}",
+        run.output
+    );
+    let started = lines
+        .iter()
+        .rfind(|line| line["dir"] == "in" && line["msg"]["method"] == "session/start")
+        .map(|line| line["msg"]["params"].clone())
+        .expect("a session");
+    assert!(started.get("config").is_none(), "{started}");
 }
 
 #[test]

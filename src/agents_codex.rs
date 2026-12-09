@@ -962,6 +962,12 @@ impl Driver for CodexDriver {
         NAME
     }
 
+    /// `thread/start` and `thread/resume` take configuration for the
+    /// thread, and `mcp_servers` is configuration.
+    fn takes_mcp_servers(&self) -> bool {
+        true
+    }
+
     fn rest(&self) {
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.server);
@@ -1014,6 +1020,13 @@ impl Driver for CodexDriver {
         if !instructions.is_empty() {
             params.insert("developerInstructions".to_owned(), json!(instructions));
         }
+        // The servers that go with the work, as configuration for this
+        // thread: `mcp_servers`, in the form Codex's own configuration
+        // gives them.
+        let (servers, left_out) = thread_servers(&spec.mcp_servers);
+        if !servers.is_empty() {
+            params.insert("config".to_owned(), json!({"mcp_servers": servers}));
+        }
         let answer = match &spec.resume {
             Some(thread) => {
                 params.insert("threadId".to_owned(), json!(thread));
@@ -1062,8 +1075,44 @@ impl Driver for CodexDriver {
                 Permissions::Ask
             },
             defaults,
+            servers: spec.mcp_servers.clone(),
+            left_out,
         }))
     }
+}
+
+/// The user's MCP servers as entries of `mcp_servers` in a thread's
+/// configuration: a program with its arguments and environment, or a
+/// server reached over streamable HTTP with its headers, each with the
+/// user's own time limits. What Codex's configuration has no form for is
+/// named.
+fn thread_servers(servers: &[agents::McpServer]) -> (Map<String, Value>, Vec<String>) {
+    use crate::mcp_config::Transport;
+    let mut given = Map::new();
+    let mut left_out = Vec::new();
+    for server in servers {
+        let name = &server.name;
+        let mut entry = match &server.transport {
+            Transport::Stdio { cwd: Some(_), .. } => {
+                left_out.push(format!(
+                    "{name} (it is set to run in a directory of its own, which {NAME} cannot be told)"
+                ));
+                continue;
+            }
+            Transport::Stdio {
+                command, args, env, ..
+            } => json!({"command": command, "args": args, "env": env}),
+            Transport::Http { url, headers } => json!({"url": url, "http_headers": headers}),
+            Transport::Sse { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over SSE)"));
+                continue;
+            }
+        };
+        entry["startup_timeout_sec"] = json!(server.start_timeout.as_secs());
+        entry["tool_timeout_sec"] = json!(server.call_timeout.as_secs());
+        given.insert(name.clone(), entry);
+    }
+    (given, left_out)
 }
 
 struct CodexSession {
@@ -1076,6 +1125,10 @@ struct CodexSession {
     permissions: Permissions,
     applied: Permissions,
     defaults: Option<(Value, Value)>,
+    /// The MCP servers the thread was started with, and which of them it
+    /// was not given.
+    servers: Vec<agents::McpServer>,
+    left_out: Vec<String>,
 }
 
 impl CodexSession {
@@ -1096,6 +1149,24 @@ impl CodexSession {
 impl Session for CodexSession {
     fn id(&self) -> String {
         self.shared.thread.clone()
+    }
+
+    fn mcp_left_out(&self) -> Vec<String> {
+        self.left_out.clone()
+    }
+
+    /// A thread keeps the servers it was started with, so one that is to
+    /// have others (none, while a plan is made) is not this thread: the
+    /// caller starts another, which is told what was said so far.
+    fn set_permissions_with(
+        &mut self,
+        permissions: Permissions,
+        servers: &[agents::McpServer],
+    ) -> Result<bool, Failure> {
+        if servers != self.servers {
+            return Ok(false);
+        }
+        self.set_permissions(permissions)
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {

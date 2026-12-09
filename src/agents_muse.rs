@@ -134,8 +134,28 @@ fn spawn_host(binary: &Path) -> Result<Wire, Failure> {
 }
 
 struct RpcError {
+    code: i64,
     reason: String,
     message: String,
+}
+
+/// The host's code for a request that needs a capability the connection
+/// was not given.
+const CAPABILITY_REQUIRED: i64 = -32010;
+
+impl RpcError {
+    /// Whether the host refused a session over the MCP servers it was to
+    /// have: the capability for them was not given, or one has the name of
+    /// a server set up in Muse Code itself.
+    fn refuses_servers(&self) -> bool {
+        self.code == CAPABILITY_REQUIRED
+            || [&self.reason, &self.message].iter().any(|said| {
+                let said = said.to_ascii_lowercase();
+                said.contains("sessionmcp")
+                    || said.contains("session_mcp")
+                    || said.contains("capabilityrequired")
+            })
+    }
 }
 
 impl RpcError {
@@ -158,6 +178,9 @@ struct Host {
     next_request: AtomicU64,
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
     alive: AtomicBool,
+    /// Whether the connection began with the capability to give a session
+    /// MCP servers of its own.
+    session_mcp: AtomicBool,
     child: Mutex<Option<Child>>,
     stderr: Mutex<VecDeque<String>>,
 }
@@ -170,6 +193,7 @@ impl Host {
             next_request: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
             alive: AtomicBool::new(true),
+            session_mcp: AtomicBool::new(false),
             child: Mutex::new(wire.child),
             stderr: Mutex::new(VecDeque::new()),
         });
@@ -293,6 +317,10 @@ impl Host {
                 };
                 let answer = match message.get("error") {
                     Some(error) => Err(RpcError {
+                        code: error
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default(),
                         reason: text(error.get("data"), "reason"),
                         message: text(Some(error), "message"),
                     }),
@@ -1000,9 +1028,15 @@ impl MuseDriver {
         {
             return Ok(Arc::clone(host));
         }
-        let host = Host::start((self.launcher)()?);
-        let greeted = host
-            .call(
+        // A session is given MCP servers of its own only on a connection
+        // that asked for the capability when it began. It is asked for
+        // always; a host that will not begin with it is begun without.
+        let greet = |host: &Arc<Host>, session_mcp: bool| {
+            let mut capabilities = json!({"userInputDialogs": true});
+            if session_mcp {
+                capabilities["requestedCapabilities"] = json!(["sessionMcp"]);
+            }
+            host.call(
                 "initialize",
                 json!({
                     "clientInfo": {
@@ -1010,10 +1044,21 @@ impl MuseDriver {
                         "title": "GoshCoder",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "capabilities": {"userInputDialogs": true},
+                    "capabilities": capabilities,
                 }),
                 START_TIMEOUT,
             )
+        };
+        let mut host = Host::start((self.launcher)()?);
+        let mut answer = greet(&host, true);
+        if matches!(answer, Ok(Err(_))) {
+            host.stop();
+            host = Host::start((self.launcher)()?);
+            answer = greet(&host, false);
+        } else {
+            host.session_mcp.store(true, Ordering::Release);
+        }
+        let greeted = answer
             .and_then(|answer| answer.map_err(|error| error.failure("start a connection")))
             .and_then(|_| host.notify("initialized"));
         if let Err(failure) = greeted {
@@ -1079,6 +1124,12 @@ impl Driver for MuseDriver {
         NAME
     }
 
+    /// `session/start` and `session/resume` take `config.mcpServers`, on a
+    /// connection that asked for the `sessionMcp` capability.
+    fn takes_mcp_servers(&self) -> bool {
+        true
+    }
+
     fn rest(&self) {
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.host);
@@ -1131,30 +1182,68 @@ impl Driver for MuseDriver {
             // asked.
             params.insert("approvalMode".to_owned(), json!("denyUnmatched"));
         }
-        let answer = match profile {
-            None => host.request(method, Value::Object(params), START_TIMEOUT)?,
-            Some(profile) => {
-                let mut picked = params.clone();
-                picked.insert("permissionProfile".to_owned(), json!(profile));
-                match host.call(method, Value::Object(picked), START_TIMEOUT)? {
-                    Ok(answer) => answer,
-                    // A host that will not give the profile. A read-only
-                    // session still has the approval mode above; one that
-                    // was to run without asking gets approvals switched
-                    // off and keeps Muse Code's sandbox, and says so.
-                    Err(refusal) => {
-                        params.insert("commandId".to_owned(), json!(command_id()));
-                        if permissions == Permissions::Full {
-                            if spec.resume.is_none() {
-                                params.insert("approvalMode".to_owned(), json!("allowAll"));
-                            }
-                            notice = Some(format!(
-                                "Muse Code would not start this session with its Unrestricted profile ({}). It runs with every approval given but Muse Code's sandbox still on, which is less than the full access asked for.",
-                                refusal.message
-                            ));
+        // The servers that go with the work, in Muse Code's own shape.
+        let (servers, mut left_out) = session_servers(&spec.mcp_servers);
+        let mut with_servers = !servers.is_empty();
+        if with_servers && !host.session_mcp.load(Ordering::Acquire) {
+            with_servers = false;
+            left_out = spec
+                .mcp_servers
+                .iter()
+                .map(|server| {
+                    format!(
+                        "{} (this Muse Code does not take a session's own servers)",
+                        server.name
+                    )
+                })
+                .collect();
+        }
+        let answer = loop {
+            let mut attempt = params.clone();
+            attempt.insert("commandId".to_owned(), json!(command_id()));
+            if with_servers {
+                attempt.insert("config".to_owned(), json!({"mcpServers": servers}));
+            }
+            if let Some(profile) = profile {
+                attempt.insert("permissionProfile".to_owned(), json!(profile));
+            }
+            match host.call(method, Value::Object(attempt), START_TIMEOUT)? {
+                Ok(answer) => break answer,
+                // The session is refused over its servers: it is started
+                // without them, and the user is told which and why.
+                Err(refusal) if with_servers && refusal.refuses_servers() => {
+                    with_servers = false;
+                    let why = if refusal.reason.is_empty() {
+                        refusal.message.clone()
+                    } else {
+                        refusal.reason.clone()
+                    };
+                    left_out = spec
+                        .mcp_servers
+                        .iter()
+                        .map(|server| format!("{} (Muse Code refused it: {why})", server.name))
+                        .collect();
+                }
+                Err(refusal) if profile.is_none() => return Err(refusal.failure(method)),
+                // A host that will not give the profile. A read-only
+                // session still has the approval mode above; one that
+                // was to run without asking gets approvals switched
+                // off and keeps Muse Code's sandbox, and says so.
+                Err(refusal) => {
+                    params.insert("commandId".to_owned(), json!(command_id()));
+                    if permissions == Permissions::Full {
+                        if spec.resume.is_none() {
+                            params.insert("approvalMode".to_owned(), json!("allowAll"));
                         }
-                        host.request(method, Value::Object(params), START_TIMEOUT)?
+                        notice = Some(format!(
+                            "Muse Code would not start this session with its Unrestricted profile ({}). It runs with every approval given but Muse Code's sandbox still on, which is less than the full access asked for.",
+                            refusal.message
+                        ));
                     }
+                    if with_servers {
+                        params.insert("config".to_owned(), json!({"mcpServers": servers}));
+                    }
+                    break host.request(method, Value::Object(params), START_TIMEOUT)?;
                 }
             }
         };
@@ -1186,8 +1275,46 @@ impl Driver for MuseDriver {
             read_only: spec.role == Role::Consult,
             notice,
             sized: false,
+            left_out,
         }))
     }
+}
+
+/// The user's MCP servers as `session/start` and `session/resume` take
+/// them: by name, each a program or a server reached over streamable HTTP,
+/// and each optional, so that one that does not start costs the session its
+/// tools and not the session. What Muse Code has no form for is named.
+fn session_servers(servers: &[agents::McpServer]) -> (Map<String, Value>, Vec<String>) {
+    use crate::mcp_config::Transport;
+    let mut given = Map::new();
+    let mut left_out = Vec::new();
+    for server in servers {
+        let name = &server.name;
+        let entry = match &server.transport {
+            Transport::Stdio { cwd: Some(_), .. } => {
+                left_out.push(format!(
+                    "{name} (it is set to run in a directory of its own, which {NAME} cannot be told)"
+                ));
+                continue;
+            }
+            Transport::Stdio {
+                command, args, env, ..
+            } => json!({
+                "transport": "stdio", "command": command, "args": args, "env": env,
+                "mode": "optional",
+            }),
+            Transport::Http { url, headers } => json!({
+                "transport": "streamableHttp", "url": url, "headers": headers,
+                "mode": "optional",
+            }),
+            Transport::Sse { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over SSE)"));
+                continue;
+            }
+        };
+        given.insert(name.clone(), entry);
+    }
+    (given, left_out)
 }
 
 struct MuseSession {
@@ -1200,11 +1327,17 @@ struct MuseSession {
     notice: Option<String>,
     /// Whether the size of the session's context has been asked for.
     sized: bool,
+    /// Which of the MCP servers it was opened with it was not given.
+    left_out: Vec<String>,
 }
 
 impl Session for MuseSession {
     fn id(&self) -> String {
         self.shared.session.clone()
+    }
+
+    fn mcp_left_out(&self) -> Vec<String> {
+        self.left_out.clone()
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
