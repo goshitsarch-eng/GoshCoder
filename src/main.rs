@@ -6837,7 +6837,7 @@ fn agent_permissions_message(
     };
     match permissions {
         agents::Permissions::Full => format!(
-            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{kept}{applies}"
+            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is given them its own way: Claude Code bypassPermissions (--dangerously-skip-permissions); Codex approval policy never with the danger-full-access sandbox; Muse Code its Unrestricted profile; Antigravity, GitHub Copilot CLI and Grok Build started with their own switch for it; Kimi Code CLI, Mistral Vibe and Devin put in their own mode for it; Kiro its allow-all preset. OpenCode asks about nothing unless its own permissions say so, and what it then asks is answered yes.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{kept}{applies}"
         ),
         _ => format!(
             "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{kept}{applies}"
@@ -6972,6 +6972,14 @@ fn runtime_sidebar(
     if !advisor_lines.is_empty() {
         lines.push(state::SidebarLine::blank());
         lines.extend(advisor_lines);
+        // A coding agent has no tool of GoshCoder's: it reaches the advisor
+        // through the helper it is given, and GoshCoder asks for it when a
+        // turn that changed files ends. Said, since neither can be seen
+        // until it happens.
+        if agents::is_agent_api(&state.model.api) && agents_relay::advises() {
+            lines.push(state::SidebarLine::meta("the agent can consult it"));
+            lines.push(state::SidebarLine::meta("reviewed when a turn ends"));
+        }
     }
     if let Some(planner_state) = planner_state
         && !planner_state.items.is_empty()

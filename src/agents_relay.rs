@@ -221,7 +221,9 @@ impl Relay {
         // What was asked and has no answer yet.
         let open = Arc::new(Mutex::new(Vec::new()));
         // Consultations under way, to stop when the agent stops waiting.
-        let consulting = Arc::new(Mutex::new(BTreeMap::<u64, crate::agent::CancellationToken>::new()));
+        let consulting = Arc::new(Mutex::new(
+            BTreeMap::<u64, crate::agent::CancellationToken>::new(),
+        ));
         for line in lines {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -832,10 +834,7 @@ mod tests {
         client.send(consult(2));
         let result = client.hear();
         assert_eq!(result["id"], 2);
-        assert_eq!(
-            result["result"]["content"][0]["text"],
-            "advice on: ship it"
-        );
+        assert_eq!(result["result"]["content"][0]["text"], "advice on: ship it");
         assert_eq!(result["result"]["isError"], false);
 
         // The tool for permission is not offered here, and is not there.
