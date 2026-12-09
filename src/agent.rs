@@ -531,6 +531,9 @@ struct AgentInner {
     /// headers along with it.
     session_id: SessionId,
     cache_retention: Option<CacheRetention>,
+    /// Tool families run outside this process; see
+    /// [`Agent::set_external_tools`].
+    external_tools: Mutex<Vec<Tool>>,
 }
 
 /// A shared, updatable session id. Listeners that outlive a session switch
@@ -679,6 +682,7 @@ impl Agent {
                 tool_execution: options.tool_execution,
                 session_id: SessionId::new(options.session_id),
                 cache_retention: options.cache_retention,
+                external_tools: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -747,6 +751,21 @@ impl Agent {
 
     pub fn set_tools(&self, tools: Vec<Tool>) {
         lock(&self.inner.state).tools = tools;
+    }
+
+    /// Registers tool families that something other than this process runs:
+    /// an agent GoshCoder drives reports the calls it makes, and they are
+    /// recorded here as ordinary tool calls so the transcript, the session
+    /// log and every listener see them.
+    ///
+    /// Each entry's `name` is a prefix. A call whose name starts with it goes
+    /// to that entry's executor, which waits for the outcome instead of
+    /// producing it; the arguments are a record of what ran and are not
+    /// validated. A family is matched before the session's own tools, so a
+    /// reported `bash` can never start a local one, and it is never offered
+    /// to a model: [`State::tools`] does not include it.
+    pub fn set_external_tools(&self, tools: Vec<Tool>) {
+        *lock(&self.inner.external_tools) = tools;
     }
 
     /// Installs or removes the between-turn hook; see [`PrepareNextTurn`].
@@ -1334,6 +1353,7 @@ impl Agent {
             return Vec::new();
         }
         let tools = lock(&self.inner.state).tools.clone();
+        let external = lock(&self.inner.external_tools).clone();
         let mut prepared = Vec::new();
         let mut outcomes = Vec::new();
         let sequential = self.inner.tool_execution == ToolExecutionMode::Sequential
@@ -1345,7 +1365,7 @@ impl Agent {
             });
         for (index, call) in calls.into_iter().enumerate() {
             self.tool_started(&call);
-            match prepare_tool_call(&tools, call) {
+            match prepare_tool_call(&tools, &external, call) {
                 Ok(prepared_call) => prepared.push((index, prepared_call)),
                 Err(outcome) => {
                     self.tool_ended(&outcome);
@@ -1641,8 +1661,20 @@ impl ToolOutcome {
 
 fn prepare_tool_call(
     tools: &[Tool],
+    external: &[Tool],
     call: llm::ToolCall,
 ) -> std::result::Result<PreparedToolCall, Box<ToolOutcome>> {
+    // A call an outside agent already made: its executor reports the result.
+    if let Some(family) = external
+        .iter()
+        .find(|family| !family.name.is_empty() && call.name.starts_with(&family.name))
+    {
+        return Ok(PreparedToolCall {
+            arguments: call.arguments.clone(),
+            tool: family.clone(),
+            call,
+        });
+    }
     let Some(tool) = tools.iter().find(|tool| tool.name == call.name).cloned() else {
         let message = format!("Tool {} not found", call.name);
         return Err(Box::new(ToolOutcome::error(call, message)));
@@ -2035,6 +2067,72 @@ mod tests {
             .map(|result| result.tool_call_id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(result_ids, ["one", "two"]);
+    }
+
+    #[test]
+    fn calls_of_an_external_family_reach_its_executor_and_never_a_local_tool() {
+        let local_runs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let responses = Arc::new(Mutex::new(vec![
+            assistant_text("done"),
+            assistant_calls(
+                vec![
+                    // Reported by an outside agent: its own `echo`.
+                    tool_call("x-1", "ext_echo", json!({"text": 7, "extra": true})),
+                    // The session's own tool, by its exact name.
+                    tool_call("l-1", "echo", json!({"value": "local"})),
+                ],
+                stream::STOP_TOOL_USE,
+            ),
+        ]));
+        let scripted = responses.clone();
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: model(),
+                tools: vec![echo_tool(local_runs.clone())],
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(move |_, context, _| {
+                // The family is never offered to the model.
+                assert_eq!(
+                    context
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["echo"]
+                );
+                Ok(lock(&scripted).pop().expect("scripted response"))
+            })),
+            ..AgentOptions::default()
+        });
+        let recorded = seen.clone();
+        agent.set_external_tools(vec![Tool::new(
+            "ext_",
+            "External",
+            "Calls an outside agent made",
+            json!({"type": "object"}),
+            move |_, call_id, arguments, _| {
+                lock(&recorded).push((call_id, json!(arguments)));
+                Ok(ToolResult::text("reported"))
+            },
+        )]);
+        bounded(move || {
+            agent.prompt("go").expect("prompt");
+            let messages = agent.state().messages;
+            let results = tool_results(&messages);
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].tool_name, "ext_echo");
+            assert!(!results[0].is_error);
+            assert_eq!(results[0].content[0].plain_text(), Some("reported"));
+            assert_eq!(results[1].tool_name, "echo");
+        });
+        // Arguments reach the family as they were reported, unvalidated.
+        assert_eq!(
+            *lock(&seen),
+            [("x-1".to_owned(), json!({"text": 7, "extra": true}))]
+        );
+        assert_eq!(local_runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
