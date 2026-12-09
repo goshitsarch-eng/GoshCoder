@@ -42,8 +42,8 @@ def component_diagram():
     p.append(box(660, 250, 270, 96, "Extensions", ["plannotator / planner_runtime", "ralph* · btw* · omniroute", "aperture* · advisor*", "agents* (eleven coding agents)"]))
     p.append(line(420, 206, 170, 250)); p.append(line(480, 206, 480, 250)); p.append(line(560, 206, 790, 250))
     p.append(line(300, 298, 330, 298, True))
-    p.append(box(30, 392, 300, 82, "Responder (providers.rs)", ["9 protocols over blocking HTTPS + SSE", "bedrock.rs SigV4 · mistral.rs", "google_auth.rs · omni_prompt_tools.rs"], "box warm"))
-    p.append(box(360, 392, 270, 82, "Catalog & credentials", ["catalog.rs  55 providers, auth order", "oauth.rs  5 login flows", "data/catalog*.json (embedded)"]))
+    p.append(box(30, 392, 300, 82, "Responder (providers.rs)", ["8 protocols over blocking HTTPS + SSE", "bedrock.rs SigV4 · mistral.rs", "google_auth.rs · omni_prompt_tools.rs"], "box warm"))
+    p.append(box(360, 392, 270, 82, "Catalog & credentials", ["catalog.rs  53 providers, auth order", "oauth.rs  OpenRouter sign-in", "data/catalog*.json (embedded)"]))
     p.append(box(660, 392, 270, 82, "Session recorder", ["session.rs  lifecycle · tree", "sessionlog.rs  v3 JSONL · locks", "sessions.rs · export_html.rs"]))
     p.append(line(165, 346, 165, 392, True)); p.append(line(330, 432, 360, 432))
     p.append(line(250, 346, 700, 392))
@@ -70,7 +70,7 @@ def sequence_diagram():
         (70, 240, 70, "Enter → submit_interactive_input → begin_interactive_turn"),
         (240, 400, 100, "turns::run_prompt: maybe_auto_compact, then Agent::prompt"),
         (400, 560, 130, "request_assistant(context, tools)"),
-        (560, 560, 158, "catalog: resolve model + auth (refresh OAuth)"),
+        (560, 560, 158, "catalog: resolve model + credential"),
         (560, 710, 186, "POST …/chat/completions · /responses · /v1/messages"),
         (710, 560, 214, "SSE events (text, thinking, tool calls)"),
         (560, 400, 242, "MessageEmitter → MessageUpdate events"),
@@ -111,7 +111,7 @@ def architecture():
         ("agent.rs, turns.rs, compaction.rs", "Agent state machine and tool execution; retries and overflow; summaries"),
         ("llm.rs, stream.rs", "pi-compatible message types; streaming, SSE parsing, retry classification, thinking levels"),
         ("providers.rs, bedrock.rs, mistral.rs, google_auth.rs, omni_prompt_tools.rs", "Wire protocols and request builders"),
-        ("catalog.rs, oauth.rs, provider_cli.rs", "Providers, models, credential store and resolution; OAuth flows; <code>providers/models/auth</code> commands"),
+        ("catalog.rs, oauth.rs, provider_cli.rs", "Providers, models, credential store and resolution (with the logins no longer performed and the providers removed); the one sign-in, OpenRouter's; <code>providers/models/auth</code> commands"),
         ("tools.rs, webaccess.rs, computeruse.rs", "Workspace tools; web search; desktop-control MCP client"),
         ("session.rs, sessionlog.rs, sessions.rs, session_picker.rs, export_html.rs", "Session lifecycle, v3 JSONL store and locks, CLI, picker, HTML export"),
         ("resources.rs, prompts.rs", "Context files, SYSTEM.md, templates, skills; prompt archives"),
@@ -125,7 +125,7 @@ def architecture():
     ]
     u.append(unit("modules", "Module map", f"""
 {table(["Files (src/)", "Responsibility"], [[", ".join(src('src/'+f.strip(), label=f.strip()) for f in a.split(',')), b] for a, b in mods], "wrapcode")}
-<p>The table is the 0.7.0 map with the agent modules added; the advisor's modules are described in <code>CONTINUE.md</code>. <code>grok_cli.rs</code>, <code>grok_accounts.rs</code> and <code>grok_imagine.rs</code> were deleted in 1.3.0 with the Grok CLI provider. Ported files begin with a comment naming the pi source they were written against. The integration test {src('tests/aperture_core.rs')} recompiles <code>llm.rs</code> and <code>aperture.rs</code> as a separate crate.</p>
+<p>The table is the 0.7.0 map with the agent modules added; the advisor's modules are described in <code>CONTINUE.md</code>. <code>grok_cli.rs</code>, <code>grok_accounts.rs</code> and <code>grok_imagine.rs</code> were deleted in 1.3.0 with the Grok CLI provider, and <code>copilot.rs</code> in 2.0.0 with the <code>github-copilot</code> provider. Ported files begin with a comment naming the pi source they were written against. The integration test {src('tests/aperture_core.rs')} recompiles <code>llm.rs</code> and <code>aperture.rs</code> as a separate crate.</p>
 """, audience="developer", topic="architecture", status="source"))
 
     u.append(unit("dataflow", "What happens when you press Enter", f"""
@@ -134,7 +134,7 @@ def architecture():
 <li>The key handler returns <code>Action::Submit</code>; {src('src/main.rs',2067,'submit_interactive_input')} decides between a new prompt, steering (a reply is running) and a follow-up (<kbd>Alt</kbd>+<kbd>Enter</kbd>). Templates and skills are expanded first.</li>
 <li>{src('src/main.rs',2222,'begin_interactive_turn')} spawns a thread that calls {src('src/turns.rs',58,'turns::run_prompt')}: automatic compaction if near the limit, then {src('src/agent.rs',968,'Agent::prompt')}.</li>
 <li>{src('src/agent.rs',1082,'run_loop')} records the message, polls steering, and calls the responder with the system prompt, messages and tools (cache retention short).</li>
-<li>{src('src/providers.rs',1043,'catalog_assistant_responder')} resolves the model and credentials on every turn (refreshing OAuth under the auth lock), applies gateway rewrites, builds the protocol request and streams it. A connect timeout of 30 s and an idle-read timeout of 300 s apply; there is no whole-request deadline.</li>
+<li>{src('src/providers.rs',1043,'catalog_assistant_responder')} resolves the model and credentials on every turn (a key, a gateway, cloud credentials or a stored login, which since 2.0.0 is never refreshed), applies gateway rewrites, builds the protocol request and streams it. A connect timeout of 30 s and an idle-read timeout of 300 s apply; there is no whole-request deadline.</li>
 <li>Stream events become <code>MessageUpdate</code> events. The interface's listener pushes them into a channel; the event loop redraws when something changed or every 100 ms while busy, and a streaming reply at most about 30 times a second (20 on Windows).</li>
 <li>Tool calls are validated and run in parallel threads (sequential for Ralph, Planner, desktop and connector tools). Results go back in the next request until a reply has no tool calls. Tool calls in a reply cut off by the length limit are never run.</li>
 <li>The session recorder appends each finished message to the JSONL file and syncs it at the end of the run.</li>
@@ -161,9 +161,9 @@ def architecture():
 <h4>auth.json</h4>
 {code('''{
   "openai":    { "type": "api_key", "key": "…" },
-  "openai-codex": { "type": "oauth", "access": "…", "refresh": "…", "expires": 1791482125405 }
+  "openrouter": { "type": "oauth", "access": "…", "refresh": "", "expires": 9007199254740991 }
 }''', "json")}
-<p>pi-compatible. Unknown entry types are preserved, and so are entries GoshCoder does not use: a login for a provider it no longer has (<code>grok-cli</code>) or no longer signs in to (<code>anthropic</code>, <code>meta</code>) stays in the file until <code>auth logout</code> removes it. Written atomically (temporary file, fsync, rename) with mode 0600.</p>
+<p>pi-compatible. The second entry is what OpenRouter's sign-in stores: the API key it minted, in pi's shape for a login, with pi's never-expiring date. Unknown entry types are preserved, and so are entries GoshCoder does not use: a login for a provider it no longer has (<code>grok-cli</code>, <code>meta-muse</code>, and since 2.0.0 <code>openai-codex</code> and <code>github-copilot</code>) or no longer signs in to (<code>anthropic</code>, <code>meta</code>, and since 2.0.0 <code>xai</code> and <code>kimi-coding</code>) stays in the file until <code>auth logout</code> removes it. GoshCoder renews no login and writes no refreshed token. Written atomically (temporary file, fsync, rename) with mode 0600.</p>
 <h4>Model catalog</h4>
 <p><code>data/catalog.json</code> is generated from pi's model list and replaced wholesale; <code>data/catalog_extra.json</code> adds models pi lacks and <code>data/catalog_overrides.json</code> corrects fields. Tests fail when the generated data catches up with an extra or an override.</p>
 """, audience="developer", topic="architecture sessions config", status="runtime"))
@@ -172,8 +172,8 @@ def architecture():
 <ul>
 <li><strong>Trust boundary:</strong> the workspace is untrusted input. Its <code>AGENTS.md</code> is quoted as context; its own <code>SYSTEM.md</code>, prompts and skills load only after <code>/trust</code>, and then the <code>SYSTEM.md</code> replaces the system prompt while its prompt templates become commands that can never shadow a built-in (<a href="#F-01">F-01</a>, <a href="#F-06">F-06</a>).</li>
 <li><strong>File tools</strong> refuse paths and symlinks leading outside the workspace, best-effort (<a href="#F-28">F-28</a>). <code>bash</code> runs with your privileges and environment.</li>
-<li><strong>Network:</strong> requests go to the configured provider, plus: OAuth endpoints during login; Exa/OpenAI/Kagi for web search; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
-<li><strong>Local servers</strong> (OAuth callbacks, Planner review) bind to 127.0.0.1, check the Host header, use no-store and CSP headers, and validate state or a CSRF token (OpenRouter's callback uses a random path instead). Any local user can reach them (<a href="#F-54">F-54</a>).</li>
+<li><strong>Network:</strong> requests go to the configured provider, plus: OpenRouter's sign-in endpoints during <code>auth login openrouter</code>, the only login there is; Exa/OpenAI/Kagi for web search; <code>models.dev</code> for Aperture; GitHub through <code>gh</code> for <code>/share</code>. Nothing is sent elsewhere; there is no telemetry.</li>
+<li><strong>Local servers</strong> (the callback of OpenRouter's sign-in, Planner review) bind to 127.0.0.1, check the Host header, use no-store and CSP headers, and validate a CSRF token (OpenRouter's callback, which carries no state, uses a random path instead). Any local user can reach them (<a href="#F-54">F-54</a>).</li>
 <li><strong>Secrets</strong> are stored 0600 and never echoed; credential types have no debug output. Session transcripts are not redacted.</li>
 <li><strong>Exports</strong> are script-free HTML with <code>default-src 'none'</code>; verified: 0 <code>&lt;script&gt;</code> tags and that CSP in an exported file.</li>
 </ul>
@@ -248,15 +248,16 @@ def build_release():
 
 def troubleshooting():
     items = [
-        ("ts-no-model", "“no authenticated model is available”", "<code>run</code> or a prompt with no provider configured.", "Run <code>goshcoder providers</code>, then <code>goshcoder auth login &lt;provider&gt;</code> or <code>auth set &lt;provider&gt;</code>, or set the provider's API-key variable. In chat, <code>/login</code>.", "runtime"),
+        ("ts-no-model", "“no authenticated model is available”", "<code>run</code> or a prompt with no provider configured.", "Run <code>goshcoder providers</code>, then <code>goshcoder auth set &lt;provider&gt;</code>, or set the provider's API-key variable. Or use a coding agent you have installed and signed in to: <code>-m codex-cli/default</code> and the like. In chat, <code>/login</code>.", "runtime"),
         ("ts-unknown-model", "error: unknown model \"…\"", "A <code>-m</code> value or <code>GOSHCODER_MODEL</code> that is not in the catalog, or whose provider is not configured.", "Check <code>goshcoder models</code>. Unset or fix <code>GOSHCODER_MODEL</code>; an invalid value stops chat from starting.", "runtime"),
+        ("ts-removed-provider", "error: unknown model \"openai-codex/…\". The openai-codex provider was removed in 2.0.0: GoshCoder no longer signs in to a ChatGPT plan. …", "The model is on a provider GoshCoder no longer has: <code>openai-codex</code> or <code>github-copilot</code> (removed in 2.0.0), <code>grok-cli</code> (1.3.0) or <code>meta-muse</code> (1.2.0). The same sentence follows <code>unknown provider</code>, and appears in a startup notice when the saved default model or a resumed session was on one.", "To use the plan, install the vendor's agent, sign in to it there, and pass the model the message names: <code>-m codex-cli/default</code>, <code>-m copilot-cli/default</code>, <code>-m grok-build/default</code> or <code>-m muse-code/default</code>. <code>goshcoder auth logout &lt;provider&gt;</code> removes the login it left in <code>auth.json</code>. See <a href=\"#removed-logins\">Sign-ins removed in 1.3.0 and 2.0.0</a>.", "source"),
         ("ts-tool-not-found", "✗ ls: Tool ls not found (in <code>run</code>)", "<code>run</code> has no tools by default.", "Add <code>-tools</code>.", "runtime"),
         ("ts-unknown-command", "unknown command /x; /help lists the available commands", "A typo, or a documented command that does not exist (<code>/use-default-tui</code>, <code>/logout</code>).", "Use <code>/help</code>. To remove a credential use <code>goshcoder auth logout &lt;provider&gt;</code>.", "runtime"),
         ("ts-ralph-sync", "error: synchronize Ralph loop: refusing Ralph path … because it is a symlink or escapes the workspace directory", "The workspace's <code>.ralph</code> is a symlink or a file.", "Start with <code>-ralph=false</code>, or remove/replace <code>.ralph</code> with a real directory.", "runtime"),
         ("ts-retrying", "provider request failed with status 500 … Retrying in 2s (retry 1 of 3)", "A transient provider error.", "Wait, or press <kbd>Esc</kbd> to stop retrying. Persistent errors: check the provider's status page.", "runtime"),
         ("ts-400", "provider request failed with status 400: …", "The provider rejected the request (bad parameter, model unavailable for your account, context too long).", "Read the provider's message; try another model; <code>/compact</code> if the context is large.", "runtime"),
-        ("ts-retired-login", "provider \"anthropic\" has no credentials GoshCoder can use. The Claude subscription login stored in auth.json is not used: …", "A credential of a sign-in that 1.3.0 removed (the Claude Pro/Max login, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> or given as a key, or the Meta login) is what the provider resolves to. It is not used, and an API key behind it is not used in its place.", "To use the plan, run the vendor's agent: <code>-m claude-code/default</code> or <code>-m muse-code/default</code>. To use the API instead, <code>goshcoder auth logout &lt;provider&gt;</code> (or unset the variable the message names), then set the API key. See <a href=\"#removed-logins\">Logins removed in 1.3.0</a>.", "source"),
-        ("ts-oauth-expired", "OAuth credential for \"…\" is no longer authorized; run `goshcoder auth login …`", "The refresh token was revoked or expired.", "Log in again. A transient refresh failure (“could not be refreshed right now”) is retried after 30 s.", "source"),
+        ("ts-retired-login", "provider \"anthropic\" has no credentials GoshCoder can use. The Claude subscription login stored in auth.json is not used: …", "A credential of a sign-in that 1.3.0 or 2.0.0 removed (the Claude Pro/Max login, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> or given as a key, the Meta login, and since 2.0.0 the Grok subscription login of <code>xai</code> and the Kimi Code login of <code>kimi-coding</code>) is what the provider resolves to. It is not used, and an API key behind it is not used in its place.", "To use the plan, run the vendor's agent: <code>-m claude-code/default</code>, <code>-m muse-code/default</code>, <code>-m grok-build/default</code> or <code>-m kimi-cli/default</code>. To use the API instead, <code>goshcoder auth logout &lt;provider&gt;</code> (or unset the variable the message names), then set the API key. See <a href=\"#removed-logins\">Sign-ins removed in 1.3.0 and 2.0.0</a>.", "source"),
+        ("ts-oauth-expired", "the login stored for \"…\" has expired or holds no token, and GoshCoder cannot renew it; …", "A login in <code>auth.json</code> has run out. Since 2.0.0 nothing renews a stored login. OpenRouter's stored key does not expire, so this is a login another tool stored (pi's, for <code>radius</code>) or an entry with no token in it.", "Sign in again with the tool that stored it, or run <code>goshcoder auth logout &lt;provider&gt;</code> and use an API key. For <code>openrouter</code>, run <code>goshcoder auth login openrouter</code>. A key in the environment is not used in its place. (Until 1.3.1 the message was “OAuth credential for … is no longer authorized”, and a transient refresh failure was retried after 30 s.)", "source"),
         ("ts-auth-lock", "timed out after 60s waiting for another process to release auth.json", "Another GoshCoder process holds the credential lock, or pi left a lock directory (F-20).", "Close other sessions; if pi is involved, remove a stale <code>auth.json.lock</code> directory.", "source"),
         ("ts-compact", "there is not enough conversation history to compact", "<code>/compact</code> with fewer than three messages in context.", "Nothing to do.", "runtime"),
         ("ts-planner-browser", "Planner: could not open a browser (…). Open this URL to continue the review", "No browser launcher (headless machine).", "Open the printed <code>http://127.0.0.1:…/</code> URL in a browser on the same machine (e.g. through an SSH port forward).", "runtime"),
@@ -305,7 +306,7 @@ COVERAGE = [
  ("Screens", "Narrow layout (&lt;96 cols) and too-small screen", T, "Screenshots"),
  ("Screens", "Command palette, model picker, thinking picker, login picker", T, "Screenshots"),
  ("Screens", "API-key prompt (masked), login method choice, OAuth wait", T, "Screenshots; URL redacted. The two login screens were Anthropic's, a login removed in 1.3.0"),
- ("Screens", "Device-code login display", B, "Needs a device-code provider account"),
+ ("Screens", "Device-code login display", B, "Needs a device-code provider account. No device-code login is left since 2.0.0"),
  ("Screens", "Streaming, abort, retry countdown, error card", T, "Screenshots"),
  ("Screens", "Tool cards collapsed/expanded, failed tool card", T, "Screenshots"),
  ("Screens", "Planner review page (annotate, feedback)", T, "Driven with Playwright"),
@@ -342,7 +343,7 @@ COVERAGE = [
  ("Workflows", "Piped stdin chat (line mode fallback)", T, ""),
  ("Workflows", "Two windows on one session (read-only fallback)", I, ""),
  ("Providers", "openai-completions protocol (via OmniRoute)", T, "Streaming text and tool calls"),
- ("Providers", "Other 8 protocols, OAuth refresh, Bedrock SigV4, Vertex ADC", I, "Covered by the 714 unit tests, not live"),
+ ("Providers", "Other 8 protocols, OAuth refresh, Bedrock SigV4, Vertex ADC", I, "Covered by the 714 unit tests, not live. One of the eight, <code>openai-codex-responses</code>, and OAuth refresh were removed in 2.0.0"),
  ("Build", "cargo fmt --check, cargo build, cargo test (689+25), Clippy -D warnings", T, ""),
  ("Build", "make check, make build", T, "make check skipped vuln (cargo-audit absent at that point)"),
  ("Build", "cargo audit", T, "Fails: RUSTSEC-2026-0285 (F-04)"),
@@ -381,7 +382,7 @@ def coverage():
 <section class="unit" id="coverage-method" data-audience="developer maintainer user" data-topic="coverage" data-platform="all" data-status="docs">
 <h3><a class="anchor" href="#coverage-method">#</a>Method {badge('docs')}</h3>
 <p>All 49 modules in <code>src/</code>, the integration test, the model data, the Makefile, both installers, the scripts and both workflows were read by six parallel source reviews (agent and tools; providers and catalog; authentication; sessions and resources; extensions and gateways; interface and packaging), whose top findings were then checked against the code. The release binary and a debug build were run on Linux in an isolated agent directory, driven through tmux against a scripted local gateway that logged every request. Screenshots are captures of the real terminal rendered to PNG, and of the real pages in Chromium. Generated files (<code>target/</code>), third-party crates, and the gitignored <code>reference/pi</code> clone are excluded.</p>
-<p><strong>Not covered:</strong> live providers and logins, Grok CLI beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows. Grok CLI, the Anthropic subscription login and the Meta login have since been removed (1.3.0); their rows stay here as the record of what that audit did.</p>
+<p><strong>Not covered:</strong> live providers and logins, Grok CLI beyond logged-out states, Aperture, web search against real services, desktop control, gist upload, macOS and Windows. Grok CLI, the Anthropic subscription login and the Meta login have since been removed (1.3.0), and so have the <code>openai-codex</code> and <code>github-copilot</code> providers and the sign-ins of <code>xai</code> and <code>kimi-coding</code> (2.0.0); their rows stay here as the record of what that audit did.</p>
 </section>
 <div class="tablewrap"><table><thead><tr><th scope="col">Area</th><th scope="col">Item</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <section class="unit" id="coverage-modules" data-audience="developer maintainer" data-topic="coverage architecture" data-platform="all" data-status="source">

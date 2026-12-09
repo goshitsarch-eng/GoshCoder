@@ -79,7 +79,7 @@ def manual():
         ("/hotkeys", "Show keyboard shortcuts", ""),
         ("/model [provider/id]", "Open the model picker, or switch directly; the choice is remembered", "#models"),
         ("/thinking [level]", "Pick a reasoning level supported by the model", "#models"),
-        ("/login [provider] [key]", "Provider picker, or log in to one; <code>key</code> forces the API-key route", "#login"),
+        ("/login [provider] [key]", "Provider picker, or add one provider's API key; <code>key</code> forces the key route where there is also a sign-in (OpenRouter)", "#login"),
         ("/tools", "List the tools the model can use right now", "#tools"),
         ("/status, /session, /sidebar", "Session id, model, thinking, Planner and Ralph state, context, storage", ""),
         ("/messages", "One line per message in the current context", ""),
@@ -120,7 +120,7 @@ def manual():
     u.append(unit("models", "Choosing a model and reasoning level", f"""
 <p>Models are named <code>provider/model</code>, for example <code>anthropic/claude-sonnet-5</code>. A bare id works when only one configured provider has it.</p>
 <ul>
-<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, xAI, Meta, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
+<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (Anthropic, Kimi, OpenAI, Azure, DeepSeek, xAI, Meta, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider. A remembered model or <code>GOSHCODER_MODEL</code> on a provider that was removed, or behind a sign-in GoshCoder no longer performs (see <a href="#removed-logins">Sign-ins removed in 1.3.0 and 2.0.0</a>), is passed over with a notice that says why, which model the session starts on instead and how that one is paid for; <code>goshcoder run</code> without <code>-m</code> is refused instead.</li>
 <li><strong>In chat</strong> use <code>/model</code>, {kb('Ctrl','L')}, or {kb('Ctrl','P')} to cycle. A choice made this way (or by a first login) is remembered; <code>-m</code> is not.</li>
 <li><strong>Reasoning</strong>: levels are <code>off</code>, <code>minimal</code>, <code>low</code>, <code>medium</code> (default), <code>high</code>, <code>xhigh</code>, <code>max</code>. Each model supports a subset, and the requested level is clamped to it; <code>/thinking</code> and {kb('Shift','Tab')} offer only supported levels. <code>-thinking &lt;level&gt;</code> sets it at startup.</li>
 </ul>
@@ -130,56 +130,84 @@ goshcoder models anthropic    # every model of one provider''')}
 """, topic="providers", status="runtime"))
 
     u.append(unit("login", "Logging in and adding API keys", f"""
-<p>Credentials are kept in <code>~/.goshcoder/agent/auth.json</code> (mode 0600 on Unix), in pi's format. Adding one login never removes another.</p>
+<p>As of 2.0.0 GoshCoder reaches a model in two ways: with an <strong>API key</strong> (or a gateway, or cloud credentials), or through a <a href="#agents">coding agent</a> you have installed and signed in to. It does not sign in to a subscription itself, so this section is about keys. Credentials are kept in <code>~/.goshcoder/agent/auth.json</code> (mode 0600 on Unix), in pi's format. Adding one never removes another.</p>
 <h4>Inside chat</h4>
-<p><code>/login</code> opens the picker. Providers with both a subscription login and an API key have two rows; <code>/login &lt;provider&gt; key</code> goes straight to the key prompt. The login runs inside the interface; <kbd>Esc</kbd> or {kb('Ctrl','C')} cancels. Where a provider has two ways to sign in (browser and device code), a picker asks which. The sign-in address, or the device code, is shown and also copied to the clipboard through the terminal (OSC 52); for a browser login you can paste the final redirect URL instead of waiting for the browser.</p>
+<p><code>/login</code> opens the picker, one row per way in. Almost every row is an API key; choosing it asks for the key, masked, inside the interface, and <kbd>Esc</kbd> or {kb('Ctrl','C')} cancels. OpenRouter has two rows, its sign-in and its key; <code>/login openrouter key</code> goes straight to the key prompt. A coding agent's row says whose plan it is, and choosing it says how to sign in with the agent itself.</p>
 <h4>From the shell</h4>
 {code('''goshcoder providers                 # what is configured, and how to set up the rest
-goshcoder auth login openai-codex   # browser or device code
 goshcoder auth set openai           # store an API key (prompted, not echoed)
+goshcoder auth login openrouter     # the one sign-in: stores an OpenRouter API key
 goshcoder auth list                 # stored credentials (names only)
 goshcoder auth logout openai        # remove a stored credential''')}
 <p><code>auth logout</code> removes only the stored entry; a key in an environment variable keeps the provider configured.</p>
-<h4>Subscription logins</h4>
-{table(["Provider", "Account", "Methods"], [
- ["<code>openai-codex</code>", "ChatGPT Plus / Pro", "Browser (port 1455), device code"],
- ["<code>kimi-coding</code>", "Kimi Code", "Device code"],
- ["<code>xai</code>", "An xAI account, against api.x.ai", "Device code (default), browser (port 56121)"],
- ["<code>github-copilot</code>", "GitHub Copilot (github.com or a GitHub Enterprise domain)", "Device code"],
- ["<code>openrouter</code>", "OpenRouter; mints a permanent key", "Browser (random local port)"],
+<h4>The one sign-in: OpenRouter</h4>
+{table(["Provider", "What it is", "Method"], [
+ ["<code>openrouter</code>", "OpenRouter's own flow for third-party applications. It registers no client, sends no client id, and mints an ordinary OpenRouter API key (metered API usage), which is what gets stored", "Browser (random local port and path)"],
 ])}
-<p><code>openai-codex</code> takes no API key; its key-based counterpart is <code>openai</code>. A Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used by running the vendor's agent itself: see <a href="#agents">Coding agents GoshCoder runs for you</a>. Browser logins race the local callback against a pasted redirect URL, so a remote browser works too.</p>
-<p>Three logins that earlier versions had were removed in 1.3.0: see <a href="#removed-logins">Logins removed in 1.3.0</a>.</p>
+<p>The sign-in address is shown and also copied to the clipboard through the terminal (OSC 52), and you can paste the final redirect URL instead of waiting for the browser, so a browser on another machine works too. <code>goshcoder auth login</code> with any other provider answers that there is no sign-in and points at <code>auth set</code>. There are no device-code logins, and nothing renews a stored login: OpenRouter's key does not expire, and a login another tool stored (pi's, for <code>radius</code>) is used until it expires and then reported, never replaced by a key in the environment.</p>
+<h4>Subscriptions</h4>
+<p>A plan is used by running the vendor's agent itself: a ChatGPT plan through <code>codex-cli</code>, GitHub Copilot through <code>copilot-cli</code>, Claude through <code>claude-code</code>, Grok (SuperGrok, X Premium+) through <code>grok-build</code>, Kimi Code through <code>kimi-cli</code>, Muse Code through <code>muse-code</code>. See <a href="#agents">Coding agents GoshCoder runs for you</a>. The logins that earlier versions had for these plans were removed in 1.3.0 and 2.0.0: see <a href="#removed-logins">Sign-ins removed in 1.3.0 and 2.0.0</a>.</p>
 """, topic="providers install", status="runtime"))
 
-    u.append(unit("removed-logins", "Logins removed in 1.3.0", f"""
-<p>Until 1.2.0 GoshCoder also had logins for <code>anthropic</code> (Claude Pro / Max), <code>grok-cli</code> (X Premium / SuperGrok through the Grok CLI's endpoint) and <code>meta</code> (a Meta account, which minted a Model API key). Those three signed in as the vendor's own client, and 1.3.0 removed them: each plan is now used by running that client (<code>claude-code</code>, <code>grok-build</code>, <code>muse-code</code>). <code>anthropic</code> and <code>meta</code> remain as API-key providers.</p>
+    u.append(unit("removed-logins", "Sign-ins removed in 1.3.0 and 2.0.0", f"""
+<p>Earlier versions also signed in to subscriptions themselves, as the vendor's own client. 1.3.0 removed the logins for <code>anthropic</code> (Claude Pro / Max), <code>grok-cli</code> (X Premium / SuperGrok through the Grok CLI's endpoint) and <code>meta</code> (a Meta account, which minted a Model API key). 2.0.0 removed the rest: the <code>openai-codex</code> provider (ChatGPT Plus / Pro) and the <code>github-copilot</code> provider, whole, and the sign-ins of <code>xai</code> (a Grok subscription) and <code>kimi-coding</code> (a Kimi Code plan). Each plan is now used by running the vendor's agent. <code>anthropic</code>, <code>meta</code>, <code>xai</code> and <code>kimi-coding</code> remain as API-key providers.</p>
+{table(["You used", "Use the plan now", "The API instead, if you choose it"], [
+ ["<code>openai-codex/…</code> (a ChatGPT plan)", "Install Codex, run <code>codex</code> once and sign in there, then <code>-m codex-cli/default</code>", "<code>openai</code> is the API-key provider for OpenAI's models"],
+ ["<code>github-copilot/…</code> (a Copilot plan)", "Install GitHub Copilot CLI, run <code>copilot login</code>, then <code>-m copilot-cli/default</code>", "None"],
+ ["<code>xai</code>, signed in (a Grok subscription)", "Install Grok Build, run <code>grok login</code>, then <code>-m grok-build/default</code>", "<code>goshcoder auth logout xai</code>, then <code>XAI_API_KEY</code> or <code>goshcoder auth set xai</code> (billed per use)"],
+ ["<code>kimi-coding</code>, signed in (a Kimi Code plan)", "Install Kimi Code CLI, run <code>kimi login</code>, then <code>-m kimi-cli/default</code>", "<code>goshcoder auth logout kimi-coding</code>, then <code>KIMI_API_KEY</code> or <code>goshcoder auth set kimi-coding</code>"],
+ ["<code>anthropic</code>, signed in (Claude Pro / Max)", "Install Claude Code, run <code>claude</code> once and sign in there, then <code>-m claude-code/default</code>", "<code>goshcoder auth logout anthropic</code>, then <code>ANTHROPIC_API_KEY</code> or <code>goshcoder auth set anthropic</code> (billed per use)"],
+ ["<code>meta</code>, signed in", "Install Muse Code, run <code>muse</code> once and sign in there, then <code>-m muse-code/default</code>", "<code>goshcoder auth logout meta</code>, then <code>META_API_KEY</code> or <code>goshcoder auth set meta</code> (billed per use)"],
+ ["<code>grok-cli/…</code>", "Grok Build, as for <code>xai</code>", "<code>xai</code> is the API-key provider"],
+ ["<code>meta-muse/…</code> (removed in 1.2.0)", "Muse Code, as for <code>meta</code>", "<code>meta</code> is the API-key provider"],
+], "wrapcode")}
+<h4>A login left for a provider that stays</h4>
+<p><code>anthropic</code> and <code>meta</code> (since 1.3.0), <code>xai</code> and <code>kimi-coding</code> (since 2.0.0).</p>
 <ul>
-<li><strong>What a leftover credential does: nothing.</strong> A Claude or Meta login still in <code>auth.json</code>, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code>, or an <code>sk-ant-oat</code> value given where a key goes is not sent anywhere. It also does not give way to an API key behind it: the provider reads as not configured, so that you are never moved from a plan to per-use billing without asking. <code>goshcoder providers</code>, the <code>/login</code> picker, model selection, the advisor's checks and a notice at startup say where the credential is held and what to do.</li>
-<li><strong>Moving to the API on purpose:</strong> <code>goshcoder auth logout anthropic</code> (or <code>meta</code>), then set <code>ANTHROPIC_API_KEY</code> (<code>META_API_KEY</code>) or run <code>goshcoder auth set anthropic</code>. For a token in a variable, unset it. <code>auth set</code> over such a login is refused until <code>auth logout</code> has removed it. Nothing is deleted for you: pi may still be using the entry.</li>
-<li><strong><code>grok-cli</code></strong> is no longer a provider. A <code>grok-cli</code> entry in <code>auth.json</code> and <code>GROK_CLI_OAUTH_TOKEN</code> are read by nothing; <code>goshcoder auth logout grok-cli</code> removes the entry.</li>
+<li><strong>What a leftover credential does: nothing.</strong> A Claude, Meta, Grok or Kimi Code login still in <code>auth.json</code>, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code>, or an <code>sk-ant-oat</code> value given where a key goes is not sent anywhere. It also does not give way to an API key behind it: the provider reads as not configured, so that you are never moved from a plan to per-use billing without asking. <code>goshcoder providers</code>, the <code>/login</code> picker, model selection, the advisor's checks and a notice at startup say where the credential is held and what to do. For <code>xai</code> and <code>kimi-coding</code> the message is:
+{code('''The Grok subscription login stored in auth.json is not used: as of 2.0.0 GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`. To use the xAI API instead, which is billed per use, run `goshcoder auth logout xai`, then set XAI_API_KEY or run `goshcoder auth set xai`.
+
+The Kimi Code login stored in auth.json is not used: as of 2.0.0 GoshCoder no longer signs in to a Kimi Code plan. To use the plan, install Kimi Code CLI and run GoshCoder with `-m kimi-cli/default`. To use a Kimi Code API key instead, run `goshcoder auth logout kimi-coding`, then set KIMI_API_KEY or run `goshcoder auth set kimi-coding`.''', "text")}</li>
+<li><strong>Moving to the API on purpose:</strong> <code>goshcoder auth logout &lt;provider&gt;</code>, then set the provider's key variable or run <code>goshcoder auth set &lt;provider&gt;</code>. For a Claude token in a variable, unset it. <code>auth set</code> over such a login is refused until <code>auth logout</code> has removed it, and after the logout GoshCoder says when a key in the environment is what the provider uses from then on. Nothing is deleted for you: pi may still be using the entry.</li>
+</ul>
+<h4>A provider that is gone</h4>
+<p><code>meta-muse</code> (1.2.0), <code>grok-cli</code> (1.3.0), <code>openai-codex</code> and <code>github-copilot</code> (2.0.0) are unknown providers now. Wherever an old model reference, setting or <code>auth.json</code> entry names one, one sentence says where the plan went:</p>
+{code('''The openai-codex provider was removed in 2.0.0: GoshCoder no longer signs in to a ChatGPT plan. To use the plan, install Codex and run GoshCoder with `-m codex-cli/default`.
+The github-copilot provider was removed in 2.0.0: GoshCoder no longer signs in to a GitHub Copilot plan. To use the plan, install GitHub Copilot CLI and run GoshCoder with `-m copilot-cli/default`.
+The grok-cli provider was removed in 1.3.0: GoshCoder no longer signs in to a Grok subscription. To use the plan, install Grok Build and run GoshCoder with `-m grok-build/default`.
+The meta-muse provider was removed in 1.2.0: GoshCoder no longer signs in to a Muse Code subscription. To use the plan, install Muse Code and run GoshCoder with `-m muse-code/default`.''', "text")}
+<ul>
+<li><strong>A model on one</strong> is an unknown model that says so (<code>unknown model "openai-codex/gpt-6.2-sol".</code> and the sentence), and <code>auth set</code>, <code>auth login</code>, <code>models</code> and <code>/login</code> answer <code>unknown provider "openai-codex".</code> with it.</li>
+<li><strong>A stored credential for one</strong> is neither read nor deleted. <code>goshcoder auth list</code> marks it as not used, and <code>goshcoder auth logout &lt;id&gt;</code> removes it. A <code>grok-cli</code> entry and <code>GROK_CLI_OAUTH_TOKEN</code> do not sign <code>xai</code> in.</li>
+<li><strong>A session saved on one</strong> still opens, on another model, with a notice that says so.</li>
+</ul>
+<h4>A default model or an advisor that named any of these</h4>
+<ul>
+<li><strong>An interactive session never moves from a plan to a key without saying which key and how it is paid for.</strong> The startup notice begins <code>Login: &lt;model&gt;, the default model, is not what this session starts on.</code>, gives the reason, and ends with what happens instead, for example <code>This session starts on openai/gpt-6.2-sol instead, which uses: API key from OPENAI_API_KEY (metered API usage). `/model` chooses another.</code> or, with nothing else configured, <code>This session starts with no model selected.</code></li>
+<li><strong><code>goshcoder run</code> without <code>-m</code> is refused outright</strong>, since nobody is there to read a notice: <code>&lt;model&gt;, the default model, cannot be used.</code>, the reason, and <code>To run on another model, pass -m provider/model.</code></li>
+<li><strong>An advisor</strong> set up on one fails its check with the same explanation until you choose another in <code>/advisor</code>; nothing is sent.</li>
 </ul>
 """, topic="providers security", status="source"))
 
     prov = [
-        ("anthropic", "ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN", "Key. A subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> is not used and leaves the provider unconfigured: see <a href=\"#removed-logins\">Logins removed in 1.3.0</a>"),
-        ("openai", "OPENAI_API_KEY", "Key"), ("openai-codex", "—", "Login only"),
+        ("anthropic", "ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN", "Key. A subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> is not used and leaves the provider unconfigured: see <a href=\"#removed-logins\">Sign-ins removed in 1.3.0 and 2.0.0</a>"),
+        ("openai", "OPENAI_API_KEY", "Key"),
         ("azure-openai-responses", "AZURE_OPENAI_API_KEY + AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME", "Key"),
         ("google", "GEMINI_API_KEY", "Key"),
         ("google-vertex", "GOOGLE_CLOUD_API_KEY, or project + location + ADC / GOOGLE_OAUTH_ACCESS_TOKEN", "Key or ambient"),
         ("amazon-bedrock", "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, a profile with static keys, or AWS_BEARER_TOKEN_BEDROCK", "Ambient (F-19)"),
         ("mistral", "MISTRAL_API_KEY", "Key"), ("deepseek", "DEEPSEEK_API_KEY", "Key"),
-        ("xai", "XAI_API_KEY", "Login or key"),
+        ("xai", "XAI_API_KEY", "Key (its sign-in was removed in 2.0.0)"),
         ("meta", "META_API_KEY", "Key"),
-        ("kimi-coding", "KIMI_API_KEY", "Login or key"), ("moonshotai, moonshotai-cn", "MOONSHOT_API_KEY", "Key"),
+        ("kimi-coding", "KIMI_API_KEY", "Key (its sign-in was removed in 2.0.0)"), ("moonshotai, moonshotai-cn", "MOONSHOT_API_KEY", "Key"),
         ("zai, zai-coding-cn", "ZAI_API_KEY, ZAI_CODING_CN_API_KEY", "Key"),
         ("minimax, minimax-cn", "MINIMAX_API_KEY, MINIMAX_CN_API_KEY", "Key"),
-        ("openrouter", "OPENROUTER_API_KEY", "Login or key"), ("vercel-ai-gateway", "AI_GATEWAY_API_KEY", "Key"),
+        ("openrouter", "OPENROUTER_API_KEY", "Key, or its own sign-in, which stores a key"), ("vercel-ai-gateway", "AI_GATEWAY_API_KEY", "Key"),
         ("groq, cerebras, together, fireworks, baseten, nvidia, huggingface", "GROQ_API_KEY, CEREBRAS_API_KEY, TOGETHER_API_KEY, FIREWORKS_API_KEY, BASETEN_API_KEY, NVIDIA_API_KEY, HF_TOKEN", "Key"),
         ("opencode, opencode-go", "OPENCODE_API_KEY", "Key"),
         ("qwen-token-plan(-cn, -individual)", "QWEN_TOKEN_PLAN_API_KEY, QWEN_TOKEN_PLAN_CN_API_KEY", "Key"),
         ("xiaomi, xiaomi-token-plan-ams/-cn/-sgp", "XIAOMI_API_KEY, XIAOMI_TOKEN_PLAN_*_API_KEY", "Key"),
-        ("ant-ling", "ANT_LING_API_KEY", "Key"), ("github-copilot", "COPILOT_GITHUB_TOKEN", "Login, or a bare token"),
+        ("ant-ling", "ANT_LING_API_KEY", "Key"),
         ("cloudflare-ai-gateway, cloudflare-workers-ai", "CLOUDFLARE_API_KEY + CLOUDFLARE_ACCOUNT_ID (+ CLOUDFLARE_GATEWAY_ID)", "Key — currently broken (F-03)"),
         ("radius", "RADIUS_API_KEY", "Key; no bundled models"),
         ("omni", "OMNIROUTE_API_KEY (optional)", "Gateway, see OmniRoute"),
@@ -187,8 +215,8 @@ goshcoder auth logout openai        # remove a stored credential''')}
         ("muse-code, antigravity, codex-cli, claude-code, copilot-cli, kiro-cli, kimi-cli, mistral-vibe, opencode-cli, grok-build, devin-cli", "—", "A coding agent on your computer, which keeps its own sign-in: see <a href=\"#agents\">Coding agents</a>"),
     ]
     u.append(unit("providers", "Providers and API-key environment variables", f"""
-<p>As of 1.3.0 GoshCoder knows 55 providers and 1,694 bundled models. Requests to a provider's API use one of nine wire protocols: <code>openai-completions</code>, <code>openai-responses</code>, <code>openai-codex-responses</code>, <code>azure-openai-responses</code>, <code>anthropic-messages</code>, <code>google-generative-ai</code>, <code>google-vertex</code>, <code>mistral-conversations</code> and <code>bedrock-converse-stream</code>. OmniRoute models that cannot call tools natively use a tenth, prompt-emulated adapter. Requests go straight to each provider over HTTPS; there are no vendor SDKs. Eleven of the providers are not APIs at all but <a href="#agents">coding agents GoshCoder runs</a> on your computer.</p>
-<p>A key stored with <code>auth set</code> wins over an environment variable. A stored OAuth login is used as-is (if its refresh fails you must log in again; environment keys are not used as a fallback). The same goes for a login GoshCoder no longer performs (<a href="#removed-logins">removed in 1.3.0</a>): it is not used, and no environment key takes its place.</p>
+<p>As of 2.0.0 GoshCoder knows 53 providers and 1,657 bundled models: 42 reached with an API key, through a gateway or with cloud credentials, and eleven that are not APIs at all but <a href="#agents">coding agents GoshCoder runs</a> on your computer. Requests to a provider's API use one of eight wire protocols: <code>openai-completions</code>, <code>openai-responses</code>, <code>azure-openai-responses</code>, <code>anthropic-messages</code>, <code>google-generative-ai</code>, <code>google-vertex</code>, <code>mistral-conversations</code> and <code>bedrock-converse-stream</code>. (The ninth, <code>openai-codex-responses</code>, went in 2.0.0 with the <code>openai-codex</code> provider; <code>github-copilot</code> went in the same release.) OmniRoute models that cannot call tools natively use a prompt-emulated adapter. Requests go straight to each provider over HTTPS; there are no vendor SDKs.</p>
+<p>A key stored with <code>auth set</code> wins over an environment variable. A login stored in <code>auth.json</code> that GoshCoder uses (OpenRouter's, or one another tool stored for <code>radius</code>) is used as it is: nothing renews it, and once it has expired you are told so, and environment keys are not used as a fallback. The same goes for a login GoshCoder no longer performs (<a href="#removed-logins">removed in 1.3.0 or 2.0.0</a>): it is not used, and no environment key takes its place.</p>
 {table(["Provider id", "Environment variables", "How to authenticate"], [[f"<code>{a}</code>", f"<code>{esc(b)}</code>" if b != "—" else "—", c] for a, b, c in prov], "wrapcode")}
 <p>Stored keys and keys in <code>auth.json</code> may reference the environment (<code>$NAME</code>) or a command (<code>!command</code>), as in pi (<a href="#F-58">F-58</a>).</p>
 """, topic="providers reference", status="runtime"))
@@ -390,16 +418,16 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
     ]
     u.append(unit("advisor", "Advisor: a second model that reviews the work", f"""
 <p>One model does the work; a second one reviews it where a second opinion is worth a request. The <strong>primary model</strong> keeps the tools, the edits and the responsibility. The <strong>advisor</strong> has no tools and changes nothing: it is sent a question with evidence and answers with an assessment, risks, a recommended approach, the verification it wants, open questions, and one of <code>proceed</code>, <code>revise</code> or <code>escalate</code>. It is off until you set it up, and while it is off a session is exactly as it was without it.</p>
-<p>Any model in <code>/model</code> can advise any other: same provider or another, subscription login, API key or gateway. A ChatGPT, Copilot or Kimi subscription advises through the login you already have; no API key is needed because a model is advising. A Claude, Grok or Muse Code plan advises through its own agent, read-only (see <a href="#agents">Coding agents</a>).</p>
+<p>Any model in <code>/model</code> can advise any other: same provider or another, API key, gateway or coding agent. (This unit describes the advisor as 1.0.0 shipped it; what follows about sign-ins is as of 2.0.0.) A provider you reach with an API key advises with that key; no second key is needed because a model is advising. A subscription advises through its own agent, read-only: a ChatGPT plan through <code>codex-cli</code>, Copilot through <code>copilot-cli</code>, Claude through <code>claude-code</code>, Grok through <code>grok-build</code>, Kimi Code through <code>kimi-cli</code>, Muse Code through <code>muse-code</code> (see <a href="#agents">Coding agents</a>). GoshCoder has no login to any of those plans, so an advisor that an earlier version set up on one is refused with the reason until you choose again (<a href="#removed-logins">Sign-ins removed in 1.3.0 and 2.0.0</a>).</p>
 <ol class="steps">
-<li><strong>Open the settings:</strong> <code>/advisor</code>. Choose a provider and a model, check <em>Sign-in and billing</em>, and turn it on. <code>t</code> sends one tiny request and reports how it was answered: subscription, API key, gateway or cloud account.</li>
+<li><strong>Open the settings:</strong> <code>/advisor</code>. Choose a provider and a model, check <em>Sign-in and billing</em>, and turn it on. <code>t</code> sends one tiny request and reports how it was answered: a stored login, a coding agent's own sign-in, an API key, a gateway or a cloud account.</li>
 <li><strong>Work as usual.</strong> The primary model consults the advisor when the policy calls for it, and GoshCoder holds file changes at the enforced points until it has.</li>
 <li><strong>Read the advice</strong> in the transcript (<code>Ctrl+O</code> expands it), in <code>/advisor status</code> and <code>/advisor history</code>, and in the sidebar's Advisor block.</li>
 </ol>
 {fig("advisor-settings", "<code>/advisor</code>: the advisor, its sign-in and the connection test, then the consultation policy with the triggers it stands for.", "Advisor settings panel: Primary and Advisor lines naming gateway billing, the Advisor section with provider, model, sign-in and a passed connection test, and the Consultation section with policy Balanced and its triggers.")}
 {fig("advisor-settings-limits", "Further down: limits, what happens when the advisor cannot be reached, how advice is shown, and where the settings are saved.", "Advisor settings panel scrolled to Limits (8 consultations per task, 40 per session, 3 revision rounds, context and response budgets, timeout, retries), When the advisor is unavailable, Display and Saved in.")}
 <h4>Who is billed</h4>
-<p>The credential is <strong>pinned</strong>. Where a provider can be reached more than one way, you choose which, and every consultation checks that the provider still resolves to that source. If it does not (a subscription lapsed and an API key is in the environment, say) the consultation is refused with <code>auth-mismatch</code> and nothing is sent. A settings file written by hand that names no sign-in is refused the same way while the provider has two (<code>not-configured</code>), until you choose. Every advice card, the status report and the connection test name the source.</p>
+<p>The credential is <strong>pinned</strong>. Where a provider can be reached more than one way, you choose which, and every consultation checks that the provider still resolves to that source. If it does not (the stored key it was pinned to is gone and another key is in the environment, say) the consultation is refused with <code>auth-mismatch</code> and nothing is sent. A settings file written by hand that names no sign-in is refused the same way while the provider has two (<code>not-configured</code>), until you choose. Every advice card, the status report and the connection test name the source.</p>
 <div class="callout warn"><p>An advisor on a <strong>different provider</strong> is sent excerpts of your session: your requests, project instructions, recent command output, the working-tree diff and the files under discussion. GoshCoder says so when you choose one and keeps a <em>Different providers</em> line in the panel. Credentials it knows are removed from what is sent, key-shaped text after that, and files that usually hold secrets are not attached.</p></div>
 <h4>Policies</h4>
 {table(["Policy", "The primary model consults", "Enforced by GoshCoder"], [[f"<code>{a}</code>", b, c] for a, b, c in policies])}
@@ -488,7 +516,7 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 """, audience="user developer", topic="extensions", status="blocked"))
 
     u.append(unit("agents", "Coding agents GoshCoder runs for you", f"""
-<p>Some plans only work inside the vendor's own coding agent. If you have that agent installed and signed in, GoshCoder can run it for you and show its work here, with GoshCoder's sessions, commands and advisor around it. The agent does the work, with its own tools, its own permission rules and sandbox, and its own sign-in. GoshCoder sends your messages, shows what the agent says and does, puts its questions to you and passes your answers back.</p>
+<p>A subscription is used inside the vendor's own coding agent; some plans work nowhere else, and since 2.0.0 GoshCoder signs in to none itself. If you have that agent installed and signed in, GoshCoder can run it for you and show its work here, with GoshCoder's sessions, commands and advisor around it. The agent does the work, with its own tools, its own permission rules and sandbox, and its own sign-in. GoshCoder sends your messages, shows what the agent says and does, puts its questions to you and passes your answers back.</p>
 {table(["Provider", "Agent", "Program", "How GoshCoder drives it"], [
     ["<code>muse-code</code>", "Meta's Muse Code", "<code>muse</code>", "<code>muse serve</code>, its session protocol"],
     ["<code>antigravity</code>", "Google's Antigravity", "<code>agy</code>", "<code>agy acp</code>, the Agent Client Protocol"],
@@ -502,7 +530,7 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
     ["<code>grok-build</code>", "xAI's Grok Build", "<code>grok</code>", "<code>grok agent stdio</code>, the Agent Client Protocol"],
     ["<code>devin-cli</code>", "Cognition's Devin (the Devin CLI)", "<code>devin</code>", "<code>devin acp</code>, the Agent Client Protocol"],
 ])}
-<p>The last five came with 1.3.0. This is also how a Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used since 1.3.0, which <a href="#removed-logins">removed the logins</a> that signed in to those plans from GoshCoder itself.</p>
+<p>The last five came with 1.3.0. This is how every subscription is used: a ChatGPT plan through Codex, GitHub Copilot through Copilot CLI, Claude through Claude Code, Grok (SuperGrok, X Premium+) through Grok Build, Kimi Code through Kimi Code CLI, Muse Code through Muse Code. 1.3.0 and 2.0.0 <a href="#removed-logins">removed the logins</a> that signed in to those plans from GoshCoder itself. (The rest of this unit describes the agents as of 1.3.0.)</p>
 <p><strong>Looked at and not added.</strong> <em>ZCode</em> is a desktop application with no interface another program can drive; a Z.ai GLM Coding Plan is for the tools Z.ai lists, and can be used here by running Claude Code or OpenCode configured for it. <em>Cursor's command-line agent</em>: its documentation now redirects to Grok Build, which combines the two programs, and its older protocol flow asks the client to call <code>authenticate</code>, which GoshCoder never does.</p>
 <ol class="steps">
 <li><strong>Install the agent and sign in to it</strong> in a terminal: <code>muse</code>, <code>agy</code>, <code>codex</code> or <code>claude</code> once; <code>copilot login</code>; <code>kiro-cli login</code>; <code>kimi login</code>; <code>vibe --setup</code>; <code>opencode auth login</code>; <code>grok login</code>; <code>devin auth login</code>. GoshCoder has no login for it and stores no key for it.</li>
@@ -604,7 +632,7 @@ goshcoder aperture pin <tool> · unpin <tool>''')}
 <p>Versions up to 1.2.0 had a <code>grok-cli</code> provider that used an X Premium or SuperGrok subscription through the endpoint the official Grok CLI uses, presenting itself as that client. It came with several accounts and rotation between them, a weekly usage report, and Grok Imagine (the <code>/grok-cli-imagine</code> command and the <code>image_gen</code> tool). All of it was removed in 1.3.0: the provider, its login, <code>goshcoder grok-cli</code>, every <code>/grok-cli-…</code> command, its ten bundled models and the <code>PI_GROK_CLI_*</code> and <code>GROK_CLI_*</code> variables.</p>
 <ul>
 <li><strong>The plan is used by running Grok Build:</strong> install it, run <code>grok login</code>, and choose <code>grok-build/default</code>. See <a href="#agents">Coding agents GoshCoder runs for you</a>.</li>
-<li><strong>The API</strong> is the <code>xai</code> provider, by login or <code>XAI_API_KEY</code>, as before.</li>
+<li><strong>The API</strong> is the <code>xai</code> provider, with <code>XAI_API_KEY</code> or a stored key, billed per use. Its own sign-in, which used the same client id as <code>grok-cli</code>, was removed in 2.0.0.</li>
 <li><strong>What is left behind:</strong> a <code>grok-cli</code> entry in <code>auth.json</code> is not read (<code>goshcoder auth logout grok-cli</code> removes it), and neither is <code>GROK_CLI_OAUTH_TOKEN</code>. The <code>grok-cli/</code> directory in the agent directory (extra accounts, quota cache, the image switch) is no longer read and can be deleted. A session saved on a <code>grok-cli</code> model opens on another model, with a notice.</li>
 <li><strong>Not replaced:</strong> several accounts, the usage report and image generation. GoshCoder has no image generation now.</li>
 </ul>
@@ -613,7 +641,7 @@ goshcoder aperture pin <tool> · unpin <tool>''')}
     u.append(unit("meta", "Meta", f"""
 <p><code>meta</code> reaches Meta's Model API with a key: paste one (<code>/login meta key</code>, <code>goshcoder auth set meta</code>) or set <code>META_API_KEY</code>.</p>
 {code("goshcoder auth set meta   # then pick meta/muse-spark-1.3")}
-<p>There is no Meta sign-in. Versions up to 1.2.0 signed in to a Meta account by device code and minted a Model API key through the Muse Code key endpoint; 1.3.0 removed that login. A Meta login it left in <code>auth.json</code> is not used and does not give way to <code>META_API_KEY</code>: <code>goshcoder auth logout meta</code> removes it, after which a key is what the provider uses (see <a href="#removed-logins">Logins removed in 1.3.0</a>).</p>
+<p>There is no Meta sign-in. Versions up to 1.2.0 signed in to a Meta account by device code and minted a Model API key through the Muse Code key endpoint; 1.3.0 removed that login. A Meta login it left in <code>auth.json</code> is not used and does not give way to <code>META_API_KEY</code>: <code>goshcoder auth logout meta</code> removes it, after which a key is what the provider uses (see <a href="#removed-logins">Sign-ins removed in 1.3.0 and 2.0.0</a>).</p>
 <p>A Muse Code <em>subscription</em> is used by running Muse Code itself: <a href="#agents"><code>muse-code</code></a>. Versions up to 1.1.0 also had a <code>meta-muse</code> provider that signed in to the subscription from GoshCoder; Meta says a subscription works only through Muse Code, so it was removed. A <code>meta-muse</code> entry left in <code>auth.json</code> is not used, and <code>goshcoder auth logout meta-muse</code> removes it.</p>
 <p>Not exercised (no Meta account).</p>
 """, topic="extensions providers", status="blocked"))
@@ -625,7 +653,7 @@ goshcoder aperture pin <tool> · unpin <tool>''')}
   "kagiApiKey": "$KAGI_API_KEY", // or set KAGI_API_KEY
   "exaApiKey": "$EXA_API_KEY"    // optional
 }''', "json")}
-<p>In <code>auto</code> mode a ChatGPT (Codex) login is tried first, then Exa (with <code>EXA_API_KEY</code>, or its public endpoint without one), then an OpenAI API key, then Kagi when a key is set; filters and result counts do not change the order. Cancelling a search returns at once.</p>
+<p>In <code>auto</code> mode Exa is tried first (with <code>EXA_API_KEY</code>, or its public endpoint without one), then OpenAI with an API key, then Kagi when a key is set; filters and result counts do not change the order. The ChatGPT-plan route that used to come first went in 2.0.0 with the <code>openai-codex</code> provider: OpenAI search uses an OpenAI API key only. Cancelling a search returns at once.</p>
 <p>Not exercised against live search services.</p>
 """, topic="tools extensions", status="source"))
 
@@ -702,9 +730,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
         ("GOSHCODER_AGENT_DIR", "Agent directory"),
         ("GOSHCODER_MODEL", "Default model (wins over the remembered one)"),
         ("GOSHCODER_SHARE_VIEWER_URL", "Viewer base URL printed after /share"),
-        ("GOSHCODER_OAUTH_CALLBACK_HOST, PI_OAUTH_CALLBACK_HOST", "Loopback bind host for browser logins"),
-        ("GOSHCODER_XAI_OAUTH_CLIENT_ID", "Alternative OAuth client id for the xAI login"),
-        ("KIMI_CODE_OAUTH_HOST, KIMI_OAUTH_HOST", "Kimi login host"),
+        ("GOSHCODER_OAUTH_CALLBACK_HOST, PI_OAUTH_CALLBACK_HOST", "Loopback bind host for OpenRouter's browser sign-in"),
         ("OMNIROUTE_URL, OMNIROUTE_API_KEY", "OmniRoute server and key"),
         ("GOSHCODER_MUSE_BIN, GOSHCODER_AGY_BIN, GOSHCODER_CODEX_BIN, GOSHCODER_CLAUDE_BIN, GOSHCODER_COPILOT_BIN, GOSHCODER_KIRO_BIN, GOSHCODER_KIMI_BIN, GOSHCODER_VIBE_BIN, GOSHCODER_OPENCODE_BIN, GOSHCODER_GROK_BIN, GOSHCODER_DEVIN_BIN", "Where a coding agent's program is, when GoshCoder does not find it"),
         ("KAGI_API_KEY, EXA_API_KEY", "Web search keys"),
@@ -717,7 +743,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
         ("GOSHCODER_INSTALL_DIR, GOSHCODER_VERSION, GOSHCODER_FROM_SOURCE", "Installers"),
     ]
     u.append(unit("environment", "Environment variables", f"""
-<p>Provider API-key variables are listed under <a href="#providers">Providers</a>. Everything else (the <code>GROK_CLI_*</code> and <code>PI_GROK_CLI_*</code> variables went with <a href="#grok-cli">Grok CLI</a> in 1.3.0 and are read by nothing):</p>
+<p>Provider API-key variables are listed under <a href="#providers">Providers</a>. Everything else (the <code>GROK_CLI_*</code> and <code>PI_GROK_CLI_*</code> variables went with <a href="#grok-cli">Grok CLI</a> in 1.3.0, and <code>GOSHCODER_XAI_OAUTH_CLIENT_ID</code>, <code>KIMI_CODE_OAUTH_HOST</code> and <code>KIMI_OAUTH_HOST</code> with the xAI and Kimi sign-ins in 2.0.0; none of them is read by anything):</p>
 {table(["Variable", "Effect"], [[f"<code>{esc(a)}</code>", b] for a, b in envs], "wrapcode")}
 """, topic="config reference", status="source"))
 

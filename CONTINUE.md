@@ -29,12 +29,13 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.3.1 (2026-12-09): see **1.3.0**, **1.2.0**, **1.1.0**,
-**1.0.0**, **0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The handbook is
-still the 0.7.0 edition, plus the two Advisor units and their screenshots,
-which describe the advisor as 1.0.0 ships it, and the agents unit, which
-describes 1.3.0; its **Audit findings** chapter ends every finding with its
-resolution.
+State for 2.0.0 (2026-12-09): see **2.0.0**, **1.3.0**, **1.2.0**,
+**1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The
+handbook is still the 0.7.0 edition, plus the two Advisor units and their
+screenshots, which describe the advisor as 1.0.0 ships it, the agents unit,
+which describes 1.3.0, and its units on logins, providers and web search,
+which were brought to 2.0.0; its **Audit findings** chapter ends every
+finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -72,7 +73,7 @@ from these when catching up again; clone it under `reference/` first.
 
 | Upstream | Adapted to | Notes |
 | --- | --- | --- |
-| pi (`packages/ai`, `packages/coding-agent`) | 1.8.0 (catalog: its pinned revision) | protocols, retry/overflow rules, compat flags, compaction, tools and session interop; `pi-messages` (Radius) and the plugin host are not ported |
+| pi (`packages/ai`, `packages/coding-agent`) | 1.8.0 (catalog: its pinned revision) | protocols, retry/overflow rules, compat flags, compaction, tools and session interop; `pi-messages` (Radius) and the plugin host are not ported. pi's subscription logins are not carried any more (removed in 1.3.0 and 2.0.0, with `openai-codex-responses`); only its OpenRouter sign-in is |
 | pi-web-access | 0.48.0 (commit `4427fb2`) | first written against 0.22.0 |
 | @plannotator/pi-extension | 0.26.8, with fixes up to 0.29.20 | blocking browser review kept; planning uses an allow-list upstream does not have |
 | @tmustier/pi-ralph-wiggum | 0.2.3, plus 0.2.5's exclusive activation | unowned loops are still adopted, so CLI-started loops are not stranded |
@@ -86,15 +87,22 @@ from these when catching up again; clone it under `reference/` first.
 
 User's priorities, in their words: **Codex, the Chinese models, and Anthropic.**
 GitHub Copilot was out of scope until 0.8.0, when the user asked for their
-Copilot subscription to work; it is ported from pi's `github-copilot.ts`.
-Everything under that is done: Chinese
-providers are plain API-key providers on ported protocols (Kimi additionally
-has OAuth), Codex has PKCE/loopback and device-code logins with refresh, and
-`openai-codex-responses` is ported end to end. xAI, added later, has a login
-and a key. Anthropic and Meta take an API key only since 1.3.0: their
-logins (Anthropic's PKCE/loopback and copy-code, Meta's device code) were
-removed with the Grok CLI provider, and those plans are used by running
-Claude Code, Muse Code and Grok Build (see **1.3.0**).
+Copilot subscription to work. All of it is reachable in the two ways 2.0.0
+leaves, and in no other: **API keys, and the coding agents the user already
+has.** Chinese providers are plain API-key providers on ported protocols
+(Kimi Code among them; its plan is also used through `kimi-cli`). `openai`,
+`anthropic`, `xai` and `meta` take API keys. A ChatGPT plan is used by
+running Codex (`codex-cli`), a Copilot plan by running GitHub Copilot CLI
+(`copilot-cli`), and a Claude, Grok or Muse Code plan by running Claude
+Code, Grok Build or Muse Code.
+
+The logins that did this from inside GoshCoder are gone, every one of them.
+1.3.0 removed Anthropic's (PKCE/loopback and copy-code), Meta's (device
+code) and the Grok CLI provider (see **1.3.0**). 2.0.0 removed the rest:
+Codex's PKCE/loopback and device-code logins with their refresh and the
+`openai-codex-responses` protocol, GitHub Copilot's (ported from pi's
+`github-copilot.ts` in 0.8.0), xAI's and Kimi Code's (see **2.0.0**). The
+one sign-in left is OpenRouter's, which mints an API key.
 
 ## Layout
 
@@ -103,8 +111,8 @@ something goes wrong:
 
 | Concern | Where |
 | --- | --- |
-| Model data, credentials, auth resolution (and the logins no longer performed: `RETIRED_LOGINS`) | `src/catalog.rs`, data in `data/*.json` |
-| OAuth logins and refresh | `src/oauth.rs` |
+| Model data, credentials, auth resolution (and what went: `RETIRED_LOGINS` for the logins no longer performed, `REMOVED_PROVIDERS` for the providers no longer had) | `src/catalog.rs`, data in `data/*.json` |
+| The one sign-in (OpenRouter's), and what a stored login is worth | `src/oauth.rs` |
 | Wire protocols and streaming | `src/providers.rs`, `src/stream.rs`, `src/bedrock.rs`, `src/mistral.rs` |
 | Chat-only OmniRoute models | `src/omni_prompt_tools.rs` (protocol), glue in `providers.rs` |
 | Agent loop, queues, compaction | `src/agent.rs`, `src/compaction.rs` |
@@ -144,7 +152,12 @@ diff, unknown fields, new compat keys, and which hand-maintained entries pi
 now carries; copy `catalog.json` into `data/` once the report is clean. Pass
 `--rename azure=azure-openai-responses`: GoshCoder keeps the provider id pi
 renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
-(46 providers, 1,686 models). Two hand-maintained files sit beside it:
+(46 providers, 1,686 models). pi still has `openai-codex` and
+`github-copilot`, so `catalog.json` still contains them and is left as
+generated: `merge_catalog_documents` drops the providers in
+`REMOVED_PROVIDERS` by id when the catalog is loaded, so a regeneration
+cannot bring one back, and an extra, an override or a retirement that names
+one fails loading (see **2.0.0**). Two hand-maintained files sit beside it:
 
 - `data/catalog_extra.json` adds models pi does not carry yet. The generated
   data wins on a collision and a test fails if pi ever ships the same model, so
@@ -161,14 +174,17 @@ renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
 
 All three were reconciled against every provider's own current sources on
 2026-12-08 (0.8.0: 78 extras, 281 overridden models, 53 hidden; 1.0.0 added
-Muse Ember 1.1 twice, so 80 extras; 1.2.0 had 86; 1.3.0 has 81, the ten
-`grok-cli` entries gone and five agents' `default` entries added); the
-evidence,
+Muse Ember 1.1 twice, so 80 extras; 1.2.0 had 86; 1.3.0 had 81, the ten
+`grok-cli` entries gone and five agents' `default` entries added; 2.0.0
+still has 81 extras and 281 overridden models, and hides 47, the six
+retirements under `openai-codex` and `github-copilot` having gone with those
+providers); the evidence,
 one URL per fact, is in `data/catalog_sources.md`. Things that check found but
 did not change are listed there too: prices it could not confirm, Vercel AI
 Gateway `off: null` maps taken from the gateway's listing alone, and models
 retiring soon that still work (OpenAI's gpt-5/o3 family on 2026-12-11, several
-Copilot models on 2026-12-14, Kimi K2.6/K2.7 at the end of December).
+Copilot models on 2026-12-14, which are no longer bundled since 2.0.0, Kimi
+K2.6/K2.7 at the end of December).
 
 `xhigh` and `max` need an explicit `thinkingLevelMap` entry to be offered at
 all, so a model that gains one stays silently capped until its entry says so.
@@ -205,7 +221,10 @@ and size (`DynamicPaths`/`DynamicLayer` in `catalog.rs`):
 - A provider routed through an Aperture proxy carries the gateway URL, API
   override and gateway model filter on every model, keeps bare ids in the
   picker, and resolves the `-` placeholder credential unless the gateway
-  passes client auth through. A stored OAuth login still wins.
+  passes client auth through. A stored login GoshCoder uses (OpenRouter's,
+  or one pi stored for `radius`) still wins; one left by a sign-in it no
+  longer performs is not sent, and the gateway's account does not take its
+  place.
 - The request path (`catalog_assistant_responder` in `providers.rs`)
   qualifies the model id and adds the `Referer` and live `x-session-id`
   headers for gateway-routed models.
@@ -241,13 +260,12 @@ is installed; the server is spawned lazily and closed with the session.
   user block, the beta header set pi sends, and adaptive thinking for models
   that ask for it. The Claude Code identity shape that `sk-ant-oat` tokens
   needed went in 1.3.0 with the subscription login; do not port it back.
-- OAuth token endpoints and callback ports are the ones pi uses; xAI's
-  discovered endpoints are pinned to the issuer host. `Auth` deliberately
-  implements no `Debug` or `Display`.
-- A credential may carry its own API base URL (`Auth::base_url`: GitHub
-  Copilot's, derived from each token). `resolve_model` applies it to the
-  resolved model and the catalog responder re-applies it each turn, so a
-  session's stored model copy never sends a refreshed token to a stale URL.
+- The one sign-in left, OpenRouter's, is pi's flow against pi's endpoints,
+  on an ephemeral callback port. `Auth` deliberately implements no `Debug`
+  or `Display`. The other logins, their token refresh, the
+  `openai-codex-responses` builder with its deferred tool loading, and
+  `Auth::base_url` (GitHub Copilot's per-token API base URL) went in 2.0.0;
+  do not port them back.
 - The `openai-responses` builder honours `compat.supportsDeveloperRole`
   (default true, as pi); an entry that sets it false gets a `system`
   message.
@@ -337,9 +355,9 @@ regression tests. The ones worth knowing about when reading the code:
   one transform (error and aborted turns skipped, missing tool results
   synthesized, cross-model ids and thinking normalized); cancellation
   publishes the exact partial message even while a socket read is blocked.
-- A stored OAuth credential whose refresh failed is remembered by fingerprint,
-  so a login completed by another process is honoured without a restart, and
-  an unreadable `auth.json` is reported instead of silently ignored.
+- An unreadable `auth.json` is reported instead of silently ignored. (The
+  other half of this fix, a failed refresh remembered by the credential's
+  fingerprint, went in 2.0.0 with token refresh itself.)
 - Gateway clients never follow a redirect with a credential attached,
   connector tool names must fit the provider grammar, and MCP replies are
   found by request id even when the gateway interleaves notifications.
@@ -367,8 +385,9 @@ regression tests. The ones worth knowing about when reading the code:
     the UUIDv7; eight stopped at about a minute's resolution. One function,
     `sessionlog::short_id`, makes them.
   - Notices treat a line as a callout only when it is four spaces and a
-    single token (a URL, a device code); everything else wraps with a
-    hanging indent under its column.
+    lone address (`http://` or `https://`); everything else wraps with a
+    hanging indent under its column. (Until 2.0.0 any single token was one,
+    for device codes, which are gone.)
   - Both editors move and delete by grapheme cluster; Ctrl-K/Ctrl-U are
     line-scoped as in pi.
 
@@ -399,13 +418,138 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
+### 2.0.0, 2026-12: API keys and the coding agents you already have, and no sign-in to anyone's plan
+
+Documented in the reference at its head (the two ways to reach a model),
+under **Use** (**`auth login`**, **Nothing renews a stored login**, and
+**Sign-ins removed in 1.3.0 and 2.0.0** with the migration table and the
+exact messages), **Provider coverage**, **Model advisor** (**Choosing the
+advisor, and who pays for it**), **Security notes** (**How requests identify
+themselves**) and **Deviations from pi** (**Sign-ins**). Counts are 53
+providers (42 reached with an API key, a gateway or cloud credentials, and
+11 coding agents) and 1,657 models.
+
+- **The last four sign-ins that presented a vendor's own client are
+  removed, as the first three were in 1.3.0.** That settles the point 1.3.0
+  left for the owner. `openai-codex` whole (the ChatGPT sign-in with the
+  Codex CLI's client id, its request builder, the `openai-codex-responses`
+  protocol, which nothing else spoke, its 8 bundled models, and the ChatGPT
+  route of web search); `github-copilot` whole (`src/copilot.rs`, GitHub's
+  device login, the Copilot token exchange, the VS Code Copilot Chat
+  headers, the per-account model list, its 29 bundled models); the sign-in
+  of `xai` (the Grok CLI's client id and scope); the sign-in of
+  `kimi-coding` (the Kimi CLI's client id). `xai` and `kimi-coding` take an
+  API key, and requests with one are what they were. The plans are used by
+  running the vendor's program: `codex-cli`, `copilot-cli`, `grok-build`,
+  `kimi-cli`. Do not port any of the four back.
+- **The position, which is the part to keep.** GoshCoder reaches a model
+  with an API key (or a gateway, or ambient cloud credentials), or by
+  running a coding agent the user has installed and signed in to, and in no
+  other way. It signs in to nobody's subscription. Do not add a login that
+  uses a client id, a scope, headers or an endpoint a vendor made for a
+  program of its own. The one sign-in left, OpenRouter's (`src/oauth.rs`),
+  is that provider's flow for third-party applications: it registers no
+  client, sends no client id and mints an API key (metered API usage),
+  which is why it stays. `oauth::login_flow` is the one test for "GoshCoder
+  can sign in to this"; `auth login`, `/login`, the picker's sign-in row
+  (`sign_in_description`) and the setup hint in `goshcoder providers` all
+  ask it.
+- **With nothing left to renew, renewal went too:** token refresh,
+  device-code polling and its events (the "enter this code" notice, the
+  numbered choice of a login method), and the refresh-failure cache.
+  `oauth::stored_login_key` says what a login in `auth.json` is worth:
+  OpenRouter's key as it stands, and a login another tool stored for
+  `radius` (pi signs in to it; GoshCoder only knows the name) until its
+  expiry. Past that the provider fails with
+  `CatalogError::StoredLoginExpired`, which never falls back to a key in
+  the environment. Nothing in GoshCoder writes a renewed token.
+- **Two tables in `src/catalog.rs` know what went; nothing else should.**
+  `RETIRED_LOGINS` is for a provider that stays and no longer signs in:
+  four rows now (`anthropic`, `meta`, `xai`, `kimi-coding`). The release is
+  a field of each row (`since`), so `RETIRED_LOGINS_SINCE` is gone, and
+  `key_billed_per_use` is false for `kimi-coding`, whose key draws on the
+  same membership as the sign-in did: its messages must not say "billed
+  per use" (`retired_key_billed_per_use` carries that to
+  `provider_cli::after_logout_note`). The rule is 1.3.0's, unchanged: the
+  stored login is never sent, still owns its provider, does not fall
+  through to a key, is never deleted for the user, and `auth set` over it
+  is refused until `auth logout`. `REMOVED_PROVIDERS` is for a provider
+  that no longer exists: `meta-muse` (1.2.0), `grok-cli` (1.3.0),
+  `openai-codex` and `github-copilot` (2.0.0), each with what it signed in
+  to and the agent that uses the plan now. `catalog::removed_provider(id)`
+  is the one sentence, and everything that meets such a name says it:
+  `CatalogError::UnknownModel { removed }`,
+  `provider_cli::unknown_provider_message`, the `auth list` row and the
+  note after `auth logout`, a resumed session (`session.rs`), the advisor
+  (`advisor.rs`), and `runtime::passed_over_default_model`, which is
+  `retired_default_model` renamed now that it covers both tables. To
+  retire another login or remove another provider, add a row; do not test
+  for a provider id anywhere else.
+- **Nothing moves a user from a plan to a key without saying so.** A
+  default model, `GOSHCODER_MODEL` or resumed session behind a retired
+  login or on a removed provider is announced. `goshcoder run` without `-m`
+  is refused outright (`default_chat_model_reference`), because nobody is
+  there to read a notice. An interactive session starts on another model or
+  on none, and the startup notice ends with which (`runtime::started_instead`):
+  "This session starts on `<provider/model>` instead, which uses: `<how it
+  is paid for>`", in the advisor's billing words, or "This session starts
+  with no model selected." Keep both halves when touching startup.
+- **pi's catalog still has the two providers.** `data/catalog.json` is as
+  generated and still lists them; `merge_catalog_documents` drops every
+  provider in `REMOVED_PROVIDERS` when the catalog is loaded, so a
+  regeneration cannot bring one back, and an extra, an override or a
+  retirement that names one fails loading
+  (`scripts/pi-catalog-to-goshcoder.mjs` says so in its header).
+  `data/catalog_retired.json` lost its six entries for them, which leaves
+  47. `agent_api_provider`: `codex-cli` takes a listed model's context and
+  output sizes from the `openai` entries now, which carry the API's sizes;
+  `copilot-cli` has no API provider to take any from.
+- **Web search** (`src/webaccess.rs`, `runtime::native_web_search_tool`):
+  the ChatGPT route is gone. OpenAI search takes the `openai` provider's API
+  key and goes to `api.openai.com` only, and the automatic order is Exa,
+  then OpenAI, then Kagi when a key is set.
+- **Deferred tool loading went with the Codex request builder**, the only
+  one that used it. The compat keys `supportsAdditionalTools` and
+  `supportsToolSearch` are still on some catalog models and are in the
+  list of keys deliberately unread
+  (`every_catalog_compat_key_is_consumed_or_explained` in `providers.rs`).
+- **Smaller things.** Notices set only addresses apart, since there are no
+  device codes (`ui.rs`). The advisor labels OpenRouter's stored login
+  `stored login that issues an API key (metered API usage)` and a login
+  another tool stored `login stored in auth.json (the plan of the account
+  it signed in to)`; old `advisor.json` files that name a removed provider
+  or pin `"auth": "oauth-login"` for `xai` or `kimi-coding` still load and
+  are refused in plain words, with nothing sent. `install.sh` and
+  `install.ps1` print `goshcoder auth set anthropic` as the first next step
+  (`auth login anthropic` had errored since 1.3.0).
+  `GOSHCODER_XAI_OAUTH_CLIENT_ID`, `KIMI_CODE_OAUTH_HOST` and
+  `KIMI_OAUTH_HOST` are read by nothing. On an Aperture route only
+  `anthropic-messages` registers the gateway root.
+- **Tests** are with the code they test: the retired logins and removed
+  providers in `catalog.rs` under "Sign-ins GoshCoder no longer performs",
+  the default model passed over and the refusal of `run` in `runtime.rs`,
+  old advisor settings in `advisor.rs`, the picker's one sign-in in
+  `main.rs`. None of them uses a real account.
+- **Docs to redo when someone can:** `docs/screenshots/first-launch.png`
+  and the handbook's `first-launch-login-picker.png` now show six rows that
+  are gone (the three of 1.3.0, and `openai-codex`, the `xai` account and
+  `github-copilot`); the captions say so. The handbook's other login
+  screenshots carry the old welcome notice ("the OAuth or API-key flow").
+- **Not done, and nothing here shows otherwise:** no real agent has been
+  run, none of the eleven, and no real account was used. That weighs more
+  than it did: a ChatGPT, Copilot, Grok or Kimi Code plan now has no route
+  here but its agent, and each of those four is tested only against a
+  stand-in written from its vendor's documentation. OpenRouter's sign-in is
+  tested against a scripted transport, not against OpenRouter.
+
 ### 1.3.0, 2026-12: eleven agents, three logins fewer, and a frame that costs what changed
 
 Documented in the reference under **Use** (**Logins removed in 1.3.0**),
 **Coding agents GoshCoder runs for you** (every table there has eleven rows
 now, and **The vendors' terms** has one entry per vendor with its quotes and
 URLs), and **Security notes** (**How requests identify themselves**). Counts
-are 55 providers and 1,694 models.
+were 55 providers and 1,694 models (53 and 1,657 since 2.0.0; the reference's
+**Logins removed in 1.3.0** is now **Sign-ins removed in 1.3.0 and 2.0.0**).
 
 - **Three logins removed, because they signed in as the vendor's own
   client.** `grok-cli` whole (the pi-grok-cli port: `src/grok_cli.rs`,
@@ -441,7 +585,11 @@ are 55 providers and 1,694 models.
   table because the provider no longer exists: its entry in `auth.json`
   reads as "a provider this version does not have", and
   `GROK_CLI_OAUTH_TOKEN` signs nothing in, `xai` included. The tests are in
-  `catalog.rs` under "Sign-ins GoshCoder no longer performs".
+  `catalog.rs` under "Sign-ins GoshCoder no longer performs". (Changed in
+  2.0.0, see above: the table has four rows, the version is each row's
+  `since` and `RETIRED_LOGINS_SINCE` is gone, `retired_default_model` is
+  `passed_over_default_model`, and removed providers have a table of their
+  own, `REMOVED_PROVIDERS`.)
 - **Five more agents over the Agent Client Protocol:** `kimi-cli` (`kimi
   acp`), `mistral-vibe` (`vibe-acp`), `opencode-cli` (`opencode acp`),
   `grok-build` (`grok agent stdio`), `devin-cli` (`devin acp`). What the
@@ -517,7 +665,8 @@ are 55 providers and 1,694 models.
   CLI's, `xai` with the client id `grok-cli` used and its `grok-cli:access`
   scope, `kimi-coding` with the Kimi CLI's). They are as they were. Each of
   those vendors has an agent GoshCoder runs, and whether these logins go the
-  way of the three above is the owner's decision, not yet made.
+  way of the three above is the owner's decision, not yet made. (Made in
+  2.0.0: all four were removed.)
 - **A frame costs what changed** (`src/agent.rs`, `main.rs`, `state.rs`,
   `ui.rs`). Every redraw used to copy the whole conversation out of the
   agent, rebuild what is drawn, count its tokens, sum its cost, walk the
@@ -638,6 +787,7 @@ are 55 providers and 1,694 models.
   removed login rows (the captions say so); the handbook no longer shows
   `login-method-choice.png` and `login-oauth-waiting.png`, which were
   Anthropic's login. The 0.9.0 notes below say how screenshots are made.
+  (Still to do after 2.0.0, which took three more of the rows they show.)
 - **Not done, and nothing here shows otherwise:** no real agent has been
   run, none of the eleven, and no real account was used. The five new
   profiles are written from the vendors' documentation as it read on
@@ -882,7 +1032,8 @@ What a contributor needs that the user documentation does not say:
 - **Nothing new on the wire.** A consultation is one tool-less request
   through the session's own responder (`advisor::Service`), so every
   provider, login and refresh path is the primary model's. Do not add a
-  second request path for the advisor.
+  second request path for the advisor. (Since 2.0.0 there is no refresh
+  path, and the only login is OpenRouter's stored key.)
 - **The credential is pinned.** Settings store the `AuthMechanism` (and
   account) the user chose; `catalog` resolves with that pin and a
   consultation is refused (`auth-mismatch`) when the provider would resolve
@@ -940,7 +1091,8 @@ What a contributor needs that the user documentation does not say:
   account's `/models` list filtering the picker, policy enabling, and pi's
   per-request headers. Refresh keeps the previous model list when `/models`
   fails (pi fails the refresh). Curated default `claude-sonnet-5.5`, then
-  pi's `claude-sonnet-5`.
+  pi's `claude-sonnet-5`. (Removed in 2.0.0, with `src/copilot.rs`: a
+  Copilot plan is used through `copilot-cli`.)
 - **Meta by API key**: `/login` lists each provider's key row directly under
   its sign-in row, so "Meta · API key · META_API_KEY" is easy to find; a wire
   test proves a pasted key and `META_API_KEY` both reach `/v1/responses` as a

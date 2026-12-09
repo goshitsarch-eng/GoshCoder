@@ -16,18 +16,24 @@ reimplementation of [pi](https://github.com/earendil-works/pi), so it speaks
 the same session and credential formats, and it runs on Linux, macOS and
 Windows.
 
+It reaches a model in two ways: **API keys, and the coding agents you already
+have.** Give it an API key (or a gateway, or your cloud credentials) for a
+provider's API, or let it run a coding agent you have installed and signed in
+to. Since 2.0.0 it does not sign in to anyone's subscription itself: a
+ChatGPT, Copilot, Claude, Grok, Kimi Code or Muse Code plan is used through
+the vendor's own agent, which GoshCoder runs for you.
+
 ## What you get
 
-- **Works with the models you already pay for.** Sign in with a ChatGPT
-  Plus/Pro, GitHub Copilot or Kimi subscription, or bring an API key: 44
-  providers in all, among them Anthropic, OpenAI, Google, xAI, Meta,
+- **Any model you have an API key for.** 42 providers take a key, a gateway
+  or your cloud credentials, among them Anthropic, OpenAI, Google, xAI, Meta,
   DeepSeek, Mistral, Bedrock and OpenRouter.
-- **Runs the coding agent you already have.** If your plan only works inside
-  the vendor's own agent, GoshCoder can run that agent for you and show its
+- **The coding agent you already have.** A subscription is used inside the
+  vendor's own agent, and GoshCoder can run that agent for you and show its
   work here: Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
   CLI, Mistral Vibe, OpenCode, Devin, Kiro, Antigravity or Muse Code, as
-  installed and signed in on your computer. A Claude, Grok or Muse Code plan
-  is used this way, through its own agent.
+  installed and signed in on your computer. GoshCoder never sees that
+  sign-in.
 - **Real coding tools.** It can read, search, edit and create files and run
   shell commands, confined to your project folder.
 - **Your MCP servers.** Set one up with `goshcoder mcp add` and its tools go
@@ -37,9 +43,9 @@ Windows.
 - **Plan first, if you like.** `/planner` has the agent write a plan you review
   and approve in your browser before it touches any code.
 - **A second opinion from any model.** `/advisor` has a second model, on any
-  provider and through the login you already have, review the plan before
-  work starts, weigh in on risky steps and stuck debugging, and check the
-  result before the agent calls it done.
+  provider or agent and paid for the way you already pay for it, review the
+  plan before work starts, weigh in on risky steps and stuck debugging, and
+  check the result before the agent calls it done.
 - **Long jobs and side questions.** Ralph loops (`/ralph`) work through a task
   over many iterations; `/btw` asks a quick side question without cluttering
   the conversation.
@@ -77,13 +83,17 @@ Open a terminal in your project and run:
 goshcoder
 ```
 
-The first time, a list of providers appears. Pick one, sign in or paste an API
-key, and start typing.
+The first time, a list of providers appears. Pick one, paste its API key, and
+start typing. If you have one of the coding agents installed and signed in,
+choose one of its models instead: `/model`, or `goshcoder -m
+codex-cli/default`.
 
-![The provider picker that opens on first launch](docs/screenshots/first-launch.png)
+![The provider picker that opens on first launch, as it looked in 1.1.0](docs/screenshots/first-launch.png)
 
-(The picture is from 1.1.0. Three rows it shows are gone since 1.3.0: the
-`anthropic` subscription, `grok-cli` and the `meta` account sign-in.)
+(The picture is from 1.1.0 and predates 2.0.0. Of the rows it shows, only the
+three API-key rows exist now. The six sign-in rows are gone: the `anthropic`
+subscription, `grok-cli` and the `meta` account since 1.3.0, and
+`openai-codex`, the `xai` account and `github-copilot` since 2.0.0.)
 
 Type `/` at any time to see what you can do:
 
@@ -95,7 +105,7 @@ A few things worth knowing:
 | --- | --- |
 | `/` | see every command |
 | `Ctrl+L` or `/model` | switch model |
-| `/login` | add another provider |
+| `/login` | add a provider's API key |
 | `/resume` | go back to an earlier conversation |
 | `/advisor` | have a second model review plans and finished work |
 | `/compact` | summarise a long conversation to free up room |
@@ -109,9 +119,10 @@ For one-off questions in scripts, use `goshcoder run "your question"` (add
 
 One model does the work; another reviews it at the moments that matter. The
 advisor can be any model GoshCoder can reach, on the same provider or a
-different one, paid for however you already pay for it: a ChatGPT, Copilot
-or Kimi subscription works without an API key, and a Claude, Grok or Muse
-Code plan advises through its own agent.
+different one, paid for however you already pay for it: an API key, a
+gateway, or a subscription through its own agent (`codex-cli`,
+`copilot-cli`, `claude-code`, `grok-build`, `kimi-cli`, `muse-code` and the
+rest), which advises read-only.
 
 ```text
 /advisor                  choose a model, a policy, limits; test the connection
@@ -134,9 +145,8 @@ Worth knowing before you turn it on:
 - An advisor on another provider is sent excerpts of your session: requests,
   project instructions, diffs and the files under discussion. GoshCoder says
   so when you choose one, and leaves credentials out.
-- The sign-in you pick is pinned. If a subscription stops working, the
-  consultation fails and says so; it is never quietly sent through an API key
-  instead.
+- The credential you pick is pinned. If it stops working, the consultation
+  fails and says so; it is never quietly sent through another key instead.
 - It costs requests and time on both accounts. `scripts/advisor-eval.py`
   measures how much on your own tasks, with the advisor off, on, and with
   independent review.
@@ -147,11 +157,11 @@ Worth knowing before you turn it on:
 
 ## The coding agent you already have
 
-Some plans only work inside the vendor's own coding agent. GoshCoder can run
-eleven of them for you and show the work in this interface, if the agent is
-installed and signed in: Claude Code, Codex, GitHub Copilot CLI, Grok Build,
-Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, Antigravity and Muse
-Code.
+A subscription is used inside the vendor's own coding agent. GoshCoder can
+run eleven of them for you and show the work in this interface, if the agent
+is installed and signed in: Claude Code, Codex, GitHub Copilot CLI, Grok
+Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, Antigravity and
+Muse Code.
 
 ```sh
 goshcoder providers                # says which agents are installed, and who pays
@@ -161,12 +171,32 @@ goshcoder -m claude-code/default   # or codex-cli/…, copilot-cli/…, grok-bui
                                    # muse-code/…
 ```
 
-This is how a Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used.
-Until 1.2.0 GoshCoder also signed in to a Claude Pro/Max subscription, to
-the Grok CLI's endpoint and to a Meta account itself, as the vendor's own
-client; 1.3.0 removed those three logins. A login left over from them is not
-used, and is never quietly replaced by an API key: `goshcoder providers`
-says what to do. The [reference](docs/reference.md#use) has the details.
+This is how every subscription is used: ChatGPT through Codex, GitHub
+Copilot through Copilot CLI, Claude through Claude Code, Grok (SuperGrok, X
+Premium+) through Grok Build, Kimi Code through Kimi Code CLI, Muse Code
+through Muse Code. Earlier versions also signed in to some of these plans
+themselves, as the vendor's own client. 1.3.0 removed the Claude Pro/Max,
+Grok CLI and Meta logins, and 2.0.0 removed the rest: the `openai-codex`
+(ChatGPT) and `github-copilot` providers, and the sign-ins of `xai` and
+`kimi-coding`, which keep their API keys. The one sign-in left is
+`goshcoder auth login openrouter`, OpenRouter's own flow for other
+applications, which gives you an ordinary OpenRouter API key.
+
+**Coming from an earlier version.**
+
+| You used | Now |
+| --- | --- |
+| `openai-codex/…` (a ChatGPT plan) | install Codex, run `codex` once and sign in there, then `goshcoder -m codex-cli/default` |
+| `github-copilot/…` (a Copilot plan) | install GitHub Copilot CLI, run `copilot login`, then `goshcoder -m copilot-cli/default` |
+| the `xai` sign-in (a Grok subscription) | install Grok Build, run `grok login`, then `goshcoder -m grok-build/default`. The xAI API with `XAI_API_KEY` is the other route, billed per use |
+| the `kimi-coding` sign-in (a Kimi Code plan) | install Kimi Code CLI, run `kimi login`, then `goshcoder -m kimi-cli/default`. A Kimi Code API key in `KIMI_API_KEY` is the other route |
+
+A login left over from any of these is not used, is never deleted for you,
+and is never quietly replaced by an API key: `goshcoder providers` says what
+to do, and `goshcoder auth logout <provider>` is how you move on. A model or
+setting that still names `openai-codex` or `github-copilot` is reported with
+the same advice. The [reference](docs/reference.md#use) has the details and
+the exact messages.
 
 The agent does the work, with its own tools, permission rules and sign-in.
 GoshCoder sends your messages, shows what it does, and asks you when it wants
@@ -233,7 +263,7 @@ Worth knowing:
 - A repository's own prompts, skills, system prompt and MCP servers
   (`.mcp.json`) only load after you run `/trust` in it, so a project you
   just cloned can't change how the agent behaves or start a program.
-- Settings, logins and saved sessions live in `~/.goshcoder/agent`.
+- Settings, stored keys and saved sessions live in `~/.goshcoder/agent`.
 
 ## Learn more
 
