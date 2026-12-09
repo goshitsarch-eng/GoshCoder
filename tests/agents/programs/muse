@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""A stand-in for `muse serve`: the Muse Session Protocol with scripted turns.
+
+Written from the wire declarations Meta publishes in @muse-code/sdk; it is a
+test double, not Muse Code. Every frame received is appended to the file named
+by FAKE_MUSE_LOG, when set.
+
+What a turn does is chosen by words in the prompt:
+  "approve"     an edit that asks for approval before it writes hello.txt
+  "ask"         a question with options
+  "slow"        a command that runs until it is interrupted
+  "signed out"  fails as not signed in
+  "quota"       fails with the allowance used up
+  "vanish"      the host exits in the middle of the turn
+A session started with approvalMode "denyUnmatched" (a consultation) answers
+in the advisor's format and never touches anything.
+"""
+import json, os, sys, threading, time, uuid
+
+LOG = os.environ.get("FAKE_MUSE_LOG")
+DELAY = float(os.environ.get("FAKE_MUSE_DELAY", "0.05"))
+out_lock = threading.Lock()
+waiting = {}            # server request / decision waits: key -> Event, value
+answers = {}
+sessions = {}
+cancelled = set()
+
+
+def log(direction, message):
+    if LOG:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps({"dir": direction, "msg": message}) + "\n")
+
+
+def send(message):
+    message = {"jsonrpc": "2.0", **message}
+    log("out", message)
+    with out_lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def notify(method, params):
+    send({"method": method, "params": params})
+
+
+def wait_for(key, turn):
+    event = waiting.setdefault(key, threading.Event())
+    while not event.wait(0.05):
+        if turn in cancelled:
+            return None
+    return answers.pop(key, None)
+
+
+def item(session, turn, item_id, kind, status, **fields):
+    return {
+        "sessionId": session,
+        "viewCursor": str(time.time_ns()),
+        "sourceRange": {},
+        "item": {"itemId": item_id, "kind": kind, "status": status, "revision": 1, "turnId": turn, **fields},
+    }
+
+
+def say(session, turn, text):
+    item_id = str(uuid.uuid4())
+    notify("item/started", item(session, turn, item_id, "agentMessage", "inProgress", text=""))
+    for start in range(0, len(text), 12):
+        if turn in cancelled:
+            return
+        notify("item/delta", {"sessionId": session, "itemId": item_id, "delta": text[start:start + 12], "viewCursor": "c"})
+        time.sleep(DELAY / 4)
+    notify("item/completed", item(session, turn, item_id, "agentMessage", "completed", text=text, messagePhase="finalAnswer"))
+
+
+def tool(session, turn, name, args, output, status="completed", stream=True, **fields):
+    item_id = str(uuid.uuid4())
+    notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", tool=name, args=json.dumps(args), **fields))
+    if stream and output:
+        notify("item/delta", {"sessionId": session, "itemId": item_id, "field": "output", "delta": output[: len(output) // 2], "viewCursor": "c"})
+        time.sleep(DELAY)
+    notify("item/completed", item(session, turn, item_id, "toolCall", status, tool=name, args=json.dumps(args), visibleOutput=output, **fields))
+    return item_id
+
+
+def finish(session, turn, terminal="completed", error=None):
+    params = {
+        "sessionId": session, "turnId": turn, "terminal": terminal, "sourceRange": {}, "viewCursor": "end",
+        "usage": {"inputTokens": 1200, "outputTokens": 140, "cachedTokens": 900, "reasoningTokens": 20},
+    }
+    if error:
+        params["error"] = error
+    notify("turn/completed", params)
+
+
+def run_turn(session, turn, text):
+    info = sessions[session]
+    notify("turn/started", {"sessionId": session, "turnId": turn, "commandId": turn, "sourceRange": {}, "viewCursor": "s"})
+    time.sleep(DELAY)
+    lower = text.lower()
+    try:
+        if "signed out" in lower:
+            return finish(session, turn, "failed", {"kind": "authRequired", "message": "sign in required", "retryable": False})
+        if "quota" in lower:
+            return finish(session, turn, "failed", {"kind": "modelError", "message": "usage limit reached", "retryable": False,
+                                                     "quota": {"limitKind": "window", "resetsAtMs": int(time.time() * 1000) + 45 * 60000}})
+        if info.get("approvalMode") == "denyUnmatched":
+            # A consultation may come in two steps; what was said in the
+            # first still counts in the second.
+            info["said"] = info.get("said", "") + "\n" + lower
+            said = info["said"]
+            status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
+            say(session, turn,
+                "1. Assessment\nRead as a consultation; nothing was changed.\n\n2. Identified risks\n"
+                + ("- Accented letters are not handled.\n" if status == "revise" else "- None of note.\n")
+                + "\n3. Recommended approach\n" + ("Fold accents before slugging.\n" if status == "revise" else "Continue.\n")
+                + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
+            return finish(session, turn)
+
+        reasoning = str(uuid.uuid4())
+        notify("item/started", item(session, turn, reasoning, "reasoning", "inProgress", summary=[]))
+        notify("item/delta", {"sessionId": session, "itemId": reasoning, "field": "summary.0", "delta": "Looking at the workspace first.", "viewCursor": "c"})
+        notify("item/completed", item(session, turn, reasoning, "reasoning", "completed", summary=["Looking at the workspace first."]))
+
+        say(session, turn, "I'll look at what is here.")
+        listing = "\n".join(sorted(os.listdir(info["cwd"]))) or "(empty)"
+        tool(session, turn, "shell", {"command": "ls"}, listing, bashTitle="List files")
+        if turn in cancelled:
+            return finish(session, turn, "cancelled")
+
+        if "vanish" in lower:
+            os._exit(3)
+
+        if "slow" in lower:
+            item_id = str(uuid.uuid4())
+            notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", tool="shell", args=json.dumps({"command": "sleep 600"})))
+            while turn not in cancelled:
+                time.sleep(0.05)
+            notify("item/completed", item(session, turn, item_id, "toolCall", "cancelled", tool="shell", args=json.dumps({"command": "sleep 600"}), failureReason="interrupted"))
+            return finish(session, turn, "cancelled")
+
+        if "ask" in lower:
+            item_id = str(uuid.uuid4())
+            prompt = str(uuid.uuid4())
+            notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", tool="ask_user", args="{}"))
+            request = {"sessionId": session, "turnId": turn, "itemId": item_id, "toolCallId": "call_q", "toolName": "ask_user",
+                       "userInputId": prompt, "viewCursor": "q",
+                       "questions": [{"id": "q1", "header": "Greeting", "question": "Which greeting should the file hold?",
+                                      "options": [{"label": "hello", "description": "the short one"}, {"label": "good morning"}],
+                                      "selection": {"mode": "single"}}]}
+            send({"id": "srv-" + prompt, "method": "userInput/request", "params": request})
+            answer = wait_for("input:" + prompt, turn)
+            if answer is None:
+                notify("item/completed", item(session, turn, item_id, "toolCall", "cancelled", tool="ask_user", args="{}", failureReason="no answer"))
+                greeting = "hello"
+            else:
+                notify("userInput/settled", {"sessionId": session, "userInputId": prompt})
+                first = (answer.get("answers") or [{}])[0]
+                greeting = first.get("selectedLabel") or first.get("freeText") or "hello"
+                notify("item/completed", item(session, turn, item_id, "toolCall", "completed", tool="ask_user", args="{}", visibleOutput="answered: " + greeting))
+        else:
+            greeting = "hello"
+
+        target = os.path.join(info["cwd"], "hello.txt")
+        if "approve" in lower:
+            item_id = str(uuid.uuid4())
+            approval = str(uuid.uuid4())
+            args = {"path": "hello.txt", "content": greeting + "\n"}
+            notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", tool="write_file", args=json.dumps(args), held=True, approvalId=approval))
+            requirement = {"approvalId": approval, "sourceIndex": 0}
+            request = {"approvalId": approval, "sessionId": session, "turnId": turn, "itemId": item_id, "taskId": item_id,
+                       "toolCallId": "call_w", "toolName": "write_file", "rawArgs": json.dumps(args), "judgeEscalated": False,
+                       "protectedWrite": False, "sourceRange": {}, "viewCursor": "a", "currentRequirementId": requirement,
+                       "subject": {"kind": "fileAccess", "access": "write", "path": "hello.txt", "toolName": "write_file"},
+                       "availableChoices": [
+                           {"choiceId": "allow_once", "decision": "approved", "label": "Allow once", "scope": "once"},
+                           {"choiceId": "allow_session", "decision": "approvedForSession", "label": "Allow for this session", "scope": "session"},
+                           {"choiceId": "reject", "decision": "denied", "label": "Reject", "scope": "once", "acceptsFeedback": True}]}
+            send({"id": "srv-" + approval, "method": "approval/request", "params": request})
+            notify("approval/requested", request)
+            decision = wait_for("approval:" + approval, turn)
+            if decision is None:
+                return finish(session, turn, "cancelled")
+            allowed = decision.get("choiceId", "").startswith("allow")
+            notify("approval/resolved", {"approvalId": approval, "sessionId": session, "turnId": turn, "itemId": item_id,
+                                           "decision": "approved" if allowed else "denied", "policyResult": "allow" if allowed else "deny",
+                                           "resolvedBy": "user", "sourceRange": {}, "stageEvidence": [], "viewCursor": "r"})
+            if allowed:
+                with open(target, "w") as handle:
+                    handle.write(greeting + "\n")
+                notify("item/completed", item(session, turn, item_id, "toolCall", "completed", tool="write_file", args=json.dumps(args),
+                                              visibleOutput="Wrote hello.txt", patchSummary={"files": 1, "added": 1, "removed": 0}))
+                say(session, turn, "hello.txt is written.")
+            else:
+                reason = "The user declined." + (" " + decision["feedback"] if decision.get("feedback") else "")
+                notify("item/completed", item(session, turn, item_id, "toolCall", "rejected", tool="write_file", args=json.dumps(args), failureReason=reason))
+                say(session, turn, "Understood, I did not write the file. " + (decision.get("feedback") or ""))
+        else:
+            with open(target, "w") as handle:
+                handle.write(greeting + "\n")
+            tool(session, turn, "write_file", {"path": "hello.txt", "content": greeting + "\n"}, "Wrote hello.txt", stream=False)
+            say(session, turn, "hello.txt is written.")
+        finish(session, turn, "cancelled" if turn in cancelled else "completed")
+    except BrokenPipeError:
+        os._exit(0)
+
+
+def handle(message):
+    method = message.get("method")
+    params = message.get("params") or {}
+    request = message.get("id")
+    if method is None:
+        return                      # the receipt for one of our requests
+    if method == "initialize":
+        send({"id": request, "result": {"experimentalApi": False, "grantedCapabilities": [], "museHome": "/tmp/fake-muse",
+                                        "platformFamily": "unix", "platformOs": "linux", "sandboxAvailability": "available",
+                                        "schema": {"version": 1, "fingerprint": "sha256:" + "0" * 64},
+                                        "serverInfo": {"name": "fake-muse", "version": "0.0.0"}, "sessionDurability": "durable",
+                                        "userAgent": "fake-muse/0"}})
+    elif method == "initialized":
+        pass
+    elif method in ("session/start", "session/resume"):
+        if params.get("permissionProfile") == ":unknown":
+            return send({"id": request, "error": {"code": -32030, "message": "rejected", "data": {"kind": "commandRejected", "reason": "permission_profile_unknown"}}})
+        session = params.get("sessionId") or str(uuid.uuid4())
+        if method == "session/resume" and os.environ.get("FAKE_MUSE_FORGETS"):
+            return send({"id": request, "error": {"code": -32011, "message": "no such session", "data": {"kind": "notFound"}}})
+        sessions[session] = {"cwd": params.get("workspaceRoot") or os.getcwd(), "approvalMode": params.get("approvalMode"),
+                             "model": params.get("modelId"), "profile": params.get("permissionProfile")}
+        send({"id": request, "result": {"session": {"sessionId": session, "status": "idle", "modelId": params.get("modelId")}, "viewCursor": "0"}})
+    elif method == "turn/start":
+        session = params["sessionId"]
+        turn = params["commandId"]
+        text = "\n".join(part.get("text", "") for part in params.get("input", []))
+        send({"id": request, "result": {"commandId": turn, "disposition": "started", "startedNewTurn": True, "status": "accepted", "turnId": turn}})
+        threading.Thread(target=run_turn, args=(session, turn, text), daemon=True).start()
+    elif method == "turn/steer":
+        send({"id": request, "result": {"commandId": params["commandId"], "status": "accepted", "turnId": params.get("expectedTurnId")}})
+    elif method in ("turn/interrupt", "turn/cancel"):
+        cancelled.add(params.get("turnId"))
+        send({"id": request, "result": {"commandId": params["commandId"], "status": "accepted"}})
+    elif method == "approval/decide":
+        answers["approval:" + params["approvalId"]] = params
+        waiting.setdefault("approval:" + params["approvalId"], threading.Event()).set()
+        send({"id": request, "result": {"approvalId": params["approvalId"], "commandId": params["commandId"], "status": "accepted", "terminal": True}})
+    elif method in ("userInput/answer", "userInput/cancel"):
+        key = "input:" + params["userInputId"]
+        if method == "userInput/answer":
+            answers[key] = params
+        waiting.setdefault(key, threading.Event()).set()
+        send({"id": request, "result": {"commandId": params["commandId"], "status": "accepted"}})
+    elif method == "model/list":
+        send({"id": request, "result": {"providerId": "meta", "profileId": None, "source": "fakeCatalog", "models": [
+            {"modelId": "muse-spark-1.3", "displayLabel": "Muse Spark 1.3", "isActive": False, "isDefault": True, "providerId": "meta",
+             "contextLimit": 1048576, "outputLimit": 131072, "cost": None, "description": None, "profileId": None, "releaseDate": None}]}})
+    elif method == "usage/read":
+        send({"id": request, "result": {"usage": {"observedAtMs": int(time.time() * 1000), "tier": "everyday",
+                                                 "window": {"usedPercent": 12, "resetsAtMs": 0, "windowDurationMins": 300},
+                                                 "weekly": {"usedPercent": 4, "resetsAtMs": 0}}}})
+    elif method == "session/leave":
+        send({"id": request, "result": {"commandId": params.get("commandId"), "status": "accepted"}})
+    elif request is not None:
+        send({"id": request, "error": {"code": -32601, "message": "method not found", "data": {"kind": "methodNotFound"}}})
+
+
+def main():
+    if sys.argv[1:2] != ["serve"]:
+        print("fake muse: only `serve` is implemented", file=sys.stderr)
+        return 2
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        message = json.loads(line)
+        log("in", message)
+        handle(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

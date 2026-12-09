@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""A stand-in for `codex app-server`: threads, turns, items and approvals as
+JSON-RPC without the "jsonrpc" member, with scripted turns.
+
+Written from OpenAI's app-server documentation and the schema Codex
+generates; it is a test double, not Codex. Every frame received is appended
+to the file named by FAKE_CODEX_LOG, when set.
+
+What a turn does is chosen by words in the prompt:
+  "approve"     a file change that asks for approval before it writes hello.txt
+  "ask"         a question with options
+  "slow"        a command that runs until the turn is interrupted
+  "quota"       fails with the allowance used up
+  "vanish"      the server exits in the middle of the turn
+FAKE_CODEX_ACCOUNT chooses what account/read reports: "chatgpt" (default),
+"apikey" or "none". A thread started read-only (a consultation) answers in
+the advisor's format and never touches anything.
+"""
+import json, os, sys, threading, time, uuid
+
+LOG = os.environ.get("FAKE_CODEX_LOG")
+DELAY = float(os.environ.get("FAKE_CODEX_DELAY", "0.05"))
+ACCOUNT = os.environ.get("FAKE_CODEX_ACCOUNT", "chatgpt")
+out_lock = threading.Lock()
+threads = {}
+answers = {}
+answered = {}
+next_request = [500]
+
+
+def log(direction, message):
+    if LOG:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps({"dir": direction, "msg": message}) + "\n")
+
+
+def send(message):
+    log("out", message)
+    with out_lock:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def notify(thread, turn, method, **params):
+    send({"method": method, "params": {"threadId": thread, "turnId": turn, **params}})
+
+
+def request(thread, turn, method, **params):
+    """Sends a server request and waits for the client's answer."""
+    number = next_request[0]
+    next_request[0] += 1
+    answered[number] = threading.Event()
+    send({"id": number, "method": method, "params": {"threadId": thread, "turnId": turn, **params}})
+    answered[number].wait()
+    notify(thread, turn, "serverRequest/resolved", requestId=number)
+    return answers.pop(number, {})
+
+
+def say(thread, turn, text):
+    info = threads[thread]
+    item = "msg_" + uuid.uuid4().hex[:8]
+    notify(thread, turn, "item/started", item={"type": "agentMessage", "id": item, "text": ""})
+    for start in range(0, len(text), 12):
+        if info["interrupted"]:
+            break
+        notify(thread, turn, "item/agentMessage/delta", itemId=item, delta=text[start:start + 12])
+        time.sleep(DELAY / 4)
+    notify(thread, turn, "item/completed", item={"type": "agentMessage", "id": item, "text": text})
+
+
+def command(thread, turn, text, output, status="completed", code=0):
+    item = "cmd_" + uuid.uuid4().hex[:8]
+    base = {"type": "commandExecution", "id": item, "command": text, "cwd": threads[thread]["cwd"], "commandActions": []}
+    notify(thread, turn, "item/started", item={**base, "status": "inProgress"})
+    if output:
+        notify(thread, turn, "item/commandExecution/outputDelta", itemId=item, delta=output[: len(output) // 2])
+        time.sleep(DELAY)
+    notify(thread, turn, "item/completed", item={**base, "status": status, "aggregatedOutput": output, "exitCode": code})
+
+
+def finish(thread, turn, status="completed", error=None):
+    info = threads[thread]
+    last = {"inputTokens": 2000 + 400 * info["turns"], "cachedInputTokens": 1500, "outputTokens": 120,
+            "reasoningOutputTokens": 30, "totalTokens": 2120 + 400 * info["turns"]}
+    notify(thread, turn, "thread/tokenUsage/updated", tokenUsage={"last": last, "total": last, "modelContextWindow": 272000})
+    if info["interrupted"] and status == "completed":
+        status = "interrupted"
+    info["turn"] = None
+    send({"method": "turn/completed", "params": {"threadId": thread,
+          "turn": {"id": turn, "status": status, "items": [], "error": error}}})
+
+
+def run_turn(thread, turn, text):
+    info = threads[thread]
+    info["interrupted"] = False
+    info["turns"] += 1
+    lower = text.lower()
+    time.sleep(DELAY)
+    try:
+        if "quota" in lower:
+            return finish(thread, turn, "failed", {"message": "You've hit your usage limit. Try again later.",
+                                                   "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None})
+        if info.get("sandbox") == "read-only":
+            info["said"] = info.get("said", "") + "\n" + lower + "\n" + (info.get("instructions") or "").lower()
+            said = info["said"]
+            status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
+            say(thread, turn,
+                "1. Assessment\nRead as a consultation; nothing was changed.\n\n2. Identified risks\n"
+                + ("- Accented letters are not handled.\n" if status == "revise" else "- None of note.\n")
+                + "\n3. Recommended approach\n" + ("Fold accents before slugging.\n" if status == "revise" else "Continue.\n")
+                + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
+            return finish(thread, turn)
+
+        reasoning = "rs_" + uuid.uuid4().hex[:8]
+        notify(thread, turn, "item/started", item={"type": "reasoning", "id": reasoning, "summary": [], "content": []})
+        notify(thread, turn, "item/reasoning/summaryTextDelta", itemId=reasoning, delta="Looking at the workspace first.", summaryIndex=0)
+        notify(thread, turn, "item/completed", item={"type": "reasoning", "id": reasoning,
+                                                      "summary": ["Looking at the workspace first."], "content": []})
+        say(thread, turn, "I'll look at what is here.")
+        listing = "\n".join(sorted(os.listdir(info["cwd"]))) or "(empty)"
+        command(thread, turn, "ls", listing)
+        if info["interrupted"]:
+            return finish(thread, turn)
+
+        if "vanish" in lower:
+            os._exit(3)
+
+        if "slow" in lower:
+            item = "cmd_" + uuid.uuid4().hex[:8]
+            base = {"type": "commandExecution", "id": item, "command": "sleep 600", "cwd": info["cwd"], "commandActions": []}
+            notify(thread, turn, "item/started", item={**base, "status": "inProgress"})
+            while not info["interrupted"]:
+                time.sleep(0.05)
+            notify(thread, turn, "item/completed", item={**base, "status": "failed", "aggregatedOutput": "", "exitCode": None})
+            return finish(thread, turn)
+
+        greeting = "hello"
+        if "ask" in lower:
+            answer = request(thread, turn, "item/tool/requestUserInput", itemId="q_" + uuid.uuid4().hex[:6], isBlocking=True,
+                             autoResolutionMs=None,
+                             questions=[{"id": "greeting", "header": "Greeting", "question": "Which greeting should the file hold?",
+                                         "options": [{"label": "hello", "description": "the short one"},
+                                                     {"label": "good morning", "description": ""}]}])
+            given = (answer.get("answers") or {}).get("greeting", {}).get("answers") or []
+            greeting = given[0] if given else "hello"
+
+        target = os.path.join(info["cwd"], "hello.txt")
+        exists = os.path.exists(target)
+        old = open(target).read() if exists else ""
+        new = greeting + "\n"
+        diff = "@@ -1,%d +1,1 @@\n%s+%s" % (1 if exists else 0, ("-" + old.rstrip("\n") + "\n") if exists else "", greeting)
+        item = "patch_" + uuid.uuid4().hex[:8]
+        changes = [{"path": target, "kind": {"type": "update", "move_path": None} if exists else {"type": "add"}, "diff": diff}]
+        notify(thread, turn, "item/started", item={"type": "fileChange", "id": item, "status": "inProgress", "changes": changes})
+        if "approve" in lower:
+            decision = request(thread, turn, "item/fileChange/requestApproval", itemId=item, startedAtMs=int(time.time() * 1000),
+                               reason=None, grantRoot=None).get("decision")
+            if decision not in ("accept", "acceptForSession"):
+                notify(thread, turn, "item/completed", item={"type": "fileChange", "id": item, "status": "declined", "changes": changes})
+                if decision == "cancel" or info["interrupted"]:
+                    info["interrupted"] = True
+                    return finish(thread, turn)
+                say(thread, turn, "Understood, I did not write the file.")
+                return finish(thread, turn)
+        with open(target, "w") as handle:
+            handle.write(new)
+        notify(thread, turn, "item/completed", item={"type": "fileChange", "id": item, "status": "completed", "changes": changes})
+        say(thread, turn, "hello.txt is written.")
+        finish(thread, turn)
+    except BrokenPipeError:
+        os._exit(0)
+
+
+def handle(message):
+    method = message.get("method")
+    params = message.get("params") or {}
+    number = message.get("id")
+    if method is None:
+        answers[number] = message.get("result") or {}
+        if number in answered:
+            answered[number].set()
+        return
+    if method == "initialize":
+        send({"id": number, "result": {"userAgent": "fake-codex/0", "platformFamily": "unix", "platformOs": "linux"}})
+    elif method == "initialized":
+        pass
+    elif method == "account/read":
+        account = {"chatgpt": {"type": "chatgpt", "email": None, "planType": "plus"}, "apikey": {"type": "apiKey"}}.get(ACCOUNT)
+        send({"id": number, "result": {"account": account, "requiresOpenaiAuth": True}})
+    elif method == "model/list":
+        send({"id": number, "result": {"nextCursor": None, "data": [
+            {"id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol", "hidden": False, "isDefault": True,
+             "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": ""}]},
+            {"id": "gpt-6-luna", "model": "gpt-6-luna", "displayName": "GPT-6 Luna", "hidden": False, "isDefault": False}]}})
+    elif method in ("thread/start", "thread/resume"):
+        if method == "thread/resume" and os.environ.get("FAKE_CODEX_FORGETS"):
+            return send({"id": number, "error": {"code": -32600, "message": "thread not found"}})
+        thread = params.get("threadId") or "thr_" + uuid.uuid4().hex[:12]
+        threads[thread] = {"cwd": params.get("cwd") or os.getcwd(), "sandbox": params.get("sandbox"),
+                           "instructions": params.get("developerInstructions"), "interrupted": False, "turns": 0, "turn": None}
+        send({"id": number, "result": {"thread": {"id": thread, "sessionId": thread, "preview": "", "ephemeral": False,
+                                                 "modelProvider": "openai", "createdAt": int(time.time())}}})
+        send({"method": "thread/started", "params": {"thread": {"id": thread}}})
+    elif method == "turn/start":
+        thread = params["threadId"]
+        turn = "turn_" + uuid.uuid4().hex[:8]
+        threads[thread]["turn"] = turn
+        text = "\n".join(part.get("text", "") for part in params.get("input", []))
+        send({"id": number, "result": {"turn": {"id": turn, "status": "inProgress", "items": [], "error": None}}})
+        send({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "status": "inProgress", "items": []}}})
+        threading.Thread(target=run_turn, args=(thread, turn, text), daemon=True).start()
+    elif method == "turn/steer":
+        send({"id": number, "result": {"turnId": params.get("expectedTurnId")}})
+    elif method == "turn/interrupt":
+        info = threads.get(params.get("threadId"))
+        if info:
+            info["interrupted"] = True
+        send({"id": number, "result": {}})
+    elif method == "thread/unsubscribe":
+        send({"id": number, "result": {"status": "unsubscribed"}})
+    elif number is not None:
+        send({"id": number, "error": {"code": -32601, "message": "method not found: " + method}})
+
+
+def main():
+    if sys.argv[1:2] != ["app-server"]:
+        print("fake codex: only `app-server` is implemented", file=sys.stderr)
+        return 2
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        message = json.loads(line)
+        log("in", message)
+        handle(message)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

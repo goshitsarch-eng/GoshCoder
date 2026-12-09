@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p --input-format stream-json --output-format
+stream-json`, with scripted turns.
+
+Written from Anthropic's documentation of non-interactive runs; it is a test
+double, not Claude Code. It starts the MCP server named by --mcp-config and
+asks the tool named by --permission-prompt-tool for permission the way the
+documentation describes, so the whole path through GoshCoder's helper is
+exercised. What it was started with and every line it is sent are appended to
+the file named by FAKE_CLAUDE_LOG, when set.
+
+What a turn does is chosen by words in the prompt:
+  "approve"     an edit of hello.txt that needs permission
+  "ask"         a question with options (AskUserQuestion)
+  "slow"        a command that runs until the run is interrupted (SIGINT)
+  "signed out"  fails as not logged in
+  "quota"       fails with the session limit reached
+  "vanish"      the program exits in the middle of the turn
+A run started with only the reading tools (a consultation) answers in the
+advisor's format and never touches anything.
+"""
+import json, os, signal, subprocess, sys, threading, time, uuid
+
+LOG = os.environ.get("FAKE_CLAUDE_LOG")
+DELAY = float(os.environ.get("FAKE_CLAUDE_DELAY", "0.05"))
+out_lock = threading.Lock()
+interrupted = threading.Event()
+
+
+def log(kind, value):
+    if LOG:
+        with open(LOG, "a") as handle:
+            handle.write(json.dumps({"kind": kind, "value": value}) + "\n")
+
+
+def say(line):
+    with out_lock:
+        sys.stdout.write(json.dumps(line) + "\n")
+        sys.stdout.flush()
+
+
+def option(name, default=None):
+    args = sys.argv[1:]
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else default
+
+
+class PermissionTool:
+    """The MCP server the run was pointed at, and the tool on it."""
+
+    def __init__(self, config_path, tool):
+        _, server, self.tool = tool.split("__", 2)
+        config = json.load(open(config_path))["mcpServers"][server]
+        env = dict(os.environ)
+        env.update(config.get("env", {}))
+        self.process = subprocess.Popen([config["command"], *config.get("args", [])], env=env, text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.next = 1
+        self.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                 "clientInfo": {"name": "fake-claude", "version": "0"}})
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        names = [tool["name"] for tool in self.call("tools/list", {})["tools"]]
+        if self.tool not in names:
+            print("Error: MCP tool %s (passed via --permission-prompt-tool) not found. Available MCP tools: %s"
+                  % (tool, ", ".join(names) or "none"), file=sys.stderr)
+            sys.exit(1)
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def call(self, method, params):
+        number = self.next
+        self.next += 1
+        self.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                return {}
+            message = json.loads(line)
+            if message.get("id") == number:
+                return message.get("result") or {}
+
+    def ask(self, tool_name, tool_input, tool_use_id):
+        result = self.call("tools/call", {"name": self.tool, "_meta": {"progressToken": "p%d" % self.next},
+                                          "arguments": {"tool_name": tool_name, "input": tool_input,
+                                                        "tool_use_id": tool_use_id}})
+        content = result.get("content") or []
+        if len(content) != 1 or content[0].get("type") != "text" or "structuredContent" in result:
+            return {"behavior": "deny", "message": "Permission prompt tool returned an invalid result."}
+        return json.loads(content[0]["text"])
+
+
+def main():
+    args = sys.argv[1:]
+    log("args", args)
+    if "-p" not in args or option("--input-format") != "stream-json" or option("--output-format") != "stream-json":
+        print("fake claude: only -p with stream-json input and output is implemented", file=sys.stderr)
+        return 2
+    resumed = option("--resume")
+    if resumed and os.environ.get("FAKE_CLAUDE_FORGETS"):
+        print("No conversation found with session ID: " + resumed, file=sys.stderr)
+        return 1
+    session = resumed or option("--session-id") or str(uuid.uuid4())
+    consult = option("--tools") == "Read,Glob,Grep"
+    permission = None
+    if option("--permission-prompt-tool"):
+        permission = PermissionTool(option("--mcp-config"), option("--permission-prompt-tool"))
+    instructions = ""
+    if option("--append-system-prompt-file"):
+        instructions = open(option("--append-system-prompt-file")).read()
+    signal.signal(signal.SIGINT, lambda *_: interrupted.set())
+    state = {"said": instructions.lower(), "turns": 0}
+    cwd = os.getcwd()
+
+    def message(blocks_text=None, tool=None, thinking=None):
+        """One response: streamed, then as whole blocks."""
+        identifier = "msg_" + uuid.uuid4().hex[:10]
+        usage = {"input_tokens": 300 + 50 * state["turns"], "output_tokens": 40,
+                 "cache_read_input_tokens": 2000, "cache_creation_input_tokens": 100}
+        base = {"type": "assistant", "session_id": session, "parent_tool_use_id": None}
+
+        def whole(block):
+            say({**base, "message": {"id": identifier, "role": "assistant", "model": "fake", "content": [block], "usage": usage}})
+
+        def event(body):
+            say({"type": "stream_event", "session_id": session, "parent_tool_use_id": None, "event": body})
+
+        event({"type": "message_start", "message": {"id": identifier, "role": "assistant"}})
+        if thinking:
+            event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": thinking}})
+            whole({"type": "thinking", "thinking": thinking})
+        if blocks_text:
+            for start in range(0, len(blocks_text), 12):
+                if interrupted.is_set():
+                    break
+                event({"type": "content_block_delta", "index": 1,
+                       "delta": {"type": "text_delta", "text": blocks_text[start:start + 12]}})
+                time.sleep(DELAY / 4)
+            whole({"type": "text", "text": blocks_text})
+        if tool:
+            whole({"type": "tool_use", **tool})
+
+    def tool_result(identifier, text, is_error=False):
+        say({"type": "user", "session_id": session, "parent_tool_use_id": None,
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": identifier,
+                                                      "content": text, "is_error": is_error}]}})
+
+    def result(subtype="success", text="", is_error=False):
+        say({"type": "result", "subtype": subtype, "is_error": is_error, "result": text, "session_id": session,
+             "num_turns": state["turns"], "total_cost_usd": 0.0, "stop_reason": "end_turn",
+             "usage": {"input_tokens": 900, "output_tokens": 120}, "permission_denials": []})
+
+    def permitted(tool_name, tool_input, identifier):
+        """Asks when there is a tool to ask; a run with none denies."""
+        if permission is None:
+            return {"behavior": "deny", "message": "This run has nobody to ask."}
+        return permission.ask(tool_name, tool_input, identifier)
+
+    def turn(text):
+        interrupted.clear()
+        state["turns"] += 1
+        lower = text.lower()
+        time.sleep(DELAY)
+        if "signed out" in lower:
+            return result("success", "Not logged in · Please run /login", True)
+        if "quota" in lower:
+            return result("error_during_execution", "You've hit your session limit · resets 3:45pm", True)
+        if consult:
+            state["said"] += "\n" + lower
+            said = state["said"]
+            status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
+            message(
+                "1. Assessment\nRead as a consultation; nothing was changed.\n\n2. Identified risks\n"
+                + ("- Accented letters are not handled.\n" if status == "revise" else "- None of note.\n")
+                + "\n3. Recommended approach\n" + ("Fold accents before slugging.\n" if status == "revise" else "Continue.\n")
+                + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
+            return result()
+
+        listing = "\n".join(sorted(os.listdir(cwd))) or "(empty)"
+        call = "toolu_" + uuid.uuid4().hex[:10]
+        message("I'll look at what is here.", thinking="Looking at the workspace first.",
+                tool={"id": call, "name": "Bash", "input": {"command": "ls", "description": "List files"}})
+        tool_result(call, listing)
+        if interrupted.is_set():
+            return result("error_during_execution", "", True)
+
+        if "vanish" in lower:
+            os._exit(3)
+
+        if "slow" in lower:
+            call = "toolu_" + uuid.uuid4().hex[:10]
+            message(tool={"id": call, "name": "Bash", "input": {"command": "sleep 600"}})
+            while not interrupted.is_set():
+                time.sleep(0.05)
+            tool_result(call, "interrupted", True)
+            return result("error_during_execution", "", True)
+
+        greeting = "hello"
+        if "ask" in lower:
+            call = "toolu_" + uuid.uuid4().hex[:10]
+            questions = [{"question": "Which greeting should the file hold?", "header": "Greeting", "multiSelect": False,
+                          "options": [{"label": "hello", "description": "the short one"},
+                                      {"label": "good morning", "description": ""}]}]
+            message(tool={"id": call, "name": "AskUserQuestion", "input": {"questions": questions}})
+            decision = permitted("AskUserQuestion", {"questions": questions}, call)
+            if decision.get("behavior") == "allow":
+                answers = (decision.get("updatedInput") or {}).get("answers") or {}
+                greeting = answers.get(questions[0]["question"]) or "hello"
+                tool_result(call, "The user answered: " + greeting)
+            else:
+                tool_result(call, decision.get("message", "denied"), True)
+
+        target = os.path.join(cwd, "hello.txt")
+        old = open(target).read() if os.path.exists(target) else ""
+        new = greeting + "\n"
+        call = "toolu_" + uuid.uuid4().hex[:10]
+        if old:
+            name, tool_input = "Edit", {"file_path": target, "old_string": old, "new_string": new}
+        else:
+            name, tool_input = "Write", {"file_path": target, "content": new}
+        message(tool={"id": call, "name": name, "input": tool_input})
+        if "approve" in lower:
+            decision = permitted(name, tool_input, call)
+            if decision.get("behavior") != "allow":
+                tool_result(call, decision.get("message", "denied"), True)
+                if not interrupted.is_set():
+                    message("Understood, I did not write the file.")
+                return result("error_during_execution" if interrupted.is_set() else "success", "", interrupted.is_set())
+        with open(target, "w") as handle:
+            handle.write(new)
+        tool_result(call, "File written.")
+        message("hello.txt is written.")
+        result()
+
+    say({"type": "system", "subtype": "init", "session_id": session, "model": option("--model", "fake-default"),
+         "tools": ["Bash", "Edit", "Read", "Write"], "mcp_servers": [], "permissionMode": "default"})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        sent = json.loads(line)
+        log("line", sent)
+        content = sent.get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "\n".join(part.get("text", "") for part in content)
+        try:
+            turn(content)
+        except BrokenPipeError:
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

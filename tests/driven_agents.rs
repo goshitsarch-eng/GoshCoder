@@ -1,5 +1,5 @@
 //! The real `goshcoder` binary driving the stand-in agents in
-//! `tests/agents/bin`: every interface end to end, including the helper
+//! `tests/agents/programs`: every interface end to end, including the helper
 //! process that brings Claude Code's permission prompts back.
 //!
 //! The stand-ins are Python programs, so this runs where `python3` is.
@@ -63,7 +63,7 @@ fn goshcoder(arguments: &[&str], environment: &[(&str, &str)]) -> Run {
         fs::create_dir_all(directory).expect("directory");
     }
     fs::write(workspace.join("notes.txt"), "notes\n").expect("a file");
-    let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/bin");
+    let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
     let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))

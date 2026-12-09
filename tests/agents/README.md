@@ -1,6 +1,6 @@
 # Stand-ins for the coding agents GoshCoder drives
 
-`bin/` holds four small Python programs named after the agents GoshCoder can
+`programs/` holds four small Python programs named after the agents GoshCoder can
 run for you: `muse`, `agy`, `codex` and `claude`. Each speaks the interface the
 real program documents (Muse Code's session protocol, the Agent Client
 Protocol, Codex's app server, Claude Code's `-p` stream-json mode) and plays
@@ -12,7 +12,7 @@ code. They exist so that GoshCoder's side of each interface can be exercised
 end to end, in `tests/driven_agents.rs` and by hand, without an account:
 
 ```sh
-PATH="$PWD/tests/agents/bin:$PATH" goshcoder -m claude-code/default
+PATH="$PWD/tests/agents/programs:$PATH" goshcoder -m claude-code/default
 ```
 
 Words a prompt can contain, and what the stand-in then does:
