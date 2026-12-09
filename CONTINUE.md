@@ -29,7 +29,7 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.3.0 (2026-12-09): see **1.3.0**, **1.2.0**, **1.1.0**,
+State for 1.3.1 (2026-12-09): see **1.3.0**, **1.2.0**, **1.1.0**,
 **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The handbook is
 still the 0.7.0 edition, plus the two Advisor units and their screenshots,
 which describe the advisor as 1.0.0 ships it, and the agents unit, which
