@@ -468,10 +468,11 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
     // Every line is pre-wrapped to the area, so one line is one row and the
     // scroll arithmetic below cannot push the newest content out of view.
     let mut cache = app.transcript_cache.borrow_mut();
-    let lines = cache.rows(&app.messages, layout);
+    let rows = cache.sync(&app.messages, layout, app.drawn_prefix.get());
+    app.drawn_prefix.set(app.messages.len());
     let height = usize::from(area.height);
     app.last_transcript_height.set(area.height);
-    let max_scroll = lines.len().saturating_sub(height);
+    let max_scroll = rows.saturating_sub(height);
     app.last_max_scroll
         .set(max_scroll.min(usize::from(u16::MAX)) as u16);
 
@@ -480,16 +481,14 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
     // A streaming reply can also lose rows as its markdown settles (a code
     // fence closing, say), and those come off again, or the view would
     // creep upwards.
-    let previous = app
-        .last_transcript_rows
-        .replace(Some((lines.len(), layout)));
+    let previous = app.last_transcript_rows.replace(Some((rows, layout)));
     if app.scroll == 0 {
         app.scroll_growth.set(0);
         app.unseen_output.set(false);
-    } else if let Some((rows, previous_layout)) = previous
+    } else if let Some((before, previous_layout)) = previous
         && previous_layout == layout
     {
-        let change = lines.len() as isize - rows as isize;
+        let change = rows as isize - before as isize;
         app.scroll_growth
             .set(app.scroll_growth.get().saturating_add(change));
         if change > 0 {
@@ -498,12 +497,9 @@ fn render_transcript(frame: &mut Frame, area: Rect, app: &App) {
     }
     let scroll = app.scroll_offset().min(max_scroll);
     let start = max_scroll.saturating_sub(scroll);
-    let end = (start + height).min(lines.len());
+    let end = (start + height).min(rows);
     // Only the rows on screen are copied out of the cache.
-    let mut visible = lines[start..end]
-        .iter()
-        .map(|line| (*line).clone())
-        .collect::<Vec<_>>();
+    let mut visible = cache.visible(start, end);
     drop(cache);
     // Short transcripts sit on the composer, like a chat, not under the
     // header.
@@ -1027,15 +1023,21 @@ pub struct TranscriptCache {
 
 impl TranscriptCache {
     /// Brings the cache up to date with `messages` under `layout` and
-    /// returns every row, by reference, in transcript order.
-    fn rows(&mut self, messages: &[Message], layout: TranscriptLayout) -> Vec<&Line<'static>> {
+    /// returns how many rows the transcript has. The first `unchanged`
+    /// messages are taken on the caller's word to be the ones already here,
+    /// and are not compared: on a long conversation that comparison alone
+    /// was most of a frame.
+    fn sync(&mut self, messages: &[Message], layout: TranscriptLayout, unchanged: usize) -> usize {
+        let mut unchanged = unchanged;
         if self.layout != Some(layout) {
             self.entries.clear();
             self.layout = Some(layout);
+            unchanged = 0;
         }
         let (width, tools_expanded, hide_thinking) = layout;
         self.entries.truncate(messages.len());
-        for (index, message) in messages.iter().enumerate() {
+        let unchanged = unchanged.min(self.entries.len());
+        for (index, message) in messages.iter().enumerate().skip(unchanged) {
             match self.entries.get_mut(index) {
                 Some((cached, _)) if cached == message => {}
                 Some(entry) => {
@@ -1050,6 +1052,32 @@ impl TranscriptCache {
                 )),
             }
         }
+        self.entries.iter().map(|(_, rows)| rows.len()).sum()
+    }
+
+    /// Rows `start..end` of the transcript, counted over every message.
+    fn visible(&self, start: usize, end: usize) -> Vec<Line<'static>> {
+        let mut result = Vec::with_capacity(end.saturating_sub(start));
+        let mut at = 0;
+        for (_, rows) in &self.entries {
+            if at >= end {
+                break;
+            }
+            let next = at + rows.len();
+            if next > start {
+                let from = start.saturating_sub(at);
+                let to = (end - at).min(rows.len());
+                result.extend(rows[from..to].iter().cloned());
+            }
+            at = next;
+        }
+        result
+    }
+
+    /// Every row, by reference, in transcript order.
+    #[cfg(test)]
+    fn rows(&mut self, messages: &[Message], layout: TranscriptLayout) -> Vec<&Line<'static>> {
+        self.sync(messages, layout, 0);
         self.entries
             .iter()
             .flat_map(|(_, rows)| rows.iter())
@@ -1992,6 +2020,87 @@ mod tests {
             owned(cache.rows(&messages, (50, false, true))),
             transcript_lines(&messages, 50, false, true)
         );
+    }
+
+    /// The rows drawn are cut out of the cache without every row being
+    /// gathered first, and messages the caller says are unchanged are not
+    /// looked at again: both must give what a full render gives.
+    #[test]
+    fn the_rows_on_screen_are_cut_from_the_cache_and_a_known_start_is_not_compared() {
+        let mut messages = (0..12)
+            .map(|index| {
+                message(
+                    MessageRole::Assistant,
+                    &format!("reply {index}\n\n- a point\n- another\n\n```\ncode {index}\n```"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let layout = (60, false, false);
+        let mut cache = TranscriptCache::default();
+        let total = cache.sync(&messages, layout, 0);
+        let full = transcript_lines(&messages, 60, false, false);
+        assert_eq!(total, full.len());
+        for (start, end) in [(0, total), (0, 1), (3, 17), (total - 5, total), (7, 7)] {
+            assert_eq!(
+                cache.visible(start, end),
+                full[start..end],
+                "{start}..{end}"
+            );
+        }
+
+        // The last message grows, as a reply does while it arrives; the
+        // eleven before it are said to be unchanged.
+        messages[11].text.push_str("\n\nand more");
+        let total = cache.sync(&messages, layout, 11);
+        let full = transcript_lines(&messages, 60, false, false);
+        assert_eq!(cache.visible(0, total), full);
+
+        // A claim of more unchanged messages than the cache has is not
+        // believed past what it has, and a new layout starts over whatever
+        // is claimed.
+        messages.push(message(MessageRole::User, "next"));
+        let total = cache.sync(&messages, layout, 99);
+        assert_eq!(
+            cache.visible(0, total),
+            transcript_lines(&messages, 60, false, false)
+        );
+        let total = cache.sync(&messages, (40, false, false), messages.len());
+        assert_eq!(
+            cache.visible(0, total),
+            transcript_lines(&messages, 40, false, false)
+        );
+    }
+
+    /// Replacing only the end of the transcript, as the interface does
+    /// while a reply arrives, draws what replacing all of it draws.
+    #[test]
+    fn replacing_the_end_of_the_transcript_draws_the_same_as_replacing_it_all() {
+        let first = vec![
+            message(MessageRole::User, "what is here?"),
+            message(MessageRole::Assistant, "Looking."),
+        ];
+        let arriving = |text: &str| message(MessageRole::Assistant, text);
+        let mut kept = quiet_app();
+        kept.replace_messages(first.clone());
+        render(&kept, 90, 20);
+        for text in ["Two", "Two files", "Two files:\n\n- a.rs\n- b.rs"] {
+            kept.replace_messages_from(2, [arriving(text)]);
+            let mut fresh = quiet_app();
+            let mut all = first.clone();
+            all.push(arriving(text));
+            fresh.replace_messages(all);
+            assert_eq!(rows(&render(&kept, 90, 20)), rows(&render(&fresh, 90, 20)));
+        }
+        // The message before the end changes too: the caller says so by
+        // keeping fewer.
+        kept.replace_messages_from(1, [arriving("Looked."), arriving("Done.")]);
+        let mut fresh = quiet_app();
+        fresh.replace_messages(vec![
+            first[0].clone(),
+            arriving("Looked."),
+            arriving("Done."),
+        ]);
+        assert_eq!(rows(&render(&kept, 90, 20)), rows(&render(&fresh, 90, 20)));
     }
 
     #[test]

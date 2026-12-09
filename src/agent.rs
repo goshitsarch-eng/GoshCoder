@@ -375,6 +375,32 @@ pub struct State {
     pub error_message: String,
 }
 
+/// The agent's state as one caller last saw it, kept so that the next look
+/// copies only what is new. See [`Agent::refresh`].
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    state: Option<State>,
+    /// Which message list `state` holds the start of: it changes whenever
+    /// the agent's list is replaced, cut or cleared rather than added to.
+    generation: u64,
+}
+
+impl Snapshot {
+    /// The state, once [`Agent::refresh`] has filled it in.
+    pub fn state(&self) -> Option<&State> {
+        self.state.as_ref()
+    }
+
+    /// Names the finished messages held: equal keys mean the same messages,
+    /// so anything worked out from them alone need not be worked out again.
+    pub fn messages_key(&self) -> (u64, usize) {
+        (
+            self.generation,
+            self.state.as_ref().map_or(0, |state| state.messages.len()),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EventKind {
     AgentStart,
@@ -581,6 +607,9 @@ struct InnerState {
     thinking_level: llm::ThinkingLevel,
     tools: Vec<Tool>,
     messages: Vec<llm::Message>,
+    /// Counts every change to `messages` other than adding to its end, so
+    /// a [`Snapshot`] knows whether what it holds is still the start of it.
+    generation: u64,
     compactions: Vec<CompactionInfo>,
     streaming_message: Option<StreamingMessage>,
     pending_tool_calls: BTreeSet<String>,
@@ -660,6 +689,7 @@ impl Agent {
                     thinking_level: initial.thinking_level,
                     tools: initial.tools,
                     messages: initial.messages,
+                    generation: 0,
                     compactions: initial.compactions,
                     streaming_message: None,
                     pending_tool_calls: BTreeSet::new(),
@@ -703,6 +733,67 @@ impl Agent {
                 .map(StreamingMessage::to_message),
             pending_tool_calls: state.pending_tool_calls.iter().cloned().collect(),
             error_message: state.error_message.clone(),
+        }
+    }
+
+    /// Brings `snapshot` up to date with the agent. [`Self::state`] copies
+    /// the whole conversation each time it is called, which a caller that
+    /// asks many times a second cannot afford on a long one; this copies
+    /// only the messages added since `snapshot` was last brought up to date,
+    /// and everything when the list was changed in any other way.
+    pub fn refresh(&self, snapshot: &mut Snapshot) {
+        let state = lock(&self.inner.state);
+        let streaming_message = state
+            .streaming_message
+            .as_ref()
+            .map(StreamingMessage::to_message);
+        let pending_tool_calls = state.pending_tool_calls.iter().cloned().collect();
+        match snapshot.state.as_mut() {
+            Some(known)
+                if snapshot.generation == state.generation
+                    && known.messages.len() <= state.messages.len() =>
+            {
+                let seen = known.messages.len();
+                known.messages.extend_from_slice(&state.messages[seen..]);
+                if known.system_prompt != state.system_prompt {
+                    known.system_prompt.clone_from(&state.system_prompt);
+                }
+                known.model.clone_from(&state.model);
+                known.thinking_level.clone_from(&state.thinking_level);
+                // Tools are compared by name: a set with the same names in
+                // the same order is the same set to anyone drawing it.
+                if known.tools.len() != state.tools.len()
+                    || known
+                        .tools
+                        .iter()
+                        .zip(&state.tools)
+                        .any(|(known, tool)| known.name != tool.name)
+                {
+                    known.tools.clone_from(&state.tools);
+                }
+                if known.compactions.len() != state.compactions.len() {
+                    known.compactions.clone_from(&state.compactions);
+                }
+                known.is_streaming = state.cancellation.is_some();
+                known.streaming_message = streaming_message;
+                known.pending_tool_calls = pending_tool_calls;
+                known.error_message.clone_from(&state.error_message);
+            }
+            _ => {
+                snapshot.state = Some(State {
+                    system_prompt: state.system_prompt.clone(),
+                    model: state.model.clone(),
+                    thinking_level: state.thinking_level.clone(),
+                    tools: state.tools.clone(),
+                    messages: state.messages.clone(),
+                    compactions: state.compactions.clone(),
+                    is_streaming: state.cancellation.is_some(),
+                    streaming_message,
+                    pending_tool_calls,
+                    error_message: state.error_message.clone(),
+                });
+                snapshot.generation = state.generation;
+            }
         }
     }
 
@@ -782,6 +873,7 @@ impl Agent {
     pub fn set_context(&self, messages: Vec<llm::Message>, compactions: Vec<CompactionInfo>) {
         let mut state = lock(&self.inner.state);
         state.messages = messages;
+        state.generation += 1;
         state.compactions = compactions;
     }
 
@@ -797,6 +889,7 @@ impl Agent {
             {
                 return false;
             }
+            state.generation += 1;
             state.messages.pop()
         };
         let mut event = Event::kind(EventKind::ContextOmitted);
@@ -967,6 +1060,7 @@ impl Agent {
                 return Err(AgentError::Busy);
             }
             state.messages.clear();
+            state.generation += 1;
             state.compactions.clear();
             state.steering.clear();
             state.follow_ups.clear();
@@ -1041,6 +1135,7 @@ impl Agent {
             compacted.push(marker.clone());
             compacted.extend(kept.iter().cloned());
             state.messages = compacted;
+            state.generation += 1;
             state.compactions = vec![info.clone()];
             state.streaming_message = None;
             state.pending_tool_calls.clear();
@@ -1919,6 +2014,73 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A snapshot brought up to date copies only the messages added since,
+    /// and says by its key when the list is no longer the one it held: a
+    /// caller that keeps work derived from the messages relies on both.
+    #[test]
+    fn a_snapshot_follows_the_agent_and_its_key_names_the_messages_it_holds() {
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: model(),
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(|_, _, _| Ok(assistant_text("hello")))),
+            ..AgentOptions::default()
+        });
+        let mut snapshot = Snapshot::default();
+        assert!(snapshot.state().is_none());
+        agent.refresh(&mut snapshot);
+        let empty = snapshot.messages_key();
+        assert!(snapshot.state().expect("state").messages.is_empty());
+
+        agent.prompt("hi").expect("prompt");
+        agent.refresh(&mut snapshot);
+        let one_turn = snapshot.messages_key();
+        assert_ne!(one_turn, empty);
+        let roles = |snapshot: &Snapshot| {
+            snapshot
+                .state()
+                .expect("state")
+                .messages
+                .iter()
+                .map(llm::Message::role)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(roles(&snapshot), ["user", "assistant"]);
+        // Nothing changed: the same key, and the same messages.
+        agent.refresh(&mut snapshot);
+        assert_eq!(snapshot.messages_key(), one_turn);
+
+        // Added to: the earlier messages are kept and the new ones follow.
+        agent.prompt("again").expect("prompt");
+        agent.refresh(&mut snapshot);
+        assert_eq!(roles(&snapshot), ["user", "assistant", "user", "assistant"]);
+        assert_eq!(
+            snapshot.state().expect("state").messages,
+            agent.state().messages
+        );
+        let two_turns = snapshot.messages_key();
+        assert_ne!(two_turns, one_turn);
+
+        // Replaced by a list of the same length: a different key, although
+        // the count is what it was, and the new list in full.
+        let replacement = vec![
+            llm::Message::User(llm::UserMessage::text("a", 0)),
+            llm::Message::User(llm::UserMessage::text("b", 0)),
+            llm::Message::User(llm::UserMessage::text("c", 0)),
+            llm::Message::User(llm::UserMessage::text("d", 0)),
+        ];
+        agent.set_context(replacement.clone(), Vec::new());
+        agent.refresh(&mut snapshot);
+        assert_ne!(snapshot.messages_key(), two_turns);
+        assert_eq!(snapshot.state().expect("state").messages, replacement);
+
+        // Cut short and then added to again.
+        agent.set_context(replacement[..1].to_vec(), Vec::new());
+        agent.refresh(&mut snapshot);
+        assert_eq!(snapshot.state().expect("state").messages, replacement[..1]);
     }
 
     #[test]

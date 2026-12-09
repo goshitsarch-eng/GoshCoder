@@ -1569,6 +1569,11 @@ struct InteractiveView {
     notices: Vec<AnchoredNotice>,
     /// Agent messages at the last refresh: the anchor for a new notice.
     message_count: usize,
+    /// Counts every change to `notices`, so the transcript built from them
+    /// is known to be current without comparing them.
+    notice_edits: u64,
+    /// What the transcript was last built from; see [`TranscriptMemo`].
+    transcript: TranscriptMemo,
     /// A provider retry being waited out: when it fires, and which attempt.
     retry: Option<RetryWait>,
     /// Steering and follow-up messages waiting, at the last refresh.
@@ -1666,6 +1671,8 @@ impl Default for InteractiveView {
         Self {
             notices: Vec::new(),
             message_count: 0,
+            notice_edits: 0,
+            transcript: TranscriptMemo::default(),
             retry: None,
             queued_count: 0,
             activity: "Ready".to_owned(),
@@ -5447,6 +5454,7 @@ fn echo_command(view: &mut InteractiveView, input: &str) {
 }
 
 fn push_notice(view: &mut InteractiveView, message: Message) {
+    view.notice_edits += 1;
     view.notices.push(AnchoredNotice {
         anchor: view.message_count,
         message,
@@ -5463,6 +5471,7 @@ fn push_notice(view: &mut InteractiveView, message: Message) {
 /// `/resume`, `/fork`), so they do not trail into the next one.
 fn reset_view_transcript(view: &mut InteractiveView, prepared: &runtime::PreparedSession) {
     view.notices.clear();
+    view.notice_edits += 1;
     view.retry = None;
     view.recent_tool.clear();
     view.message_count = prepared.runtime.agent().state().messages.len();
@@ -5470,8 +5479,14 @@ fn reset_view_transcript(view: &mut InteractiveView, prepared: &runtime::Prepare
 
 /// Interleaves agent messages and anchored notices in the order they
 /// happened. A notice anchored past the end (the transcript was compacted or
-/// rewound underneath it) stays at the end.
-fn splice_transcript(agent: Vec<(usize, Message)>, notices: &[AnchoredNotice]) -> Vec<Message> {
+/// rewound underneath it) stays at the end. Also says where a message that
+/// is still arriving, which would be message number `arriving`, goes among
+/// them: after everything said before it, before those left-over notices.
+fn splice_transcript(
+    agent: Vec<(usize, Message)>,
+    notices: &[AnchoredNotice],
+    arriving: usize,
+) -> (Vec<Message>, usize) {
     let mut result = Vec::with_capacity(agent.len() + notices.len());
     let mut pending = notices.iter().peekable();
     for (index, message) in agent {
@@ -5480,8 +5495,68 @@ fn splice_transcript(agent: Vec<(usize, Message)>, notices: &[AnchoredNotice]) -
         }
         result.push(message);
     }
+    while let Some(notice) = pending.next_if(|notice| notice.anchor <= arriving) {
+        result.push(notice.message.clone());
+    }
+    let arriving_at = result.len();
     result.extend(pending.map(|notice| notice.message.clone()));
-    result
+    (result, arriving_at)
+}
+
+/// What a frame's transcript was built from, kept so that the next frame
+/// builds only what changed. A long conversation is megabytes of text: to
+/// copy it out of the agent, turn it into what is drawn and count its tokens
+/// on every key press and sixty times a second while a reply streams cost
+/// several milliseconds a frame, growing with every message.
+#[derive(Default)]
+struct TranscriptMemo {
+    /// The agent's state, brought up to date in place.
+    snapshot: agent::Snapshot,
+    /// What `finished` was built from: the finished messages, the notices
+    /// and the pastes remembered for shortening.
+    key: Option<TranscriptKey>,
+    /// The transcript without a message still arriving.
+    finished: Vec<Message>,
+    /// Where in `finished` a message still arriving goes: after everything
+    /// said before it, before a notice left over from a conversation that
+    /// was since cut short.
+    arriving_at: usize,
+    /// The key the interface's own copy was last made from, and whether a
+    /// message still arriving was in it.
+    shown: Option<(TranscriptKey, bool)>,
+    /// The tokens and cost behind the context gauge, and what they were
+    /// worked out from.
+    context: Option<(ContextKey, (u64, f64))>,
+    /// The session's title, for the finished messages and notices it was
+    /// read at: reading it walks the session's tree.
+    title: Option<(((u64, usize), u64), Option<String>)>,
+    /// The sidebar's activity summary of the finished messages.
+    activity: Option<((u64, usize), (ActivitySummary, BTreeSet<String>))>,
+}
+
+/// The finished messages, the notice edits, and the pastes: count and bytes.
+type TranscriptKey = ((u64, usize), u64, (usize, usize));
+/// The finished messages and the prompt's and tools' sizes.
+type ContextKey = ((u64, usize), usize, usize);
+
+/// The agent's messages and the anchored notices as the transcript shows
+/// them, and where a message still arriving would go among them.
+fn finished_transcript(
+    state: &agent::State,
+    notices: &[AnchoredNotice],
+    pasted: &[String],
+) -> (Vec<Message>, usize) {
+    let (mut result, arriving_at) = splice_transcript(
+        agent_messages(&state.messages),
+        notices,
+        state.messages.len(),
+    );
+    for message in &mut result {
+        if message.role == MessageRole::User {
+            message.text = summarize_large_pastes(&message.text, pasted);
+        }
+    }
+    (result, arriving_at)
 }
 
 fn refresh_runtime_app(
@@ -5490,34 +5565,71 @@ fn refresh_runtime_app(
     catalog: &catalog::Catalog,
     view: &mut InteractiveView,
 ) {
-    let state = prepared.runtime.agent().state();
+    // Out of the view while the view is worked on, and back at the end.
+    let mut memo = std::mem::take(&mut view.transcript);
+    prepared.runtime.agent().refresh(&mut memo.snapshot);
+    let messages_key = memo.snapshot.messages_key();
+    let Some(state) = memo.snapshot.state() else {
+        view.transcript = memo;
+        return;
+    };
     view.message_count = state.messages.len();
-    app.dynamic_suggestions = palette_suggestions(app, prepared, catalog, &state, view);
+    app.dynamic_suggestions = palette_suggestions(app, prepared, catalog, state, view);
     // Cloning the resource set is not free; only the slash palette needs it.
     app.command_suggestions = if app.input.starts_with('/') {
         resource_command_suggestions(prepared)
     } else {
         Vec::new()
     };
-    let mut messages = agent_messages(&state.messages);
-    if let Some(message) = state.streaming_message.as_ref() {
-        let index = state.messages.len();
-        messages.extend(
-            agent_messages(std::slice::from_ref(message))
-                .into_iter()
-                .map(|(_, mut message)| {
-                    message.streaming = message.role == MessageRole::Assistant;
-                    (index, message)
-                }),
-        );
+    let key: TranscriptKey = (
+        messages_key,
+        view.notice_edits,
+        (
+            app.pasted_blocks.len(),
+            app.pasted_blocks.iter().map(String::len).sum(),
+        ),
+    );
+    if memo.key != Some(key) {
+        (memo.finished, memo.arriving_at) =
+            finished_transcript(state, &view.notices, &app.pasted_blocks);
+        memo.key = Some(key);
     }
-    let mut messages = splice_transcript(messages, &view.notices);
-    for message in &mut messages {
-        if message.role == MessageRole::User {
-            message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
+    let arriving = state.streaming_message.as_ref().map(|message| {
+        agent_messages(std::slice::from_ref(message))
+            .into_iter()
+            .map(|(_, mut message)| {
+                message.streaming = message.role == MessageRole::Assistant;
+                if message.role == MessageRole::User {
+                    message.text = summarize_large_pastes(&message.text, &app.pasted_blocks);
+                }
+                message
+            })
+            .collect::<Vec<_>>()
+    });
+    match (&arriving, memo.shown) {
+        // Nothing finished changed and nothing is arriving: what is shown
+        // is what would be shown.
+        (None, Some((shown, false))) if shown == key => {}
+        // The interface's copy already starts with the finished messages:
+        // only what is arriving is put in again.
+        (Some(arriving), Some((shown, _))) if shown == key => {
+            app.replace_messages_from(
+                memo.arriving_at,
+                arriving
+                    .iter()
+                    .chain(&memo.finished[memo.arriving_at..])
+                    .cloned(),
+            );
+        }
+        _ => {
+            let mut messages = memo.finished.clone();
+            if let Some(arriving) = &arriving {
+                messages.splice(memo.arriving_at..memo.arriving_at, arriving.iter().cloned());
+            }
+            app.replace_messages(messages);
         }
     }
-    app.replace_messages(messages);
+    memo.shown = Some((key, arriving.is_some()));
     // A browser or device login is waited on like a reply: spinner, Esc
     // to abort.
     app.streaming = state.is_streaming
@@ -5528,7 +5640,16 @@ fn refresh_runtime_app(
             .as_ref()
             .is_some_and(|flow| flow.started().is_some());
     app.set_recording_active(prepared.runtime.recording());
-    app.title = session_title(prepared).unwrap_or_else(|| "interactive session".to_owned());
+    // A name is given by a command, which leaves a notice; a first message
+    // changes the messages. Nothing else changes the title.
+    let title_key = (messages_key, view.notice_edits);
+    if !matches!(&memo.title, Some((known, _)) if *known == title_key) {
+        memo.title = Some((title_key, session_title(prepared)));
+    }
+    let title = memo.title.as_ref().and_then(|(_, title)| title.clone());
+    app.title = title
+        .clone()
+        .unwrap_or_else(|| "interactive session".to_owned());
     app.queued = prepared
         .runtime
         .agent()
@@ -5540,7 +5661,7 @@ fn refresh_runtime_app(
         })
         .collect();
     view.queued_count = app.queued.len();
-    app.status = interactive_status(view, &state, app.streaming || view.background.is_some());
+    app.status = interactive_status(view, state, app.streaming || view.background.is_some());
     if let Some(panel) = app.advisor_panel.as_mut()
         && panel.is_testing()
         && view.advisor_job.is_none()
@@ -5551,9 +5672,26 @@ fn refresh_runtime_app(
             "The test stopped without a result.",
         )));
     }
-    let context = context_usage(&state);
+    let context_key: ContextKey = (messages_key, state.system_prompt.len(), state.tools.len());
+    let weight = match memo.context {
+        Some((known, weight)) if known == context_key => weight,
+        _ => {
+            let weight = context_weight(state);
+            memo.context = Some((context_key, weight));
+            weight
+        }
+    };
+    let context = context_usage_of(state, weight);
     app.context_hint = format!("{}% context", context.percent);
-    app.sidebar = runtime_sidebar(prepared, &state, view, &context);
+    if !matches!(&memo.activity, Some((known, _)) if *known == messages_key) {
+        memo.activity = Some((messages_key, activity_of(&state.messages)));
+    }
+    let summary = activity_with_arriving(
+        &memo.activity.as_ref().expect("just filled in").1,
+        state.streaming_message.as_ref(),
+    );
+    app.sidebar = runtime_sidebar(prepared, state, view, &context, title.as_deref(), &summary);
+    view.transcript = memo;
 }
 
 /// The session's name, else its first message. The runtime's title falls
@@ -5925,8 +6063,12 @@ fn oauth_login_description(id: &str, name: &str) -> String {
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 /// How often a spinner advances with nothing else on screen changing.
 const SPINNER_FRAME: Duration = Duration::from_millis(100);
-/// The longest a streamed delta waits to be drawn: about 60 frames a second.
-const STREAM_FRAME: Duration = Duration::from_millis(16);
+/// The longest a streamed delta waits to be drawn: about 30 frames a second,
+/// and 20 on Windows, where every frame goes through the console host and
+/// then the terminal, and a faster stream of them makes the terminal lag
+/// for every tab it has open. Text arriving in a reply reads no differently
+/// at these rates than at 60.
+const STREAM_FRAME: Duration = Duration::from_millis(if cfg!(windows) { 50 } else { 33 });
 /// How long an idle loop waits for a key before looking at the agent again.
 const IDLE_POLL: Duration = Duration::from_millis(100);
 
@@ -6386,10 +6528,12 @@ struct ContextUsage {
     cost: f64,
 }
 
-fn context_usage(state: &agent::State) -> ContextUsage {
+/// The part of [`ContextUsage`] that reads every message: the estimated
+/// tokens of the next request and what the conversation has cost. Worth
+/// keeping between frames; see [`TranscriptMemo`].
+fn context_weight(state: &agent::State) -> (u64, f64) {
     // Before the first message nothing has been sent; the system prompt
-    // alone is not "context used" to anyone reading the bar. This runs every
-    // frame, so it counts the transcript in place instead of cloning it.
+    // alone is not "context used" to anyone reading the bar.
     let tokens = if state.messages.is_empty() {
         0
     } else {
@@ -6400,6 +6544,13 @@ fn context_usage(state: &agent::State) -> ContextUsage {
             .collect::<Vec<_>>();
         stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &tools).tokens
     };
+    (
+        tokens,
+        compaction::conversation_cost(&state.messages, &state.compactions),
+    )
+}
+
+fn context_usage_of(state: &agent::State, (tokens, cost): (u64, f64)) -> ContextUsage {
     let limit = context_limit(&state.model);
     let percent = if limit == 0 {
         0
@@ -6410,7 +6561,7 @@ fn context_usage(state: &agent::State) -> ContextUsage {
         tokens,
         limit,
         percent,
-        cost: compaction::conversation_cost(&state.messages, &state.compactions),
+        cost,
     }
 }
 
@@ -6429,7 +6580,7 @@ fn context_limit(model: &llm::Model) -> u64 {
 }
 
 /// What the session has done so far, for the sidebar's Activity section.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ActivitySummary {
     turns: usize,
     tools: usize,
@@ -6440,20 +6591,17 @@ struct ActivitySummary {
 
 #[cfg(test)]
 fn activity_summary(messages: &[llm::Message]) -> ActivitySummary {
-    activity_summary_with(messages, None)
+    activity_of(messages).0
 }
 
-/// [`activity_summary`] of a transcript plus the reply still streaming,
-/// read in place: the sidebar asks every frame.
-fn activity_summary_with(
-    messages: &[llm::Message],
-    streaming: Option<&llm::Message>,
-) -> ActivitySummary {
-    let messages = messages.iter().chain(streaming).collect::<Vec<_>>();
+/// The summary of a transcript, and every path its tool calls named: what
+/// [`activity_with_arriving`] needs to add a reply that is still arriving.
+/// This reads every message, so the sidebar keeps it between frames.
+fn activity_of(messages: &[llm::Message]) -> (ActivitySummary, BTreeSet<String>) {
     let mut summary = ActivitySummary::default();
-    let pairing = llm::ToolPairing::new(messages.iter().copied().map(Some));
+    let pairing = llm::ToolPairing::new(messages.iter().map(Some));
     let mut seen_paths = BTreeSet::new();
-    for (index, message) in messages.iter().copied().enumerate() {
+    for (index, message) in messages.iter().enumerate() {
         match message {
             llm::Message::User(user) => {
                 let text = user_message_text(user);
@@ -6469,43 +6617,78 @@ fn activity_summary_with(
                     let llm::ContentBlock::ToolCall(call) = content else {
                         continue;
                     };
-                    let local = agents::local_view(call);
-                    let call = local.as_ref().unwrap_or(call);
-                    summary.tools += 1;
-                    summary.last_tool = Some(tool_title(call));
                     let failed = pairing.result_for(index, block).is_some_and(|answer| {
-                        matches!(messages[answer], llm::Message::ToolResult(result) if result.is_error)
+                        matches!(&messages[answer], llm::Message::ToolResult(result) if result.is_error)
                     });
-                    if failed {
-                        summary.failed += 1;
-                    }
-                    let path = call
-                        .arguments
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if path.is_empty() {
-                        continue;
-                    }
-                    let known = !seen_paths.insert(path.clone());
-                    if failed || !matches!(call.name.as_str(), "edit" | "write") {
-                        continue;
-                    }
-                    // A write to a path the session never touched before is
-                    // most likely a new file; anything else is a change.
-                    let status = if call.name == "write" && !known {
-                        state::FileStatus::Added
-                    } else {
-                        state::FileStatus::Modified
-                    };
-                    match summary.files.iter_mut().find(|(file, _)| *file == path) {
-                        Some(_) => {}
-                        None => summary.files.push((path, status)),
-                    }
+                    note_tool_call(&mut summary, &mut seen_paths, call, failed);
                 }
             }
             llm::Message::ToolResult(_) => {}
+        }
+    }
+    (summary, seen_paths)
+}
+
+/// Counts one tool call in a summary.
+fn note_tool_call(
+    summary: &mut ActivitySummary,
+    seen_paths: &mut BTreeSet<String>,
+    call: &llm::ToolCall,
+    failed: bool,
+) {
+    let local = agents::local_view(call);
+    let call = local.as_ref().unwrap_or(call);
+    summary.tools += 1;
+    summary.last_tool = Some(tool_title(call));
+    if failed {
+        summary.failed += 1;
+    }
+    let path = call
+        .arguments
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if path.is_empty() {
+        return;
+    }
+    let known = !seen_paths.insert(path.clone());
+    if failed || !matches!(call.name.as_str(), "edit" | "write") {
+        return;
+    }
+    // A write to a path the session never touched before is most likely a
+    // new file; anything else is a change.
+    let status = if call.name == "write" && !known {
+        state::FileStatus::Added
+    } else {
+        state::FileStatus::Modified
+    };
+    if !summary.files.iter().any(|(file, _)| *file == path) {
+        summary.files.push((path, status));
+    }
+}
+
+/// A transcript's summary with a reply that is still arriving counted in:
+/// its tool calls have no results yet, so none of them has failed.
+fn activity_with_arriving(
+    (finished, seen_paths): &(ActivitySummary, BTreeSet<String>),
+    arriving: Option<&llm::Message>,
+) -> ActivitySummary {
+    let mut summary = finished.clone();
+    if let Some(llm::Message::Assistant(assistant)) = arriving {
+        let calls = assistant
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                llm::ContentBlock::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !calls.is_empty() {
+            let mut seen_paths = seen_paths.clone();
+            for call in calls {
+                note_tool_call(&mut summary, &mut seen_paths, call, false);
+            }
         }
     }
     summary
@@ -6631,8 +6814,10 @@ fn runtime_sidebar(
     state: &agent::State,
     view: &InteractiveView,
     context: &ContextUsage,
+    title: Option<&str>,
+    summary: &ActivitySummary,
 ) -> Vec<state::SidebarLine> {
-    let name = session_title(prepared).unwrap_or_else(|| "New Session".to_owned());
+    let name = title.unwrap_or("New Session").to_owned();
     let storage = if prepared.runtime.recording() {
         prepared.runtime.id().map_or_else(
             || "recording".to_owned(),
@@ -6692,7 +6877,6 @@ fn runtime_sidebar(
     ]);
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
-    let summary = activity_summary_with(&state.messages, state.streaming_message.as_ref());
     if busy || summary.tools > 0 {
         lines.extend([
             state::SidebarLine::blank(),
@@ -6731,8 +6915,8 @@ fn runtime_sidebar(
                 view.queued_count
             )));
         }
-        if let Some(tool) = summary.last_tool {
-            lines.push(state::SidebarLine::meta(first_line(&tool)));
+        if let Some(tool) = &summary.last_tool {
+            lines.push(state::SidebarLine::meta(first_line(tool)));
         }
         const SHOWN_FILES: usize = 6;
         for (path, status) in summary.files.iter().rev().take(SHOWN_FILES) {
@@ -7722,7 +7906,11 @@ mod tests {
             notice(2, "/help output"),
             notice(9, "anchored past a rewind"),
         ];
-        let order = splice_transcript(agent, &notices)
+        // A reply arriving now would be message 4: below everything said
+        // so far, above the notice left over from a longer conversation.
+        let (order, arriving_at) = splice_transcript(agent, &notices, 4);
+        assert_eq!(order[arriving_at].text, "anchored past a rewind");
+        let order = order
             .into_iter()
             .map(|message| message.text)
             .collect::<Vec<_>>();
@@ -7908,6 +8096,31 @@ mod tests {
             ]
         );
         assert_eq!(summary.last_tool.as_deref(), Some("edit src/broken.rs"));
+
+        // A reply still arriving is counted on top of what is kept for the
+        // finished messages: its calls have no results, so none has failed,
+        // and a path the session touched before is a change, not a new file.
+        let finished = activity_of(&messages);
+        let arriving = llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![
+                call("5", "write", "src/a.rs"),
+                call("6", "write", "src/other.rs"),
+            ],
+            ..llm::AssistantMessage::default()
+        }));
+        let summary = activity_with_arriving(&finished, Some(&arriving));
+        assert_eq!((summary.turns, summary.tools, summary.failed), (1, 6, 1));
+        assert_eq!(
+            summary.files,
+            [
+                ("src/a.rs".to_owned(), state::FileStatus::Modified),
+                ("src/new.rs".to_owned(), state::FileStatus::Added),
+                ("src/other.rs".to_owned(), state::FileStatus::Added),
+            ]
+        );
+        assert_eq!(summary.last_tool.as_deref(), Some("write src/other.rs"));
+        // What is kept is not changed by having been added to.
+        assert_eq!(activity_with_arriving(&finished, None).tools, 4);
     }
 
     #[test]
