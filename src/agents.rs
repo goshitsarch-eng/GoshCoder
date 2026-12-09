@@ -419,6 +419,21 @@ pub trait Session: Send {
     /// Sends one message and starts the turn. `effort` is a reasoning level
     /// in GoshCoder's vocabulary, empty for the agent's default.
     fn send(&mut self, text: &str, effort: &str) -> Result<Running, Failure>;
+    /// Whether the session takes pictures with a message.
+    fn takes_images(&self) -> bool {
+        false
+    }
+    /// [`Self::send`] with the pictures that came with the message, in the
+    /// form the agent's interface has for them. Called only for a session
+    /// that [`Self::takes_images`].
+    fn send_with(
+        &mut self,
+        text: &str,
+        _images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
+        self.send(text, effort)
+    }
     /// Changes what the session may do without asking, between turns,
     /// keeping the conversation. `Ok(false)` when the agent cannot do that
     /// to a session that exists: the caller opens another one.
@@ -1128,7 +1143,7 @@ impl Bridge {
         );
         let mut live = lock(&live);
 
-        let users = user_texts(context);
+        let users = said(context);
         // A turn left over from an earlier run. One the agent never ended
         // after being interrupted is closed with its session; one that is
         // over is dropped once the conversation has moved on or it has
@@ -1169,8 +1184,18 @@ impl Bridge {
                     && !turn.later.load(Ordering::Acquire)
                     && lock(&turn.state).finish.is_none()
                 {
-                    let added = users[live.users..].join("\n\n");
-                    match turn.control.steer(&added) {
+                    let added = &users[live.users..];
+                    // Pictures go with a message of their own: one that has
+                    // some waits for the turn's end and is sent whole.
+                    let steered = if pictures(added).is_empty() {
+                        turn.control.steer(&words(added))
+                    } else {
+                        Err(Failure::new(
+                            FailureKind::Later,
+                            "a message with pictures is sent when the turn is over",
+                        ))
+                    };
+                    match steered {
                         Ok(()) => {
                             live.users = users.len();
                             live.digest = digest(&users);
@@ -1379,7 +1404,7 @@ impl Bridge {
         model: &llm::Model,
         context: &llm::Context,
         options: &agent::RequestOptions,
-        users: &[String],
+        users: &[Said],
     ) -> Result<Arc<Turn>, Stop> {
         let failed = |failure: Failure| Stop::Failed(failure.message);
         if options.cancellation.is_cancelled() {
@@ -1491,11 +1516,12 @@ impl Bridge {
             live.users.min(users.len())
         };
         let added = &users[from..];
+        let images = pictures(added);
         let mut text = if added.is_empty() {
             // A run continued without a new message.
             "Continue.".to_owned()
         } else {
-            added.join("\n\n")
+            words(added)
         };
         // An agent that joins a conversation part-way is told what was said.
         if fresh && let Some(earlier) = earlier_conversation(context, added.len()) {
@@ -1514,7 +1540,32 @@ impl Bridge {
             options.thinking_level.as_str()
         };
         let session = live.session.as_mut().expect("session opened above");
-        let running = match session.send(&text, effort) {
+        // Pictures go in the form the agent's interface has for them. One
+        // that has none is told there were pictures, and so is the user.
+        let mut unsent = None;
+        let sent = if images.is_empty() {
+            session.send(&text, effort)
+        } else if session.takes_images() {
+            session.send_with(&text, &images, effort)
+        } else {
+            let count = images.len();
+            let (pictures, were) = if count == 1 {
+                ("picture".to_owned(), "was")
+            } else {
+                (format!("{count} pictures"), "were")
+            };
+            unsent = Some(format!(
+                "{} takes no pictures over this interface, so the {pictures} with this message {were} not passed on to it.",
+                driver.name()
+            ));
+            text.push_str(&format!(
+                "\n\n(The user attached {} to this message, which could not be passed on to you. Say so if you need to see {}.)",
+                if count == 1 { "a picture".to_owned() } else { pictures },
+                if count == 1 { "it" } else { "them" }
+            ));
+            session.send(&text, effort)
+        };
+        let running = match sent {
             Ok(running) => running,
             Err(failure) => {
                 // A session the agent turns out not to have any more is
@@ -1571,6 +1622,9 @@ impl Bridge {
         {
             lock(&self.told_of_billing).insert(driver.provider().to_owned());
             turn.apply(Event::Notice(words));
+        }
+        if let Some(unsent) = unsent {
+            turn.apply(Event::Notice(unsent));
         }
         // Said each time a session starts to run without asking.
         if widened && role == Role::Coding {
@@ -2430,23 +2484,63 @@ fn content_text(content: &[llm::ContentBlock]) -> String {
         .join("\n")
 }
 
-/// The text of every user message, in order.
-fn user_texts(context: &llm::Context) -> Vec<String> {
+/// What the user said in one message: the words, and the pictures with
+/// them.
+struct Said {
+    text: String,
+    images: Vec<llm::ImageContent>,
+}
+
+/// Every user message, in order.
+fn said(context: &llm::Context) -> Vec<Said> {
     context
         .messages
         .iter()
         .filter_map(|message| match message {
-            llm::Message::User(user) => Some(content_text(&user.content.blocks())),
+            llm::Message::User(user) => Some(Said {
+                text: content_text(&user.content.blocks()),
+                images: crate::attachments::images_of(&user.content),
+            }),
             _ => None,
         })
         .collect()
 }
 
-fn digest(texts: &[String]) -> String {
+/// The words of some messages, as one.
+fn words(said: &[Said]) -> String {
+    said.iter()
+        .map(|said| said.text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The pictures of some messages, in order.
+fn pictures(said: &[Said]) -> Vec<llm::ImageContent> {
+    said.iter()
+        .flat_map(|said| said.images.iter().cloned())
+        .collect()
+}
+
+/// A digest of what was said, by which a conversation is known to begin as
+/// it did. A message without pictures counts exactly as it always has, so
+/// sessions remembered before pictures were passed on still match. A
+/// picture counts by its kind, its length and its two ends: enough to tell
+/// one from another without reading megabytes for every request.
+fn digest(said: &[Said]) -> String {
     let mut hasher = Sha256::new();
-    for text in texts {
-        hasher.update((text.len() as u64).to_le_bytes());
-        hasher.update(text.as_bytes());
+    for said in said {
+        hasher.update((said.text.len() as u64).to_le_bytes());
+        hasher.update(said.text.as_bytes());
+        for image in &said.images {
+            let data = image.data.as_bytes();
+            let edge = data.len().min(64);
+            hasher.update(b"\0picture\0");
+            hasher.update(image.mime_type.as_bytes());
+            hasher.update((data.len() as u64).to_le_bytes());
+            hasher.update(&data[..edge]);
+            hasher.update(&data[data.len() - edge..]);
+        }
     }
     hasher
         .finalize()
@@ -2485,8 +2579,15 @@ fn earlier_conversation(context: &llm::Context, new_users: usize) -> Option<Stri
                 }
                 seen_users += 1;
                 let text = content_text(&user.content.blocks());
-                if !text.trim().is_empty() {
-                    lines.push(format!("User: {}", text.trim()));
+                // A picture from before is said to have been there: only
+                // the pictures of the message to act on are sent.
+                let shown = match crate::attachments::images_of(&user.content).len() {
+                    0 => String::new(),
+                    1 => " (with a picture)".to_owned(),
+                    count => format!(" (with {count} pictures)"),
+                };
+                if !text.trim().is_empty() || !shown.is_empty() {
+                    lines.push(format!("User{shown}: {}", text.trim()));
                 }
             }
             llm::Message::Assistant(assistant) => {
@@ -2569,6 +2670,8 @@ pub mod test_support {
         pub switched: Mutex<Vec<Permissions>>,
         /// The reasoning level each message was sent with.
         pub efforts: Mutex<Vec<String>>,
+        /// The pictures each message was sent with, by their base64.
+        pub pictures: Mutex<Vec<Vec<String>>>,
         /// What the agent was told to keep, each time it was asked to
         /// compact its context.
         pub compacted: Mutex<Vec<String>>,
@@ -2622,6 +2725,8 @@ pub mod test_support {
         pub switches: bool,
         /// Compact a session's context when asked.
         pub compacts: bool,
+        /// Take pictures with a message.
+        pub sees: bool,
     }
 
     impl ScriptedDriver {
@@ -2634,6 +2739,7 @@ pub mod test_support {
                 loses: false,
                 switches: false,
                 compacts: false,
+                sees: false,
             }
         }
     }
@@ -2646,6 +2752,9 @@ pub mod test_support {
         lost: bool,
         switches: bool,
         compacts: bool,
+        sees: bool,
+        /// The pictures to go with the message being sent.
+        attached: Vec<String>,
     }
 
     struct ScriptedControl(Arc<Board>, bool);
@@ -2683,6 +2792,7 @@ pub mod test_support {
             }
             lock(&self.board.sent).push(text.to_owned());
             lock(&self.board.efforts).push(effort.to_owned());
+            lock(&self.board.pictures).push(std::mem::take(&mut self.attached));
             let (sender, events) = std::sync::mpsc::channel();
             let play = Arc::clone(&self.play);
             let board = Arc::clone(&self.board);
@@ -2692,6 +2802,20 @@ pub mod test_support {
                 events,
                 control: Arc::new(ScriptedControl(Arc::clone(&self.board), self.waits)),
             })
+        }
+
+        fn takes_images(&self) -> bool {
+            self.sees
+        }
+
+        fn send_with(
+            &mut self,
+            text: &str,
+            images: &[llm::ImageContent],
+            effort: &str,
+        ) -> Result<Running, Failure> {
+            self.attached = images.iter().map(|image| image.data.clone()).collect();
+            self.send(text, effort)
         }
 
         fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
@@ -2752,6 +2876,8 @@ pub mod test_support {
                 lost: self.loses && spec.resume.is_some(),
                 switches: self.switches,
                 compacts: self.compacts,
+                sees: self.sees,
+                attached: Vec::new(),
             }))
         }
     }
@@ -3331,6 +3457,141 @@ mod tests {
             .expect("answered");
         assert!(told.contains("cannot be asked to"), "{told}");
         assert!(lock(&silent_board.compacted).is_empty());
+    }
+
+    /// Pictures the user attached go to the agent with the message they
+    /// came with, in whatever form its interface has. An agent with no form
+    /// for them is told there were some, and so is the user.
+    #[test]
+    fn pictures_go_with_their_message_to_an_agent_that_takes_them() {
+        let picture = |data: &str| llm::ImageContent {
+            data: data.to_owned(),
+            mime_type: "image/png".to_owned(),
+        };
+        let shown = |text: &str, data: &[&str]| {
+            crate::attachments::user_message(
+                text,
+                data.iter().map(|data| picture(data)).collect(),
+                0,
+            )
+        };
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let mut driver = ScriptedDriver::new(Arc::clone(&play));
+        driver.sees = true;
+        let (bridge, board) = bridge(driver);
+        let options = options("s1");
+
+        let first = coding(vec![shown("what is this?", &["AAAA", "BBBB"])]);
+        assert_eq!(run(&bridge, &first, &options).0, Ok(Step::Done));
+        assert_eq!(*lock(&board.sent), ["what is this?"]);
+        assert_eq!(*lock(&board.pictures), [vec!["AAAA", "BBBB"]]);
+
+        // The next message has none, and the first one's are not sent again.
+        let second = coding(vec![
+            shown("what is this?", &["AAAA", "BBBB"]),
+            reply("re: what is this?"),
+            user("and in words?"),
+        ]);
+        assert_eq!(run(&bridge, &second, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.pictures)[1], Vec::<String>::new());
+        assert_eq!(lock(&board.opened).len(), 1);
+
+        // A picture with nothing said is still a message.
+        let third = coding(vec![
+            shown("what is this?", &["AAAA", "BBBB"]),
+            reply("re: what is this?"),
+            user("and in words?"),
+            reply("re: and in words?"),
+            shown("", &["CCCC"]),
+        ]);
+        assert_eq!(run(&bridge, &third, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.sent)[2], "");
+        assert_eq!(lock(&board.pictures)[2], ["CCCC"]);
+
+        // The same words with another picture are another conversation: the
+        // agent starts over, told what was said and that a picture was
+        // there, and sent the pictures of the message to act on.
+        let other = coding(vec![
+            shown("what is this?", &["ZZZZ"]),
+            reply("a cat"),
+            shown("and this?", &["YYYY"]),
+        ]);
+        assert_eq!(run(&bridge, &other, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 2);
+        let joined = lock(&board.sent)[3].clone();
+        assert!(
+            joined.contains("User (with a picture): what is this?"),
+            "{joined}"
+        );
+        assert!(joined.ends_with("and this?"), "{joined}");
+        assert_eq!(lock(&board.pictures)[3], ["YYYY"]);
+
+        // An agent with no form for pictures: said to it, and to the user.
+        let blind = ScriptedDriver::new(play);
+        let blind_board = Arc::clone(&blind.board);
+        let blind = Bridge::new(vec![Arc::new(blind)]);
+        let (step, wrote) = run(&blind, &first, &options);
+        assert_eq!(step, Ok(Step::Done));
+        let sent = lock(&blind_board.sent)[0].clone();
+        assert!(sent.starts_with("what is this?"), "{sent}");
+        assert!(
+            sent.contains("attached 2 pictures to this message, which could not be passed on"),
+            "{sent}"
+        );
+        assert!(lock(&blind_board.pictures)[0].is_empty());
+        let said = wrote.text();
+        assert!(
+            said.contains("takes no pictures over this interface, so the 2 pictures with this message were not passed on"),
+            "{said}"
+        );
+    }
+
+    /// A message with pictures that arrives while the agent is working is
+    /// not squeezed into the running turn as words: it waits, and is sent
+    /// whole when the turn is over.
+    #[test]
+    fn a_message_with_pictures_added_mid_turn_is_sent_whole_afterwards() {
+        let mut driver = ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text == "start" {
+                let _ = events.send(Event::ToolStarted(shell("t1", "make")));
+                // Still at work when the next message comes.
+                thread::sleep(Duration::from_millis(300));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "t1".to_owned(),
+                    output: "ok".to_owned(),
+                    ..ToolEnd::default()
+                }));
+            }
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        }));
+        // This agent takes words mid-turn, and pictures with a message.
+        driver.sees = true;
+        let (bridge, board) = bridge(driver);
+        let options = options("s1");
+        let first = coding(vec![user("start")]);
+        assert_eq!(run(&bridge, &first, &options).0, Ok(Step::Tools));
+
+        let image = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/png".to_owned(),
+        };
+        let second = coding(vec![
+            user("start"),
+            crate::attachments::user_message("like this", vec![image], 0),
+        ]);
+        let (step, wrote) = run(&bridge, &second, &options);
+        assert_eq!(step, Ok(Step::Done));
+        // Nothing was steered; the message went as a turn of its own, with
+        // its picture.
+        assert!(lock(&board.steered).is_empty());
+        assert_eq!(*lock(&board.sent), ["start", "like this"]);
+        assert_eq!(lock(&board.pictures)[1], ["AAAA"]);
+        assert!(wrote.text().ends_with("re: like this"), "{}", wrote.text());
+        assert_eq!(lock(&board.opened).len(), 1);
     }
 
     #[test]

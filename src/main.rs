@@ -14,6 +14,7 @@ pub mod aperture;
 pub mod aperture_cli;
 pub mod aperture_mcp;
 pub mod aperture_tools;
+pub mod attachments;
 pub mod bedrock;
 pub mod btw;
 pub mod btw_runtime;
@@ -666,9 +667,11 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     });
 
     prepared.sync_extensions()?;
-    turns::run_prompt(
+    // Pictures named with `@` in the prompt go with it, as in the chat.
+    let images = pictures_for(&prompt, &prepared)?;
+    turns::run_message(
         &agent,
-        prompt,
+        attachments::user_message(prompt, images, now_millis()),
         &turns::RetryPolicy::default(),
         Some(&prepared.runtime.notice_sender()),
     )?;
@@ -1464,9 +1467,16 @@ fn line_interactive_loop(
                 eprintln!("error: {error}");
                 continue;
             }
-            if let Err(error) = turns::run_prompt(
+            let images = match pictures_for(&input, prepared) {
+                Ok(images) => images,
+                Err(problem) => {
+                    eprintln!("error: {problem}");
+                    continue;
+                }
+            };
+            if let Err(error) = turns::run_message(
                 prepared.runtime.agent(),
-                input,
+                attachments::user_message(input, images, now_millis()),
                 &turns::RetryPolicy::default(),
                 Some(&prepared.runtime.notice_sender()),
             ) {
@@ -1779,7 +1789,11 @@ fn event_loop(
                 }
                 Event::Paste(text) => {
                     dirty = true;
-                    app.paste(&text);
+                    // Pictures dragged onto the terminal arrive as their
+                    // paths: they become mentions, which attach them.
+                    let dropped =
+                        attachments::dropped(&text, prepared.cwd(), home_directory().as_deref());
+                    app.paste(dropped.as_deref().unwrap_or(&text));
                     Action::None
                 }
                 // Mouse capture reports every pointer movement, and only the
@@ -2764,24 +2778,73 @@ fn submit_interactive_input<'a>(
         );
         return CommandDispatch::Handled;
     }
+    // Pictures the user named with `@` go with the message. Only what they
+    // typed is read for them: a template's text names none.
+    let images = if expanded {
+        Vec::new()
+    } else {
+        match pictures_for(&input, prepared) {
+            Ok(images) => images,
+            Err(problem) => {
+                app.set_input(&typed);
+                append_view_message(view, MessageRole::Error, problem);
+                return CommandDispatch::Handled;
+            }
+        }
+    };
     if follow_up {
-        agent.follow_up(llm::Message::User(llm::UserMessage::text(
-            input,
-            now_millis(),
-        )));
+        agent.follow_up(attachments::user_message(input, images, now_millis()));
         view.activity = "Follow-up queued".to_owned();
         return CommandDispatch::Handled;
     }
     if app.streaming || view.turn_pending || agent.state().is_streaming {
-        agent.steer(llm::Message::User(llm::UserMessage::text(
-            input,
-            now_millis(),
-        )));
+        agent.steer(attachments::user_message(input, images, now_millis()));
         view.activity = "Steering response".to_owned();
         return CommandDispatch::Handled;
     }
 
-    start_interactive_prompt(view, prepared, turn_sender, input)
+    start_interactive_prompt(view, prepared, turn_sender, input, images)
+}
+
+/// The user's home directory, for `~` in a path they wrote.
+fn home_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// The pictures a prompt names with `@`, ready to go with it. `Err` says
+/// why the message was not sent: a picture that cannot go, or a model that
+/// takes none, so that nothing is quietly left out.
+fn pictures_for(
+    prompt: &str,
+    prepared: &runtime::PreparedSession,
+) -> Result<Vec<llm::ImageContent>, String> {
+    let found = attachments::mentioned(prompt, prepared.cwd(), home_directory().as_deref());
+    if !found.problems.is_empty() {
+        return Err(found.problems.join(" "));
+    }
+    if found.images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = prepared.runtime.agent().state().model;
+    // A coding agent says for itself whether it takes pictures, when the
+    // message reaches it; any other model is known by its catalog entry.
+    if !agents::is_agent_api(&model.api) && !model.supports_images() {
+        return Err(format!(
+            "{}/{} does not take pictures, so {} would not reach it. Choose a model that does (/model), or take the @ off the path.",
+            model.provider,
+            model.id,
+            found
+                .images
+                .iter()
+                .map(attachments::Attached::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok(found.images.into_iter().map(|found| found.image).collect())
 }
 
 /// Whether a prompt may start: no login is waiting for an answer and a
@@ -2816,17 +2879,18 @@ fn start_interactive_prompt<'a>(
     prepared: &runtime::PreparedSession,
     turn_sender: Sender<Result<(), String>>,
     input: String,
+    images: Vec<llm::ImageContent>,
 ) -> CommandDispatch<'a> {
     if let Err(error) = prepared.sync_extensions() {
         append_view_message(view, MessageRole::Error, error.to_string());
         return CommandDispatch::Handled;
     }
-    begin_interactive_turn(
+    begin_interactive_message(
         view,
         prepared.runtime.agent().clone(),
         prepared.runtime.notice_sender(),
         turn_sender,
-        input,
+        attachments::user_message(input, images, now_millis()),
         "Starting response",
     );
     CommandDispatch::NotCommand
@@ -2848,7 +2912,7 @@ fn hotkeys_text(fullscreen: bool) -> String {
         "Ctrl-J      insert a newline (Shift-Enter needs a terminal with the kitty keyboard protocol)"
     };
     format!(
-        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nPgUp/PgDn   scroll the transcript; Ctrl-Home/Ctrl-End jump to top/bottom\nEsc         close the palette, clear input (Up brings it back), or abort a response\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty (also asks twice when not saved)"
+        "Enter       send or accept selection; steer while a response is active\nAlt-Enter   queue a follow-up\n{newline}\nUp/Down     navigate palette, editor lines, or history\nAlt-←/→     move by word; Home/End or Ctrl-A/Ctrl-E move within a line\nCtrl-U/K/W  delete to the line's start, to its end, or the previous word\nTab         complete the selected command; Shift-Tab cycle thinking\nCtrl-L      open model selector; Ctrl-P cycle models; Ctrl-O expand tools\nCtrl-T      toggle displayed thinking\nPgUp/PgDn   scroll the transcript; Ctrl-Home/Ctrl-End jump to top/bottom\nEsc         close the palette, clear input (Up brings it back), or abort a response\nCtrl-C      abort, or quit (asks twice when the session is not saved)\nCtrl-D      quit when the editor is empty (also asks twice when not saved)\n@path       send the picture at that path with your message; a picture dragged onto the terminal is written this way for you"
     )
 }
 
@@ -2886,15 +2950,34 @@ fn begin_interactive_turn(
     prompt: String,
     activity: &str,
 ) {
+    begin_interactive_message(
+        view,
+        agent,
+        prepared_notices,
+        turn_sender,
+        llm::Message::User(llm::UserMessage::text(prompt, now_millis())),
+        activity,
+    );
+}
+
+/// [`begin_interactive_turn`] for a message that may carry pictures.
+fn begin_interactive_message(
+    view: &mut InteractiveView,
+    agent: agent::Agent,
+    prepared_notices: session::SessionNoticeSender,
+    turn_sender: Sender<Result<(), String>>,
+    message: llm::Message,
+    activity: &str,
+) {
     view.turn_pending = true;
     view.activity = activity.to_owned();
     view.activity_since = Some(Instant::now());
     let notices = prepared_notices;
     thread::spawn(move || {
         let completion = TurnCompletion::new(turn_sender);
-        let result = turns::run_prompt(
+        let result = turns::run_message(
             &agent,
-            prompt,
+            message,
             &turns::RetryPolicy::default(),
             Some(&notices),
         )
@@ -3989,7 +4072,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full]\n                        Whether a coding agent GoshCoder runs asks before a step\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4186,7 +4269,7 @@ fn dispatch_runtime_slash_command<'a>(
             if !ready_for_prompt(app, view, prepared) {
                 return CommandDispatch::Handled;
             }
-            start_interactive_prompt(view, prepared, turn_sender, rest.to_owned())
+            start_interactive_prompt(view, prepared, turn_sender, rest.to_owned(), Vec::new())
         }
         "/steer" => {
             prepared
@@ -6007,7 +6090,7 @@ fn agent_messages(messages: &[llm::Message]) -> Vec<(usize, Message)> {
                 }
                 push(Message {
                     role: MessageRole::User,
-                    text,
+                    text: with_pictures_noted(text, &user.content),
                     ..Message::default()
                 });
             }
@@ -6103,6 +6186,29 @@ fn restore_queued_messages_to_editor(app: &mut App, agent: &agent::Agent) -> usi
     }
     app.set_input(&parts.join("\n\n"));
     count
+}
+
+/// A user message as the transcript shows it: its words, then a line for
+/// each picture that went with it, which cannot be drawn here.
+fn with_pictures_noted(text: String, content: &llm::UserContent) -> String {
+    let pictures = attachments::images_of(content)
+        .iter()
+        .map(|image| {
+            format!(
+                "[picture · {} · {}]",
+                attachments::kind_name(&image.mime_type),
+                attachments::size_words(attachments::decoded_len(image))
+            )
+        })
+        .collect::<Vec<_>>();
+    if pictures.is_empty() {
+        return text;
+    }
+    if text.is_empty() {
+        pictures.join("\n")
+    } else {
+        format!("{text}\n{}", pictures.join("\n"))
+    }
 }
 
 fn user_message_text(message: &llm::UserMessage) -> String {

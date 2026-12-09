@@ -607,6 +607,31 @@ fn remainder(streamed: &str, done: &mut usize, whole: &str) -> String {
         .to_owned()
 }
 
+/// What a user message carries on Claude Code's input: its words alone, or
+/// with pictures the content blocks of the Messages API, pictures first.
+fn user_content(message: &str, images: &[llm::ImageContent]) -> Value {
+    if images.is_empty() {
+        return json!(message);
+    }
+    let mut blocks = images
+        .iter()
+        .map(|image| {
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.mime_type,
+                    "data": image.data,
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    if !message.is_empty() {
+        blocks.push(json!({"type": "text", "text": message}));
+    }
+    Value::Array(blocks)
+}
+
 /// The context size of the model that did the turn's work, from the
 /// result's `modelUsage`: the model that wrote the most, where a smaller
 /// one helped on the side.
@@ -1213,7 +1238,12 @@ impl ClaudeSession {
 
 impl ClaudeSession {
     /// Sends one line to the run and starts reading the turn it begins.
-    fn start(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+    fn start(
+        &mut self,
+        message: &str,
+        images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
         let process = self.process(effort)?;
 
         let (events, receiver) = mpsc::channel();
@@ -1223,7 +1253,7 @@ impl ClaudeSession {
         };
         let line = json!({
             "type": "user",
-            "message": {"role": "user", "content": message},
+            "message": {"role": "user", "content": user_content(message, images)},
             "parent_tool_use_id": null,
         });
         if let Err(failure) = process.write(&line) {
@@ -1255,7 +1285,20 @@ impl Session for ClaudeSession {
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
-        self.start(message, effort_name(effort))
+        self.start(message, &[], effort_name(effort))
+    }
+
+    fn takes_images(&self) -> bool {
+        true
+    }
+
+    fn send_with(
+        &mut self,
+        message: &str,
+        images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
+        self.start(message, images, effort_name(effort))
     }
 
     /// The mode is set when a run starts, so the run is ended; the next
@@ -1288,7 +1331,7 @@ impl Session for ClaudeSession {
         } else {
             format!("/compact {instructions}")
         };
-        self.start(&command, &effort).map(Some)
+        self.start(&command, &[], &effort).map(Some)
     }
 
     fn close(&mut self) {
@@ -1996,6 +2039,24 @@ mod tests {
             lock(&fake.heard).last().expect("a line")["message"]["content"],
             "/compact keep the test names"
         );
+    }
+
+    /// Claude Code's input takes the Messages API's content blocks: a
+    /// picture is an `image` block with its base64, before the words.
+    #[test]
+    fn pictures_go_as_image_blocks_before_the_words() {
+        let picture = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+        };
+        let block = json!({"type": "image",
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}});
+        assert_eq!(user_content("hello", &[]), json!("hello"));
+        assert_eq!(
+            user_content("what is this?", std::slice::from_ref(&picture)),
+            json!([block, {"type": "text", "text": "what is this?"}])
+        );
+        assert_eq!(user_content("", &[picture]), json!([block]));
     }
 
     #[test]

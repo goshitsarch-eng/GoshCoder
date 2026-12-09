@@ -176,6 +176,11 @@ pub struct PreparedSession {
 }
 
 impl PreparedSession {
+    /// The absolute directory the session works in.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
     /// Runs `change`, which opens another session or branch (`/resume`,
     /// `/fork`, `/import`, `/clone`), with the side threads detached, then
     /// gives them the threads that session saved. pi-btw ties side threads to

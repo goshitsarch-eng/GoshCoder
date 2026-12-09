@@ -67,6 +67,22 @@ pub fn run_prompt(
     run_prompt_with_sleep(agent, prompt, policy, notices, |delay| agent.pause(delay))
 }
 
+/// [`run_prompt`] for a message that is more than its words: one with
+/// pictures.
+pub fn run_message(
+    agent: &agent::Agent,
+    message: llm::Message,
+    policy: &RetryPolicy,
+    notices: Option<&SessionNoticeSender>,
+) -> Result<TurnReport, String> {
+    install_turn_compaction(agent, notices);
+    auto_compact(agent, notices);
+    agent
+        .prompt_messages(vec![message])
+        .map_err(|error| error.to_string())?;
+    finish_run(agent, policy, notices, |delay| agent.pause(delay))
+}
+
 fn run_prompt_with_sleep(
     agent: &agent::Agent,
     prompt: impl Into<String>,

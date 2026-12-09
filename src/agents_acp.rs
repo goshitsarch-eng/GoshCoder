@@ -872,15 +872,26 @@ fn prompt(
     connection: &Connection,
     shared: &Arc<Shared>,
     words: &str,
+    images: &[llm::ImageContent],
     added: bool,
 ) -> Result<(), Failure> {
     lock(&shared.fold).open += 1;
     let answered = Arc::clone(shared);
+    // The words, then each picture as the protocol's `image` block.
+    let mut blocks = Vec::with_capacity(images.len() + 1);
+    if !words.is_empty() || images.is_empty() {
+        blocks.push(json!({"type": "text", "text": words}));
+    }
+    blocks.extend(
+        images
+            .iter()
+            .map(|image| json!({"type": "image", "mimeType": image.mime_type, "data": image.data})),
+    );
     let sent = connection.send(
         "session/prompt",
         json!({
             "sessionId": shared.session,
-            "prompt": [{"type": "text", "text": words}],
+            "prompt": blocks,
         }),
         move |answer| answered.prompt_answered(&answer, added),
     );
@@ -900,6 +911,8 @@ struct Capabilities {
     resume: bool,
     close: bool,
     system_prompt: bool,
+    /// Whether a prompt may carry pictures (`promptCapabilities.image`).
+    images: bool,
 }
 
 /// Every session of one agent process.
@@ -1115,6 +1128,11 @@ impl Runs {
                 resume: has("resume"),
                 close: has("close"),
                 system_prompt: has("systemPrompt"),
+                images: offered
+                    .and_then(|offered| offered.get("promptCapabilities"))
+                    .and_then(|prompts| prompts.get("image"))
+                    .and_then(Value::as_bool)
+                    == Some(true),
             },
         });
         *slot = Some(Arc::clone(&agent));
@@ -1414,6 +1432,20 @@ impl Session for AcpSession {
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        self.send_with(message, &[], effort)
+    }
+
+    /// Only an agent that says its prompts take pictures is sent any.
+    fn takes_images(&self) -> bool {
+        self.agent.capabilities.images
+    }
+
+    fn send_with(
+        &mut self,
+        message: &str,
+        images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
         let mut words = message.to_owned();
         let instructions = std::mem::take(&mut self.instructions);
         if !instructions.is_empty() {
@@ -1425,7 +1457,7 @@ impl Session for AcpSession {
             events: Some(events),
             ..Fold::default()
         };
-        if let Err(failure) = prompt(&self.agent.connection, &self.shared, &words, false) {
+        if let Err(failure) = prompt(&self.agent.connection, &self.shared, &words, images, false) {
             lock(&self.shared.fold).events = None;
             return Err(failure);
         }
@@ -1556,7 +1588,7 @@ impl Control for AcpControl {
                 self.shared.profile.name
             )));
         }
-        prompt(&self.connection, &self.shared, message, true)
+        prompt(&self.connection, &self.shared, message, &[], true)
     }
 }
 
@@ -2144,6 +2176,48 @@ mod tests {
     #[test]
     fn antigravity_is_started_with_its_own_flag_for_full_permissions() {
         assert_eq!(ANTIGRAVITY.approving, ["--dangerously-skip-permissions"]);
+    }
+
+    /// A prompt's content is blocks: the words, then each picture as the
+    /// protocol's `image` block. Only an agent that says its prompts take
+    /// pictures is sent any.
+    #[test]
+    fn pictures_go_as_image_blocks_to_an_agent_that_says_it_takes_them() {
+        let picture = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/png".to_owned(),
+        };
+        let sees = agent(
+            true,
+            playing(
+                json!({"promptCapabilities": {"image": true}}),
+                |frame, send| {
+                    ended(send, frame, "end_turn");
+                },
+            ),
+        );
+        let mut session = driver(&sees).open(&spec(Role::Coding)).expect("a session");
+        assert!(session.takes_images());
+        collect(
+            &session
+                .send_with("what is this?", &[picture], "")
+                .expect("a turn")
+                .events,
+        );
+        assert_eq!(
+            sees.frames("session/prompt")[0]["params"]["prompt"],
+            json!([
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "mimeType": "image/png", "data": "AAAA"}
+            ])
+        );
+
+        let blind = agent(
+            true,
+            playing(json!({}), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let session = driver(&blind).open(&spec(Role::Coding)).expect("a session");
+        assert!(!session.takes_images());
     }
 
     #[test]

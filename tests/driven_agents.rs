@@ -723,6 +723,119 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
     }
 }
 
+/// A picture named with `@` in the prompt reaches the agent with the
+/// message, in the form that agent's interface has for one.
+#[test]
+fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    // A picture by its first bytes, whatever follows them.
+    const PICTURE: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}a picture";
+    const BASE64: &str = "R0lGODlhAQABAGEgcGljdHVyZQ==";
+    for (provider, variable) in [
+        ("muse-code", "FAKE_MUSE_LOG"),
+        ("antigravity", "FAKE_AGY_LOG"),
+        ("codex-cli", "FAKE_CODEX_LOG"),
+        ("claude-code", "FAKE_CLAUDE_LOG"),
+    ] {
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &[
+                "-m",
+                &model,
+                "-tools",
+                "make a hello file like @shot.gif shows",
+            ],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@workspace:shot.gif", PICTURE),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            !run.output.contains("takes no pictures"),
+            "{provider}: {}",
+            run.output
+        );
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let sent = |method: &str| {
+            lines
+                .iter()
+                .filter(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                .map(|line| line["msg"]["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        let words = "make a hello file like @shot.gif shows";
+        match provider {
+            "muse-code" => assert_eq!(
+                sent("turn/start")[0]["input"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "mediaType": "image/gif", "base64Data": BASE64}
+                ]),
+                "{lines:?}"
+            ),
+            "antigravity" => assert_eq!(
+                sent("session/prompt")[0]["prompt"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "mimeType": "image/gif", "data": BASE64}
+                ]),
+                "{lines:?}"
+            ),
+            "codex-cli" => assert_eq!(
+                sent("turn/start")[0]["input"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "url": format!("data:image/gif;base64,{BASE64}")}
+                ]),
+                "{lines:?}"
+            ),
+            _ => {
+                let said = lines
+                    .iter()
+                    .find(|line| line["kind"] == "line")
+                    .map(|line| line["value"]["message"]["content"].clone())
+                    .expect("the message");
+                assert_eq!(
+                    said,
+                    serde_json::json!([
+                        {"type": "image",
+                         "source": {"type": "base64", "media_type": "image/gif", "data": BASE64}},
+                        {"type": "text", "text": words}
+                    ])
+                );
+            }
+        }
+    }
+    // A picture that is not there, or a file that is not a picture, is the
+    // words it was written as.
+    let run = goshcoder(
+        &[
+            "-m",
+            "claude-code/default",
+            "-tools",
+            "make a hello file like @missing.gif and @notes.txt",
+        ],
+        &[],
+    );
+    assert_eq!(
+        run.file("hello.txt").as_deref(),
+        Some("hello\n"),
+        "{}",
+        run.output
+    );
+}
+
 #[test]
 fn an_agent_that_is_not_installed_is_said_to_be() {
     // No stand-ins on PATH at all.

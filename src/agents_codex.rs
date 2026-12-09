@@ -923,6 +923,22 @@ fn listed_models(listed: &Value) -> Vec<(String, String)> {
 }
 
 /// Codex's name for one of GoshCoder's reasoning levels.
+/// A turn's input items: the words, then each picture as an `image` item,
+/// whose `url` Codex takes as a `data:` address.
+fn user_input(message: &str, images: &[llm::ImageContent]) -> Value {
+    let mut items = Vec::with_capacity(images.len() + 1);
+    if !message.is_empty() || images.is_empty() {
+        items.push(json!({"type": "text", "text": message}));
+    }
+    items.extend(images.iter().map(|image| {
+        json!({
+            "type": "image",
+            "url": format!("data:{};base64,{}", image.mime_type, image.data),
+        })
+    }));
+    Value::Array(items)
+}
+
 fn effort_name(effort: &str) -> &str {
     match effort {
         // The most it has a name for.
@@ -1068,6 +1084,19 @@ impl Session for CodexSession {
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        self.send_with(message, &[], effort)
+    }
+
+    fn takes_images(&self) -> bool {
+        true
+    }
+
+    fn send_with(
+        &mut self,
+        message: &str,
+        images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
         let (events, receiver) = mpsc::channel();
         *lock(&self.shared.fold) = Fold {
             events: Some(events),
@@ -1081,7 +1110,7 @@ impl Session for CodexSession {
         let params = |effort: &str| {
             let mut params = json!({
                 "threadId": self.shared.thread,
-                "input": [{"type": "text", "text": message}],
+                "input": user_input(message, images),
             });
             if !effort.is_empty() {
                 params["effort"] = json!(effort_name(effort));
@@ -1514,6 +1543,26 @@ mod tests {
             (400, 600, 50)
         );
         assert!(events.contains(&Event::Window(272_000)), "{events:?}");
+    }
+
+    /// A turn's input is items: the words, then each picture as an `image`
+    /// item with a `data:` address.
+    #[test]
+    fn pictures_go_as_image_items_after_the_words() {
+        let picture = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/png".to_owned(),
+        };
+        let item = json!({"type": "image", "url": "data:image/png;base64,AAAA"});
+        assert_eq!(
+            user_input("hello", &[]),
+            json!([{"type": "text", "text": "hello"}])
+        );
+        assert_eq!(
+            user_input("what is this?", std::slice::from_ref(&picture)),
+            json!([{"type": "text", "text": "what is this?"}, item])
+        );
+        assert_eq!(user_input("", &[picture]), json!([item]));
     }
 
     #[test]
