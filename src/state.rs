@@ -1107,6 +1107,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         "Load this workspace's own prompts and skills",
         false,
     ),
+    (
+        "/permissions",
+        "Whether a coding agent asks before a step",
+        false,
+    ),
     ("/planner", "Toggle planning mode", true),
     ("/planner-review", "Review code changes", false),
     ("/planner-annotate", "Annotate a target", false),

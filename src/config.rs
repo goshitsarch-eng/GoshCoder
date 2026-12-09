@@ -143,13 +143,6 @@ pub fn aperture_cache_path_in(agent_dir: &Path) -> PathBuf {
     agent_dir.join("extensions").join("aperture-cache.json")
 }
 
-/// The Meta Muse Code model list last fetched from Meta. pi keeps an
-/// extension's fetched models in its own models store; this sibling file
-/// plays that part, so the live list survives a restart and works offline.
-pub fn meta_muse_models_path_in(agent_dir: &Path) -> PathBuf {
-    agent_dir.join("extensions").join("meta-muse-models.json")
-}
-
 /// Which session of a driven coding agent belongs to which GoshCoder
 /// session, so that continuing one continues the other. Ids only.
 pub fn agent_sessions_path() -> PathBuf {

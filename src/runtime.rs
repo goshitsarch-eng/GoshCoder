@@ -18,8 +18,8 @@ use crate::{
     advisor_runtime::{self, AdvisorRuntime, AdvisorUse},
     agent, aperture, aperture_cli, aperture_mcp, aperture_tools, btw_runtime,
     catalog::Catalog,
-    computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, meta_muse, oauth, omni_cli,
-    omniroute, planner_runtime, plannotator, ralph, ralph_runtime,
+    computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, omni_cli, omniroute,
+    planner_runtime, plannotator, ralph, ralph_runtime,
     resources::{self, ResourcePaths, ResourceSet},
     session::{SessionNoticeSender, SessionOptions, SessionRuntime, SessionSelection},
     stream,
@@ -78,6 +78,17 @@ pub struct SessionConfig {
     /// only when the settings allow it for `run`, and never by default.
     /// `-advisor` and `-advisor=false` decide it for one session.
     pub advisor: AdvisorUse,
+    /// Whether a coding agent GoshCoder runs asks before a step (the
+    /// default) or runs in its own mode for allowing everything: every
+    /// tool, nothing asked, no sandbox where the mode lifts it. Only ever
+    /// the user's choice for one session: `-agent-permissions full`,
+    /// `-yolo`, or `/permissions` once inside. No settings file, project or
+    /// variable turns it on.
+    pub agent_permissions: crate::agents::Permissions,
+    /// Whether `-tools` was given, either way. Full permissions for an
+    /// agent otherwise bring tools with them: without tools an agent is
+    /// only consulted, which is not what was asked for.
+    pub tools_from_flag: bool,
 }
 
 impl Default for SessionConfig {
@@ -106,6 +117,8 @@ impl Default for SessionConfig {
             allow_unselected_model: false,
             live_notices: false,
             advisor: AdvisorUse::Off,
+            agent_permissions: crate::agents::Permissions::Ask,
+            tools_from_flag: false,
         }
     }
 }
@@ -588,6 +601,14 @@ pub fn validate_session_config(config: &SessionConfig) -> Result<()> {
             thinking_level_names().join(", ")
         )));
     }
+    if config.agent_permissions == crate::agents::Permissions::Full
+        && config.tools_from_flag
+        && !config.enable_tools
+    {
+        return Err(RuntimeError::Usage(
+            "-yolo (full permissions) lets a coding agent do anything, and -tools=false keeps it to reading and answering; drop one".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -667,8 +688,8 @@ pub fn optional_default_chat_model_reference(
 /// catalog so a regeneration cannot leave a stale id behind.
 pub const CURATED_MODELS: &[(&str, &str)] = &[
     // pi's `defaultModelPerProvider` (coding-agent/src/core/model-resolver.ts)
-    // as of pi 1.8.0, for every provider both carry; grok-cli and meta-muse are
-    // GoshCoder's own. Where the provider has since deprecated or scheduled
+    // as of pi 1.8.0, for every provider both carry; grok-cli is GoshCoder's
+    // own. Where the provider has since deprecated or scheduled
     // the shutdown of pi's pick, the 2026-12-08 catalog check replaced it
     // (google, zai, moonshotai, minimax, mistral; sources in
     // data/catalog_sources.md). A provider may have several rows: the first
@@ -683,7 +704,6 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     ("grok-cli", "grok-composer-2.5-fast"),
     ("xai", "grok-4.7"),
     ("meta", "muse-spark-1.3"),
-    ("meta-muse", "muse-spark-1.3"),
     ("google", "gemini-4-carbon"),
     ("google-vertex", "gemini-4-argon"),
     ("zai", "glm-5.4"),
@@ -845,6 +865,34 @@ pub fn available_models(catalog: &Catalog) -> Vec<llm::Model> {
         .collect()
 }
 
+/// The model a session starts on: the one named, else the default.
+fn starting_model_reference(catalog: &Catalog, config: &SessionConfig) -> Result<Option<String>> {
+    if !config.model_ref.trim().is_empty() {
+        Ok(Some(config.model_ref.clone()))
+    } else if config.allow_unselected_model {
+        let environment_model = env::var("GOSHCODER_MODEL").ok();
+        optional_default_chat_model_reference(
+            catalog,
+            environment_model.as_deref(),
+            &config::read_default_model(),
+        )
+    } else {
+        Ok(Some(process_default_chat_model_reference(catalog)?))
+    }
+}
+
+/// Whether the session starts on a coding agent GoshCoder runs.
+fn starts_on_a_driven_agent(catalog: &Catalog, config: &SessionConfig) -> bool {
+    starting_model_reference(catalog, config)
+        .ok()
+        .flatten()
+        .and_then(|reference| {
+            let (provider, model) = reference.split_once('/')?;
+            catalog.model(provider, model)
+        })
+        .is_some_and(|model| crate::agents::is_agent_api(&model.api))
+}
+
 /// Resolves a model reference and turns it into an agent session option set.
 ///
 /// Authentication is deliberately owned by the supplied responder: this
@@ -857,18 +905,7 @@ pub fn session_options(
     tools: Vec<agent::Tool>,
     responder: Option<agent::AssistantResponder>,
 ) -> Result<SessionOptions> {
-    let model_ref = if !config.model_ref.trim().is_empty() {
-        Some(config.model_ref.clone())
-    } else if config.allow_unselected_model {
-        let environment_model = env::var("GOSHCODER_MODEL").ok();
-        optional_default_chat_model_reference(
-            catalog,
-            environment_model.as_deref(),
-            &config::read_default_model(),
-        )?
-    } else {
-        Some(process_default_chat_model_reference(catalog)?)
-    };
+    let model_ref = starting_model_reference(catalog, config)?;
     let model = match model_ref {
         Some(model_ref) => {
             let resolved = catalog
@@ -932,6 +969,18 @@ pub fn prepare_session_with_advisor(
     extra_tools: Vec<agent::Tool>,
     advisor_store: Option<advisor::Store>,
 ) -> Result<PreparedSession> {
+    // Full permissions are for an agent that acts. A run that asked for
+    // them and said nothing of tools (`goshcoder run -yolo`, where tools
+    // are off unless asked for) gets tools: without them the agent would
+    // only be consulted, read-only, which is the opposite of the request.
+    let mut config = config;
+    if config.agent_permissions == crate::agents::Permissions::Full
+        && !config.enable_tools
+        && !config.tools_from_flag
+        && starts_on_a_driven_agent(catalog, &config)
+    {
+        config.enable_tools = true;
+    }
     let cwd = absolute_workdir(&config.workdir)?;
     let mut resource_paths = ResourcePaths::new(&cwd, config::agent_dir())
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
@@ -1037,6 +1086,7 @@ pub fn prepare_session_with_advisor(
             environment.environment_value(name)
         }));
         bridge.set_workspace(Some(cwd.clone()));
+        bridge.set_permissions(config.agent_permissions);
         // An agent that a variable sends to a paid key says so in its
         // first reply, not only where it is chosen.
         let billed = catalog.clone();
@@ -1108,6 +1158,7 @@ pub fn prepare_session_with_advisor(
         // advisor needs to know when the only file being written is a plan.
         let manager = planner.manager().clone();
         manager.set_submit_gate(Some(advisor.gate_callback()));
+        manager.set_agent_plan_check(Some(advisor.plan_check_callback()));
         planner.sync_agent();
         advisor.set_planner_probe(Arc::new(move || {
             let state = manager.state();
@@ -1175,7 +1226,6 @@ pub fn prepare_session_with_advisor(
     };
     prepared.aperture_session_start();
     prepared.omni_session_start();
-    prepared.refresh_meta_muse_models();
     prepared.sync_image_tool();
     prepared.sync_advisor();
     Ok(prepared)
@@ -1304,36 +1354,6 @@ impl PreparedSession {
                     ),
                 };
                 notices.push("omni", notice);
-            })
-            .ok();
-    }
-
-    /// Revalidates the Meta Muse Code model list in the background, as the
-    /// extension's `fetchModels` does whenever pi refreshes its catalog. The
-    /// cached or bundled list serves the picker meanwhile, and a failure
-    /// (offline, an expired subscription) leaves it in place silently: the
-    /// request path reports a credential problem when it matters.
-    /// Revalidates Meta's live Muse Spark model list in the background when a
-    /// `meta-muse` login is stored. Runs at session start and again after an
-    /// in-chat `/login meta-muse`, so the new list is in `/model` at once
-    /// instead of at the next start.
-    pub fn refresh_meta_muse_models(&self) {
-        let catalog = self.catalog.clone();
-        let stored_login = catalog
-            .credentials()
-            .and_then(|store| store.read_raw(meta_muse::PROVIDER_ID).ok().flatten())
-            .is_some();
-        if !stored_login || catalog.dynamic_paths().meta_muse_models.is_none() {
-            return;
-        }
-        thread::Builder::new()
-            .name("meta-muse-models".to_owned())
-            .spawn(move || {
-                let cancellation =
-                    oauth::CancellationToken::with_timeout(meta_muse::REQUEST_TIMEOUT);
-                if let Ok(transport) = meta_muse::models_transport() {
-                    let _ = meta_muse::refresh_model_cache(&catalog, &transport, &cancellation);
-                }
             })
             .ok();
     }
@@ -1759,7 +1779,10 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
             "session" => config.session_ref = Some(next_value()?),
             "name" => config.session_name = Some(next_value()?),
             "sessions-dir" => config.sessions_dir = Some(PathBuf::from(next_value()?)),
-            "tools" => config.enable_tools = bool_value(name, inline_value)?,
+            "tools" => {
+                config.enable_tools = bool_value(name, inline_value)?;
+                config.tools_from_flag = true;
+            }
             "ralph" => {
                 config.enable_ralph = bool_value(name, inline_value)?;
                 config.ralph_from_flag = true;
@@ -1781,6 +1804,23 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                     AdvisorUse::On
                 } else {
                     AdvisorUse::Off
+                };
+            }
+            "agent-permissions" => {
+                let value = next_value()?;
+                config.agent_permissions =
+                    crate::agents::Permissions::parse(&value).ok_or_else(|| {
+                        RuntimeError::Usage(format!(
+                            "-agent-permissions takes ask or full, not {value:?}"
+                        ))
+                    })?;
+            }
+            // The name two of the agents give it themselves.
+            "yolo" => {
+                config.agent_permissions = if bool_value(name, inline_value)? {
+                    crate::agents::Permissions::Full
+                } else {
+                    crate::agents::Permissions::Ask
                 };
             }
             unknown => {
@@ -1961,6 +2001,107 @@ mod tests {
         ] {
             assert!(parse_run(&arguments).is_err(), "{arguments:?}");
         }
+    }
+
+    /// Full permissions are a flag, for the session it starts. They are for
+    /// an agent that acts, so they do not go with tools switched off.
+    #[test]
+    fn full_permissions_are_a_flag_and_do_not_go_with_tools_off() {
+        use crate::agents::Permissions;
+        let run = |flags: &[&str]| parse_run(&arguments(flags));
+        let level = |flags: &[&str]| run(flags).expect("parse").config.agent_permissions;
+        assert_eq!(level(&["prompt"]), Permissions::Ask);
+        assert_eq!(level(&["-yolo", "prompt"]), Permissions::Full);
+        assert_eq!(level(&["-yolo=false", "prompt"]), Permissions::Ask);
+        assert_eq!(
+            level(&["-agent-permissions", "full", "prompt"]),
+            Permissions::Full
+        );
+        assert_eq!(
+            level(&["-agent-permissions", "ask", "prompt"]),
+            Permissions::Ask
+        );
+        assert!(run(&["-agent-permissions", "everything", "prompt"]).is_err());
+
+        let error = run(&["-yolo", "-tools=false", "prompt"]).expect_err("opposites");
+        assert!(error.to_string().contains("-tools=false"), "{error}");
+        assert!(parse_chat(&arguments(&["-tools=false", "-agent-permissions", "full"])).is_err());
+        // Tools switched off without full permissions is an ordinary wish.
+        assert!(run(&["-tools=false", "prompt"]).is_ok());
+
+        // Said, tools are as said; unsaid, it is for the session to settle
+        // once it knows whether its model is an agent.
+        assert!(
+            run(&["-yolo", "-tools", "prompt"])
+                .expect("parse")
+                .config
+                .enable_tools
+        );
+        let unsaid = run(&["-yolo", "prompt"]).expect("parse").config;
+        assert!(!unsaid.enable_tools);
+        assert!(!unsaid.tools_from_flag);
+    }
+
+    /// With a coding agent, full permissions bring tools with them: an
+    /// agent given none is only consulted, read-only, which is the opposite
+    /// of what was asked. No other model gets tools this way.
+    #[test]
+    fn full_permissions_give_an_agent_its_tools_and_no_other_model() {
+        use crate::agents::Permissions;
+        // "Installed": any program that exists stands in for the agent's.
+        let program = std::env::current_exe()
+            .expect("test binary")
+            .to_string_lossy()
+            .into_owned();
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(move |name| match name {
+                "OPENAI_API_KEY" => Some("test-key".to_owned()),
+                name if name == crate::agents_muse::BINARY_ENVIRONMENT => Some(program.clone()),
+                _ => None,
+            }),
+        )
+        .expect("catalog");
+        let openai = format!(
+            "openai/{}",
+            catalog
+                .provider("openai")
+                .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+                .expect("OpenAI model")
+        );
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-runtime-yolo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("workspace");
+        // Whether a session started like `goshcoder run` has tools.
+        let tools = |model: &str, permissions: Permissions| {
+            let mut prepared = prepare_session(
+                &catalog,
+                SessionConfig {
+                    model_ref: model.to_owned(),
+                    workdir: directory.clone(),
+                    no_session: true,
+                    agent_permissions: permissions,
+                    ..SessionConfig::default()
+                },
+                None,
+                Vec::new(),
+            )
+            .expect("a session");
+            let has = !prepared.runtime.agent().state().tools.is_empty();
+            assert_eq!(has, prepared.config.enable_tools);
+            prepared.runtime.close().expect("close session");
+            has
+        };
+        assert!(tools("muse-code/default", Permissions::Full));
+        assert!(!tools("muse-code/default", Permissions::Ask));
+        assert!(!tools(&openai, Permissions::Full));
+        std::fs::remove_dir_all(directory).expect("remove workspace");
     }
 
     #[test]
@@ -2176,10 +2317,9 @@ mod tests {
             }
         }
         // Cloudflare needs an account (and gateway) id, which `auth set`
-        // prompts for; Aperture is configured by its gateway; Codex, Grok CLI
-        // and Meta Muse Code are subscription logins only; Antigravity,
-        // Claude Code, Codex (`codex-cli`) and Muse Code are agents that
-        // have to be installed.
+        // prompts for; Aperture is configured by its gateway; Codex and Grok
+        // CLI are subscription logins only; Antigravity, Claude Code, Codex
+        // (`codex-cli`) and Muse Code are agents that have to be installed.
         assert_eq!(
             unconfigured,
             [
@@ -2190,7 +2330,6 @@ mod tests {
                 "cloudflare-workers-ai",
                 "codex-cli",
                 "grok-cli",
-                "meta-muse",
                 "muse-code",
                 "openai-codex"
             ]

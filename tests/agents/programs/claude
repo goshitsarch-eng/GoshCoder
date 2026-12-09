@@ -16,11 +16,22 @@ What a turn does is chosen by words in the prompt:
   "signed out"  fails as not logged in
   "quota"       fails with the session limit reached
   "vanish"      the program exits in the middle of the turn
-A run started with only the reading tools (a consultation) answers in the
-advisor's format and never touches anything.
+A run started with only the reading tools never touches anything: asked to
+plan ("[Planning] ..."), it answers with a plan; otherwise (a consultation) it
+answers in the advisor's format. A run started with --permission-mode
+bypassPermissions asks for nothing. With FAKE_CLAUDE_ROOT set it refuses that
+mode the way Claude Code does when it runs as root.
 """
 import json, os, signal, subprocess, sys, threading, time, uuid
+import re
 
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
+
+PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_CLAUDE_LOG")
 DELAY = float(os.environ.get("FAKE_CLAUDE_DELAY", "0.05"))
 out_lock = threading.Lock()
@@ -102,6 +113,11 @@ def main():
         return 1
     session = resumed or option("--session-id") or str(uuid.uuid4())
     consult = option("--tools") == "Read,Glob,Grep"
+    bypass = option("--permission-mode") == "bypassPermissions"
+    if bypass and os.environ.get("FAKE_CLAUDE_ROOT"):
+        print("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
+              file=sys.stderr)
+        return 1
     permission = None
     if option("--permission-prompt-tool"):
         permission = PermissionTool(option("--mcp-config"), option("--permission-prompt-tool"))
@@ -148,10 +164,14 @@ def main():
     def result(subtype="success", text="", is_error=False):
         say({"type": "result", "subtype": subtype, "is_error": is_error, "result": text, "session_id": session,
              "num_turns": state["turns"], "total_cost_usd": 0.0, "stop_reason": "end_turn",
-             "usage": {"input_tokens": 900, "output_tokens": 120}, "permission_denials": []})
+             "usage": {"input_tokens": 900, "output_tokens": 120}, "permission_denials": [],
+             "modelUsage": {option("--model", "fake-default"): {
+                 "inputTokens": 900, "outputTokens": 120, "contextWindow": 1000000}}})
 
     def permitted(tool_name, tool_input, identifier):
         """Asks when there is a tool to ask; a run with none denies."""
+        if bypass:
+            return {"behavior": "allow"}
         if permission is None:
             return {"behavior": "deny", "message": "This run has nobody to ask."}
         return permission.ask(tool_name, tool_input, identifier)
@@ -165,6 +185,13 @@ def main():
             return result("success", "Not logged in · Please run /login", True)
         if "quota" in lower:
             return result("error_during_execution", "You've hit your session limit · resets 3:45pm", True)
+        if lower == "/compact" or lower.startswith("/compact "):
+            say({"type": "system", "subtype": "compact_boundary", "session_id": session,
+                 "compact_metadata": {"trigger": "manual", "pre_tokens": 2400}})
+            return result()
+        if consult and lower.startswith("[planning]"):
+            message(PLAN)
+            return result()
         if consult:
             state["said"] += "\n" + lower
             said = state["said"]
@@ -196,7 +223,7 @@ def main():
             return result("error_during_execution", "", True)
 
         greeting = "hello"
-        if "ask" in lower:
+        if wants("ask", lower):
             call = "toolu_" + uuid.uuid4().hex[:10]
             questions = [{"question": "Which greeting should the file hold?", "header": "Greeting", "multiSelect": False,
                           "options": [{"label": "hello", "description": "the short one"},
@@ -219,7 +246,7 @@ def main():
         else:
             name, tool_input = "Write", {"file_path": target, "content": new}
         message(tool={"id": call, "name": name, "input": tool_input})
-        if "approve" in lower:
+        if wants("approve", lower):
             decision = permitted(name, tool_input, call)
             if decision.get("behavior") != "allow":
                 tool_result(call, decision.get("message", "denied"), True)
@@ -229,7 +256,7 @@ def main():
         with open(target, "w") as handle:
             handle.write(new)
         tool_result(call, "File written.")
-        message("hello.txt is written.")
+        message("hello.txt is written." + (" [DONE:1] [DONE:2]" if "[done:" in lower else ""))
         result()
 
     say({"type": "system", "subtype": "init", "session_id": session, "model": option("--model", "fake-default"),

@@ -19,7 +19,7 @@ Words a prompt can contain, and what the stand-in then does:
 
 | word | what happens |
 | --- | --- |
-| `approve` | a file change that asks for permission first |
+| `approve` | a file change that asks for permission first (the word itself, not "approved") |
 | `ask` | a question with options (`muse`, `codex`, `claude`) |
 | `slow` | a command that runs until the turn is stopped |
 | `signed out` | fails as not signed in (`muse`, `agy`, `claude`; for `codex` set `FAKE_CODEX_ACCOUNT=none`) |
@@ -27,8 +27,21 @@ Words a prompt can contain, and what the stand-in then does:
 | `vanish` | the program exits in the middle of the turn |
 
 A session opened for a consultation (read-only) answers in the advisor's
-format and changes nothing. Set `FAKE_MUSE_LOG`, `FAKE_AGY_LOG`,
-`FAKE_CODEX_LOG` or `FAKE_CLAUDE_LOG` to a file to record what GoshCoder sent.
+format and changes nothing. In a read-only session a message that begins
+`[Planning]` is answered with a plan, and a message that asks for `[DONE:n]`
+marks gets them. A session started in the agent's own allow-everything mode
+runs the `approve` step without asking: `claude` with `--permission-mode
+bypassPermissions`, `muse` with its `:unrestricted` profile, `codex` with
+approval policy `never`, and `agy` started as `acp
+--dangerously-skip-permissions`. Each stand-in compacts when asked the way its
+agent documents (`agy` has no such request) and reports a context size.
+
+Set `FAKE_MUSE_LOG`, `FAKE_AGY_LOG`, `FAKE_CODEX_LOG` or `FAKE_CLAUDE_LOG` to
+a file to record what GoshCoder sent: the model and thinking level it asked
+for are in there, and for `agy` and `claude` the arguments each was started
+with. `FAKE_MUSE_NO_PROFILES=1` makes `muse` refuse permission profiles, as a
+host that will not give one; `FAKE_CLAUDE_ROOT=1` makes `claude` refuse its
+bypass mode, as Claude Code does when it runs as root.
 
 What passes against these says GoshCoder does what the documentation asks of
 a client. It does not say the real agents behave as documented.

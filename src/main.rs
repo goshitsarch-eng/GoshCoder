@@ -30,7 +30,6 @@ pub mod grok_imagine;
 mod line_editor;
 pub mod llm;
 pub mod markdown;
-pub mod meta_muse;
 pub mod mistral;
 pub mod oauth;
 pub mod omni_cli;
@@ -94,6 +93,12 @@ const SESSION_FLAGS: &str = r#"Flags:
   -tools[=false]        Built-in file, shell and web tools (on in chat)
   -ralph[=false]        Long-running Ralph loops (on in chat unless -tools=false)
   -advisor[=false]      Use the model advisor for this session, or not (default: as saved)
+  -agent-permissions <ask|full>
+                        Whether a coding agent GoshCoder runs asks before a step (ask,
+                        the default) or runs in its own allow-everything mode: every
+                        tool, nothing asked, no sandbox (full; -yolo is the same, and
+                        with an agent it brings -tools). Planning and the advisor stay
+                        read-only
   -planner              Start in Planner review mode (-plan is an alias)
   -C <dir>              Workspace directory for tools
   -continue             Reopen the most recent session for this workspace
@@ -2494,11 +2499,10 @@ fn finish_login(
         Ok(()) => {
             catalog.clear_oauth_refresh_failure(provider);
             // What the line-mode login path already does: a Grok CLI login
-            // makes `image_gen` available, and a Muse login has a live model
-            // list to fetch. Both check for the credential themselves.
+            // makes `image_gen` available. It checks for the credential
+            // itself.
             prepared.sync_image_tool();
             prepared.sync_advisor();
-            prepared.refresh_meta_muse_models();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
                 format!("Logged in to {provider}. Credentials saved to {saved} (mode 0600).")
@@ -3856,8 +3860,7 @@ fn after_login_message(
 }
 
 /// Whether a provider with a login flow also takes an API key. Subscription
-/// providers (a ChatGPT plan, Grok CLI, Meta Muse Code, which refuses any key
-/// Meta does not confirm as subscription-backed) have none.
+/// providers (a ChatGPT plan, Grok CLI) have none.
 fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> bool {
     catalog
         .provider(provider_id)
@@ -3868,7 +3871,6 @@ fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> boo
 /// subscription-only one, and what that key is called.
 fn api_key_alternative(provider_id: &str) -> (&'static str, &'static str) {
     match provider_id {
-        "meta-muse" => ("meta", "Meta Model API"),
         "grok-cli" => ("xai", "xAI API"),
         _ => ("openai", "OpenAI API"),
     }
@@ -3987,7 +3989,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full]\n                        Whether a coding agent GoshCoder runs asks before a step\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4341,6 +4343,41 @@ fn dispatch_runtime_slash_command<'a>(
             );
             CommandDispatch::Handled
         }
+        "/permissions" => {
+            let Some(bridge) = agents::bridge() else {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    "This session has no coding agents to set permissions for.",
+                );
+                return CommandDispatch::Handled;
+            };
+            match rest {
+                "" | "status" => {}
+                choice => match agents::Permissions::parse(choice) {
+                    Some(permissions) => bridge.set_permissions(permissions),
+                    None => {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            "usage: /permissions [ask|full]",
+                        );
+                        return CommandDispatch::Handled;
+                    }
+                },
+            }
+            view.activity = "Agent permissions".to_owned();
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                agent_permissions_message(
+                    bridge.permissions(),
+                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                    prepared.config.enable_tools,
+                ),
+            );
+            CommandDispatch::Handled
+        }
         "/trust" => {
             let (trusted, verb) = match rest {
                 "" | "on" | "yes" => (true, "Trusted"),
@@ -4536,6 +4573,28 @@ fn dispatch_runtime_slash_command<'a>(
             view.turn_pending = true;
             view.activity = "Compacting context".to_owned();
             view.activity_since = Some(Instant::now());
+            // A coding agent GoshCoder runs works from its own record of
+            // the conversation: that is the context to compact, and it is
+            // the agent that compacts it.
+            let model = agent.state().model;
+            if agents::is_agent_api(&model.api) {
+                let session = prepared.request_session_id();
+                let notices = prepared.runtime.notice_sender();
+                thread::spawn(move || {
+                    let completion = TurnCompletion::new(turn_sender);
+                    let since = agent.abort_count();
+                    let result = match agents::bridge() {
+                        Some(bridge) => {
+                            bridge.compact(&model.provider, &session, &instructions, &|| {
+                                agent.abort_count() != since
+                            })
+                        }
+                        None => Err("No coding agent is set up in this session.".to_owned()),
+                    };
+                    completion.finish(result.map(|told| notices.push("compaction", told)));
+                });
+                return CommandDispatch::Handled;
+            }
             thread::spawn(move || {
                 let completion = TurnCompletion::new(turn_sender);
                 let result = compaction::compact(&agent, &instructions)
@@ -5663,7 +5722,6 @@ const FEATURED_PROVIDERS: &[&str] = &[
     "grok-cli",
     "xai",
     "meta",
-    "meta-muse",
     "github-copilot",
     "kimi-coding",
     "openai",
@@ -5789,7 +5847,6 @@ fn oauth_login_description(id: &str, name: &str) -> String {
         "grok-cli" => "X Premium / SuperGrok subscription · OAuth".to_owned(),
         "xai" => "xAI account · device code or browser".to_owned(),
         "meta" => "Meta account · mints a Model API key".to_owned(),
-        "meta-muse" => "Muse Code subscription · OAuth".to_owned(),
         "openrouter" => "OpenRouter account · OAuth".to_owned(),
         "kimi-coding" => "Kimi Code · OAuth".to_owned(),
         "github-copilot" => "Copilot subscription · device code".to_owned(),
@@ -6217,7 +6274,7 @@ fn context_usage(state: &agent::State) -> ContextUsage {
             .collect::<Vec<_>>();
         stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &tools).tokens
     };
-    let limit = state.model.context_window;
+    let limit = context_limit(&state.model);
     let percent = if limit == 0 {
         0
     } else {
@@ -6229,6 +6286,20 @@ fn context_usage(state: &agent::State) -> ContextUsage {
         percent,
         cost: compaction::conversation_cost(&state.messages, &state.compactions),
     }
+}
+
+/// How many tokens the model's context holds. For a coding agent GoshCoder
+/// runs that is what the agent itself has said, once it has: the catalog's
+/// figure for a model reached through an agent is a guess, and the agent
+/// reports its tokens against its own.
+fn context_limit(model: &llm::Model) -> u64 {
+    if agents::is_agent_api(&model.api)
+        && let Some(window) =
+            agents::bridge().and_then(|bridge| bridge.window(&model.provider, &model.id))
+    {
+        return window;
+    }
+    model.context_window
 }
 
 /// What the session has done so far, for the sidebar's Activity section.
@@ -6346,6 +6417,29 @@ fn home_relative(path: &str) -> String {
     }
 }
 
+/// What `/permissions` says: what holds now, and what that means.
+fn agent_permissions_message(
+    permissions: agents::Permissions,
+    agent_selected: bool,
+    tools: bool,
+) -> String {
+    let applies = if !agent_selected {
+        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, muse-code, codex-cli, antigravity). The model selected now is not one of them."
+    } else if !tools {
+        "\nTools are off in this session (-tools=false), so an agent here is only consulted, read-only, and this changes nothing. Start without -tools=false to let it act."
+    } else {
+        ""
+    };
+    match permissions {
+        agents::Permissions::Full => format!(
+            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{applies}"
+        ),
+        _ => format!(
+            "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{applies}"
+        ),
+    }
+}
+
 fn runtime_sidebar(
     prepared: &runtime::PreparedSession,
     state: &agent::State,
@@ -6389,6 +6483,14 @@ fn runtime_sidebar(
             effective_thinking_level(state)
         )),
         state::SidebarLine::meta(storage),
+    ];
+    // Said for as long as it holds: the agent is allowed everything.
+    if agents::is_agent_api(&state.model.api)
+        && agents::bridge().is_some_and(|bridge| bridge.permissions() == agents::Permissions::Full)
+    {
+        lines.push(state::SidebarLine::accent("full permissions · allow all"));
+    }
+    lines.extend([
         state::SidebarLine::blank(),
         state::SidebarLine::section("Context"),
         state::SidebarLine::progress(context.percent),
@@ -6401,7 +6503,7 @@ fn runtime_sidebar(
             "{}% used · ${:.4} spent",
             context.percent, context.cost
         )),
-    ];
+    ]);
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
     let summary = activity_summary_with(&state.messages, state.streaming_message.as_ref());
@@ -6507,7 +6609,7 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
     } else {
         "not recording".to_owned()
     };
-    let context_limit = state.model.context_window;
+    let context_limit = context_limit(&state.model);
     let context = if context_limit == 0 {
         format!("{} tokens", compact_number(estimate.tokens))
     } else {
@@ -6763,8 +6865,10 @@ mod tests {
         );
     }
 
+    /// Muse Code is reached by running Muse Code itself (`muse-code`), which
+    /// needs no login of GoshCoder's. There is no sign-in as Muse Code here.
     #[test]
-    fn the_login_picker_offers_muse_code_as_a_subscription_without_a_key_row() {
+    fn the_login_picker_offers_the_meta_api_and_no_sign_in_as_muse_code() {
         let catalog = catalog::Catalog::with_environment(
             Some(std::sync::Arc::new(catalog::CredentialStore::in_memory())),
             std::sync::Arc::new(|_| None),
@@ -6776,22 +6880,23 @@ mod tests {
             .iter()
             .map(|choice| choice.value.as_str())
             .collect::<Vec<_>>();
-        let muse = choices
-            .iter()
-            .find(|choice| choice.value == "/login meta-muse")
-            .expect("Muse Code sign-in row");
-        assert_eq!(muse.description, "Muse Code subscription · OAuth");
-        assert!(!values.contains(&"/login meta-muse key"));
+        assert!(
+            !values.iter().any(|value| value.contains("meta-muse")),
+            "{values:?}"
+        );
+        assert!(catalog.provider("meta-muse").is_none());
         // The Meta Model API keeps both ways in, together: its sign-in row,
-        // then its pasted-key row, then Muse Code.
+        // then its pasted-key row.
         let position = |value: &str| values.iter().position(|candidate| *candidate == value);
         let meta = position("/login meta").expect("Meta sign-in row");
         assert_eq!(values[meta + 1], "/login meta key");
         assert_eq!(choices[meta + 1].description, "API key · META_API_KEY");
-        assert_eq!(values[meta + 2], "/login meta-muse");
-        assert!(!api_key_login_available(&catalog, "meta-muse"));
         assert!(api_key_login_available(&catalog, "meta"));
-        assert_eq!(api_key_alternative("meta-muse"), ("meta", "Meta Model API"));
+        // A subscription-only login has no key row, and names the provider
+        // that takes a key for the same models.
+        assert!(!values.contains(&"/login grok-cli key"));
+        assert!(!api_key_login_available(&catalog, "grok-cli"));
+        assert_eq!(api_key_alternative("grok-cli"), ("xai", "xAI API"));
     }
 
     #[test]

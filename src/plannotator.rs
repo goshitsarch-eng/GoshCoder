@@ -40,6 +40,14 @@ pub const SUBMIT_TOOL_NAME: &str = "planner_submit_plan";
 /// The model-visible name of the executing-phase progress tool, upstream's
 /// `plannotator_mark_done` (Plannotator 0.27.14, `apps/pi-extension/index.ts`).
 pub const MARK_DONE_TOOL_NAME: &str = "planner_mark_done";
+/// What a coding agent GoshCoder runs is told with each message while a
+/// plan is being made. Such an agent uses its own tools, held read-only for
+/// the phase, and has none of the Planner's: it answers with the plan,
+/// which GoshCoder writes to [`AGENT_PLAN_FILE`] and puts up for the same
+/// review `planner_submit_plan` opens.
+pub const AGENT_PLANNING_NOTE: &str = "[Planning] Do not change anything yet: no edits, and no commands that change files or state. Read and search to understand what is needed. If something only the user can decide is unclear, ask and stop there. Otherwise reply with the complete plan in Markdown and nothing else: a first line `# <title>`, then Context, Approach, Files to modify, a `## Steps` section in which every step is its own unindented `- [ ] ` line, and Verification. The plan is shown to the user, who approves it or sends back changes; you will be told which.";
+/// Where a plan made by a coding agent GoshCoder runs is written for review.
+pub const AGENT_PLAN_FILE: &str = "PLAN.md";
 /// The only tools registered, and allowed to run, while planning.
 ///
 /// Upstream keeps every active tool and gates only `write`/`edit`
@@ -278,6 +286,10 @@ pub type StateCallback = Arc<dyn Fn(State) + Send + Sync + 'static>;
 pub type WarningCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
 /// Wraps a tool in a session-level check that runs before the tool does.
 pub type ToolGate = Arc<dyn Fn(agent::Tool) -> agent::Tool + Send + Sync + 'static>;
+/// Looks at the plan a coding agent answered with, given the path it was
+/// saved to, before the user is asked to approve it. What it returns is
+/// said to the agent in place of the review; `None` lets the review open.
+pub type AgentPlanCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync + 'static>;
 
 /// Construction options for [`Manager`].
 #[derive(Default)]
@@ -423,6 +435,25 @@ impl std::error::Error for PlannerError {
 
 pub type PlannerResult<T> = Result<T, PlannerError>;
 
+/// What a plan submission came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Submission {
+    /// The plan is approved and the phase is now executing. `notes` are
+    /// what the reviewer added for the implementation.
+    Approved { notes: String },
+    /// The reviewer wants changes.
+    Denied { feedback: String },
+    /// Nothing was reviewed, or the review did not count; the text says
+    /// why, in words for the model.
+    Refused(String),
+}
+
+impl Submission {
+    fn refused(text: impl Into<String>) -> Self {
+        Self::Refused(text.into())
+    }
+}
+
 /// Model-facing result of a submit attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubmitResult {
@@ -519,6 +550,7 @@ struct ManagerInner {
     /// Wraps `planner_submit_plan` when the session has something to say
     /// before a plan reaches the user (the advisor's plan review).
     submit_gate: Option<ToolGate>,
+    agent_plan_check: Option<AgentPlanCheck>,
 }
 
 impl ManagerInner {
@@ -618,6 +650,7 @@ impl Manager {
                 review: None,
                 next_review: 0,
                 submit_gate: None,
+                agent_plan_check: None,
             })),
         };
 
@@ -797,6 +830,18 @@ impl Manager {
         lock(&self.inner).submit_gate = gate;
     }
 
+    /// [`Self::set_submit_gate`] for a plan no tool submits: the one a
+    /// coding agent GoshCoder runs answers with.
+    pub fn set_agent_plan_check(&self, check: Option<AgentPlanCheck>) {
+        lock(&self.inner).agent_plan_check = check;
+    }
+
+    /// The check installed with [`Self::set_agent_plan_check`].
+    #[must_use]
+    pub fn agent_plan_check(&self) -> Option<AgentPlanCheck> {
+        lock(&self.inner).agent_plan_check.clone()
+    }
+
     /// Builds the executing-phase `planner_mark_done` tool, upstream's
     /// `plannotator_mark_done`. A tool call is recorded more reliably than a
     /// `[DONE:n]` marker in prose, which stays the fallback.
@@ -894,46 +939,81 @@ impl Manager {
         cancellation: &agent::CancellationToken,
         input_path: &str,
     ) -> PlannerResult<SubmitResult> {
+        Ok(match self.submit_plan(cancellation, input_path)? {
+            Submission::Refused(text) => SubmitResult::message(text),
+            Submission::Denied { feedback } => {
+                SubmitResult::message(denied_plan_message(input_path.trim(), &feedback))
+            }
+            // Upstream's approved prompts (`packages/shared/prompts.ts`),
+            // with the tool promise narrowed: executing keeps the session's
+            // own tools.
+            Submission::Approved { notes } => {
+                let input_path = input_path.trim();
+                let mut message = format!(
+                    "Plan approved. Planning restrictions no longer apply: execute the plan in {input_path} now with the tools this session provides."
+                );
+                if !notes.is_empty() {
+                    message.push_str("\n\n## Implementation Notes\n\nThe user approved your plan but added the following notes to consider during implementation:\n\n");
+                    message.push_str(&notes);
+                    message.push_str(
+                        "\n\nProceed with implementation, incorporating these notes where applicable.",
+                    );
+                }
+                message.push_str(&format!(
+                    "\n\nCall {MARK_DONE_TOOL_NAME} with the step number immediately after completing each checklist step and before starting the next one. A [DONE:n] marker in your response is the fallback."
+                ));
+                SubmitResult::approved(message)
+            }
+        })
+    }
+
+    /// [`Self::submit`] for a caller that words the outcome itself: a coding
+    /// agent GoshCoder runs has no Planner tools to be told about.
+    pub fn submit_plan(
+        &self,
+        cancellation: &agent::CancellationToken,
+        input_path: &str,
+    ) -> PlannerResult<Submission> {
         // Models pad arguments; upstream trims `filePath` too.
         let input_path = input_path.trim();
         if self.state().phase != Phase::Planning {
-            return Ok(SubmitResult::message(
+            return Ok(Submission::refused(
                 "Error: Not in Planner mode. Use /planner to enter planning mode first.",
             ));
         }
         if input_path.is_empty() {
-            return Ok(SubmitResult::message(format!(
+            return Ok(Submission::refused(format!(
                 "Error: {SUBMIT_TOOL_NAME} requires a filePath argument pointing to your markdown plan file (e.g. \"PLAN.md\" or \"plans/auth.md\")."
             )));
         }
         let root = self.root();
         let Some(relative) = relative_plan_path(&root, input_path) else {
-            return Ok(SubmitResult::message(format!(
+            return Ok(Submission::refused(format!(
                 "Error: plan file must be a markdown file (.md or .mdx) inside the workspace. Rejected: {input_path}"
             )));
         };
         let content = match read_plan_file(&root, &relative) {
             Ok(content) => content,
             Err(PlannerError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                return Ok(SubmitResult::message(format!(
+                return Ok(Submission::refused(format!(
                     "Error: {input_path} does not exist. Write your plan with the write tool first, then call {SUBMIT_TOOL_NAME} again."
                 )));
             }
             Err(error) => {
-                return Ok(SubmitResult::message(format!(
+                return Ok(Submission::refused(format!(
                     "Error: {input_path} cannot be read as a regular plan file: {error}"
                 )));
             }
         };
         if String::from_utf8_lossy(&content).trim().is_empty() {
-            return Ok(SubmitResult::message(format!(
+            return Ok(Submission::refused(format!(
                 "Error: {input_path} is empty. Write your plan first, then call {SUBMIT_TOOL_NAME} again."
             )));
         }
         let markdown = String::from_utf8_lossy(&content).into_owned();
         let items = parse_checklist(&markdown);
         if items.is_empty() {
-            return Ok(SubmitResult::message(
+            return Ok(Submission::refused(
                 "Error: the plan must contain at least one markdown checklist item using '- [ ]'.",
             ));
         }
@@ -947,12 +1027,12 @@ impl Manager {
             match self.review_while_planning(cancellation, reviewer.as_ref(), &request, &relative) {
                 Ok(decision) => decision,
                 Err(ReviewError::Cancelled) if self.state().phase != Phase::Planning => {
-                    return Ok(SubmitResult::message(
+                    return Ok(Submission::refused(
                         "Planning ended while the plan was under review, so the review was closed and the plan was not approved. Do not implement it; the user will re-enable plan mode if they want to continue planning.",
                     ));
                 }
                 Err(ReviewError::Cancelled) => {
-                    return Ok(SubmitResult::message(
+                    return Ok(Submission::refused(
                         "Plan review was cancelled. The plan was not approved; resubmit to review again.",
                     ));
                 }
@@ -971,9 +1051,7 @@ impl Manager {
             } else {
                 decision.feedback.trim().to_owned()
             };
-            return Ok(SubmitResult::message(denied_plan_message(
-                input_path, &feedback,
-            )));
+            return Ok(Submission::Denied { feedback });
         }
 
         // The reviewer approved the text read before the review opened. An
@@ -983,7 +1061,7 @@ impl Manager {
         if self.has_reviewer() {
             let current = read_plan_file(&root, &relative).ok();
             if !current.is_some_and(|current| same_plan_text(&current, &content)) {
-                return Ok(SubmitResult::message(format!(
+                return Ok(Submission::refused(format!(
                     "{input_path} changed while it was under review, so the approval does not cover the current file and was not applied. Planning continues: call {SUBMIT_TOOL_NAME} again with the same path so the reviewer sees the current version."
                 )));
             }
@@ -995,7 +1073,7 @@ impl Manager {
             // the phase while the browser tab was open, and an approval must
             // not then start execution behind the user's back.
             if inner.state.phase != Phase::Planning {
-                return Ok(SubmitResult::message(
+                return Ok(Submission::refused(
                     "Error: Not in Planner mode. Planning ended while the plan was under review, so it was not approved; enter Planner mode and resubmit.",
                 ));
             }
@@ -1010,22 +1088,9 @@ impl Manager {
         };
         publish(callback, state);
 
-        // Upstream's approved prompts (`packages/shared/prompts.ts`), with the
-        // tool promise narrowed: executing keeps the session's own tools.
-        let mut message = format!(
-            "Plan approved. Planning restrictions no longer apply: execute the plan in {input_path} now with the tools this session provides."
-        );
-        if !decision.feedback.trim().is_empty() {
-            message.push_str("\n\n## Implementation Notes\n\nThe user approved your plan but added the following notes to consider during implementation:\n\n");
-            message.push_str(decision.feedback.trim());
-            message.push_str(
-                "\n\nProceed with implementation, incorporating these notes where applicable.",
-            );
-        }
-        message.push_str(&format!(
-            "\n\nCall {MARK_DONE_TOOL_NAME} with the step number immediately after completing each checklist step and before starting the next one. A [DONE:n] marker in your response is the fallback."
-        ));
-        Ok(SubmitResult::approved(message))
+        Ok(Submission::Approved {
+            notes: decision.feedback.trim().to_owned(),
+        })
     }
 
     fn has_reviewer(&self) -> bool {

@@ -135,7 +135,12 @@ fn finish_run(
         }
         // An overflow error from a model with a smaller window must not
         // trigger compaction for the larger one the user just switched to.
-        let same_model = last.provider == state.model.provider && last.model == state.model.id;
+        // Nor is any of this for a coding agent GoshCoder runs: its context
+        // is its own to keep within its window, and the sizes the catalog
+        // has for it are not what it reports its tokens against.
+        let same_model = last.provider == state.model.provider
+            && last.model == state.model.id
+            && !crate::agents::is_agent_api(&state.model.api);
         let overflow = same_model && is_context_overflow(last, state.model.context_window);
         let recoverable_length = same_model && is_recoverable_length(last, state.model.max_tokens);
 
@@ -715,6 +720,48 @@ mod tests {
             )),
             "the overflowing turn leaves the context"
         );
+    }
+
+    /// A coding agent GoshCoder runs keeps its own context, and counts its
+    /// tokens against its own window, not the catalog's guess at one.
+    /// GoshCoder neither summarises its record of the conversation, which
+    /// is not what the agent works from, nor runs the turn again.
+    #[test]
+    fn a_driven_agents_context_is_left_to_the_agent() {
+        let reply = |api: &str| llm::AssistantMessage {
+            api: api.to_owned(),
+            usage: llm::Usage {
+                input: 900_000,
+                total_tokens: 900_000,
+                ..llm::Usage::default()
+            },
+            ..assistant("stop", "done", "")
+        };
+        let run = |api: &str| {
+            let (agent, calls) = scripted_agent(vec![reply(api)]);
+            agent.set_model(llm::Model {
+                api: api.to_owned(),
+                ..model()
+            });
+            agent.set_context(long_history(), Vec::new());
+            let report =
+                run_prompt_with_sleep(&agent, "hello", &RetryPolicy::default(), None, |_| {
+                    panic!("nothing is retried")
+                })
+                .expect("prompt");
+            let calls = *calls.lock().expect("calls");
+            (report, calls, agent.state().compactions.len())
+        };
+
+        // More tokens than the catalog says fit: from a model GoshCoder
+        // sends the conversation to, that is a context to compact.
+        let (report, calls, compactions) = run("openai-completions");
+        assert_eq!((report.compactions, calls, compactions), (1, 2, 1));
+
+        // From an agent it is the agent's own business.
+        let (report, calls, compactions) = run(crate::agents::API);
+        assert_eq!((report.compactions, calls, compactions), (0, 1, 0));
+        assert!(!report.overflow_recovery);
     }
 
     #[test]

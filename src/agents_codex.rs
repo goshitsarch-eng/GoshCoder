@@ -49,7 +49,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     agents::{
         self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
-        Finish, Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        Finish, Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd,
+        ToolStart,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, lock, text},
     llm,
@@ -169,6 +170,14 @@ impl Shared {
     }
 
     fn usage(&self, params: &Value) {
+        let window = params
+            .get("tokenUsage")
+            .and_then(|usage| usage.get("modelContextWindow"))
+            .or_else(|| params.get("modelContextWindow"))
+            .and_then(Value::as_u64);
+        if let Some(window) = window {
+            self.emit(Event::Window(window));
+        }
         let last = params.get("tokenUsage").and_then(|usage| usage.get("last"));
         let count = |name: &str| {
             last.and_then(|last| last.get(name))
@@ -237,6 +246,13 @@ impl Shared {
                             events.push(Event::Thinking(full.chars().skip(have).collect()));
                         }
                         state.finished = true;
+                    }
+                }
+                // Codex summarised its own context to make room.
+                "contextCompaction" => {
+                    if completed && !state.finished {
+                        state.finished = true;
+                        events.push(Event::Notice("Codex compacted its context.".to_owned()));
                     }
                 }
                 "commandExecution"
@@ -988,10 +1004,33 @@ impl Driver for CodexDriver {
             fold: Mutex::new(Fold::default()),
         });
         lock(&server.hub.threads).insert(thread, Arc::clone(&shared));
+        // What Codex's own configuration gives the thread, to go back to
+        // after a turn that ran with less or with more. It is known when
+        // the thread was started, or continued as it was left, without
+        // anything of GoshCoder's applied.
+        let consult = spec.role == Role::Consult;
+        let plain = !consult && (spec.resume.is_none() || spec.permissions == Permissions::Ask);
+        let defaults = match (answer.get("approvalPolicy"), answer.get("sandbox")) {
+            (Some(approval), Some(sandbox)) if plain => Some((approval.clone(), sandbox.clone())),
+            _ => None,
+        };
         Ok(Box::new(CodexSession {
             server,
             shared,
             notice,
+            permissions: if consult {
+                Permissions::ReadOnly
+            } else {
+                spec.permissions
+            },
+            applied: if consult {
+                Permissions::ReadOnly
+            } else if spec.resume.is_some() {
+                spec.permissions
+            } else {
+                Permissions::Ask
+            },
+            defaults,
         }))
     }
 }
@@ -1001,6 +1040,26 @@ struct CodexSession {
     shared: Arc<Shared>,
     /// Said at the start of the first turn, then dropped.
     notice: Option<String>,
+    /// What the next turn may do without asking, what the thread was last
+    /// told, and what Codex's own configuration gives it.
+    permissions: Permissions,
+    applied: Permissions,
+    defaults: Option<(Value, Value)>,
+}
+
+impl CodexSession {
+    /// The approval policy and sandbox to give the next turn, which then
+    /// stay the thread's until another turn changes them; `None` when the
+    /// thread already has what is wanted.
+    fn posture(&self) -> Option<(Value, Value)> {
+        match self.permissions {
+            Permissions::ReadOnly => Some((json!("never"), json!({"type": "readOnly"}))),
+            // Codex's own names for what its `--yolo` runs with.
+            Permissions::Full => Some((json!("never"), json!({"type": "dangerFullAccess"}))),
+            Permissions::Ask if self.applied != Permissions::Ask => self.defaults.clone(),
+            Permissions::Ask => None,
+        }
+    }
 }
 
 impl Session for CodexSession {
@@ -1018,6 +1077,7 @@ impl Session for CodexSession {
             self.shared.emit(Event::Notice(notice));
         }
         let connection = &self.server.connection;
+        let posture = self.posture();
         let params = |effort: &str| {
             let mut params = json!({
                 "threadId": self.shared.thread,
@@ -1025,6 +1085,10 @@ impl Session for CodexSession {
             });
             if !effort.is_empty() {
                 params["effort"] = json!(effort_name(effort));
+            }
+            if let Some((approval, sandbox)) = &posture {
+                params["approvalPolicy"] = approval.clone();
+                params["sandboxPolicy"] = sandbox.clone();
             }
             params
         };
@@ -1046,6 +1110,7 @@ impl Session for CodexSession {
         };
         let turn = text(started.get("turn"), "id");
         lock(&self.shared.fold).turn.clone_from(&turn);
+        self.applied = self.permissions;
         Ok(Running {
             events: receiver,
             control: Arc::new(CodexControl {
@@ -1054,6 +1119,48 @@ impl Session for CodexSession {
                 turn,
             }),
         })
+    }
+
+    /// A turn carries its own approval policy and sandbox, so the change
+    /// is made with the next one. Going back to asking needs what Codex's
+    /// configuration gives the thread, which is not known for a thread that
+    /// was continued while it had something else.
+    fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+        if permissions == Permissions::Ask
+            && self.applied != Permissions::Ask
+            && self.defaults.is_none()
+        {
+            return Ok(false);
+        }
+        self.permissions = permissions;
+        Ok(true)
+    }
+
+    /// `thread/compact/start`: Codex reports it as a turn of its own.
+    fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            ..Fold::default()
+        };
+        let connection = &self.server.connection;
+        let asked = connection.request(
+            "thread/compact/start",
+            json!({"threadId": self.shared.thread}),
+            REQUEST_TIMEOUT,
+        );
+        if let Err(failure) = asked {
+            lock(&self.shared.fold).events = None;
+            return Err(failure);
+        }
+        Ok(Some(Running {
+            events: receiver,
+            control: Arc::new(CodexControl {
+                connection: Arc::clone(connection),
+                shared: Arc::clone(&self.shared),
+                turn: String::new(),
+            }),
+        }))
     }
 
     fn close(&mut self) {
@@ -1209,6 +1316,7 @@ mod tests {
             send,
             "thread/tokenUsage/updated",
             json!({"tokenUsage": {
+                "modelContextWindow": 272_000,
                 "last": {"inputTokens": 1000, "cachedInputTokens": 600, "outputTokens": 50,
                          "reasoningOutputTokens": 20, "totalTokens": 1050},
                 "total": {"inputTokens": 9000, "cachedInputTokens": 600, "outputTokens": 500,
@@ -1229,6 +1337,10 @@ mod tests {
             cwd: std::env::temp_dir(),
             model: agents::DEFAULT_MODEL.to_owned(),
             role,
+            permissions: match role {
+                Role::Consult => Permissions::ReadOnly,
+                Role::Coding => Permissions::Ask,
+            },
             resume: None,
             instructions: String::new(),
         }
@@ -1401,6 +1513,7 @@ mod tests {
             ),
             (400, 600, 50)
         );
+        assert!(events.contains(&Event::Window(272_000)), "{events:?}");
     }
 
     #[test]
@@ -1645,6 +1758,104 @@ mod tests {
                 PROVIDER_ID.to_owned(),
                 vec![("gpt-sol".to_owned(), "GPT Sol".to_owned())]
             )]
+        );
+    }
+
+    #[test]
+    fn what_a_turn_may_do_without_asking_goes_with_the_turn_and_can_be_put_back() {
+        // A server that reports what its configuration gives a thread.
+        let fake = agent(
+            false,
+            Arc::new(|frame, send| {
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("thread/start" | "thread/resume") => send(json!({"id": id, "result": {
+                        "thread": {"id": "thr_1"}, "approvalPolicy": "on-request",
+                        "sandbox": {"type": "workspaceWrite", "networkAccess": false}}})),
+                    Some("thread/compact/start") => {
+                        send(json!({"id": id, "result": {}}));
+                        notify(
+                            send,
+                            "item/completed",
+                            json!({"item": {"type": "contextCompaction", "id": "k1"}}),
+                        );
+                        completed(send, "completed", Value::Null);
+                    }
+                    _ => playing(plan(), |_, send| completed(send, "completed", Value::Null))(
+                        frame, send,
+                    ),
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a thread");
+        // The thread itself is started as Codex is configured.
+        let started = &fake.frames("thread/start")[0]["params"];
+        assert!(started.get("sandbox").is_none() && started.get("approvalPolicy").is_none());
+        collect(&session.send("go", "").expect("a turn").events);
+        let full = &fake.frames("turn/start")[0]["params"];
+        assert_eq!(full["approvalPolicy"], "never");
+        assert_eq!(full["sandboxPolicy"], json!({"type": "dangerFullAccess"}));
+
+        // Back to asking: what the configuration gave is put back.
+        assert!(
+            session
+                .set_permissions(Permissions::Ask)
+                .expect("an answer")
+        );
+        collect(&session.send("again", "").expect("a turn").events);
+        let asking = &fake.frames("turn/start")[1]["params"];
+        assert_eq!(asking["approvalPolicy"], "on-request");
+        assert_eq!(
+            asking["sandboxPolicy"],
+            json!({"type": "workspaceWrite", "networkAccess": false})
+        );
+        // Still asking: nothing more to say.
+        collect(&session.send("more", "").expect("a turn").events);
+        assert!(
+            fake.frames("turn/start")[2]["params"]
+                .get("approvalPolicy")
+                .is_none()
+        );
+        // Planning: read-only, and nobody asked.
+        assert!(
+            session
+                .set_permissions(Permissions::ReadOnly)
+                .expect("an answer")
+        );
+        collect(&session.send("plan", "").expect("a turn").events);
+        let planning = &fake.frames("turn/start")[3]["params"];
+        assert_eq!(planning["approvalPolicy"], "never");
+        assert_eq!(planning["sandboxPolicy"], json!({"type": "readOnly"}));
+
+        // Compaction is Codex's own, asked for by its own request.
+        let running = session.compact("").expect("asked").expect("it can");
+        let events = collect(&running.events);
+        assert_eq!(
+            fake.frames("thread/compact/start")[0]["params"]["threadId"],
+            "thr_1"
+        );
+        assert!(events.contains(&Event::Notice("Codex compacted its context.".to_owned())));
+
+        // A thread continued while it ran without asking: what Codex's
+        // configuration would give it is not known, so asking again is
+        // another thread's to do.
+        let mut resumed = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                resume: Some("thr_1".to_owned()),
+                ..spec(Role::Coding)
+            })
+            .expect("a thread");
+        assert!(
+            !resumed
+                .set_permissions(Permissions::Ask)
+                .expect("an answer")
         );
     }
 

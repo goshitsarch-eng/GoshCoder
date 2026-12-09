@@ -13,11 +13,21 @@ What a turn does is chosen by words in the prompt:
   "quota"       fails with the allowance used up
   "vanish"      the server exits in the middle of the turn
 FAKE_CODEX_ACCOUNT chooses what account/read reports: "chatgpt" (default),
-"apikey" or "none". A thread started read-only (a consultation) answers in
-the advisor's format and never touches anything.
+"apikey" or "none". A turn that runs read-only never touches anything: asked
+to plan ("[Planning] ..."), it answers with a plan; otherwise (a consultation)
+it answers in the advisor's format. A turn given approvalPolicy "never" with
+full access asks for nothing.
 """
 import json, os, sys, threading, time, uuid
+import re
 
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
+
+PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_CODEX_LOG")
 DELAY = float(os.environ.get("FAKE_CODEX_DELAY", "0.05"))
 ACCOUNT = os.environ.get("FAKE_CODEX_ACCOUNT", "chatgpt")
@@ -93,6 +103,8 @@ def finish(thread, turn, status="completed", error=None):
 def run_turn(thread, turn, text):
     info = threads[thread]
     info["interrupted"] = False
+    read_only = info.get("sandbox") == "read-only" or info.get("policy") == "readOnly"
+    unrestricted = info.get("approval") == "never" and info.get("policy") == "dangerFullAccess"
     info["turns"] += 1
     lower = text.lower()
     time.sleep(DELAY)
@@ -100,7 +112,10 @@ def run_turn(thread, turn, text):
         if "quota" in lower:
             return finish(thread, turn, "failed", {"message": "You've hit your usage limit. Try again later.",
                                                    "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None})
-        if info.get("sandbox") == "read-only":
+        if read_only and lower.startswith("[planning]"):
+            say(thread, turn, PLAN)
+            return finish(thread, turn)
+        if read_only:
             info["said"] = info.get("said", "") + "\n" + lower + "\n" + (info.get("instructions") or "").lower()
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
@@ -135,7 +150,7 @@ def run_turn(thread, turn, text):
             return finish(thread, turn)
 
         greeting = "hello"
-        if "ask" in lower:
+        if wants("ask", lower):
             answer = request(thread, turn, "item/tool/requestUserInput", itemId="q_" + uuid.uuid4().hex[:6], isBlocking=True,
                              autoResolutionMs=None,
                              questions=[{"id": "greeting", "header": "Greeting", "question": "Which greeting should the file hold?",
@@ -152,7 +167,7 @@ def run_turn(thread, turn, text):
         item = "patch_" + uuid.uuid4().hex[:8]
         changes = [{"path": target, "kind": {"type": "update", "move_path": None} if exists else {"type": "add"}, "diff": diff}]
         notify(thread, turn, "item/started", item={"type": "fileChange", "id": item, "status": "inProgress", "changes": changes})
-        if "approve" in lower:
+        if wants("approve", lower) and not unrestricted:
             decision = request(thread, turn, "item/fileChange/requestApproval", itemId=item, startedAtMs=int(time.time() * 1000),
                                reason=None, grantRoot=None).get("decision")
             if decision not in ("accept", "acceptForSession"):
@@ -165,7 +180,7 @@ def run_turn(thread, turn, text):
         with open(target, "w") as handle:
             handle.write(new)
         notify(thread, turn, "item/completed", item={"type": "fileChange", "id": item, "status": "completed", "changes": changes})
-        say(thread, turn, "hello.txt is written.")
+        say(thread, turn, "hello.txt is written." + (" [DONE:1] [DONE:2]" if "[done:" in lower else ""))
         finish(thread, turn)
     except BrokenPipeError:
         os._exit(0)
@@ -199,12 +214,22 @@ def handle(message):
         threads[thread] = {"cwd": params.get("cwd") or os.getcwd(), "sandbox": params.get("sandbox"),
                            "instructions": params.get("developerInstructions"), "interrupted": False, "turns": 0, "turn": None}
         send({"id": number, "result": {"thread": {"id": thread, "sessionId": thread, "preview": "", "ephemeral": False,
-                                                 "modelProvider": "openai", "createdAt": int(time.time())}}})
+                                                 "modelProvider": "openai", "createdAt": int(time.time())},
+                                       "approvalPolicy": params.get("approvalPolicy") or "on-request",
+                                       "sandbox": {"type": "readOnly"} if params.get("sandbox") == "read-only"
+                                       else {"type": "workspaceWrite", "networkAccess": False},
+                                       "model": params.get("model") or "gpt-6.1-sol", "modelProvider": "openai",
+                                       "cwd": params.get("cwd") or os.getcwd()}})
         send({"method": "thread/started", "params": {"thread": {"id": thread}}})
     elif method == "turn/start":
         thread = params["threadId"]
         turn = "turn_" + uuid.uuid4().hex[:8]
         threads[thread]["turn"] = turn
+        # A turn's approval policy and sandbox stay the thread's.
+        if params.get("approvalPolicy"):
+            threads[thread]["approval"] = params["approvalPolicy"]
+        if params.get("sandboxPolicy"):
+            threads[thread]["policy"] = params["sandboxPolicy"].get("type")
         text = "\n".join(part.get("text", "") for part in params.get("input", []))
         send({"id": number, "result": {"turn": {"id": turn, "status": "inProgress", "items": [], "error": None}}})
         send({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "status": "inProgress", "items": []}}})
@@ -216,6 +241,15 @@ def handle(message):
         if info:
             info["interrupted"] = True
         send({"id": number, "result": {}})
+    elif method == "thread/compact/start":
+        thread = params["threadId"]
+        turn = "turn_" + uuid.uuid4().hex[:8]
+        send({"id": number, "result": {}})
+        item = "compact_" + uuid.uuid4().hex[:6]
+        notify(thread, turn, "item/started", item={"type": "contextCompaction", "id": item})
+        notify(thread, turn, "item/completed", item={"type": "contextCompaction", "id": item})
+        send({"method": "turn/completed", "params": {"threadId": thread,
+              "turn": {"id": turn, "status": "completed", "items": [], "error": None}}})
     elif method == "thread/unsubscribe":
         send({"id": number, "result": {"status": "unsubscribed"}})
     elif number is not None:

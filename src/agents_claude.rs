@@ -57,7 +57,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -69,7 +69,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     agents::{
         self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
-        Finish, Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        Finish, Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd,
+        ToolStart,
     },
     agents_relay::{self, Asked, Relay, Respond},
     agents_rpc::{lock, text},
@@ -268,6 +269,11 @@ struct Shared {
     known: AtomicBool,
     /// What it wrote that was not a line of JSON, and its standard error.
     noise: Mutex<VecDeque<String>>,
+    /// Which run of the program is the session's now. A run that was
+    /// replaced (for another level of reasoning or of permissions) may
+    /// still be on its way out; what it says and its ending are not the
+    /// session's any more.
+    run: AtomicU64,
 }
 
 impl Shared {
@@ -304,15 +310,29 @@ impl Shared {
             .get("parent_tool_use_id")
             .is_some_and(|parent| !parent.is_null());
         match text(Some(line), "type").as_str() {
-            "system" => {
-                if text(Some(line), "subtype") == "init" {
+            "system" => match text(Some(line), "subtype").as_str() {
+                "init" => {
                     let session = text(Some(line), "session_id");
                     if !session.is_empty() {
                         *lock(&self.session) = session;
                     }
                     self.known.store(true, Ordering::Release);
                 }
-            }
+                // Claude Code summarised its own context to make room.
+                "compact_boundary" => {
+                    let before = line
+                        .get("compact_metadata")
+                        .and_then(|metadata| metadata.get("pre_tokens"))
+                        .and_then(Value::as_u64);
+                    self.emit(Event::Notice(match before {
+                        Some(tokens) => {
+                            format!("{NAME} compacted its context, which held {tokens} tokens.")
+                        }
+                        None => format!("{NAME} compacted its context."),
+                    }));
+                }
+                _ => {}
+            },
             "stream_event" if !nested => self.streamed(line.get("event")),
             "assistant" if !nested => self.said(line.get("message")),
             "user" if !nested => self.returned(line.get("message")),
@@ -510,6 +530,9 @@ impl Shared {
         if let Some(notice) = notice {
             self.emit(Event::Notice(notice));
         }
+        if let Some(window) = context_window(line) {
+            self.emit(Event::Window(window));
+        }
         self.abandon_requests("The turn is over.");
         self.emit(Event::Finished(Finish { outcome, usage }));
     }
@@ -582,6 +605,20 @@ fn remainder(streamed: &str, done: &mut usize, whole: &str) -> String {
         .strip_prefix(unclaimed)
         .unwrap_or(if unclaimed.is_empty() { whole } else { "" })
         .to_owned()
+}
+
+/// The context size of the model that did the turn's work, from the
+/// result's `modelUsage`: the model that wrote the most, where a smaller
+/// one helped on the side.
+fn context_window(result: &Value) -> Option<u64> {
+    let count = |model: &Value, name: &str| model.get(name).and_then(Value::as_u64).unwrap_or(0);
+    result
+        .get("modelUsage")
+        .and_then(Value::as_object)?
+        .values()
+        .filter(|model| count(model, "contextWindow") > 0)
+        .max_by_key(|model| (count(model, "outputTokens"), count(model, "contextWindow")))
+        .map(|model| count(model, "contextWindow"))
 }
 
 fn usage_of(usage: &Value) -> llm::Usage {
@@ -927,6 +964,10 @@ impl Driver for ClaudeDriver {
         NAME
     }
 
+    fn compaction_takes_instructions(&self) -> bool {
+        true
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let resumed = spec.resume.is_some();
@@ -942,18 +983,17 @@ impl Driver for ClaudeDriver {
             fold: Mutex::new(Fold::default()),
             known: AtomicBool::new(resumed),
             noise: Mutex::new(VecDeque::new()),
+            run: AtomicU64::new(0),
         });
         // Files the run is pointed at: its instructions, and where to find
         // the helper that asks. Only the user can read them.
         let files = private_directory()?;
         let mut arguments = Vec::new();
+        let mut asking = Vec::new();
         let mut instructions = spec.instructions.trim().to_owned();
         let mut registration = None;
         match spec.role {
             Role::Consult => {
-                arguments.extend(
-                    ["--tools", READING_TOOLS, "--disallowedTools", "mcp__*"].map(str::to_owned),
-                );
                 if !instructions.is_empty() {
                     instructions.push_str(agents::READ_ONLY_RULE);
                 }
@@ -974,7 +1014,7 @@ impl Driver for ClaudeDriver {
                         }),
                     );
                     write_private(&config, &json!({"mcpServers": servers}).to_string())?;
-                    arguments.extend([
+                    asking.extend([
                         "--mcp-config".to_owned(),
                         config.to_string_lossy().into_owned(),
                         "--permission-prompt-tool".to_owned(),
@@ -999,6 +1039,11 @@ impl Driver for ClaudeDriver {
             shared,
             cwd,
             arguments,
+            asking,
+            permissions: match spec.role {
+                Role::Consult => Permissions::ReadOnly,
+                Role::Coding => spec.permissions,
+            },
             files,
             process: None,
             stop_grace: self.stop_grace,
@@ -1058,6 +1103,10 @@ struct ClaudeSession {
     cwd: PathBuf,
     /// What every run of this session is started with.
     arguments: Vec<String>,
+    /// What points a run at the helper that asks the user.
+    asking: Vec<String>,
+    /// What the next run may do without asking.
+    permissions: Permissions,
     files: PathBuf,
     process: Option<Arc<Process>>,
     stop_grace: Duration,
@@ -1097,6 +1146,20 @@ impl ClaudeSession {
         if !effort.is_empty() {
             arguments.extend(["--effort".to_owned(), effort.to_owned()]);
         }
+        match self.permissions {
+            // Only the tools that read, none of an MCP server's, and
+            // nobody to ask.
+            Permissions::ReadOnly => arguments.extend(
+                ["--tools", READING_TOOLS, "--disallowedTools", "mcp__*"].map(str::to_owned),
+            ),
+            Permissions::Ask => arguments.extend(self.asking.iter().cloned()),
+            // Claude Code's own mode for running without asking. What it
+            // still asks about in that mode is still put to the user.
+            Permissions::Full => {
+                arguments.extend(["--permission-mode", "bypassPermissions"].map(str::to_owned));
+                arguments.extend(self.asking.iter().cloned());
+            }
+        }
         arguments.extend(self.arguments.iter().cloned());
         let started = (self.launcher)(&Launch {
             arguments,
@@ -1110,11 +1173,14 @@ impl ClaudeSession {
             effort: effort.to_owned(),
         });
         lock(&self.shared.noise).clear();
+        let run = self.shared.run.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(errors) = started.errors {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
                 for line in BufReader::new(errors).lines().map_while(Result::ok) {
-                    shared.note(line);
+                    if shared.run.load(Ordering::Acquire) == run {
+                        shared.note(line);
+                    }
                 }
             });
         }
@@ -1122,7 +1188,11 @@ impl ClaudeSession {
         let reading = Arc::clone(&process);
         let output = started.output;
         thread::spawn(move || {
+            let current = || shared.run.load(Ordering::Acquire) == run;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if !current() {
+                    continue;
+                }
                 match serde_json::from_str::<Value>(&line) {
                     Ok(value) if value.is_object() => shared.line(&value),
                     _ if !line.trim().is_empty() => shared.note(line),
@@ -1132,20 +1202,20 @@ impl ClaudeSession {
             reading.alive.store(false, Ordering::Release);
             // Its last words may still be on their way.
             thread::sleep(Duration::from_millis(50));
-            shared.exited();
+            if current() {
+                shared.exited();
+            }
         });
         self.process = Some(Arc::clone(&process));
         Ok(process)
     }
 }
 
-impl Session for ClaudeSession {
-    fn id(&self) -> String {
-        lock(&self.shared.session).clone()
-    }
+impl ClaudeSession {
+    /// Sends one line to the run and starts reading the turn it begins.
+    fn start(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        let process = self.process(effort)?;
 
-    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
-        let process = self.process(effort_name(effort))?;
         let (events, receiver) = mpsc::channel();
         *lock(&self.shared.fold) = Fold {
             events: Some(events),
@@ -1176,6 +1246,49 @@ impl Session for ClaudeSession {
                 stop_grace: self.stop_grace,
             }),
         })
+    }
+}
+
+impl Session for ClaudeSession {
+    fn id(&self) -> String {
+        lock(&self.shared.session).clone()
+    }
+
+    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        self.start(message, effort_name(effort))
+    }
+
+    /// The mode is set when a run starts, so the run is ended; the next
+    /// message starts another that continues the session.
+    fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+        if self.permissions != permissions {
+            self.permissions = permissions;
+            if let Some(process) = self.process.take() {
+                process.stop(self.stop_grace);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `/compact` is a command Claude Code runs itself, sent as a message,
+    /// with what to keep after it.
+    fn compact(&mut self, instructions: &str) -> Result<Option<Running>, Failure> {
+        let effort = self
+            .process
+            .as_ref()
+            .map(|process| process.effort.clone())
+            .unwrap_or_default();
+        // One line: the command ends where the line does.
+        let instructions = instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = if instructions.is_empty() {
+            "/compact".to_owned()
+        } else {
+            format!("/compact {instructions}")
+        };
+        self.start(&command, &effort).map(Some)
     }
 
     fn close(&mut self) {
@@ -1376,6 +1489,10 @@ mod tests {
             cwd: std::env::temp_dir(),
             model: agents::DEFAULT_MODEL.to_owned(),
             role,
+            permissions: match role {
+                Role::Consult => Permissions::ReadOnly,
+                Role::Coding => Permissions::Ask,
+            },
             resume: None,
             instructions: String::new(),
         }
@@ -1407,9 +1524,13 @@ mod tests {
     }
 
     fn result(subtype: &str, words: &str, is_error: bool) -> Value {
+        // The model that did the work, and a smaller one that helped.
         json!({"type": "result", "subtype": subtype, "is_error": is_error, "result": words,
                "session_id": "sess-1", "num_turns": 1, "total_cost_usd": 0.0,
-               "usage": {"input_tokens": 9, "output_tokens": 9}})
+               "usage": {"input_tokens": 9, "output_tokens": 9},
+               "modelUsage": {
+                   "claude-helper": {"outputTokens": 3, "contextWindow": 200_000},
+                   "claude-main": {"outputTokens": 40, "contextWindow": 1_000_000}}})
     }
 
     fn delta(kind: &str, field: &str, words: &str) -> Value {
@@ -1562,6 +1683,9 @@ mod tests {
             ),
             (100, 600, 20)
         );
+        // How large the context of the model that did the work is.
+        assert!(events.contains(&Event::Window(1_000_000)), "{events:?}");
+        assert!(!events.contains(&Event::Window(200_000)));
         // The session's id is the one Claude Code reports.
         assert_eq!(session.id(), "sess-1");
 
@@ -1784,6 +1908,119 @@ mod tests {
         session.close();
         assert_eq!(answer_from(helper)["behavior"], "deny");
         assert!(!config.exists());
+    }
+
+    #[test]
+    fn what_a_run_may_do_without_asking_is_claude_codes_own_mode_for_it() {
+        let relay = Relay::start().expect("a relay");
+        let fake = fake(
+            Arc::new(|line, say| {
+                let said = line["message"]["content"].as_str().unwrap_or_default();
+                if said == "/compact" || said.starts_with("/compact ") {
+                    say(
+                        json!({"type": "system", "subtype": "compact_boundary", "session_id": "sess-1",
+                               "compact_metadata": {"trigger": "manual", "pre_tokens": 150_000}}),
+                    );
+                }
+                say(result("success", "", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, Some(relay));
+        let mut session = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        collect(&session.send("go", "").expect("a turn").events);
+        let launch = |index: usize| lock(&fake.launches)[index].clone();
+        assert_eq!(
+            flag(&launch(0), "--permission-mode"),
+            Some("bypassPermissions")
+        );
+        // What it still asks about in that mode still reaches the user.
+        assert_eq!(
+            flag(&launch(0), "--permission-prompt-tool"),
+            Some("mcp__goshcoder__approve")
+        );
+
+        // Asking again: another run, which continues the session and is
+        // started as Claude Code is configured.
+        assert!(
+            session
+                .set_permissions(Permissions::Ask)
+                .expect("an answer")
+        );
+        collect(&session.send("again", "").expect("a turn").events);
+        assert_eq!(flag(&launch(1), "--permission-mode"), None);
+        assert_eq!(flag(&launch(1), "--resume"), Some("sess-1"));
+        assert!(flag(&launch(1), "--permission-prompt-tool").is_some());
+
+        // Planning: the tools that read, and nobody to ask.
+        assert!(
+            session
+                .set_permissions(Permissions::ReadOnly)
+                .expect("an answer")
+        );
+        collect(&session.send("plan", "").expect("a turn").events);
+        assert_eq!(flag(&launch(2), "--tools"), Some("Read,Glob,Grep"));
+        assert_eq!(flag(&launch(2), "--permission-prompt-tool"), None);
+        assert_eq!(flag(&launch(2), "--resume"), Some("sess-1"));
+        // The same level again changes nothing and starts nothing.
+        assert!(
+            session
+                .set_permissions(Permissions::ReadOnly)
+                .expect("an answer")
+        );
+        collect(&session.send("more", "").expect("a turn").events);
+        assert_eq!(lock(&fake.launches).len(), 3);
+
+        // Compaction is Claude Code's own command, sent as a message.
+        let running = session.compact("").expect("asked").expect("it can");
+        let events = collect(&running.events);
+        assert_eq!(
+            lock(&fake.heard).last().expect("a line")["message"]["content"],
+            "/compact"
+        );
+        assert!(events.contains(&Event::Notice(
+            "Claude Code compacted its context, which held 150000 tokens.".to_owned()
+        )));
+        // What to keep goes after the command, on its line.
+        let running = session
+            .compact("keep the\ntest names")
+            .expect("asked")
+            .expect("it can");
+        collect(&running.events);
+        assert_eq!(
+            lock(&fake.heard).last().expect("a line")["message"]["content"],
+            "/compact keep the test names"
+        );
+    }
+
+    #[test]
+    fn a_run_that_was_replaced_does_not_end_the_turn_of_the_one_that_replaced_it() {
+        // The second run answers only after the first has had time to go.
+        let fake = fake(
+            Arc::new(|line, say| {
+                if line["message"]["content"] == "second" {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                say(result("success", "", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        collect(&session.send("first", "low").expect("a turn").events);
+        // Another level of reasoning: the first run is told to leave, and
+        // leaves while the second is at work.
+        let events = collect(&session.send("second", "high").expect("a turn").events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed, "{events:?}");
+        assert_eq!(lock(&fake.launches).len(), 2);
     }
 
     #[test]

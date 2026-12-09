@@ -26,7 +26,13 @@
 //! - `session/cancel`;
 //! - `session/set_config_option` (and the older `session/set_mode`) for the
 //!   model, the thinking level and the planning mode, each chosen from what
-//!   the agent itself lists.
+//!   the agent itself lists;
+//! - for work the user chose to run with full permissions, the agent's own
+//!   switch for that where it has one. Antigravity's is a flag of `agy acp`,
+//!   `--dangerously-skip-permissions` ("Auto-approve all tool permission
+//!   requests"). It holds for every session of one run of the agent, so that
+//!   work gets a run of its own, and a session that is to ask, or only to
+//!   read, is never served by it.
 //!
 //! The driver is written against the protocol, not against Antigravity:
 //! what is specific to it is one [`Profile`].
@@ -35,8 +41,8 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -48,7 +54,7 @@ use serde_json::{Value, json};
 use crate::{
     agents::{
         self, Activity, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
-        Outcome, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        Outcome, Permissions, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, RpcError, lock, text},
     llm,
@@ -82,6 +88,9 @@ pub struct Profile {
     /// Whether a prompt sent while a turn runs joins that turn. The protocol
     /// does not say; Antigravity documents that it does.
     pub steers: bool,
+    /// The arguments that start the agent approving every step itself,
+    /// where it documents some; empty where it does not.
+    pub approving: &'static [&'static str],
 }
 
 /// Antigravity, as `agy acp`.
@@ -91,6 +100,7 @@ pub const ANTIGRAVITY: Profile = Profile {
     name: "Antigravity",
     signed_out: "Antigravity is not signed in. Run `agy` in a terminal and sign in there, then send the message again.",
     steers: true,
+    approving: &["--dangerously-skip-permissions"],
 };
 
 const NOT_INSTALLED: &str = "Antigravity's command-line agent is not installed, or `agy` is not on PATH. Install it from https://antigravity.google/docs/install, run `agy` once and sign in, then try again.";
@@ -466,6 +476,9 @@ struct Shared {
     fold: Mutex<Fold>,
     /// Tokens in the agent's context, as it last reported them.
     used: AtomicU64,
+    /// Whether the user chose to let the agent run without asking, so its
+    /// requests for permission are answered yes here.
+    allow_all: AtomicBool,
 }
 
 /// Which of two prompts' ends is the turn's. An interrupted turn was
@@ -500,6 +513,9 @@ impl Shared {
             "usage_update" => {
                 if let Some(used) = update.get("used").and_then(Value::as_u64) {
                     self.used.store(used, Ordering::Relaxed);
+                }
+                if let Some(size) = update.get("size").and_then(Value::as_u64) {
+                    self.emit(Event::Window(size));
                 }
             }
             "notice" => {
@@ -639,6 +655,29 @@ impl Shared {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // The user's standing answer, when they chose to run the agent
+        // without asking: the narrowest yes it offers.
+        if self.allow_all.load(Ordering::Acquire)
+            && let Some(option) =
+                params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        let kind = |wanted: &str| {
+                            options
+                                .iter()
+                                .find(|option| text(Some(option), "kind") == wanted)
+                        };
+                        kind("allow_once").or_else(|| kind("allow_always"))
+                    })
+        {
+            let _ = connection.respond(
+                request,
+                json!({"outcome": {"outcome": "selected",
+                                   "optionId": text(Some(option), "optionId")}}),
+            );
+            return;
+        }
         let id = format!("permission-{}", request.to_string().trim_matches('"'));
         let (title, detail) = {
             let mut fold = lock(&self.fold);
@@ -703,11 +742,24 @@ impl Shared {
     /// Every request for permission still open is answered as the protocol
     /// asks of a turn that is being stopped.
     fn abandon_requests(&self, connection: &Connection) {
-        let pending = std::mem::take(&mut lock(&self.fold).pending);
-        for (ask, request) in pending {
+        for request in self.withdraw_requests() {
             let _ = connection.respond(&request, json!({"outcome": {"outcome": "cancelled"}}));
-            self.emit(Event::Settled { id: ask });
         }
+    }
+
+    /// Takes back from the user every request for permission still open,
+    /// and returns them to be answered. The taking back is said first: once
+    /// the agent is told to stop it may end the turn at once, and nothing
+    /// said after a turn's end is heard.
+    fn withdraw_requests(&self) -> Vec<Value> {
+        let pending = std::mem::take(&mut lock(&self.fold).pending);
+        pending
+            .into_iter()
+            .map(|(ask, request)| {
+                self.emit(Event::Settled { id: ask });
+                request
+            })
+            .collect()
     }
 
     fn failure(&self, error: &RpcError) -> Failure {
@@ -906,45 +958,91 @@ struct Agent {
 
 /// An agent that speaks the Agent Client Protocol on its standard streams.
 pub struct AcpDriver {
+    runs: Arc<Runs>,
+}
+
+/// What the driver and its sessions share: how the agent is started, and
+/// the runs of it there are.
+struct Runs {
     profile: Profile,
     launcher: Launcher,
-    agent: Mutex<Option<Arc<Agent>>>,
-    notes: Option<agents::ModelNotes>,
+    /// Starts the agent so that it approves every step itself, where it has
+    /// a way to be started so. That holds for every session of the run, so
+    /// it serves only work the user chose to run with full permissions.
+    /// Without one, that work shares the ordinary run and its requests for
+    /// permission are answered yes here.
+    approving_launcher: Option<Launcher>,
+    asking: Mutex<Option<Arc<Agent>>>,
+    approving: Mutex<Option<Arc<Agent>>>,
+    notes: OnceLock<agents::ModelNotes>,
 }
 
 impl AcpDriver {
     /// The driver for the `agy` program on this computer.
     pub fn antigravity(lookup: agents::Lookup) -> Self {
-        Self::with_launcher(
-            ANTIGRAVITY,
+        let start = |extra: &'static [&'static str]| -> Launcher {
+            let lookup = Arc::clone(&lookup);
             Arc::new(move || {
                 let binary = find_binary(|name| lookup(name))
                     .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
-                agents_rpc::spawn(&binary, &["acp"], ANTIGRAVITY.name, NOT_INSTALLED)
-            }),
-        )
+                let arguments = [&["acp"], extra].concat();
+                agents_rpc::spawn(&binary, &arguments, ANTIGRAVITY.name, NOT_INSTALLED)
+            })
+        };
+        Self::with_launchers(ANTIGRAVITY, start(&[]), Some(start(ANTIGRAVITY.approving)))
     }
 
+    /// A driver whose agent has no way to be started approving its own
+    /// steps: with full permissions its requests are answered yes here.
     pub fn with_launcher(profile: Profile, launcher: Launcher) -> Self {
+        Self::with_launchers(profile, launcher, None)
+    }
+
+    /// A driver with a second way to start the agent, in which it approves
+    /// every step itself.
+    pub fn with_launchers(
+        profile: Profile,
+        launcher: Launcher,
+        approving: Option<Launcher>,
+    ) -> Self {
         Self {
-            profile,
-            launcher,
-            agent: Mutex::new(None),
-            notes: None,
+            runs: Arc::new(Runs {
+                profile,
+                launcher,
+                approving_launcher: approving,
+                asking: Mutex::new(None),
+                approving: Mutex::new(None),
+                notes: OnceLock::new(),
+            }),
         }
     }
 
     /// Tells `notes` the models the agent lists, each time a session opens.
     #[must_use]
-    pub fn noting(mut self, notes: agents::ModelNotes) -> Self {
-        self.notes = Some(notes);
+    pub fn noting(self, notes: agents::ModelNotes) -> Self {
+        let _ = self.runs.notes.set(notes);
         self
     }
+}
 
-    /// The running agent, started and greeted if there is none.
-    fn agent(&self) -> Result<Arc<Agent>, Failure> {
+impl Runs {
+    /// Whether work at this level is served by the run that approves its
+    /// own steps.
+    fn approves(&self, role: Role, permissions: Permissions) -> bool {
+        self.approving_launcher.is_some()
+            && role == Role::Coding
+            && permissions == Permissions::Full
+    }
+
+    /// The running agent of the kind asked for, started and greeted if
+    /// there is none.
+    fn agent(&self, approving: bool) -> Result<Arc<Agent>, Failure> {
         let name = self.profile.name;
-        let mut slot = lock(&self.agent);
+        let (slot, launcher) = match (&self.approving_launcher, approving) {
+            (Some(launcher), true) => (&self.approving, launcher),
+            _ => (&self.asking, &self.launcher),
+        };
+        let mut slot = lock(slot);
         if let Some(agent) = slot.as_ref()
             && agent.connection.alive()
         {
@@ -961,7 +1059,7 @@ impl AcpDriver {
             let hub = Arc::clone(&hub);
             Arc::new(move |failure| hub.lost(failure))
         };
-        let connection = Connection::start((self.launcher)()?, name, true, handler, lost);
+        let connection = Connection::start(launcher()?, name, true, handler, lost);
         let greeted = connection
             .call(
                 "initialize",
@@ -1022,24 +1120,13 @@ impl AcpDriver {
         *slot = Some(Arc::clone(&agent));
         Ok(agent)
     }
-}
 
-impl Driver for AcpDriver {
-    fn provider(&self) -> &'static str {
-        self.profile.provider
-    }
-
-    fn prefix(&self) -> &'static str {
-        self.profile.prefix
-    }
-
-    fn name(&self) -> &'static str {
-        self.profile.name
-    }
-
-    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+    /// Starts a session, or continues one, in the run of the agent that
+    /// serves what the session may do.
+    fn open(self: &Arc<Self>, spec: &Spec) -> Result<AcpSession, Failure> {
         let name = self.profile.name;
-        let agent = self.agent()?;
+        let approving = self.approves(spec.role, spec.permissions);
+        let agent = self.agent(approving)?;
         let profile = self.profile;
         let refused = |error: RpcError, doing: &str| {
             if error.code == AUTH_REQUIRED {
@@ -1102,31 +1189,78 @@ impl Driver for AcpDriver {
             profile,
             fold: Mutex::new(Fold::default()),
             used: AtomicU64::new(0),
+            allow_all: AtomicBool::new(false),
         });
         lock(&agent.hub.sessions).insert(session, Arc::clone(&shared));
+        let options = Options::read(&answer);
+        // The mode the agent put the session in, to go back to.
+        let initial_mode = options
+            .select("mode")
+            .map(|select| select.current.clone())
+            .filter(|mode| !mode.is_empty());
+        let initial_legacy_mode =
+            Some(text(answer.get("modes"), "currentModeId")).filter(|mode| !mode.is_empty());
         let mut session = AcpSession {
+            runs: Arc::clone(self),
+            spec: Spec {
+                resume: None,
+                instructions: String::new(),
+                ..spec.clone()
+            },
+            approving,
             agent,
             shared,
-            options: Options::read(&answer),
+            options,
             instructions,
+            initial_mode,
+            legacy_mode: initial_legacy_mode.clone(),
+            initial_legacy_mode,
         };
-        if let Some(notes) = &self.notes {
+        if let Some(notes) = self.notes.get() {
             notes(profile.provider, &session.options.models());
         }
         if let Err(failure) = session.configure(spec) {
             session.close();
             return Err(failure);
         }
-        Ok(Box::new(session))
+        Ok(session)
+    }
+}
+
+impl Driver for AcpDriver {
+    fn provider(&self) -> &'static str {
+        self.runs.profile.provider
+    }
+
+    fn prefix(&self) -> &'static str {
+        self.runs.profile.prefix
+    }
+
+    fn name(&self) -> &'static str {
+        self.runs.profile.name
+    }
+
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        Ok(Box::new(self.runs.open(spec)?))
     }
 }
 
 struct AcpSession {
+    runs: Arc<Runs>,
+    /// What the session was opened for, to open it again elsewhere.
+    spec: Spec,
+    /// Whether it is served by the run that approves its own steps.
+    approving: bool,
     agent: Arc<Agent>,
     shared: Arc<Shared>,
     options: Options,
     /// Sent with the first message, then dropped.
     instructions: String,
+    /// The mode the session began in, by the agent's picker and by its
+    /// older list of modes, and the mode last set in that list.
+    initial_mode: Option<String>,
+    initial_legacy_mode: Option<String>,
+    legacy_mode: Option<String>,
 }
 
 impl AcpSession {
@@ -1187,29 +1321,79 @@ impl AcpSession {
             };
             self.set("model", &value)?;
         }
-        if spec.role == Role::Consult {
-            let planning = self
-                .options
-                .select("mode")
-                .and_then(|select| Options::value_of(select, &["plan"]));
-            if let Some(value) = planning {
-                // An agent that will not plan is still held back: every
-                // request for permission in a consultation is declined.
-                let _ = self.set("mode", &value);
-            } else if let Some((mode, _)) = self
+        self.apply(match spec.role {
+            Role::Consult => Permissions::ReadOnly,
+            Role::Coding => spec.permissions,
+        });
+        Ok(())
+    }
+
+    /// Puts the session in the agent's mode for what it may do without
+    /// asking. Read-only is its planning mode, where it lists one (an agent
+    /// that does not is still held back: every request for permission is
+    /// then declined by the caller). Otherwise the mode the session began
+    /// in is put back. With full permissions a request the agent still
+    /// makes is answered yes here: the whole of it for an agent with no
+    /// switch of its own, and a net under the switch for one that has.
+    fn apply(&mut self, permissions: Permissions) {
+        self.shared
+            .allow_all
+            .store(permissions == Permissions::Full, Ordering::Release);
+        let planning = self
+            .options
+            .select("mode")
+            .and_then(|select| Options::value_of(select, &["plan"]));
+        let wanted = match permissions {
+            Permissions::ReadOnly => planning.clone(),
+            // The mode it began in, unless that was planning itself.
+            Permissions::Ask | Permissions::Full => self
+                .initial_mode
+                .clone()
+                .filter(|mode| Some(mode) != planning.as_ref())
+                .or_else(|| {
+                    let select = self.options.select("mode")?;
+                    Options::value_of(select, &["default"]).or_else(|| {
+                        select
+                            .values
+                            .iter()
+                            .map(|(value, _)| value.clone())
+                            .find(|value| Some(value) != planning.as_ref())
+                    })
+                }),
+        };
+        if let Some(value) = wanted {
+            let _ = self.set("mode", &value);
+            return;
+        }
+        // The older way of listing modes.
+        let is_plan = |id: &str, name: &str| plain(id) == "plan" || plain(name) == "plan";
+        let mode = match permissions {
+            Permissions::ReadOnly => self
                 .options
                 .modes
                 .iter()
-                .find(|(id, name)| plain(id) == "plan" || plain(name) == "plan")
-            {
-                let _ = self.agent.connection.request(
-                    "session/set_mode",
-                    json!({"sessionId": self.shared.session, "modeId": mode}),
-                    REQUEST_TIMEOUT,
-                );
+                .find(|(id, name)| is_plan(id, name))
+                .map(|(id, _)| id.clone()),
+            Permissions::Ask | Permissions::Full => {
+                self.initial_legacy_mode.clone().or_else(|| {
+                    self.options
+                        .modes
+                        .iter()
+                        .find(|(id, name)| !is_plan(id, name))
+                        .map(|(id, _)| id.clone())
+                })
+            }
+        };
+        if let Some(mode) = mode.filter(|mode| Some(mode) != self.legacy_mode.as_ref()) {
+            let set = self.agent.connection.request(
+                "session/set_mode",
+                json!({"sessionId": self.shared.session, "modeId": mode}),
+                REQUEST_TIMEOUT,
+            );
+            if set.is_ok() {
+                self.legacy_mode = Some(mode);
             }
         }
-        Ok(())
     }
 
     fn set_effort(&mut self, effort: &str) {
@@ -1254,7 +1438,42 @@ impl Session for AcpSession {
         })
     }
 
+    fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+        if self.runs.approves(self.spec.role, permissions) == self.approving {
+            self.apply(permissions);
+            self.spec.permissions = permissions;
+            return Ok(true);
+        }
+        // Whether the agent approves its own steps is settled when it is
+        // started, for every session of that run. The session is left
+        // where it is and continued in the run that does what is wanted.
+        let spec = Spec {
+            permissions,
+            resume: Some(self.id()),
+            ..self.spec.clone()
+        };
+        self.leave(true);
+        match self.runs.open(&spec) {
+            Ok(mut moved) => {
+                // What was to go with the first message still does.
+                moved.instructions = std::mem::take(&mut self.instructions);
+                *self = moved;
+                Ok(true)
+            }
+            // It cannot be continued there: the caller opens another.
+            Err(_) => Ok(false),
+        }
+    }
+
     fn close(&mut self) {
+        self.leave(false);
+    }
+}
+
+impl AcpSession {
+    /// Ends the session in the run that serves it. `wait` is for a session
+    /// about to be continued in another run, which should find it closed.
+    fn leave(&mut self, wait: bool) {
         lock(&self.agent.hub.sessions).remove(&self.shared.session);
         let connection = &self.agent.connection;
         if connection.alive() {
@@ -1264,16 +1483,21 @@ impl Session for AcpSession {
                 self.shared.abandon_requests(connection);
             }
             if self.agent.capabilities.close {
-                // Nothing depends on the answer.
                 let connection = Arc::clone(connection);
                 let session = self.shared.session.clone();
-                thread::spawn(move || {
+                let close = move || {
                     let _ = connection.call(
                         "session/close",
                         json!({"sessionId": session}),
                         Duration::from_secs(10),
                     );
-                });
+                };
+                if wait {
+                    close();
+                } else {
+                    // Nothing depends on the answer.
+                    thread::spawn(close);
+                }
             }
         }
         self.shared
@@ -1311,10 +1535,17 @@ impl Control for AcpControl {
 
     fn interrupt(&self) -> Result<(), Failure> {
         lock(&self.shared.fold).interrupted = true;
+        let open = self.shared.withdraw_requests();
         let sent = self
             .connection
             .notify("session/cancel", json!({"sessionId": self.shared.session}));
-        self.shared.abandon_requests(&self.connection);
+        // The protocol's order: the turn is cancelled, then each request it
+        // left open is answered `cancelled`.
+        for request in open {
+            let _ = self
+                .connection
+                .respond(&request, json!({"outcome": {"outcome": "cancelled"}}));
+        }
         sent
     }
 
@@ -1413,6 +1644,10 @@ mod tests {
             cwd: std::env::temp_dir(),
             model: agents::DEFAULT_MODEL.to_owned(),
             role,
+            permissions: match role {
+                Role::Consult => Permissions::ReadOnly,
+                Role::Coding => Permissions::Ask,
+            },
             resume: None,
             instructions: String::new(),
         }
@@ -1520,6 +1755,8 @@ mod tests {
             .collect::<String>();
         assert_eq!(texts, "Running the tests.\n\nAll pass.");
         assert!(events.contains(&Event::Thinking("Tests first.".to_owned())));
+        // How large the context is, as the agent says with its usage.
+        assert!(events.contains(&Event::Window(200_000)), "{events:?}");
         // Output streams as the content grows, then the whole is the result.
         assert!(events.contains(&Event::ToolOutput {
             id: "t1".to_owned(),
@@ -1747,6 +1984,169 @@ mod tests {
     }
 
     #[test]
+    fn full_permissions_answer_the_agents_requests_and_planning_is_its_planning_mode() {
+        let prompt = Arc::new(Mutex::new(Value::Null));
+        let asked = Arc::clone(&prompt);
+        let fake = agent(
+            true,
+            Arc::new(move |frame, send| {
+                let asked = Arc::clone(&asked);
+                playing(json!({}), move |frame, send| {
+                    *lock(&asked) = frame["id"].clone();
+                    send(
+                        json!({"id": 31, "method": "session/request_permission", "params": {
+                        "sessionId": "s1",
+                        "toolCall": {"toolCallId": "c1", "title": "cargo build", "kind": "execute"},
+                        "options": [
+                            {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                            {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}}),
+                    );
+                })(frame, send);
+                if frame.get("method").is_none() && frame["id"] == 31 {
+                    send(json!({"id": *lock(&prompt), "result": {"stopReason": "end_turn"}}));
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        // The mode the agent began in is left alone.
+        assert!(fake.frames("session/set_config_option").is_empty());
+        let events = collect(&session.send("build", "").expect("a turn").events);
+        // Nobody was asked: the narrowest yes was given.
+        assert!(!events.iter().any(|event| matches!(event, Event::Asked(_))));
+        assert_eq!(
+            fake.await_answers(1)[0]["result"],
+            json!({"outcome": {"outcome": "selected", "optionId": "once"}})
+        );
+
+        // Planning: the agent's planning mode. Asking again: the mode it
+        // began in.
+        let setting = |index: usize| {
+            let frame = &fake.frames("session/set_config_option")[index]["params"];
+            (
+                frame["configId"].as_str().unwrap_or_default().to_owned(),
+                frame["value"].as_str().unwrap_or_default().to_owned(),
+            )
+        };
+        assert!(
+            session
+                .set_permissions(Permissions::ReadOnly)
+                .expect("an answer")
+        );
+        assert_eq!(setting(0), ("mode".to_owned(), "plan".to_owned()));
+        assert!(
+            session
+                .set_permissions(Permissions::Ask)
+                .expect("an answer")
+        );
+        assert_eq!(setting(1), ("mode".to_owned(), "default".to_owned()));
+        // And now the request is the user's to answer.
+        let running = session.send("build", "").expect("a turn");
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Run this command?");
+        running.control.interrupt().expect("stopped");
+    }
+
+    /// Antigravity approves its own steps when it is started to, for every
+    /// session of that run. Work the user chose to run with full
+    /// permissions gets that run; a session that asks, plans or is only
+    /// consulted never shares it.
+    #[test]
+    fn work_with_full_permissions_is_served_by_the_run_that_approves_its_own_steps() {
+        let capable = || json!({"sessionCapabilities": {"resume": {}, "close": {}}});
+        let asking = agent(
+            true,
+            playing(capable(), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let approving = agent(
+            true,
+            playing(capable(), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let driver = AcpDriver::with_launchers(
+            ANTIGRAVITY,
+            Arc::clone(&asking.launcher),
+            Some(Arc::clone(&approving.launcher)),
+        );
+
+        // Work that asks: the ordinary run. The other is not even started.
+        let mut work = driver.open(&spec(Role::Coding)).expect("a session");
+        assert_eq!(asking.frames("session/new").len(), 1);
+        assert!(approving.frames("initialize").is_empty());
+
+        // Full permissions, chosen mid-conversation: the session is closed
+        // where it was and continued in the run that approves.
+        assert!(work.set_permissions(Permissions::Full).expect("moved"));
+        assert_eq!(
+            asking.frames("session/close")[0]["params"]["sessionId"],
+            "s1"
+        );
+        assert_eq!(
+            approving.frames("session/resume")[0]["params"]["sessionId"],
+            "s1"
+        );
+        collect(&work.send("build", "").expect("a turn").events);
+        assert_eq!(approving.frames("session/prompt").len(), 1);
+        assert!(asking.frames("session/prompt").is_empty());
+
+        // A plan to be made: back in the ordinary run, in its planning mode.
+        assert!(work.set_permissions(Permissions::ReadOnly).expect("moved"));
+        assert_eq!(
+            approving.frames("session/close")[0]["params"]["sessionId"],
+            "s1"
+        );
+        assert_eq!(
+            asking.frames("session/resume")[0]["params"]["sessionId"],
+            "s1"
+        );
+        let planning = &asking.frames("session/set_config_option")[0]["params"];
+        assert_eq!(
+            (&planning["configId"], &planning["value"]),
+            (&json!("mode"), &json!("plan"))
+        );
+        collect(&work.send("plan", "").expect("a turn").events);
+        assert_eq!(asking.frames("session/prompt").len(), 1);
+        work.close();
+
+        // A consultation is never served by the run that approves, whatever
+        // it is opened with.
+        let mut consult = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Consult)
+            })
+            .expect("a session");
+        assert_eq!(asking.frames("session/new").len(), 2);
+        assert!(approving.frames("session/new").is_empty());
+        consult.close();
+
+        // Work that is to have full permissions from the start opens there.
+        let _full = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(approving.frames("session/new").len(), 1);
+        assert_eq!(asking.frames("session/new").len(), 2);
+    }
+
+    /// The real program is started with the flag Antigravity documents for
+    /// this, and without it for everything else.
+    #[test]
+    fn antigravity_is_started_with_its_own_flag_for_full_permissions() {
+        assert_eq!(ANTIGRAVITY.approving, ["--dangerously-skip-permissions"]);
+    }
+
+    #[test]
     fn instructions_an_agent_has_no_place_for_go_with_the_first_message() {
         let fake = agent(
             true,
@@ -1931,7 +2331,8 @@ mod tests {
         fake.await_frame("session/prompt");
         // Closing the agent's side of the pipes is the agent exiting.
         driver
-            .agent
+            .runs
+            .asking
             .lock()
             .expect("lock")
             .as_ref()

@@ -160,6 +160,13 @@ pub fn compact_with_summaries(
 /// between the turns of a run.
 pub fn maybe_auto_compact(agent: &agent::Agent) -> Result<Option<Outcome>> {
     let state = agent.state();
+    // A coding agent GoshCoder runs keeps its own context and compacts it
+    // itself. GoshCoder's record of the conversation is not what it works
+    // from: summarising that would spend a request, make the conversation
+    // a new one to the agent, and cost it the context it had.
+    if crate::agents::is_agent_api(&state.model.api) {
+        return Ok(None);
+    }
     let context_window = state.model.context_window;
     if context_window == 0 || cut_index(&state.messages, context_window) == 0 {
         return Ok(None);
