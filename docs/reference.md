@@ -173,30 +173,72 @@ goshcoder prompts backup
 goshcoder prompts restore goshcoder-prompts-2026-08-23.tar.gz
 
 # Or log in with a subscription or account you already have
-goshcoder auth login anthropic
 goshcoder auth login openai-codex
 goshcoder auth login kimi-coding
-goshcoder auth login grok-cli # X Premium/SuperGrok via the Grok CLI endpoint
-goshcoder grok-cli usage      # its weekly usage; `grok-cli accounts` for more logins
-goshcoder auth login xai      # Grok subscription against api.x.ai
-goshcoder auth login meta     # Meta account; mints a Model API key
+goshcoder auth login xai      # an xAI account against api.x.ai
 goshcoder auth login github-copilot # Copilot subscription (github.com or Enterprise)
 goshcoder auth login openrouter # mints an OpenRouter key: hundreds of models, one login
 
-# The same providers by API key, for a developer account
-goshcoder auth set xai        # then select xai/grok-4.6 or grok-build-0.1
-goshcoder auth set meta       # a Meta Model API key (or META_API_KEY); no Meta sign-in
-goshcoder auth set anthropic  # an Anthropic API key instead of Claude Pro/Max
+# By API key, for a developer account
+goshcoder auth set xai        # then select a model such as xai/grok-4.7
+goshcoder auth set meta       # a Meta Model API key (or META_API_KEY)
+goshcoder auth set anthropic  # an Anthropic API key (or ANTHROPIC_API_KEY)
+
+# A Claude, Grok or Muse Code plan is used by running the vendor's own agent
+goshcoder -m claude-code/default   # or grok-build/default, muse-code/default
 ```
 
 Inside chat, `/login` opens a provider picker. A provider that has both a
 subscription login and an API key gets a row for each, the key row right under
-the sign-in row (Meta's "API key · META_API_KEY", for example); `/login
+the sign-in row (xAI's "API key · XAI_API_KEY", for example); `/login
 <provider> key` asks for the key directly. OAuth subscriptions and API-key providers are added
 to `auth.json` independently, so signing in to one does not
 remove existing logins. A session that has no model yet switches to the new
 provider's default model as soon as the login finishes; otherwise use `/model`
 to search models across every authenticated provider.
+
+**Logins removed in 1.3.0.** Until 1.2.0 GoshCoder also signed in to three
+subscriptions by presenting itself as the vendor's own client: `grok-cli`
+(an X Premium or SuperGrok subscription through the Grok CLI's endpoint, with
+its accounts, usage report and Grok Imagine), the `anthropic` Claude Pro/Max
+login, and the `meta` device login that minted a Model API key. They are
+gone. Each of those plans is used by running the vendor's agent instead:
+[`grok-build`, `claude-code` and
+`muse-code`](#coding-agents-goshcoder-runs-for-you). `anthropic` and `meta`
+remain as API-key providers, and `xai` keeps its own login and key.
+
+- **A subscription credential left behind is not used, and nothing takes
+  its place.** A Claude or Meta login still stored in `auth.json`, a Claude
+  subscription token in `ANTHROPIC_OAUTH_TOKEN`, or an `sk-ant-oat` value
+  given where a key goes (stored, or in `ANTHROPIC_AUTH_TOKEN` or
+  `ANTHROPIC_API_KEY`) selects no credential where it would have been used.
+  It does not fall through to an API key further down the order: an
+  `ANTHROPIC_API_KEY` exported beside a stored Claude login is not used
+  either, because that would move you from a plan you pay for to per-use
+  billing without your having asked. The provider reads as not configured,
+  and `goshcoder providers`, the `/login` picker, model selection, the
+  advisor's checks and a notice at startup all say why: where the credential
+  is held (never its value), that the sign-in ended with 1.3.0, which agent
+  uses the plan now, and how to choose the API.
+- **Moving to the API is a step you take on purpose.** For a stored login:
+  `goshcoder auth logout anthropic` (or `meta`), then set `ANTHROPIC_API_KEY`
+  (`META_API_KEY`) or run `goshcoder auth set anthropic`. For a token in a
+  variable: unset it, or put an API key there instead. `goshcoder auth set`
+  over such a login is refused until `auth logout` has removed it, and after
+  the logout GoshCoder says when a key in the environment is what the
+  provider is billed to from then on. Nothing is deleted for you: `auth.json`
+  is shared with pi, which may still be using the entry.
+- **`grok-cli` is no longer a provider at all.** A `grok-cli` entry left in
+  `auth.json` and `GROK_CLI_OAUTH_TOKEN` are read by nothing (`goshcoder auth
+  list` marks the entry as not used, and `goshcoder auth logout grok-cli`
+  removes it), and they do not sign `xai` in. A session saved on a `grok-cli`
+  model still opens, on another model, with a notice. The extra accounts,
+  quota cache and switch under `grok-cli/` in the agent directory are left
+  where they are and can be deleted.
+- **A saved default or an advisor that named one of these** is reported
+  rather than replaced: a default model behind a retired login is passed
+  over with the reason, and an advisor pinned to one fails its check with
+  the same explanation until you choose another.
 
 Session flags (`-fullscreen` affects interactive chat only). One or two leading
 dashes both work, and values can be given as `-flag=value`:
@@ -261,24 +303,25 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
-| `src/{grok_cli,grok_accounts,grok_imagine}.rs` | Grok CLI provider, several accounts and rotation, Grok Imagine |
-| `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop, the JSON-RPC transport three of them share, and the helper that brings permission prompts back |
-| `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | The drivers: Muse Code, the Agent Client Protocol (Antigravity, GitHub Copilot CLI, Kiro), Codex, Claude Code |
+| `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (and the rest it gives a session nothing is using), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
+| `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | The drivers: Muse Code, the Agent Client Protocol (eight agents, one `Profile` each: Antigravity, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), Codex, Claude Code |
 | `src/attachments.rs` | Pictures named with `@` in a message: finding them, the limits, and the message they make |
 | `data/*.json` | Generated model catalog, extra models, and overrides (compiled in) |
 | `docs/handbook/` | The HTML handbook and its screenshots |
 
 ## Provider coverage
 
-The built-in catalog has 51 providers and 1,699 bundled models. 1,645 of them
+The built-in catalog has 55 providers and 1,694 bundled models. 1,635 of them
 use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
 `google-vertex`, `mistral-conversations`, `bedrock-converse-stream`. 40 are
 Radius models on pi's own `pi-messages` protocol, which is not ported; the
-model pickers leave them out. The remaining 14 are entries for the six
+model pickers leave them out. The remaining 19 are entries for the eleven
 [coding agents GoshCoder runs for you](#coding-agents-goshcoder-runs-for-you),
 whose requests go to a program on your computer rather than to a server.
+(1.2.0 had 51 providers and 1,699 models: 1.3.0 took out `grok-cli` with its
+ten models and added five agents with one entry each.)
 
 The live responder also serves `omni-prompt-tools`: the prompt-emulated tool
 protocol for OmniRoute models that cannot emit native tool calls, layered
@@ -435,9 +478,7 @@ is recorded in [`NOTICE`](../NOTICE).
   are also saved with the session (one `goshcoder.btw/<id>` entry per thread
   once it has a turn, holding the answer text and at most 256 KiB; the newest
   50 are restored) and come back when the session is reopened with
-  `-continue`, `-resume` or `-session`. With Grok CLI, side requests use the
-  default account, not an older choice a session recorded with
-  `/grok-cli-accounts use`. The
+  `-continue`, `-resume` or `-session`. The
   original's menus, side panel and floating window, its main-context imports,
   thinking-level shortcut, exact character/line range selector and nested
   bring-preview menus are not ported; the `latest`, `all`, and `from:N`
@@ -473,8 +514,8 @@ is recorded in [`NOTICE`](../NOTICE).
   `/planner-last`. Use `-planner` to begin in planning mode. Planning keeps
   only the session's reading and searching tools, `web_search`, Aperture
   connector discovery, and `write`/`edit` limited to Markdown files; `bash`,
-  desktop control, connector tool calls, `image_gen` and Ralph come back when
-  planning ends (the original gates only `write` and `edit`). Executing keeps
+  desktop control, connector tool calls and Ralph come back when planning
+  ends (the original gates only `write` and `edit`). Executing keeps
   the session's own tools, so a phase never grants `bash`, `write` or `edit`
   to a session without them. Turning plan mode off closes an open plan review
   and tells the model plan mode has ended; an approval is refused when the
@@ -591,115 +632,6 @@ is recorded in [`NOTICE`](../NOTICE).
   is not bundled — install it with `npm install -g @avifen/computer-use-linux`
   or `cargo install computer-use-linux` and check readiness with
   `computer-use-linux doctor | jq .readiness`.
-- [`pi-grok-cli`](https://github.com/kenryu42/pi-grok-cli) by J Liew
-  (kenryu42) — **Grok CLI** (native adaptation of version 0.9.4, with the
-  pricing and OAuth fixes that followed it): a separate
-  `grok-cli` provider that puts an X Premium or SuperGrok subscription to
-  work through the endpoint the official Grok CLI talks to
-  (`https://cli-chat-proxy.grok.com/v1`, `openai-responses`). No grok binary
-  is involved; requests carry the official client's identification instead.
-  The `xai` provider is unchanged, and the two keep separate `auth.json`
-  entries.
-
-  - **Login.** `goshcoder auth login grok-cli` (or `/login grok-cli`) signs in
-    at `auth.x.ai` with the Grok CLI's client id and scope. The browser flow is
-    the default: it listens on port 56122 (falling back to any free port, with
-    the redirect URI naming the one bound), answers the CORS preflight xAI's
-    account pages send from `accounts.x.ai`/`auth.x.ai`, adds `plan=generic`,
-    and exchanges the code with the PKCE verifier alone. A pasted callback must
-    carry the matching state, or be a bare one-time code; anything else is
-    reported and ignored while the browser callback keeps waiting. Device code
-    is offered for headless machines. A refresh answered with 400, 401 or 403
-    asks for a new login. `GROK_CLI_OAUTH_TOKEN` is a bearer token with no
-    refresh that wins over a stored login, and `auth login grok-cli` refuses
-    to run while it is set. `PI_GROK_CLI_OAUTH_CLIENT_ID`,
-    `PI_GROK_CLI_OAUTH_SCOPE`, `PI_GROK_CLI_CALLBACK_PORT` and
-    `PI_GROK_CLI_CALLBACK_HOST` override the login parameters.
-  - **Requests.** Every request carries `x-grok-client-identifier`,
-    `x-xai-token-auth` and `x-grok-model-override`, plus the client version as
-    `x-grok-client-version` and in the user agent. The version is the latest
-    stable release read once per process from `https://x.ai/cli/stable`
-    (`PI_GROK_CLI_VERSION_URL`), with 1.0.106 (the stable release on 2026-12-08) as the fallback; an HTTP 426 from
-    the version gate looks it up again and retries once. `x-grok-conv-id` is
-    the session id, then `<id>:<n>` after the proxy answers 401, 502 or 520
-    before streaming: the conversation is rotated (at most twice per request)
-    and the generation recorded as a `grok-cli-conv-id-v1` session entry, so
-    resume, `/fork` and `/tree` navigation find the right one.
-    `/grok-cli-conv [status|rotate]` shows or rotates it by hand. The generic
-    provider retry is off for this provider, as upstream sets `maxRetries: 0`,
-    because it would resend a conversation id the proxy just rejected.
-  - **Payload.** The Responses body is sanitised as upstream's `sanitize.ts`
-    does: system and developer messages move into `instructions`, replayed
-    reasoning items lose `status` and carry typed `reasoning_text`, empty
-    messages are dropped, image parts become `input_image` with a `detail`,
-    tool results with images keep their text and hand the images to a
-    following user message, `response_format` becomes `text.format`,
-    `reasoning.effort` reaches only the models that accept it (`minimal`
-    becomes `low`), `prompt_cache_retention` is removed and the session id is
-    the `prompt_cache_key`.
-  - **Usage.** `/grok-cli-usage` reads the subscription's billing endpoints
-    (`/billing`, `/billing?format=credits`, `/settings`, relative to the base
-    URL) and prints the weekly limit, tier, share used and reset time, which
-    GoshCoder shows in UTC because it carries no time-zone database. Each
-    answer is cached in `grok-cli/quota-cache.json` under the agent directory
-    (0600, upstream's format; an entry older than 30 minutes counts as
-    stale), and a failed refresh falls back to the cached figures.
-  - **Accounts.** Several subscriptions can be kept side by side.
-    `/grok-cli-accounts` lists them with their cached quota; `/grok-cli-accounts
-    add [label]` and `login <n>` sign one in (these two leave the fullscreen
-    interface while the OAuth flow runs), `use <n>` switches this session and
-    makes the account the default for new ones, and `rename`, `logout` and
-    `remove` do what they say. `goshcoder grok-cli accounts` offers the same
-    outside chat. Account 1 is the ordinary `grok-cli` login in `auth.json`; the
-    others, their labels and the default live in `grok-cli/accounts.json` (0600,
-    written under a lock file). A session's choice is recorded as a
-    `grok-cli-active-account-v1` entry, so resuming or rewinding a session
-    brings back the account it used, and requests are sent with that account's
-    token, refreshed when it is about to expire. When the proxy answers that an
-    account's Grok Build balance is exhausted (HTTP 402), the session moves to
-    the next logged-in account — the one with the most weekly credit left by
-    fresh cached figures, else the next in the list — and the turn continues
-    with upstream's continuation message; a chain never returns to an account it
-    used up, and an exhausted account is skipped for five minutes.
-  - **Grok Imagine.** With a Grok CLI login, `/grok-cli-imagine <prompt>
-    [--image|--edit <path>] [--aspect <ratio>] [--out|-o <path>]` generates
-    an image, or edits a PNG, JPEG or WebP of up to 400 KiB (typed by its
-    bytes, not its name), through `https://api.x.ai/v1/images/generations`
-    or `/edits` (`PI_GROK_CLI_IMAGINE_BASE_URL`, model
-    `grok-imagine-image-quality` or `PI_GROK_CLI_IMAGINE_MODEL`), with
-    upstream's 14 aspect ratios, three attempts on retryable failures and
-    its error messages. Images are numbered `N.jpg` in
-    `<session dir>/<session id>/images/`, or in `grok-cli/images` under the
-    agent directory without a session (upstream uses a folder in the shared
-    temporary directory), and recorded as `grok-cli-imagine` session entries.
-    Numbered images are private (0600) in directories created private (0700),
-    and a directory that is a symbolic link or belongs to another user is
-    refused. The
-    `image_gen` tool gives the model the same ability; it is offered only
-    while coding tools are on, a Grok CLI credential exists and the switch in
-    `grok-cli/config.json` (`/grok-cli-imagine:tool [on|off|status]`, on by
-    default) is on. After an in-chat `/login grok-cli` the tool appears only
-    once chat is restarted or the switch is toggled.
-    Its source image is read through the workspace confinement the other
-    file tools use, where upstream accepts any path. The interface shows the
-    saved path rather than drawing the image.
-  - **Models.** Upstream's ten (Composer 2.5 Fast, Grok Build, Grok 4.3 to
-    4.7, Grok 4.7 Fast and the three Grok 4.20 variants) with its context
-    windows, prices and effort maps. As xAI bills it, a request whose prompt
-    reaches 200K tokens costs twice the standard rates on every model but
-    Composer. `PI_GROK_CLI_MODELS` filters and reorders them, and an id the
-    list does not know gets upstream's generic definition.
-    `PI_GROK_CLI_BASE_URL`, `GROK_CLI_BASE_URL` or
-    `GOSHCODER_GROK_CLI_BASE_URL` move the endpoint.
-
-  Not ported: the browser account dashboard (accounts are managed with the
-  subcommands above), upstream's migrations from its own earlier releases
-  (there is nothing in GoshCoder to migrate from), the payload step that
-  turns local image paths into data URIs (GoshCoder's request builders only
-  ever send data URIs), and Imagine's inline image preview (GoshCoder has no
-  terminal image renderer). One deliberate difference: the base URL comes
-  from the environment on every request, where upstream pins the one a login
-  recorded; the recorded `baseUrl` is kept in the credential for reference.
 - [`pi-claude-code-tui`](https://pi.dev/packages/pi-claude-code-tui) by Phoobobo
   — the right-hand sidebar of the fullscreen interface follows its
   OpenCode-inspired design: session title, model, thinking level and mode,
