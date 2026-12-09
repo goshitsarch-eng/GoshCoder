@@ -199,7 +199,10 @@ Usage:
 `google-generative-ai`, `google-vertex`, `mistral-conversations`,
 `bedrock-converse-stream`, and the OmniRoute prompt-tools adapter. Gateways:
 `omni setup` or OMNIROUTE_URL for OmniRoute, `aperture onboarding` for
-Tailscale Aperture. Type /help inside chat for the slash commands.
+Tailscale Aperture. They also run a coding agent you have installed and
+signed in to (Claude Code, Codex, GitHub Copilot CLI, Antigravity, Kiro, Muse
+Code): `goshcoder providers` shows which, and `-m claude-code/default` uses
+one. Type /help inside chat for the slash commands.
 "#;
 
 /// Set by [`run_self_subprocess`]: where a child reports why it failed, since
@@ -585,13 +588,28 @@ fn unknown_command_message(command: &str) -> String {
         "ralph",
         "sessions",
         "prompts",
+        "trust",
         "version",
         "help",
     ];
     let lowered = command.to_ascii_lowercase();
-    let suggestion = COMMANDS.iter().find(|candidate| {
-        !lowered.is_empty() && (candidate.starts_with(&lowered) || lowered.starts_with(*candidate))
-    });
+    // The start of a command, a command with more after it, or a command
+    // with a slip of the fingers in it.
+    let suggestion = COMMANDS
+        .iter()
+        .find(|candidate| {
+            !lowered.is_empty()
+                && (candidate.starts_with(&lowered) || lowered.starts_with(*candidate))
+        })
+        .or_else(|| {
+            COMMANDS
+                .iter()
+                .filter(|candidate| candidate.len() > 3)
+                .map(|candidate| (edit_distance(&lowered, candidate), candidate))
+                .filter(|(distance, _)| *distance <= 2)
+                .min_by_key(|(distance, _)| *distance)
+                .map(|(_, candidate)| candidate)
+        });
     match suggestion {
         Some(suggestion) => {
             format!(
@@ -600,6 +618,22 @@ fn unknown_command_message(command: &str) -> String {
         }
         None => format!("unknown command {command:?}; run `goshcoder help` for usage"),
     }
+}
+
+/// How many single-character slips separate two words.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right = right.chars().collect::<Vec<_>>();
+    let mut row = (0..=right.len()).collect::<Vec<_>>();
+    for (index, from) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = index + 1;
+        for (column, to) in right.iter().enumerate() {
+            let substituted = diagonal + usize::from(from != *to);
+            diagonal = row[column + 1];
+            row[column + 1] = substituted.min(row[column] + 1).min(diagonal + 1);
+        }
+    }
+    row[right.len()]
 }
 
 fn print_version() {
@@ -3870,29 +3904,47 @@ fn image_tool_command(prepared: &runtime::PreparedSession, rest: &str) -> Result
     Ok(lines.join("\n"))
 }
 
+/// The `/login` row of a coding agent on this computer: whose plan it is,
+/// and that it is used through the agent itself.
+fn agent_row(provider: &catalog::Provider) -> String {
+    match provider.id.as_str() {
+        crate::agents_acp::COPILOT_PROVIDER_ID => {
+            "your GitHub Copilot plan, through GitHub Copilot CLI on this computer".to_owned()
+        }
+        crate::agents_acp::KIRO_PROVIDER_ID => {
+            "your Kiro plan, through the Kiro CLI on this computer".to_owned()
+        }
+        _ => format!(
+            "your {} plan, through the {} app on this computer",
+            provider.name, provider.name
+        ),
+    }
+}
+
 /// What `/login` says for a provider that is a coding agent on this computer:
 /// GoshCoder has nothing to sign in to. The agent keeps its own sign-in, and
 /// its vendor's terms want it made in the agent itself.
 fn agent_login_message(catalog: &catalog::Catalog, provider: &catalog::Provider) -> String {
     let name = &provider.name;
     let program = agents::program(&provider.id);
+    let sign_in = agents::sign_in_command(&provider.id);
     let overview = catalog.auth_overview(&provider.id);
     let Some(mechanism) = overview.active else {
         return format!(
-            "{name} is not installed, or `{program}` is not on PATH. Install it, run `{program}` once in a terminal and sign in there, then choose one of its models with /model. GoshCoder runs {name} for you and shows its work here; it never sees that sign-in."
+            "{name} is not installed, or `{program}` is not on PATH. Install it, run `{sign_in}` once in a terminal and sign in there, then choose one of its models with /model. GoshCoder runs {name} for you and shows its work here; it never sees that sign-in."
         );
     };
     let paid = advisor::billing(&provider.id, mechanism, &overview.environment);
     let key = if mechanism == catalog::AuthMechanism::Environment {
         format!(
-            "\n{} is set, and {name} uses that key in preference to its own sign-in: this work is billed to the key, not to your plan. Unset it to use the plan.",
+            "\n{} is set, and {name} uses that in preference to its own sign-in: this work is charged there, not to the plan it is signed in to. Unset it to use the plan.",
             overview.environment.join(", ")
         )
     } else {
         String::new()
     };
     format!(
-        "{name} is installed and GoshCoder can run it for you: choose one of its models with /model {}/. There is nothing to sign in to here. {name} keeps its own sign-in; if it is not signed in yet, run `{program}` once in a terminal and sign in there.\nPaid by: {}.{key}\nWhat it may do is {name}'s own to decide: its permissions and sandbox apply, and when it asks before a step, the question appears here.",
+        "{name} is installed and GoshCoder can run it for you: choose one of its models with /model {}/. There is nothing to sign in to here. {name} keeps its own sign-in; if it is not signed in yet, run `{sign_in}` once in a terminal and sign in there.\nPaid by: {}.{key}\nWhat it may do is {name}'s own to decide: its permissions and sandbox apply, and when it asks before a step, the question appears here.",
         provider.id, paid.label
     )
 }
@@ -4132,7 +4184,7 @@ fn dispatch_runtime_slash_command<'a>(
                         "{:>3}  {:<10} {}",
                         index + 1,
                         message.role(),
-                        first_line(&message.text_preview())
+                        message_line(message)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -4554,6 +4606,11 @@ fn dispatch_runtime_slash_command<'a>(
                 Ok(output) => append_view_message(view, MessageRole::Command, output),
                 Err(error) => append_view_message(view, MessageRole::Error, error),
             }
+            CommandDispatch::Handled
+        }
+        "/resume" if rest.is_empty() && fullscreen => {
+            // Like `/model`, the bare command opens its picker.
+            app.set_input("/resume ");
             CommandDispatch::Handled
         }
         "/resume" if rest.is_empty() => {
@@ -5896,10 +5953,7 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
             .unwrap_or_else(|| "API key".to_owned());
         if provider.auth_kind == catalog::AuthKind::Agent {
             primary.push(state::Suggestion {
-                description: mark(format!(
-                    "your {} plan, through the {} app on this computer",
-                    provider.name, provider.name
-                )),
+                description: mark(agent_row(&provider)),
                 value: format!("/login {}", provider.id),
                 label: provider.id,
                 execute: true,
@@ -6186,6 +6240,42 @@ fn restore_queued_messages_to_editor(app: &mut App, agent: &agent::Agent) -> usi
     }
     app.set_input(&parts.join("\n\n"));
     count
+}
+
+/// One line about a message for `/messages`: the start of what it says,
+/// or, for one that says nothing, what it is made of: the tools a reply
+/// called, the pictures a message carried.
+fn message_line(message: &llm::Message) -> String {
+    let said = first_line(&message.text_preview());
+    if !said.trim().is_empty() {
+        return said;
+    }
+    match message {
+        llm::Message::Assistant(assistant) => {
+            let calls = assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    llm::ContentBlock::ToolCall(call) => Some(
+                        agents::local_view(call)
+                            .map_or_else(|| call.name.clone(), |call| call.name),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if calls.is_empty() {
+                String::new()
+            } else {
+                format!("→ {}", calls.join(", "))
+            }
+        }
+        llm::Message::User(user) => match attachments::images_of(&user.content).len() {
+            0 => String::new(),
+            1 => "[picture]".to_owned(),
+            count => format!("[{count} pictures]"),
+        },
+        llm::Message::ToolResult(_) => String::new(),
+    }
 }
 
 /// A user message as the transcript shows it: its words, then a line for
@@ -7081,6 +7171,11 @@ mod tests {
             "unknown command \"provider\"; did you mean `goshcoder providers`? Run `goshcoder help` for usage"
         );
         assert!(unknown_command_message("sessionss").contains("`goshcoder sessions`"));
+        // A slip of the fingers is still recognised.
+        assert!(unknown_command_message("provders").contains("`goshcoder providers`"));
+        assert!(unknown_command_message("modles").contains("`goshcoder models`"));
+        assert!(unknown_command_message("turst").contains("`goshcoder trust`"));
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
         assert_eq!(
             unknown_command_message("bogus"),
             "unknown command \"bogus\"; run `goshcoder help` for usage"
@@ -7171,6 +7266,47 @@ mod tests {
         );
         let message = agent_permissions_message(Ask, Ask, true, true);
         assert!(!message.contains("Saved"), "{message}");
+    }
+
+    /// `/messages` says something of every message: a reply that only
+    /// called tools names them, as GoshCoder's own where an agent made the
+    /// call, and a message that was only a picture says so.
+    #[test]
+    fn the_message_list_says_what_a_wordless_message_is() {
+        let call = |name: &str| {
+            llm::ContentBlock::ToolCall(llm::ToolCall {
+                id: "c".to_owned(),
+                name: name.to_owned(),
+                ..llm::ToolCall::default()
+            })
+        };
+        let reply = |content| {
+            llm::Message::Assistant(Box::new(llm::AssistantMessage {
+                content,
+                ..llm::AssistantMessage::default()
+            }))
+        };
+        assert_eq!(
+            message_line(&reply(vec![call("write"), call("claude_bash")])),
+            "→ write, bash"
+        );
+        assert_eq!(
+            message_line(&reply(vec![llm::ContentBlock::text("Done."), call("bash")])),
+            "Done."
+        );
+        assert_eq!(message_line(&reply(Vec::new())), "");
+        let picture = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/png".to_owned(),
+        };
+        assert_eq!(
+            message_line(&attachments::user_message("", vec![picture.clone()], 0)),
+            "[picture]"
+        );
+        assert_eq!(
+            message_line(&attachments::user_message("look", vec![picture], 0)),
+            "look"
+        );
     }
 
     #[test]

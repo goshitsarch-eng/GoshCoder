@@ -355,12 +355,18 @@ pub fn user_message(
 
 /// The pictures in a user message.
 pub fn images_of(content: &llm::UserContent) -> Vec<llm::ImageContent> {
+    images_in(content).into_iter().cloned().collect()
+}
+
+/// [`images_of`] without copying them: a picture is megabytes, and a
+/// conversation is looked through often.
+pub fn images_in(content: &llm::UserContent) -> Vec<&llm::ImageContent> {
     match content {
         llm::UserContent::Text(_) => Vec::new(),
         llm::UserContent::Blocks(blocks) => blocks
             .iter()
             .filter_map(|block| match block {
-                llm::ContentBlock::Image(image) => Some(image.clone()),
+                llm::ContentBlock::Image(image) => Some(image),
                 _ => None,
             })
             .collect(),

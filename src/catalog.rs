@@ -211,9 +211,10 @@ impl fmt::Display for CatalogError {
                 {
                     Some(definition) => {
                         let program = crate::agents::program(provider_id);
+                        let sign_in = crate::agents::sign_in_command(provider_id);
                         write!(
                             formatter,
-                            "{} is not installed, or `{program}` is not on PATH. Install it, run `{program}` once in a terminal and sign in there, then try again.",
+                            "{} is not installed, or `{program}` is not on PATH. Install it, run `{sign_in}` once in a terminal and sign in there, then try again.",
                             definition.name
                         )
                     }

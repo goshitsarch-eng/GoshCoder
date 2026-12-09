@@ -1198,7 +1198,7 @@ impl Bridge {
                     let added = &users[live.users..];
                     // Pictures go with a message of their own: one that has
                     // some waits for the turn's end and is sent whole.
-                    let steered = if pictures(added).is_empty() {
+                    let steered = if added.iter().all(|said| said.images.is_empty()) {
                         turn.control.steer(&words(added))
                     } else {
                         Err(Failure::new(
@@ -1415,7 +1415,7 @@ impl Bridge {
         model: &llm::Model,
         context: &llm::Context,
         options: &agent::RequestOptions,
-        users: &[Said],
+        users: &[Said<'_>],
     ) -> Result<Arc<Turn>, Stop> {
         let failed = |failure: Failure| Stop::Failed(failure.message);
         if options.cancellation.is_cancelled() {
@@ -1526,6 +1526,18 @@ impl Bridge {
         } else {
             live.users.min(users.len())
         };
+        // What was said since the agent last heard, and answered by another
+        // model meanwhile, is not the agent's to act on: it is told of it,
+        // and acts on what is still unanswered.
+        let unanswered = users.len().saturating_sub(trailing_users(context));
+        let meanwhile = (!fresh && unanswered > from)
+            .then(|| conversation_between(context, from, unanswered))
+            .flatten();
+        let from = if meanwhile.is_some() {
+            unanswered
+        } else {
+            from
+        };
         let added = &users[from..];
         let images = pictures(added);
         let mut text = if added.is_empty() {
@@ -1534,6 +1546,11 @@ impl Bridge {
         } else {
             words(added)
         };
+        if let Some(meanwhile) = meanwhile {
+            text = format!(
+                "While you were out of this conversation, this was said in it, by the user and another model. It is for context only: it has been dealt with.\n\n{meanwhile}\n\nThe message to act on now:\n\n{text}"
+            );
+        }
         // An agent that joins a conversation part-way is told what was said.
         if fresh && let Some(earlier) = earlier_conversation(context, added.len()) {
             text = format!(
@@ -2537,21 +2554,24 @@ fn content_text(content: &[llm::ContentBlock]) -> String {
 }
 
 /// What the user said in one message: the words, and the pictures with
-/// them.
-struct Said {
+/// them, which stay where they are until they are sent.
+struct Said<'a> {
     text: String,
-    images: Vec<llm::ImageContent>,
+    images: Vec<&'a llm::ImageContent>,
 }
 
 /// Every user message, in order.
-fn said(context: &llm::Context) -> Vec<Said> {
+fn said(context: &llm::Context) -> Vec<Said<'_>> {
     context
         .messages
         .iter()
         .filter_map(|message| match message {
             llm::Message::User(user) => Some(Said {
-                text: content_text(&user.content.blocks()),
-                images: crate::attachments::images_of(&user.content),
+                text: match &user.content {
+                    llm::UserContent::Text(text) => text.clone(),
+                    llm::UserContent::Blocks(blocks) => content_text(blocks),
+                },
+                images: crate::attachments::images_in(&user.content),
             }),
             _ => None,
         })
@@ -2559,7 +2579,7 @@ fn said(context: &llm::Context) -> Vec<Said> {
 }
 
 /// The words of some messages, as one.
-fn words(said: &[Said]) -> String {
+fn words(said: &[Said<'_>]) -> String {
     said.iter()
         .map(|said| said.text.as_str())
         .filter(|text| !text.is_empty())
@@ -2568,9 +2588,9 @@ fn words(said: &[Said]) -> String {
 }
 
 /// The pictures of some messages, in order.
-fn pictures(said: &[Said]) -> Vec<llm::ImageContent> {
+fn pictures(said: &[Said<'_>]) -> Vec<llm::ImageContent> {
     said.iter()
-        .flat_map(|said| said.images.iter().cloned())
+        .flat_map(|said| said.images.iter().map(|image| (*image).clone()))
         .collect()
 }
 
@@ -2579,7 +2599,7 @@ fn pictures(said: &[Said]) -> Vec<llm::ImageContent> {
 /// sessions remembered before pictures were passed on still match. A
 /// picture counts by its kind, its length and its two ends: enough to tell
 /// one from another without reading megabytes for every request.
-fn digest(said: &[Said]) -> String {
+fn digest(said: &[Said<'_>]) -> String {
     let mut hasher = Sha256::new();
     for said in said {
         hasher.update((said.text.len() as u64).to_le_bytes());
@@ -2620,20 +2640,35 @@ fn earlier_conversation(context: &llm::Context, new_users: usize) -> Option<Stri
         .iter()
         .filter(|message| matches!(message, llm::Message::User(_)))
         .count();
-    let keep_users = total_users.saturating_sub(new_users);
+    conversation_between(context, 0, total_users.saturating_sub(new_users))
+}
+
+/// The conversation from its `from`th user message up to, and without, its
+/// `to`th, as plain text: requests and replies, the latest kept when it
+/// does not all fit.
+fn conversation_between(context: &llm::Context, from: usize, to: usize) -> Option<String> {
+    let keep_users = to;
     let mut seen_users = 0;
     let mut lines = Vec::new();
     for message in &context.messages {
+        // Nothing before the first of them: neither the requests nor the
+        // replies to them, which whoever is told this gave itself.
+        if seen_users <= from && from > 0 && !matches!(message, llm::Message::User(_)) {
+            continue;
+        }
         match message {
             llm::Message::User(user) => {
                 if seen_users >= keep_users {
                     break;
                 }
                 seen_users += 1;
+                if seen_users <= from {
+                    continue;
+                }
                 let text = content_text(&user.content.blocks());
                 // A picture from before is said to have been there: only
                 // the pictures of the message to act on are sent.
-                let shown = match crate::attachments::images_of(&user.content).len() {
+                let shown = match crate::attachments::images_in(&user.content).len() {
                     0 => String::new(),
                     1 => " (with a picture)".to_owned(),
                     count => format!(" (with {count} pictures)"),
@@ -3711,6 +3746,68 @@ mod tests {
         assert_eq!(lock(&board.pictures)[1], ["AAAA"]);
         assert!(wrote.text().ends_with("re: like this"), "{}", wrote.text());
         assert_eq!(lock(&board.opened).len(), 1);
+    }
+
+    /// A conversation can leave an agent for another model and come back.
+    /// What the user said meanwhile was answered by that model: the agent
+    /// is told of the exchange and acts only on what is still unanswered.
+    #[test]
+    fn an_agent_is_told_what_another_model_answered_while_it_was_away() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {}", text.len())));
+            let _ = events.send(done());
+        })));
+        let options = options("s1");
+        let first = coding(vec![user("one")]);
+        assert_eq!(run(&bridge, &first, &options).0, Ok(Step::Done));
+
+        // Two requests answered elsewhere, then one for the agent.
+        let back = coding(vec![
+            user("one"),
+            reply("the agent's own answer"),
+            user("two"),
+            reply("another model's answer to two"),
+            user("three"),
+            reply("and to three"),
+            user("four"),
+        ]);
+        assert_eq!(run(&bridge, &back, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 1, "the same agent session");
+        let sent = lock(&board.sent)[1].clone();
+        assert!(
+            sent.starts_with("While you were out of this conversation"),
+            "{sent}"
+        );
+        assert!(sent.contains("User: two"), "{sent}");
+        assert!(
+            sent.contains("Assistant: another model's answer to two"),
+            "{sent}"
+        );
+        assert!(sent.contains("User: three"), "{sent}");
+        assert!(sent.contains("Assistant: and to three"), "{sent}");
+        // Not what the agent said itself, and the request to act on is last.
+        assert!(!sent.contains("the agent's own answer"), "{sent}");
+        assert!(!sent.contains("User: one"), "{sent}");
+        assert!(
+            sent.ends_with("The message to act on now:\n\nfour"),
+            "{sent}"
+        );
+
+        // Two messages the agent has not answered are both its to act on.
+        let more = coding(vec![
+            user("one"),
+            reply("the agent's own answer"),
+            user("two"),
+            reply("another model's answer to two"),
+            user("three"),
+            reply("and to three"),
+            user("four"),
+            reply("re: four"),
+            user("five"),
+            user("six"),
+        ]);
+        assert_eq!(run(&bridge, &more, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.sent)[2], "five\n\nsix");
     }
 
     #[test]
