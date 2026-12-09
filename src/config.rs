@@ -151,6 +151,12 @@ pub fn agent_sessions_path() -> PathBuf {
 
 /// The models each driven coding agent last said it offers, which the
 /// catalog adds to that provider's bundled ones.
+/// What the user saved about the coding agents GoshCoder runs: whether
+/// they are given full permissions in every session.
+pub fn agent_settings_path() -> PathBuf {
+    agent_dir().join("extensions").join("agent-settings.json")
+}
+
 pub fn agent_models_path() -> PathBuf {
     agent_models_path_in(&agent_dir())
 }

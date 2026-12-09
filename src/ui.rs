@@ -1450,6 +1450,8 @@ fn suggestion_title(input: &str) -> &'static str {
         " SELECT MODEL "
     } else if input.starts_with("/thinking ") {
         " THINKING LEVEL "
+    } else if input.starts_with("/permissions ") {
+        " CODING AGENT PERMISSIONS "
     } else if input.starts_with("/login ") {
         " ADD PROVIDER "
     } else if input.starts_with("/resume ") {

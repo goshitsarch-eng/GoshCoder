@@ -1900,6 +1900,39 @@ struct Memory {
     permissions: Permissions,
 }
 
+/// What the user saved for every session: full permissions when they chose
+/// that "always", in the interface; asking otherwise. The file is the
+/// user's own, in their agent directory. Nothing in a project is ever read
+/// for this, so a repository cannot switch it on.
+pub fn saved_permissions(path: &Path) -> Permissions {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|saved| {
+            saved
+                .get("permissions")
+                .and_then(Value::as_str)
+                .and_then(Permissions::parse)
+        })
+        .unwrap_or(Permissions::Ask)
+}
+
+/// Saves the level for every session: [`saved_permissions`] reads it back.
+/// Only the two levels a user can choose are kept.
+pub fn save_permissions(path: &Path, permissions: Permissions) -> std::io::Result<()> {
+    let permissions = match permissions {
+        Permissions::Full => Permissions::Full,
+        _ => Permissions::Ask,
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_private(
+        path,
+        &format!("{}\n", json!({"permissions": permissions.as_str()})),
+    )
+}
+
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, text)?;
@@ -4037,6 +4070,50 @@ mod tests {
         assert_eq!(recorded_arguments.get("file_path"), Some(&json!("a.rs")));
         // Ids are made safe for any provider a log is later replayed to.
         assert_eq!(call_id("call:1/x"), "ag_call_1_x");
+    }
+
+    /// Full permissions in every session is one saved word, in the user's
+    /// own file. Anything else in that file, or no file, is asking.
+    #[test]
+    fn the_level_saved_for_every_session_is_ask_unless_the_user_saved_full() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-agent-settings-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let path = directory.join("extensions").join("agent-settings.json");
+        assert_eq!(saved_permissions(&path), Permissions::Ask);
+
+        save_permissions(&path, Permissions::Full).expect("saved");
+        assert_eq!(saved_permissions(&path), Permissions::Full);
+        assert_eq!(
+            fs::read_to_string(&path).expect("the file"),
+            "{\"permissions\":\"full\"}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        save_permissions(&path, Permissions::Ask).expect("saved");
+        assert_eq!(saved_permissions(&path), Permissions::Ask);
+        // Read-only is not a level anyone saves: it is kept as asking.
+        save_permissions(&path, Permissions::ReadOnly).expect("saved");
+        assert_eq!(saved_permissions(&path), Permissions::Ask);
+
+        for unusable in [
+            "",
+            "full",
+            "{\"permissions\": true}",
+            "{\"permissions\": \"read-only\"}",
+            "{\"permissions\": \"everything\"}",
+            "[\"full\"]",
+        ] {
+            fs::write(&path, unusable).expect("written");
+            assert_eq!(saved_permissions(&path), Permissions::Ask, "{unusable:?}");
+        }
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

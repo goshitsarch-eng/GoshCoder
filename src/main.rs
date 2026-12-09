@@ -4343,6 +4343,11 @@ fn dispatch_runtime_slash_command<'a>(
             );
             CommandDispatch::Handled
         }
+        "/permissions" if rest.is_empty() && fullscreen => {
+            // Like `/model`, the bare command opens its choices.
+            app.set_input("/permissions ");
+            CommandDispatch::Handled
+        }
         "/permissions" => {
             let Some(bridge) = agents::bridge() else {
                 append_view_message(
@@ -4352,16 +4357,40 @@ fn dispatch_runtime_slash_command<'a>(
                 );
                 return CommandDispatch::Handled;
             };
-            match rest {
+            let settings = config::agent_settings_path();
+            let mut words = rest.split_whitespace();
+            let (level, lasting) = (words.next().unwrap_or_default(), words.next());
+            let lasting = match lasting {
+                None | Some("session") => false,
+                Some("always" | "saved") => true,
+                Some(_) => {
+                    append_view_message(view, MessageRole::Error, PERMISSIONS_USAGE);
+                    return CommandDispatch::Handled;
+                }
+            };
+            match level {
                 "" | "status" => {}
                 choice => match agents::Permissions::parse(choice) {
-                    Some(permissions) => bridge.set_permissions(permissions),
+                    Some(permissions) => {
+                        // Saved first: a setting that cannot be kept is not
+                        // half applied.
+                        if lasting
+                            && let Err(error) = agents::save_permissions(&settings, permissions)
+                        {
+                            append_view_message(
+                                view,
+                                MessageRole::Error,
+                                format!(
+                                    "The setting could not be saved to {}: {error}",
+                                    settings.display()
+                                ),
+                            );
+                            return CommandDispatch::Handled;
+                        }
+                        bridge.set_permissions(permissions);
+                    }
                     None => {
-                        append_view_message(
-                            view,
-                            MessageRole::Error,
-                            "usage: /permissions [ask|full]",
-                        );
+                        append_view_message(view, MessageRole::Error, PERMISSIONS_USAGE);
                         return CommandDispatch::Handled;
                     }
                 },
@@ -4372,6 +4401,7 @@ fn dispatch_runtime_slash_command<'a>(
                 MessageRole::Notice,
                 agent_permissions_message(
                     bridge.permissions(),
+                    agents::saved_permissions(&settings),
                     agents::is_agent_api(&prepared.runtime.agent().state().model.api),
                     prepared.config.enable_tools,
                 ),
@@ -5598,6 +5628,14 @@ fn palette_suggestions(
             .get_or_insert_with(|| resume_choices(prepared))
             .clone();
     }
+    if input.starts_with("/permissions ") {
+        let current =
+            agents::bridge().map_or(agents::Permissions::Ask, |bridge| bridge.permissions());
+        return permission_choices(
+            current,
+            agents::saved_permissions(&config::agent_settings_path()),
+        );
+    }
     if input.starts_with("/thinking ") {
         return stream::supported_thinking_levels(&state.model)
             .into_iter()
@@ -6418,11 +6456,71 @@ fn home_relative(path: &str) -> String {
 }
 
 /// What `/permissions` says: what holds now, and what that means.
+const PERMISSIONS_USAGE: &str = "usage: /permissions [ask|full] [always]\n  ask           a coding agent asks before a step (the default)\n  full          yolo: it is allowed everything and asks nothing, for this session\n  full always   the same in every session on this computer, until you choose `ask always`";
+
+/// The choices `/permissions` offers, with the one in force and the one
+/// saved marked.
+fn permission_choices(
+    current: agents::Permissions,
+    saved: agents::Permissions,
+) -> Vec<state::Suggestion> {
+    use agents::Permissions::{Ask, Full};
+    [
+        ("ask", "Agents ask before a step · this session", Ask, false),
+        (
+            "full",
+            "Yolo: agents are allowed everything and ask nothing · this session",
+            Full,
+            false,
+        ),
+        (
+            "full always",
+            "Yolo in every session on this computer",
+            Full,
+            true,
+        ),
+        (
+            "ask always",
+            "Ask in every session, which is the default",
+            Ask,
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(label, description, level, lasting)| {
+        let mark = match (lasting, level == current, level == saved) {
+            (false, true, _) => " · current",
+            (true, _, true) => " · saved",
+            _ => "",
+        };
+        state::Suggestion {
+            label: label.to_owned(),
+            description: format!("{description}{mark}"),
+            value: format!("/permissions {label}"),
+            execute: true,
+        }
+    })
+    .collect()
+}
+
 fn agent_permissions_message(
     permissions: agents::Permissions,
+    saved: agents::Permissions,
     agent_selected: bool,
     tools: bool,
 ) -> String {
+    let kept = match (permissions, saved) {
+        (agents::Permissions::Full, agents::Permissions::Full) => {
+            "\nSaved: full in every session on this computer. `/permissions ask always` undoes that."
+        }
+        (_, agents::Permissions::Full) => {
+            "\nSaved: full in every session on this computer, so the next session starts with it. `/permissions ask always` undoes that."
+        }
+        (agents::Permissions::Full, _) => {
+            "\nThis session only. `/permissions full always` keeps it for every session."
+        }
+        _ => "",
+    };
     let applies = if !agent_selected {
         "\nThis applies to the coding agents GoshCoder runs for you (claude-code, muse-code, codex-cli, antigravity). The model selected now is not one of them."
     } else if !tools {
@@ -6432,10 +6530,10 @@ fn agent_permissions_message(
     };
     match permissions {
         agents::Permissions::Full => format!(
-            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{applies}"
+            "Agent permissions: full. From your next message on, a coding agent GoshCoder runs is allowed everything: all of its tools, nothing asked first, and no sandbox where its mode lifts one. Each is put in its own mode for that: Claude Code bypassPermissions (--dangerously-skip-permissions), Muse Code its Unrestricted profile (no approvals, no sandbox), Codex approval policy never with the danger-full-access sandbox, Antigravity started with --dangerously-skip-permissions.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it. What an agent still refuses or asks in that mode (a deny rule of yours, Claude Code removing a critical path) is its own doing.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{kept}{applies}"
         ),
         _ => format!(
-            "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{applies}"
+            "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{kept}{applies}"
         ),
     }
 }
@@ -6650,8 +6748,26 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
             "Advisor: on, no model chosen (/advisor)".to_owned()
         }
     };
+    let agents = {
+        let current =
+            agents::bridge().map_or(agents::Permissions::Ask, |bridge| bridge.permissions());
+        let saved = agents::saved_permissions(&config::agent_settings_path());
+        let kept = match (current, saved) {
+            (agents::Permissions::Full, agents::Permissions::Full) => ", saved for every session",
+            (agents::Permissions::Full, _) => ", this session only",
+            (_, agents::Permissions::Full) => ", this session only; full is saved for the next",
+            _ => "",
+        };
+        format!(
+            "Coding agents: {}{kept} (/permissions)",
+            match current {
+                agents::Permissions::Full => "full permissions (yolo)",
+                _ => "ask before a step",
+            }
+        )
+    };
     format!(
-        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\n{advisor}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
+        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\n{advisor}\n{agents}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
         prepared
             .runtime
             .id()
@@ -6897,6 +7013,58 @@ mod tests {
         assert!(!values.contains(&"/login grok-cli key"));
         assert!(!api_key_login_available(&catalog, "grok-cli"));
         assert_eq!(api_key_alternative("grok-cli"), ("xai", "xAI API"));
+    }
+
+    /// The setting for the coding agents: asking or yolo, for this session
+    /// or saved for every one, with what is in force and what is saved
+    /// marked.
+    #[test]
+    fn the_permission_setting_offers_this_session_or_always_and_says_which_holds() {
+        use agents::Permissions::{Ask, Full};
+        let described = |current, saved| {
+            permission_choices(current, saved)
+                .into_iter()
+                .map(|choice| {
+                    assert!(choice.execute);
+                    assert_eq!(choice.value, format!("/permissions {}", choice.label));
+                    (choice.label, choice.description)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fresh = described(Ask, Ask);
+        assert_eq!(
+            fresh
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["ask", "full", "full always", "ask always"]
+        );
+        assert!(fresh[0].1.ends_with("· current"), "{fresh:?}");
+        assert!(fresh[3].1.ends_with("· saved"), "{fresh:?}");
+        assert!(!fresh[1].1.contains("current") && !fresh[2].1.contains("saved"));
+        // Yolo for this session, with asking still what is saved.
+        let session = described(Full, Ask);
+        assert!(session[1].1.ends_with("· current"), "{session:?}");
+        assert!(session[3].1.ends_with("· saved"), "{session:?}");
+        // Saved, and switched off for this session.
+        let saved = described(Ask, Full);
+        assert!(saved[0].1.ends_with("· current"), "{saved:?}");
+        assert!(saved[2].1.ends_with("· saved"), "{saved:?}");
+
+        let message = agent_permissions_message(Full, Ask, true, true);
+        assert!(message.contains("This session only"), "{message}");
+        let message = agent_permissions_message(Full, Full, true, true);
+        assert!(
+            message.contains("Saved: full in every session"),
+            "{message}"
+        );
+        let message = agent_permissions_message(Ask, Full, true, true);
+        assert!(
+            message.contains("the next session starts with it"),
+            "{message}"
+        );
+        let message = agent_permissions_message(Ask, Ask, true, true);
+        assert!(!message.contains("Saved"), "{message}");
     }
 
     #[test]

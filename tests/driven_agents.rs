@@ -113,6 +113,22 @@ fn goshcoder_reviewing(
         fs::create_dir_all(directory).expect("directory");
     }
     fs::write(workspace.join("notes.txt"), "notes\n").expect("a file");
+    // A name that begins `@agent:` or `@workspace:` is not a variable: it
+    // is a file to put under the agent directory or in the workspace before
+    // the run, with the value as its text.
+    let (planted, environment): (Vec<_>, Vec<_>) = environment
+        .iter()
+        .copied()
+        .partition(|(name, _)| name.starts_with('@'));
+    for (name, text) in planted {
+        let file = match name.split_once(':') {
+            Some(("@agent", path)) => root.join("agent").join(path),
+            Some(("@workspace", path)) => workspace.join(path),
+            _ => panic!("unknown file to plant: {name}"),
+        };
+        fs::create_dir_all(file.parent().expect("a directory")).expect("directory");
+        fs::write(file, text).expect("a planted file");
+    }
     let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
     let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -129,7 +145,7 @@ fn goshcoder_reviewing(
         .env("TMPDIR", &root)
         // No browser is opened for a review: the test is the reviewer.
         .env("BROWSER", "true")
-        .envs(environment.iter().copied())
+        .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -495,6 +511,80 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
         "{}",
         run.output
     );
+}
+
+/// Full permissions can be saved for every session, in the interface. The
+/// saved word is the user's own, in their agent directory: it applies when a
+/// run says nothing, gives way to what a run says, brings no tools with it,
+/// and cannot be planted by a project.
+#[test]
+fn full_permissions_saved_by_the_user_apply_and_a_project_cannot_save_them() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const SETTINGS: &str = "extensions/agent-settings.json";
+    const FULL: &str = "{\"permissions\":\"full\"}\n";
+    let saved = ("@agent:extensions/agent-settings.json", FULL);
+    let asks = "please approve: make a hello file";
+    for (provider, _) in AGENTS {
+        let model = format!("{provider}/default");
+        // Saved, and the run does the work: the step is not asked about.
+        let run = goshcoder(&["-m", &model, "-tools", asks], &[saved]);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("is running with full permissions"),
+            "{provider}: {}",
+            run.output
+        );
+        // Saved, and the run only asks a question: it is still only a
+        // question. A saved setting brings no tools with it.
+        let run = goshcoder(&["-m", &model, asks], &[saved]);
+        assert_eq!(run.file("hello.txt"), None, "{provider}: {}", run.output);
+        // Saved, and switched off for this run: the step is asked about,
+        // and with nobody there, declined.
+        for off in ["-yolo=false", "-agent-permissions=ask"] {
+            let run = goshcoder(&["-m", &model, "-tools", off, asks], &[saved]);
+            assert_eq!(
+                run.file("hello.txt"),
+                None,
+                "{provider} {off}: {}",
+                run.output
+            );
+            assert!(
+                run.output.contains("nobody is here"),
+                "{provider} {off}: {}",
+                run.output
+            );
+        }
+        // The same file in the project, wherever a project might put it,
+        // is nobody's setting.
+        for planted in [
+            format!("@workspace:{SETTINGS}"),
+            format!("@workspace:.goshcoder/{SETTINGS}"),
+            format!("@workspace:.goshcoder/agent/{SETTINGS}"),
+            format!("@workspace:.pi/{SETTINGS}"),
+            "@workspace:agent-settings.json".to_owned(),
+        ] {
+            let run = goshcoder(&["-m", &model, "-tools", asks], &[(planted.as_str(), FULL)]);
+            assert_eq!(
+                run.file("hello.txt"),
+                None,
+                "{provider} {planted}: {}",
+                run.output
+            );
+            assert!(
+                !run.output.contains("is running with full permissions"),
+                "{provider} {planted}: {}",
+                run.output
+            );
+        }
+    }
 }
 
 #[test]

@@ -89,6 +89,10 @@ pub struct SessionConfig {
     /// agent otherwise bring tools with them: without tools an agent is
     /// only consulted, which is not what was asked for.
     pub tools_from_flag: bool,
+    /// Whether `-yolo` or `-agent-permissions` was given, either way. Said
+    /// for this session, it stands; unsaid, what the user saved in the
+    /// interface (`/permissions … always`) applies.
+    pub permissions_from_flag: bool,
 }
 
 impl Default for SessionConfig {
@@ -119,6 +123,7 @@ impl Default for SessionConfig {
             advisor: AdvisorUse::Off,
             agent_permissions: crate::agents::Permissions::Ask,
             tools_from_flag: false,
+            permissions_from_flag: false,
         }
     }
 }
@@ -969,12 +974,26 @@ pub fn prepare_session_with_advisor(
     extra_tools: Vec<agent::Tool>,
     advisor_store: Option<advisor::Store>,
 ) -> Result<PreparedSession> {
-    // Full permissions are for an agent that acts. A run that asked for
-    // them and said nothing of tools (`goshcoder run -yolo`, where tools
-    // are off unless asked for) gets tools: without them the agent would
-    // only be consulted, read-only, which is the opposite of the request.
     let mut config = config;
+    // Nothing said for this session: what the user saved in the interface
+    // for every session applies. It is their own setting, in their agent
+    // directory; a project has no say in it.
+    let mut saved_full = false;
+    if !config.permissions_from_flag
+        && crate::agents::saved_permissions(&config::agent_settings_path())
+            == crate::agents::Permissions::Full
+    {
+        config.agent_permissions = crate::agents::Permissions::Full;
+        saved_full = true;
+    }
+    // Full permissions are for an agent that acts. A run that asked for
+    // them on its command line and said nothing of tools (`goshcoder run
+    // -yolo`, where tools are off unless asked for) gets tools: without
+    // them the agent would only be consulted, read-only, which is the
+    // opposite of the request. A saved setting does not do this: a run
+    // that asks a question still only asks.
     if config.agent_permissions == crate::agents::Permissions::Full
+        && config.permissions_from_flag
         && !config.enable_tools
         && !config.tools_from_flag
         && starts_on_a_driven_agent(catalog, &config)
@@ -1001,6 +1020,14 @@ pub fn prepare_session_with_advisor(
         .unwrap_or_default();
     let mut startup_notices = Vec::new();
     startup_notices.extend(project_resource_notices(&resource_paths, &resources));
+    // Said at the start of every session it applies to, so that a setting
+    // saved long ago is never a surprise.
+    if saved_full && config.enable_tools {
+        startup_notices.push((
+            "Agents",
+            "full permissions are on, as you saved them: a coding agent GoshCoder runs is allowed everything and asks nothing. `/permissions` changes that.".to_owned(),
+        ));
+    }
     if let Some(model) = ignored_environment_model(
         catalog,
         &config,
@@ -1814,6 +1841,7 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                             "-agent-permissions takes ask or full, not {value:?}"
                         ))
                     })?;
+                config.permissions_from_flag = true;
             }
             // The name two of the agents give it themselves.
             "yolo" => {
@@ -1822,6 +1850,7 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                 } else {
                     crate::agents::Permissions::Ask
                 };
+                config.permissions_from_flag = true;
             }
             unknown => {
                 return Err(RuntimeError::Usage(format!("unknown flag -{unknown}")));
@@ -2087,6 +2116,8 @@ mod tests {
                     workdir: directory.clone(),
                     no_session: true,
                     agent_permissions: permissions,
+                    // As `-yolo` or `-agent-permissions` on the command line.
+                    permissions_from_flag: true,
                     ..SessionConfig::default()
                 },
                 None,
