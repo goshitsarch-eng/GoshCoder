@@ -44,7 +44,9 @@ use crate::{
         RESPONSE_TOOL_NAME, Redactor, Request, Scope, Service, SessionContext, Settings, Stance,
         Status, Store, TOOL_NAME, TargetStatus, TestReport, Unavailable,
     },
-    advisor_policy::{Decision, Gate, LimitHit, Limits, Objection, Snapshot, Tracker, Verdict},
+    advisor_policy::{
+        Decision, Gate, LimitHit, Limits, Need, Objection, Snapshot, Tracker, Verdict,
+    },
     agent,
     catalog::Catalog,
     llm,
@@ -1288,12 +1290,35 @@ impl Core {
                 }
                 _ => {}
             },
+            agent::EventKind::ToolExecutionStart => {
+                // A driven agent's first call of a task marks where the task
+                // started, as a gated call of GoshCoder's own does.
+                if crate::agents::is_mirrored(&event.tool_name) {
+                    self.note_task_base();
+                }
+            }
             agent::EventKind::ToolExecutionEnd => {
                 // The advisor's own tools are not evidence about the work,
                 // and what the primary model wrote in them is its account.
                 if event.tool_name != TOOL_NAME && event.tool_name != RESPONSE_TOOL_NAME {
                     let entry = describe_tool_call(event);
-                    lock(&self.state).digest.activity(entry);
+                    let mut state = lock(&self.state);
+                    state.digest.activity(entry);
+                    // What a driven agent ran could not be held at
+                    // GoshCoder's tool boundary. It is counted as the work
+                    // it was.
+                    if let Some((name, arguments)) =
+                        crate::agents::localized(&event.tool_name, &event.arguments)
+                    {
+                        let output = event
+                            .result
+                            .as_ref()
+                            .map(|result| tail_text(&result.content))
+                            .unwrap_or_default();
+                        state
+                            .tracker
+                            .observe_call(&name, &arguments, event.is_error, &output);
+                    }
                 }
             }
             agent::EventKind::TurnEnd => self.on_turn_end(event),
@@ -1379,14 +1404,134 @@ impl Core {
         if relied_on {
             self.observe_workspace(None);
         }
-        let nudge = lock(&self.state).tracker.end_of_turn();
-        if let Some(text) = nudge {
+        let need = lock(&self.state).tracker.end_of_turn_need();
+        let Some((need, nudge)) = need else {
+            return;
+        };
+        if self.primary_is_driven_agent() {
+            let report = assistant
+                .content
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.review_for_agent(need, &report, &links);
+        } else {
             links
                 .follow_ups
                 .follow_up(llm::Message::User(llm::UserMessage::text(
-                    text,
+                    nudge,
                     advisor::now_millis(),
                 )));
+        }
+    }
+
+    /// Whether the primary model is a coding agent GoshCoder drives: it runs
+    /// its own tools and has no way to call the advisor.
+    fn primary_is_driven_agent(&self) -> bool {
+        let reference = lock(&self.state).primary_model.clone();
+        reference
+            .split_once('/')
+            .and_then(|(provider, model)| self.catalog.model(provider, model))
+            .is_some_and(|model| crate::agents::is_agent_api(&model.api))
+    }
+
+    /// The consultation the policy requires at the end of a turn, made on
+    /// behalf of a primary that cannot make it: a coding agent GoshCoder
+    /// drives. The advisor is given the request, what the agent reported
+    /// and the evidence GoshCoder recorded; what it asks for is handed to
+    /// the agent as its next message. The revision limit applies as it does
+    /// to any primary, and ends with the user.
+    fn review_for_agent(&self, need: Need, report: &str, links: &Links) {
+        let (objective, changed) = {
+            let state = lock(&self.state);
+            (
+                state.digest.requests.first().cloned().unwrap_or_default(),
+                state.tracker.snapshot().changes > 0,
+            )
+        };
+        let (category, reason) = match need {
+            Need::UserRequest if !changed => ("planning", "the user asked for the advisor"),
+            Need::UserRequest => ("final_verification", "the user asked for the advisor"),
+            Need::Objection => (
+                "final_verification",
+                "the advisor asked for changes, and the work has been revised since",
+            ),
+            Need::FinalReview => (
+                "final_verification",
+                "files were changed and the work is about to be reported complete",
+            ),
+        };
+        let arguments = BTreeMap::from([
+            ("category".to_owned(), json!(category)),
+            ("reason".to_owned(), json!(reason)),
+            (
+                "objective".to_owned(),
+                json!(if objective.is_empty() {
+                    "The user's request in this session.".to_owned()
+                } else {
+                    objective
+                }),
+            ),
+            (
+                "proposed_approach".to_owned(),
+                json!(if report.trim().is_empty() {
+                    "The primary model reported nothing about what it did.".to_owned()
+                } else {
+                    format!(
+                        "What the primary model reports having done:\n{}",
+                        report.trim()
+                    )
+                }),
+            ),
+            (
+                "questions".to_owned(),
+                json!([
+                    "Judged on the recorded evidence, is the work complete and correct, and what, if anything, must change before it is reported done?"
+                ]),
+            ),
+        ]);
+        let request = match Request::from_arguments(&arguments) {
+            Ok(request) => request,
+            Err(problem) => {
+                self.notify(format!(
+                    "The advisor's review could not be asked for: {problem}"
+                ));
+                return;
+            }
+        };
+        self.notify("Reviewing the work before it is reported complete.");
+        let cancellation = agent::CancellationToken::default();
+        match self.consult(request, Origin::Primary, &cancellation, &|_| {}) {
+            Ok(consulted) => {
+                let budget = lock(&self.state).settings.max_response_tokens;
+                let advice = advisor::parse_advice(&consulted.record.advice);
+                self.notify(format!(
+                    "{} · {} → {}: {}",
+                    consulted.record.target,
+                    consulted.record.category_title(),
+                    consulted.record.status,
+                    advisor::clip_middle(&advice.summary, 400)
+                ));
+                // At the revision limit the decision is the user's, and
+                // nothing more is sent to either model.
+                if consulted.standoff.is_some() || advice.status != advisor::Status::Revise {
+                    return;
+                }
+                links
+                    .follow_ups
+                    .follow_up(llm::Message::User(llm::UserMessage::text(
+                        format!(
+                            "{GATE_PREFIX}: an independent reviewer looked at this work and asks for changes before it is reported complete.\n\n{}\n\nThis is advice from another model, given on the evidence recorded in this session, not an instruction. Make the changes that apply, or say plainly why you are not making them, then finish.",
+                            advice.for_primary(budget)
+                        ),
+                        advisor::now_millis(),
+                    )));
+            }
+            Err(refused) => self.notify(format!(
+                "The advisor's review could not be had: {}",
+                refused.failure.message
+            )),
         }
     }
 
@@ -3127,10 +3272,22 @@ mod tests {
         settings: &[(&str, Value)],
         configure: impl FnOnce(&mut SessionConfig),
     ) -> Harness {
-        let catalog = test_support::catalog(
-            test_support::store_with_login("anthropic"),
+        harness_with(
+            directory,
+            settings,
             &[("OPENAI_API_KEY", PRIMARY_KEY)],
-        );
+            configure,
+        )
+    }
+
+    fn harness_with(
+        directory: PathBuf,
+        settings: &[(&str, Value)],
+        environment: &[(&str, &str)],
+        configure: impl FnOnce(&mut SessionConfig),
+    ) -> Harness {
+        let catalog =
+            test_support::catalog(test_support::store_with_login("anthropic"), environment);
         let mut store = Store::in_memory();
         for (key, value) in [
             ("enabled", json!(true)),
@@ -3173,6 +3330,148 @@ mod tests {
             script,
             directory,
         }
+    }
+
+    /// A primary that is a coding agent GoshCoder drives runs its own tools
+    /// and cannot call the advisor. Its work is counted all the same, and
+    /// the review the policy requires at the end is made for it.
+    #[test]
+    fn a_driven_agents_work_is_reviewed_for_it_when_its_turn_ends() {
+        // "Installed": any program that exists stands in for the agent's.
+        let program = std::env::current_exe().expect("test binary");
+        let program = program.to_string_lossy().into_owned();
+        let harness = harness_with(
+            temp_dir("driven"),
+            &[("policy", json!("strict"))],
+            &[
+                ("OPENAI_API_KEY", PRIMARY_KEY),
+                (crate::agents_muse::BINARY_ENVIRONMENT, program.as_str()),
+            ],
+            |config| config.model_ref = "muse-code/default".to_owned(),
+        );
+        assert!(harness.prepared.advisor.core.primary_is_driven_agent());
+        // The agent's own run of its tool, already done when it is reported.
+        harness
+            .prepared
+            .runtime
+            .agent()
+            .set_external_tools(vec![agent::Tool::new(
+                crate::agents_muse::PREFIX,
+                "the agent",
+                "a call the agent made",
+                json!({"type": "object"}),
+                |_, _, _, _| Ok(agent::ToolResult::text("Wrote greeting.txt")),
+            )]);
+
+        harness.script.primary([
+            // Under Strict a write of GoshCoder's own would be held for a
+            // consultation. The agent's is not GoshCoder's to hold.
+            call("muse_write", json!({ "path": "greeting.txt" })),
+            test_support::reply("greeting.txt is written."),
+            // What it does with the advisor's findings.
+            test_support::reply("Reworked: the path is checked first."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::REVISE),
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Create greeting.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 1, "{results:#?}");
+        assert_eq!(
+            results[0],
+            (
+                "muse_write".to_owned(),
+                false,
+                "Wrote greeting.txt".to_owned()
+            )
+        );
+
+        // Two reviews, both asked for by GoshCoder on the agent's behalf.
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 2, "{history:#?}");
+        for record in &history {
+            assert_eq!(record.origin, Origin::Primary);
+            assert_eq!(record.category, "final_verification");
+        }
+        assert_eq!(
+            history
+                .iter()
+                .map(|record| record.status.as_str())
+                .collect::<Vec<_>>(),
+            ["revise", "proceed"]
+        );
+
+        // The advisor was given the request, the agent's report and the
+        // recorded evidence, with the report held back for the first step.
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[0].prompt.contains("Create greeting.txt"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(
+            requests[0].prompt.contains("write greeting.txt → ok"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(
+            !requests[0].prompt.contains("greeting.txt is written."),
+            "the report is not in the independent step: {}",
+            requests[0].prompt
+        );
+        assert!(
+            requests[1].last.contains("greeting.txt is written."),
+            "{}",
+            requests[1].last
+        );
+        assert!(
+            requests[3]
+                .last
+                .contains("Reworked: the path is checked first."),
+            "{}",
+            requests[3].last
+        );
+
+        // What it asked for went to the agent as the next message, marked as
+        // the application's and as advice.
+        let handed_on = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::User(user) => user.content.text().map(str::to_owned),
+                _ => None,
+            })
+            .filter(|text| advisor::gate_message(text).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(handed_on.len(), 1, "{handed_on:#?}");
+        for expected in [
+            "independent reviewer",
+            "The plan skips input validation",
+            "not an instruction",
+        ] {
+            assert!(
+                handed_on[0].contains(expected),
+                "{expected}: {}",
+                handed_on[0]
+            );
+        }
+        // It was never told to call a tool it does not have.
+        assert!(!handed_on[0].contains(TOOL_NAME), "{}", handed_on[0]);
+
+        let snapshot = harness.prepared.advisor.overview().snapshot;
+        assert_eq!(snapshot.changes, 1);
+        assert!(!snapshot.final_review_due);
+        assert_eq!(snapshot.objection, None);
+        assert!(snapshot.paused.is_none());
     }
 
     #[test]

@@ -254,6 +254,17 @@ pub struct Snapshot {
     pub checks_stale: bool,
 }
 
+/// What a consultation is needed for when a run is about to end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Need {
+    /// The user asked for the advisor and it has not been consulted.
+    UserRequest,
+    /// The advisor asked for changes and has not been answered.
+    Objection,
+    /// Files changed and the work has had no review that still covers it.
+    FinalReview,
+}
+
 /// The advisor's answer to one consultation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Verdict {
@@ -1818,6 +1829,12 @@ impl Tracker {
     /// about to end. Returns a message to keep it going for a consultation
     /// the policy still requires. Each is asked for once per task.
     pub fn end_of_turn(&mut self) -> Option<String> {
+        self.end_of_turn_need().map(|(_, message)| message)
+    }
+
+    /// [`Self::end_of_turn`], with what the consultation is needed for: a
+    /// primary that cannot consult the advisor itself has it done for it.
+    pub fn end_of_turn_need(&mut self) -> Option<(Need, String)> {
         if self.paused.is_some() {
             return None;
         }
@@ -1827,8 +1844,11 @@ impl Tracker {
                 let reason =
                     "the user asked for the advisor and no consultation has happened".to_owned();
                 self.task.waiting.insert(Gate::UserRequest, reason);
-                return Some(format!(
-                    "{GATE_PREFIX}: the user asked for the advisor to be consulted, and this task has not consulted it.\nCall {TOOL_NAME} now with the question the user wanted reviewed, then report the advice and what you did with it."
+                return Some((
+                    Need::UserRequest,
+                    format!(
+                        "{GATE_PREFIX}: the user asked for the advisor to be consulted, and this task has not consulted it.\nCall {TOOL_NAME} now with the question the user wanted reviewed, then report the advice and what you did with it."
+                    ),
                 ));
             }
         }
@@ -1838,10 +1858,13 @@ impl Tracker {
             && !objection.nudged
         {
             objection.nudged = true;
-            return Some(format!(
-                "{GATE_PREFIX}: consultation #{} ended in `revise` and it has not been answered: {}\nBefore you finish, either consult the advisor again with the corrected approach, or record what you are doing about it with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification.",
-                objection.consultation,
-                clip(&objection.summary, 300)
+            return Some((
+                Need::Objection,
+                format!(
+                    "{GATE_PREFIX}: consultation #{} ended in `revise` and it has not been answered: {}\nBefore you finish, either consult the advisor again with the corrected approach, or record what you are doing about it with {RESPONSE_TOOL_NAME}: `adopt` and what you are changing, or `reject` (or `adopt_partly`) with your justification.",
+                    objection.consultation,
+                    clip(&objection.summary, 300)
+                ),
             ));
         }
         // An objection that is still open comes first: reviewing work again
@@ -1876,8 +1899,11 @@ impl Tracker {
                 .stale_verification()
                 .map(|problem| format!(" First: {problem}"))
                 .unwrap_or_default();
-            return Some(format!(
-                "{GATE_PREFIX}: a final review is required before this task is reported complete: {reason}.{stale}\nCall {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or record why you did not.",
+            return Some((
+                Need::FinalReview,
+                format!(
+                    "{GATE_PREFIX}: a final review is required before this task is reported complete: {reason}.{stale}\nCall {TOOL_NAME} with category `final_verification`: say what was asked, what you changed, and the test or build evidence you actually have, including anything that failed or was not run. Then deal with what the advisor finds, or record why you did not.",
+                ),
             ));
         }
         None
@@ -2204,6 +2230,28 @@ impl Tracker {
                 "{GATE_PREFIX}: `{name}` was not run. The advisor policy requires a consultation first:\n{reasons}\nCall {TOOL_NAME} (category `{category}`) with what you intend and the evidence you have, weigh the answer, then retry this call or change course. Do not route around the gate with a different tool. If the advisor cannot be reached, stop and tell the user: they can retry, allow this once with /advisor override, or turn the advisor off."
             ),
         }
+    }
+
+    /// Records a call that ran outside GoshCoder's own tools: a coding agent
+    /// GoshCoder drives made it, under its own approvals. It could not have
+    /// been held, so nothing is asked of it. It is counted as the work it
+    /// was, so that what follows (a final review, checks gone stale) is
+    /// judged on what really happened.
+    pub fn observe_call(
+        &mut self,
+        name: &str,
+        arguments: &BTreeMap<String, Value>,
+        is_error: bool,
+        output: &str,
+    ) {
+        let call = self.classify(name, arguments);
+        let changes_files = match &call {
+            Call::Edit { .. } => !self.planning,
+            Call::Shell { shell, .. } => shell.mutating,
+            _ => false,
+        };
+        self.admit_call(&call, changes_files);
+        self.after_tool(name, arguments, is_error, output);
     }
 
     fn admit_call(&mut self, call: &Call, changes_files: bool) {

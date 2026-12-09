@@ -1136,8 +1136,9 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
         },
         AuthMechanism::AgentLogin => Billing {
             kind: BillingKind::AgentSignIn,
-            label: "the agent's own sign-in on this computer (its plan, or a key saved in it)"
-                .to_owned(),
+            label:
+                "agent sign-in on this computer (the agent's own: its plan, or a key saved in it)"
+                    .to_owned(),
         },
     }
 }
@@ -4586,6 +4587,63 @@ mod tests {
             seen.lock().expect("seen")[0].required_auth,
             Some(AuthMechanism::Environment)
         );
+    }
+
+    /// An advisor that is a coding agent GoshCoder drives is paid for by
+    /// whatever that agent is signed in with, which GoshCoder never holds.
+    /// The agent bills an API key in the environment in preference to it, so
+    /// a key that appears later is a change of who pays, and is refused.
+    #[test]
+    fn a_driven_agents_sign_in_is_pinned_like_any_other() {
+        let program = std::env::current_exe().expect("test binary");
+        let program = program.to_string_lossy().into_owned();
+        let installed = (crate::agents_muse::BINARY_ENVIRONMENT, program.as_str());
+        let key = (
+            crate::agents_muse::API_KEY_ENVIRONMENT,
+            "meta-metered-key-0000",
+        );
+        let provider = crate::agents_muse::PROVIDER_ID;
+
+        let signed_in = catalog(Arc::new(CredentialStore::in_memory()), &[installed]);
+        let (responder_one, seen) = responder(always(SOUND));
+        let pinned = settings_for(provider, "default", AuthMechanism::AgentLogin);
+        let outcome = consult(&Service::new(signed_in, responder_one), &pinned).expect("advice");
+        assert_eq!(outcome.mechanism, AuthMechanism::AgentLogin);
+        assert_eq!(outcome.billing.kind, BillingKind::AgentSignIn);
+        assert!(
+            outcome.billing.label.contains("agent sign-in"),
+            "{:?}",
+            outcome.billing
+        );
+        assert_eq!(
+            seen.lock().expect("seen")[0].required_auth,
+            Some(AuthMechanism::AgentLogin)
+        );
+
+        // The same advisor, with a metered key now in the environment.
+        let with_key = catalog(Arc::new(CredentialStore::in_memory()), &[installed, key]);
+        let (responder_two, seen) = responder(always(SOUND));
+        let service = Service::new(with_key, responder_two);
+        let failure = consult(&service, &pinned).expect_err("refused");
+        assert_eq!(failure.kind, FailureKind::AuthMismatch);
+        assert!(failure.message.contains("Nothing was sent"), "{failure}");
+        assert!(!failure.message.contains("meta-metered"), "{failure}");
+        assert!(seen.lock().expect("seen").is_empty());
+        // Chosen outright, the key is used and named for what it is.
+        let metered = settings_for(provider, "default", AuthMechanism::Environment);
+        let outcome = consult(&service, &metered).expect("advice");
+        assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
+        assert!(
+            outcome.billing.label.contains("META_API_KEY"),
+            "{:?}",
+            outcome.billing
+        );
+
+        // Not installed: nothing to consult, and it says so.
+        let absent = catalog(Arc::new(CredentialStore::in_memory()), &[]);
+        let (responder_three, _) = responder(always(SOUND));
+        let failure = consult(&Service::new(absent, responder_three), &pinned).expect_err("absent");
+        assert_eq!(failure.kind, FailureKind::NotAuthenticated);
     }
 
     #[test]
