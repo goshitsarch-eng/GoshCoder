@@ -2484,9 +2484,15 @@ fn tail_text(content: &[llm::ContentBlock]) -> String {
 /// One line (and, for a command or a failure, an excerpt of the output)
 /// describing a finished tool call, as the application saw it.
 fn describe_tool_call(event: &agent::Event) -> String {
+    // What a driven agent did is evidence in the same terms as GoshCoder's
+    // own tools.
+    let local = crate::agents::localized(&event.tool_name, &event.arguments);
+    let (tool_name, arguments) = match &local {
+        Some((name, arguments)) => (name.as_str(), arguments),
+        None => (event.tool_name.as_str(), &event.arguments),
+    };
     let argument = |key: &str| {
-        event
-            .arguments
+        arguments
             .get(key)
             .and_then(Value::as_str)
             .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -2499,7 +2505,7 @@ fn describe_tool_call(event: &agent::Event) -> String {
         .unwrap_or_default();
     let mut line = format!(
         "{} {} → {}",
-        event.tool_name,
+        tool_name,
         advisor::clip_middle(&subject, 240),
         if event.is_error { "FAILED" } else { "ok" }
     );
@@ -2508,7 +2514,7 @@ fn describe_tool_call(event: &agent::Event) -> String {
         .as_ref()
         .map(|result| tail_text(&result.content))
         .unwrap_or_default();
-    let limit = match (event.is_error, event.tool_name.as_str()) {
+    let limit = match (event.is_error, tool_name) {
         (true, _) => 1_400,
         (false, "bash") => 500,
         _ => 0,

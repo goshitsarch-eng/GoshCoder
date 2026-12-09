@@ -1,0 +1,1989 @@
+//! Muse Code as a driven agent ([`crate::agents`]).
+//!
+//! Meta documents two ways to run Muse Code from another program: `muse exec`
+//! for one prompt, and a session protocol, served by `muse serve` on its
+//! standard streams, for programs that want to hold a conversation, show
+//! what the agent does and answer what it asks
+//! (<https://dev.meta.ai/docs/muse-code>, "Drive it from your own program").
+//! This is a client of the second, written against the wire declarations
+//! Meta publishes in `@muse-code/sdk` 1.4.28 (MIT); none of that package is
+//! bundled or run.
+//!
+//! The protocol is JSON-RPC 2.0, one message per line. GoshCoder identifies
+//! itself as `goshcoder` in the handshake. One host process serves every
+//! session of a GoshCoder process: the coding session and the advisor's are
+//! separate sessions on it.
+//!
+//! What this client relies on, all from the stable surface:
+//!
+//! - `initialize` then the `initialized` notification;
+//! - `session/start` (and `session/resume`), `turn/start`, `turn/steer`,
+//!   `turn/interrupt`;
+//! - the `item/started`, `item/updated`, `item/delta` and `item/completed`
+//!   notifications for what the agent says and does, and `turn/completed`;
+//! - `approval/request` answered with `approval/decide`, and
+//!   `userInput/request` answered with `userInput/answer` or
+//!   `userInput/cancel`.
+//!
+//! Commands carry a client-minted UUIDv7 `commandId`, as the protocol asks.
+//! Muse Code signs in by itself (`muse`, then `/login`); GoshCoder never
+//! sees, stores or sends its credential.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    agents::{
+        self, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
+        Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+    },
+    llm,
+};
+
+pub const PROVIDER_ID: &str = "muse-code";
+/// The prefix Muse Code's tool calls are recorded under.
+pub const PREFIX: &str = "muse_";
+/// Overrides where the `muse` program is looked for.
+pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_MUSE_BIN";
+/// Muse Code bills this key, pay-as-you-go, in preference to its own
+/// sign-in.
+pub const API_KEY_ENVIRONMENT: &str = "META_API_KEY";
+
+const NAME: &str = "Muse Code";
+/// How long a request that is only an acknowledgement may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Starting the host includes loading its settings and, on first use, its
+/// own update check.
+const START_TIMEOUT: Duration = Duration::from_secs(90);
+const STDERR_TAIL: usize = 12;
+
+const NOT_INSTALLED: &str = "Muse Code is not installed, or `muse` is not on PATH. Install it from https://dev.meta.ai/docs/muse-code, run `muse` once and sign in, then try again.";
+const SIGNED_OUT: &str = "Muse Code is not signed in. Run `muse` in a terminal, sign in there (`/login`), and send the message again.";
+
+// ---------------------------------------------------------------------------
+// Finding the program
+
+/// Where the `muse` program is: the override, else the first on `PATH`.
+pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(explicit) = lookup(BINARY_ENVIRONMENT).filter(|value| !value.trim().is_empty()) {
+        return Some(PathBuf::from(explicit.trim()));
+    }
+    agents::find_on_path("muse", &lookup)
+}
+
+// ---------------------------------------------------------------------------
+// The wire
+
+/// What the host and this client write to and read from. A child process in
+/// production; a pair of pipes in tests.
+pub struct Wire {
+    pub input: Box<dyn Write + Send>,
+    pub output: Box<dyn Read + Send>,
+    pub errors: Option<Box<dyn Read + Send>>,
+    pub child: Option<Child>,
+}
+
+/// Starts a host.
+pub type Launcher = Arc<dyn Fn() -> Result<Wire, Failure> + Send + Sync>;
+
+fn spawn_host(binary: &Path) -> Result<Wire, Failure> {
+    let mut command = Command::new(binary);
+    command
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::process::detach_console(&mut command);
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Failure::new(FailureKind::NotInstalled, NOT_INSTALLED)
+        } else {
+            Failure::other(format!(
+                "Muse Code could not be started ({}): {error}",
+                binary.display()
+            ))
+        }
+    })?;
+    let input = child.stdin.take().expect("piped stdin");
+    let output = child.stdout.take().expect("piped stdout");
+    let errors = child.stderr.take().expect("piped stderr");
+    Ok(Wire {
+        input: Box::new(input),
+        output: Box::new(output),
+        errors: Some(Box::new(errors)),
+        child: Some(child),
+    })
+}
+
+struct RpcError {
+    reason: String,
+    message: String,
+}
+
+impl RpcError {
+    fn failure(&self, doing: &str) -> Failure {
+        let detail = if self.reason.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{} ({})", self.message, self.reason)
+        };
+        Failure::other(format!("Muse Code refused to {doing}: {detail}"))
+    }
+}
+
+type Waiter = Sender<Result<Value, RpcError>>;
+
+/// One running `muse serve` and everything in flight on it.
+struct Host {
+    writer: Mutex<Box<dyn Write + Send>>,
+    waiting: Mutex<BTreeMap<u64, Waiter>>,
+    next_request: AtomicU64,
+    sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
+    alive: AtomicBool,
+    child: Mutex<Option<Child>>,
+    stderr: Mutex<VecDeque<String>>,
+}
+
+impl Host {
+    fn start(wire: Wire) -> Arc<Self> {
+        let host = Arc::new(Self {
+            writer: Mutex::new(wire.input),
+            waiting: Mutex::new(BTreeMap::new()),
+            next_request: AtomicU64::new(1),
+            sessions: Mutex::new(BTreeMap::new()),
+            alive: AtomicBool::new(true),
+            child: Mutex::new(wire.child),
+            stderr: Mutex::new(VecDeque::new()),
+        });
+        if let Some(errors) = wire.errors {
+            let tail = Arc::clone(&host);
+            thread::spawn(move || {
+                for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                    let mut lines = lock(&tail.stderr);
+                    if lines.len() >= STDERR_TAIL {
+                        lines.pop_front();
+                    }
+                    lines.push_back(line);
+                }
+            });
+        }
+        let reader = Arc::clone(&host);
+        let output = wire.output;
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                    reader.receive(&message);
+                }
+            }
+            reader.lost();
+        });
+        host
+    }
+
+    fn write(&self, message: &Value) -> Result<(), Failure> {
+        let mut line = message.to_string();
+        line.push('\n');
+        let mut writer = lock(&self.writer);
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| Failure::other(format!("Muse Code is not listening: {error}")))
+    }
+
+    fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Failure> {
+        self.call(method, params, timeout)?
+            .map_err(|error| error.failure(method))
+    }
+
+    /// Sends a request and waits for its answer: the outer error is the
+    /// transport's, the inner one the host's.
+    fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, RpcError>, Failure> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(self.gone());
+        }
+        let id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        lock(&self.waiting).insert(id, sender);
+        let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        // Empty parameters are left out, never sent as null.
+        if params.as_object().is_some_and(|object| !object.is_empty()) {
+            message["params"] = params;
+        }
+        if let Err(failure) = self.write(&message) {
+            lock(&self.waiting).remove(&id);
+            return Err(failure);
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(answer) => Ok(answer),
+            Err(_) => {
+                lock(&self.waiting).remove(&id);
+                Err(if self.alive.load(Ordering::Acquire) {
+                    Failure::protocol(format!(
+                        "Muse Code did not answer `{method}` within {} seconds.",
+                        timeout.as_secs()
+                    ))
+                } else {
+                    self.gone()
+                })
+            }
+        }
+    }
+
+    fn notify(&self, method: &str) -> Result<(), Failure> {
+        self.write(&json!({"jsonrpc": "2.0", "method": method}))
+    }
+
+    fn gone(&self) -> Failure {
+        let tail = lock(&self.stderr)
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if tail.trim().is_empty() {
+            Failure::other("Muse Code stopped running.")
+        } else {
+            Failure::other(format!(
+                "Muse Code stopped running. Its last words:\n{tail}"
+            ))
+        }
+    }
+
+    /// The reader reached the end: nothing in flight will be answered.
+    fn lost(&self) {
+        self.alive.store(false, Ordering::Release);
+        lock(&self.waiting).clear();
+        let failure = self.gone();
+        for shared in lock(&self.sessions).values() {
+            shared.emit(Event::Finished(Finish::failed(failure.clone())));
+        }
+    }
+
+    fn receive(&self, message: &Value) {
+        let method = message.get("method").and_then(Value::as_str);
+        let id = message.get("id");
+        match (method, id) {
+            // An answer to one of ours.
+            (None, Some(id)) => {
+                let Some(waiter) = id.as_u64().and_then(|id| lock(&self.waiting).remove(&id))
+                else {
+                    return;
+                };
+                let answer = match message.get("error") {
+                    Some(error) => Err(RpcError {
+                        reason: text(error.get("data"), "reason"),
+                        message: text(Some(error), "message"),
+                    }),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = waiter.send(answer);
+            }
+            (Some(method), id) => {
+                // A request of the host's is acknowledged at once: the
+                // receipt says it was shown, the decision goes separately.
+                if let Some(id) = id {
+                    let _ = self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                }
+                let empty = Value::Null;
+                let params = message.get("params").unwrap_or(&empty);
+                let session = text(Some(params), "sessionId");
+                let shared = lock(&self.sessions).get(&session).cloned();
+                if let Some(shared) = shared {
+                    shared.notified(method, params);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
+        // Closing its input is how a host is asked to leave.
+        *lock(&self.writer) = Box::new(std::io::sink());
+        if let Some(mut child) = lock(&self.child).take() {
+            thread::spawn(move || {
+                for _ in 0..20 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn command_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+fn text(value: Option<&Value>, name: &str) -> String {
+    value
+        .and_then(|value| value.get(name))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// One session's view of the event stream
+
+#[derive(Default)]
+struct ItemState {
+    kind: String,
+    /// Characters of text (or reasoning) already passed on.
+    streamed: usize,
+    /// The reasoning part the last delta belonged to.
+    part: String,
+    announced: bool,
+    finished: bool,
+}
+
+#[derive(Default)]
+struct Fold {
+    events: Option<Sender<Event>>,
+    turn: String,
+    items: BTreeMap<String, ItemState>,
+    /// Whether an earlier message of this turn produced text, so the next
+    /// one starts a new paragraph.
+    spoke: bool,
+    /// Open requests, by the approval or prompt they belong to.
+    asks: BTreeMap<String, Vec<String>>,
+}
+
+struct Shared {
+    session: String,
+    fold: Mutex<Fold>,
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        let mut fold = lock(&self.fold);
+        let last = matches!(event, Event::Finished(_));
+        if let Some(events) = &fold.events {
+            let _ = events.send(event);
+        }
+        if last {
+            fold.events = None;
+            fold.turn.clear();
+        }
+    }
+
+    fn notified(&self, method: &str, params: &Value) {
+        match method {
+            "item/started" | "item/updated" | "item/completed" => {
+                if let Some(item) = params.get("item") {
+                    self.item(item, method == "item/completed");
+                }
+            }
+            "item/delta" => self.delta(params),
+            "approval/request" | "approval/requested" => self.approval(params),
+            "approval/resolved" => self.settled(&text(Some(params), "approvalId")),
+            "userInput/request" | "userInput/requested" => self.question(params),
+            "userInput/settled" => self.settled(&text(Some(params), "userInputId")),
+            "turn/completed" => self.turn_completed(params),
+            "session/closed" => {
+                let open = !lock(&self.fold).turn.is_empty();
+                if open {
+                    self.emit(Event::Finished(Finish::failed(Failure::other(
+                        "Muse Code closed the session in the middle of the turn.",
+                    ))));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn item(&self, item: &Value, completed: bool) {
+        let id = text(Some(item), "itemId");
+        let kind = text(Some(item), "kind");
+        let status = text(Some(item), "status");
+        let terminal = completed || (!status.is_empty() && status != "inProgress");
+        let mut events = Vec::new();
+        {
+            let mut fold = lock(&self.fold);
+            let spoke = fold.spoke;
+            let mut spoke_now = false;
+            let state = fold.items.entry(id.clone()).or_default();
+            state.kind.clone_from(&kind);
+            match kind.as_str() {
+                "agentMessage" => {
+                    // Whatever the deltas did not carry arrives with the
+                    // completed item.
+                    if terminal && !state.finished {
+                        let full = text(Some(item), "text");
+                        let have = state.streamed;
+                        let total = full.chars().count();
+                        if total > have {
+                            let rest = full.chars().skip(have).collect::<String>();
+                            let lead = if have == 0 && spoke { "\n\n" } else { "" };
+                            events.push(Event::Text(format!("{lead}{rest}")));
+                            state.streamed = total;
+                        }
+                        state.finished = true;
+                        spoke_now = total > 0;
+                    }
+                }
+                "reasoning" => {
+                    if terminal && !state.finished {
+                        let full = item
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            })
+                            .unwrap_or_default();
+                        let have = state.streamed;
+                        if full.chars().count() > have {
+                            events.push(Event::Thinking(full.chars().skip(have).collect()));
+                        }
+                        state.finished = true;
+                    }
+                }
+                "toolCall" | "subagent" | "webSearch" => {
+                    if !state.announced {
+                        state.announced = true;
+                        events.push(Event::ToolStarted(tool_start(&id, &kind, item)));
+                    }
+                    // A call the agent moved to the background keeps
+                    // running on its own; nothing here waits for it.
+                    let backgrounded =
+                        item.get("background").and_then(Value::as_bool) == Some(true);
+                    if (terminal || backgrounded) && !state.finished {
+                        state.finished = true;
+                        events.push(Event::ToolFinished(tool_end(
+                            &id,
+                            item,
+                            &status,
+                            backgrounded,
+                        )));
+                    }
+                }
+                "systemNotice" => {
+                    let severity = text(Some(item), "noticeSeverity");
+                    if terminal
+                        && !state.finished
+                        && matches!(severity.as_str(), "warning" | "error")
+                    {
+                        state.finished = true;
+                        let words = [text(Some(item), "text"), text(Some(item), "fallbackText")]
+                            .into_iter()
+                            .find(|words| !words.is_empty());
+                        if let Some(words) = words {
+                            events.push(Event::Notice(words));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            fold.spoke |= spoke_now;
+        }
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    fn delta(&self, params: &Value) {
+        let id = text(Some(params), "itemId");
+        let delta = text(Some(params), "delta");
+        if delta.is_empty() {
+            return;
+        }
+        let field = params
+            .get("field")
+            .and_then(Value::as_str)
+            .unwrap_or("text");
+        let event = {
+            let mut fold = lock(&self.fold);
+            let spoke = fold.spoke;
+            let mut spoke_now = false;
+            let Some(state) = fold.items.get_mut(&id) else {
+                return;
+            };
+            let event = match (state.kind.as_str(), field) {
+                ("agentMessage", "text") => {
+                    let lead = if state.streamed == 0 && spoke {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                    state.streamed += delta.chars().count();
+                    spoke_now = true;
+                    Some(Event::Text(format!("{lead}{delta}")))
+                }
+                ("reasoning", field) if field.starts_with("summary") => {
+                    // Parts are joined by a blank line in the full text.
+                    let lead = if state.streamed > 0 && state.part != field {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                    state.part = field.to_owned();
+                    state.streamed += delta.chars().count() + lead.chars().count();
+                    Some(Event::Thinking(format!("{lead}{delta}")))
+                }
+                ("toolCall", "output") => Some(Event::ToolOutput { id, delta }),
+                _ => None,
+            };
+            fold.spoke |= spoke_now;
+            event
+        };
+        if let Some(event) = event {
+            self.emit(event);
+        }
+    }
+
+    fn approval(&self, params: &Value) {
+        let approval = text(Some(params), "approvalId");
+        let requirement = params
+            .get("currentRequirementId")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let index = requirement
+            .get("sourceIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let id = format!("{approval}#{index}");
+        {
+            let mut fold = lock(&self.fold);
+            let known = fold.asks.entry(approval.clone()).or_default();
+            // The request arrives both as a request and as a view event.
+            if known.contains(&id) {
+                return;
+            }
+            known.push(id.clone());
+        }
+        let subject = params.get("subject");
+        let kind = text(subject, "kind");
+        let tool = text(Some(params), "toolName");
+        let (title, detail) = match kind.as_str() {
+            "shell" => {
+                // A pipeline is approved a command at a time.
+                let stage = subject
+                    .and_then(|subject| subject.get("stages"))
+                    .and_then(Value::as_array)
+                    .and_then(|stages| {
+                        stages.iter().find(|stage| {
+                            stage
+                                .get("requirementId")
+                                .and_then(|id| id.get("sourceIndex"))
+                                .and_then(Value::as_u64)
+                                == Some(index)
+                        })
+                    });
+                let total = stage
+                    .and_then(|stage| stage.get("totalStages"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let command = text(subject, "command");
+                let title = if total > 1 {
+                    format!("Run this command? (part {} of {total})", index + 1)
+                } else {
+                    "Run this command?".to_owned()
+                };
+                let part = stage
+                    .and_then(|stage| stage.get("argv"))
+                    .and_then(Value::as_array)
+                    .map(|argv| {
+                        argv.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|part| total > 1 && !part.is_empty());
+                let detail = match part {
+                    Some(part) => format!("{part}\n\nin: {command}"),
+                    None => command,
+                };
+                (title, detail)
+            }
+            "fileAccess" => {
+                let access = text(subject, "access");
+                let verb = if access == "write" { "Change" } else { "Read" };
+                (format!("{verb} this file?"), text(subject, "path"))
+            }
+            "network" => {
+                let mut host = text(subject, "host");
+                if let Some(port) = subject
+                    .and_then(|subject| subject.get("port"))
+                    .and_then(Value::as_u64)
+                {
+                    host = format!("{host}:{port}");
+                }
+                ("Reach this host?".to_owned(), host)
+            }
+            _ => (
+                format!("Allow {}?", if tool.is_empty() { "this" } else { &tool }),
+                text(Some(params), "rawArgs"),
+            ),
+        };
+        let choices = params
+            .get("availableChoices")
+            .and_then(Value::as_array)
+            .map(|choices| {
+                choices
+                    .iter()
+                    .map(|choice| {
+                        let decision = text(Some(choice), "decision");
+                        let scope = text(Some(choice), "scope");
+                        let preview = text(Some(choice), "rulePreview");
+                        Choice {
+                            id: text(Some(choice), "choiceId"),
+                            label: text(Some(choice), "label"),
+                            allows: decision.starts_with("approved"),
+                            note: if !preview.is_empty() {
+                                preview
+                            } else {
+                                match scope.as_str() {
+                                    "session" => "for the rest of this session".to_owned(),
+                                    "localPersistent" => "saved on this computer".to_owned(),
+                                    _ => String::new(),
+                                }
+                            },
+                            takes_feedback: choice.get("acceptsFeedback").and_then(Value::as_bool)
+                                == Some(true),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.emit(Event::Asked(Ask {
+            id,
+            tool: Some(text(Some(params), "itemId")).filter(|item| !item.is_empty()),
+            title,
+            detail,
+            kind: AskKind::Approval(choices),
+            token: json!({"approvalId": approval, "requirementId": requirement}),
+        }));
+    }
+
+    fn question(&self, params: &Value) {
+        let prompt = text(Some(params), "userInputId");
+        {
+            let mut fold = lock(&self.fold);
+            let known = fold.asks.entry(prompt.clone()).or_default();
+            if !known.is_empty() {
+                return;
+            }
+            known.push(prompt.clone());
+        }
+        let questions = params
+            .get("questions")
+            .and_then(Value::as_array)
+            .map(|questions| {
+                questions
+                    .iter()
+                    .map(|question| Question {
+                        id: text(Some(question), "id"),
+                        header: text(Some(question), "header"),
+                        text: text(Some(question), "question"),
+                        options: question
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|options| {
+                                options
+                                    .iter()
+                                    .map(|option| {
+                                        (
+                                            text(Some(option), "label"),
+                                            text(Some(option), "description"),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        multiple: text(question.get("selection"), "mode") == "multiple",
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.emit(Event::Asked(Ask {
+            id: prompt.clone(),
+            tool: Some(text(Some(params), "itemId")).filter(|item| !item.is_empty()),
+            title: "A question".to_owned(),
+            detail: String::new(),
+            kind: AskKind::Questions(questions),
+            token: json!({"userInputId": prompt}),
+        }));
+    }
+
+    fn settled(&self, owner: &str) {
+        let ids = lock(&self.fold).asks.remove(owner).unwrap_or_default();
+        for id in ids {
+            self.emit(Event::Settled { id });
+        }
+    }
+
+    fn turn_completed(&self, params: &Value) {
+        {
+            let fold = lock(&self.fold);
+            let turn = text(Some(params), "turnId");
+            if !fold.turn.is_empty() && !turn.is_empty() && fold.turn != turn {
+                return;
+            }
+        }
+        let count = |name: &str| {
+            params
+                .get("usage")
+                .and_then(|usage| usage.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let input = count("inputTokens");
+        let output = count("outputTokens");
+        let cached = count("cachedTokens");
+        let usage = llm::Usage {
+            input,
+            output,
+            cache_read: cached,
+            reasoning: Some(count("reasoningTokens")).filter(|tokens| *tokens > 0),
+            total_tokens: input + output,
+            ..llm::Usage::default()
+        };
+        let outcome = match text(Some(params), "terminal").as_str() {
+            "completed" => Outcome::Completed,
+            "cancelled" => Outcome::Cancelled,
+            _ => Outcome::Failed(turn_failure(params)),
+        };
+        self.emit(Event::Finished(Finish { outcome, usage }));
+    }
+}
+
+fn turn_failure(params: &Value) -> Failure {
+    let error = params.get("error");
+    let kind = text(error, "kind");
+    let message = [text(error, "message"), text(Some(params), "reason")]
+        .into_iter()
+        .find(|message| !message.is_empty())
+        .unwrap_or_else(|| "the turn failed without saying why".to_owned());
+    if kind == "authRequired" {
+        return Failure::new(FailureKind::SignedOut, SIGNED_OUT);
+    }
+    if let Some(quota) = error.and_then(|error| error.get("quota")) {
+        let resets = quota
+            .get("resetsAtMs")
+            .and_then(Value::as_i64)
+            .map(|at| {
+                let minutes = (at - now_millis()).max(0) / 60_000;
+                if minutes >= 120 {
+                    format!(" It resets in about {} hours.", minutes / 60)
+                } else {
+                    format!(" It resets in about {minutes} minutes.")
+                }
+            })
+            .unwrap_or_default();
+        return Failure::new(
+            FailureKind::Quota,
+            format!(
+                "Muse Code's usage allowance is used up.{resets} GoshCoder does not switch to another account or to pay-as-you-go on its own. ({message})"
+            ),
+        );
+    }
+    Failure::other(format!("Muse Code: {message}"))
+}
+
+fn tool_start(id: &str, kind: &str, item: &Value) -> ToolStart {
+    let mut arguments = BTreeMap::new();
+    let name = match kind {
+        "toolCall" => {
+            // The model's argument JSON, verbatim; almost-JSON is kept as
+            // text.
+            let raw = text(Some(item), "args");
+            match serde_json::from_str::<Map<String, Value>>(&raw) {
+                Ok(object) => arguments.extend(object),
+                Err(_) if !raw.is_empty() => {
+                    arguments.insert("arguments".to_owned(), Value::String(raw));
+                }
+                Err(_) => {}
+            }
+            let tool = text(Some(item), "tool");
+            if tool.is_empty() {
+                "tool".to_owned()
+            } else {
+                tool
+            }
+        }
+        "subagent" => {
+            arguments.insert("objective".to_owned(), json!(text(Some(item), "objective")));
+            let role = text(Some(item), "role");
+            if !role.is_empty() {
+                arguments.insert("role".to_owned(), json!(role));
+            }
+            "subagent".to_owned()
+        }
+        other => other.to_owned(),
+    };
+    let label = [
+        text(Some(item), "bashTitle"),
+        text(item.get("displayLabel"), "neutral"),
+        text(Some(item), "fallbackText"),
+    ]
+    .into_iter()
+    .find(|label| !label.is_empty())
+    .unwrap_or_default();
+    ToolStart {
+        id: id.to_owned(),
+        activity: agents::classify(&name, &arguments),
+        name,
+        arguments,
+        label,
+    }
+}
+
+fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd {
+    let is_error = matches!(status, "failed" | "rejected" | "timedOut" | "cancelled");
+    let mut output = text(Some(item), "visibleOutput");
+    let reason = text(Some(item), "failureReason");
+    if is_error && !reason.is_empty() {
+        output = if output.is_empty() {
+            reason
+        } else {
+            format!("{output}\n{reason}")
+        };
+    }
+    if output.is_empty() {
+        output = [
+            text(Some(item), "statusLine"),
+            text(Some(item), "fallbackText"),
+        ]
+        .into_iter()
+        .find(|words| !words.is_empty())
+        .unwrap_or_default();
+    }
+    if backgrounded && !is_error {
+        output = if output.is_empty() {
+            "Running in the background.".to_owned()
+        } else {
+            format!("{output}\n(still running in the background)")
+        };
+    }
+    if status == "rejected" && output.is_empty() {
+        output = "Not allowed.".to_owned();
+    }
+    if output.is_empty()
+        && let Some(summary) = item.get("patchSummary")
+    {
+        let count = |name: &str| summary.get(name).and_then(Value::as_u64).unwrap_or(0);
+        output = format!(
+            "{} file(s) changed, +{} -{}",
+            count("files"),
+            count("added"),
+            count("removed")
+        );
+    }
+    ToolEnd {
+        id: id.to_owned(),
+        output,
+        is_error,
+        diff: String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver, session and control
+
+/// Muse Code, driven over `muse serve`.
+pub struct MuseDriver {
+    launcher: Launcher,
+    host: Mutex<Option<Arc<Host>>>,
+}
+
+impl MuseDriver {
+    /// The driver for the `muse` program on this computer.
+    pub fn new(lookup: agents::Lookup) -> Self {
+        Self::with_launcher(Arc::new(move || {
+            let binary = find_binary(|name| lookup(name))
+                .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
+            spawn_host(&binary)
+        }))
+    }
+
+    pub fn with_launcher(launcher: Launcher) -> Self {
+        Self {
+            launcher,
+            host: Mutex::new(None),
+        }
+    }
+
+    /// The running host, started and greeted if there is none.
+    fn host(&self) -> Result<Arc<Host>, Failure> {
+        let mut slot = lock(&self.host);
+        if let Some(host) = slot.as_ref()
+            && host.alive.load(Ordering::Acquire)
+        {
+            return Ok(Arc::clone(host));
+        }
+        let host = Host::start((self.launcher)()?);
+        let greeted = host
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "goshcoder",
+                        "title": "GoshCoder",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "capabilities": {"userInputDialogs": true},
+                }),
+                START_TIMEOUT,
+            )
+            .and_then(|answer| answer.map_err(|error| error.failure("start a connection")))
+            .and_then(|_| host.notify("initialized"));
+        if let Err(failure) = greeted {
+            host.stop();
+            return Err(failure);
+        }
+        *slot = Some(Arc::clone(&host));
+        Ok(host)
+    }
+
+    /// The models Muse Code offers, as it lists them: `(id, label)`.
+    pub fn models(&self) -> Result<Vec<(String, String)>, Failure> {
+        let listed = self
+            .host()?
+            .request("model/list", json!({}), REQUEST_TIMEOUT)?;
+        Ok(listed
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|model| {
+                        (
+                            text(Some(model), "modelId"),
+                            text(Some(model), "displayLabel"),
+                        )
+                    })
+                    .filter(|(id, _)| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The plan's allowance as Muse Code last saw it, in words; `None` when
+    /// it reports none (pay-as-you-go, or nothing observed yet).
+    pub fn usage(&self) -> Option<String> {
+        let read = self
+            .host()
+            .ok()?
+            .request("usage/read", json!({}), REQUEST_TIMEOUT)
+            .ok()?;
+        let usage = read.get("usage")?;
+        let percent = |block: &str| {
+            usage
+                .get(block)
+                .and_then(|block| block.get("usedPercent"))
+                .and_then(Value::as_u64)
+        };
+        let tier = text(Some(usage), "tier");
+        Some(format!(
+            "plan {}: {}% of the current window and {}% of the week used",
+            if tier.is_empty() { "unknown" } else { &tier },
+            percent("window")?,
+            percent("weekly")?
+        ))
+    }
+}
+
+impl Driver for MuseDriver {
+    fn provider(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn prefix(&self) -> &'static str {
+        PREFIX
+    }
+
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let host = self.host()?;
+        let mut params = Map::new();
+        params.insert("commandId".to_owned(), json!(command_id()));
+        if let Some(model) = spec.model_choice() {
+            params.insert("modelId".to_owned(), json!(model));
+        }
+        let answer = match &spec.resume {
+            Some(session) => {
+                params.insert("sessionId".to_owned(), json!(session));
+                // The transcript is GoshCoder's to show; only the state.
+                params.insert("excludeItems".to_owned(), json!(true));
+                host.request("session/resume", Value::Object(params), START_TIMEOUT)?
+            }
+            None => {
+                params.insert(
+                    "workspaceRoot".to_owned(),
+                    json!(spec.cwd.to_string_lossy()),
+                );
+                if spec.role == Role::Consult {
+                    // Nothing that needs permission is allowed, and nobody
+                    // is asked.
+                    params.insert("approvalMode".to_owned(), json!("denyUnmatched"));
+                    let mut read_only = params.clone();
+                    read_only.insert("permissionProfile".to_owned(), json!(":read-only"));
+                    match host.call("session/start", Value::Object(read_only), START_TIMEOUT)? {
+                        Ok(answer) => answer,
+                        // A host without that profile still gets the mode
+                        // above, under a new command id.
+                        Err(_) => {
+                            params.insert("commandId".to_owned(), json!(command_id()));
+                            host.request("session/start", Value::Object(params), START_TIMEOUT)?
+                        }
+                    }
+                } else {
+                    host.request("session/start", Value::Object(params), START_TIMEOUT)?
+                }
+            }
+        };
+        let session = text(answer.get("session"), "sessionId");
+        if session.is_empty() {
+            return Err(Failure::protocol(
+                "Muse Code started a session without saying which.",
+            ));
+        }
+        let shared = Arc::new(Shared {
+            session: session.clone(),
+            fold: Mutex::new(Fold::default()),
+        });
+        lock(&host.sessions).insert(session, Arc::clone(&shared));
+        Ok(Box::new(MuseSession {
+            host,
+            shared,
+            instructions: spec.instructions.clone(),
+            read_only: spec.role == Role::Consult,
+        }))
+    }
+}
+
+struct MuseSession {
+    host: Arc<Host>,
+    shared: Arc<Shared>,
+    /// Sent with the first message, then dropped.
+    instructions: String,
+    read_only: bool,
+}
+
+impl Session for MuseSession {
+    fn id(&self) -> String {
+        self.shared.session.clone()
+    }
+
+    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        let mut words = message.to_owned();
+        let instructions = std::mem::take(&mut self.instructions);
+        if !instructions.trim().is_empty() {
+            let rule = if self.read_only {
+                "\n\nIn this session you only read and answer. Do not change files, and do not run commands that change anything."
+            } else {
+                ""
+            };
+            words = format!("{}{rule}\n\n---\n\n{words}", instructions.trim());
+        }
+        let (events, receiver) = mpsc::channel();
+        {
+            let mut fold = lock(&self.shared.fold);
+            *fold = Fold {
+                events: Some(events),
+                ..Fold::default()
+            };
+        }
+        let mut params = json!({
+            "commandId": command_id(),
+            "sessionId": self.shared.session,
+            "input": [{"type": "text", "text": words}],
+        });
+        if !effort.is_empty() {
+            params["reasoningEffort"] = json!(effort);
+        }
+        let started = match self.host.request("turn/start", params, REQUEST_TIMEOUT) {
+            Ok(started) => started,
+            Err(failure) => {
+                lock(&self.shared.fold).events = None;
+                return Err(failure);
+            }
+        };
+        let turn = text(Some(&started), "turnId");
+        lock(&self.shared.fold).turn.clone_from(&turn);
+        Ok(Running {
+            events: receiver,
+            control: Arc::new(MuseControl {
+                host: Arc::clone(&self.host),
+                shared: Arc::clone(&self.shared),
+                turn,
+            }),
+        })
+    }
+
+    fn close(&mut self) {
+        lock(&self.host.sessions).remove(&self.shared.session);
+        if self.host.alive.load(Ordering::Acquire) {
+            // Releases the session and stops what it was doing. Nothing
+            // depends on the answer.
+            let host = Arc::clone(&self.host);
+            let session = self.shared.session.clone();
+            thread::spawn(move || {
+                let _ = host.call(
+                    "session/leave",
+                    json!({"commandId": command_id(), "sessionId": session, "stop": true}),
+                    Duration::from_secs(10),
+                );
+            });
+        }
+        self.shared
+            .emit(Event::Finished(Finish::failed(Failure::other(
+                "The session was closed.",
+            ))));
+    }
+}
+
+struct MuseControl {
+    host: Arc<Host>,
+    shared: Arc<Shared>,
+    turn: String,
+}
+
+impl Control for MuseControl {
+    fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
+        let session = &self.shared.session;
+        match (&ask.kind, reply) {
+            (AskKind::Approval(_), Reply::Choice { id, feedback }) => {
+                let mut params = json!({
+                    "commandId": command_id(),
+                    "sessionId": session,
+                    "approvalId": ask.token.get("approvalId").cloned().unwrap_or(Value::Null),
+                    "requirementId": ask.token.get("requirementId").cloned().unwrap_or(Value::Null),
+                    "choiceId": id,
+                });
+                if !feedback.is_empty() {
+                    params["feedback"] = json!(feedback);
+                }
+                self.host
+                    .request("approval/decide", params, REQUEST_TIMEOUT)
+                    .map(|_| ())
+            }
+            (AskKind::Questions(_), Reply::Answers(answers)) => {
+                let answers = answers.iter().map(answer_value).collect::<Vec<_>>();
+                self.host
+                    .request(
+                        "userInput/answer",
+                        json!({
+                            "commandId": command_id(),
+                            "sessionId": session,
+                            "userInputId": ask.token.get("userInputId").cloned().unwrap_or(Value::Null),
+                            "answers": answers,
+                        }),
+                        REQUEST_TIMEOUT,
+                    )
+                    .map(|_| ())
+            }
+            (AskKind::Questions(_), _) => self
+                .host
+                .request(
+                    "userInput/cancel",
+                    json!({
+                        "commandId": command_id(),
+                        "sessionId": session,
+                        "userInputId": ask.token.get("userInputId").cloned().unwrap_or(Value::Null),
+                        "reason": "nobody answered",
+                    }),
+                    REQUEST_TIMEOUT,
+                )
+                .map(|_| ()),
+            // An approval that offers no way to say no cannot be left open:
+            // the turn is stopped instead.
+            (AskKind::Approval(_), _) => self.interrupt(),
+        }
+    }
+
+    fn interrupt(&self) -> Result<(), Failure> {
+        let mut params = json!({"commandId": command_id(), "sessionId": self.shared.session});
+        if !self.turn.is_empty() {
+            params["turnId"] = json!(self.turn);
+        }
+        self.host
+            .request("turn/interrupt", params, REQUEST_TIMEOUT)
+            .map(|_| ())
+    }
+
+    fn steer(&self, message: &str) -> Result<(), Failure> {
+        self.host
+            .request(
+                "turn/steer",
+                json!({
+                    "commandId": command_id(),
+                    "sessionId": self.shared.session,
+                    "expectedTurnId": self.turn,
+                    "input": [{"type": "text", "text": message}],
+                }),
+                REQUEST_TIMEOUT,
+            )
+            .map(|_| ())
+    }
+}
+
+fn answer_value(answer: &Answer) -> Value {
+    let mut value = json!({"questionId": answer.question});
+    match answer.selected.as_slice() {
+        [] => value["freeText"] = json!(clip_chars(&answer.text, 500)),
+        [one] => value["selectedLabel"] = json!(one),
+        several => value["selectedLabels"] = json!(several),
+    }
+    value
+}
+
+fn clip_chars(words: &str, limit: usize) -> String {
+    words.chars().take(limit).collect()
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    /// A host in memory: it records every frame the client sends and
+    /// answers through `respond`, which may send any number of frames.
+    struct FakeHost {
+        seen: Arc<Mutex<Vec<Value>>>,
+        launcher: Launcher,
+    }
+
+    type Send = Arc<dyn Fn(Value) + std::marker::Send + Sync>;
+    type Respond = Arc<dyn Fn(&Value, &Send) + std::marker::Send + Sync>;
+
+    fn host(respond: Respond) -> FakeHost {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let launcher: Launcher = Arc::new(move || {
+            let (client_reads, host_writes) = std::io::pipe().expect("pipe");
+            let (host_reads, client_writes) = std::io::pipe().expect("pipe");
+            let host_writes = Arc::new(Mutex::new(host_writes));
+            let send: Send = Arc::new(move |mut frame: Value| {
+                frame["jsonrpc"] = json!("2.0");
+                let mut writer = lock(&host_writes);
+                let _ = writeln!(writer, "{frame}");
+                let _ = writer.flush();
+            });
+            let record = Arc::clone(&record);
+            let respond = Arc::clone(&respond);
+            thread::spawn(move || {
+                for line in BufReader::new(host_reads).lines().map_while(Result::ok) {
+                    let frame = serde_json::from_str::<Value>(&line).expect("a JSON frame");
+                    lock(&record).push(frame.clone());
+                    // The parts every conversation needs.
+                    match frame.get("method").and_then(Value::as_str) {
+                        Some("initialize") => send(json!({
+                            "id": frame["id"],
+                            "result": {"serverInfo": {"name": "host", "version": "0"}}
+                        })),
+                        Some(
+                            "session/leave" | "turn/interrupt" | "turn/steer" | "approval/decide"
+                            | "userInput/answer" | "userInput/cancel",
+                        ) => {
+                            send(json!({"id": frame["id"], "result": {"status": "accepted"}}));
+                        }
+                        _ => {}
+                    }
+                    respond(&frame, &send);
+                }
+            });
+            Ok(Wire {
+                input: Box::new(client_writes),
+                output: Box::new(client_reads),
+                errors: None,
+                child: None,
+            })
+        });
+        FakeHost { seen, launcher }
+    }
+
+    impl FakeHost {
+        fn frames(&self, method: &str) -> Vec<Value> {
+            lock(&self.seen)
+                .iter()
+                .filter(|frame| frame.get("method").and_then(Value::as_str) == Some(method))
+                .cloned()
+                .collect()
+        }
+
+        /// Waits for the client to have sent `method`.
+        fn await_frame(&self, method: &str) -> Value {
+            for _ in 0..400 {
+                if let Some(frame) = self.frames(method).pop() {
+                    return frame;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the client never sent {method}");
+        }
+    }
+
+    /// Answers session and turn starts, then plays `turn` for each turn.
+    fn playing(turn: impl Fn(&str, &Send) + std::marker::Send + Sync + 'static) -> Respond {
+        Arc::new(
+            move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                Some("session/start" | "session/resume") => {
+                    let session = frame["params"]
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("sess-1");
+                    send(json!({"id": frame["id"], "result": {"session": {"sessionId": session}}}));
+                }
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    let text = frame["params"]["input"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    turn(&text, send);
+                }
+                _ => {}
+            },
+        )
+    }
+
+    fn notify(send: &Send, method: &str, params: Value) {
+        let mut params = params;
+        params["sessionId"] = json!("sess-1");
+        send(json!({"method": method, "params": params}));
+    }
+
+    fn completed(send: &Send) {
+        notify(
+            send,
+            "turn/completed",
+            json!({"turnId": "turn-1", "terminal": "completed",
+                   "usage": {"inputTokens": 100, "outputTokens": 20, "cachedTokens": 60, "reasoningTokens": 5}}),
+        );
+    }
+
+    fn spec(role: Role) -> Spec {
+        Spec {
+            cwd: PathBuf::from("/work/project"),
+            model: agents::DEFAULT_MODEL.to_owned(),
+            role,
+            resume: None,
+            instructions: String::new(),
+        }
+    }
+
+    fn collect(events: &Receiver<Event>) -> Vec<Event> {
+        let mut all = Vec::new();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+            let last = matches!(event, Event::Finished(_));
+            all.push(event);
+            if last {
+                break;
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_turn_is_started_as_goshcoder_and_read_back_as_events() {
+        let host = host(playing(|_, send| {
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "r1", "kind": "reasoning", "status": "inProgress"}}),
+            );
+            notify(
+                send,
+                "item/delta",
+                json!({"itemId": "r1", "field": "summary.0", "delta": "Looking."}),
+            );
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {"itemId": "r1", "kind": "reasoning", "status": "completed", "summary": ["Looking."]}}),
+            );
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "m1", "kind": "agentMessage", "status": "inProgress"}}),
+            );
+            notify(send, "item/delta", json!({"itemId": "m1", "delta": "Hel"}));
+            notify(
+                send,
+                "item/delta",
+                json!({"itemId": "m1", "field": "text", "delta": "lo"}),
+            );
+            // The completed item is the authority: what the deltas missed.
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {"itemId": "m1", "kind": "agentMessage", "status": "completed", "text": "Hello!"}}),
+            );
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "t1", "kind": "toolCall", "status": "inProgress",
+                "tool": "shell", "args": "{\"command\":\"ls -la\"}", "bashTitle": "List files"}}),
+            );
+            notify(
+                send,
+                "item/delta",
+                json!({"itemId": "t1", "field": "output", "delta": "a.txt\n"}),
+            );
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {"itemId": "t1", "kind": "toolCall", "status": "completed",
+                "tool": "shell", "args": "{\"command\":\"ls -la\"}", "visibleOutput": "a.txt\nb.txt"}}),
+            );
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {"itemId": "t2", "kind": "toolCall", "status": "failed",
+                "tool": "write_file", "args": "{\"path\":\"x\"}", "failureReason": "disk full"}}),
+            );
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "m2", "kind": "agentMessage", "status": "inProgress"}}),
+            );
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {"itemId": "m2", "kind": "agentMessage", "status": "completed", "text": "Done."}}),
+            );
+            completed(send);
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        assert_eq!(session.id(), "sess-1");
+        let running = session.send("list the files", "high").expect("turn");
+        let events = collect(&running.events);
+
+        // What GoshCoder said about itself, and nothing that is a secret.
+        let hello = &host.frames("initialize")[0];
+        assert_eq!(hello["jsonrpc"], "2.0");
+        assert_eq!(hello["params"]["clientInfo"]["name"], "goshcoder");
+        assert_eq!(hello["params"]["clientInfo"]["title"], "GoshCoder");
+        assert_eq!(host.frames("initialized").len(), 1);
+        let start = &host.frames("session/start")[0]["params"];
+        assert_eq!(start["workspaceRoot"], "/work/project");
+        assert!(start.get("approvalMode").is_none(), "the agent's own mode");
+        assert!(start.get("modelId").is_none(), "the agent's own default");
+        assert!(uuid::Uuid::parse_str(start["commandId"].as_str().expect("id")).is_ok());
+        let turn = &host.frames("turn/start")[0]["params"];
+        assert_eq!(turn["sessionId"], "sess-1");
+        assert_eq!(
+            turn["input"],
+            json!([{"type": "text", "text": "list the files"}])
+        );
+        assert_eq!(turn["reasoningEffort"], "high");
+        let everything = lock(&host.seen)
+            .iter()
+            .map(Value::to_string)
+            .collect::<String>()
+            .to_lowercase();
+        for secret in ["token", "api_key", "apikey", "authorization", "password"] {
+            assert!(!everything.contains(secret), "{secret} in {everything}");
+        }
+
+        let shell = ToolStart {
+            id: "t1".to_owned(),
+            name: "shell".to_owned(),
+            arguments: BTreeMap::from([("command".to_owned(), json!("ls -la"))]),
+            activity: agents::Activity::Shell {
+                command: "ls -la".to_owned(),
+            },
+            label: "List files".to_owned(),
+        };
+        assert_eq!(
+            events[..8],
+            [
+                Event::Thinking("Looking.".to_owned()),
+                Event::Text("Hel".to_owned()),
+                Event::Text("lo".to_owned()),
+                Event::Text("!".to_owned()),
+                Event::ToolStarted(shell),
+                Event::ToolOutput {
+                    id: "t1".to_owned(),
+                    delta: "a.txt\n".to_owned()
+                },
+                Event::ToolFinished(ToolEnd {
+                    id: "t1".to_owned(),
+                    output: "a.txt\nb.txt".to_owned(),
+                    is_error: false,
+                    diff: String::new()
+                }),
+                // A call first heard of when it ended is still a whole call.
+                Event::ToolStarted(ToolStart {
+                    id: "t2".to_owned(),
+                    name: "write_file".to_owned(),
+                    arguments: BTreeMap::from([("path".to_owned(), json!("x"))]),
+                    activity: agents::Activity::Write {
+                        path: "x".to_owned()
+                    },
+                    label: String::new(),
+                }),
+            ]
+        );
+        assert_eq!(
+            events[8],
+            Event::ToolFinished(ToolEnd {
+                id: "t2".to_owned(),
+                output: "disk full".to_owned(),
+                is_error: true,
+                diff: String::new()
+            })
+        );
+        // A second message starts a new paragraph.
+        assert_eq!(events[9], Event::Text("\n\nDone.".to_owned()));
+        let Event::Finished(finish) = &events[10] else {
+            panic!("{:?}", events[10]);
+        };
+        assert_eq!(finish.outcome, Outcome::Completed);
+        assert_eq!(
+            (
+                finish.usage.input,
+                finish.usage.output,
+                finish.usage.cache_read
+            ),
+            (100, 20, 60)
+        );
+    }
+
+    #[test]
+    fn approvals_and_questions_are_asked_once_and_answered_as_the_protocol_wants() {
+        let host = host(playing(|_, send| {
+            let request = json!({
+                "sessionId": "sess-1", "approvalId": "ap-1", "itemId": "t1", "toolName": "shell",
+                "rawArgs": "{}", "turnId": "turn-1",
+                "currentRequirementId": {"approvalId": "ap-1", "sourceIndex": 1},
+                "subject": {"kind": "shell", "command": "cat a | rm -rf build",
+                    "stages": [
+                        {"argv": ["cat", "a"], "totalStages": 2, "requirementId": {"approvalId": "ap-1", "sourceIndex": 0}},
+                        {"argv": ["rm", "-rf", "build"], "totalStages": 2, "requirementId": {"approvalId": "ap-1", "sourceIndex": 1}}
+                    ]},
+                "availableChoices": [
+                    {"choiceId": "c-yes", "decision": "approved", "label": "Allow once", "scope": "once"},
+                    {"choiceId": "c-always", "decision": "approvedPolicyAmendment", "label": "Always allow",
+                     "scope": "localPersistent", "rulePreview": "rm -rf build in this workspace"},
+                    {"choiceId": "c-no", "decision": "denied", "label": "Reject", "scope": "once", "acceptsFeedback": true}
+                ]
+            });
+            // Sent as a request and again as a view event.
+            send(json!({"id": "srv-1", "method": "approval/request", "params": request}));
+            send(json!({"method": "approval/requested", "params": request}));
+            send(
+                json!({"id": "srv-2", "method": "userInput/request", "params": {
+                    "sessionId": "sess-1", "userInputId": "in-1", "itemId": "t2", "toolName": "ask", "turnId": "turn-1",
+                    "questions": [{"id": "q1", "header": "Scope", "question": "Which part?",
+                        "options": [{"label": "tests", "description": "only the tests"}, {"label": "all"}],
+                        "selection": {"mode": "multiple"}}]
+                }}),
+            );
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let running = session.send("clean up", "").expect("turn");
+        assert!(
+            host.frames("turn/start")[0]["params"]
+                .get("reasoningEffort")
+                .is_none()
+        );
+
+        let Event::Asked(approval) = running.events.recv().expect("approval") else {
+            panic!("an approval");
+        };
+        assert_eq!(approval.title, "Run this command? (part 2 of 2)");
+        assert_eq!(approval.detail, "rm -rf build\n\nin: cat a | rm -rf build");
+        assert_eq!(approval.tool.as_deref(), Some("t1"));
+        let AskKind::Approval(choices) = &approval.kind else {
+            panic!("choices");
+        };
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| (choice.label.as_str(), choice.allows, choice.takes_feedback))
+                .collect::<Vec<_>>(),
+            [
+                ("Allow once", true, false),
+                ("Always allow", true, false),
+                ("Reject", false, true)
+            ]
+        );
+        assert_eq!(choices[1].note, "rm -rf build in this workspace");
+        // The duplicate was dropped: the next thing asked is the question.
+        let Event::Asked(question) = running.events.recv().expect("question") else {
+            panic!("a question");
+        };
+        let AskKind::Questions(questions) = &question.kind else {
+            panic!("questions");
+        };
+        assert_eq!(questions[0].text, "Which part?");
+        assert!(questions[0].multiple);
+        assert_eq!(
+            questions[0].options[0],
+            ("tests".to_owned(), "only the tests".to_owned())
+        );
+
+        // Both requests were acknowledged as shown, which decides nothing.
+        let receipts = || {
+            lock(&host.seen)
+                .iter()
+                .filter(|frame| frame.get("method").is_none())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // The host reads them on its own thread.
+        for _ in 0..400 {
+            if receipts().len() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let receipts = receipts();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(
+            receipts[0],
+            json!({"jsonrpc": "2.0", "id": "srv-1", "result": {}})
+        );
+
+        running
+            .control
+            .reply(
+                &approval,
+                &Reply::Choice {
+                    id: "c-no".to_owned(),
+                    feedback: "leave build alone".to_owned(),
+                },
+            )
+            .expect("decided");
+        let decision = &host.await_frame("approval/decide")["params"];
+        assert_eq!(decision["approvalId"], "ap-1");
+        assert_eq!(decision["choiceId"], "c-no");
+        assert_eq!(decision["feedback"], "leave build alone");
+        assert_eq!(
+            decision["requirementId"],
+            json!({"approvalId": "ap-1", "sourceIndex": 1})
+        );
+        assert_eq!(decision["sessionId"], "sess-1");
+
+        running
+            .control
+            .reply(
+                &question,
+                &Reply::Answers(vec![Answer {
+                    question: "q1".to_owned(),
+                    selected: vec!["tests".to_owned(), "all".to_owned()],
+                    text: String::new(),
+                }]),
+            )
+            .expect("answered");
+        let answer = &host.await_frame("userInput/answer")["params"];
+        assert_eq!(answer["userInputId"], "in-1");
+        assert_eq!(
+            answer["answers"],
+            json!([{"questionId": "q1", "selectedLabels": ["tests", "all"]}])
+        );
+        // One choice and free text have their own members.
+        assert_eq!(
+            answer_value(&Answer {
+                question: "q".to_owned(),
+                selected: vec!["tests".to_owned()],
+                text: String::new()
+            }),
+            json!({"questionId": "q", "selectedLabel": "tests"})
+        );
+        assert_eq!(
+            answer_value(&Answer {
+                question: "q".to_owned(),
+                selected: Vec::new(),
+                text: "my own".to_owned()
+            }),
+            json!({"questionId": "q", "freeText": "my own"})
+        );
+        // Nobody answered: the question is withdrawn, not left open.
+        running
+            .control
+            .reply(&question, &Reply::Dismissed)
+            .expect("cancelled");
+        assert_eq!(
+            host.await_frame("userInput/cancel")["params"]["userInputId"],
+            "in-1"
+        );
+
+        running.control.interrupt().expect("interrupt");
+        let interrupt = &host.await_frame("turn/interrupt")["params"];
+        assert_eq!(interrupt["turnId"], "turn-1");
+        running.control.steer("only src").expect("steer");
+        let steer = &host.await_frame("turn/steer")["params"];
+        assert_eq!(steer["expectedTurnId"], "turn-1");
+        assert_eq!(steer["input"][0]["text"], "only src");
+    }
+
+    #[test]
+    fn a_consultation_is_opened_read_only_and_given_its_role() {
+        // A host that has no read-only profile: the mode still applies.
+        let host = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/start") if frame["params"].get("permissionProfile").is_some() => {
+                    send(
+                        json!({"id": frame["id"], "error": {"code": -32030, "message": "rejected",
+                        "data": {"kind": "commandRejected", "reason": "permission_profile_unknown"}}}),
+                    );
+                }
+                Some("session/start") => {
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": "sess-1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    completed(send);
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver
+            .open(&Spec {
+                instructions: "You are an independent reviewer.".to_owned(),
+                model: "muse-spark-1.3".to_owned(),
+                ..spec(Role::Consult)
+            })
+            .expect("session");
+        let starts = host.frames("session/start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["params"]["permissionProfile"], ":read-only");
+        for start in &starts {
+            assert_eq!(start["params"]["approvalMode"], "denyUnmatched");
+            assert_eq!(start["params"]["modelId"], "muse-spark-1.3");
+        }
+        assert_ne!(
+            starts[0]["params"]["commandId"], starts[1]["params"]["commandId"],
+            "a new command, not a replay of the refused one"
+        );
+        let running = session.send("Is this plan sound?", "high").expect("turn");
+        collect(&running.events);
+        let text = host.frames("turn/start")[0]["params"]["input"][0]["text"]
+            .as_str()
+            .expect("text")
+            .to_owned();
+        assert!(
+            text.starts_with("You are an independent reviewer."),
+            "{text}"
+        );
+        assert!(text.contains("you only read and answer"), "{text}");
+        assert!(text.ends_with("Is this plan sound?"), "{text}");
+        // The role is given once.
+        let again = session.send("And this?", "").expect("turn");
+        collect(&again.events);
+        assert_eq!(
+            host.frames("turn/start")[1]["params"]["input"][0]["text"],
+            "And this?"
+        );
+    }
+
+    #[test]
+    fn a_session_is_continued_by_its_id() {
+        let host = host(playing(|_, send| completed(send)));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let session = driver
+            .open(&Spec {
+                resume: Some("sess-9".to_owned()),
+                ..spec(Role::Coding)
+            })
+            .expect("session");
+        assert_eq!(session.id(), "sess-9");
+        let resume = &host.frames("session/resume")[0]["params"];
+        assert_eq!(resume["sessionId"], "sess-9");
+        assert_eq!(resume["excludeItems"], true);
+        assert!(resume.get("workspaceRoot").is_none());
+        assert!(host.frames("session/start").is_empty());
+    }
+
+    #[test]
+    fn failures_say_what_to_do_and_a_lost_host_ends_the_turn() {
+        let host = host(playing(|text, send| {
+            if text.contains("signed out") {
+                notify(
+                    send,
+                    "turn/completed",
+                    json!({"turnId": "turn-1", "terminal": "failed",
+                    "error": {"kind": "authRequired", "message": "sign in", "retryable": false}}),
+                );
+            } else if text.contains("quota") {
+                notify(
+                    send,
+                    "turn/completed",
+                    json!({"turnId": "turn-1", "terminal": "failed",
+                    "error": {"kind": "modelError", "message": "limit reached", "retryable": false,
+                        "quota": {"limitKind": "window", "resetsAtMs": now_millis() + 45 * 60_000}}}),
+                );
+            } else if text.contains("cancel") {
+                notify(
+                    send,
+                    "turn/completed",
+                    json!({"turnId": "turn-1", "terminal": "cancelled"}),
+                );
+            } else {
+                notify(
+                    send,
+                    "turn/completed",
+                    json!({"turnId": "turn-1", "terminal": "failed",
+                    "reason": "the model refused"}),
+                );
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let mut outcome = |text: &str| {
+            let running = session.send(text, "").expect("turn");
+            match collect(&running.events).pop() {
+                Some(Event::Finished(finish)) => finish.outcome,
+                other => panic!("{other:?}"),
+            }
+        };
+        let Outcome::Failed(signed_out) = outcome("signed out") else {
+            panic!("a failure");
+        };
+        assert_eq!(signed_out.kind, FailureKind::SignedOut);
+        assert!(signed_out.message.contains("Run `muse`"), "{signed_out}");
+        let Outcome::Failed(quota) = outcome("quota") else {
+            panic!("a failure");
+        };
+        assert_eq!(quota.kind, FailureKind::Quota);
+        assert!(quota.message.contains("resets in about 4"), "{quota}");
+        assert!(quota.message.contains("does not switch"), "{quota}");
+        assert_eq!(outcome("cancel it"), Outcome::Cancelled);
+        let Outcome::Failed(other) = outcome("anything") else {
+            panic!("a failure");
+        };
+        assert!(other.message.contains("the model refused"), "{other}");
+
+        // A program that is not there is said plainly, before anything runs.
+        let missing = MuseDriver::with_launcher(Arc::new(|| {
+            spawn_host(Path::new("/nonexistent/muse-for-a-test"))
+        }));
+        let failure = missing
+            .open(&spec(Role::Coding))
+            .err()
+            .expect("not installed");
+        assert_eq!(failure.kind, FailureKind::NotInstalled);
+        assert!(failure.message.contains("not installed"), "{failure}");
+
+        // A host that goes away mid-turn ends the turn instead of hanging it.
+        let gone = MuseDriver::with_launcher(Arc::new(|| {
+            let (client_reads, host_writes) = std::io::pipe().expect("pipe");
+            let (host_reads, client_writes) = std::io::pipe().expect("pipe");
+            thread::spawn(move || {
+                let mut host_writes = host_writes;
+                for line in BufReader::new(host_reads).lines().map_while(Result::ok) {
+                    let frame = serde_json::from_str::<Value>(&line).expect("frame");
+                    let answer = match frame.get("method").and_then(Value::as_str) {
+                        Some("initialize") => json!({}),
+                        Some("session/start") => json!({"session": {"sessionId": "sess-1"}}),
+                        // Acknowledges the turn and exits.
+                        Some("turn/start") => json!({"turnId": "turn-1"}),
+                        _ => continue,
+                    };
+                    let _ = writeln!(
+                        host_writes,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": frame["id"], "result": answer})
+                    );
+                    if frame["method"] == "turn/start" {
+                        return;
+                    }
+                }
+            });
+            Ok(Wire {
+                input: Box::new(client_writes),
+                output: Box::new(client_reads),
+                errors: None,
+                child: None,
+            })
+        }));
+        let mut session = gone.open(&spec(Role::Coding)).expect("session");
+        let running = session.send("hello", "").expect("turn");
+        let Some(Event::Finished(finish)) = collect(&running.events).pop() else {
+            panic!("the turn ended");
+        };
+        let Outcome::Failed(failure) = finish.outcome else {
+            panic!("a failure");
+        };
+        assert!(failure.message.contains("stopped running"), "{failure}");
+    }
+
+    #[test]
+    fn the_program_is_found_on_the_path_or_where_it_is_said_to_be() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-muse-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let name = if cfg!(windows) { "muse.exe" } else { "muse" };
+        let program = directory.join(name);
+        std::fs::write(&program, "#!/bin/sh\n").expect("program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+        }
+        let path = std::env::join_paths([Path::new("/nonexistent"), directory.as_path()])
+            .expect("path")
+            .to_string_lossy()
+            .into_owned();
+        let on_path = |name: &str| (name == "PATH").then(|| path.clone());
+        assert_eq!(find_binary(on_path), Some(program.clone()));
+        assert!(agents::installed(PROVIDER_ID, &on_path));
+        // Nothing there: not installed, and an empty PATH entry is not "here".
+        let nowhere = |name: &str| (name == "PATH").then(|| "/nonexistent".to_owned());
+        assert_eq!(find_binary(nowhere), None);
+        assert!(!agents::installed(PROVIDER_ID, &nowhere));
+        // Said outright, it is taken as given.
+        let said = |name: &str| (name == BINARY_ENVIRONMENT).then(|| "/opt/muse/muse".to_owned());
+        assert_eq!(find_binary(said), Some(PathBuf::from("/opt/muse/muse")));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}

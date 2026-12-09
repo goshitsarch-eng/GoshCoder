@@ -1029,6 +1029,16 @@ pub fn prepare_session_with_advisor(
         runtime.notice_sender().push(kind, text);
     }
     advisor.attach(&runtime);
+    // A coding agent GoshCoder drives makes its own tool calls; the agent
+    // loop hands the waiting for them back to the bridge.
+    {
+        let environment = catalog.clone();
+        let bridge = crate::agents::install_default(Arc::new(move |name: &str| {
+            environment.environment_value(name)
+        }));
+        bridge.set_workspace(Some(cwd.clone()));
+        runtime.agent().set_external_tools(bridge.external_tools());
+    }
     let btw = btw_runtime::Runtime::with_catalog(
         runtime.agent().responder(),
         catalog.clone(),
@@ -2140,7 +2150,8 @@ mod tests {
         }
         // Cloudflare needs an account (and gateway) id, which `auth set`
         // prompts for; Aperture is configured by its gateway; Codex, Grok CLI
-        // and Meta Muse Code are subscription logins only.
+        // and Meta Muse Code are subscription logins only; Muse Code is an
+        // agent that has to be installed.
         assert_eq!(
             unconfigured,
             [
@@ -2149,6 +2160,7 @@ mod tests {
                 "cloudflare-workers-ai",
                 "grok-cli",
                 "meta-muse",
+                "muse-code",
                 "openai-codex"
             ]
         );

@@ -150,6 +150,12 @@ pub fn meta_muse_models_path_in(agent_dir: &Path) -> PathBuf {
     agent_dir.join("extensions").join("meta-muse-models.json")
 }
 
+/// Which session of a driven coding agent belongs to which GoshCoder
+/// session, so that continuing one continues the other. Ids only.
+pub fn agent_sessions_path() -> PathBuf {
+    agent_dir().join("extensions").join("agent-sessions.json")
+}
+
 pub fn sessions_dir() -> PathBuf {
     agent_dir().join("sessions")
 }

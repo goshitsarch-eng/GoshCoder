@@ -301,6 +301,9 @@ pub enum AuthMechanism {
     Ambient,
     /// A key handed to the resolver directly.
     Override,
+    /// The sign-in of a coding agent GoshCoder drives, kept by that agent:
+    /// GoshCoder never holds it.
+    AgentLogin,
 }
 
 impl AuthMechanism {
@@ -313,6 +316,7 @@ impl AuthMechanism {
             Self::Gateway => "gateway",
             Self::Ambient => "ambient",
             Self::Override => "override",
+            Self::AgentLogin => "agent-login",
         }
     }
 
@@ -324,6 +328,7 @@ impl AuthMechanism {
             Self::Gateway,
             Self::Ambient,
             Self::Override,
+            Self::AgentLogin,
         ]
         .into_iter()
         .find(|mechanism| mechanism.as_str() == value)
@@ -338,6 +343,7 @@ impl AuthMechanism {
             Self::Gateway => "a gateway",
             Self::Ambient => "ambient cloud credentials",
             Self::Override => "a directly supplied key",
+            Self::AgentLogin => "the agent's own sign-in",
         }
     }
 }
@@ -374,6 +380,11 @@ pub enum AuthKind {
     OAuthOnly,
     /// Meta Model API key sent in an Authorization bearer header.
     MetaBearer,
+    /// No credential of GoshCoder's: the provider is a coding agent
+    /// installed on this computer, which signs in by itself and which
+    /// GoshCoder drives ([`crate::agents`]). It is configured when the
+    /// agent's program is found.
+    Agent,
 }
 
 #[derive(Clone, Copy)]
@@ -575,6 +586,19 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         env_keys: &[],
         auth_kind: AuthKind::OAuthOnly,
         supports_oauth: true,
+    },
+    // A coding agent on this computer, driven over the interface its vendor
+    // documents for that. `env_keys` are not credentials GoshCoder sends:
+    // they are the variables that make the agent bill an API key instead of
+    // its own sign-in, so the choice can be shown and pinned.
+    ProviderDefinition {
+        id: crate::agents_muse::PROVIDER_ID,
+        name: "Muse Code",
+        base_url: "agent:muse",
+        key_name: "",
+        env_keys: &[crate::agents_muse::API_KEY_ENVIRONMENT],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
     },
     ProviderDefinition {
         id: "minimax",
@@ -2909,6 +2933,21 @@ impl Catalog {
         let Some(definition) = provider_definition(provider_id) else {
             return AuthOverview::default();
         };
+        if definition.auth_kind == AuthKind::Agent {
+            let environment = self.find_environment_keys(provider_id);
+            let installed =
+                crate::agents::installed(provider_id, &|name| self.environment_value(name));
+            return AuthOverview {
+                // The agent prefers a key over its own sign-in.
+                active: installed.then_some(if environment.is_empty() {
+                    AuthMechanism::AgentLogin
+                } else {
+                    AuthMechanism::Environment
+                }),
+                environment,
+                environment_shadowed: false,
+            };
+        }
         let environment = if provider_id == grok_cli::PROVIDER_ID {
             environment_value(&self.environment, grok_cli::TOKEN_ENV)
                 .map(|_| vec![grok_cli::TOKEN_ENV.to_owned()])
@@ -2990,6 +3029,16 @@ impl Catalog {
         let Some(definition) = provider_definition(provider_id) else {
             return Ok(None);
         };
+        // A driven agent holds its own credential; all there is to resolve
+        // is whether it is installed and which of its ways of paying it
+        // would use.
+        if definition.auth_kind == AuthKind::Agent {
+            return Ok(self
+                .auth_overview(provider_id)
+                .active
+                .filter(|_| override_key.is_none())
+                .map(|mechanism| Auth::placeholder(definition.name).via(mechanism)));
+        }
 
         if let Some(override_key) = override_key {
             if definition.auth_kind == AuthKind::OAuthOnly {
@@ -3225,7 +3274,8 @@ impl Catalog {
             AuthKind::AmbientBedrock => self.resolve_bedrock_auth(credential, source),
             AuthKind::Vertex => self.resolve_vertex_auth(credential, source),
             AuthKind::MetaBearer => self.resolve_meta_auth(definition, credential, source),
-            AuthKind::OAuthOnly => None,
+            // Neither kind takes a key of GoshCoder's.
+            AuthKind::OAuthOnly | AuthKind::Agent => None,
         }
     }
 

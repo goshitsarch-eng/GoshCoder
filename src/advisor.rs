@@ -1051,6 +1051,9 @@ pub enum BillingKind {
     ApiUsage,
     Gateway,
     CloudAccount,
+    /// Whatever the driven agent is signed in with: GoshCoder does not hold
+    /// its credential and cannot tell a plan from a key saved in it.
+    AgentSignIn,
 }
 
 impl BillingKind {
@@ -1060,6 +1063,7 @@ impl BillingKind {
             Self::ApiUsage => "API key",
             Self::Gateway => "gateway",
             Self::CloudAccount => "cloud account",
+            Self::AgentSignIn => "agent sign-in",
         }
     }
 }
@@ -1129,6 +1133,11 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
         AuthMechanism::Override => Billing {
             kind: BillingKind::ApiUsage,
             label: "directly supplied API key".to_owned(),
+        },
+        AuthMechanism::AgentLogin => Billing {
+            kind: BillingKind::AgentSignIn,
+            label: "the agent's own sign-in on this computer (its plan, or a key saved in it)"
+                .to_owned(),
         },
     }
 }

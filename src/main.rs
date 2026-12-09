@@ -3,6 +3,9 @@ pub mod advisor_policy;
 pub mod advisor_runtime;
 mod advisor_ui;
 pub mod agent;
+pub mod agents;
+pub mod agents_claude;
+pub mod agents_muse;
 pub mod aperture;
 pub mod aperture_cli;
 pub mod aperture_mcp;
@@ -416,7 +419,12 @@ fn main() {
     if std::env::var_os(CHILD_ERROR_FILE_ENV).is_some() {
         interrupt::reset_default();
     }
-    if let Err(error) = run() {
+    let outcome = run();
+    // Agents GoshCoder started are told to stop before it leaves.
+    if let Some(bridge) = agents::bridge() {
+        bridge.close_all();
+    }
+    if let Err(error) = outcome {
         // `goshcoder sessions show … | head`: the reader went away, which is
         // not a failure worth reporting.
         if is_broken_pipe(error.as_ref()) {
@@ -763,11 +771,14 @@ fn render_run_event<Out: Write, Err: Write>(
             }
         }
         agent::EventKind::ToolExecutionStart => {
-            let arguments = summarize_tool_arguments(&event.arguments);
+            // A driven agent's call prints as GoshCoder's own tool would.
+            let (tool_name, arguments) = agents::localized(&event.tool_name, &event.arguments)
+                .unwrap_or_else(|| (event.tool_name.clone(), event.arguments.clone()));
+            let arguments = summarize_tool_arguments(&arguments);
             let activity = if arguments.is_empty() {
-                event.tool_name.clone()
+                tool_name
             } else {
-                format!("{} {arguments}", event.tool_name)
+                format!("{tool_name} {arguments}")
             };
             writeln!(
                 stderr,
@@ -780,10 +791,12 @@ fn render_run_event<Out: Write, Err: Write>(
             let status = if event.is_error { "✗" } else { "✓" };
             // Named, because several calls in a row would otherwise print
             // results nobody can match to their call.
+            let tool_name = agents::localized(&event.tool_name, &event.arguments)
+                .map_or_else(|| event.tool_name.clone(), |(name, _)| name);
             writeln!(
                 stderr,
                 "{} {}",
-                dim(&format!("{status} {}:", clean(&event.tool_name)), color),
+                dim(&format!("{status} {}:", clean(&tool_name)), color),
                 dim(
                     &first_line(&clean(&tool_result_text(event.result.as_ref()))),
                     color
@@ -1240,6 +1253,11 @@ fn line_interactive_loop(
     quiet: bool,
 ) -> Result<(), Box<dyn Error>> {
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    // With someone at the terminal, what a driven agent asks is asked there.
+    // Piped input has nobody to ask: such requests are declined.
+    if interactive && let Some(bridge) = agents::bridge() {
+        bridge.set_asker(Some(line_asker()));
+    }
     if !quiet {
         for notice in runtime::drain_session_notices(&prepared.runtime) {
             eprintln!("{}", dim(&format!("session: {notice}"), color_enabled()));
@@ -1521,6 +1539,9 @@ struct InteractiveView {
     advisor_job: Option<AdvisorJob>,
     /// The composer is asking what to do about paused work.
     advisor_question: bool,
+    /// Where driven agents put what they ask, and the prompt now on screen.
+    agent_desk: Option<Arc<agents::Desk>>,
+    agent_prompt: Option<agents::Prompt>,
     /// The current pause has been put to the user (or they left it).
     advisor_pause_seen: bool,
 }
@@ -1606,6 +1627,8 @@ impl Default for InteractiveView {
             login: None,
             advisor_job: None,
             advisor_question: false,
+            agent_desk: None,
+            agent_prompt: None,
             advisor_pause_seen: false,
         }
     }
@@ -1627,6 +1650,13 @@ fn event_loop(
         message_count: prepared.runtime.agent().state().messages.len(),
         ..InteractiveView::default()
     };
+    // What a driven agent asks (permission for a step, a question) is put to
+    // the user here, in the composer.
+    if let Some(bridge) = agents::bridge() {
+        let desk = agents::Desk::new();
+        bridge.set_asker(Some(desk.asker()));
+        view.agent_desk = Some(desk);
+    }
     if !quiet {
         for notice in runtime::drain_session_notices(&prepared.runtime) {
             append_view_message(&mut view, MessageRole::Notice, notice);
@@ -1686,6 +1716,7 @@ fn event_loop(
         if drain_interactive_events(&mut view, prepared, &agent_events, &turn_results)
             | drain_login_events(&mut app, &mut view, prepared, catalog)
             | drain_advisor_events(&mut app, &mut view, prepared, true)
+            | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
         }
@@ -1772,6 +1803,12 @@ fn event_loop(
             };
             match action {
                 Action::None => {}
+                Action::Answer(answer) if view.agent_prompt.is_some() => {
+                    answer_agent_prompt(&mut app, &mut view, Some(answer));
+                }
+                Action::CancelPrompt if view.agent_prompt.is_some() => {
+                    answer_agent_prompt(&mut app, &mut view, None);
+                }
                 Action::Answer(answer) if view.advisor_question => {
                     view.advisor_question = false;
                     app.prompt = None;
@@ -1901,9 +1938,6 @@ const PASTE_KEY_GAP: Duration = Duration::from_millis(8);
 /// A paste comes in several pieces when it is long. Keys that start within
 /// this long of one are more of the same.
 const PASTE_FOLLOW_ON: Duration = Duration::from_millis(150);
-/// A run of keys this long with no pause is a paste even on one line.
-const PASTE_MIN_CHARACTERS: usize = 32;
-
 /// The character a key types, when typing is all it does.
 fn typed_character(key: &event::KeyEvent) -> Option<char> {
     use crossterm::event::{KeyCode, KeyModifiers};
@@ -1919,14 +1953,12 @@ fn typed_character(key: &event::KeyEvent) -> Option<char> {
 }
 
 /// Whether a run of keys that arrived without a pause was pasted rather
-/// than typed. Text typed ahead while the interface was busy also arrives at
-/// once, and its Enter must still send it: that is one line, and its Enter
-/// comes last. A paste has a line break with more after it, or is long, or
-/// continues one that has just been taken.
+/// than typed. A line typed ahead while the interface was busy, or sent by
+/// a script, also arrives at once, and its Enter must still send it: that
+/// is one line, however long, with its Enter last. A paste has a line break
+/// with more after it, or continues one that has just been taken.
 fn is_paste(text: &str, follows_paste: bool) -> bool {
-    follows_paste
-        || text.trim_end_matches('\n').contains('\n')
-        || text.chars().count() >= PASTE_MIN_CHARACTERS
+    follows_paste || text.trim_end_matches('\n').contains('\n')
 }
 
 /// A Windows console has no bracketed paste: pasted text arrives as the
@@ -2059,14 +2091,18 @@ fn drain_interactive_events(
             agent::EventKind::ToolExecutionStart => {
                 // "Running bash · cargo test": the tool and what it was
                 // asked to do, as its card title says it.
+                // A call a driven agent made is named as GoshCoder's own
+                // tool of that kind.
+                let (tool_name, arguments) = agents::localized(&event.tool_name, &event.arguments)
+                    .unwrap_or_else(|| (event.tool_name.clone(), event.arguments.clone()));
                 let call = llm::ToolCall {
-                    name: event.tool_name.clone(),
-                    arguments: event.arguments.clone(),
+                    name: tool_name.clone(),
+                    arguments,
                     ..llm::ToolCall::default()
                 };
                 let title = tool_title(&call);
                 let detail = title
-                    .strip_prefix(event.tool_name.as_str())
+                    .strip_prefix(tool_name.as_str())
                     .map(str::trim)
                     .unwrap_or_default();
                 view.activity = if event.tool_name == advisor::TOOL_NAME {
@@ -2081,15 +2117,14 @@ fn drain_interactive_events(
                 } else if event.tool_name == advisor::RESPONSE_TOOL_NAME {
                     "Recording the answer to the advisor".to_owned()
                 } else if detail.is_empty() {
-                    format!("Running {}", event.tool_name)
+                    format!("Running {tool_name}")
                 } else {
                     format!(
-                        "Running {} · {}",
-                        event.tool_name,
+                        "Running {tool_name} · {}",
                         clip_characters(&first_line(detail), 48)
                     )
                 };
-                view.recent_tool = format!("● {} running", event.tool_name);
+                view.recent_tool = format!("● {tool_name} running");
                 view.activity_since.get_or_insert_with(Instant::now);
             }
             agent::EventKind::ToolExecutionEnd
@@ -2113,12 +2148,13 @@ fn drain_interactive_events(
                 }
             }
             agent::EventKind::ToolExecutionEnd => {
+                let tool_name = shown_tool_name(&event);
                 if event.is_error {
-                    view.activity = format!("{} failed", event.tool_name);
-                    view.recent_tool = format!("× {} failed", event.tool_name);
+                    view.activity = format!("{tool_name} failed");
+                    view.recent_tool = format!("× {tool_name} failed");
                 } else {
-                    view.activity = format!("{} complete", event.tool_name);
-                    view.recent_tool = format!("✓ {} complete", event.tool_name);
+                    view.activity = format!("{tool_name} complete");
+                    view.recent_tool = format!("✓ {tool_name} complete");
                 }
             }
             agent::EventKind::AgentEnd => {
@@ -2489,6 +2525,125 @@ fn finish_login(
         }
         Err(error) => append_view_message(view, MessageRole::Error, error),
     }
+}
+
+/// The tool an event is about, under the name it is shown by: a call a
+/// driven agent made reads as GoshCoder's own tool of that kind.
+fn shown_tool_name(event: &agent::Event) -> String {
+    agents::localized(&event.tool_name, &event.arguments)
+        .map_or_else(|| event.tool_name.clone(), |(name, _)| name)
+}
+
+/// Opens the next thing a driven agent asks, or closes one that was
+/// withdrawn (its turn was cancelled). One at a time, and never over another
+/// question.
+fn drain_agent_prompts(app: &mut App, view: &mut InteractiveView) -> bool {
+    let Some(desk) = view.agent_desk.clone() else {
+        return false;
+    };
+    let waiting = desk.current();
+    if let Some(open) = view.agent_prompt.as_ref() {
+        if waiting.as_ref().map(|prompt| prompt.id) == Some(open.id) {
+            return false;
+        }
+        view.agent_prompt = None;
+        app.prompt = None;
+        return true;
+    }
+    let Some(prompt) = waiting else {
+        return false;
+    };
+    if app.prompt.is_some() || view.login.is_some() || view.advisor_question {
+        return false;
+    }
+    let mut text = prompt.title.clone();
+    if !prompt.detail.is_empty() {
+        text.push('\n');
+        text.push_str(&prompt.detail);
+    }
+    append_view_message(view, MessageRole::Notice, text);
+    app.prompt = Some(state::ComposerPrompt {
+        label: prompt.title.clone(),
+        secret: false,
+        placeholder: prompt.placeholder.clone(),
+        options: prompt
+            .options
+            .iter()
+            .map(|(label, description, value)| state::Suggestion {
+                label: label.clone(),
+                description: description.clone(),
+                value: value.clone(),
+                execute: true,
+            })
+            .collect(),
+    });
+    view.agent_prompt = Some(prompt);
+    view.activity = "Waiting for your answer".to_owned();
+    true
+}
+
+/// The user's answer to what a driven agent asked: a choice, their own
+/// words, or (`None`) a dismissal, which declines.
+fn answer_agent_prompt(app: &mut App, view: &mut InteractiveView, answer: Option<String>) {
+    app.prompt = None;
+    let Some(prompt) = view.agent_prompt.take() else {
+        return;
+    };
+    let said = match &answer {
+        Some(answer) => prompt
+            .options
+            .iter()
+            .find(|(_, _, value)| value == answer)
+            .map_or_else(|| answer.clone(), |(label, _, _)| label.clone()),
+        None => "Declined.".to_owned(),
+    };
+    append_view_message(view, MessageRole::Notice, format!("↳ {said}"));
+    if let Some(desk) = view.agent_desk.as_ref() {
+        desk.submit(prompt.id, answer);
+    }
+}
+
+/// Line mode's way of putting what a driven agent asks: printed, with the
+/// choices numbered, and answered on the next line. An empty line declines.
+fn line_asker() -> agents::Asker {
+    Arc::new(|ask, _| {
+        agents::answer_with(ask, |prompt| {
+            eprintln!("\n{}", prompt.title);
+            if !prompt.detail.is_empty() {
+                eprintln!("{}", prompt.detail);
+            }
+            for (index, (label, description, _)) in prompt.options.iter().enumerate() {
+                if description.is_empty() {
+                    eprintln!("  {}. {label}", index + 1);
+                } else {
+                    eprintln!("  {}. {label} ({description})", index + 1);
+                }
+            }
+            eprint!(
+                "answer (a number{}; empty declines)> ",
+                if prompt.free_text {
+                    ", or your own words"
+                } else {
+                    ""
+                }
+            );
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            if io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
+                return None;
+            }
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            match line.parse::<usize>() {
+                Ok(number) if (1..=prompt.options.len()).contains(&number) => {
+                    Some(prompt.options[number - 1].2.clone())
+                }
+                _ => Some(line.to_owned()),
+            }
+        })
+    })
 }
 
 /// Enter while the composer is asking a login question.
@@ -3505,6 +3660,17 @@ fn dispatch_login_command<'a>(
         );
         return CommandDispatch::Handled;
     }
+    if let Some(provider) = catalog
+        .provider(provider_id)
+        .filter(|provider| provider.auth_kind == catalog::AuthKind::Agent)
+    {
+        append_view_message(
+            view,
+            MessageRole::Command,
+            agent_login_message(catalog, &provider),
+        );
+        return CommandDispatch::Handled;
+    }
     let provider_id = (*provider_id).to_owned();
     if use_key && !api_key_login_available(catalog, &provider_id) {
         let (key_provider, key_api) = api_key_alternative(&provider_id);
@@ -3606,6 +3772,33 @@ fn image_tool_command(prepared: &runtime::PreparedSession, rest: &str) -> Result
         );
     }
     Ok(lines.join("\n"))
+}
+
+/// What `/login` says for a provider that is a coding agent on this computer:
+/// GoshCoder has nothing to sign in to. The agent keeps its own sign-in, and
+/// its vendor's terms want it made in the agent itself.
+fn agent_login_message(catalog: &catalog::Catalog, provider: &catalog::Provider) -> String {
+    let name = &provider.name;
+    let program = agents::program(&provider.id);
+    let overview = catalog.auth_overview(&provider.id);
+    let Some(mechanism) = overview.active else {
+        return format!(
+            "{name} is not installed, or `{program}` is not on PATH. Install it, run `{program}` once in a terminal and sign in there, then choose one of its models with /model. GoshCoder runs {name} for you and shows its work here; it never sees that sign-in."
+        );
+    };
+    let paid = advisor::billing(&provider.id, mechanism, &overview.environment);
+    let key = if mechanism == catalog::AuthMechanism::Environment {
+        format!(
+            "\n{} is set, and {name} uses that key in preference to its own sign-in: this work is billed to the key, not to your plan. Unset it to use the plan.",
+            overview.environment.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{name} is installed and GoshCoder can run it for you: choose one of its models with /model {}/. There is nothing to sign in to here. {name} keeps its own sign-in; if it is not signed in yet, run `{program}` once in a terminal and sign in there.\nPaid by: {}.{key}\nWhat it may do is {name}'s own to decide: its permissions and sandbox apply, and when it asks before a step, the question appears here.",
+        provider.id, paid.label
+    )
 }
 
 /// The in-chat command that configures a gateway provider; `/login` would
@@ -5513,6 +5706,18 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
             .first()
             .map(|key| format!("API key · {key}"))
             .unwrap_or_else(|| "API key".to_owned());
+        if provider.auth_kind == catalog::AuthKind::Agent {
+            primary.push(state::Suggestion {
+                description: mark(format!(
+                    "your {} plan, through the {} app on this computer",
+                    provider.name, provider.name
+                )),
+                value: format!("/login {}", provider.id),
+                label: provider.id,
+                execute: true,
+            });
+            continue;
+        }
         if let Some(setup) = gateway_setup_command(&provider.id) {
             primary.push(state::Suggestion {
                 description: mark(format!("{} gateway · {setup}", gateway_name(&provider))),
@@ -5816,6 +6021,9 @@ fn content_text(content: &[llm::ContentBlock]) -> String {
 }
 
 fn tool_view_message(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Message {
+    // A call a driven agent made reads as GoshCoder's own tool of that kind.
+    let local = agents::local_view(call);
+    let call = local.as_ref().unwrap_or(call);
     if call.name == advisor::TOOL_NAME {
         return advisor_ui::card(call, result);
     }
@@ -6055,6 +6263,8 @@ fn activity_summary_with(
                     let llm::ContentBlock::ToolCall(call) = content else {
                         continue;
                     };
+                    let local = agents::local_view(call);
+                    let call = local.as_ref().unwrap_or(call);
                     summary.tools += 1;
                     summary.last_tool = Some(tool_title(call));
                     let failed = pairing.result_for(index, block).is_some_and(|answer| {
@@ -6648,9 +6858,9 @@ mod tests {
             false
         ));
         assert!(is_paste("line one\nline two", false));
-        // One long line with no pause between keys.
-        assert!(is_paste(&"x".repeat(PASTE_MIN_CHARACTERS), false));
-        assert!(!is_paste(&"x".repeat(PASTE_MIN_CHARACTERS - 1), false));
+        // One line is typed however long it is: a script sends a prompt and
+        // its Enter in one go, and that must still send it.
+        assert!(!is_paste(&format!("{}\n", "x".repeat(400)), false));
         // The next piece of a long paste, whatever it looks like on its own.
         assert!(is_paste("tail\n", true));
     }

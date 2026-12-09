@@ -115,7 +115,9 @@ pub enum ProviderProtocol {
 /// prompt-emulated OmniRoute protocol is layered over chat completions rather
 /// than being a wire protocol of its own, so it is not a [`ProviderProtocol`].
 pub fn supports_api(api: &str) -> bool {
-    api == omniroute::PROMPT_TOOLS_API || ProviderProtocol::from_api(api).is_ok()
+    api == omniroute::PROMPT_TOOLS_API
+        || crate::agents::is_agent_api(api)
+        || ProviderProtocol::from_api(api).is_ok()
 }
 
 impl ProviderProtocol {
@@ -166,9 +168,15 @@ pub enum ProviderAdapterError {
     InvalidBaseUrl,
     InvalidHeaderName(String),
     InvalidHeaderValue(String),
-    MissingCredential { provider: String },
-    MissingApiKey { provider: String },
-    AmbientCredentialsUnsupported { provider: String },
+    MissingCredential {
+        provider: String,
+    },
+    MissingApiKey {
+        provider: String,
+    },
+    AmbientCredentialsUnsupported {
+        provider: String,
+    },
     AzureBaseUrlRequired,
     InvalidCodexToken,
     InvalidConfiguration(&'static str),
@@ -177,6 +185,9 @@ pub enum ProviderAdapterError {
     Sse(stream::SseError),
     Json(serde_json::Error),
     Protocol(String),
+    /// A coding agent GoshCoder drives could not do its turn; the text is
+    /// already in the user's terms.
+    Agent(String),
     Cancelled,
     EventStream(String),
     StreamClosed,
@@ -223,6 +234,7 @@ impl fmt::Display for ProviderAdapterError {
             Self::Sse(error) => error.fmt(formatter),
             Self::Json(error) => write!(formatter, "provider sent invalid JSON: {error}"),
             Self::Protocol(message) => write!(formatter, "provider protocol error: {message}"),
+            Self::Agent(message) => formatter.write_str(message),
             Self::Cancelled => formatter.write_str("request aborted"),
             Self::EventStream(message) => {
                 write!(formatter, "assistant event stream error: {message}")
@@ -253,6 +265,7 @@ impl Error for ProviderAdapterError {
             | Self::InvalidCodexToken
             | Self::InvalidConfiguration(_)
             | Self::Protocol(_)
+            | Self::Agent(_)
             | Self::Cancelled
             | Self::EventStream(_)
             | Self::StreamClosed => None,
@@ -597,6 +610,7 @@ impl ProviderResponderFactory {
             return self.stream_bedrock_with_credentials(model, context, options, credentials);
         }
         let prompt_tools = model.api == omniroute::PROMPT_TOOLS_API;
+        let driven_agent = crate::agents::is_agent_api(&model.api);
         let events =
             stream::AssistantMessageEventStream::with_capacity(self.config.event_buffer_capacity)
                 .expect("validated provider event buffer capacity");
@@ -607,7 +621,9 @@ impl ProviderResponderFactory {
         thread::spawn(move || {
             let mut emitter =
                 MessageEmitter::new(worker_events, &model, options.cancellation.clone());
-            let outcome = if prompt_tools {
+            let outcome = if driven_agent {
+                run_driven_agent(&model, &context, &options, &mut emitter)
+            } else if prompt_tools {
                 factory.run_omni_prompt_tools(&model, &context, options, credentials, &mut emitter)
             } else {
                 factory.run_stream(&model, &context, options, credentials, &mut emitter)
@@ -1325,6 +1341,120 @@ impl Read for CancellableBody {
                 }
             }
         }
+    }
+}
+
+/// Writes a driven agent's reply through the emitter: text and reasoning as
+/// they arrive, each tool call the agent makes as a completed tool call.
+struct AgentSink<'a> {
+    emitter: &'a mut MessageEmitter,
+    text: Option<usize>,
+    thinking: Option<usize>,
+}
+
+impl AgentSink<'_> {
+    fn close_text(&mut self) -> Result<()> {
+        match self.text.take() {
+            Some(index) => self.emitter.end_text(index),
+            None => Ok(()),
+        }
+    }
+
+    fn close_thinking(&mut self) -> Result<()> {
+        match self.thinking.take() {
+            Some(index) => self.emitter.end_thinking(index),
+            None => Ok(()),
+        }
+    }
+}
+
+impl crate::agents::Sink for AgentSink<'_> {
+    fn text(&mut self, delta: &str) -> std::result::Result<(), String> {
+        let write = |sink: &mut Self| -> Result<()> {
+            sink.close_thinking()?;
+            let index = match sink.text {
+                Some(index) => index,
+                None => {
+                    let index = sink.emitter.start_text("")?;
+                    sink.text = Some(index);
+                    index
+                }
+            };
+            sink.emitter.append_text(index, delta)
+        };
+        write(self).map_err(|error| error.to_string())
+    }
+
+    fn thinking(&mut self, delta: &str) -> std::result::Result<(), String> {
+        let write = |sink: &mut Self| -> Result<()> {
+            sink.close_text()?;
+            let index = match sink.thinking {
+                Some(index) => index,
+                None => {
+                    let index = sink.emitter.start_thinking("", "", false)?;
+                    sink.thinking = Some(index);
+                    index
+                }
+            };
+            sink.emitter.append_thinking(index, delta)
+        };
+        write(self).map_err(|error| error.to_string())
+    }
+
+    fn tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: BTreeMap<String, Value>,
+    ) -> std::result::Result<(), String> {
+        let write = |sink: &mut Self| -> Result<()> {
+            sink.close_thinking()?;
+            sink.close_text()?;
+            let index = sink.emitter.start_tool(id, name)?;
+            let encoded = serde_json::to_string(&arguments)?;
+            sink.emitter.set_tool_arguments(index, arguments)?;
+            sink.emitter.tool_delta(index, &encoded)?;
+            sink.emitter.end_tool(index)
+        };
+        write(self).map_err(|error| error.to_string())
+    }
+
+    fn usage(&mut self, usage: llm::Usage) {
+        self.emitter.message_mut().usage = usage;
+    }
+}
+
+/// One request of a model that is a coding agent GoshCoder drives
+/// ([`crate::agents`]): the reply so far, up to the agent's next tool call
+/// or the end of its turn.
+fn run_driven_agent(
+    model: &llm::Model,
+    context: &llm::Context,
+    options: &agent::RequestOptions,
+    emitter: &mut MessageEmitter,
+) -> Result<()> {
+    let bridge = crate::agents::bridge().ok_or_else(|| {
+        ProviderAdapterError::Agent("No coding agent is set up in this GoshCoder.".to_owned())
+    })?;
+    emitter.start()?;
+    let mut sink = AgentSink {
+        emitter,
+        text: None,
+        thinking: None,
+    };
+    let step = bridge.run(model, context, options, &mut sink);
+    sink.close_thinking()?;
+    sink.close_text()?;
+    match step {
+        Ok(step) => {
+            emitter.message_mut().stop_reason = match step {
+                crate::agents::Step::Tools => stream::STOP_TOOL_USE.to_owned(),
+                crate::agents::Step::Done => stream::STOP_STOP.to_owned(),
+            };
+            emitter.finish()
+        }
+        Err(crate::agents::Stop::Cancelled) => Err(ProviderAdapterError::Cancelled),
+        Err(crate::agents::Stop::Failed(message)) => Err(ProviderAdapterError::Agent(message)),
     }
 }
 

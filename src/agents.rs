@@ -1,0 +1,2818 @@
+//! Coding agents GoshCoder drives.
+//!
+//! Some subscriptions may only be used through their vendor's own coding
+//! agent. GoshCoder can still put its interface on that work without touching
+//! the credential: it starts the agent the user installed and signed in to,
+//! in the mode the vendor documents for being driven by another program,
+//! hands it the user's messages and shows what it does. The agent runs the
+//! model, its own tools, its own sandbox and its own approvals; GoshCoder is
+//! the front end.
+//!
+//! This module is the half that does not depend on which agent it is:
+//!
+//! - **A turn as events.** A [`Driver`] opens a [`Session`]; sending it a
+//!   message yields [`Event`]s (text, reasoning, a tool call starting and
+//!   ending, a request for approval, a question, the end of the turn).
+//! - **A model like any other.** [`Bridge::run`] is what the provider layer
+//!   calls for a model whose `api` is [`API`]. One agent turn spans several
+//!   of GoshCoder's: each call returns the reply so far up to the next tool
+//!   call the agent makes, and that call is recorded as a tool call of a
+//!   family the agent loop routes back here
+//!   ([`crate::agent::Agent::set_external_tools`]). Its "execution" is
+//!   waiting for the agent's own. The transcript, the session log, exports
+//!   and every listener therefore see ordinary assistant messages and tool
+//!   results.
+//! - **Nothing waits on nobody.** A request for approval or a question is put
+//!   to the user through the [`Asker`] the interface registered. Without one
+//!   (a non-interactive run), and always for a consultation, an approval is
+//!   declined and a question dismissed, and the agent is told so. Cancelling
+//!   interrupts the agent; an agent that does not stop is closed.
+//! - **One agent session per conversation and purpose.** Coding and
+//!   consulting never share one: a request without tools is a consultation
+//!   and gets its own, opened so that it cannot change anything.
+//!
+//! What GoshCoder does not do: read, store or forward the agent's
+//! credential, change how it authenticates, or use it as a bare model
+//! endpoint for GoshCoder's own tools.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{agent, llm};
+
+/// `llm::Model::api` of every model served by a driven agent.
+pub const API: &str = "agent-session";
+
+/// How often a waiting party looks again.
+const TICK: Duration = Duration::from_millis(40);
+/// How long an interrupted agent is given to end its turn before its session
+/// is closed under it.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(8);
+/// Earlier conversation handed to an agent session that starts in the middle
+/// of one, in characters.
+const PREAMBLE_BUDGET: usize = 24_000;
+/// Agent sessions remembered for resuming.
+const REMEMBERED_SESSIONS: usize = 300;
+
+pub fn is_agent_api(api: &str) -> bool {
+    api == API
+}
+
+// ---------------------------------------------------------------------------
+// What a driver reports
+
+/// What an agent session is for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// The work itself: the agent may edit and run things, subject to its
+    /// own approvals, which the user answers.
+    Coding,
+    /// A second opinion: nothing may be changed and nobody is asked.
+    Consult,
+}
+
+impl Role {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coding => "coding",
+            Self::Consult => "consult",
+        }
+    }
+}
+
+/// What a session is opened with.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub cwd: PathBuf,
+    /// The agent's model id; empty or `default` leaves the choice to it.
+    pub model: String,
+    pub role: Role,
+    /// An earlier session of this agent to continue.
+    pub resume: Option<String>,
+    /// Standing instructions for the session (a consultation's role).
+    pub instructions: String,
+}
+
+impl Spec {
+    /// The model to ask the agent for, if any.
+    pub fn model_choice(&self) -> Option<&str> {
+        let model = self.model.trim();
+        (!model.is_empty() && model != DEFAULT_MODEL).then_some(model)
+    }
+}
+
+/// The model id that means "whatever the agent is set up to use".
+pub const DEFAULT_MODEL: &str = "default";
+
+/// What a tool call does, in GoshCoder's own terms, where the agent's tool
+/// is recognised. It titles the card and tells the advisor what changed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Activity {
+    Shell {
+        command: String,
+    },
+    Edit {
+        path: String,
+    },
+    Write {
+        path: String,
+    },
+    Read {
+        path: String,
+    },
+    Search {
+        pattern: String,
+    },
+    #[default]
+    Other,
+}
+
+impl Activity {
+    /// The name GoshCoder's own tool of that kind has.
+    pub const fn local_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Shell { .. } => Some("bash"),
+            Self::Edit { .. } => Some("edit"),
+            Self::Write { .. } => Some("write"),
+            Self::Read { .. } => Some("read"),
+            Self::Search { .. } => Some("grep"),
+            Self::Other => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Shell { command } => json!({"kind": "shell", "command": command}),
+            Self::Edit { path } => json!({"kind": "edit", "path": path}),
+            Self::Write { path } => json!({"kind": "write", "path": path}),
+            Self::Read { path } => json!({"kind": "read", "path": path}),
+            Self::Search { pattern } => json!({"kind": "search", "pattern": pattern}),
+            Self::Other => json!({"kind": "other"}),
+        }
+    }
+}
+
+/// A tool call the agent began.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolStart {
+    /// The agent's id for the call, unique in its session.
+    pub id: String,
+    /// The agent's name for the tool.
+    pub name: String,
+    pub arguments: BTreeMap<String, Value>,
+    pub activity: Activity,
+    /// The agent's own one-line description of the call, when it gives one.
+    pub label: String,
+}
+
+/// How a tool call ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolEnd {
+    pub id: String,
+    /// What the agent shows for the result; replaces what streamed.
+    pub output: String,
+    pub is_error: bool,
+    /// A unified diff of what an edit changed, when the agent reports one.
+    pub diff: String,
+}
+
+/// One way to answer a request for approval.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+    /// Whether choosing it lets the action run.
+    pub allows: bool,
+    /// What the choice grants beyond this once, in the agent's words.
+    pub note: String,
+    /// Whether a message to the model may accompany it.
+    pub takes_feedback: bool,
+}
+
+/// One question the agent puts to the user.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Question {
+    pub id: String,
+    pub header: String,
+    pub text: String,
+    /// `(label, description)`.
+    pub options: Vec<(String, String)>,
+    pub multiple: bool,
+}
+
+/// One question's answer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Answer {
+    pub question: String,
+    /// Chosen option labels.
+    pub selected: Vec<String>,
+    /// What the user typed instead.
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AskKind {
+    Approval(Vec<Choice>),
+    Questions(Vec<Question>),
+}
+
+/// Something the agent will not go on without: permission, or an answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub id: String,
+    /// The tool call it is about, when the agent says.
+    pub tool: Option<String>,
+    /// One line: what is being asked.
+    pub title: String,
+    /// The command, path or host in full.
+    pub detail: String,
+    pub kind: AskKind,
+    /// Whatever the driver needs to answer it.
+    pub token: Value,
+}
+
+/// The answer to an [`Ask`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Choice {
+        id: String,
+        feedback: String,
+    },
+    Answers(Vec<Answer>),
+    /// Nobody answered: decline.
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureKind {
+    /// The agent is not installed, or not where GoshCoder looks.
+    NotInstalled,
+    /// The agent says nobody is signed in.
+    SignedOut,
+    /// The plan's allowance is used up.
+    Quota,
+    /// The agent and GoshCoder did not understand each other.
+    Protocol,
+    Other,
+}
+
+/// Why something with an agent did not work, in words for the user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Other, message)
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::Protocol, message)
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    Failed(Failure),
+}
+
+/// The end of a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finish {
+    pub outcome: Outcome,
+    /// Token counts as the agent reported them; zero where it reported none.
+    pub usage: llm::Usage,
+}
+
+impl Finish {
+    pub fn failed(failure: Failure) -> Self {
+        Self {
+            outcome: Outcome::Failed(failure),
+            usage: llm::Usage::default(),
+        }
+    }
+}
+
+/// What happens during a turn, in the order the agent reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Text(String),
+    Thinking(String),
+    ToolStarted(ToolStart),
+    ToolOutput {
+        id: String,
+        delta: String,
+    },
+    ToolFinished(ToolEnd),
+    Asked(Ask),
+    /// An [`Ask`] no longer needs an answer: it was given elsewhere or
+    /// lapsed.
+    Settled {
+        id: String,
+    },
+    Notice(String),
+    Finished(Finish),
+}
+
+/// What can be done to a running turn.
+pub trait Control: Send + Sync {
+    fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure>;
+    /// Asks the agent to stop the turn.
+    fn interrupt(&self) -> Result<(), Failure>;
+    /// Adds a message to the running turn.
+    fn steer(&self, text: &str) -> Result<(), Failure>;
+}
+
+/// A turn in progress.
+pub struct Running {
+    /// Ends with [`Event::Finished`]; a channel that closes without one is a
+    /// lost agent.
+    pub events: Receiver<Event>,
+    pub control: Arc<dyn Control>,
+}
+
+/// One conversation with an agent.
+pub trait Session: Send {
+    /// The agent's id for it, kept so a later GoshCoder session can continue.
+    fn id(&self) -> String;
+    /// Sends one message and starts the turn. `effort` is a reasoning level
+    /// in GoshCoder's vocabulary, empty for the agent's default.
+    fn send(&mut self, text: &str, effort: &str) -> Result<Running, Failure>;
+    /// Ends it, stopping whatever runs.
+    fn close(&mut self);
+}
+
+/// One kind of agent.
+pub trait Driver: Send + Sync {
+    /// The catalog provider its models belong to.
+    fn provider(&self) -> &'static str;
+    /// The prefix its tool calls are recorded under, ending in `_`.
+    fn prefix(&self) -> &'static str;
+    /// Its name in a sentence.
+    fn name(&self) -> &'static str;
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure>;
+}
+
+// ---------------------------------------------------------------------------
+// Asking the user
+
+/// Puts an [`Ask`] to the user and returns their answer. It may block; it
+/// must return when `cancellation` is cancelled.
+pub type Asker = Arc<dyn Fn(&Ask, &agent::CancellationToken) -> Reply + Send + Sync>;
+
+/// One thing shown to the user at a time: a line, the detail, and the ways
+/// to answer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Prompt {
+    pub id: u64,
+    pub title: String,
+    pub detail: String,
+    /// `(label, description, value)`.
+    pub options: Vec<(String, String, String)>,
+    /// Whether typing something else is an answer too.
+    pub free_text: bool,
+    pub placeholder: String,
+}
+
+/// Where a fullscreen interface collects what agents ask: the asking thread
+/// waits here while the interface shows one [`Prompt`] at a time and hands
+/// back what was chosen.
+#[derive(Default)]
+pub struct Desk {
+    state: Mutex<DeskState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct DeskState {
+    next: u64,
+    waiting: Vec<Prompt>,
+    answers: BTreeMap<u64, Option<String>>,
+}
+
+impl Desk {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The prompt to show now, if any.
+    pub fn current(&self) -> Option<Prompt> {
+        lock(&self.state).waiting.first().cloned()
+    }
+
+    /// The user's answer to the prompt: an option's value, what they typed,
+    /// or `None` for a dismissal.
+    pub fn submit(&self, id: u64, answer: Option<String>) {
+        let mut state = lock(&self.state);
+        if let Some(index) = state.waiting.iter().position(|prompt| prompt.id == id) {
+            state.waiting.remove(index);
+            state.answers.insert(id, answer);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Shows one prompt and waits for its answer.
+    fn put(&self, mut prompt: Prompt, cancellation: &agent::CancellationToken) -> Option<String> {
+        let id = {
+            let mut state = lock(&self.state);
+            state.next += 1;
+            prompt.id = state.next;
+            state.waiting.push(prompt);
+            state.next
+        };
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(answer) = state.answers.remove(&id) {
+                return answer;
+            }
+            if cancellation.is_cancelled() {
+                state.waiting.retain(|prompt| prompt.id != id);
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, TICK)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state);
+        }
+    }
+
+    /// An [`Asker`] that goes through this desk.
+    pub fn asker(self: &Arc<Self>) -> Asker {
+        let desk = Arc::clone(self);
+        Arc::new(move |ask, cancellation| answer_with(ask, |prompt| desk.put(prompt, cancellation)))
+    }
+}
+
+/// Turns an [`Ask`] into prompts, one at a time, and their answers into a
+/// [`Reply`]. `show` returns an option's value, typed text, or `None` when
+/// the prompt was dismissed.
+pub fn answer_with(ask: &Ask, mut show: impl FnMut(Prompt) -> Option<String>) -> Reply {
+    match &ask.kind {
+        AskKind::Approval(choices) => {
+            let prompt = Prompt {
+                id: 0,
+                title: ask.title.clone(),
+                detail: ask.detail.clone(),
+                options: choices
+                    .iter()
+                    .map(|choice| (choice.label.clone(), choice.note.clone(), choice.id.clone()))
+                    .collect(),
+                // Typed text is guidance for the model with a refusal.
+                free_text: choices
+                    .iter()
+                    .any(|choice| !choice.allows && choice.takes_feedback),
+                placeholder: "choose; or type what to do instead, which declines with that note"
+                    .to_owned(),
+            };
+            match show(prompt) {
+                None => Reply::Dismissed,
+                Some(value) => match choices.iter().find(|choice| choice.id == value) {
+                    Some(choice) => Reply::Choice {
+                        id: choice.id.clone(),
+                        feedback: String::new(),
+                    },
+                    // Not an option: the user's own words, with a refusal.
+                    None => match choices
+                        .iter()
+                        .find(|choice| !choice.allows && choice.takes_feedback)
+                    {
+                        Some(choice) => Reply::Choice {
+                            id: choice.id.clone(),
+                            feedback: value,
+                        },
+                        None => Reply::Dismissed,
+                    },
+                },
+            }
+        }
+        AskKind::Questions(questions) => {
+            let mut answers = Vec::new();
+            for question in questions {
+                let title = if question.header.is_empty() {
+                    ask.title.clone()
+                } else {
+                    question.header.clone()
+                };
+                let prompt = Prompt {
+                    id: 0,
+                    title,
+                    detail: question.text.clone(),
+                    options: question
+                        .options
+                        .iter()
+                        .map(|(label, description)| {
+                            (label.clone(), description.clone(), label.clone())
+                        })
+                        .collect(),
+                    free_text: true,
+                    placeholder: if question.multiple {
+                        "choose one, or type several separated by commas, or your own answer"
+                            .to_owned()
+                    } else {
+                        "choose, or type your own answer".to_owned()
+                    },
+                };
+                let Some(value) = show(prompt) else {
+                    return Reply::Dismissed;
+                };
+                answers.push(question_answer(question, &value));
+            }
+            Reply::Answers(answers)
+        }
+    }
+}
+
+/// Reads what the user gave for one question: option labels when every part
+/// names one, otherwise their own words.
+fn question_answer(question: &Question, value: &str) -> Answer {
+    let label = |text: &str| {
+        question
+            .options
+            .iter()
+            .map(|(label, _)| label)
+            .find(|label| label.eq_ignore_ascii_case(text.trim()))
+            .cloned()
+    };
+    let mut answer = Answer {
+        question: question.id.clone(),
+        ..Answer::default()
+    };
+    if let Some(one) = label(value) {
+        answer.selected.push(one);
+        return answer;
+    }
+    if question.multiple {
+        let parts = value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        let labels = parts
+            .iter()
+            .filter_map(|part| label(part))
+            .collect::<Vec<_>>();
+        if !parts.is_empty() && labels.len() == parts.len() {
+            answer.selected = labels;
+            return answer;
+        }
+    }
+    answer.text = value.trim().to_owned();
+    answer
+}
+
+/// What is answered when nobody is there, or nobody may be asked.
+fn decline(ask: &Ask, reason: &str) -> Reply {
+    match &ask.kind {
+        AskKind::Approval(choices) => {
+            choices
+                .iter()
+                .find(|choice| !choice.allows)
+                .map_or(Reply::Dismissed, |choice| Reply::Choice {
+                    id: choice.id.clone(),
+                    feedback: if choice.takes_feedback {
+                        reason.to_owned()
+                    } else {
+                        String::new()
+                    },
+                })
+        }
+        AskKind::Questions(_) => Reply::Dismissed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The reply as it is assembled
+
+/// Where [`Bridge::run`] writes one assistant message: the provider layer's
+/// stream emitter in production.
+pub trait Sink {
+    fn text(&mut self, delta: &str) -> Result<(), String>;
+    fn thinking(&mut self, delta: &str) -> Result<(), String>;
+    fn tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: BTreeMap<String, Value>,
+    ) -> Result<(), String>;
+    fn usage(&mut self, usage: llm::Usage);
+}
+
+/// How one call to [`Bridge::run`] ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// The agent made tool calls; the turn goes on once they are reported.
+    Tools,
+    /// The agent's turn is over.
+    Done,
+}
+
+/// Why [`Bridge::run`] produced no usable message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Cancelled,
+    Failed(String),
+}
+
+// ---------------------------------------------------------------------------
+// One turn, as everyone waiting on it sees it
+
+struct ToolState {
+    start: ToolStart,
+    output: String,
+    end: Option<ToolEnd>,
+    /// Whether it has been returned to the agent loop as a tool call.
+    handed: bool,
+}
+
+/// One stretch of what the agent produced, in the order it produced it.
+enum Piece {
+    Text(String),
+    Thinking(String),
+    /// A tool call, by its place in [`TurnState::tools`].
+    Tool(usize),
+}
+
+#[derive(Default)]
+struct TurnState {
+    /// Text, reasoning and tool calls in order, so that what is said after a
+    /// tool call is shown after it.
+    pieces: Vec<Piece>,
+    /// The first piece not yet handed on in full, and how much of it (in
+    /// bytes, for text) already was. The last piece of text may still grow.
+    next: usize,
+    written: usize,
+    tools: Vec<ToolState>,
+    asks: Vec<Ask>,
+    finish: Option<Finish>,
+    interrupted_at: Option<Instant>,
+}
+
+impl TurnState {
+    fn say(&mut self, delta: &str) {
+        match self.pieces.last_mut() {
+            Some(Piece::Text(text)) => text.push_str(delta),
+            _ => self.pieces.push(Piece::Text(delta.to_owned())),
+        }
+    }
+
+    fn think(&mut self, delta: &str) {
+        match self.pieces.last_mut() {
+            Some(Piece::Thinking(text)) => text.push_str(delta),
+            _ => self.pieces.push(Piece::Thinking(delta.to_owned())),
+        }
+    }
+
+    fn start_tool(&mut self, start: ToolStart, end: Option<ToolEnd>) {
+        self.pieces.push(Piece::Tool(self.tools.len()));
+        self.tools.push(ToolState {
+            start,
+            output: String::new(),
+            end,
+            handed: false,
+        });
+    }
+
+    /// Whether everything produced so far has been handed on.
+    fn drained(&self) -> bool {
+        match self.pieces.get(self.next) {
+            None => true,
+            Some(Piece::Text(text) | Piece::Thinking(text)) => {
+                self.next + 1 == self.pieces.len() && self.written >= text.len()
+            }
+            Some(Piece::Tool(_)) => false,
+        }
+    }
+}
+
+struct Turn {
+    state: Mutex<TurnState>,
+    changed: Condvar,
+    control: Arc<dyn Control>,
+    prefix: &'static str,
+    role: Role,
+    agent: &'static str,
+    /// Set when the session under the turn was closed.
+    abandoned: AtomicBool,
+}
+
+impl Turn {
+    fn apply(&self, event: Event) {
+        let mut state = lock(&self.state);
+        match event {
+            Event::Text(delta) => state.say(&delta),
+            Event::Thinking(delta) => state.think(&delta),
+            Event::ToolStarted(start) => {
+                let known = state
+                    .tools
+                    .iter_mut()
+                    .find(|tool| tool.start.id == start.id);
+                match known {
+                    // A fuller account of a call already seen.
+                    Some(tool) if !tool.handed => tool.start = start,
+                    Some(_) => {}
+                    None => state.start_tool(start, None),
+                }
+            }
+            Event::ToolOutput { id, delta } => {
+                if let Some(tool) = state.tools.iter_mut().find(|tool| tool.start.id == id) {
+                    tool.output.push_str(&delta);
+                }
+            }
+            Event::ToolFinished(end) => {
+                match state.tools.iter_mut().find(|tool| tool.start.id == end.id) {
+                    Some(tool) => tool.end = Some(end),
+                    // A call that was never announced: record it whole.
+                    None => state.start_tool(
+                        ToolStart {
+                            id: end.id.clone(),
+                            name: "tool".to_owned(),
+                            ..ToolStart::default()
+                        },
+                        Some(end),
+                    ),
+                }
+            }
+            Event::Asked(ask) => {
+                if !state.asks.iter().any(|known| known.id == ask.id) {
+                    state.asks.push(ask);
+                }
+            }
+            Event::Settled { id } => state.asks.retain(|ask| ask.id != id),
+            Event::Notice(text) => state.say(&format!("\n\n> {text}\n\n")),
+            Event::Finished(finish) => {
+                if state.finish.is_none() {
+                    state.finish = Some(finish);
+                }
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn wait<'a>(
+        &'a self,
+        state: std::sync::MutexGuard<'a, TurnState>,
+    ) -> std::sync::MutexGuard<'a, TurnState> {
+        self.changed
+            .wait_timeout(state, TICK)
+            .map_or_else(|poisoned| poisoned.into_inner().0, |(state, _)| state)
+    }
+
+    /// Asks the agent to stop, once.
+    fn interrupt(&self) {
+        let first = {
+            let mut state = lock(&self.state);
+            if state.interrupted_at.is_some() {
+                false
+            } else {
+                state.interrupted_at = Some(Instant::now());
+                true
+            }
+        };
+        if first {
+            let _ = self.control.interrupt();
+        }
+    }
+
+    /// Whether an interrupted agent has had its time.
+    fn overdue(state: &TurnState, grace: Duration) -> bool {
+        state.interrupted_at.is_some_and(|at| at.elapsed() >= grace)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The bridge
+
+struct Live {
+    session: Option<Box<dyn Session>>,
+    /// The agent's id of `session`, kept past its close for the record.
+    agent_session: String,
+    model: String,
+    /// How many of the conversation's user messages the agent has been given,
+    /// and a digest of them: a conversation that no longer starts with those
+    /// (a branch, a compaction) is a new one to the agent.
+    users: usize,
+    digest: String,
+    turn: Option<Arc<Turn>>,
+}
+
+impl Live {
+    const fn new() -> Self {
+        Self {
+            session: None,
+            agent_session: String::new(),
+            model: String::new(),
+            users: 0,
+            digest: String::new(),
+            turn: None,
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            turn.abandoned.store(true, Ordering::Release);
+            turn.apply(Event::Finished(Finish {
+                outcome: Outcome::Cancelled,
+                usage: llm::Usage::default(),
+            }));
+        }
+        if let Some(mut session) = self.session.take() {
+            session.close();
+        }
+        self.users = 0;
+        self.digest.clear();
+    }
+}
+
+/// Everything GoshCoder knows about the agents it drives.
+pub struct Bridge {
+    drivers: Vec<Arc<dyn Driver>>,
+    live: Mutex<BTreeMap<String, Arc<Mutex<Live>>>>,
+    /// Tool calls handed to the agent loop, by the id they were given.
+    calls: Mutex<BTreeMap<String, Arc<Turn>>>,
+    asker: Mutex<Option<Asker>>,
+    /// Where agent session ids are remembered between runs.
+    memory: Mutex<Option<PathBuf>>,
+    workspace: Mutex<Option<PathBuf>>,
+    /// How long an interrupted agent is given to end its turn.
+    interrupt_grace: Duration,
+}
+
+impl Bridge {
+    pub fn new(drivers: Vec<Arc<dyn Driver>>) -> Self {
+        Self {
+            drivers,
+            live: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(BTreeMap::new()),
+            asker: Mutex::new(None),
+            memory: Mutex::new(None),
+            workspace: Mutex::new(None),
+            interrupt_grace: INTERRUPT_GRACE,
+        }
+    }
+
+    pub fn driver(&self, provider: &str) -> Option<&Arc<dyn Driver>> {
+        self.drivers
+            .iter()
+            .find(|driver| driver.provider() == provider)
+    }
+
+    pub fn drivers(&self) -> &[Arc<dyn Driver>] {
+        &self.drivers
+    }
+
+    /// Who answers what agents ask. `None` declines everything.
+    pub fn set_asker(&self, asker: Option<Asker>) {
+        *lock(&self.asker) = asker;
+    }
+
+    /// The file agent session ids are kept in, so a continued GoshCoder
+    /// session continues the agent's.
+    pub fn set_memory(&self, path: Option<PathBuf>) {
+        *lock(&self.memory) = path;
+    }
+
+    /// The directory agents work in; the process's own when unset.
+    pub fn set_workspace(&self, path: Option<PathBuf>) {
+        *lock(&self.workspace) = path;
+    }
+
+    /// The tool families to register with the agent loop: one per driver.
+    pub fn external_tools(self: &Arc<Self>) -> Vec<agent::Tool> {
+        self.drivers
+            .iter()
+            .map(|driver| {
+                let bridge = Arc::clone(self);
+                agent::Tool::new(
+                    driver.prefix(),
+                    driver.name(),
+                    "A tool call the driven agent made",
+                    json!({"type": "object"}),
+                    move |cancellation, call_id, _, update| {
+                        bridge.await_call(&call_id, &cancellation, &update)
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Ends every agent session, stopping what runs. For leaving GoshCoder.
+    pub fn close_all(&self) {
+        let sessions = std::mem::take(&mut *lock(&self.live));
+        for live in sessions.into_values() {
+            lock(&live).close();
+        }
+        lock(&self.calls).clear();
+    }
+
+    /// Serves one request for a model of a driven agent: starts the agent's
+    /// turn when the conversation has something new for it, then writes the
+    /// reply to `sink` up to the agent's next tool call or the end of its
+    /// turn.
+    pub fn run(
+        &self,
+        model: &llm::Model,
+        context: &llm::Context,
+        options: &agent::RequestOptions,
+        sink: &mut dyn Sink,
+    ) -> Result<Step, Stop> {
+        let driver = self.driver(&model.provider).ok_or_else(|| {
+            Stop::Failed(format!(
+                "GoshCoder has no driver for the agent provider {}.",
+                model.provider
+            ))
+        })?;
+        let role = if context.tools.is_empty() {
+            Role::Consult
+        } else {
+            Role::Coding
+        };
+        let session_key = if options.session_id.is_empty() {
+            "unsaved"
+        } else {
+            options.session_id.as_str()
+        };
+        let key = format!("{}|{}|{session_key}", model.provider, role.as_str());
+        let live = Arc::clone(
+            lock(&self.live)
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(Live::new()))),
+        );
+        let mut live = lock(&live);
+
+        let users = user_texts(context);
+        // A turn left over from an earlier run. One the agent never ended
+        // after being interrupted is closed with its session; one that is
+        // over is dropped once the conversation has moved on or it has
+        // nothing left to hand over.
+        if let Some(turn) = live.turn.clone() {
+            let (finished, interrupted) = {
+                let state = lock(&turn.state);
+                (state.finish.is_some(), state.interrupted_at.is_some())
+            };
+            if !finished && interrupted {
+                live.close();
+            } else if finished && (users.len() > live.users || lock(&turn.state).drained()) {
+                live.turn = None;
+            }
+        }
+
+        let turn = match live.turn.clone() {
+            Some(turn) => {
+                // The turn is running: anything the user added goes into it.
+                if users.len() > live.users && digest(&users[..live.users]) == live.digest {
+                    let added = users[live.users..].join("\n\n");
+                    if let Err(failure) = turn.control.steer(&added) {
+                        turn.apply(Event::Notice(format!(
+                            "{} did not take the added message: {failure}",
+                            driver.name()
+                        )));
+                    }
+                    live.users = users.len();
+                    live.digest = digest(&users);
+                }
+                turn
+            }
+            None => self.start_turn(
+                driver, &mut live, &key, role, model, context, options, &users,
+            )?,
+        };
+        let step = self.next_step(&turn, &options.cancellation, sink);
+        match &step {
+            Ok(Step::Done) => live.turn = None,
+            Ok(Step::Tools) => {}
+            Err(Stop::Cancelled) => {
+                // An agent that did not stop in time is closed; the next
+                // message starts it again with the conversation so far.
+                let stopped = lock(&turn.state).finish.is_some();
+                if stopped {
+                    live.turn = None;
+                } else {
+                    live.close();
+                }
+            }
+            Err(Stop::Failed(_)) => {
+                live.turn = None;
+                // A lost agent cannot be talked to again.
+                if turn.abandoned.load(Ordering::Acquire) {
+                    live.close();
+                }
+            }
+        }
+        step
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_turn(
+        &self,
+        driver: &Arc<dyn Driver>,
+        live: &mut Live,
+        key: &str,
+        role: Role,
+        model: &llm::Model,
+        context: &llm::Context,
+        options: &agent::RequestOptions,
+        users: &[String],
+    ) -> Result<Arc<Turn>, Stop> {
+        let failed = |failure: Failure| Stop::Failed(failure.message);
+        if options.cancellation.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        // Is this still the conversation the agent session has been in?
+        let same = live.session.is_some()
+            && live.model == model.id
+            && users.len() >= live.users
+            && digest(&users[..live.users]) == live.digest;
+        let model_changed = live.session.is_some() && live.model != model.id;
+        let mut resume = None;
+        if !same {
+            // A change of model continues the agent's session under the new
+            // one; a different conversation starts another.
+            if model_changed
+                && users.len() >= live.users
+                && digest(&users[..live.users]) == live.digest
+                && !live.agent_session.is_empty()
+            {
+                resume = Some((live.agent_session.clone(), live.users));
+            }
+            live.close();
+        }
+        if live.session.is_none() {
+            // A GoshCoder session continued in a later run continues the
+            // agent's, when the conversation still begins as it did.
+            if resume.is_none() && role == Role::Coding {
+                resume = self.remembered(key).and_then(|memory| {
+                    (users.len() >= memory.users
+                        && memory.users > 0
+                        && digest(&users[..memory.users]) == memory.digest)
+                        .then_some((memory.id, memory.users))
+                });
+            }
+            let cwd = lock(&self.workspace)
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut spec = Spec {
+                cwd,
+                model: model.id.clone(),
+                role,
+                resume: resume.as_ref().map(|(id, _)| id.clone()),
+                instructions: match role {
+                    Role::Consult => context.system_prompt.clone(),
+                    Role::Coding => String::new(),
+                },
+            };
+            let session = match driver.open(&spec) {
+                Ok(session) => {
+                    live.users = resume.as_ref().map_or(0, |(_, users)| *users);
+                    session
+                }
+                // The remembered session is gone: start over.
+                Err(_) if spec.resume.is_some() => {
+                    spec.resume = None;
+                    live.users = 0;
+                    driver.open(&spec).map_err(failed)?
+                }
+                Err(failure) => return Err(failed(failure)),
+            };
+            live.agent_session = session.id();
+            live.session = Some(session);
+            live.model = model.id.clone();
+            live.digest = digest(&users[..live.users]);
+        }
+
+        // What is new to the agent. A session that has the conversation so
+        // far gets what was said since; one that starts in the middle of it
+        // gets the latest request, and the rest as background.
+        let fresh = live.users == 0;
+        let from = if fresh {
+            users.len().saturating_sub(trailing_users(context).max(1))
+        } else {
+            live.users.min(users.len())
+        };
+        let added = &users[from..];
+        let mut text = if added.is_empty() {
+            // A run continued without a new message.
+            "Continue.".to_owned()
+        } else {
+            added.join("\n\n")
+        };
+        // An agent that joins a conversation part-way is told what was said.
+        if fresh && let Some(earlier) = earlier_conversation(context, added.len()) {
+            text = format!(
+                "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
+            );
+        }
+        let effort = if options.thinking_level == llm::THINKING_OFF {
+            ""
+        } else {
+            options.thinking_level.as_str()
+        };
+        let session = live.session.as_mut().expect("session opened above");
+        let running = match session.send(&text, effort) {
+            Ok(running) => running,
+            Err(failure) => {
+                live.close();
+                return Err(failed(failure));
+            }
+        };
+        live.users = users.len();
+        live.digest = digest(users);
+        if role == Role::Coding {
+            self.remember(key, &live.agent_session, live.users, &live.digest);
+        }
+        let turn = Arc::new(Turn {
+            state: Mutex::new(TurnState::default()),
+            changed: Condvar::new(),
+            control: running.control,
+            prefix: driver.prefix(),
+            role,
+            agent: driver.name(),
+            abandoned: AtomicBool::new(false),
+        });
+        let pump = Arc::clone(&turn);
+        let events = running.events;
+        let name = driver.name();
+        thread::spawn(move || {
+            for event in events {
+                let last = matches!(event, Event::Finished(_));
+                pump.apply(event);
+                if last {
+                    return;
+                }
+            }
+            // The channel closed with the turn still open: the agent is gone.
+            pump.abandoned.store(true, Ordering::Release);
+            pump.apply(Event::Finished(Finish::failed(Failure::other(format!(
+                "{name} stopped answering in the middle of the turn."
+            )))));
+        });
+        live.turn = Some(Arc::clone(&turn));
+        Ok(turn)
+    }
+
+    /// Writes what the turn has produced since the last call, and returns at
+    /// the next tool call or the end of the turn.
+    fn next_step(
+        &self,
+        turn: &Arc<Turn>,
+        cancellation: &agent::CancellationToken,
+        sink: &mut dyn Sink,
+    ) -> Result<Step, Stop> {
+        let mut state = lock(&turn.state);
+        loop {
+            // Hand on what there is, in order, up to and including the next
+            // run of tool calls.
+            while state.next < state.pieces.len() {
+                let last = state.next + 1 == state.pieces.len();
+                let written = state.written;
+                let (delta, thinking) = match &state.pieces[state.next] {
+                    Piece::Text(text) => {
+                        (text.get(written..).unwrap_or_default().to_owned(), false)
+                    }
+                    Piece::Thinking(text) => {
+                        (text.get(written..).unwrap_or_default().to_owned(), true)
+                    }
+                    Piece::Tool(_) => {
+                        let mut started = Vec::new();
+                        while let Some(Piece::Tool(index)) = state.pieces.get(state.next) {
+                            let index = *index;
+                            state.tools[index].handed = true;
+                            started.push(state.tools[index].start.clone());
+                            state.next += 1;
+                        }
+                        state.written = 0;
+                        drop(state);
+                        let mut calls = lock(&self.calls);
+                        for start in started {
+                            let id = call_id(&start.id);
+                            let (name, arguments) = recorded(turn.prefix, &start);
+                            sink.tool(&id, &name, arguments).map_err(Stop::Failed)?;
+                            calls.insert(id, Arc::clone(turn));
+                        }
+                        return Ok(Step::Tools);
+                    }
+                };
+                if !delta.is_empty() {
+                    state.written += delta.len();
+                    if thinking {
+                        sink.thinking(&delta).map_err(Stop::Failed)?;
+                    } else {
+                        sink.text(&delta).map_err(Stop::Failed)?;
+                    }
+                }
+                // The last piece may still be growing.
+                if last {
+                    break;
+                }
+                state.next += 1;
+                state.written = 0;
+            }
+            if let Some(finish) = state.finish.clone() {
+                sink.usage(finish.usage);
+                return match finish.outcome {
+                    Outcome::Completed => Ok(Step::Done),
+                    Outcome::Cancelled => Err(Stop::Cancelled),
+                    Outcome::Failed(failure) => Err(Stop::Failed(failure.message)),
+                };
+            }
+            if !state.asks.is_empty() {
+                let ask = state.asks.remove(0);
+                drop(state);
+                self.settle(turn, &ask, cancellation);
+                state = lock(&turn.state);
+                continue;
+            }
+            if cancellation.is_cancelled() {
+                if Turn::overdue(&state, self.interrupt_grace) {
+                    return Err(Stop::Cancelled);
+                }
+                drop(state);
+                turn.interrupt();
+                state = lock(&turn.state);
+            }
+            state = turn.wait(state);
+        }
+    }
+
+    /// The "execution" of a mirrored tool call: waiting for the agent's own.
+    fn await_call(
+        &self,
+        id: &str,
+        cancellation: &agent::CancellationToken,
+        update: &agent::ToolUpdate,
+    ) -> Result<agent::ToolResult, String> {
+        let Some(turn) = lock(&self.calls).get(id).cloned() else {
+            return Err(
+                "This call was made by an agent session that is no longer running.".to_owned(),
+            );
+        };
+        let finish = |result: Result<agent::ToolResult, String>| {
+            lock(&self.calls).remove(id);
+            result
+        };
+        let mut shown = 0;
+        let mut state = lock(&turn.state);
+        loop {
+            let Some(tool) = state
+                .tools
+                .iter()
+                .find(|tool| call_id(&tool.start.id) == id)
+            else {
+                return finish(Err("The agent no longer knows this call.".to_owned()));
+            };
+            if let Some(end) = tool.end.clone() {
+                let activity = tool.start.activity.clone();
+                drop(state);
+                let mut details = Map::new();
+                details.insert("agent".to_owned(), json!(turn.agent));
+                details.insert("activity".to_owned(), activity.to_value());
+                if !end.diff.is_empty() {
+                    details.insert("diff".to_owned(), json!(end.diff));
+                }
+                let output = if end.output.trim().is_empty() {
+                    if end.is_error {
+                        "The call failed without output.".to_owned()
+                    } else {
+                        "Done.".to_owned()
+                    }
+                } else {
+                    end.output
+                };
+                return finish(if end.is_error {
+                    Err(output)
+                } else {
+                    Ok(agent::ToolResult {
+                        content: vec![llm::ContentBlock::text(output)],
+                        details: Some(Value::Object(details)),
+                        ..agent::ToolResult::default()
+                    })
+                });
+            }
+            if tool.output.len() > shown {
+                let output = tool.output.clone();
+                shown = output.len();
+                drop(state);
+                update(agent::ToolResult::text(output));
+                state = lock(&turn.state);
+                continue;
+            }
+            if let Some(turn_end) = &state.finish {
+                let message = match &turn_end.outcome {
+                    Outcome::Cancelled => "Operation aborted".to_owned(),
+                    Outcome::Failed(failure) => failure.message.clone(),
+                    Outcome::Completed => {
+                        "The agent's turn ended before this call reported a result.".to_owned()
+                    }
+                };
+                return finish(Err(message));
+            }
+            if !state.asks.is_empty() {
+                // This call's own request first, then anything else waiting.
+                let index = state
+                    .asks
+                    .iter()
+                    .position(|ask| ask.tool.as_deref().map(call_id).as_deref() == Some(id))
+                    .unwrap_or(0);
+                let ask = state.asks.remove(index);
+                drop(state);
+                self.settle(&turn, &ask, cancellation);
+                state = lock(&turn.state);
+                continue;
+            }
+            if cancellation.is_cancelled() {
+                if Turn::overdue(&state, self.interrupt_grace) {
+                    return finish(Err("Operation aborted".to_owned()));
+                }
+                drop(state);
+                turn.interrupt();
+                state = lock(&turn.state);
+            }
+            state = turn.wait(state);
+        }
+    }
+
+    /// Gets an answer for `ask` and gives it to the agent. Never leaves the
+    /// agent waiting: with nobody to ask, the answer is no.
+    fn settle(&self, turn: &Turn, ask: &Ask, cancellation: &agent::CancellationToken) {
+        let asker = lock(&self.asker).clone();
+        let reply = match (turn.role, asker) {
+            (Role::Consult, _) => decline(
+                ask,
+                "This session is a consultation: it may read and answer, not act.",
+            ),
+            (Role::Coding, Some(asker)) => match asker(ask, cancellation) {
+                Reply::Dismissed => decline(ask, "The user declined."),
+                reply => reply,
+            },
+            (Role::Coding, None) => {
+                let subject = ask.detail.lines().next().unwrap_or_default();
+                turn.apply(Event::Notice(format!(
+                    "A step needed an answer ({} {subject}) and nobody is here to give one in a non-interactive run, so it was declined.",
+                    ask.title
+                )));
+                decline(
+                    ask,
+                    "Nobody is available to answer: this is a non-interactive run.",
+                )
+            }
+        };
+        if let Err(failure) = turn.control.reply(ask, &reply) {
+            turn.apply(Event::Notice(format!(
+                "The answer to \"{}\" did not reach {}: {failure}",
+                ask.title, turn.agent
+            )));
+        }
+    }
+
+    // -- Remembering agent sessions ------------------------------------------
+
+    fn remembered(&self, key: &str) -> Option<Memory> {
+        let path = lock(&self.memory).clone()?;
+        let text = fs::read_to_string(path).ok()?;
+        let entries = serde_json::from_str::<Value>(&text).ok()?;
+        let entry = entries.get("sessions")?.get(key)?;
+        Some(Memory {
+            id: entry.get("id")?.as_str()?.to_owned(),
+            users: usize::try_from(entry.get("users")?.as_u64()?).ok()?,
+            digest: entry.get("digest")?.as_str()?.to_owned(),
+        })
+    }
+
+    fn remember(&self, key: &str, id: &str, users: usize, digest: &str) {
+        let Some(path) = lock(&self.memory).clone() else {
+            return;
+        };
+        if id.is_empty() || key.ends_with("|unsaved") {
+            return;
+        }
+        let mut sessions = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.get("sessions").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+        sessions.insert(
+            key.to_owned(),
+            json!({"id": id, "users": users, "digest": digest, "at": now_millis()}),
+        );
+        // Oldest out first.
+        while sessions.len() > REMEMBERED_SESSIONS {
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.get("at").and_then(Value::as_i64).unwrap_or(0))
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => sessions.remove(&key),
+                None => break,
+            };
+        }
+        let document = json!({"version": 1, "sessions": sessions});
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&document) {
+            let _ = write_private(&path, &text);
+        }
+    }
+}
+
+struct Memory {
+    id: String,
+    users: usize,
+    digest: String,
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&temporary, path)
+}
+
+// ---------------------------------------------------------------------------
+// The process-wide bridge
+
+static BRIDGE: OnceLock<Arc<Bridge>> = OnceLock::new();
+
+/// Installs the bridge the provider layer and the interface use. The first
+/// call wins; later ones return what is installed.
+pub fn install(bridge: Bridge) -> Arc<Bridge> {
+    Arc::clone(BRIDGE.get_or_init(|| Arc::new(bridge)))
+}
+
+/// The installed bridge.
+pub fn bridge() -> Option<Arc<Bridge>> {
+    BRIDGE.get().cloned()
+}
+
+/// Installs the bridge with every agent GoshCoder knows how to drive, each
+/// looked for through `lookup`.
+pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
+    if let Some(bridge) = bridge() {
+        return bridge;
+    }
+    let bridge = Bridge::new(vec![Arc::new(crate::agents_muse::MuseDriver::new(lookup))]);
+    bridge.set_memory(Some(crate::config::agent_sessions_path()));
+    install(bridge)
+}
+
+// ---------------------------------------------------------------------------
+// Names, cards and context
+
+/// Prefixes mirrored tool calls are recorded under, for reading a log
+/// without a bridge.
+pub const PREFIXES: [&str; 2] = [crate::agents_muse::PREFIX, crate::agents_claude::PREFIX];
+
+/// Whether `name` is a tool call a driven agent made.
+pub fn is_mirrored(name: &str) -> bool {
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+fn sanitize(text: &str, limit: usize) -> String {
+    let cleaned = text
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(limit)
+        .collect::<String>();
+    if cleaned.is_empty() {
+        "tool".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The id a mirrored call is recorded under: the agent's, made safe for
+/// every provider a later model switch may replay the log to.
+fn call_id(agent_id: &str) -> String {
+    format!("ag_{}", sanitize(agent_id, 56))
+}
+
+/// How a call the agent made is recorded: under the name GoshCoder's own
+/// tool of that kind has (after the family prefix), with the argument that
+/// tool is read by (`command`, `path`, `pattern`) beside the agent's own. A
+/// tool GoshCoder has no counterpart for keeps the agent's name. The
+/// transcript, the session log and the advisor then read the call as they
+/// read any other.
+fn recorded(prefix: &str, start: &ToolStart) -> (String, BTreeMap<String, Value>) {
+    let mut arguments = start.arguments.clone();
+    let mut set = |key: &str, value: &str| {
+        arguments.insert(key.to_owned(), json!(value));
+    };
+    match &start.activity {
+        Activity::Shell { command } => set("command", command),
+        Activity::Edit { path } | Activity::Write { path } | Activity::Read { path } => {
+            set("path", path);
+        }
+        Activity::Search { pattern } => set("pattern", pattern),
+        Activity::Other => {}
+    }
+    let name = start
+        .activity
+        .local_name()
+        .map_or_else(|| sanitize(&start.name, 40), str::to_owned);
+    (format!("{prefix}{name}"), arguments)
+}
+
+/// A mirrored call as GoshCoder's own tool: the name without the family
+/// prefix. `None` for a call that is not a driven agent's.
+pub fn localized(
+    name: &str,
+    arguments: &BTreeMap<String, Value>,
+) -> Option<(String, BTreeMap<String, Value>)> {
+    PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .map(|tool| (tool.to_owned(), arguments.clone()))
+}
+
+/// [`localized`] for a recorded tool call.
+pub fn local_view(call: &llm::ToolCall) -> Option<llm::ToolCall> {
+    localized(&call.name, &call.arguments).map(|(name, arguments)| llm::ToolCall {
+        name,
+        arguments,
+        ..call.clone()
+    })
+}
+
+/// The first `program` on `PATH`, with the extensions a Windows program may
+/// have. An empty `PATH` entry is skipped, not read as the working directory.
+pub fn find_on_path(program: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = lookup("PATH")?;
+    let extensions: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(&path)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .flat_map(|directory| {
+            extensions
+                .iter()
+                .map(move |extension| directory.join(format!("{program}{extension}")))
+        })
+        .find(|candidate| is_program(candidate))
+}
+
+fn is_program(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Reads the environment: the catalog's lookup, or the process's.
+pub type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The command that starts the agent behind `provider`.
+pub fn program(provider: &str) -> &'static str {
+    match provider {
+        crate::agents_muse::PROVIDER_ID => "muse",
+        _ => "",
+    }
+}
+
+/// Whether the agent behind `provider` is installed where GoshCoder looks.
+/// Asked often (every model list), so the answer is kept for a moment.
+pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bool {
+    static KNOWN: OnceLock<Mutex<BTreeMap<String, (Instant, bool)>>> = OnceLock::new();
+    let (program, override_name) = match provider {
+        crate::agents_muse::PROVIDER_ID => ("muse", crate::agents_muse::BINARY_ENVIRONMENT),
+        _ => return false,
+    };
+    let key = format!(
+        "{provider}\n{}\n{}",
+        lookup(override_name).unwrap_or_default(),
+        lookup("PATH").unwrap_or_default()
+    );
+    let known = KNOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some((at, found)) = lock(known).get(&key)
+        && at.elapsed() < Duration::from_secs(3)
+    {
+        return *found;
+    }
+    let found = match lookup(override_name).filter(|value| !value.trim().is_empty()) {
+        Some(explicit) => is_program(Path::new(explicit.trim())),
+        None => find_on_path(program, lookup).is_some(),
+    };
+    let mut known = lock(known);
+    // Tests look in many places; a real process in one.
+    if known.len() > 64 {
+        known.clear();
+    }
+    known.insert(key, (Instant::now(), found));
+    found
+}
+
+/// Reads what an agent's tool call does from its name and arguments, for
+/// agents whose tools GoshCoder does not know one by one: a command is a
+/// shell call, a path with a name that says what is done to it is a read, an
+/// edit or a write, a pattern is a search.
+pub fn classify(tool: &str, arguments: &BTreeMap<String, Value>) -> Activity {
+    let text = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            arguments
+                .get(*name)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let name = tool.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    let path = text(&[
+        "path",
+        "file_path",
+        "filePath",
+        "file",
+        "filename",
+        "notebook_path",
+    ]);
+    if has(&["bash", "shell", "exec", "command", "terminal"])
+        && let Some(command) = text(&["command", "cmd", "script"])
+    {
+        return Activity::Shell { command };
+    }
+    if let Some(path) = path {
+        if has(&["edit", "patch", "replace", "update"]) {
+            return Activity::Edit { path };
+        }
+        if has(&["write", "create", "save"]) {
+            return Activity::Write { path };
+        }
+        if has(&["read", "view", "open", "cat"]) {
+            return Activity::Read { path };
+        }
+    }
+    if has(&["grep", "search", "glob", "find"])
+        && let Some(pattern) = text(&["pattern", "query", "regex", "glob"])
+    {
+        return Activity::Search { pattern };
+    }
+    if let Some(command) = text(&["command"]) {
+        return Activity::Shell { command };
+    }
+    Activity::Other
+}
+
+fn clip(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut clipped = text
+        .chars()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    clipped.push('…');
+    clipped
+}
+
+fn content_text(content: &[llm::ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(llm::ContentBlock::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of every user message, in order.
+fn user_texts(context: &llm::Context) -> Vec<String> {
+    context
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            llm::Message::User(user) => Some(content_text(&user.content.blocks())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn digest(texts: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for text in texts {
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// How many user messages end the conversation, with no reply after them.
+fn trailing_users(context: &llm::Context) -> usize {
+    context
+        .messages
+        .iter()
+        .rev()
+        .take_while(|message| matches!(message, llm::Message::User(_)))
+        .count()
+}
+
+/// What was said before the last `new_users` user messages, as plain text:
+/// requests and replies, the latest kept when it does not all fit.
+fn earlier_conversation(context: &llm::Context, new_users: usize) -> Option<String> {
+    let total_users = context
+        .messages
+        .iter()
+        .filter(|message| matches!(message, llm::Message::User(_)))
+        .count();
+    let keep_users = total_users.saturating_sub(new_users);
+    let mut seen_users = 0;
+    let mut lines = Vec::new();
+    for message in &context.messages {
+        match message {
+            llm::Message::User(user) => {
+                if seen_users >= keep_users {
+                    break;
+                }
+                seen_users += 1;
+                let text = content_text(&user.content.blocks());
+                if !text.trim().is_empty() {
+                    lines.push(format!("User: {}", text.trim()));
+                }
+            }
+            llm::Message::Assistant(assistant) => {
+                let text = content_text(&assistant.content);
+                if !text.trim().is_empty() {
+                    lines.push(format!("Assistant: {}", text.trim()));
+                }
+            }
+            llm::Message::ToolResult(_) => {}
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for line in lines.iter().rev() {
+        let length = line.chars().count();
+        if used + length > PREAMBLE_BUDGET && !kept.is_empty() {
+            kept.push("(earlier messages left out)".to_owned());
+            break;
+        }
+        used += length;
+        kept.push(clip(line, PREAMBLE_BUDGET));
+    }
+    kept.reverse();
+    Some(kept.join("\n\n"))
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The reasoning levels a driven agent takes, as a model's thinking map:
+/// GoshCoder's levels pass through under their own names.
+pub fn thinking_levels(levels: &[&str]) -> llm::ThinkingLevelMap {
+    let mut map = llm::ThinkingLevelMap::new();
+    for level in [
+        llm::THINKING_OFF,
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        llm::THINKING_MAX,
+    ] {
+        map.insert(
+            level.to_owned(),
+            levels.contains(&level).then(|| level.to_owned()),
+        );
+    }
+    map
+}
+
+#[cfg(test)]
+pub mod test_support {
+    //! A driver that plays a script, for tests here and of what is built on
+    //! the bridge.
+
+    use super::*;
+    use std::sync::mpsc::Sender;
+
+    /// What a scripted agent was asked to do, as its driver saw it.
+    #[derive(Default)]
+    pub struct Board {
+        pub opened: Mutex<Vec<Spec>>,
+        pub sent: Mutex<Vec<String>>,
+        pub replies: Mutex<Vec<(String, Reply)>>,
+        pub steered: Mutex<Vec<String>>,
+        pub interrupts: Mutex<usize>,
+        pub closed: Mutex<usize>,
+        changed: Condvar,
+    }
+
+    impl Board {
+        /// Waits for the reply to the ask with this id.
+        pub fn reply_to(&self, ask: &str) -> Reply {
+            let mut replies = lock(&self.replies);
+            loop {
+                if let Some((_, reply)) = replies.iter().find(|(id, _)| id == ask) {
+                    return reply.clone();
+                }
+                replies = self
+                    .changed
+                    .wait_timeout(replies, TICK)
+                    .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+            }
+        }
+
+        /// Waits until the turn has been interrupted.
+        pub fn interrupted(&self) {
+            let mut interrupts = lock(&self.interrupts);
+            while *interrupts == 0 {
+                interrupts = self
+                    .changed
+                    .wait_timeout(interrupts, TICK)
+                    .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+            }
+        }
+    }
+
+    /// Plays one turn: given the message, sends events and may wait on the
+    /// board. Returning without [`Event::Finished`] is a lost agent.
+    pub type Play = Arc<dyn Fn(&str, &Sender<Event>, &Arc<Board>) + Send + Sync>;
+
+    pub struct ScriptedDriver {
+        pub board: Arc<Board>,
+        pub play: Play,
+        /// Refuse to continue an earlier session, as an agent that forgot it.
+        pub forgets: bool,
+    }
+
+    impl ScriptedDriver {
+        pub fn new(play: Play) -> Self {
+            Self {
+                board: Arc::new(Board::default()),
+                play,
+                forgets: false,
+            }
+        }
+    }
+
+    struct ScriptedSession {
+        id: String,
+        board: Arc<Board>,
+        play: Play,
+    }
+
+    struct ScriptedControl(Arc<Board>);
+
+    impl Control for ScriptedControl {
+        fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
+            lock(&self.0.replies).push((ask.id.clone(), reply.clone()));
+            self.0.changed.notify_all();
+            Ok(())
+        }
+
+        fn interrupt(&self) -> Result<(), Failure> {
+            *lock(&self.0.interrupts) += 1;
+            self.0.changed.notify_all();
+            Ok(())
+        }
+
+        fn steer(&self, text: &str) -> Result<(), Failure> {
+            lock(&self.0.steered).push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    impl Session for ScriptedSession {
+        fn id(&self) -> String {
+            self.id.clone()
+        }
+
+        fn send(&mut self, text: &str, _: &str) -> Result<Running, Failure> {
+            lock(&self.board.sent).push(text.to_owned());
+            let (sender, events) = std::sync::mpsc::channel();
+            let play = Arc::clone(&self.play);
+            let board = Arc::clone(&self.board);
+            let text = text.to_owned();
+            thread::spawn(move || play(&text, &sender, &board));
+            Ok(Running {
+                events,
+                control: Arc::new(ScriptedControl(Arc::clone(&self.board))),
+            })
+        }
+
+        fn close(&mut self) {
+            *lock(&self.board.closed) += 1;
+        }
+    }
+
+    impl Driver for ScriptedDriver {
+        fn provider(&self) -> &'static str {
+            crate::agents_muse::PROVIDER_ID
+        }
+
+        fn prefix(&self) -> &'static str {
+            crate::agents_muse::PREFIX
+        }
+
+        fn name(&self) -> &'static str {
+            "the scripted agent"
+        }
+
+        fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+            if self.forgets && spec.resume.is_some() {
+                return Err(Failure::other("no such session"));
+            }
+            let mut opened = lock(&self.board.opened);
+            opened.push(spec.clone());
+            Ok(Box::new(ScriptedSession {
+                id: spec
+                    .resume
+                    .clone()
+                    .unwrap_or_else(|| format!("agent-session-{}", opened.len())),
+                board: Arc::clone(&self.board),
+                play: Arc::clone(&self.play),
+            }))
+        }
+    }
+
+    /// What a request wrote, in order.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Wrote {
+        Text(String),
+        Thinking(String),
+        Tool {
+            id: String,
+            name: String,
+            arguments: BTreeMap<String, Value>,
+        },
+    }
+
+    #[derive(Default)]
+    pub struct Collected {
+        pub wrote: Vec<Wrote>,
+        pub usage: llm::Usage,
+    }
+
+    impl Collected {
+        pub fn text(&self) -> String {
+            self.wrote
+                .iter()
+                .filter_map(|wrote| match wrote {
+                    Wrote::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        pub fn tools(&self) -> Vec<(String, String)> {
+            self.wrote
+                .iter()
+                .filter_map(|wrote| match wrote {
+                    Wrote::Tool { id, name, .. } => Some((id.clone(), name.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Sink for Collected {
+        fn text(&mut self, delta: &str) -> Result<(), String> {
+            match self.wrote.last_mut() {
+                Some(Wrote::Text(text)) => text.push_str(delta),
+                _ => self.wrote.push(Wrote::Text(delta.to_owned())),
+            }
+            Ok(())
+        }
+
+        fn thinking(&mut self, delta: &str) -> Result<(), String> {
+            match self.wrote.last_mut() {
+                Some(Wrote::Thinking(text)) => text.push_str(delta),
+                _ => self.wrote.push(Wrote::Thinking(delta.to_owned())),
+            }
+            Ok(())
+        }
+
+        fn tool(
+            &mut self,
+            id: &str,
+            name: &str,
+            arguments: BTreeMap<String, Value>,
+        ) -> Result<(), String> {
+            self.wrote.push(Wrote::Tool {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            });
+            Ok(())
+        }
+
+        fn usage(&mut self, usage: llm::Usage) {
+            self.usage = usage;
+        }
+    }
+
+    pub fn model(id: &str) -> llm::Model {
+        llm::Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: API.to_owned(),
+            provider: crate::agents_muse::PROVIDER_ID.to_owned(),
+            ..llm::Model::default()
+        }
+    }
+
+    pub fn user(text: &str) -> llm::Message {
+        llm::Message::User(llm::UserMessage::text(text, 0))
+    }
+
+    pub fn reply(text: &str) -> llm::Message {
+        llm::Message::Assistant(Box::new(llm::AssistantMessage {
+            content: vec![llm::ContentBlock::text(text)],
+            ..llm::AssistantMessage::default()
+        }))
+    }
+
+    /// A context that has tools, which is what makes a request the work
+    /// itself rather than a consultation.
+    pub fn coding(messages: Vec<llm::Message>) -> llm::Context {
+        llm::Context {
+            system_prompt: "You are GoshCoder.".to_owned(),
+            messages,
+            tools: vec![llm::Tool {
+                name: "bash".to_owned(),
+                description: String::new(),
+                parameters: json!({"type": "object"}),
+                constrained_sampling: None,
+            }],
+        }
+    }
+
+    pub fn options(session: &str) -> agent::RequestOptions {
+        agent::RequestOptions {
+            cancellation: agent::CancellationToken::default(),
+            thinking_level: "high".to_owned(),
+            thinking_budgets: None,
+            temperature: None,
+            max_tokens: None,
+            tool_choice: None,
+            cache_retention: None,
+            session_id: session.to_owned(),
+            assistant_event_listener: None,
+            required_auth: None,
+        }
+    }
+
+    pub fn shell(id: &str, command: &str) -> ToolStart {
+        ToolStart {
+            id: id.to_owned(),
+            name: "shell".to_owned(),
+            arguments: BTreeMap::from([("command".to_owned(), json!(command))]),
+            activity: Activity::Shell {
+                command: command.to_owned(),
+            },
+            label: String::new(),
+        }
+    }
+
+    pub fn done() -> Event {
+        Event::Finished(Finish {
+            outcome: Outcome::Completed,
+            usage: llm::Usage {
+                input: 10,
+                output: 5,
+                total_tokens: 15,
+                ..llm::Usage::default()
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    fn bridge(driver: ScriptedDriver) -> (Arc<Bridge>, Arc<Board>) {
+        let board = Arc::clone(&driver.board);
+        let mut bridge = Bridge::new(vec![Arc::new(driver)]);
+        bridge.interrupt_grace = Duration::from_millis(150);
+        (Arc::new(bridge), board)
+    }
+
+    fn run(
+        bridge: &Bridge,
+        context: &llm::Context,
+        options: &agent::RequestOptions,
+    ) -> (Result<Step, Stop>, Collected) {
+        let mut collected = Collected::default();
+        let step = bridge.run(&model("default"), context, options, &mut collected);
+        (step, collected)
+    }
+
+    fn no_update() -> agent::ToolUpdate {
+        Arc::new(|_| {})
+    }
+
+    fn write_ask(id: &str, tool: &str) -> Ask {
+        Ask {
+            id: id.to_owned(),
+            tool: Some(tool.to_owned()),
+            title: "Change this file?".to_owned(),
+            detail: "hello.txt".to_owned(),
+            kind: AskKind::Approval(vec![
+                Choice {
+                    id: "allow".to_owned(),
+                    label: "Allow once".to_owned(),
+                    allows: true,
+                    ..Choice::default()
+                },
+                Choice {
+                    id: "reject".to_owned(),
+                    label: "Reject".to_owned(),
+                    allows: false,
+                    takes_feedback: true,
+                    ..Choice::default()
+                },
+            ]),
+            token: json!({}),
+        }
+    }
+
+    /// An edit that asks first, and does what it was told.
+    fn asking_play() -> Play {
+        Arc::new(|_, events, board| {
+            let start = ToolStart {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: BTreeMap::from([("path".to_owned(), json!("hello.txt"))]),
+                activity: Activity::Write {
+                    path: "hello.txt".to_owned(),
+                },
+                label: String::new(),
+            };
+            let _ = events.send(Event::ToolStarted(start));
+            let _ = events.send(Event::Asked(write_ask("a1", "w1")));
+            let (output, is_error) = match board.reply_to("a1") {
+                Reply::Choice { id, .. } if id == "allow" => ("Wrote hello.txt".to_owned(), false),
+                Reply::Choice { feedback, .. } => (format!("Declined. {feedback}"), true),
+                other => (format!("{other:?}"), true),
+            };
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "w1".to_owned(),
+                output,
+                is_error,
+                diff: String::new(),
+            }));
+            let _ = events.send(Event::Text("Finished.".to_owned()));
+            let _ = events.send(done());
+        })
+    }
+
+    #[test]
+    fn a_turn_comes_back_in_order_a_tool_call_at_a_time() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Thinking("Checking the files.".to_owned()));
+            let _ = events.send(Event::Text("I'll look.".to_owned()));
+            let _ = events.send(Event::ToolStarted(shell("t1", "ls")));
+            let _ = events.send(Event::ToolOutput {
+                id: "t1".to_owned(),
+                delta: "a.txt".to_owned(),
+            });
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t1".to_owned(),
+                output: "a.txt\nb.txt".to_owned(),
+                ..ToolEnd::default()
+            }));
+            // Said after the call: it must not be shown before it.
+            let _ = events.send(Event::Text("Two files.".to_owned()));
+            let _ = events.send(done());
+        })));
+        let context = coding(vec![user("what is here?")]);
+        let options = options("s1");
+
+        let (step, first) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Tools));
+        assert_eq!(
+            first.wrote[..2],
+            [
+                Wrote::Thinking("Checking the files.".to_owned()),
+                Wrote::Text("I'll look.".to_owned())
+            ]
+        );
+        // Recorded as GoshCoder's own tool of that kind, under the family
+        // prefix that keeps it from ever running one.
+        let tools = first.tools();
+        assert_eq!(tools, [("ag_t1".to_owned(), "muse_bash".to_owned())]);
+        assert!(is_mirrored(&tools[0].1));
+        assert_eq!(
+            localized("muse_bash", &BTreeMap::new()).map(|(name, _)| name),
+            Some("bash".to_owned())
+        );
+        assert_eq!(localized("bash", &BTreeMap::new()), None);
+
+        // "Running" the call is waiting for the agent's own run of it.
+        let result = bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect("the agent's result");
+        assert_eq!(result.content[0].plain_text(), Some("a.txt\nb.txt"));
+
+        let (step, second) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(second.wrote, [Wrote::Text("Two files.".to_owned())]);
+        assert_eq!(second.usage.total_tokens, 15);
+
+        // One agent session, one message, nothing of GoshCoder's own prompt.
+        assert_eq!(*lock(&board.sent), ["what is here?"]);
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].role, Role::Coding);
+        assert!(opened[0].instructions.is_empty());
+        assert_eq!(
+            opened[0].model_choice(),
+            None,
+            "default leaves it to the agent"
+        );
+    }
+
+    #[test]
+    fn what_the_agent_asks_is_put_to_the_user_and_their_answer_given() {
+        let (bridge, board) = bridge(ScriptedDriver::new(asking_play()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        bridge.set_asker(Some(Arc::new(move |ask, _| {
+            lock(&seen).push(ask.title.clone());
+            Reply::Choice {
+                id: "allow".to_owned(),
+                feedback: String::new(),
+            }
+        })));
+        let context = coding(vec![user("write it")]);
+        let options = options("s1");
+        let (step, first) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Tools));
+        assert_eq!(first.tools()[0].1, "muse_write");
+        let result = bridge
+            .await_call("ag_w1", &options.cancellation, &no_update())
+            .expect("allowed");
+        assert_eq!(result.content[0].plain_text(), Some("Wrote hello.txt"));
+        assert_eq!(*lock(&asked), ["Change this file?"]);
+        assert_eq!(lock(&board.replies).len(), 1);
+        let (step, rest) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(rest.text(), "Finished.");
+    }
+
+    #[test]
+    fn with_nobody_to_ask_the_answer_is_no_and_nothing_waits() {
+        let (bridge, board) = bridge(ScriptedDriver::new(asking_play()));
+        let context = coding(vec![user("write it")]);
+        let options = options("s1");
+        let (step, _) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Tools));
+        let refused = bridge
+            .await_call("ag_w1", &options.cancellation, &no_update())
+            .expect_err("declined");
+        assert!(refused.contains("non-interactive"), "{refused}");
+        assert!(matches!(
+            &lock(&board.replies)[0].1,
+            Reply::Choice { id, feedback } if id == "reject" && feedback.contains("Nobody")
+        ));
+        // The record says what happened, without the agent's name.
+        let (step, rest) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        let text = rest.text();
+        assert!(text.contains("nobody is here to give one"), "{text}");
+        assert!(text.ends_with("Finished."), "{text}");
+    }
+
+    #[test]
+    fn a_request_without_tools_is_a_separate_read_only_consultation() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, board| {
+            if text.contains("review") {
+                // Even a consultation's agent may try; it is told no.
+                let _ = events.send(Event::Asked(write_ask("a1", "w1")));
+                let reply = board.reply_to("a1");
+                let _ = events.send(Event::Text(format!("{reply:?}")));
+            } else {
+                let _ = events.send(Event::Text("Working.".to_owned()));
+            }
+            let _ = events.send(done());
+        })));
+        // Somebody is there, and still must not be asked.
+        bridge.set_asker(Some(Arc::new(|_, _| panic!("a consultation asks nobody"))));
+
+        let work = coding(vec![user("do the work")]);
+        assert_eq!(run(&bridge, &work, &options("s1")).0, Ok(Step::Done));
+
+        let consultation = llm::Context {
+            system_prompt: "You are an independent reviewer.".to_owned(),
+            messages: vec![user("review this plan")],
+            tools: Vec::new(),
+        };
+        let (step, advice) = run(&bridge, &consultation, &options("s1"));
+        assert_eq!(step, Ok(Step::Done));
+        assert!(advice.text().contains("reject"), "{}", advice.text());
+
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 2, "its own session, not the coding one");
+        assert_eq!(opened[1].role, Role::Consult);
+        assert_eq!(opened[1].instructions, "You are an independent reviewer.");
+        // A second consultation is not a continuation of the first.
+        drop(opened);
+        let another = llm::Context {
+            messages: vec![user("another matter")],
+            ..consultation
+        };
+        assert_eq!(run(&bridge, &another, &options("s1")).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 3);
+        assert_eq!(*lock(&board.closed), 1, "the first consultation's session");
+    }
+
+    #[test]
+    fn a_conversation_stays_in_one_agent_session_until_it_diverges() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        })));
+        let options = options("s1");
+        let first = coding(vec![user("one")]);
+        assert_eq!(run(&bridge, &first, &options).0, Ok(Step::Done));
+        let second = coding(vec![user("one"), reply("re: one"), user("two")]);
+        assert_eq!(run(&bridge, &second, &options).0, Ok(Step::Done));
+        // Only what is new is sent; the agent has the rest.
+        assert_eq!(*lock(&board.sent), ["one", "two"]);
+        assert_eq!(lock(&board.opened).len(), 1);
+
+        // A run continued with nothing new to say.
+        assert_eq!(run(&bridge, &second, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.sent)[2], "Continue.");
+
+        // A branch: the conversation no longer begins as the agent knows it.
+        // A new session is told what was said, and given the new message.
+        let branch = coding(vec![user("uno"), reply("re: uno"), user("dos")]);
+        assert_eq!(run(&bridge, &branch, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 2);
+        let sent = lock(&board.sent);
+        let joined = &sent[3];
+        assert!(joined.contains("already under way"), "{joined}");
+        assert!(joined.contains("User: uno"), "{joined}");
+        assert!(joined.contains("Assistant: re: uno"), "{joined}");
+        assert!(joined.ends_with("dos"), "{joined}");
+        drop(sent);
+
+        // Another model of the same agent continues the same session.
+        let mut collected = Collected::default();
+        let third = coding(vec![
+            user("uno"),
+            reply("re: uno"),
+            user("dos"),
+            user("tres"),
+        ]);
+        let step = bridge.run(&model("other-model"), &third, &options, &mut collected);
+        assert_eq!(step, Ok(Step::Done));
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 3);
+        assert_eq!(opened[2].resume.as_deref(), Some("agent-session-2"));
+        assert_eq!(opened[2].model_choice(), Some("other-model"));
+        assert_eq!(lock(&board.sent)[4], "tres");
+    }
+
+    #[test]
+    fn a_later_run_continues_the_agents_session_and_a_forgotten_one_starts_over() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-agents-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let memory = directory.join("agent-sessions.json");
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let options = options("session-7");
+
+        let (first, _) = bridge(ScriptedDriver::new(Arc::clone(&play)));
+        first.set_memory(Some(memory.clone()));
+        let context = coding(vec![user("one")]);
+        assert_eq!(run(&first, &context, &options).0, Ok(Step::Done));
+        let remembered = fs::read_to_string(&memory).expect("memory file");
+        assert!(remembered.contains("agent-session-1"), "{remembered}");
+        // Ids and counts only: nothing of the conversation.
+        assert!(!remembered.contains("one\""), "{remembered}");
+
+        // GoshCoder restarted and the session continued.
+        let (second, board) = bridge(ScriptedDriver::new(Arc::clone(&play)));
+        second.set_memory(Some(memory.clone()));
+        let continued = coding(vec![user("one"), reply("re: one"), user("two")]);
+        assert_eq!(run(&second, &continued, &options).0, Ok(Step::Done));
+        assert_eq!(
+            lock(&board.opened)[0].resume.as_deref(),
+            Some("agent-session-1")
+        );
+        assert_eq!(
+            *lock(&board.sent),
+            ["two"],
+            "the agent already has the rest"
+        );
+
+        // An agent that no longer has the session is told the story so far.
+        let mut forgetful = ScriptedDriver::new(play);
+        forgetful.forgets = true;
+        let (third, board) = bridge(forgetful);
+        third.set_memory(Some(memory));
+        assert_eq!(run(&third, &continued, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened)[0].resume, None);
+        let sent = lock(&board.sent);
+        assert!(sent[0].contains("User: one"), "{}", sent[0]);
+        assert!(sent[0].ends_with("two"), "{}", sent[0]);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cancelling_interrupts_the_agent_and_the_session_goes_on() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, board| {
+            if text.contains("slow") {
+                let _ = events.send(Event::ToolStarted(shell("t1", "sleep 600")));
+                board.interrupted();
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "t1".to_owned(),
+                    output: "interrupted".to_owned(),
+                    is_error: true,
+                    diff: String::new(),
+                }));
+                let _ = events.send(Event::Finished(Finish {
+                    outcome: Outcome::Cancelled,
+                    usage: llm::Usage::default(),
+                }));
+            } else {
+                let _ = events.send(Event::Text("ok".to_owned()));
+                let _ = events.send(done());
+            }
+        })));
+        let options = options("s1");
+        let context = coding(vec![user("something slow")]);
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        options.cancellation.cancel();
+        let stopped = bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect_err("stopped");
+        assert_eq!(stopped, "interrupted");
+        assert_eq!(*lock(&board.interrupts), 1);
+
+        // The next message goes to the same session.
+        let next = coding(vec![user("something slow"), user("now a quick one")]);
+        let (step, reply) = run(&bridge, &next, &test_support::options("s1"));
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(reply.text(), "ok");
+        assert_eq!(lock(&board.opened).len(), 1);
+        assert_eq!(*lock(&board.closed), 0);
+    }
+
+    #[test]
+    fn an_agent_that_will_not_stop_is_closed_and_started_again() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text.ends_with("stuck") {
+                let _ = events.send(Event::ToolStarted(shell("t1", "sleep 600")));
+                // Never ends, whatever it is told. The sender is kept alive.
+                thread::sleep(Duration::from_secs(5));
+                let _ = events.send(Event::Text(String::new()));
+            } else {
+                let _ = events.send(Event::Text("ok".to_owned()));
+                let _ = events.send(done());
+            }
+        })));
+        let options = options("s1");
+        let context = coding(vec![user("get stuck")]);
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        options.cancellation.cancel();
+        let started = Instant::now();
+        let stopped = bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect_err("given up on");
+        assert_eq!(stopped, "Operation aborted");
+        assert!(started.elapsed() < Duration::from_secs(3), "bounded wait");
+
+        let next = coding(vec![
+            user("get stuck"),
+            reply("Request was aborted"),
+            user("try again"),
+        ]);
+        let (step, reply) = run(&bridge, &next, &test_support::options("s1"));
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(reply.text(), "ok");
+        assert_eq!(*lock(&board.closed), 1, "the stuck session was closed");
+        assert_eq!(lock(&board.opened).len(), 2);
+        // The new session is told what the conversation was.
+        assert!(lock(&board.sent)[1].contains("User: get stuck"));
+    }
+
+    #[test]
+    fn a_lost_agent_fails_the_turn_and_the_next_message_starts_another() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text("Starting.".to_owned()));
+            if !text.ends_with("vanish") {
+                let _ = events.send(done());
+            }
+            // Returning without a finish: the channel closes.
+        })));
+        let options = options("s1");
+        let context = coding(vec![user("vanish")]);
+        let (step, partial) = run(&bridge, &context, &options);
+        let Err(Stop::Failed(message)) = step else {
+            panic!("expected a failure, got {step:?}");
+        };
+        assert!(message.contains("stopped answering"), "{message}");
+        // What it said before it went is still shown.
+        assert_eq!(partial.text(), "Starting.");
+
+        let next = coding(vec![user("vanish"), user("again")]);
+        assert_eq!(run(&bridge, &next, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 2);
+    }
+
+    #[test]
+    fn a_message_added_while_the_agent_works_steers_its_turn() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::ToolStarted(shell("t1", "ls")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t1".to_owned(),
+                output: "a".to_owned(),
+                ..ToolEnd::default()
+            }));
+            // Kept open long enough for the steering message to arrive.
+            thread::sleep(Duration::from_millis(250));
+            let _ = events.send(Event::Text("done".to_owned()));
+            let _ = events.send(done());
+        })));
+        let options = options("s1");
+        let context = coding(vec![user("look around")]);
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect("result");
+        let steered = coding(vec![user("look around"), user("only the tests, please")]);
+        assert_eq!(run(&bridge, &steered, &options).0, Ok(Step::Done));
+        assert_eq!(*lock(&board.steered), ["only the tests, please"]);
+        assert_eq!(lock(&board.sent).len(), 1, "no second turn was started");
+    }
+
+    #[test]
+    fn answers_are_read_as_choices_or_as_the_users_own_words() {
+        let ask = write_ask("a1", "w1");
+        // A choice, by its id.
+        assert_eq!(
+            answer_with(&ask, |_| Some("allow".to_owned())),
+            Reply::Choice {
+                id: "allow".to_owned(),
+                feedback: String::new()
+            }
+        );
+        // Anything else is a refusal with that note for the model.
+        assert_eq!(
+            answer_with(&ask, |prompt| {
+                assert!(prompt.free_text);
+                assert_eq!(prompt.options.len(), 2);
+                Some("use tabs".to_owned())
+            }),
+            Reply::Choice {
+                id: "reject".to_owned(),
+                feedback: "use tabs".to_owned()
+            }
+        );
+        assert_eq!(answer_with(&ask, |_| None), Reply::Dismissed);
+
+        let questions = Ask {
+            kind: AskKind::Questions(vec![
+                Question {
+                    id: "q1".to_owned(),
+                    header: "Greeting".to_owned(),
+                    text: "Which?".to_owned(),
+                    options: vec![
+                        ("hello".to_owned(), String::new()),
+                        ("good morning".to_owned(), String::new()),
+                    ],
+                    multiple: false,
+                },
+                Question {
+                    id: "q2".to_owned(),
+                    header: String::new(),
+                    text: "Where?".to_owned(),
+                    options: vec![
+                        ("docs".to_owned(), String::new()),
+                        ("src".to_owned(), String::new()),
+                    ],
+                    multiple: true,
+                },
+            ]),
+            ..ask
+        };
+        let mut given = vec!["Docs, src", "HELLO"];
+        let reply = answer_with(&questions, |_| given.pop().map(str::to_owned));
+        assert_eq!(
+            reply,
+            Reply::Answers(vec![
+                Answer {
+                    question: "q1".to_owned(),
+                    selected: vec!["hello".to_owned()],
+                    text: String::new()
+                },
+                Answer {
+                    question: "q2".to_owned(),
+                    selected: vec!["docs".to_owned(), "src".to_owned()],
+                    text: String::new()
+                },
+            ])
+        );
+        // Not an option: the words themselves.
+        let mut given = vec!["tests", "howdy"];
+        let Reply::Answers(answers) = answer_with(&questions, |_| given.pop().map(str::to_owned))
+        else {
+            panic!("answers");
+        };
+        assert_eq!(answers[0].text, "howdy");
+        assert!(answers[0].selected.is_empty());
+        // Leaving any question dismisses the lot.
+        let mut given = vec!["hello"];
+        assert_eq!(
+            answer_with(&questions, |_| given.pop().map(str::to_owned)),
+            Reply::Dismissed
+        );
+    }
+
+    #[test]
+    fn a_desk_shows_one_prompt_at_a_time_and_lets_go_when_cancelled() {
+        let desk = Desk::new();
+        let asker = desk.asker();
+        let cancellation = agent::CancellationToken::default();
+        let ask = write_ask("a1", "w1");
+        let waiting = {
+            let asker = Arc::clone(&asker);
+            let cancellation = cancellation.clone();
+            let ask = ask.clone();
+            thread::spawn(move || asker(&ask, &cancellation))
+        };
+        let prompt = loop {
+            if let Some(prompt) = desk.current() {
+                break prompt;
+            }
+            thread::sleep(TICK);
+        };
+        assert_eq!(prompt.title, "Change this file?");
+        assert_eq!(prompt.detail, "hello.txt");
+        desk.submit(prompt.id, Some("allow".to_owned()));
+        assert!(matches!(
+            waiting.join().expect("asker"),
+            Reply::Choice { id, .. } if id == "allow"
+        ));
+        assert_eq!(desk.current(), None);
+
+        // A cancelled turn withdraws its question.
+        let waiting = {
+            let cancellation = cancellation.clone();
+            thread::spawn(move || asker(&ask, &cancellation))
+        };
+        while desk.current().is_none() {
+            thread::sleep(TICK);
+        }
+        cancellation.cancel();
+        assert_eq!(waiting.join().expect("asker"), Reply::Dismissed);
+        assert_eq!(desk.current(), None);
+    }
+
+    #[test]
+    fn tool_calls_are_read_for_what_they_do() {
+        let arguments = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), json!(value)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            classify("shell", &arguments(&[("command", "cargo test")])),
+            Activity::Shell {
+                command: "cargo test".to_owned()
+            }
+        );
+        assert_eq!(
+            classify("Edit", &arguments(&[("file_path", "src/a.rs")])),
+            Activity::Edit {
+                path: "src/a.rs".to_owned()
+            }
+        );
+        assert_eq!(
+            classify("write_file", &arguments(&[("path", "a.txt")])),
+            Activity::Write {
+                path: "a.txt".to_owned()
+            }
+        );
+        assert_eq!(
+            classify("Read", &arguments(&[("file_path", "a.txt")])),
+            Activity::Read {
+                path: "a.txt".to_owned()
+            }
+        );
+        assert_eq!(
+            classify("Grep", &arguments(&[("pattern", "TODO")])),
+            Activity::Search {
+                pattern: "TODO".to_owned()
+            }
+        );
+        assert_eq!(
+            classify("web_fetch", &arguments(&[("url", "x")])),
+            Activity::Other
+        );
+
+        // A tool GoshCoder has no counterpart for keeps the agent's name.
+        let (name, recorded_arguments) = recorded(
+            "muse_",
+            &ToolStart {
+                id: "x".to_owned(),
+                name: "web.fetch".to_owned(),
+                arguments: arguments(&[("url", "https://example.com")]),
+                ..ToolStart::default()
+            },
+        );
+        assert_eq!(name, "muse_web_fetch");
+        assert_eq!(
+            recorded_arguments,
+            arguments(&[("url", "https://example.com")])
+        );
+        // One that has is read by the argument that tool is read by.
+        let (name, recorded_arguments) = recorded(
+            "muse_",
+            &ToolStart {
+                id: "y".to_owned(),
+                name: "Edit".to_owned(),
+                arguments: arguments(&[("file_path", "a.rs")]),
+                activity: Activity::Edit {
+                    path: "a.rs".to_owned(),
+                },
+                label: String::new(),
+            },
+        );
+        assert_eq!(name, "muse_edit");
+        assert_eq!(recorded_arguments.get("path"), Some(&json!("a.rs")));
+        assert_eq!(recorded_arguments.get("file_path"), Some(&json!("a.rs")));
+        // Ids are made safe for any provider a log is later replayed to.
+        assert_eq!(call_id("call:1/x"), "ag_call_1_x");
+    }
+}
