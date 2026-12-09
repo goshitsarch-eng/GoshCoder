@@ -901,6 +901,16 @@ impl Agent {
         }
     }
 
+    /// The token [`Agent::abort`] cancels for the run in progress, for a
+    /// listener that waits on something of its own while the run is still
+    /// open. With nothing running it is a token nothing will cancel.
+    pub fn run_cancellation(&self) -> CancellationToken {
+        lock(&self.inner.state)
+            .cancellation
+            .clone()
+            .unwrap_or_default()
+    }
+
     /// How many times [`Agent::abort`] has been called; a change since an
     /// earlier reading means the user asked to stop in between.
     pub fn abort_count(&self) -> u64 {

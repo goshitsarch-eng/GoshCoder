@@ -19,6 +19,13 @@ consultation) it answers in the advisor's format. A session started with the
 nothing. Set FAKE_MUSE_NO_PROFILES to refuse every permission profile.
 """
 import json, os, sys, threading, time, uuid
+import re
+
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
 
 PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_MUSE_LOG")
@@ -145,7 +152,7 @@ def run_turn(session, turn, text):
             notify("item/completed", item(session, turn, item_id, "toolCall", "cancelled", tool="shell", args=json.dumps({"command": "sleep 600"}), failureReason="interrupted"))
             return finish(session, turn, "cancelled")
 
-        if "ask" in lower:
+        if wants("ask", lower):
             item_id = str(uuid.uuid4())
             prompt = str(uuid.uuid4())
             notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", tool="ask_user", args="{}"))
@@ -169,7 +176,7 @@ def run_turn(session, turn, text):
 
         target = os.path.join(info["cwd"], "hello.txt")
         unrestricted = info.get("profile") == ":unrestricted" or info.get("approvalMode") == "allowAll"
-        if "approve" in lower and not unrestricted:
+        if wants("approve", lower) and not unrestricted:
             item_id = str(uuid.uuid4())
             approval = str(uuid.uuid4())
             args = {"path": "hello.txt", "content": greeting + "\n"}

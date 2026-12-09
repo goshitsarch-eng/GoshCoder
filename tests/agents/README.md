@@ -19,7 +19,7 @@ Words a prompt can contain, and what the stand-in then does:
 
 | word | what happens |
 | --- | --- |
-| `approve` | a file change that asks for permission first |
+| `approve` | a file change that asks for permission first (the word itself, not "approved") |
 | `ask` | a question with options (`muse`, `codex`, `claude`) |
 | `slow` | a command that runs until the turn is stopped |
 | `signed out` | fails as not signed in (`muse`, `agy`, `claude`; for `codex` set `FAKE_CODEX_ACCOUNT=none`) |

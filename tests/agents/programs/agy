@@ -17,6 +17,13 @@ A session put in its "plan" mode never touches anything: asked to plan
 answers in the advisor's format.
 """
 import json, os, sys, threading, time, uuid
+import re
+
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
 
 PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_AGY_LOG")
@@ -152,7 +159,7 @@ def run_prompt(request, session, text):
         diff = [{"type": "diff", "path": target, "oldText": old, "newText": new}]
         update(session, sessionUpdate="tool_call", toolCallId=call, title="Write hello.txt", kind="edit", status="pending",
                locations=[{"path": target}], content=diff, rawInput={"file_path": target, "content": new})
-        if "approve" in lower and info["mode"] == "default":
+        if wants("approve", lower) and info["mode"] == "default":
             outcome = ask(session, call, [
                 {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
                 {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},

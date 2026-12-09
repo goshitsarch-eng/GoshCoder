@@ -57,7 +57,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -269,6 +269,11 @@ struct Shared {
     known: AtomicBool,
     /// What it wrote that was not a line of JSON, and its standard error.
     noise: Mutex<VecDeque<String>>,
+    /// Which run of the program is the session's now. A run that was
+    /// replaced (for another level of reasoning or of permissions) may
+    /// still be on its way out; what it says and its ending are not the
+    /// session's any more.
+    run: AtomicU64,
 }
 
 impl Shared {
@@ -957,6 +962,7 @@ impl Driver for ClaudeDriver {
             fold: Mutex::new(Fold::default()),
             known: AtomicBool::new(resumed),
             noise: Mutex::new(VecDeque::new()),
+            run: AtomicU64::new(0),
         });
         // Files the run is pointed at: its instructions, and where to find
         // the helper that asks. Only the user can read them.
@@ -1146,11 +1152,14 @@ impl ClaudeSession {
             effort: effort.to_owned(),
         });
         lock(&self.shared.noise).clear();
+        let run = self.shared.run.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(errors) = started.errors {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
                 for line in BufReader::new(errors).lines().map_while(Result::ok) {
-                    shared.note(line);
+                    if shared.run.load(Ordering::Acquire) == run {
+                        shared.note(line);
+                    }
                 }
             });
         }
@@ -1158,7 +1167,11 @@ impl ClaudeSession {
         let reading = Arc::clone(&process);
         let output = started.output;
         thread::spawn(move || {
+            let current = || shared.run.load(Ordering::Acquire) == run;
             for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if !current() {
+                    continue;
+                }
                 match serde_json::from_str::<Value>(&line) {
                     Ok(value) if value.is_object() => shared.line(&value),
                     _ if !line.trim().is_empty() => shared.note(line),
@@ -1168,7 +1181,9 @@ impl ClaudeSession {
             reading.alive.store(false, Ordering::Release);
             // Its last words may still be on their way.
             thread::sleep(Duration::from_millis(50));
-            shared.exited();
+            if current() {
+                shared.exited();
+            }
         });
         self.process = Some(Arc::clone(&process));
         Ok(process)
@@ -1931,6 +1946,31 @@ mod tests {
         assert!(events.contains(&Event::Notice(
             "Claude Code compacted its context, which held 150000 tokens.".to_owned()
         )));
+    }
+
+    #[test]
+    fn a_run_that_was_replaced_does_not_end_the_turn_of_the_one_that_replaced_it() {
+        // The second run answers only after the first has had time to go.
+        let fake = fake(
+            Arc::new(|line, say| {
+                if line["message"]["content"] == "second" {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                say(result("success", "", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        collect(&session.send("first", "low").expect("a turn").events);
+        // Another level of reasoning: the first run is told to leave, and
+        // leaves while the second is at work.
+        let events = collect(&session.send("second", "high").expect("a turn").events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed, "{events:?}");
+        assert_eq!(lock(&fake.launches).len(), 2);
     }
 
     #[test]

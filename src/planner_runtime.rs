@@ -573,6 +573,7 @@ impl PlannerRuntime {
             Arc::clone(&normal_tools),
             Arc::clone(&base_system_prompt),
             Arc::clone(&persistence),
+            notices.clone(),
         );
         let integration = Self {
             manager,
@@ -788,8 +789,11 @@ fn planner_subscription(
     normal_tools: Arc<Mutex<Vec<agent::Tool>>>,
     base_system_prompt: Arc<Mutex<String>>,
     persistence: Arc<Persistence>,
+    notices: SessionNoticeSender,
 ) -> agent::Subscription {
     let agent = agent.clone();
+    // Where this session files the plans a coding agent answers with.
+    let plan_file = Mutex::new(None);
     agent.clone().subscribe(move |event| {
         if event.kind != agent::EventKind::TurnEnd {
             return;
@@ -799,10 +803,157 @@ fn planner_subscription(
         persistence.adopt_external_change(&manager);
         if let Some(llm::Message::Assistant(message)) = event.message.as_ref() {
             manager.track_assistant(message);
+            submit_for_agent(&agent, &manager, message, &plan_file, &notices);
         }
         let normal_tools = lock(&normal_tools).clone();
         sync_agent(&agent, &manager, &normal_tools, &base_system_prompt);
     })
+}
+
+/// The plan in a coding agent's reply: from its title on, when the reply
+/// has a checklist. A reply without one is a question or conversation, and
+/// is left to the user.
+fn agent_plan(reply: &str) -> Option<String> {
+    let from_title = reply
+        .lines()
+        .position(|line| line.starts_with("# "))
+        .map(|at| reply.lines().skip(at).collect::<Vec<_>>().join("\n"));
+    let plan = match from_title {
+        Some(plan) => plan,
+        // A plan without a title is given one: the reviewer shows it.
+        None => format!("# Plan\n\n{}", reply.trim()),
+    };
+    (!plannotator::parse_checklist(&plan).is_empty()).then(|| format!("{}\n", plan.trim_end()))
+}
+
+/// The file a plan from a coding agent is written to: `PLAN.md`, unless
+/// that is a file of the user's own, which is never overwritten.
+fn agent_plan_file(root: &Path, earlier: &Mutex<Option<String>>) -> String {
+    lock(earlier)
+        .get_or_insert_with(|| {
+            if root.join(plannotator::AGENT_PLAN_FILE).exists() {
+                "plans/agent-plan.md".to_owned()
+            } else {
+                plannotator::AGENT_PLAN_FILE.to_owned()
+            }
+        })
+        .clone()
+}
+
+/// A coding agent GoshCoder runs has none of the Planner's tools. When a
+/// turn of its planning ends with a plan, GoshCoder files the plan and puts
+/// it up for the review `planner_submit_plan` opens, then tells the agent
+/// what the review came to: to carry the plan out, or what to change.
+fn submit_for_agent(
+    agent: &agent::Agent,
+    manager: &plannotator::Manager,
+    message: &llm::AssistantMessage,
+    plan_file: &Mutex<Option<String>>,
+    notices: &SessionNoticeSender,
+) {
+    if manager.state().phase != plannotator::Phase::Planning
+        || !crate::agents::is_agent_api(&agent.state().model.api)
+    {
+        return;
+    }
+    // A reply that ended as it should, with nothing more to run and
+    // nothing the user has said since.
+    let unfinished = message
+        .content
+        .iter()
+        .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)));
+    if unfinished
+        || !message.error_message.is_empty()
+        || matches!(
+            message.stop_reason.as_str(),
+            crate::stream::STOP_ABORTED | crate::stream::STOP_ERROR
+        )
+        || agent.has_queued_messages()
+    {
+        return;
+    }
+    let reply = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            llm::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    let Some(plan) = agent_plan(&reply) else {
+        return;
+    };
+    let root = manager.root();
+    let path = agent_plan_file(&root, plan_file);
+    let target = root.join(&path);
+    let written = target
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&target, &plan));
+    if let Err(error) = written {
+        notices.push(
+            "Planner",
+            format!("the plan could not be written to {path} for review: {error}"),
+        );
+        return;
+    }
+    // The same form every time the plan comes back, whoever asked for it.
+    let again = "Reply with the complete revised plan, in the same form and under the same title. Do not start the work.";
+    // The advisor, where the policy has it look at a plan, looks before the
+    // user is asked.
+    if let Some(check) = manager.agent_plan_check()
+        && let Some(asked) = check(&path)
+    {
+        agent.follow_up(llm::Message::User(llm::UserMessage::text(
+            format!("{asked}\n\n{again}"),
+            crate::advisor::now_millis(),
+        )));
+        return;
+    }
+    notices.push(
+        "Planner",
+        format!("the plan is in {path} and is up for your review."),
+    );
+    // Esc closes the review, as it does one the submit tool opened.
+    let told = match manager.submit_plan(&agent.run_cancellation(), &path) {
+        Ok(plannotator::Submission::Approved { notes }) => {
+            let steps = manager
+                .state()
+                .items
+                .iter()
+                .map(|item| format!("{}. {}", item.step, item.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let notes = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n\nThe user added these notes for the work:\n\n{notes}")
+            };
+            format!(
+                "The user approved the plan, which is saved as {path}.{notes}\n\nCarry it out now. Planning is over: you may change files and run what the work needs. Take the steps in order:\n\n{steps}\n\nEach time you finish a step, write [DONE:n] in your reply, where n is the step's number."
+            )
+        }
+        Ok(plannotator::Submission::Denied { feedback }) => format!(
+            "The plan was not approved. The user asks for this:\n\n{feedback}\n\nRevise the plan to answer all of it. {again}"
+        ),
+        // The review was closed or did not count: the user decides what
+        // happens next.
+        Ok(plannotator::Submission::Refused(reason)) => {
+            notices.push("Planner", reason);
+            return;
+        }
+        Err(error) => {
+            notices.push(
+                "Planner",
+                format!("the plan could not be reviewed: {error}"),
+            );
+            return;
+        }
+    };
+    agent.follow_up(llm::Message::User(llm::UserMessage::text(
+        told,
+        crate::advisor::now_millis(),
+    )));
 }
 
 fn sync_agent(
@@ -1163,6 +1314,41 @@ mod tests {
             "goshcoder-planner-runtime-{label}-{}-{sequence}",
             std::process::id()
         ))
+    }
+
+    /// A coding agent's plan is its reply. What comes before the title is
+    /// talk, a reply with no checklist is not a plan at all, and a file of
+    /// the user's own called PLAN.md is never written over.
+    #[test]
+    fn a_coding_agents_reply_is_a_plan_when_it_has_steps() {
+        assert_eq!(
+            agent_plan(
+                "Here is what I would do.\n\n# Importer\n\n- [ ] Validate\n- [ ] Rewrite\n\n"
+            )
+            .as_deref(),
+            Some("# Importer\n\n- [ ] Validate\n- [ ] Rewrite\n")
+        );
+        // Untitled, it is given a title for the reviewer to show.
+        assert_eq!(
+            agent_plan("- [ ] Validate\n").as_deref(),
+            Some("# Plan\n\n- [ ] Validate\n")
+        );
+        assert_eq!(agent_plan("Which importer do you mean?"), None);
+        assert_eq!(agent_plan("# Importer\n\nI need to know more first."), None);
+
+        let root = temporary_path("agent-plan");
+        fs::create_dir_all(&root).expect("workspace");
+        let earlier = Mutex::new(None);
+        assert_eq!(agent_plan_file(&root, &earlier), "PLAN.md");
+        // Once chosen it stays, though the file is there by then.
+        fs::write(root.join("PLAN.md"), "# Importer\n").expect("plan");
+        assert_eq!(agent_plan_file(&root, &earlier), "PLAN.md");
+        // Another session finds the file already there and leaves it alone.
+        assert_eq!(
+            agent_plan_file(&root, &Mutex::new(None)),
+            "plans/agent-plan.md"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn responder(text: &'static str) -> agent::AssistantResponder {

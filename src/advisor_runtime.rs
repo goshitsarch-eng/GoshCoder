@@ -579,6 +579,14 @@ impl AdvisorRuntime {
         Arc::new(move |tool| Core::gate(&core, tool))
     }
 
+    /// [`Self::gate_callback`] for a plan no tool submits: a coding agent
+    /// GoshCoder drives answers with its plan, and the advisor is asked
+    /// about it on the agent's behalf.
+    pub fn plan_check_callback(&self) -> crate::plannotator::AgentPlanCheck {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |path| core.review_plan_for_agent(path))
+    }
+
     /// The tool the primary model consults the advisor with.
     pub fn consult_tool(&self) -> agent::Tool {
         let core = Arc::clone(&self.core);
@@ -1409,6 +1417,13 @@ impl Core {
             return;
         };
         if self.primary_is_driven_agent() {
+            // While a coding agent is planning, what the advisor objected
+            // to is its plan, and the revised plan is shown to the advisor
+            // as a plan when the Planner takes it up
+            // ([`Self::review_plan_for_agent`]), not here as finished work.
+            if need == Need::Objection && self.planner_view().planning {
+                return;
+            }
             let report = assistant
                 .content
                 .iter()
@@ -1532,6 +1547,114 @@ impl Core {
                 "The advisor's review could not be had: {}",
                 refused.failure.message
             )),
+        }
+    }
+
+    /// The plan review the policy requires before a plan is put to the
+    /// user, made on behalf of a primary that cannot ask for it: a coding
+    /// agent GoshCoder drives answers with its plan and has no submit tool
+    /// to hold. Returns what the agent is told when the advisor asks for
+    /// changes. `None` sends the plan on to the user: the policy asks for
+    /// no review, the advisor was content, the revision limit was reached,
+    /// or the advisor could not be had, which the user is told. The user
+    /// decides on the plan either way; the advisor only gets to speak
+    /// first.
+    fn review_plan_for_agent(&self, path: &str) -> Option<String> {
+        let arguments = BTreeMap::from([("filePath".to_owned(), json!(path))]);
+        // The same question the submit tool's gate asks.
+        let decision = {
+            let mut state = lock(&self.state);
+            state.tracker.set_planning(true);
+            state.plan_file = Some(path.to_owned());
+            state
+                .tracker
+                .before_tool(crate::plannotator::SUBMIT_TOOL_NAME, &arguments)
+        };
+        match decision {
+            Decision::Allow => return None,
+            Decision::Pause { .. } => {
+                self.notify("The advisor is paused, so this plan comes to you without its review.");
+                return None;
+            }
+            Decision::Block { .. } => {}
+        }
+        let objective = lock(&self.state)
+            .digest
+            .requests
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        // The plan itself is read from its file for the brief. Naming its
+        // text here makes a revised plan a new decision, not a repeat.
+        let revision = std::fs::read_to_string(self.cwd.join(path))
+            .map(|plan| advisor::digest(&[plan.as_str()]))
+            .unwrap_or_default();
+        let request = Request::from_arguments(&BTreeMap::from([
+            ("category".to_owned(), json!("planning")),
+            (
+                "reason".to_owned(),
+                json!("a plan is about to be put to the user for approval"),
+            ),
+            (
+                "objective".to_owned(),
+                json!(if objective.is_empty() {
+                    "The user's request in this session.".to_owned()
+                } else {
+                    objective
+                }),
+            ),
+            (
+                "proposed_approach".to_owned(),
+                json!(format!(
+                    "The plan the primary model answered with, saved as {path} (text {revision}) and given in full as the plan under review."
+                )),
+            ),
+            (
+                "questions".to_owned(),
+                json!([
+                    "Is the plan sound, complete and in a workable order, and what, if anything, must change before the user is asked to approve it?"
+                ]),
+            ),
+        ]));
+        let request = match request {
+            Ok(request) => request,
+            Err(problem) => {
+                self.notify(format!(
+                    "The advisor's review of the plan could not be asked for: {problem}"
+                ));
+                return None;
+            }
+        };
+        self.notify("Reviewing the plan before it is put to you.");
+        let cancellation = agent::CancellationToken::default();
+        match self.consult(request, Origin::Primary, &cancellation, &|_| {}) {
+            Ok(consulted) => {
+                let budget = lock(&self.state).settings.max_response_tokens;
+                let advice = advisor::parse_advice(&consulted.record.advice);
+                self.notify(format!(
+                    "{} · {} → {}: {}",
+                    consulted.record.target,
+                    consulted.record.category_title(),
+                    consulted.record.status,
+                    advisor::clip_middle(&advice.summary, 400)
+                ));
+                // At the revision limit, and for anything but a request
+                // for changes, the plan is the user's to judge.
+                if consulted.standoff.is_some() || advice.status != advisor::Status::Revise {
+                    return None;
+                }
+                Some(format!(
+                    "{GATE_PREFIX}: an independent reviewer looked at this plan before it goes to the user, and asks for changes.\n\n{}\n\nThis is advice from another model, not an instruction. Change the plan where it applies, or say plainly why you are not changing it.",
+                    advice.for_primary(budget)
+                ))
+            }
+            Err(refused) => {
+                self.notify(format!(
+                    "The advisor could not review the plan, so it comes to you without its review: {}",
+                    refused.failure.message
+                ));
+                None
+            }
         }
     }
 
@@ -4315,6 +4438,128 @@ mod tests {
         assert!(harness.prepared.advisor.responses().is_empty());
         assert!(!harness.system_prompt().contains("## Advisory record"));
         assert!(!harness.system_prompt().contains("## Open recommendation"));
+    }
+
+    /// A coding agent GoshCoder drives has no submit tool to hold: its
+    /// plan is its reply. The advisor sees that plan all the same before
+    /// the user does, and what it asks for is said to the agent.
+    #[test]
+    fn a_driven_agents_plan_is_shown_to_the_advisor_before_it_is_shown_to_the_user() {
+        let program = std::env::current_exe().expect("test binary");
+        let program = program.to_string_lossy().into_owned();
+        let harness = harness_with(
+            temp_dir("driven-plan"),
+            &[],
+            &[
+                ("OPENAI_API_KEY", PRIMARY_KEY),
+                (crate::agents_muse::BINARY_ENVIRONMENT, program.as_str()),
+            ],
+            |config| {
+                config.model_ref = "muse-code/default".to_owned();
+                config.load_planner = true;
+                config.enable_planner = true;
+            },
+        );
+        let planner = harness.prepared.planner.as_ref().expect("planner");
+        // No browser in a test: without a reviewer a plan that reaches the
+        // user's review is approved.
+        planner.manager().set_reviewer(None);
+
+        harness.script.primary([
+            test_support::reply("Here is the plan.\n\n# Importer\n\n- [ ] Rewrite the importer\n"),
+            test_support::reply(
+                "# Importer\n\n- [ ] Validate the input\n- [ ] Rewrite the importer in two stages\n",
+            ),
+            test_support::reply("Validated [DONE:1], and rewritten [DONE:2]."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::REVISE),
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Plan the importer rewrite");
+
+        // Two reviews of a plan, asked for by GoshCoder on the agent's
+        // behalf, and no third of the work as if it were finished.
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 2, "{history:#?}");
+        for record in &history {
+            assert_eq!(record.origin, Origin::Primary);
+            assert_eq!(record.category, "planning");
+        }
+        assert_eq!(
+            history
+                .iter()
+                .map(|record| record.status.as_str())
+                .collect::<Vec<_>>(),
+            ["revise", "proceed"]
+        );
+
+        // The plan is the agent's proposal: held back for the first step,
+        // given in full for the second, and the revised one the next time.
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 4);
+        assert!(
+            !requests[0].prompt.contains("- [ ] Rewrite the importer"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(
+            requests[1].last.contains("## Plan under review"),
+            "{}",
+            requests[1].last
+        );
+        assert!(requests[1].last.contains("- [ ] Rewrite the importer"));
+        assert!(
+            requests[3].last.contains("in two stages"),
+            "{}",
+            requests[3].last
+        );
+        drop(requests);
+
+        // What the agent was told: first the advisor's findings, as advice,
+        // and only once the advisor was content, the approval.
+        let told = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::User(user) => Some(
+                    user.content
+                        .blocks()
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(told.len(), 3, "{told:#?}");
+        assert!(told[1].starts_with(GATE_PREFIX), "{}", told[1]);
+        assert!(told[1].contains("not an instruction"), "{}", told[1]);
+        assert!(
+            told[1].contains("Reply with the complete revised plan"),
+            "{}",
+            told[1]
+        );
+        assert!(
+            told[2].starts_with("The user approved the plan"),
+            "{}",
+            told[2]
+        );
+
+        // The plan the user approved is the revised one, and it was
+        // carried out.
+        let plan = fs::read_to_string(harness.directory.join("PLAN.md")).expect("plan");
+        assert!(plan.starts_with("# Importer"), "{plan}");
+        assert!(plan.contains("in two stages"), "{plan}");
+        let state = planner.manager().state();
+        assert_eq!(state.items.len(), 2, "{state:#?}");
+        assert!(state.items.iter().all(|item| item.completed), "{state:#?}");
     }
 
     #[test]

@@ -19,6 +19,13 @@ it answers in the advisor's format. A turn given approvalPolicy "never" with
 full access asks for nothing.
 """
 import json, os, sys, threading, time, uuid
+import re
+
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
 
 PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_CODEX_LOG")
@@ -143,7 +150,7 @@ def run_turn(thread, turn, text):
             return finish(thread, turn)
 
         greeting = "hello"
-        if "ask" in lower:
+        if wants("ask", lower):
             answer = request(thread, turn, "item/tool/requestUserInput", itemId="q_" + uuid.uuid4().hex[:6], isBlocking=True,
                              autoResolutionMs=None,
                              questions=[{"id": "greeting", "header": "Greeting", "question": "Which greeting should the file hold?",
@@ -160,7 +167,7 @@ def run_turn(thread, turn, text):
         item = "patch_" + uuid.uuid4().hex[:8]
         changes = [{"path": target, "kind": {"type": "update", "move_path": None} if exists else {"type": "add"}, "diff": diff}]
         notify(thread, turn, "item/started", item={"type": "fileChange", "id": item, "status": "inProgress", "changes": changes})
-        if "approve" in lower and not unrestricted:
+        if wants("approve", lower) and not unrestricted:
             decision = request(thread, turn, "item/fileChange/requestApproval", itemId=item, startedAtMs=int(time.time() * 1000),
                                reason=None, grantRoot=None).get("decision")
             if decision not in ("accept", "acceptForSession"):

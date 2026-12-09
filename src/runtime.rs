@@ -1116,6 +1116,7 @@ pub fn prepare_session_with_advisor(
         // advisor needs to know when the only file being written is a plan.
         let manager = planner.manager().clone();
         manager.set_submit_gate(Some(advisor.gate_callback()));
+        manager.set_agent_plan_check(Some(advisor.plan_check_callback()));
         planner.sync_agent();
         advisor.set_planner_probe(Arc::new(move || {
             let state = manager.state();

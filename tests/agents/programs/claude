@@ -22,6 +22,13 @@ answers in the advisor's format. A run started with --permission-mode
 bypassPermissions asks for nothing.
 """
 import json, os, signal, subprocess, sys, threading, time, uuid
+import re
+
+
+def wants(word, text):
+    """Whether the prompt has the word, as a word."""
+    return re.search(r"\b" + word + r"\b", text) is not None
+
 
 PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_CLAUDE_LOG")
@@ -209,7 +216,7 @@ def main():
             return result("error_during_execution", "", True)
 
         greeting = "hello"
-        if "ask" in lower:
+        if wants("ask", lower):
             call = "toolu_" + uuid.uuid4().hex[:10]
             questions = [{"question": "Which greeting should the file hold?", "header": "Greeting", "multiSelect": False,
                           "options": [{"label": "hello", "description": "the short one"},
@@ -232,7 +239,7 @@ def main():
         else:
             name, tool_input = "Write", {"file_path": target, "content": new}
         message(tool={"id": call, "name": name, "input": tool_input})
-        if "approve" in lower:
+        if wants("approve", lower):
             decision = permitted(name, tool_input, call)
             if decision.get("behavior") != "allow":
                 tool_result(call, decision.get("message", "denied"), True)
