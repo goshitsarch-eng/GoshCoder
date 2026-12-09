@@ -1,11 +1,12 @@
 """Stand-ins for coding agents that speak the Agent Client Protocol, version
-1, with scripted turns: `agy acp`, `copilot --acp` and `kiro-cli acp`.
+1, with scripted turns: `agy acp`, `copilot --acp`, `kiro-cli acp`,
+`kimi acp`, `vibe-acp`, `opencode acp`, `grok agent stdio` and `devin acp`.
 
 Written from the protocol's specification (agentclientprotocol.com) and each
 vendor's page about its ACP server; these are test doubles, not the agents.
-Every frame received is appended to the file named by FAKE_AGY_LOG,
-FAKE_COPILOT_LOG or FAKE_KIRO_LOG, when set, and so are the arguments the
-program was started with.
+Every frame received is appended to the file named by FAKE_<AGENT>_LOG, when
+set (AGY, COPILOT, KIRO, KIMI, VIBE, OPENCODE, GROK, DEVIN), and so are the
+arguments the program was started with.
 
 What a turn does is chosen by words in the prompt:
   "approve"     an edit that asks for permission before it writes hello.txt
@@ -18,16 +19,25 @@ anything, never touches anything: asked to plan ("[Planning] ..."), it
 answers with a plan; otherwise (a consultation) it answers in the advisor's
 format.
 
-What differs between the three:
-  agy       `acp`; `--dangerously-skip-permissions` approves every step.
-  copilot   `--acp`; `--allow-all` approves every step; `--deny-tool=shell
+What differs between them is in FLAVOURS below:
+  agy       `--dangerously-skip-permissions` approves every step.
+  copilot   `--allow-all` approves every step; `--deny-tool=shell
             --deny-tool=write` makes a run that cannot change anything; it
             lists `/compact` as a command and compacts when sent it.
-  kiro-cli  `acp`; a session opened with `_meta.kiro.policyPreset:
-            ["allow-all"]` approves every step, and an unknown preset is
-            refused; it has no planning mode and no `session/resume`, and
-            writes in the workspace without asking, as Kiro does by default.
-            FAKE_KIRO_V2 makes it the older server, which knows no presets.
+  kiro-cli  a session opened with `_meta.kiro.policyPreset: ["allow-all"]`
+            approves every step, and an unknown preset is refused; it has no
+            planning mode and no `session/resume`. FAKE_KIRO_V2 makes it the
+            older server, which knows no presets.
+  kimi      modes default, plan, auto and yolo: `auto` approves every step.
+  vibe-acp  its modes are approval policies and it has no planning mode: in
+            `ask` it asks before every tool, reading included; `auto-approve`
+            approves every step. FAKE_VIBE_NO_AUTO leaves that mode out, as
+            an administrator can.
+  opencode  modes build and plan, listed only as a config option.
+  grok      `agent --always-approve stdio` approves every step; it lists no
+            modes at all and says its prompts take no pictures.
+  devin     modes Code, Ask, Plan, Accept Edits and Bypass Permissions, the
+            last of which approves every step.
 """
 import json, os, sys, threading, time, uuid
 import re
@@ -36,6 +46,82 @@ import re
 def wants(word, text):
     """Whether the prompt has the word, as a word."""
     return re.search(r"\b" + word + r"\b", text) is not None
+
+
+MODELS = {
+    "agy": [("gemini-3-flash", "Gemini 3 Flash"), ("gemini-3-pro", "Gemini 3 Pro")],
+    "copilot": [("claude-sonnet-5.5", "Claude Sonnet 5.5"), ("gpt-6.2-sol", "GPT-6.2 Sol")],
+    "kiro": [("auto", "Auto"), ("claude-opus-4.8", "Claude Opus 4.8")],
+    "kimi": [("kimi-k3", "Kimi K3"), ("kimi-k3-thinking", "Kimi K3 Thinking")],
+    "vibe": [("devstral-3", "Devstral 3"), ("mistral-large-4", "Mistral Large 4")],
+    "opencode": [("opencode/big-pickle", "Big Pickle"), ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5")],
+    "grok": [("grok-code-2", "Grok Code 2"), ("grok-5", "Grok 5")],
+    "devin": [("swe-2", "SWE-2"), ("claude-opus-4.8", "Claude Opus 4.8")],
+}
+STANDARD_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# For each agent: the arguments that start its server, how it lists its
+# modes (None for an agent that lists none), the mode it starts in, the mode
+# in which it approves every step itself, the mode in which it asks before
+# every tool, the option its reasoning level is, and what it can do with
+# sessions.
+FLAVOURS = {
+    "agy": dict(
+        log="FAKE_AGY_LOG", forgets="FAKE_AGY_FORGETS", name="Antigravity ACP Server", serve=["acp"],
+        approve_flag="--dangerously-skip-permissions",
+        modes=[("default", "Default"), ("accept-edits", "Accept edits"), ("plan", "Plan")],
+        effort={"id": "thought_level", "name": "Thinking level", "category": "thought_level"},
+        levels=("low", "medium", "high", "extra", "max"),
+        sessions={"resume": {}, "close": {}, "list": {}}),
+    "copilot": dict(
+        log="FAKE_COPILOT_LOG", forgets="FAKE_COPILOT_FORGETS", name="github-copilot-cli", serve=["--acp"],
+        approve_flag="--allow-all", compacts=True,
+        modes=[("agent", "Agent"), ("plan", "Plan"), ("autopilot", "Autopilot")],
+        effort={"id": "thought_level", "name": "Thinking level", "category": "thought_level"},
+        sessions={"close": {}, "list": {}}),
+    "kiro": dict(
+        log="FAKE_KIRO_LOG", forgets="FAKE_KIRO_FORGETS", name="kiro-cli", serve=["acp"],
+        modes=[("default", "Default"), ("spec", "Spec")],
+        # Kiro gives the option its own id and no category.
+        effort={"id": "effortLevel", "name": "Effort"},
+        sessions={"list": {}}, closes=False, plans_unheld=True),
+    "kimi": dict(
+        log="FAKE_KIMI_LOG", forgets="FAKE_KIMI_FORGETS", name="kimi-code", serve=["acp"], compacts=True,
+        modes=[("default", "Default"), ("plan", "Plan"), ("auto", "Auto"), ("yolo", "YOLO")],
+        full_mode="auto",
+        effort={"id": "thinking", "name": "Thinking", "category": "thought_level"},
+        levels=("off",) + STANDARD_LEVELS,
+        sessions={"resume": {}, "close": {}, "list": {}, "fork": {}}),
+    "vibe": dict(
+        log="FAKE_VIBE_LOG", forgets="FAKE_VIBE_FORGETS", name="mistral-vibe", serve=[], compacts=True,
+        modes=[("ask", "Ask"), ("accept-edits", "Accept edits"), ("auto-approve", "Auto-approve")],
+        first_mode="accept-edits", full_mode="auto-approve", ask_all_mode="ask",
+        effort={"id": "thinking", "name": "Thinking"},
+        levels=("off",) + STANDARD_LEVELS,
+        sessions={"resume": {}, "close": {}, "list": {}, "fork": {}}, plans_unheld=True),
+    "opencode": dict(
+        log="FAKE_OPENCODE_LOG", forgets="FAKE_OPENCODE_FORGETS", name="OpenCode", serve=["acp"], compacts=True,
+        modes=[("build", "Build"), ("plan", "Plan")],
+        effort={"id": "effort", "name": "Effort"},
+        levels=("default",) + STANDARD_LEVELS,
+        sessions={"resume": {}, "close": {}, "list": {}, "fork": {}}),
+    "grok": dict(
+        log="FAKE_GROK_LOG", forgets="FAKE_GROK_FORGETS", name="grok-build", serve=["agent", "stdio"],
+        approve_flag="--always-approve", compacts=True, modes=None, images=False, reports_usage=False,
+        effort={"id": "reasoning_effort", "name": "Reasoning effort"},
+        levels=("minimal", "low", "medium", "high", "xhigh"),
+        sessions={"resume": {}, "close": {}, "list": {}}, plans_unheld=True),
+    "devin": dict(
+        log="FAKE_DEVIN_LOG", forgets="FAKE_DEVIN_FORGETS", name="devin", serve=["acp"], compacts=True,
+        modes=[("code", "Code"), ("ask", "Ask"), ("plan", "Plan"), ("acceptEdits", "Accept Edits"),
+               ("bypassPermissions", "Bypass Permissions")],
+        full_mode="bypassPermissions",
+        effort={"id": "effort", "name": "Thinking effort"},
+        sessions={"list": {}}, closes=False),
+}
+
+
+def flavour(key, default=None):
+    return FLAVOURS[FLAVOUR].get(key, default)
 
 
 PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
@@ -98,32 +184,53 @@ def ask(session, call, options):
 
 
 def options_of(info):
-    modes = {"agy": [("default", "Default"), ("accept-edits", "Accept edits"), ("plan", "Plan")],
-             "copilot": [("agent", "Agent"), ("plan", "Plan"), ("autopilot", "Autopilot")],
-             "kiro": [("default", "Default"), ("spec", "Spec")]}[FLAVOUR]
-    models = {"agy": [("gemini-3-flash", "Gemini 3 Flash"), ("gemini-3-pro", "Gemini 3 Pro")],
-              "copilot": [("claude-sonnet-5.5", "Claude Sonnet 5.5"), ("gpt-6.2-sol", "GPT-6.2 Sol")],
-              "kiro": [("auto", "Auto"), ("claude-opus-4.8", "Claude Opus 4.8")]}[FLAVOUR]
-    # Kiro gives the option its own id and no category.
-    effort = ({"id": "effortLevel", "name": "Effort"} if FLAVOUR == "kiro"
-              else {"id": "thought_level", "name": "Thinking level", "category": "thought_level"})
-    levels = ("low", "medium", "high", "xhigh", "max") if FLAVOUR != "agy" else ("low", "medium", "high", "extra", "max")
-    return [
-        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": info["mode"],
-         "options": [{"value": value, "name": name} for value, name in modes]},
+    levels = flavour("levels", STANDARD_LEVELS)
+    options = []
+    modes = offered_modes()
+    if modes:
+        options.append(
+            {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": info["mode"],
+             "options": [{"value": value, "name": name} for value, name in modes]})
+    options.append(
         {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": info["model"],
-         "options": [{"value": value, "name": name} for value, name in models]},
-        {**effort, "type": "select", "currentValue": info["thought"],
-         "options": [{"value": level, "name": level.capitalize()} for level in levels]},
-    ]
+         "options": [{"value": value, "name": name} for value, name in MODELS[FLAVOUR]]})
+    options.append(
+        {**flavour("effort"), "type": "select", "currentValue": info["thought"],
+         "options": [{"value": level, "name": level.capitalize()} for level in levels]})
+    return options
+
+
+def offered_modes():
+    """The modes the agent lists, with one an administrator turned off left out."""
+    modes = flavour("modes")
+    if FLAVOUR == "vibe" and os.environ.get("FAKE_VIBE_NO_AUTO"):
+        modes = [mode for mode in modes if mode[0] != "auto-approve"]
+    return modes
 
 
 def first_mode():
-    return {"agy": "default", "copilot": "agent", "kiro": "default"}[FLAVOUR]
+    modes = flavour("modes")
+    return flavour("first_mode", modes[0][0] if modes else "")
 
 
 def first_model():
-    return {"agy": "gemini-3-flash", "copilot": "claude-sonnet-5.5", "kiro": "auto"}[FLAVOUR]
+    return MODELS[FLAVOUR][0][0]
+
+
+def read_first(session, info):
+    """In a mode that asks before every tool: a read, asked for first."""
+    target = os.path.join(info["cwd"], "notes.txt")
+    call = "call_" + uuid.uuid4().hex[:8]
+    update(session, sessionUpdate="tool_call", toolCallId=call, title="Read notes.txt", kind="read", status="pending",
+           locations=[{"path": target}], rawInput={"file_path": target})
+    outcome = ask(session, call, [
+        {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+        {"optionId": "no", "name": "Deny", "kind": "reject_once"}])
+    allowed = outcome.get("outcome") == "selected" and outcome.get("optionId") == "once"
+    update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed" if allowed else "failed",
+           content=text_content(open(target).read() if allowed and os.path.exists(target) else "not allowed"))
+    return allowed
 
 
 def run_prompt(request, session, text):
@@ -132,8 +239,12 @@ def run_prompt(request, session, text):
     lower = text.lower()
 
     def end(reason="end_turn"):
-        update(session, sessionUpdate="usage_update", used=4200 + 300 * info["turns"], size=1048576)
-        send({"id": request, "result": {"stopReason": "cancelled" if info["cancelled"] else reason}})
+        result = {"stopReason": "cancelled" if info["cancelled"] else reason}
+        if flavour("reports_usage", True):
+            update(session, sessionUpdate="usage_update", used=4200 + 300 * info["turns"], size=1048576)
+        else:
+            result["_meta"] = {"usage": {"inputTokens": 4200 + 300 * info["turns"]}}
+        send({"id": request, "result": result})
 
     info["turns"] += 1
     time.sleep(DELAY)
@@ -142,18 +253,22 @@ def run_prompt(request, session, text):
             return send({"id": request, "error": {"code": -32000, "message": "Authentication required"}})
         if "quota" in lower:
             return send({"id": request, "error": {"code": -32603, "message": "RESOURCE_EXHAUSTED: You have reached your quota for this model."}})
-        if FLAVOUR == "copilot" and (lower == "/compact" or lower.startswith("/compact ")):
+        if flavour("compacts") and (lower == "/compact" or lower.startswith("/compact ")):
             say(session, "Compacted the conversation.")
+            return end()
+        asks_all = bool(flavour("ask_all_mode")) and info["mode"] == flavour("ask_all_mode")
+        if asks_all and not read_first(session, info):
+            say(session, "I could not read anything, so I have nothing to say.")
             return end()
         reading = info["mode"] == "plan" or READS
         if reading and lower.startswith("[planning]"):
             say(session, PLAN)
             return end()
-        # Kiro has no mode for it: told to plan, it plans all the same.
-        if FLAVOUR == "kiro" and lower.startswith("[planning]"):
+        # An agent with no mode for it: told to plan, it plans all the same.
+        if flavour("plans_unheld") and lower.startswith("[planning]"):
             say(session, PLAN)
             return end()
-        if reading or (FLAVOUR == "kiro" and "in this session you only read and answer" in lower):
+        if reading or (flavour("plans_unheld") and "in this session you only read and answer" in lower):
             info["said"] = info.get("said", "") + "\n" + lower
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
@@ -199,7 +314,8 @@ def run_prompt(request, session, text):
         diff = [{"type": "diff", "path": target, "oldText": old, "newText": new}]
         update(session, sessionUpdate="tool_call", toolCallId=call, title="Write hello.txt", kind="edit", status="pending",
                locations=[{"path": target}], content=diff, rawInput={"file_path": target, "content": new})
-        if wants("approve", lower) and info["mode"] == first_mode() and not APPROVES and not info.get("approves"):
+        approves = APPROVES or info.get("approves") or (flavour("full_mode") and info["mode"] == flavour("full_mode"))
+        if ((wants("approve", lower) and info["mode"] == first_mode()) or asks_all) and not approves:
             outcome = ask(session, call, [
                 {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
                 {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
@@ -230,25 +346,21 @@ def handle(message):
             answered[request].set()
         return
     if method == "initialize":
-        sessions_can = {"agy": {"resume": {}, "close": {}, "list": {}},
-                        "copilot": {"close": {}, "list": {}},
-                        "kiro": {"list": {}}}[FLAVOUR]
-        can = {"loadSession": True, "promptCapabilities": {"image": True, "embeddedContext": True},
-               "sessionCapabilities": sessions_can}
+        can = {"loadSession": True,
+               "promptCapabilities": {"image": flavour("images", True), "embeddedContext": True},
+               "sessionCapabilities": flavour("sessions")}
         if FLAVOUR == "kiro" and not os.environ.get("FAKE_KIRO_V2"):
             can["_meta"] = {"kiro": {"extensionMethods": ["_kiro/session/compact", "_kiro/account/getUsage"]}}
-        name = {"agy": "Antigravity ACP Server", "copilot": "github-copilot-cli", "kiro": "kiro-cli"}[FLAVOUR]
         send({"id": request, "result": {
             "protocolVersion": 1,
             "agentCapabilities": can,
-            "agentInfo": {"name": name, "version": "0.0.0-fake"},
+            "agentInfo": {"name": flavour("name"), "version": "0.0.0-fake"},
             "authMethods": [{"id": "sign-in", "name": "Sign in"}]}})
     elif method in ("session/new", "session/resume", "session/load"):
-        forgets = os.environ.get({"agy": "FAKE_AGY_FORGETS", "copilot": "FAKE_COPILOT_FORGETS",
-                                  "kiro": "FAKE_KIRO_FORGETS"}[FLAVOUR])
+        forgets = os.environ.get(flavour("forgets"))
         if method != "session/new" and forgets:
             return send({"id": request, "error": {"code": -32002, "message": "Session not found"}})
-        if method == "session/resume" and "resume" not in {"agy": ["resume"], "copilot": [], "kiro": []}[FLAVOUR]:
+        if method == "session/resume" and "resume" not in flavour("sessions"):
             return send({"id": request, "error": {"code": -32601, "message": "Method not found"}})
         # Kiro's permission presets, asked for with the session.
         presets = ((params.get("_meta") or {}).get("kiro") or {}).get("policyPreset") or []
@@ -263,13 +375,15 @@ def handle(message):
         if method == "session/new":
             result["sessionId"] = session
         send({"id": request, "result": result})
-        if FLAVOUR == "copilot":
+        if flavour("compacts"):
             update(session, sessionUpdate="available_commands_update", availableCommands=[
                 {"name": "compact", "description": "Summarize the conversation history"},
                 {"name": "usage", "description": "Show usage"}])
     elif method == "session/set_config_option":
         info = sessions[params["sessionId"]]
-        key = {"mode": "mode", "model": "model", "thought_level": "thought", "effortLevel": "thought"}[params["configId"]]
+        key = {"mode": "mode", "model": "model"}.get(params["configId"], "thought")
+        if key == "mode" and params["value"] not in [mode for mode, _ in offered_modes() or []]:
+            return send({"id": request, "error": {"code": -32602, "message": "Unknown mode"}})
         info[key] = params["value"]
         send({"id": request, "result": {"configOptions": options_of(info)}})
     elif method == "session/prompt":
@@ -279,26 +393,29 @@ def handle(message):
         info = sessions.get(params.get("sessionId"))
         if info:
             info["cancelled"] = True
-    elif method == "session/close" and FLAVOUR != "kiro":
+    elif method == "session/close" and flavour("closes", True):
         sessions.pop(params.get("sessionId"), None)
         send({"id": request, "result": {}})
     elif request is not None:
         send({"id": request, "error": {"code": -32601, "message": "Method not found"}})
 
 
-def main(flavour):
-    """Runs the stand-in for one agent: "agy", "copilot" or "kiro"."""
+def main(which):
+    """Runs the stand-in for one agent, by its key in FLAVOURS."""
     global FLAVOUR, LOG, APPROVES, READS
-    FLAVOUR = flavour
-    LOG = os.environ.get({"agy": "FAKE_AGY_LOG", "copilot": "FAKE_COPILOT_LOG", "kiro": "FAKE_KIRO_LOG"}[flavour])
+    FLAVOUR = which
+    LOG = os.environ.get(flavour("log"))
     arguments = sys.argv[1:]
-    serves = arguments[:1] == ["acp"] if flavour != "copilot" else "--acp" in arguments
+    serve = flavour("serve")
+    # The words that start the server, in order, with switches among them.
+    words = [argument for argument in arguments if not argument.startswith("-")]
+    serves = words[:len(serve)] == serve if which != "copilot" else "--acp" in arguments
     if not serves:
-        print("fake %s: only its ACP server is implemented" % flavour, file=sys.stderr)
+        print("fake %s: only its ACP server is implemented" % which, file=sys.stderr)
         return 2
     # Each agent's own switch for approving every step.
-    APPROVES = {"agy": "--dangerously-skip-permissions", "copilot": "--allow-all", "kiro": None}[flavour] in arguments
-    READS = flavour == "copilot" and "--deny-tool=write" in arguments and "--deny-tool=shell" in arguments
+    APPROVES = flavour("approve_flag") in arguments
+    READS = which == "copilot" and "--deny-tool=write" in arguments and "--deny-tool=shell" in arguments
     log("args", arguments)
     for line in sys.stdin:
         line = line.strip()

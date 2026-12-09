@@ -2429,5 +2429,160 @@
       "contextWindow": 200000,
       "maxTokens": 65536
     }
+  },
+  "kimi-cli": {
+    "default": {
+      "id": "default",
+      "name": "Kimi Code CLI (its own default model)",
+      "api": "agent-session",
+      "provider": "kimi-cli",
+      "baseUrl": "agent:kimi",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": "off",
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
+  },
+  "mistral-vibe": {
+    "default": {
+      "id": "default",
+      "name": "Mistral Vibe (its own default model)",
+      "api": "agent-session",
+      "provider": "mistral-vibe",
+      "baseUrl": "agent:vibe",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": "off",
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
+  },
+  "opencode-cli": {
+    "default": {
+      "id": "default",
+      "name": "OpenCode (its own default model)",
+      "api": "agent-session",
+      "provider": "opencode-cli",
+      "baseUrl": "agent:opencode",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
+  },
+  "grok-build": {
+    "default": {
+      "id": "default",
+      "name": "Grok Build (its own default model)",
+      "api": "agent-session",
+      "provider": "grok-build",
+      "baseUrl": "agent:grok",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
+  },
+  "devin-cli": {
+    "default": {
+      "id": "default",
+      "name": "Devin (its own default model)",
+      "api": "agent-session",
+      "provider": "devin-cli",
+      "baseUrl": "agent:devin",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
   }
 }

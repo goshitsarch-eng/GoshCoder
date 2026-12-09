@@ -20,23 +20,33 @@ use std::{
 };
 
 /// `(provider, the program its agent is started as)`.
-const AGENTS: [(&str, &str); 6] = [
+const AGENTS: [(&str, &str); 11] = [
     ("muse-code", "muse"),
     ("antigravity", "agy"),
     ("codex-cli", "codex"),
     ("claude-code", "claude"),
     ("copilot-cli", "copilot"),
     ("kiro-cli", "kiro-cli"),
+    ("kimi-cli", "kimi"),
+    ("mistral-vibe", "vibe-acp"),
+    ("opencode-cli", "opencode"),
+    ("grok-build", "grok"),
+    ("devin-cli", "devin"),
 ];
 
 /// Each agent, and the variable that names the file its stand-in logs to.
-const LOGGED: [(&str, &str); 6] = [
+const LOGGED: [(&str, &str); 11] = [
     ("muse-code", "FAKE_MUSE_LOG"),
     ("antigravity", "FAKE_AGY_LOG"),
     ("codex-cli", "FAKE_CODEX_LOG"),
     ("claude-code", "FAKE_CLAUDE_LOG"),
     ("copilot-cli", "FAKE_COPILOT_LOG"),
     ("kiro-cli", "FAKE_KIRO_LOG"),
+    ("kimi-cli", "FAKE_KIMI_LOG"),
+    ("mistral-vibe", "FAKE_VIBE_LOG"),
+    ("opencode-cli", "FAKE_OPENCODE_LOG"),
+    ("grok-build", "FAKE_GROK_LOG"),
+    ("devin-cli", "FAKE_DEVIN_LOG"),
 ];
 
 fn python_is_here() -> bool {
@@ -181,6 +191,15 @@ fn goshcoder_reviewing(
         "GOSHCODER_CLAUDE_BIN",
         "GOSHCODER_COPILOT_BIN",
         "GOSHCODER_KIRO_BIN",
+        "GOSHCODER_KIMI_BIN",
+        "GOSHCODER_VIBE_BIN",
+        "GOSHCODER_OPENCODE_BIN",
+        "GOSHCODER_GROK_BIN",
+        "GOSHCODER_DEVIN_BIN",
+        "KIMI_MODEL_API_KEY",
+        "KIMI_CODE_BASE_URL",
+        "MISTRAL_API_KEY",
+        "WINDSURF_API_KEY",
         "META_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -431,7 +450,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                 ),
                 // Started with the flag it documents, and so asking for
                 // nothing: no request for permission was answered here.
-                "antigravity" | "copilot-cli" => {
+                "antigravity" | "copilot-cli" | "grok-build" => {
                     let started = lines
                         .iter()
                         .find(|line| line["dir"] == "args")
@@ -439,10 +458,12 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                         .expect("its arguments");
                     assert_eq!(
                         started,
-                        if provider == "antigravity" {
-                            serde_json::json!(["acp", "--dangerously-skip-permissions"])
-                        } else {
-                            serde_json::json!(["--acp", "--allow-all"])
+                        match provider {
+                            "antigravity" => {
+                                serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                            }
+                            "copilot-cli" => serde_json::json!(["--acp", "--allow-all"]),
+                            _ => serde_json::json!(["agent", "--always-approve", "stdio"]),
                         }
                     );
                     assert!(
@@ -464,6 +485,41 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                             && line["msg"]["method"] == "session/request_permission"),
                         "{lines:?}"
                     );
+                }
+                // The session's own mode for allowing everything, chosen
+                // by its id or by the name its vendor gives it; nothing was
+                // answered here.
+                "kimi-cli" | "mistral-vibe" | "devin-cli" => {
+                    let mode = sent("session/set_config_option")
+                        .into_iter()
+                        .filter(|option| option["configId"] == "mode")
+                        .map(|option| option["value"].clone())
+                        .next_back();
+                    let wanted = match provider {
+                        "kimi-cli" => "auto",
+                        "mistral-vibe" => "auto-approve",
+                        _ => "bypassPermissions",
+                    };
+                    assert_eq!(mode, Some(wanted.into()), "{lines:?}");
+                    assert!(
+                        !lines.iter().any(|line| line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"),
+                        "{lines:?}"
+                    );
+                }
+                // OpenCode has no switch for it: unless its own permissions
+                // say otherwise it asks about nothing. Where they do make it
+                // ask, as here, the answer is yes.
+                "opencode-cli" => {
+                    let asked = lines.iter().any(|line| {
+                        line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"
+                    });
+                    let allowed = lines.iter().any(|line| {
+                        line["dir"] == "in"
+                            && line["msg"]["result"]["outcome"]["optionId"] == "proceed_once"
+                    });
+                    assert!(asked && allowed, "{lines:?}");
                 }
                 // No approvals, and no sandbox.
                 "codex-cli" => {
@@ -760,6 +816,16 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
         ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
         ("copilot-cli", "gpt-6.2-sol", "FAKE_COPILOT_LOG"),
         ("kiro-cli", "claude-opus-4.8", "FAKE_KIRO_LOG"),
+        ("kimi-cli", "kimi-k3-thinking", "FAKE_KIMI_LOG"),
+        ("mistral-vibe", "mistral-large-4", "FAKE_VIBE_LOG"),
+        // OpenCode names a model by its provider and its name.
+        (
+            "opencode-cli",
+            "anthropic/claude-sonnet-5.5",
+            "FAKE_OPENCODE_LOG",
+        ),
+        ("grok-build", "grok-5", "FAKE_GROK_LOG"),
+        ("devin-cli", "claude-opus-4.8", "FAKE_DEVIN_LOG"),
     ] {
         let log = log_file();
         let reference = format!("{provider}/{model}");
@@ -795,7 +861,8 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                 assert_eq!(sent("session/start")[0]["modelId"], model, "{lines:?}");
                 assert_eq!(sent("turn/start")[0]["reasoningEffort"], "high");
             }
-            "antigravity" | "copilot-cli" | "kiro-cli" => {
+            "antigravity" | "copilot-cli" | "kiro-cli" | "kimi-cli" | "mistral-vibe"
+            | "opencode-cli" | "grok-build" | "devin-cli" => {
                 let set = sent("session/set_config_option");
                 let value_of = |id: &str| {
                     set.iter()
@@ -803,11 +870,13 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                         .map(|option| option["value"].clone())
                 };
                 assert_eq!(value_of("model"), Some(model.into()), "{lines:?}");
-                // Kiro has its own id for the option.
-                let effort = if provider == "kiro-cli" {
-                    "effortLevel"
-                } else {
-                    "thought_level"
+                // Each has its own id for the option.
+                let effort = match provider {
+                    "kiro-cli" => "effortLevel",
+                    "kimi-cli" | "mistral-vibe" => "thinking",
+                    "opencode-cli" | "devin-cli" => "effort",
+                    "grok-build" => "reasoning_effort",
+                    _ => "thought_level",
                 };
                 assert_eq!(value_of(effort), Some("high".into()), "{lines:?}");
             }
@@ -866,8 +935,11 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
             "{provider}: {}",
             run.output
         );
-        assert!(
-            !run.output.contains("takes no pictures"),
+        // Grok Build says its prompts take no pictures: it is sent none,
+        // and both it and the user are told one was left out.
+        assert_eq!(
+            run.output.contains("takes no pictures"),
+            provider == "grok-build",
             "{provider}: {}",
             run.output
         );
@@ -890,7 +962,8 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
                 ]),
                 "{lines:?}"
             ),
-            "antigravity" | "copilot-cli" | "kiro-cli" => assert_eq!(
+            "antigravity" | "copilot-cli" | "kiro-cli" | "kimi-cli" | "mistral-vibe"
+            | "opencode-cli" | "devin-cli" => assert_eq!(
                 sent("session/prompt")[0]["prompt"],
                 serde_json::json!([
                     {"type": "text", "text": words},
@@ -898,6 +971,11 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
                 ]),
                 "{lines:?}"
             ),
+            "grok-build" => {
+                let prompt = sent("session/prompt")[0]["prompt"].clone();
+                let parts = prompt.as_array().expect("its parts");
+                assert!(parts.iter().all(|part| part["type"] == "text"), "{prompt}");
+            }
             "codex-cli" => assert_eq!(
                 sent("turn/start")[0]["input"],
                 serde_json::json!([
@@ -942,6 +1020,88 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
     );
 }
 
+/// An agent whose full permissions are a mode of its own is not given the
+/// work when the session does not offer that mode (an administrator can
+/// turn Mistral Vibe's off): the turn fails saying so, and nothing lesser is
+/// put in its place.
+#[test]
+fn a_mode_for_full_permissions_the_agent_does_not_offer_fails_the_turn() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let log = log_file();
+    let run = goshcoder(
+        &[
+            "-m",
+            "mistral-vibe/default",
+            "-yolo",
+            "please approve: make a hello file",
+        ],
+        &[
+            ("FAKE_VIBE_LOG", log.to_str().expect("a path")),
+            ("FAKE_VIBE_NO_AUTO", "1"),
+        ],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    assert!(
+        run.output
+            .contains("did not offer its mode for allowing everything (auto-approve)"),
+        "{}",
+        run.output
+    );
+    // It was sent no message to work on.
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line["dir"] == "in" && line["msg"]["method"] == "session/prompt"),
+        "{lines:?}"
+    );
+}
+
+/// Mistral Vibe has no mode that cannot change anything; it has one that
+/// asks before every tool. A consultation is held in that mode, with what
+/// reads allowed this once and nothing allowed from then on.
+#[test]
+fn an_agent_that_asks_before_every_tool_reads_and_does_nothing_else() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "mistral-vibe/default", "is this approach sound?"],
+        &[("FAKE_VIBE_LOG", log.to_str().expect("a path"))],
+    );
+    assert!(
+        run.output.contains("Recommendation status"),
+        "{}",
+        run.output
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    let mode = lines
+        .iter()
+        .filter(|line| {
+            line["dir"] == "in"
+                && line["msg"]["method"] == "session/set_config_option"
+                && line["msg"]["params"]["configId"] == "mode"
+        })
+        .map(|line| line["msg"]["params"]["value"].clone())
+        .next_back();
+    assert_eq!(mode, Some("ask".into()), "{lines:?}");
+    // It asked to read, and was told yes for this once.
+    let answers = lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && !line["msg"]["result"]["outcome"].is_null())
+        .map(|line| line["msg"]["result"]["outcome"]["optionId"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["once"], "{lines:?}");
+}
+
 /// Pictures are read from what the user typed and from nothing else: the
 /// text a prompt template expands into names a picture too, and that one
 /// stays where it is.
@@ -982,7 +1142,12 @@ fn only_what_the_user_typed_attaches_a_picture() {
         // The template's text went, with the picture the user named and
         // without the one the template named.
         assert!(sent.contains("@planted.gif"), "{provider}: {sent}");
-        assert!(sent.contains(MINE_BASE64), "{provider}: {sent}");
+        // (An agent that takes no pictures is sent neither.)
+        assert_eq!(
+            sent.contains(MINE_BASE64),
+            provider != "grok-build",
+            "{provider}: {sent}"
+        );
         assert!(!sent.contains(PLANTED_BASE64), "{provider}: {sent}");
     }
 }

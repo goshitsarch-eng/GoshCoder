@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""A stand-in for `grok agent stdio`: see acp_standin.py beside this file."""
+import os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import acp_standin
+
+sys.exit(acp_standin.main("grok"))

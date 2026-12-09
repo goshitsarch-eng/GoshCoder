@@ -2559,9 +2559,14 @@ mod tests {
                 "cloudflare-workers-ai",
                 "codex-cli",
                 "copilot-cli",
+                "devin-cli",
+                "grok-build",
+                "kimi-cli",
                 "kiro-cli",
+                "mistral-vibe",
                 "muse-code",
-                "openai-codex"
+                "openai-codex",
+                "opencode-cli"
             ]
         );
     }

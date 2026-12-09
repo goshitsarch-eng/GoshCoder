@@ -196,9 +196,10 @@ Usage:
 `bedrock-converse-stream`, and the OmniRoute prompt-tools adapter. Gateways:
 `omni setup` or OMNIROUTE_URL for OmniRoute, `aperture onboarding` for
 Tailscale Aperture. They also run a coding agent you have installed and
-signed in to (Claude Code, Codex, GitHub Copilot CLI, Antigravity, Kiro, Muse
-Code): `goshcoder providers` shows which, and `-m claude-code/default` uses
-one. Type /help inside chat for the slash commands.
+signed in to (Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
+CLI, Mistral Vibe, OpenCode, Devin, Antigravity, Kiro, Muse Code):
+`goshcoder providers` shows which, and `-m claude-code/default` uses one.
+Type /help inside chat for the slash commands.
 "#;
 
 /// Set by [`run_self_subprocess`]: where a child reports why it failed, since
@@ -3895,6 +3896,22 @@ fn agent_row(provider: &catalog::Provider) -> String {
         crate::agents_acp::KIRO_PROVIDER_ID => {
             "your Kiro plan, through the Kiro CLI on this computer".to_owned()
         }
+        crate::agents_acp::KIMI_PROVIDER_ID => {
+            "your Kimi Code plan, through Kimi Code CLI on this computer".to_owned()
+        }
+        crate::agents_acp::VIBE_PROVIDER_ID => {
+            "your Mistral plan, through Mistral Vibe on this computer".to_owned()
+        }
+        // OpenCode is signed in to whichever provider the user chose in it.
+        crate::agents_acp::OPENCODE_PROVIDER_ID => {
+            "whatever OpenCode is connected to, through OpenCode on this computer".to_owned()
+        }
+        crate::agents_acp::GROK_PROVIDER_ID => {
+            "your SuperGrok or X Premium+ plan, through Grok Build on this computer".to_owned()
+        }
+        crate::agents_acp::DEVIN_PROVIDER_ID => {
+            "your Devin plan, through the Devin CLI on this computer".to_owned()
+        }
         _ => format!(
             "your {} plan, through the {} app on this computer",
             provider.name, provider.name
@@ -6812,7 +6829,7 @@ fn agent_permissions_message(
         _ => "",
     };
     let applies = if !agent_selected {
-        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, codex-cli, copilot-cli, antigravity, kiro-cli, muse-code). The model selected now is not one of them."
+        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, codex-cli, copilot-cli, grok-build, kimi-cli, mistral-vibe, opencode-cli, devin-cli, antigravity, kiro-cli, muse-code). The model selected now is not one of them."
     } else if !tools {
         "\nTools are off in this session (-tools=false), so an agent here is only consulted, read-only, and this changes nothing. Start without -tools=false to let it act."
     } else {

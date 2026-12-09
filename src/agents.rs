@@ -2181,30 +2181,23 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
         return bridge;
     }
     let notes = model_notes(crate::config::agent_models_path());
-    let bridge = Bridge::new(vec![
+    let mut drivers: Vec<Arc<dyn Driver>> = vec![Arc::new(
+        crate::agents_muse::MuseDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+    )];
+    // Every agent that speaks the Agent Client Protocol.
+    drivers.extend(crate::agents_acp::PROFILES.into_iter().map(|profile| {
         Arc::new(
-            crate::agents_muse::MuseDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::antigravity(Arc::clone(&lookup))
+            crate::agents_acp::AcpDriver::installed(profile, Arc::clone(&lookup))
                 .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::installed(
-                crate::agents_acp::COPILOT,
-                Arc::clone(&lookup),
-            )
-            .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_acp::AcpDriver::installed(crate::agents_acp::KIRO, Arc::clone(&lookup))
-                .noting(Arc::clone(&notes)),
-        ),
-        Arc::new(
-            crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
-        ),
-        Arc::new(crate::agents_claude::ClaudeDriver::new(Arc::clone(&lookup))),
-    ]);
+        ) as Arc<dyn Driver>
+    }));
+    drivers.push(Arc::new(
+        crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+    ));
+    drivers.push(Arc::new(crate::agents_claude::ClaudeDriver::new(
+        Arc::clone(&lookup),
+    )));
+    let bridge = Bridge::new(drivers);
     bridge.set_memory(Some(crate::config::agent_sessions_path()));
     install(bridge)
 }
@@ -2305,12 +2298,17 @@ pub fn noted_models(path: &Path) -> BTreeMap<String, Vec<(String, String)>> {
 
 /// Prefixes mirrored tool calls are recorded under, for reading a log
 /// without a bridge.
-pub const PREFIXES: [&str; 6] = [
+pub const PREFIXES: [&str; 11] = [
     crate::agents_muse::PREFIX,
     crate::agents_claude::PREFIX,
     crate::agents_acp::PREFIX,
     crate::agents_acp::COPILOT_PREFIX,
     crate::agents_acp::KIRO_PREFIX,
+    crate::agents_acp::KIMI_PREFIX,
+    crate::agents_acp::VIBE_PREFIX,
+    crate::agents_acp::OPENCODE_PREFIX,
+    crate::agents_acp::GROK_PREFIX,
+    crate::agents_acp::DEVIN_PREFIX,
     crate::agents_codex::PREFIX,
 ];
 
@@ -2448,6 +2446,11 @@ pub fn sign_in_command(provider: &str) -> String {
     match provider {
         crate::agents_acp::COPILOT_PROVIDER_ID => "copilot login".to_owned(),
         crate::agents_acp::KIRO_PROVIDER_ID => "kiro-cli login".to_owned(),
+        crate::agents_acp::KIMI_PROVIDER_ID => "kimi login".to_owned(),
+        crate::agents_acp::VIBE_PROVIDER_ID => "vibe --setup".to_owned(),
+        crate::agents_acp::OPENCODE_PROVIDER_ID => "opencode auth login".to_owned(),
+        crate::agents_acp::GROK_PROVIDER_ID => "grok login".to_owned(),
+        crate::agents_acp::DEVIN_PROVIDER_ID => "devin auth login".to_owned(),
         other => program(other).to_owned(),
     }
 }

@@ -1125,6 +1125,29 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
                         "a model provider of your own, because {name} is set (billed by that provider)"
                     ),
                 }
+            } else if name == "WINDSURF_API_KEY" {
+                // A key for an account, which Devin uses in place of the
+                // one it is signed in to.
+                Billing {
+                    kind: BillingKind::Subscription,
+                    label: format!(
+                        "the account whose key is in {name}, not the one Devin is signed in to"
+                    ),
+                }
+            } else if name == "KIMI_MODEL_API_KEY" {
+                Billing {
+                    kind: BillingKind::ApiUsage,
+                    label: format!(
+                        "a model of your own naming, because {name} is set (billed by its provider)"
+                    ),
+                }
+            } else if name == "KIMI_CODE_BASE_URL" {
+                Billing {
+                    kind: BillingKind::ApiUsage,
+                    label: format!(
+                        "whatever serves the address in {name}, not Kimi Code's own service"
+                    ),
+                }
             } else if name.starts_with("CLAUDE_CODE_USE_") {
                 // Not a key: a switch that sends the agent to a cloud
                 // provider's account.

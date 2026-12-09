@@ -705,6 +705,11 @@ mod tests {
             ("claude-code", "`claude`"),
             ("copilot-cli", "`copilot login`"),
             ("kiro-cli", "`kiro-cli login`"),
+            ("kimi-cli", "`kimi login`"),
+            ("mistral-vibe", "`vibe --setup`"),
+            ("opencode-cli", "`opencode auth login`"),
+            ("grok-build", "`grok login`"),
+            ("devin-cli", "`devin auth login`"),
         ] {
             let listed = catalog.provider(provider).expect("an agent");
             let hint = provider_setup_hint(&listed);

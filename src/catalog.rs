@@ -655,6 +655,62 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         auth_kind: AuthKind::Agent,
         supports_oauth: false,
     },
+    // Kimi Code CLI uses a model the environment names, with its key, in
+    // place of the account it is signed in to.
+    ProviderDefinition {
+        id: crate::agents_acp::KIMI_PROVIDER_ID,
+        name: "Kimi Code CLI",
+        base_url: "agent:kimi",
+        key_name: "",
+        env_keys: &crate::agents_acp::KIMI_BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // Mistral Vibe uses a key in the environment before the one it was set
+    // up with.
+    ProviderDefinition {
+        id: crate::agents_acp::VIBE_PROVIDER_ID,
+        name: "Mistral Vibe",
+        base_url: "agent:vibe",
+        key_name: "",
+        env_keys: &crate::agents_acp::VIBE_BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // OpenCode pays through whichever provider the user connected in it,
+    // and "a saved account takes precedence over an environment
+    // connection": there is no one variable to show.
+    ProviderDefinition {
+        id: crate::agents_acp::OPENCODE_PROVIDER_ID,
+        name: "OpenCode",
+        base_url: "agent:opencode",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // Grok Build uses `XAI_API_KEY` only when it is not signed in, so the
+    // variable being set does not say who pays.
+    ProviderDefinition {
+        id: crate::agents_acp::GROK_PROVIDER_ID,
+        name: "Grok Build",
+        base_url: "agent:grok",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // Devin's protocol server uses this key's account before the one it is
+    // signed in to.
+    ProviderDefinition {
+        id: crate::agents_acp::DEVIN_PROVIDER_ID,
+        name: "Devin",
+        base_url: "agent:devin",
+        key_name: "",
+        env_keys: &crate::agents_acp::DEVIN_BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
     // GoshCoder runs the user's own Claude Code. In a non-interactive run
     // these variables make it bill something other than the account it is
     // signed in to, and GoshCoder passes the environment on as it is.
@@ -4206,6 +4262,10 @@ fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
         crate::agents_claude::PROVIDER_ID => Some("anthropic"),
         crate::agents_acp::COPILOT_PROVIDER_ID => Some("github-copilot"),
         crate::agents_acp::PROVIDER_ID => Some("google"),
+        crate::agents_acp::KIMI_PROVIDER_ID => Some("kimi-coding"),
+        crate::agents_acp::VIBE_PROVIDER_ID => Some("mistral"),
+        crate::agents_acp::OPENCODE_PROVIDER_ID => Some("opencode"),
+        crate::agents_acp::GROK_PROVIDER_ID => Some("xai"),
         _ => None,
     }
 }
