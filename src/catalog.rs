@@ -35,7 +35,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeErr
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{aperture, bedrock, config, copilot, grok_cli, llm, meta_muse, oauth, omniroute};
+use crate::{aperture, bedrock, config, copilot, grok_cli, llm, oauth, omniroute};
 
 const CATALOG_JSON: &str = include_str!("../data/catalog.json");
 const CATALOG_EXTRA_JSON: &str = include_str!("../data/catalog_extra.json");
@@ -588,17 +588,6 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         key_name: "Meta Model API key",
         env_keys: &["META_API_KEY"],
         auth_kind: AuthKind::MetaBearer,
-        supports_oauth: true,
-    },
-    // pi-meta-muse-auth: a Muse Code subscription login, never an API key,
-    // so a pay-as-you-go key cannot be configured here by accident.
-    ProviderDefinition {
-        id: "meta-muse",
-        name: "Meta Muse Code",
-        base_url: meta_muse::DEFAULT_API_BASE_URL,
-        key_name: "",
-        env_keys: &[],
-        auth_kind: AuthKind::OAuthOnly,
         supports_oauth: true,
     },
     // A coding agent on this computer, driven over the interface its vendor
@@ -3875,9 +3864,6 @@ pub struct DynamicPaths {
     pub omniroute_filters: omniroute::FilterOverrides,
     pub aperture: Option<PathBuf>,
     pub aperture_cache: Option<PathBuf>,
-    /// Meta Muse Code's last fetched model list, which replaces the bundled
-    /// `meta-muse` models while it parses.
-    pub meta_muse_models: Option<PathBuf>,
     /// The models each driven coding agent last said it offers
     /// ([`crate::agents::note_models`]).
     pub agent_models: Option<PathBuf>,
@@ -3898,7 +3884,6 @@ impl DynamicPaths {
             omniroute_filters: omniroute::FilterOverrides::default(),
             aperture: Some(config::aperture_path_in(agent_dir)),
             aperture_cache: Some(config::aperture_cache_path_in(agent_dir)),
-            meta_muse_models: Some(config::meta_muse_models_path_in(agent_dir)),
             agent_models: Some(config::agent_models_path_in(agent_dir)),
         }
     }
@@ -3937,7 +3922,6 @@ impl DynamicPaths {
                 &self.omniroute,
                 &self.aperture,
                 &self.aperture_cache,
-                &self.meta_muse_models,
                 &self.agent_models,
             ]
             .into_iter()
@@ -3972,7 +3956,6 @@ struct DynamicLayer {
     omni: Option<GatewayModels>,
     dedicated: Option<GatewayModels>,
     aperture: aperture::ApertureState,
-    meta_muse: Option<Vec<llm::Model>>,
     /// Driven coding agents' models, for the providers whose agent has
     /// listed some.
     agents: BTreeMap<String, Vec<llm::Model>>,
@@ -3982,9 +3965,6 @@ impl DynamicLayer {
     /// The live model list for a provider whose catalog is fetched rather
     /// than bundled, when one has been fetched.
     fn live_models(&self, provider_id: &str) -> Option<&Vec<llm::Model>> {
-        if provider_id == meta_muse::PROVIDER_ID {
-            return self.meta_muse.as_ref();
-        }
         self.agents.get(provider_id)
     }
 }
@@ -3992,7 +3972,7 @@ impl DynamicLayer {
 /// The provider that serves, over its API, the models a driven agent runs.
 fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
-        crate::agents_muse::PROVIDER_ID => Some(meta_muse::PROVIDER_ID),
+        crate::agents_muse::PROVIDER_ID => Some("meta"),
         crate::agents_codex::PROVIDER_ID => Some("openai-codex"),
         crate::agents_claude::PROVIDER_ID => Some("anthropic"),
         crate::agents_acp::PROVIDER_ID => Some("google"),
@@ -4097,19 +4077,12 @@ fn build_dynamic_layer(
             base_url: aperture::provider_base_url(&aperture.resolved.base_url),
             models: aperture.dedicated_models.clone(),
         });
-    // A missing or unusable cache keeps the bundled models, as the
-    // extension falls back to its own list.
-    let meta_muse = paths
-        .meta_muse_models
-        .as_deref()
-        .and_then(meta_muse::load_cache);
     let agents = agent_models(data, paths);
     DynamicLayer {
         fingerprint,
         omni,
         dedicated,
         aperture,
-        meta_muse,
         agents,
     }
 }
@@ -5698,17 +5671,6 @@ mod tests {
         fs::remove_dir_all(directory).expect("remove temp directory");
     }
 
-    fn muse_credential(base_url: &str) -> Credential {
-        let mut credential = Credential::oauth("muse-model-key", "identity", i64::MAX);
-        credential
-            .set_extra("baseUrl", json!(base_url))
-            .expect("extra");
-        credential
-            .set_extra("subscriptionActive", json!(true))
-            .expect("extra");
-        credential
-    }
-
     fn muse_catalog(store: Arc<CredentialStore>, agent_dir: &Path) -> Catalog {
         Catalog::with_environment_and_file_exists(
             Some(store),
@@ -5717,16 +5679,6 @@ mod tests {
         )
         .expect("catalog")
         .with_dynamic_paths(DynamicPaths::for_agent_dir(agent_dir))
-    }
-
-    fn muse_model_ids(catalog: &Catalog) -> Vec<String> {
-        catalog
-            .provider(meta_muse::PROVIDER_ID)
-            .expect("meta-muse provider")
-            .models()
-            .into_iter()
-            .map(|model| model.id)
-            .collect()
     }
 
     #[test]
@@ -5818,126 +5770,38 @@ mod tests {
         let _ = fs::remove_dir_all(agent_dir);
     }
 
+    /// Muse Ember 1.1 (2026-12-08) on the Meta Model API, before pi's catalog
+    /// carries it, at Meta's flat rate.
     #[test]
-    fn meta_muse_requests_use_the_credentials_base_url_and_the_cached_live_models() {
-        let agent_dir = test_directory("meta-muse");
-        let store = Arc::new(CredentialStore::in_memory());
-        store
-            .put("meta-muse", muse_credential("https://api.meta.ai/v2/"))
-            .expect("store");
-        let catalog = muse_catalog(store, &agent_dir);
-
-        // Nothing fetched yet: the bundled list.
-        assert_eq!(
-            muse_model_ids(&catalog),
-            [
-                "muse-ember-1.0",
-                "muse-ember-1.1",
-                "muse-spark-1.1",
-                "muse-spark-1.2",
-                "muse-spark-1.2-contributor",
-                "muse-spark-1.3",
-                "muse-spark-1.3-contributor",
-                "muse-wonder-1.0"
-            ]
-        );
-        let resolved = catalog
-            .resolve_model("meta-muse/muse-spark-1.3")
-            .expect("resolves");
-        // The stored URL wins over the provider default, sanitised again.
-        assert_eq!(resolved.model.base_url, "https://api.meta.ai/v2");
-        assert_eq!(resolved.auth().api_key(), Some("muse-model-key"));
-        assert_eq!(resolved.auth().base_url(), Some("https://api.meta.ai/v2"));
-        assert_eq!(
-            resolved.effective_headers().get("User-Agent"),
-            Some(&Some(meta_muse::MUSE_USER_AGENT.to_owned()))
-        );
-
-        // A fetched catalog replaces the bundled models.
-        let cache = config::meta_muse_models_path_in(&agent_dir);
-        fs::create_dir_all(cache.parent().expect("extensions dir")).expect("create dir");
-        fs::write(
-            &cache,
-            r#"{"data":[{"id":"muse-spark-2.0"},{"id":"muse-voice-1"},{"id":"muse-ember-1.1"}]}"#,
-        )
-        .expect("write cache");
-        catalog.refresh_dynamic();
-        // Chat families only (Spark, Ember and Wonder, never voice), in
-        // Meta's order.
-        assert_eq!(
-            muse_model_ids(&catalog),
-            ["muse-spark-2.0", "muse-ember-1.1"]
-        );
-        assert!(catalog.model("meta-muse", "muse-spark-1.3").is_none());
-        let live = catalog
-            .resolve_model("meta-muse/muse-spark-2.0")
-            .expect("live model resolves");
-        assert_eq!(live.model.base_url, "https://api.meta.ai/v2");
-        // Other providers keep their own data.
-        assert!(catalog.model("meta", "muse-spark-1.2").is_some());
-
-        // An unusable cache falls back to the bundled list.
-        fs::write(&cache, r#"{"data":[]}"#).expect("rewrite cache");
-        catalog.refresh_dynamic();
-        assert_eq!(
-            muse_model_ids(&catalog).len(),
-            meta_muse::FALLBACK_MODEL_IDS.len()
-        );
-        let _ = fs::remove_dir_all(agent_dir);
-    }
-
-    /// Muse Ember 1.1 (2026-12-08) on both Meta providers, before pi's
-    /// catalog carries it: the API-key route with Meta's flat rate, the
-    /// subscription route with none.
-    #[test]
-    fn muse_ember_1_1_is_offered_by_both_meta_providers() {
+    fn muse_ember_1_1_is_offered_on_the_meta_api() {
         let catalog = test_catalog(&[("META_API_KEY", "test-meta-key")]);
-        for provider in ["meta", meta_muse::PROVIDER_ID] {
-            let newer = catalog
-                .model(provider, "muse-ember-1.1")
-                .unwrap_or_else(|| panic!("{provider}/muse-ember-1.1 is not in the catalog"));
-            let older = catalog
-                .model(provider, "muse-ember-1.0")
-                .unwrap_or_else(|| panic!("{provider}/muse-ember-1.0 is not in the catalog"));
-            // Meta documents one set of limits and efforts for every version.
-            assert_eq!(newer.name, "Muse Ember 1.1", "{provider}");
-            assert_eq!(newer.api, older.api, "{provider}");
-            assert_eq!(newer.base_url, older.base_url, "{provider}");
-            assert_eq!(newer.context_window, 1_048_576, "{provider}");
-            assert_eq!(newer.max_tokens, 524_288, "{provider}");
-            assert_eq!(newer.input, older.input, "{provider}");
-            assert_eq!(
-                newer.thinking_level_map, older.thinking_level_map,
-                "{provider}"
-            );
-            assert_eq!(
-                newer.thinking_level_map.get(llm::THINKING_MAX),
-                Some(&Some(llm::THINKING_MAX.to_owned())),
-                "{provider}"
-            );
-            assert_eq!(newer.compat, older.compat, "{provider}");
-            assert_eq!(newer.headers, older.headers, "{provider}");
-        }
+        let newer = catalog
+            .model("meta", "muse-ember-1.1")
+            .expect("meta/muse-ember-1.1 is in the catalog");
+        let older = catalog
+            .model("meta", "muse-ember-1.0")
+            .expect("meta/muse-ember-1.0 is in the catalog");
+        // Meta documents one set of limits and efforts for every version.
+        assert_eq!(newer.name, "Muse Ember 1.1");
+        assert_eq!(newer.api, older.api);
+        assert_eq!(newer.base_url, older.base_url);
+        assert_eq!(newer.context_window, 1_048_576);
+        assert_eq!(newer.max_tokens, 524_288);
+        assert_eq!(newer.input, older.input);
+        assert_eq!(newer.thinking_level_map, older.thinking_level_map);
+        assert_eq!(
+            newer.thinking_level_map.get(llm::THINKING_MAX),
+            Some(&Some(llm::THINKING_MAX.to_owned()))
+        );
+        assert_eq!(newer.compat, older.compat);
+        assert_eq!(newer.headers, older.headers);
 
         // Pay-as-you-go: cheaper than 1.0, and the same rate at any length.
-        let metered = catalog.model("meta", "muse-ember-1.1").expect("meta model");
-        assert_eq!(metered.cost.rates.input, 0.07);
-        assert_eq!(metered.cost.rates.output, 0.35);
-        assert_eq!(metered.cost.rates.cache_read, 0.002);
-        assert!(metered.cost.tiers.is_empty(), "no long-context tier");
-        assert!(
-            !catalog
-                .model("meta", "muse-ember-1.0")
-                .expect("meta model")
-                .cost
-                .tiers
-                .is_empty()
-        );
-        // The subscription is not billed per token.
-        let subscription = catalog
-            .model(meta_muse::PROVIDER_ID, "muse-ember-1.1")
-            .expect("meta-muse model");
-        assert_eq!(subscription.cost, llm::ModelCost::default());
+        assert_eq!(newer.cost.rates.input, 0.07);
+        assert_eq!(newer.cost.rates.output, 0.35);
+        assert_eq!(newer.cost.rates.cache_read, 0.002);
+        assert!(newer.cost.tiers.is_empty(), "no long-context tier");
+        assert!(!older.cost.tiers.is_empty());
 
         let resolved = catalog
             .resolve_model("meta/muse-ember-1.1")
@@ -5948,52 +5812,38 @@ mod tests {
         );
     }
 
+    /// GoshCoder no longer signs in as Muse Code (`meta-muse`): a Muse Code
+    /// subscription is used by running Muse Code itself (`muse-code`). A
+    /// login an earlier version, or pi, left in `auth.json` is not read,
+    /// not used for anything, and not removed.
     #[test]
-    fn meta_muse_is_configured_only_by_a_complete_subscription_login() {
-        let agent_dir = test_directory("meta-muse-auth");
+    fn a_muse_code_login_left_in_the_credential_file_is_not_used() {
+        let agent_dir = test_directory("meta-muse-left");
         let store = Arc::new(CredentialStore::in_memory());
+        let mut left = Credential::oauth("muse-model-key", "identity", i64::MAX);
+        left.set_extra("baseUrl", json!("https://api.meta.ai/v1"))
+            .expect("extra");
+        left.set_extra("subscriptionActive", json!(true))
+            .expect("extra");
+        store.put("meta-muse", left).expect("store");
         let catalog = muse_catalog(store.clone(), &agent_dir);
-        assert!(!catalog.is_configured("meta-muse").expect("status"));
 
-        // An API key never configures the subscription provider.
-        store
-            .put("meta-muse", Credential::api_key("paygo-key"))
-            .expect("store");
-        assert!(
-            catalog
-                .resolve_auth("meta-muse")
-                .expect("resolve")
-                .is_none()
-        );
-
-        // An entry without the subscription fields needs a new login.
-        store
-            .put(
-                "meta-muse",
-                Credential::oauth("muse-model-key", "identity", i64::MAX),
-            )
-            .expect("store");
+        assert!(catalog.provider("meta-muse").is_none());
         assert!(matches!(
-            catalog.resolve_auth("meta-muse"),
-            Err(CatalogError::OAuthRefreshFailed {
-                unauthorized: true,
-                ..
-            })
+            catalog.resolve_model("meta-muse/muse-spark-1.3"),
+            Err(CatalogError::UnknownModel { .. })
         ));
-        assert!(!catalog.is_configured("meta-muse").expect("status"));
-
-        // A stored URL off api.meta.ai is never used.
-        store
-            .put("meta-muse", muse_credential("https://example.com/v1"))
-            .expect("store");
-        assert!(catalog.resolve_auth("meta-muse").is_err());
-
-        store
-            .put("meta-muse", muse_credential("https://api.meta.ai/v1"))
-            .expect("store");
-        assert!(catalog.is_configured("meta-muse").expect("status"));
-        // The `meta` provider is unaffected by a `meta-muse` login.
+        // It does not sign anything else in, the Meta API least of all.
         assert!(!catalog.is_configured("meta").expect("status"));
+        assert!(
+            !catalog
+                .configured_provider_ids()
+                .expect("configured")
+                .iter()
+                .any(|provider| provider.contains("meta"))
+        );
+        // And it is still where it was, for whatever put it there.
+        assert!(store.read_raw("meta-muse").expect("read").is_some());
         let _ = fs::remove_dir_all(agent_dir);
     }
 

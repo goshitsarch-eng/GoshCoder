@@ -18,8 +18,8 @@ use crate::{
     advisor_runtime::{self, AdvisorRuntime, AdvisorUse},
     agent, aperture, aperture_cli, aperture_mcp, aperture_tools, btw_runtime,
     catalog::Catalog,
-    computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, meta_muse, oauth, omni_cli,
-    omniroute, planner_runtime, plannotator, ralph, ralph_runtime,
+    computeruse, config, grok_accounts, grok_cli, grok_imagine, llm, omni_cli, omniroute,
+    planner_runtime, plannotator, ralph, ralph_runtime,
     resources::{self, ResourcePaths, ResourceSet},
     session::{SessionNoticeSender, SessionOptions, SessionRuntime, SessionSelection},
     stream,
@@ -674,8 +674,8 @@ pub fn optional_default_chat_model_reference(
 /// catalog so a regeneration cannot leave a stale id behind.
 pub const CURATED_MODELS: &[(&str, &str)] = &[
     // pi's `defaultModelPerProvider` (coding-agent/src/core/model-resolver.ts)
-    // as of pi 1.8.0, for every provider both carry; grok-cli and meta-muse are
-    // GoshCoder's own. Where the provider has since deprecated or scheduled
+    // as of pi 1.8.0, for every provider both carry; grok-cli is GoshCoder's
+    // own. Where the provider has since deprecated or scheduled
     // the shutdown of pi's pick, the 2026-12-08 catalog check replaced it
     // (google, zai, moonshotai, minimax, mistral; sources in
     // data/catalog_sources.md). A provider may have several rows: the first
@@ -690,7 +690,6 @@ pub const CURATED_MODELS: &[(&str, &str)] = &[
     ("grok-cli", "grok-composer-2.5-fast"),
     ("xai", "grok-4.7"),
     ("meta", "muse-spark-1.3"),
-    ("meta-muse", "muse-spark-1.3"),
     ("google", "gemini-4-carbon"),
     ("google-vertex", "gemini-4-argon"),
     ("zai", "glm-5.4"),
@@ -1184,7 +1183,6 @@ pub fn prepare_session_with_advisor(
     };
     prepared.aperture_session_start();
     prepared.omni_session_start();
-    prepared.refresh_meta_muse_models();
     prepared.sync_image_tool();
     prepared.sync_advisor();
     Ok(prepared)
@@ -1313,36 +1311,6 @@ impl PreparedSession {
                     ),
                 };
                 notices.push("omni", notice);
-            })
-            .ok();
-    }
-
-    /// Revalidates the Meta Muse Code model list in the background, as the
-    /// extension's `fetchModels` does whenever pi refreshes its catalog. The
-    /// cached or bundled list serves the picker meanwhile, and a failure
-    /// (offline, an expired subscription) leaves it in place silently: the
-    /// request path reports a credential problem when it matters.
-    /// Revalidates Meta's live Muse Spark model list in the background when a
-    /// `meta-muse` login is stored. Runs at session start and again after an
-    /// in-chat `/login meta-muse`, so the new list is in `/model` at once
-    /// instead of at the next start.
-    pub fn refresh_meta_muse_models(&self) {
-        let catalog = self.catalog.clone();
-        let stored_login = catalog
-            .credentials()
-            .and_then(|store| store.read_raw(meta_muse::PROVIDER_ID).ok().flatten())
-            .is_some();
-        if !stored_login || catalog.dynamic_paths().meta_muse_models.is_none() {
-            return;
-        }
-        thread::Builder::new()
-            .name("meta-muse-models".to_owned())
-            .spawn(move || {
-                let cancellation =
-                    oauth::CancellationToken::with_timeout(meta_muse::REQUEST_TIMEOUT);
-                if let Ok(transport) = meta_muse::models_transport() {
-                    let _ = meta_muse::refresh_model_cache(&catalog, &transport, &cancellation);
-                }
             })
             .ok();
     }
@@ -2202,10 +2170,9 @@ mod tests {
             }
         }
         // Cloudflare needs an account (and gateway) id, which `auth set`
-        // prompts for; Aperture is configured by its gateway; Codex, Grok CLI
-        // and Meta Muse Code are subscription logins only; Antigravity,
-        // Claude Code, Codex (`codex-cli`) and Muse Code are agents that
-        // have to be installed.
+        // prompts for; Aperture is configured by its gateway; Codex and Grok
+        // CLI are subscription logins only; Antigravity, Claude Code, Codex
+        // (`codex-cli`) and Muse Code are agents that have to be installed.
         assert_eq!(
             unconfigured,
             [
@@ -2216,7 +2183,6 @@ mod tests {
                 "cloudflare-workers-ai",
                 "codex-cli",
                 "grok-cli",
-                "meta-muse",
                 "muse-code",
                 "openai-codex"
             ]

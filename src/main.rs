@@ -30,7 +30,6 @@ pub mod grok_imagine;
 mod line_editor;
 pub mod llm;
 pub mod markdown;
-pub mod meta_muse;
 pub mod mistral;
 pub mod oauth;
 pub mod omni_cli;
@@ -2498,11 +2497,10 @@ fn finish_login(
         Ok(()) => {
             catalog.clear_oauth_refresh_failure(provider);
             // What the line-mode login path already does: a Grok CLI login
-            // makes `image_gen` available, and a Muse login has a live model
-            // list to fetch. Both check for the credential themselves.
+            // makes `image_gen` available. It checks for the credential
+            // itself.
             prepared.sync_image_tool();
             prepared.sync_advisor();
-            prepared.refresh_meta_muse_models();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
                 format!("Logged in to {provider}. Credentials saved to {saved} (mode 0600).")
@@ -3860,8 +3858,7 @@ fn after_login_message(
 }
 
 /// Whether a provider with a login flow also takes an API key. Subscription
-/// providers (a ChatGPT plan, Grok CLI, Meta Muse Code, which refuses any key
-/// Meta does not confirm as subscription-backed) have none.
+/// providers (a ChatGPT plan, Grok CLI) have none.
 fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> bool {
     catalog
         .provider(provider_id)
@@ -3872,7 +3869,6 @@ fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> boo
 /// subscription-only one, and what that key is called.
 fn api_key_alternative(provider_id: &str) -> (&'static str, &'static str) {
     match provider_id {
-        "meta-muse" => ("meta", "Meta Model API"),
         "grok-cli" => ("xai", "xAI API"),
         _ => ("openai", "OpenAI API"),
     }
@@ -5723,7 +5719,6 @@ const FEATURED_PROVIDERS: &[&str] = &[
     "grok-cli",
     "xai",
     "meta",
-    "meta-muse",
     "github-copilot",
     "kimi-coding",
     "openai",
@@ -5849,7 +5844,6 @@ fn oauth_login_description(id: &str, name: &str) -> String {
         "grok-cli" => "X Premium / SuperGrok subscription · OAuth".to_owned(),
         "xai" => "xAI account · device code or browser".to_owned(),
         "meta" => "Meta account · mints a Model API key".to_owned(),
-        "meta-muse" => "Muse Code subscription · OAuth".to_owned(),
         "openrouter" => "OpenRouter account · OAuth".to_owned(),
         "kimi-coding" => "Kimi Code · OAuth".to_owned(),
         "github-copilot" => "Copilot subscription · device code".to_owned(),
@@ -6862,8 +6856,10 @@ mod tests {
         );
     }
 
+    /// Muse Code is reached by running Muse Code itself (`muse-code`), which
+    /// needs no login of GoshCoder's. There is no sign-in as Muse Code here.
     #[test]
-    fn the_login_picker_offers_muse_code_as_a_subscription_without_a_key_row() {
+    fn the_login_picker_offers_the_meta_api_and_no_sign_in_as_muse_code() {
         let catalog = catalog::Catalog::with_environment(
             Some(std::sync::Arc::new(catalog::CredentialStore::in_memory())),
             std::sync::Arc::new(|_| None),
@@ -6875,22 +6871,23 @@ mod tests {
             .iter()
             .map(|choice| choice.value.as_str())
             .collect::<Vec<_>>();
-        let muse = choices
-            .iter()
-            .find(|choice| choice.value == "/login meta-muse")
-            .expect("Muse Code sign-in row");
-        assert_eq!(muse.description, "Muse Code subscription · OAuth");
-        assert!(!values.contains(&"/login meta-muse key"));
+        assert!(
+            !values.iter().any(|value| value.contains("meta-muse")),
+            "{values:?}"
+        );
+        assert!(catalog.provider("meta-muse").is_none());
         // The Meta Model API keeps both ways in, together: its sign-in row,
-        // then its pasted-key row, then Muse Code.
+        // then its pasted-key row.
         let position = |value: &str| values.iter().position(|candidate| *candidate == value);
         let meta = position("/login meta").expect("Meta sign-in row");
         assert_eq!(values[meta + 1], "/login meta key");
         assert_eq!(choices[meta + 1].description, "API key · META_API_KEY");
-        assert_eq!(values[meta + 2], "/login meta-muse");
-        assert!(!api_key_login_available(&catalog, "meta-muse"));
         assert!(api_key_login_available(&catalog, "meta"));
-        assert_eq!(api_key_alternative("meta-muse"), ("meta", "Meta Model API"));
+        // A subscription-only login has no key row, and names the provider
+        // that takes a key for the same models.
+        assert!(!values.contains(&"/login grok-cli key"));
+        assert!(!api_key_login_available(&catalog, "grok-cli"));
+        assert_eq!(api_key_alternative("grok-cli"), ("xai", "xAI API"));
     }
 
     #[test]

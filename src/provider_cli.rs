@@ -16,7 +16,7 @@ use crate::{
         self, AuthKind, Catalog, CatalogError, Credential, CredentialKind, CredentialStore,
         Provider,
     },
-    config, grok_accounts, grok_cli, meta_muse, oauth,
+    config, grok_accounts, grok_cli, oauth,
 };
 
 /// Executes `goshcoder providers`.
@@ -105,7 +105,7 @@ pub fn models_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 const AUTH_USAGE: &str = "usage: goshcoder auth <subcommand>
 
   login <provider>   Sign in through the browser or a device code
-                     (anthropic, openai-codex, grok-cli, xai, meta, meta-muse, kimi-coding,
+                     (anthropic, openai-codex, grok-cli, xai, meta, kimi-coding,
                      openrouter)
   set <provider>     Store an API key for any provider
   list               Show stored credentials
@@ -261,9 +261,6 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 "Logged in to {provider_id} with OAuth; credentials are stored in {}",
                 config::auth_path().display()
             );
-            if provider == oauth::OAuthProviderId::MetaMuse {
-                refresh_muse_models(&catalog);
-            }
             Ok(())
         }
         "logout" => {
@@ -271,22 +268,27 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 return Err(command_error("usage: goshcoder auth logout <provider>"));
             };
             let catalog = Catalog::with_default_credentials()?;
-            let Some(provider) = catalog.provider(provider_id) else {
+            let provider = catalog.provider(provider_id);
+            let stored = store.read_raw(provider_id)?.is_some();
+            // A credential stored for a provider this version does not have
+            // (an earlier version's, or pi's) can still be removed.
+            if provider.is_none() && !stored {
                 return Err(command_error(format!("unknown provider {provider_id:?}")));
-            };
-            if store.read_raw(provider_id)?.is_none() {
-                println!("No stored credential for {provider_id}.");
-            } else {
+            }
+            if stored {
                 store.delete(provider_id)?;
                 println!("Removed the stored credential for {provider_id}.");
+            } else {
+                println!("No stored credential for {provider_id}.");
             }
             // A key in the environment keeps the provider usable, which would
             // otherwise look like the logout did not work.
-            if let Some(name) = provider
-                .env_keys
-                .iter()
-                .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            {
+            if let Some(name) = provider.as_ref().and_then(|provider| {
+                provider
+                    .env_keys
+                    .iter()
+                    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            }) {
                 println!(
                     "{name} is still set in your environment, so {provider_id} remains configured."
                 );
@@ -420,22 +422,6 @@ impl oauth::OAuthInteraction for TerminalOAuthInteraction {
     }
 }
 
-/// Loads Meta's live Muse Spark list right after login, as pi fetches an
-/// extension's models once it has a credential. A failure only costs the live
-/// list; the bundled models stay selectable.
-fn refresh_muse_models(catalog: &Catalog) {
-    let cancellation = oauth::CancellationToken::with_timeout(meta_muse::REQUEST_TIMEOUT);
-    let refreshed = meta_muse::models_transport()
-        .and_then(|transport| meta_muse::refresh_model_cache(catalog, &transport, &cancellation));
-    match refreshed {
-        Ok(Some(count)) => println!("Meta lists {count} Muse Spark models for this subscription."),
-        Ok(None) => {}
-        Err(error) => eprintln!(
-            "warning: could not load Meta's Muse Spark model list ({error}); the bundled models remain available"
-        ),
-    }
-}
-
 fn select_oauth_option(input: &str, options: &[oauth::OAuthPromptOption]) -> String {
     if let Ok(index) = input.parse::<usize>()
         && let Some(option) = index.checked_sub(1).and_then(|index| options.get(index))
@@ -510,9 +496,8 @@ pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
             _ => environment,
         };
         return match (environment.is_empty(), provider.id.as_str()) {
-            // A ChatGPT subscription has no API key; that is `openai`. Meta
-            // Muse Code refuses keys outright; that is `meta`.
-            (_, "openai-codex" | "meta-muse") => {
+            // A ChatGPT subscription has no API key; that is `openai`.
+            (_, "openai-codex") => {
                 format!("run: goshcoder auth login {}", provider.id)
             }
             // Grok CLI takes a login or a bearer token, never a stored key.
@@ -664,8 +649,8 @@ mod tests {
         );
         // A subscription-only provider must not suggest `auth set`.
         assert_eq!(
-            provider_setup_hint(&catalog.provider("meta-muse").expect("Meta Muse")),
-            "run: goshcoder auth login meta-muse"
+            provider_setup_hint(&catalog.provider("openai-codex").expect("Codex")),
+            "run: goshcoder auth login openai-codex"
         );
         assert!(
             provider_setup_hint(&catalog.provider("meta").expect("Meta"))
