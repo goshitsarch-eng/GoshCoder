@@ -47,7 +47,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::{
-    agent, aperture, bedrock, catalog, copilot, google_auth, grok_cli, llm, mistral, oauth,
+    agent, aperture, bedrock, catalog, copilot, google_auth, llm, mistral, oauth,
     omni_prompt_tools, omniroute, stream,
 };
 
@@ -314,9 +314,6 @@ pub struct ProviderCredentials {
     api_key: Option<String>,
     headers: BTreeMap<String, Option<String>>,
     environment: BTreeMap<String, String>,
-    /// Grok CLI request settings from the catalog's environment; `None`
-    /// falls back to the process environment.
-    grok_cli: Option<grok_cli::RequestSettings>,
 }
 
 impl ProviderCredentials {
@@ -325,7 +322,6 @@ impl ProviderCredentials {
             api_key: Some(api_key.into()),
             headers: BTreeMap::new(),
             environment: BTreeMap::new(),
-            grok_cli: None,
         }
     }
 
@@ -359,14 +355,7 @@ impl ProviderCredentials {
             api_key: resolved.auth().api_key().map(str::to_owned),
             headers: resolved.effective_headers().clone(),
             environment: resolved.auth().environment().clone(),
-            grok_cli: None,
         }
-    }
-
-    /// Supplies the Grok CLI request settings (the version-pointer URL).
-    pub fn with_grok_cli_settings(mut self, settings: grok_cli::RequestSettings) -> Self {
-        self.grok_cli = Some(settings);
-        self
     }
 }
 
@@ -779,7 +768,7 @@ impl ProviderResponderFactory {
     ) -> Result<()> {
         ensure_not_cancelled(&options.cancellation)?;
         let protocol = ProviderProtocol::from_api(&model.api)?;
-        let anthropic_shape = anthropic_request_shape(model, &credentials, &options);
+        let anthropic_shape = anthropic_request_shape(model, &options);
         let responses_grammar_tool_input_properties = match protocol {
             ProviderProtocol::AzureOpenAiResponses | ProviderProtocol::OpenAiCodexResponses => {
                 grammar_tool_input_properties(
@@ -843,15 +832,6 @@ impl ProviderResponderFactory {
                 Value::String(azure_deployment_name(model, &credentials)),
             );
         }
-        if model.provider == grok_cli::PROVIDER_ID && protocol == ProviderProtocol::OpenAiResponses
-        {
-            grok_cli::prepare_payload(
-                &mut payload,
-                model,
-                &options.thinking_level,
-                &options.session_id,
-            );
-        }
         let anthropic_beta = (protocol == ProviderProtocol::AnthropicMessages)
             .then(|| anthropic_beta_features(model, context, &anthropic_shape).join(","))
             .filter(|features| !features.is_empty());
@@ -909,13 +889,9 @@ impl ProviderResponderFactory {
                 emitter,
                 &responses_grammar_tool_input_properties,
             )?,
-            ProviderProtocol::AnthropicMessages => consume_anthropic_messages(
-                response,
-                &context.tools,
-                anthropic_shape.oauth,
-                &options.cancellation,
-                emitter,
-            )?,
+            ProviderProtocol::AnthropicMessages => {
+                consume_anthropic_messages(response, &options.cancellation, emitter)?
+            }
             ProviderProtocol::GoogleGenerativeAi => {
                 consume_google_generate_content(response, model, &options.cancellation, emitter)?
             }
@@ -967,20 +943,6 @@ impl ProviderResponderFactory {
             anthropic_beta,
         )?;
         let body = serde_json::to_vec(payload)?;
-        // pi-grok-cli's proxyRetry.ts owns this provider's retry budget: the
-        // generic one would resend a conversation id the proxy just rejected.
-        let mut grok_attempt = (model.provider == grok_cli::PROVIDER_ID).then(|| {
-            let settings = credentials
-                .grok_cli
-                .clone()
-                .unwrap_or_else(grok_cli::RequestSettings::from_process_environment);
-            grok_cli::RequestAttempt::begin(&settings, &options.session_id)
-        });
-        let max_retries = if grok_attempt.is_some() {
-            0
-        } else {
-            self.config.max_retries
-        };
 
         let mut retry_index = 0;
         loop {
@@ -990,17 +952,9 @@ impl ProviderResponderFactory {
             let header_deadline = (protocol == ProviderProtocol::MistralConversations)
                 .then_some(self.config.mistral_response_header_timeout)
                 .flatten();
-            let mut attempt_headers = headers.clone();
-            if let Some(attempt) = grok_attempt.as_ref() {
-                for (name, value) in attempt.headers() {
-                    let value = HeaderValue::from_str(&value)
-                        .map_err(|_| ProviderAdapterError::InvalidHeaderValue(name.to_owned()))?;
-                    attempt_headers.insert(HeaderName::from_static(name), value);
-                }
-            }
             let sent = self.send_request(
                 endpoint.clone(),
-                attempt_headers,
+                headers.clone(),
                 body.clone(),
                 &options.cancellation,
                 header_deadline,
@@ -1013,14 +967,9 @@ impl ProviderResponderFactory {
                         self.config.max_error_body_bytes,
                         protocol,
                     );
-                    // Nothing has streamed yet, so a gate or proxy rejection
-                    // can be retried without the caller seeing it.
-                    if let Some(attempt) = grok_attempt.as_mut()
-                        && attempt.retry_after(error.status)
+                    if !stream::is_retryable_provider_error(&error)
+                        || retry_index >= self.config.max_retries
                     {
-                        continue;
-                    }
-                    if !stream::is_retryable_provider_error(&error) || retry_index >= max_retries {
                         return Err(ProviderAdapterError::Provider(error));
                     }
                     wait_for_retry(
@@ -1031,7 +980,9 @@ impl ProviderResponderFactory {
                     )?;
                 }
                 Err(ProviderAdapterError::Provider(error)) => {
-                    if !stream::is_retryable_provider_error(&error) || retry_index >= max_retries {
+                    if !stream::is_retryable_provider_error(&error)
+                        || retry_index >= self.config.max_retries
+                    {
                         return Err(ProviderAdapterError::Provider(error));
                     }
                     wait_for_retry(
@@ -1121,18 +1072,7 @@ impl ProviderResponderFactory {
                 None => catalog.resolve_model(&reference),
             }
             .map_err(|error| error.to_string())?;
-            let mut credentials = ProviderCredentials::from_resolved_model(&resolved);
-            if model.provider == grok_cli::PROVIDER_ID {
-                credentials = credentials.with_grok_cli_settings(
-                    grok_cli::RequestSettings::from_lookup(|name| catalog.environment_value(name)),
-                );
-                // A session that chose another saved account sends its token.
-                if let Some(token) = crate::grok_accounts::Accounts::new(&catalog)
-                    .request_token(&options.session_id)?
-                {
-                    credentials = credentials.with_api_key(token);
-                }
-            }
+            let credentials = ProviderCredentials::from_resolved_model(&resolved);
             // A credential that names its own API base URL wins over the one
             // the session's model copy was created with, so a refreshed
             // token is always sent to the host it belongs to.
@@ -2144,27 +2084,12 @@ fn build_request_headers(
             ProviderProtocol::AnthropicMessages => {
                 if model.provider == copilot::PROVIDER_ID {
                     // Copilot's Claude endpoint takes its token as a bearer
-                    // credential, without Claude Code's identity (pi's
-                    // `createClient`).
+                    // credential (pi's `createClient`).
                     set_header_override(
                         &mut overrides,
                         "authorization".to_owned(),
                         Some(format!("Bearer {api_key}")),
                     );
-                } else if anthropic_is_oauth_token(api_key) {
-                    // pi sends an OAuth token as a bearer credential under
-                    // the Claude Code client identity.
-                    set_header_override(
-                        &mut overrides,
-                        "authorization".to_owned(),
-                        Some(format!("Bearer {api_key}")),
-                    );
-                    set_header_override(
-                        &mut overrides,
-                        "user-agent".to_owned(),
-                        Some(format!("claude-cli/{CLAUDE_CODE_VERSION}")),
-                    );
-                    set_header_override(&mut overrides, "x-app".to_owned(), Some("cli".to_owned()));
                 } else {
                     set_header_override(
                         &mut overrides,
@@ -2201,12 +2126,7 @@ fn build_request_headers(
         && !session_id.is_empty())
     .then_some(session_id);
     let mut defaults = Vec::new();
-    // An Anthropic OAuth request carries the Claude Code identity instead.
-    let claude_code_identity =
-        protocol == ProviderProtocol::AnthropicMessages && anthropic_is_oauth_token(api_key);
-    if let Some(session_id) = cache_session_id
-        && !claude_code_identity
-    {
+    if let Some(session_id) = cache_session_id {
         defaults.extend(session_affinity_headers(protocol, model, session_id));
     }
     // OmniRoute keeps a session on one upstream route, and so its prompt
@@ -5342,29 +5262,6 @@ fn responses_tool_result_output(model: &llm::Model, blocks: &[llm::ContentBlock]
     Value::Array(output)
 }
 
-const CLAUDE_CODE_VERSION: &str = "2.1.322";
-const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-/// Claude Code 2.x tool names; an OAuth session mirrors their casing.
-const CLAUDE_CODE_TOOLS: &[&str] = &[
-    "Read",
-    "Write",
-    "Edit",
-    "Bash",
-    "Grep",
-    "Glob",
-    "AskUserQuestion",
-    "EnterPlanMode",
-    "ExitPlanMode",
-    "KillShell",
-    "NotebookEdit",
-    "Skill",
-    "Task",
-    "TaskOutput",
-    "TodoWrite",
-    "WebFetch",
-    "WebSearch",
-];
-const ANTHROPIC_OAUTH_BETAS: &[&str] = &["claude-code-20250219", "oauth-2025-04-20"];
 const ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const ANTHROPIC_INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 /// Per-message effort (`output_config` on system messages) and thinking-block
@@ -5376,11 +5273,8 @@ const ANTHROPIC_THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-control
 /// turn's tool results because Anthropic rejects images in error results.
 const ERROR_TOOL_IMAGE_PLACEHOLDER: &str = "(image attached after the tool results)";
 
-/// Anthropic request shape derived from the credential and turn options.
+/// Anthropic request shape derived from the model and turn options.
 struct AnthropicRequestShape {
-    /// The API key is a Claude Code OAuth token, which pi sends as a bearer
-    /// credential with the Claude Code identity and tool naming.
-    oauth: bool,
     cache_control: Option<Value>,
     allow_empty_signature: bool,
     /// The clamped thinking level when thinking is on for this request.
@@ -5398,10 +5292,8 @@ struct AnthropicRequestShape {
 
 fn anthropic_request_shape(
     model: &llm::Model,
-    credentials: &ProviderCredentials,
     options: &agent::RequestOptions,
 ) -> AnthropicRequestShape {
-    let api_key = credentials.api_key_value().unwrap_or_default();
     let thinking_level = anthropic_thinking_level(model, &options.thinking_level);
     let thinking_disabled = model.reasoning
         && thinking_level.is_none()
@@ -5415,7 +5307,6 @@ fn anthropic_request_shape(
         _ => "high".to_owned(),
     };
     AnthropicRequestShape {
-        oauth: api_key != catalog::AUTHENTICATED_SENTINEL && anthropic_is_oauth_token(api_key),
         cache_control: anthropic_cache_control(model, request_cache_retention(options)),
         allow_empty_signature: compat_bool(model, "allowEmptySignature", false),
         thinking_level,
@@ -5423,24 +5314,6 @@ fn anthropic_request_shape(
         effort_messages: compat_bool(model, "supportsMidConvoEffort", false) && !thinking_disabled,
         active_effort,
     }
-}
-
-fn anthropic_is_oauth_token(api_key: &str) -> bool {
-    api_key.contains("sk-ant-oat")
-}
-
-fn to_claude_code_name(name: &str) -> String {
-    CLAUDE_CODE_TOOLS
-        .iter()
-        .find(|tool| tool.eq_ignore_ascii_case(name))
-        .map_or_else(|| name.to_owned(), |tool| (*tool).to_owned())
-}
-
-fn from_claude_code_name(name: &str, tools: &[llm::Tool]) -> String {
-    tools
-        .iter()
-        .find(|tool| tool.name.eq_ignore_ascii_case(name))
-        .map_or_else(|| name.to_owned(), |tool| tool.name.clone())
 }
 
 fn anthropic_cache_control(model: &llm::Model, retention: agent::CacheRetention) -> Option<Value> {
@@ -5484,9 +5357,6 @@ fn anthropic_beta_features(
     shape: &AnthropicRequestShape,
 ) -> Vec<&'static str> {
     let mut features = Vec::new();
-    if shape.oauth {
-        features.extend_from_slice(ANTHROPIC_OAUTH_BETAS);
-    }
     if !context.tools.is_empty() && !compat_bool(model, "supportsEagerToolInputStreaming", true) {
         features.push(ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA);
     }
@@ -5533,10 +5403,6 @@ fn build_anthropic_messages_request(
         block
     };
     let mut system = Vec::new();
-    // An OAuth token is only accepted with the Claude Code identity.
-    if shape.oauth {
-        system.push(system_block(CLAUDE_CODE_IDENTITY));
-    }
     if !context.system_prompt.is_empty() {
         system.push(system_block(&context.system_prompt));
     }
@@ -5629,7 +5495,7 @@ fn anthropic_tools(
         .map(|(index, tool)| {
             let strict = requested_json_schema_strict(tool, supports_strict_tools)? == Some(true);
             let mut item = json!({
-                "name": if shape.oauth { to_claude_code_name(&tool.name) } else { tool.name.clone() },
+                "name": tool.name,
                 "description": tool.description,
                 "input_schema": anthropic_input_schema(&tool.parameters, strict),
             });
@@ -5758,11 +5624,7 @@ fn anthropic_messages(
                             blocks.push(json!({
                                 "type": "tool_use",
                                 "id": call.id,
-                                "name": if shape.oauth {
-                                    to_claude_code_name(&call.name)
-                                } else {
-                                    call.name.clone()
-                                },
+                                "name": call.name,
                                 "input": call.arguments,
                             }));
                         }
@@ -8153,8 +8015,6 @@ fn anthropic_error_message(payload: &Value) -> String {
 
 fn consume_anthropic_messages(
     body: impl Read,
-    tools: &[llm::Tool],
-    oauth: bool,
     cancellation: &agent::CancellationToken,
     emitter: &mut MessageEmitter,
 ) -> Result<()> {
@@ -8232,14 +8092,10 @@ fn consume_anthropic_messages(
                         )?,
                     },
                     "tool_use" => {
-                        let name = value_string(block, "name").unwrap_or_default();
-                        let name = if oauth {
-                            from_claude_code_name(name, tools)
-                        } else {
-                            name.to_owned()
-                        };
-                        let content_index = emitter
-                            .start_tool(value_string(block, "id").unwrap_or_default(), &name)?;
+                        let content_index = emitter.start_tool(
+                            value_string(block, "id").unwrap_or_default(),
+                            value_string(block, "name").unwrap_or_default(),
+                        )?;
                         emitter.set_tool_arguments(
                             content_index,
                             btree_arguments(block.get("input").and_then(Value::as_object)),
@@ -10635,11 +10491,7 @@ mod tests {
                     &request_model,
                     &context,
                     &request_options,
-                    &anthropic_request_shape(
-                        &request_model,
-                        &ProviderCredentials::api_key("sk-ant-api"),
-                        &request_options,
-                    ),
+                    &anthropic_request_shape(&request_model, &request_options),
                 ),
             }
             .expect("request body");
@@ -10768,11 +10620,7 @@ mod tests {
         // Anthropic: foreign ids are sanitized to its alphabet, foreign
         // thinking is dropped, and same-model signatures replay.
         let anthropic_model = model(API_ANTHROPIC_MESSAGES, "https://example.test".to_owned());
-        let shape = anthropic_request_shape(
-            &anthropic_model,
-            &ProviderCredentials::api_key("sk-ant-api"),
-            &request_options,
-        );
+        let shape = anthropic_request_shape(&anthropic_model, &request_options);
         context.messages = history(&foreign, "call with spaces|fc_1");
         let sent =
             build_anthropic_messages_request(&anthropic_model, &context, &request_options, &shape)
@@ -10807,13 +10655,11 @@ mod tests {
     fn anthropic_requests_carry_cache_control_beta_features_and_adaptive_thinking() {
         let mut request_model = model(API_ANTHROPIC_MESSAGES, "https://example.test".to_owned());
         request_model.reasoning = true;
-        let credentials = ProviderCredentials::api_key("sk-ant-api-key");
         let context = text_context();
         let request_options = options(agent::CancellationToken::default());
         let ephemeral = json!({"type": "ephemeral"});
 
-        let shape = anthropic_request_shape(&request_model, &credentials, &request_options);
-        assert!(!shape.oauth);
+        let shape = anthropic_request_shape(&request_model, &request_options);
         assert_eq!(
             anthropic_beta_features(&request_model, &context, &shape),
             vec![ANTHROPIC_INTERLEAVED_THINKING_BETA]
@@ -10833,7 +10679,7 @@ mod tests {
 
         let mut long_options = request_options.clone();
         long_options.cache_retention = Some(agent::CacheRetention::Long);
-        let shape = anthropic_request_shape(&request_model, &credentials, &long_options);
+        let shape = anthropic_request_shape(&request_model, &long_options);
         assert_eq!(
             shape.cache_control,
             Some(json!({"type": "ephemeral", "ttl": "1h"}))
@@ -10844,7 +10690,7 @@ mod tests {
             "supportsEagerToolInputStreaming": false,
             "supportsCacheControlOnTools": false,
         }));
-        let shape = anthropic_request_shape(&limited, &credentials, &long_options);
+        let shape = anthropic_request_shape(&limited, &long_options);
         assert_eq!(shape.cache_control, Some(ephemeral.clone()));
         assert_eq!(
             anthropic_beta_features(&limited, &context, &shape),
@@ -10860,7 +10706,7 @@ mod tests {
 
         let mut none_options = request_options.clone();
         none_options.cache_retention = Some(agent::CacheRetention::None);
-        let shape = anthropic_request_shape(&request_model, &credentials, &none_options);
+        let shape = anthropic_request_shape(&request_model, &none_options);
         let sent =
             build_anthropic_messages_request(&request_model, &context, &none_options, &shape)
                 .expect("body");
@@ -10873,7 +10719,7 @@ mod tests {
             BTreeMap::from([(llm::THINKING_XHIGH.to_owned(), Some("xhigh".to_owned()))]);
         let mut xhigh_options = request_options.clone();
         xhigh_options.thinking_level = llm::THINKING_XHIGH.to_owned();
-        let shape = anthropic_request_shape(&adaptive, &credentials, &xhigh_options);
+        let shape = anthropic_request_shape(&adaptive, &xhigh_options);
         assert!(anthropic_beta_features(&adaptive, &context, &shape).is_empty());
         let sent = build_anthropic_messages_request(&adaptive, &context, &xhigh_options, &shape)
             .expect("body");
@@ -10884,89 +10730,100 @@ mod tests {
         assert_eq!(sent["output_config"]["effort"], "xhigh");
         let mut minimal_options = request_options.clone();
         minimal_options.thinking_level = llm::THINKING_MINIMAL.to_owned();
-        let shape = anthropic_request_shape(&adaptive, &credentials, &minimal_options);
+        let shape = anthropic_request_shape(&adaptive, &minimal_options);
         let sent = build_anthropic_messages_request(&adaptive, &context, &minimal_options, &shape)
             .expect("body");
         assert_eq!(sent["output_config"]["effort"], "low");
 
         let mut off_options = request_options.clone();
         off_options.thinking_level = llm::THINKING_OFF.to_owned();
-        let shape = anthropic_request_shape(&request_model, &credentials, &off_options);
+        let shape = anthropic_request_shape(&request_model, &off_options);
         assert!(anthropic_beta_features(&request_model, &context, &shape).is_empty());
         let sent = build_anthropic_messages_request(&request_model, &context, &off_options, &shape)
             .expect("body");
         assert_eq!(sent["thinking"], json!({"type": "disabled"}));
     }
 
+    /// GoshCoder sends every Anthropic request as itself. A key that looks
+    /// like a Claude subscription token changes nothing about the request:
+    /// no Claude Code user agent, identity prompt, beta flags or tool names.
+    /// (The catalog gives the `anthropic` provider no credential at all for
+    /// such a token, so this is the transport's own guarantee.)
     #[test]
-    fn anthropic_oauth_tokens_use_the_claude_code_request_shape() {
+    fn anthropic_requests_never_take_the_claude_code_shape() {
         let body = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_oauth\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_key\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":5}}}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"path\":\"a.rs\"}}}\n\n",
             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
-        let (base_url, requests, server) = test_server(vec![http_response(200, body)]);
-        let request_model = model(API_ANTHROPIC_MESSAGES, base_url);
-        let mut context = text_context();
-        context.tools[0].name = "read".to_owned();
-        context.messages.push(assistant_turn(
-            &request_model,
-            stream::STOP_TOOL_USE,
-            vec![llm::ContentBlock::ToolCall(llm::ToolCall {
-                id: "toolu_0".to_owned(),
-                name: "read".to_owned(),
-                ..llm::ToolCall::default()
-            })],
-        ));
-        context
-            .messages
-            .push(llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
-                tool_call_id: "toolu_0".to_owned(),
-                tool_name: "read".to_owned(),
-                content: vec![llm::ContentBlock::text("contents")],
-                timestamp: 3,
-                ..llm::ToolResultMessage::default()
-            })));
-        let response =
-            factory_with_credentials(0, ProviderCredentials::api_key("sk-ant-oat01-secret"))
+        let mut requests_sent = Vec::new();
+        for key in ["sk-ant-api03-secret", "sk-ant-oat01-secret"] {
+            let (base_url, requests, server) = test_server(vec![http_response(200, body)]);
+            let request_model = model(API_ANTHROPIC_MESSAGES, base_url);
+            let mut context = text_context();
+            context.tools[0].name = "read".to_owned();
+            context.messages.push(assistant_turn(
+                &request_model,
+                stream::STOP_TOOL_USE,
+                vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "toolu_0".to_owned(),
+                    name: "read".to_owned(),
+                    ..llm::ToolCall::default()
+                })],
+            ));
+            context
+                .messages
+                .push(llm::Message::ToolResult(Box::new(llm::ToolResultMessage {
+                    tool_call_id: "toolu_0".to_owned(),
+                    tool_name: "read".to_owned(),
+                    content: vec![llm::ContentBlock::text("contents")],
+                    timestamp: 3,
+                    ..llm::ToolResultMessage::default()
+                })));
+            let response = factory_with_credentials(0, ProviderCredentials::api_key(key))
                 .respond(
                     &request_model,
                     &context,
                     options(agent::CancellationToken::default()),
                 )
-                .expect("Anthropic OAuth response");
-        let request = requests.recv().expect("captured OAuth request");
-        server.join().expect("test server finishes");
+                .expect("Anthropic response");
+            let request = requests.recv().expect("captured request");
+            server.join().expect("test server finishes");
 
-        assert_eq!(
-            request.headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-ant-oat01-secret")
-        );
-        assert!(!request.headers.contains_key("x-api-key"));
-        assert_eq!(
-            request.headers.get("user-agent").map(String::as_str),
-            Some("claude-cli/2.1.322")
-        );
-        assert_eq!(
-            request.headers.get("x-app").map(String::as_str),
-            Some("cli")
-        );
-        let betas = request.headers.get("anthropic-beta").expect("beta header");
-        assert!(
-            betas.contains("claude-code-20250219") && betas.contains("oauth-2025-04-20"),
-            "{betas}"
-        );
-        let sent: Value = serde_json::from_slice(&request.body).expect("Anthropic JSON body");
-        assert_eq!(sent["system"][0]["text"], CLAUDE_CODE_IDENTITY);
-        assert_eq!(sent["system"][1]["text"], "be concise");
-        assert_eq!(sent["tools"][0]["name"], "Read");
-        assert_eq!(sent["messages"][1]["content"][0]["name"], "Read");
-        let llm::ContentBlock::ToolCall(call) = &response.content[0] else {
-            panic!("expected a tool call");
-        };
-        assert_eq!(call.name, "read");
+            assert_eq!(
+                request.headers.get("x-api-key").map(String::as_str),
+                Some(key)
+            );
+            assert!(!request.headers.contains_key("authorization"), "{key}");
+            assert!(!request.headers.contains_key("x-app"), "{key}");
+            let user_agent = request.headers.get("user-agent").expect("user agent");
+            assert!(user_agent.starts_with("goshcoder/"), "{user_agent}");
+            if let Some(betas) = request.headers.get("anthropic-beta") {
+                assert!(
+                    !betas.contains("claude-code") && !betas.contains("oauth"),
+                    "{betas}"
+                );
+            }
+            let sent: Value = serde_json::from_slice(&request.body).expect("Anthropic JSON body");
+            assert_eq!(sent["system"].as_array().map(Vec::len), Some(1));
+            assert_eq!(sent["system"][0]["text"], "be concise");
+            assert_eq!(sent["tools"][0]["name"], "read");
+            assert_eq!(sent["messages"][1]["content"][0]["name"], "read");
+            // The model's spelling of a tool name is passed on as it came.
+            let llm::ContentBlock::ToolCall(call) = &response.content[0] else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.name, "Read");
+            let mut headers = request.headers.clone();
+            for name in ["x-api-key", "host"] {
+                headers.remove(name);
+            }
+            requests_sent.push((headers, sent));
+        }
+        // Apart from the key itself the two requests are the same request.
+        assert_eq!(requests_sent[0], requests_sent[1]);
     }
 
     #[test]
@@ -11275,7 +11132,7 @@ mod tests {
             http_response(200, RESPONSES_TEXT_BODY),
             http_response(200, RESPONSES_TEXT_BODY),
         ]);
-        // A key stored by `/login meta key`, no Meta account sign-in.
+        // A key stored by `/login meta`.
         let store = Arc::new(catalog::CredentialStore::in_memory());
         store
             .put("meta", catalog::Credential::api_key("meta-pasted-key"))
@@ -11398,441 +11255,6 @@ mod tests {
         server.join().expect("Copilot test server finishes");
     }
 
-    // -- Grok CLI (pi-grok-cli) on the wire ------------------------------------
-
-    const GROK_OK_BODY: &str = concat!(
-        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_grok\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
-        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"grok says hi\"}\n\n",
-        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_grok\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"grok says hi\",\"annotations\":[]}]}}\n\n",
-        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_grok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}}\n\n"
-    );
-
-    struct GrokWire {
-        catalog: Arc<catalog::Catalog>,
-        model: llm::Model,
-        requests: Receiver<CapturedRequest>,
-        server: JoinHandle<()>,
-        /// Held so the version server can report each lookup it served.
-        _version_requests: Receiver<CapturedRequest>,
-        version_server: JoinHandle<()>,
-    }
-
-    /// A catalog whose Grok CLI provider points at loopback servers: one for
-    /// the inference endpoint, one for the stable-version pointer.
-    fn grok_wire(model_id: &str, responses: Vec<Vec<u8>>, versions: Vec<&'static str>) -> GrokWire {
-        let (base_url, requests, server) = test_server(responses);
-        let (version_base, version_requests, version_server) = test_server(
-            versions
-                .into_iter()
-                .map(|version| http_response(200, version))
-                .collect(),
-        );
-        let environment = BTreeMap::from([
-            (grok_cli::TOKEN_ENV.to_owned(), "grok-env-token".to_owned()),
-            ("PI_GROK_CLI_BASE_URL".to_owned(), format!("{base_url}/v1/")),
-            (
-                grok_cli::VERSION_URL_ENV.to_owned(),
-                format!("{version_base}/cli/stable"),
-            ),
-        ]);
-        let catalog = Arc::new(
-            catalog::Catalog::with_environment(
-                None,
-                Arc::new(move |name| environment.get(name).cloned()),
-            )
-            .expect("catalog"),
-        );
-        let model = catalog
-            .model(grok_cli::PROVIDER_ID, model_id)
-            .expect("grok-cli model");
-        GrokWire {
-            catalog,
-            model,
-            requests,
-            server,
-            _version_requests: version_requests,
-            version_server,
-        }
-    }
-
-    fn grok_options(session_id: &str) -> (agent::RequestOptions, Arc<Mutex<Vec<String>>>) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&events);
-        let mut request_options = options(agent::CancellationToken::default());
-        request_options.session_id = session_id.to_owned();
-        request_options.assistant_event_listener = Some(Arc::new(move |event| {
-            log.lock().expect("event log").push(event.event_type);
-        }));
-        (request_options, events)
-    }
-
-    fn header<'a>(request: &'a CapturedRequest, name: &str) -> Option<&'a str> {
-        request.headers.get(name).map(String::as_str)
-    }
-
-    #[test]
-    fn grok_cli_requests_carry_the_official_client_identity_and_a_sanitized_body() {
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![http_response(200, GROK_OK_BODY)],
-            vec!["1.2.3\n"],
-        );
-        assert_eq!(
-            wire.model.base_url,
-            wire.model.base_url.trim_end_matches('/')
-        );
-        let (request_options, events) = grok_options("grok-wire-identity");
-        let response = factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("grok-cli response");
-        let request = wire.requests.recv().expect("captured request");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-        assert_eq!(response.content[0].plain_text(), Some("grok says hi"));
-        assert_eq!(request.target, "/v1/responses");
-        assert_eq!(
-            header(&request, "authorization"),
-            Some("Bearer grok-env-token")
-        );
-        assert_eq!(
-            header(&request, "x-grok-client-identifier"),
-            Some("grok-shell")
-        );
-        assert_eq!(header(&request, "x-xai-token-auth"), Some("xai-grok-cli"));
-        assert_eq!(header(&request, "x-grok-model-override"), Some("grok-4.3"));
-        assert_eq!(
-            header(&request, "user-agent"),
-            Some("grok-shell/1.2.3 (macos; aarch64)")
-        );
-        assert_eq!(header(&request, "x-grok-client-version"), Some("1.2.3"));
-        assert_eq!(
-            header(&request, "x-grok-conv-id"),
-            Some("grok-wire-identity")
-        );
-
-        let sent: Value = serde_json::from_slice(&request.body).expect("JSON body");
-        assert_eq!(sent["model"], "grok-4.3");
-        assert_eq!(sent["instructions"], "be concise");
-        assert!(
-            sent["input"]
-                .as_array()
-                .expect("input")
-                .iter()
-                .all(|item| !matches!(item["role"].as_str(), Some("developer" | "system"))),
-            "{sent}"
-        );
-        assert_eq!(sent["input"][0]["role"], "user");
-        assert_eq!(sent["reasoning"]["effort"], "high");
-        assert_eq!(sent["include"], json!(["reasoning.encrypted_content"]));
-        assert_eq!(sent["prompt_cache_key"], "grok-wire-identity");
-        assert!(sent.get("prompt_cache_retention").is_none());
-        assert_eq!(sent["tools"][0]["name"], "weather");
-        assert!(
-            !events
-                .lock()
-                .expect("events")
-                .contains(&stream::EVENT_ERROR.to_owned())
-        );
-    }
-
-    #[test]
-    fn grok_cli_effort_is_dropped_for_models_that_reject_it() {
-        let wire = grok_wire(
-            "grok-build",
-            vec![http_response(200, GROK_OK_BODY)],
-            vec!["1.2.3"],
-        );
-        let (request_options, _) = grok_options("grok-wire-build");
-        factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("grok-cli response");
-        let request = wire.requests.recv().expect("captured request");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        let sent: Value = serde_json::from_slice(&request.body).expect("JSON body");
-        assert_eq!(sent["reasoning"], json!({"summary": "auto"}));
-        assert_eq!(
-            header(&request, "x-grok-model-override"),
-            Some("grok-build")
-        );
-    }
-
-    #[test]
-    fn grok_cli_426_refreshes_the_client_version_once_and_retries_unseen() {
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![
-                http_response(426, "{\"error\":\"upgrade required\"}"),
-                http_response(200, GROK_OK_BODY),
-            ],
-            vec!["1.2.3", "1.2.4"],
-        );
-        let (request_options, events) = grok_options("grok-wire-426");
-        let response = factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("grok-cli response");
-        let first = wire.requests.recv().expect("rejected request");
-        let second = wire.requests.recv().expect("retried request");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        assert_eq!(header(&first, "x-grok-client-version"), Some("1.2.3"));
-        assert_eq!(header(&second, "x-grok-client-version"), Some("1.2.4"));
-        assert_eq!(
-            header(&second, "user-agent"),
-            Some("grok-shell/1.2.4 (macos; aarch64)")
-        );
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-        assert!(
-            !events
-                .lock()
-                .expect("events")
-                .contains(&stream::EVENT_ERROR.to_owned())
-        );
-    }
-
-    #[test]
-    fn grok_cli_a_second_426_is_reported_rather_than_retried_again() {
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![
-                http_response(426, "{\"error\":\"upgrade required\"}"),
-                http_response(426, "{\"error\":\"still too old\"}"),
-            ],
-            vec!["1.2.3", "1.2.4"],
-        );
-        let (request_options, _) = grok_options("grok-wire-426-twice");
-        let response = factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("normalized error message");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        assert_eq!(wire.requests.try_iter().count(), 2);
-        assert_eq!(response.stop_reason, stream::STOP_ERROR);
-        assert!(
-            response.error_message.contains("426"),
-            "{}",
-            response.error_message
-        );
-        assert!(
-            response.error_message.contains("still too old"),
-            "{}",
-            response.error_message
-        );
-    }
-
-    #[test]
-    fn grok_cli_proxy_rejections_rotate_the_conversation_id_twice_at_most() {
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![
-                http_response(502, "bad gateway"),
-                http_response(520, "unknown"),
-                http_response(200, GROK_OK_BODY),
-            ],
-            vec!["1.2.3"],
-        );
-        let (request_options, events) = grok_options("grok-wire-rotate");
-        let response = factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("grok-cli response");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        let conv_ids = wire
-            .requests
-            .try_iter()
-            .map(|request| header(&request, "x-grok-conv-id").map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            conv_ids,
-            [
-                Some("grok-wire-rotate".to_owned()),
-                Some("grok-wire-rotate:1".to_owned()),
-                Some("grok-wire-rotate:2".to_owned()),
-            ]
-        );
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-        assert!(
-            !events
-                .lock()
-                .expect("events")
-                .contains(&stream::EVENT_ERROR.to_owned())
-        );
-        // The next turn keeps the rotated conversation.
-        assert_eq!(
-            grok_cli::conv_id("grok-wire-rotate").as_deref(),
-            Some("grok-wire-rotate:2")
-        );
-
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![
-                http_response(401, "unauthorized"),
-                http_response(401, "unauthorized"),
-                http_response(401, "still unauthorized"),
-            ],
-            vec!["1.2.3"],
-        );
-        let (request_options, _) = grok_options("grok-wire-rotate-exhausted");
-        let response = factory(0).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("normalized error message");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        assert_eq!(
-            wire.requests.try_iter().count(),
-            3,
-            "two rotations, then the error"
-        );
-        assert_eq!(response.stop_reason, stream::STOP_ERROR);
-        assert!(
-            response.error_message.contains("401"),
-            "{}",
-            response.error_message
-        );
-    }
-
-    #[test]
-    fn grok_cli_disables_the_generic_retry_that_other_providers_keep() {
-        let wire = grok_wire(
-            "grok-4.3",
-            vec![http_response(500, "server error")],
-            vec!["1.2.3"],
-        );
-        let (request_options, _) = grok_options("grok-wire-no-retry");
-        let response = factory(2).catalog_assistant_responder(wire.catalog.clone())(
-            &wire.model,
-            &text_context(),
-            request_options,
-        )
-        .expect("normalized error message");
-        wire.server.join().expect("server");
-        wire.version_server.join().expect("version server");
-        assert_eq!(wire.requests.try_iter().count(), 1);
-        assert_eq!(response.stop_reason, stream::STOP_ERROR);
-
-        // Negative control: the same 500 is retried for another provider,
-        // which also sees none of the Grok CLI headers.
-        let (base_url, requests, server) = test_server(vec![
-            http_response(500, "server error"),
-            http_response(200, GROK_OK_BODY),
-        ]);
-        let response = factory(2)
-            .respond(
-                &model(API_OPENAI_RESPONSES, base_url),
-                &text_context(),
-                options(agent::CancellationToken::default()),
-            )
-            .expect("OpenAI response");
-        server.join().expect("server");
-        let captured = requests.try_iter().collect::<Vec<_>>();
-        assert_eq!(captured.len(), 2);
-        assert_eq!(response.stop_reason, stream::STOP_STOP);
-        assert!(header(&captured[1], "x-grok-conv-id").is_none());
-        assert!(header(&captured[1], "x-grok-client-version").is_none());
-        let sent: Value = serde_json::from_slice(&captured[1].body).expect("JSON body");
-        // The system prompt stays in `input`; only Grok CLI moves it.
-        assert!(
-            matches!(
-                sent["input"][0]["role"].as_str(),
-                Some("developer" | "system")
-            ),
-            "{sent}"
-        );
-        assert!(sent.get("instructions").is_none());
-    }
-
-    #[test]
-    fn grok_cli_requests_carry_the_token_of_the_account_the_session_chose() {
-        let (base_url, requests, server) = test_server(vec![
-            http_response(200, GROK_OK_BODY),
-            http_response(200, GROK_OK_BODY),
-        ]);
-        let (version_base, _version_requests, version_server) =
-            test_server(vec![http_response(200, "1.2.3")]);
-        let agent_dir = std::env::temp_dir().join(format!(
-            "goshcoder-grok-wire-accounts-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let store = Arc::new(catalog::CredentialStore::in_memory());
-        store
-            .put(
-                grok_cli::PROVIDER_ID,
-                catalog::Credential::oauth("account-one-token", "refresh", i64::MAX),
-            )
-            .expect("account 1 login");
-        let environment = BTreeMap::from([
-            ("PI_GROK_CLI_BASE_URL".to_owned(), format!("{base_url}/v1")),
-            (
-                grok_cli::VERSION_URL_ENV.to_owned(),
-                format!("{version_base}/cli/stable"),
-            ),
-        ]);
-        let catalog = Arc::new(
-            catalog::Catalog::with_environment(
-                Some(store),
-                Arc::new(move |name| environment.get(name).cloned()),
-            )
-            .expect("catalog")
-            .with_dynamic_paths(catalog::DynamicPaths::for_agent_dir(&agent_dir)),
-        );
-        let accounts = crate::grok_accounts::Accounts::new(&catalog);
-        let work = accounts.add("Work").expect("add");
-        accounts
-            .store_login(
-                &work,
-                0,
-                catalog::Credential::oauth("work-token", "refresh", i64::MAX),
-            )
-            .expect("store");
-        crate::grok_accounts::choose_for_session("grok-wire-chooser", &work).expect("choose");
-        let model = catalog
-            .model(grok_cli::PROVIDER_ID, "grok-4.3")
-            .expect("model");
-        let responder = factory(0).catalog_assistant_responder(catalog.clone());
-        for session in ["grok-wire-chooser", "grok-wire-default"] {
-            let (request_options, _) = grok_options(session);
-            responder(&model, &text_context(), request_options).expect("response");
-        }
-        server.join().expect("server");
-        version_server.join().expect("version server");
-        let tokens = requests
-            .try_iter()
-            .map(|request| header(&request, "authorization").map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            tokens,
-            [
-                Some("Bearer work-token".to_owned()),
-                Some("Bearer account-one-token".to_owned()),
-            ]
-        );
-        let _ = fs::remove_dir_all(agent_dir);
-    }
-
     // ---- pi-ai 1.8.0 port (pi v0.84.3..HEAD) ----
 
     fn reply(
@@ -11858,7 +11280,6 @@ mod tests {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
-            grok_cli: None,
         }
     }
 
@@ -12372,7 +11793,6 @@ mod tests {
     #[test]
     fn anthropic_per_message_effort_binds_thinking_and_replays_markers() {
         let claude = effort_model();
-        let credentials = ProviderCredentials::api_key("sk-ant-api-key");
         let mut request_options = options(agent::CancellationToken::default());
         request_options.temperature = Some(0.5);
         let mut earlier = reply(
@@ -12391,7 +11811,7 @@ mod tests {
             .messages
             .push(llm::Message::User(llm::UserMessage::text("again", 3)));
 
-        let shape = anthropic_request_shape(&claude, &credentials, &request_options);
+        let shape = anthropic_request_shape(&claude, &request_options);
         let betas = anthropic_beta_features(&claude, &context, &shape);
         assert!(betas.contains(&ANTHROPIC_MID_CONVERSATION_OUTPUT_CONFIG_BETA));
         assert!(betas.contains(&ANTHROPIC_THINKING_BINDING_CONTROLS_BETA));
@@ -12425,7 +11845,7 @@ mod tests {
         // Off sends only a disabled thinking block: no binding, no markers.
         let mut off = request_options.clone();
         off.thinking_level = llm::THINKING_OFF.to_owned();
-        let shape = anthropic_request_shape(&claude, &credentials, &off);
+        let shape = anthropic_request_shape(&claude, &off);
         let sent = build_anthropic_messages_request(&claude, &context, &off, &shape).expect("body");
         assert_eq!(sent["thinking"], json!({"type": "disabled"}));
         assert!(sent.get("output_config").is_none());
@@ -12490,7 +11910,6 @@ mod tests {
     #[test]
     fn anthropic_tools_and_error_images_follow_pi_request_rules() {
         let claude = effort_model();
-        let credentials = ProviderCredentials::api_key("sk-ant-api-key");
         let request_options = options(agent::CancellationToken::default());
         let mut context = text_context();
         context.tools.push(llm::Tool {
@@ -12529,7 +11948,7 @@ mod tests {
             })));
         let mut vision = claude.clone();
         vision.input = vec!["text".to_owned(), "image".to_owned()];
-        let shape = anthropic_request_shape(&vision, &credentials, &request_options);
+        let shape = anthropic_request_shape(&vision, &request_options);
         let sent = build_anthropic_messages_request(&vision, &context, &request_options, &shape)
             .expect("body");
         let schema = &sent["tools"][1]["input_schema"];
@@ -12819,7 +12238,6 @@ mod tests {
             include_str!("mistral.rs"),
             include_str!("stream.rs"),
             include_str!("omni_prompt_tools.rs"),
-            include_str!("grok_cli.rs"),
         ]
         .map(|source| source.split("#[cfg(test)]").next().unwrap_or_default());
         let mut keys = BTreeSet::new();

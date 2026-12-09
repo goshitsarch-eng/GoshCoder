@@ -63,18 +63,9 @@ pub const KIMI_REFRESH_MAX_RETRIES: u32 = 3;
 /// The maximum token response body retained in memory.
 pub const MAX_TOKEN_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Sent on every OAuth request. Meta's device-authorization endpoint answers a
-/// request without a `User-Agent` with an empty 302 instead of JSON, which
-/// surfaced as "returned an incomplete or invalid response" at login.
+/// Sent on every OAuth request that does not name a client of its own, so a
+/// provider sees that it is GoshCoder asking.
 pub const OAUTH_USER_AGENT: &str = concat!("goshcoder/", env!("CARGO_PKG_VERSION"));
-
-const ANTHROPIC_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const ANTHROPIC_CALLBACK_PORT: u16 = 53692;
-const ANTHROPIC_CALLBACK_PATH: &str = "/callback";
-const ANTHROPIC_REDIRECT_URI: &str = "http://localhost:53692/callback";
-const ANTHROPIC_COPY_CODE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
-const ANTHROPIC_SCOPES: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
-const ANTHROPIC_REFRESH_SKEW: Duration = Duration::from_secs(5 * 60);
 
 const KIMI_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const KIMI_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -93,13 +84,6 @@ const XAI_CALLBACK_PATH: &str = "/callback";
 const XAI_REDIRECT_URI: &str = "http://127.0.0.1:56121/callback";
 const XAI_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 const XAI_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-
-const META_DEFAULT_CLIENT_ID: &str = "1031625952748946";
-const META_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const META_API_VERSION: &str = "1.0.0";
-const META_KEY_VALIDITY: Duration = Duration::from_secs(20 * 60 * 60);
-const META_REFRESH_TOKEN_EXTRA: &str = "metaRefreshToken";
-const META_IDENTITY_EXPIRES_EXTRA: &str = "metaIdentityExpires";
 
 const DEFAULT_DEVICE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_DEVICE_INTERVAL: Duration = Duration::from_secs(5);
@@ -406,13 +390,10 @@ impl OAuthEnvironment for CatalogEnvironment {
 /// Go provider catalog.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum OAuthProviderId {
-    Anthropic,
     KimiCoding,
-    Meta,
     OpenAiCodex,
     OpenRouter,
     Xai,
-    GrokCli,
     GithubCopilot,
     Radius,
 }
@@ -420,13 +401,10 @@ pub enum OAuthProviderId {
 impl OAuthProviderId {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Anthropic => "anthropic",
             Self::KimiCoding => "kimi-coding",
-            Self::Meta => "meta",
             Self::OpenAiCodex => "openai-codex",
             Self::OpenRouter => "openrouter",
             Self::Xai => "xai",
-            Self::GrokCli => "grok-cli",
             Self::GithubCopilot => "github-copilot",
             Self::Radius => "radius",
         }
@@ -434,13 +412,10 @@ impl OAuthProviderId {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "anthropic" => Some(Self::Anthropic),
             "kimi-coding" => Some(Self::KimiCoding),
-            "meta" => Some(Self::Meta),
             "openai-codex" => Some(Self::OpenAiCodex),
             "openrouter" => Some(Self::OpenRouter),
             "xai" => Some(Self::Xai),
-            "grok-cli" => Some(Self::GrokCli),
             "github-copilot" => Some(Self::GithubCopilot),
             "radius" => Some(Self::Radius),
             _ => None,
@@ -449,13 +424,10 @@ impl OAuthProviderId {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Anthropic => "Anthropic (Claude Pro/Max)",
             Self::KimiCoding => "Kimi Code (subscription)",
-            Self::Meta => "Meta (Model API)",
             Self::OpenAiCodex => "OpenAI (ChatGPT Plus/Pro)",
             Self::OpenRouter => "OpenRouter",
             Self::Xai => "xAI (Grok subscription)",
-            Self::GrokCli => "Grok CLI",
             Self::GithubCopilot => "GitHub Copilot",
             Self::Radius => "Radius",
         }
@@ -479,18 +451,8 @@ pub struct ProviderMetadata {
 
 const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
-        id: OAuthProviderId::Anthropic,
-        display_name: "Anthropic (Claude Pro/Max)",
-        flow_support: OAuthFlowSupport::Implemented,
-    },
-    ProviderMetadata {
         id: OAuthProviderId::KimiCoding,
         display_name: "Kimi Code (subscription)",
-        flow_support: OAuthFlowSupport::Implemented,
-    },
-    ProviderMetadata {
-        id: OAuthProviderId::Meta,
-        display_name: "Meta (Model API)",
         flow_support: OAuthFlowSupport::Implemented,
     },
     ProviderMetadata {
@@ -508,12 +470,6 @@ const PROVIDER_METADATA: &[ProviderMetadata] = &[
     ProviderMetadata {
         id: OAuthProviderId::Xai,
         display_name: "xAI (Grok subscription)",
-        flow_support: OAuthFlowSupport::Implemented,
-    },
-    // pi-grok-cli: the xAI flow with the official Grok CLI's parameters.
-    ProviderMetadata {
-        id: OAuthProviderId::GrokCli,
-        display_name: "Grok CLI",
         flow_support: OAuthFlowSupport::Implemented,
     },
     // pi's `auth/oauth/github-copilot.ts`: GitHub's device login, then a
@@ -623,10 +579,6 @@ pub fn auth_from_credential(
             headers.insert("Authorization".to_owned(), Some(format!("Bearer {access}")));
             Some(access.to_owned())
         }
-        OAuthProviderId::Meta => {
-            headers.insert("Authorization".to_owned(), Some(format!("Bearer {access}")));
-            None
-        }
         // pi's `toAuth`: the endpoint is derived from each token, since
         // Business and Enterprise plans are served from their own hosts.
         OAuthProviderId::GithubCopilot => {
@@ -636,11 +588,9 @@ pub fn auth_from_credential(
             ));
             Some(access.to_owned())
         }
-        OAuthProviderId::Anthropic
-        | OAuthProviderId::OpenAiCodex
+        OAuthProviderId::OpenAiCodex
         | OAuthProviderId::OpenRouter
         | OAuthProviderId::Xai
-        | OAuthProviderId::GrokCli
         | OAuthProviderId::Radius => Some(access.to_owned()),
     };
     Ok(OAuthAuth {
@@ -990,10 +940,6 @@ pub struct LoopbackCallbackServer {
     expected_path: String,
     expected_state: String,
     request_timeout: Duration,
-    /// Browser origins whose CORS preflight is answered. Empty for every
-    /// provider except Grok CLI, whose authorization pages probe the
-    /// loopback listener from their own origin before redirecting.
-    cors_origins: Vec<String>,
 }
 
 impl LoopbackCallbackServer {
@@ -1030,17 +976,7 @@ impl LoopbackCallbackServer {
             expected_path: path.to_owned(),
             expected_state: expected_state.to_owned(),
             request_timeout: CALLBACK_REQUEST_TIMEOUT,
-            cors_origins: Vec::new(),
         })
-    }
-
-    /// Answers `OPTIONS` preflights with `204` and grants these origins CORS
-    /// access (including Chrome's private-network access) on every reply,
-    /// as pi-grok-cli's callback server does for xAI's account pages.
-    #[must_use]
-    pub fn with_cors_origins(mut self, origins: &[&str]) -> Self {
-        self.cors_origins = origins.iter().map(|origin| (*origin).to_owned()).collect();
-        self
     }
 
     /// Bounds how long one connection may take to send its request line.
@@ -1075,61 +1011,46 @@ impl LoopbackCallbackServer {
         // non-blocking mode, which would turn the timed reads below into a
         // busy loop and could drop the confirmation page on a full buffer.
         let _ = stream.set_nonblocking(false);
-        let (request, origin) =
-            match read_callback_request(&mut stream, self.request_timeout, cancellation)? {
-                CallbackRead::Request { line, host, origin } => {
-                    // A page on another site can reach a loopback port through
-                    // DNS rebinding; its requests then carry that site's name.
-                    if host
-                        .as_deref()
-                        .is_some_and(|host| !is_loopback_authority(host))
-                    {
-                        let _ =
-                            write_callback_page(&mut stream, 400, "Unexpected Host header.", &[]);
-                        return Ok(None);
-                    }
-                    (line, origin)
-                }
-                CallbackRead::Reject { status, message } => {
-                    let _ = write_callback_page(&mut stream, status, message, &[]);
+        let request = match read_callback_request(&mut stream, self.request_timeout, cancellation)?
+        {
+            CallbackRead::Request { line, host } => {
+                // A page on another site can reach a loopback port through
+                // DNS rebinding; its requests then carry that site's name.
+                if host
+                    .as_deref()
+                    .is_some_and(|host| !is_loopback_authority(host))
+                {
+                    let _ = write_callback_page(&mut stream, 400, "Unexpected Host header.");
                     return Ok(None);
                 }
-            };
-        let cors = origin
-            .filter(|origin| self.cors_origins.iter().any(|allowed| allowed == origin))
-            .map(|origin| cors_headers(&origin))
-            .unwrap_or_default();
+                line
+            }
+            CallbackRead::Reject { status, message } => {
+                let _ = write_callback_page(&mut stream, status, message);
+                return Ok(None);
+            }
+        };
         let mut fields = request.split_whitespace();
         let method = fields.next().unwrap_or_default();
         let target = fields.next().unwrap_or_default();
-        if method == "OPTIONS" && !self.cors_origins.is_empty() {
-            let _ = write_empty_response(&mut stream, 204, &cors);
-            return Ok(None);
-        }
         if method != "GET" {
-            let _ =
-                write_callback_page(&mut stream, 405, "Only GET callbacks are supported.", &cors);
+            let _ = write_callback_page(&mut stream, 405, "Only GET callbacks are supported.");
             return Ok(None);
         }
 
         let Ok(parsed) = Url::parse(&format!("http://localhost{target}")) else {
-            let _ = write_callback_page(
-                &mut stream,
-                400,
-                "Callback request target is invalid.",
-                &cors,
-            );
+            let _ = write_callback_page(&mut stream, 400, "Callback request target is invalid.");
             return Ok(None);
         };
         if parsed.path() != self.expected_path {
-            let _ = write_callback_page(&mut stream, 404, "Callback route not found.", &cors);
+            let _ = write_callback_page(&mut stream, 404, "Callback route not found.");
             return Ok(None);
         }
         let state = query_value(&parsed, "state");
         // The state is checked before anything else is believed, so a forged
         // request can neither complete nor abort someone else's login.
         if !self.expected_state.is_empty() && !constant_time_eq(&state, &self.expected_state) {
-            let _ = write_callback_page(&mut stream, 400, "State mismatch.", &cors);
+            let _ = write_callback_page(&mut stream, 400, "State mismatch.");
             return Ok(None);
         }
         let error = query_value(&parsed, "error");
@@ -1144,13 +1065,12 @@ impl LoopbackCallbackServer {
                 &mut stream,
                 400,
                 &format!("Sign-in did not complete: {reason}"),
-                &cors,
             );
             return Ok(Some(CallbackOutcome::Denied(reason)));
         }
         let code = query_value(&parsed, "code");
         if code.is_empty() {
-            let _ = write_callback_page(&mut stream, 400, "Missing authorization code.", &cors);
+            let _ = write_callback_page(&mut stream, 400, "Missing authorization code.");
             return Ok(None);
         }
         // The browser waits on this connection while the code is exchanged,
@@ -1158,7 +1078,6 @@ impl LoopbackCallbackServer {
         Ok(Some(CallbackOutcome::Authorized(PendingCallback {
             response: AuthorizationResponse { code, state },
             stream,
-            cors,
         })))
     }
 }
@@ -1177,7 +1096,6 @@ pub enum CallbackOutcome {
 pub struct PendingCallback {
     pub response: AuthorizationResponse,
     stream: TcpStream,
-    cors: Vec<(String, String)>,
 }
 
 impl PendingCallback {
@@ -1190,12 +1108,9 @@ impl PendingCallback {
                 &format!(
                     "Signed in to {provider}. You can close this window and return to GoshCoder."
                 ),
-                &self.cors,
             ),
             // Every error already names its provider.
-            Err(error) => {
-                write_callback_page(&mut self.stream, 502, &error.to_string(), &self.cors)
-            }
+            Err(error) => write_callback_page(&mut self.stream, 502, &error.to_string()),
         };
     }
 }
@@ -1227,8 +1142,6 @@ enum CallbackRead {
         line: String,
         /// The `Host` header, checked against DNS rebinding.
         host: Option<String>,
-        /// The `Origin` header, which only a CORS-enabled server reads.
-        origin: Option<String>,
     },
     Reject {
         status: u16,
@@ -1301,16 +1214,6 @@ fn read_callback_request(
             message: "Callback request was not UTF-8.",
         });
     };
-    let origin = request
-        .lines()
-        .skip(1)
-        .take_while(|line| !line.is_empty())
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("origin")
-                .then(|| value.trim().to_owned())
-        });
     match request
         .lines()
         .next()
@@ -1324,7 +1227,6 @@ fn read_callback_request(
                     .eq_ignore_ascii_case("host")
                     .then(|| value.trim().to_owned())
             }),
-            origin,
         }),
         None => Ok(CallbackRead::Reject {
             status: 400,
@@ -1333,46 +1235,7 @@ fn read_callback_request(
     }
 }
 
-/// pi-grok-cli's CORS grant for a trusted xAI origin.
-fn cors_headers(origin: &str) -> Vec<(String, String)> {
-    [
-        ("Access-Control-Allow-Origin", origin),
-        ("Access-Control-Allow-Methods", "GET, OPTIONS"),
-        ("Access-Control-Allow-Headers", "Content-Type"),
-        ("Access-Control-Allow-Private-Network", "true"),
-        ("Vary", "Origin"),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-    .collect()
-}
-
-fn write_header_lines(headers: &[(String, String)]) -> String {
-    headers
-        .iter()
-        .map(|(name, value)| format!("{name}: {value}\r\n"))
-        .collect()
-}
-
-fn write_empty_response(
-    stream: &mut TcpStream,
-    status: u16,
-    headers: &[(String, String)],
-) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
-        write_header_lines(headers)
-    )?;
-    stream.flush()
-}
-
-fn write_callback_page(
-    stream: &mut TcpStream,
-    status: u16,
-    message: &str,
-    headers: &[(String, String)],
-) -> io::Result<()> {
+fn write_callback_page(stream: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
     let escaped = escape_html(message);
     let (heading, accent) = if status < 400 {
         ("You're signed in", "#16a34a")
@@ -1407,8 +1270,7 @@ fn write_callback_page(
         stream,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
          Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n\
-         {}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        write_header_lines(headers),
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     stream.flush()
@@ -1456,89 +1318,6 @@ pub struct LoopbackLoginRequest {
     pub callback_host: String,
     pub callback_port: u16,
     pub callback_path: String,
-    /// How a pasted redirect or code is judged.
-    pub manual_input: ManualInputPolicy,
-}
-
-/// How [`run_loopback_login`] treats what the user pastes instead of
-/// letting the browser reach the loopback listener.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ManualInputPolicy {
-    /// Any code is accepted; a state, when one is pasted, must match.
-    #[default]
-    Lenient,
-    /// pi-grok-cli's rule: a pasted callback URL or query must carry the
-    /// matching state, and a bare value is accepted only when it looks like
-    /// xAI's one-time code (`^[A-Za-z0-9._~-]{32,2048}$`). Anything else is
-    /// reported and ignored while the browser callback keeps waiting.
-    StateOrOneTimeCode,
-}
-
-/// What a strictly judged paste carried.
-#[derive(Debug, Eq, PartialEq)]
-pub enum ManualCallback {
-    Code(String),
-    Denied(String),
-}
-
-fn is_one_time_code(value: &str) -> bool {
-    (32..=2048).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'-'))
-}
-
-fn strict_callback_params<'a>(
-    pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
-    expected_state: &str,
-) -> std::result::Result<ManualCallback, String> {
-    let mut fields = BTreeMap::new();
-    for (name, value) in pairs {
-        fields
-            .entry(name.into_owned())
-            .or_insert_with(|| value.into_owned());
-    }
-    let state = fields.get("state").filter(|state| !state.is_empty());
-    let Some(state) = state else {
-        return Err("OAuth state is missing.".to_owned());
-    };
-    if !constant_time_eq(state, expected_state) {
-        return Err("OAuth state did not match.".to_owned());
-    }
-    let non_empty = |name: &str| fields.get(name).filter(|value| !value.is_empty()).cloned();
-    if let Some(error) = non_empty("error") {
-        return Ok(ManualCallback::Denied(
-            non_empty("error_description").unwrap_or(error),
-        ));
-    }
-    non_empty("code")
-        .map(ManualCallback::Code)
-        .ok_or_else(|| "Callback did not include an authorization code or OAuth error.".to_owned())
-}
-
-/// pi-grok-cli `parseManualCallback`.
-pub fn parse_strict_manual_input(
-    input: &str,
-    expected_state: &str,
-    callback_path: &str,
-) -> std::result::Result<ManualCallback, String> {
-    let value = input.trim();
-    if value.is_empty() {
-        return Err("Pasted callback was empty.".to_owned());
-    }
-    if let Ok(url) = Url::parse(value) {
-        if url.path() != callback_path {
-            return Err("Callback URL path was not recognized.".to_owned());
-        }
-        return strict_callback_params(url.query_pairs(), expected_state);
-    }
-    if !value.contains('=') && is_one_time_code(value) {
-        return Ok(ManualCallback::Code(value.to_owned()));
-    }
-    strict_callback_params(
-        url::form_urlencoded::parse(value.trim_start_matches('?').as_bytes()),
-        expected_state,
-    )
 }
 
 fn spawn_manual_prompt(
@@ -1614,12 +1393,12 @@ pub fn run_loopback_login_with_server<T>(
         kind: OAuthPromptKind::ManualCode,
         message: "Waiting for the browser. Or paste the redirect URL / authorization code:"
             .to_owned(),
-        placeholder: request.redirect_uri.clone(),
+        placeholder: request.redirect_uri,
         options: Vec::new(),
         cancellation: manual_cancellation,
     };
-    // `None` once a strictly judged paste was ignored: like upstream, the
-    // prompt is asked once and the browser callback keeps the login alive.
+    // `None` once the prompt has answered with nothing usable: it is asked
+    // once, and the browser callback keeps the login alive.
     let mut manual_receiver = Some(spawn_manual_prompt(&interaction, prompt)?);
 
     let code = loop {
@@ -1672,32 +1451,6 @@ pub fn run_loopback_login_with_server<T>(
                 "Still waiting for the browser sign-in; press Ctrl-C to cancel.",
             ));
             continue;
-        }
-        if request.manual_input == ManualInputPolicy::StateOrOneTimeCode {
-            match parse_strict_manual_input(&input, &request.expected_state, &request.callback_path)
-            {
-                Ok(ManualCallback::Code(code)) => break code,
-                Ok(ManualCallback::Denied(reason)) => {
-                    return Err(OAuthError::Callback(format!(
-                        "{} sign-in was not authorized in the browser: {reason}",
-                        request.provider_name
-                    )));
-                }
-                // A stray paste must not end a login the browser can still
-                // complete. Without a listener nothing else can.
-                Err(reason) => {
-                    if server.is_none() {
-                        return Err(OAuthError::Callback(format!(
-                            "the pasted callback was not accepted: {reason}"
-                        )));
-                    }
-                    interaction.notify(OAuthEvent::progress(format!(
-                        "Ignored pasted callback: {reason} Paste the complete callback URL or xAI's one-time code."
-                    )));
-                    manual_receiver = None;
-                    continue;
-                }
-            }
         }
         if let Some(reason) = redirect_error(&input) {
             return Err(OAuthError::Callback(format!(
@@ -2106,14 +1859,12 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// URLs and public client IDs used by the five concrete Go OAuth flows.
+/// URLs used by the OAuth flows.
 ///
 /// Every field is public so integration tests can point a flow at a local
 /// fake server without changing global process state.
 #[derive(Clone)]
 pub struct OAuthEndpoints {
-    pub anthropic_authorize_url: Url,
-    pub anthropic_token_url: Url,
     pub kimi_default_oauth_host: Url,
     pub codex_authorize_url: Url,
     pub codex_token_url: Url,
@@ -2121,8 +1872,6 @@ pub struct OAuthEndpoints {
     pub codex_device_token_url: Url,
     pub codex_device_verify_url: Url,
     pub xai_issuer_url: Url,
-    pub meta_auth_base_url: Url,
-    pub meta_api_base_url: Url,
     pub openrouter_authorize_url: Url,
     pub openrouter_key_url: Url,
     /// github.com, where Copilot's device login runs.
@@ -2136,8 +1885,6 @@ pub struct OAuthEndpoints {
 impl Default for OAuthEndpoints {
     fn default() -> Self {
         Self {
-            anthropic_authorize_url: fixed_url("https://claude.ai/oauth/authorize"),
-            anthropic_token_url: fixed_url("https://platform.claude.com/v1/oauth/token"),
             kimi_default_oauth_host: fixed_url("https://auth.kimi.com"),
             codex_authorize_url: fixed_url("https://auth.openai.com/oauth/authorize"),
             codex_token_url: fixed_url("https://auth.openai.com/oauth/token"),
@@ -2149,8 +1896,6 @@ impl Default for OAuthEndpoints {
             ),
             codex_device_verify_url: fixed_url("https://auth.openai.com/codex/device"),
             xai_issuer_url: fixed_url("https://auth.x.ai"),
-            meta_auth_base_url: fixed_url("https://auth.meta.com"),
-            meta_api_base_url: fixed_url("https://api.meta.ai"),
             openrouter_authorize_url: fixed_url("https://openrouter.ai/auth"),
             openrouter_key_url: fixed_url("https://openrouter.ai/api/v1/auth/keys"),
             github_url: fixed_url("https://github.com"),
@@ -2251,16 +1996,11 @@ impl OAuthClient {
     ) -> Result<Credential> {
         cancellation.check()?;
         match provider {
-            OAuthProviderId::Anthropic => {
-                self.login_anthropic(interaction, environment, cancellation)
-            }
             OAuthProviderId::KimiCoding => self.login_kimi(interaction, environment, cancellation),
-            OAuthProviderId::Meta => self.login_meta(interaction, environment, cancellation),
             OAuthProviderId::OpenAiCodex => {
                 self.login_codex(interaction, environment, cancellation)
             }
             OAuthProviderId::Xai => self.login_xai(interaction, environment, cancellation),
-            OAuthProviderId::GrokCli => self.login_grok_cli(interaction, environment, cancellation),
             OAuthProviderId::OpenRouter => {
                 self.login_openrouter(interaction, environment, cancellation)
             }
@@ -2297,12 +2037,9 @@ impl OAuthClient {
     ) -> Result<Credential> {
         cancellation.check()?;
         match provider {
-            OAuthProviderId::Anthropic => self.refresh_anthropic(current, cancellation),
             OAuthProviderId::KimiCoding => self.refresh_kimi(current, environment, cancellation),
-            OAuthProviderId::Meta => self.refresh_meta(current, environment, cancellation),
             OAuthProviderId::OpenAiCodex => self.refresh_codex(current, cancellation),
             OAuthProviderId::Xai => self.refresh_xai(current, environment, cancellation),
-            OAuthProviderId::GrokCli => self.refresh_grok_cli(current, environment, cancellation),
             // The minted key does not expire; pi's refresh returns it as is.
             OAuthProviderId::OpenRouter => Ok(current.clone()),
             OAuthProviderId::GithubCopilot => self.refresh_copilot(current, cancellation),
@@ -2448,33 +2185,6 @@ impl OAuthClient {
         )
     }
 
-    fn post_json_with_headers(
-        &self,
-        url: &Url,
-        payload: Value,
-        mut headers: BTreeMap<String, String>,
-        cancellation: &CancellationToken,
-    ) -> Result<OAuthResponse> {
-        headers.insert("Content-Type".to_owned(), "application/json".to_owned());
-        headers.insert("Accept".to_owned(), "application/json".to_owned());
-        let body = serde_json::to_vec(&payload).map_err(|_| {
-            OAuthError::InvalidConfiguration("could not encode OAuth JSON request".to_owned())
-        })?;
-        headers
-            .entry("User-Agent".to_owned())
-            .or_insert_with(|| OAUTH_USER_AGENT.to_owned());
-        self.transport.execute(
-            OAuthRequest {
-                method: Method::POST,
-                url: url.clone(),
-                headers,
-                body,
-                timeout: self.token_request_timeout,
-            },
-            cancellation,
-        )
-    }
-
     fn get_json(
         &self,
         url: &Url,
@@ -2549,227 +2259,7 @@ fn xai_client_id(environment: &dyn OAuthEnvironment) -> String {
         .unwrap_or_else(|| XAI_DEFAULT_CLIENT_ID.to_owned())
 }
 
-fn meta_client_id(environment: &dyn OAuthEnvironment) -> String {
-    environment
-        .value("GOSHCODER_META_OAUTH_CLIENT_ID")
-        .unwrap_or_else(|| META_DEFAULT_CLIENT_ID.to_owned())
-}
-
 impl OAuthClient {
-    /// Builds Anthropic's registered PKCE authorization URL.
-    pub fn anthropic_authorization_url(&self, pkce: &PkcePair, redirect_uri: &str) -> Url {
-        append_query(
-            &self.endpoints.anthropic_authorize_url,
-            &[
-                ("code", "true"),
-                ("client_id", ANTHROPIC_CLIENT_ID),
-                ("response_type", "code"),
-                ("redirect_uri", redirect_uri),
-                ("scope", ANTHROPIC_SCOPES),
-                ("code_challenge", pkce.challenge()),
-                ("code_challenge_method", "S256"),
-                // Anthropic's flow uses the verifier as state and returns it
-                // to its token endpoint as well.
-                ("state", pkce.verifier()),
-            ],
-        )
-    }
-
-    fn login_anthropic(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let method = interaction.prompt(OAuthPrompt {
-            kind: OAuthPromptKind::Select,
-            message: "Select the Anthropic login method:".to_owned(),
-            placeholder: String::new(),
-            options: vec![
-                OAuthPromptOption {
-                    id: "browser".to_owned(),
-                    label: "Browser login (default)".to_owned(),
-                    description: String::new(),
-                },
-                OAuthPromptOption {
-                    id: "copy_code".to_owned(),
-                    label: "Copy code login (headless)".to_owned(),
-                    description: "for a machine whose browser cannot reach this one".to_owned(),
-                },
-            ],
-            cancellation: cancellation.clone(),
-        })?;
-        cancellation.check()?;
-        match method.as_str() {
-            "" | "browser" => self.login_anthropic_browser(interaction, environment, cancellation),
-            "copy_code" => self.login_anthropic_copy_code(interaction, cancellation),
-            _ => Err(OAuthError::InvalidConfiguration(format!(
-                "unknown Anthropic login method {method:?}"
-            ))),
-        }
-    }
-
-    /// pi's `loginAnthropicCopyCode`: Anthropic's own page shows the code,
-    /// so a login on a remote or headless machine needs no loopback at all.
-    fn login_anthropic_copy_code(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let pkce = generate_pkce();
-        interaction.notify(OAuthEvent {
-            instructions:
-                "Complete login in your browser, then copy the code Anthropic shows and paste it here."
-                    .to_owned(),
-            ..OAuthEvent::authorization_url(
-                &self.anthropic_authorization_url(&pkce, ANTHROPIC_COPY_CODE_REDIRECT_URI),
-            )
-        });
-        let _ = self
-            .browser
-            .open(&self.anthropic_authorization_url(&pkce, ANTHROPIC_COPY_CODE_REDIRECT_URI));
-        let input = interaction.prompt(OAuthPrompt {
-            kind: OAuthPromptKind::ManualCode,
-            message: "Paste the code Anthropic shows after you sign in:".to_owned(),
-            placeholder: "code#state".to_owned(),
-            options: Vec::new(),
-            cancellation: cancellation.clone(),
-        })?;
-        let parsed =
-            parse_authorization_input(&input).ok_or(OAuthError::InvalidAuthorizationInput)?;
-        if !parsed.state.is_empty() && !constant_time_eq(&parsed.state, pkce.verifier()) {
-            return Err(OAuthError::StateMismatch);
-        }
-        interaction.notify(OAuthEvent::progress(
-            "Exchanging the authorization code for tokens...",
-        ));
-        self.exchange_anthropic_code(
-            &parsed.code,
-            pkce.verifier(),
-            ANTHROPIC_COPY_CODE_REDIRECT_URI,
-            cancellation,
-        )
-    }
-
-    fn exchange_anthropic_code(
-        &self,
-        code: &str,
-        verifier: &str,
-        redirect_uri: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let response = self.post_json(
-            &self.endpoints.anthropic_token_url,
-            json!({
-                "grant_type": "authorization_code",
-                "client_id": ANTHROPIC_CLIENT_ID,
-                "code": code,
-                "state": verifier,
-                "redirect_uri": redirect_uri,
-                "code_verifier": verifier,
-            }),
-            cancellation,
-        )?;
-        let token = self.successful_token(OAuthProviderId::Anthropic, "exchange", response)?;
-        credential_from_token(
-            OAuthProviderId::Anthropic.display_name(),
-            "exchange",
-            token,
-            self.clock.now_ms(),
-            ANTHROPIC_REFRESH_SKEW,
-        )
-    }
-
-    fn login_anthropic_browser(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let pkce = generate_pkce();
-        let host = callback_host(environment);
-        // pi's anthropic.ts: Anthropic accepts any loopback port, so a busy
-        // 53692 falls back to a free one rather than sending the browser's
-        // code to whatever holds the port.
-        let server = LoopbackCallbackServer::bind(
-            &host,
-            ANTHROPIC_CALLBACK_PORT,
-            ANTHROPIC_CALLBACK_PATH,
-            pkce.verifier(),
-        )
-        .or_else(|_| {
-            LoopbackCallbackServer::bind(&host, 0, ANTHROPIC_CALLBACK_PATH, pkce.verifier())
-        });
-        let redirect_uri = match server.as_ref().map(LoopbackCallbackServer::local_addr) {
-            Ok(Ok(address)) if address.port() != ANTHROPIC_CALLBACK_PORT => {
-                format!(
-                    "http://localhost:{}{ANTHROPIC_CALLBACK_PATH}",
-                    address.port()
-                )
-            }
-            _ => ANTHROPIC_REDIRECT_URI.to_owned(),
-        };
-        let server = match server {
-            Ok(server) => Some(server),
-            Err(error) => {
-                interaction.notify(OAuthEvent::info(format!(
-                    "Could not listen for the browser callback ({error}). Complete login in the browser and paste the redirect URL below."
-                )));
-                None
-            }
-        };
-        let authorization_url = self.anthropic_authorization_url(&pkce, &redirect_uri);
-        let exchange_redirect_uri = redirect_uri.clone();
-        run_loopback_login_with_server(
-            interaction,
-            self.browser.clone(),
-            cancellation,
-            LoopbackLoginRequest {
-                provider_name: OAuthProviderId::Anthropic.display_name(),
-                authorization_url,
-                redirect_uri,
-                expected_state: pkce.verifier().to_owned(),
-                callback_host: host,
-                callback_port: ANTHROPIC_CALLBACK_PORT,
-                callback_path: ANTHROPIC_CALLBACK_PATH.to_owned(),
-                manual_input: ManualInputPolicy::Lenient,
-            },
-            server,
-            |code| {
-                self.exchange_anthropic_code(
-                    &code,
-                    pkce.verifier(),
-                    &exchange_redirect_uri,
-                    cancellation,
-                )
-            },
-        )
-    }
-
-    fn refresh_anthropic(
-        &self,
-        current: &Credential,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let response = self.post_json(
-            &self.endpoints.anthropic_token_url,
-            json!({
-                "grant_type": "refresh_token",
-                "client_id": ANTHROPIC_CLIENT_ID,
-                "refresh_token": current.refresh(),
-            }),
-            cancellation,
-        )?;
-        let token = self.successful_token(OAuthProviderId::Anthropic, "refresh", response)?;
-        credential_from_token(
-            OAuthProviderId::Anthropic.display_name(),
-            "refresh",
-            token,
-            self.clock.now_ms(),
-            ANTHROPIC_REFRESH_SKEW,
-        )
-    }
-
     fn login_kimi(
         &self,
         interaction: Arc<dyn OAuthInteraction>,
@@ -3563,7 +3053,6 @@ impl OAuthClient {
                 callback_host: host,
                 callback_port: port,
                 callback_path: path,
-                manual_input: ManualInputPolicy::Lenient,
             },
             Some(server),
             |code| self.exchange_openrouter_code(&code, pkce.verifier(), cancellation),
@@ -3673,7 +3162,6 @@ impl OAuthClient {
                 callback_host: callback_host(environment),
                 callback_port: CODEX_CALLBACK_PORT,
                 callback_path: CODEX_CALLBACK_PATH.to_owned(),
-                manual_input: ManualInputPolicy::Lenient,
             },
             |code| {
                 self.exchange_codex_code(&code, pkce.verifier(), CODEX_REDIRECT_URI, cancellation)
@@ -4081,7 +3569,6 @@ impl OAuthClient {
                 callback_host: callback_host(environment),
                 callback_port: XAI_CALLBACK_PORT,
                 callback_path: XAI_CALLBACK_PATH.to_owned(),
-                manual_input: ManualInputPolicy::Lenient,
             },
             |code| {
                 let response = self.post_form(
@@ -4271,491 +3758,6 @@ impl OAuthClient {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Grok CLI (pi-grok-cli v0.9.3 `src/auth/oauth.ts` and `src/auth/config.ts`)
-//
-// The same auth.x.ai issuer and discovery as xAI above, with the official
-// Grok CLI's parameters: its own callback port with an ephemeral fallback,
-// `plan=generic` on the authorization URL, a PKCE exchange that sends only
-// the verifier, a CORS-answering callback listener, a stricter manual paste,
-// and 400/401/403 refresh failures treated as a revoked login.
-
-const GROK_CLI_DEFAULT_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
-const GROK_CLI_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
-const GROK_CLI_CALLBACK_PORT: u16 = 56122;
-const GROK_CLI_CALLBACK_PATH: &str = "/callback";
-/// Stored expiries run this far ahead of the token's real one, as
-/// upstream's `REFRESH_SKEW_MS` makes them.
-const GROK_CLI_REFRESH_SKEW: Duration = Duration::from_secs(120);
-const GROK_CLI_DEVICE_TIMEOUT: Duration = Duration::from_secs(1800);
-/// xAI's account pages probe the loopback listener from these origins.
-pub const GROK_CLI_CORS_ORIGINS: &[&str] = &["https://accounts.x.ai", "https://auth.x.ai"];
-const GROK_CLI_TOKEN_ENV_MESSAGE: &str =
-    "Unset GROK_CLI_OAUTH_TOKEN before logging in to Grok CLI.";
-
-fn grok_cli_client_id(environment: &dyn OAuthEnvironment) -> String {
-    environment
-        .value("PI_GROK_CLI_OAUTH_CLIENT_ID")
-        .unwrap_or_else(|| GROK_CLI_DEFAULT_CLIENT_ID.to_owned())
-}
-
-fn grok_cli_scope(environment: &dyn OAuthEnvironment) -> String {
-    environment
-        .value("PI_GROK_CLI_OAUTH_SCOPE")
-        .unwrap_or_else(|| GROK_CLI_SCOPE.to_owned())
-}
-
-fn grok_cli_callback_host(environment: &dyn OAuthEnvironment) -> String {
-    environment
-        .value("PI_GROK_CLI_CALLBACK_HOST")
-        .unwrap_or_else(|| callback_host(environment))
-}
-
-fn grok_cli_callback_port(environment: &dyn OAuthEnvironment) -> u16 {
-    environment
-        .value("PI_GROK_CLI_CALLBACK_PORT")
-        .and_then(|port| port.trim().parse().ok())
-        .unwrap_or(GROK_CLI_CALLBACK_PORT)
-}
-
-/// upstream `validateEndpoint`: HTTPS on x.ai or a subdomain. An endpoint
-/// on the configured issuer's own origin is accepted too, so a test issuer
-/// on loopback works the way the xAI flow's pinning allows.
-fn grok_cli_trusted_endpoint(issuer: &Url, value: &str) -> Option<Url> {
-    if let Some(pinned) = pin_xai_endpoint(issuer, value) {
-        return Some(pinned);
-    }
-    let url = Url::parse(value).ok()?;
-    let host = url.host_str()?.to_ascii_lowercase();
-    (url.scheme() == "https" && (host == "x.ai" || host.ends_with(".x.ai"))).then_some(url)
-}
-
-/// upstream `stringField` (pi-grok-cli 91e1468): a token field counts only
-/// when it is a string, so a number or a boolean reads as absent instead of
-/// becoming a token.
-fn grok_cli_token_field(payload: &Value, field: &str) -> Option<String> {
-    payload.get(field)?.as_str().map(str::to_owned)
-}
-
-fn grok_cli_discovery(endpoints: &XaiEndpoints) -> Value {
-    json!({
-        "authorization_endpoint": endpoints.authorize.as_str(),
-        "token_endpoint": endpoints.token.as_str(),
-        "device_authorization_endpoint": endpoints.device.as_str(),
-    })
-}
-
-fn grok_cli_base_url(environment: &dyn OAuthEnvironment) -> String {
-    crate::grok_cli::base_url(|name| environment.value(name))
-}
-
-impl OAuthClient {
-    /// Builds the Grok CLI browser authorization URL. `referrer` names
-    /// GoshCoder (upstream names its own package), as the xAI flow does.
-    #[allow(clippy::too_many_arguments)]
-    pub fn grok_cli_authorization_url(
-        &self,
-        endpoints: &XaiEndpoints,
-        client_id: &str,
-        scope: &str,
-        redirect_uri: &str,
-        pkce: &PkcePair,
-        state: &str,
-        nonce: &str,
-    ) -> Url {
-        append_query(
-            &endpoints.authorize,
-            &[
-                ("response_type", "code"),
-                ("client_id", client_id),
-                ("redirect_uri", redirect_uri),
-                ("scope", scope),
-                ("code_challenge", pkce.challenge()),
-                ("code_challenge_method", "S256"),
-                ("state", state),
-                ("nonce", nonce),
-                ("plan", "generic"),
-                ("referrer", "goshcoder"),
-            ],
-        )
-    }
-
-    fn login_grok_cli(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        // The environment token would shadow whatever this login stores.
-        if environment.value(crate::grok_cli::TOKEN_ENV).is_some() {
-            return Err(OAuthError::InvalidConfiguration(
-                GROK_CLI_TOKEN_ENV_MESSAGE.to_owned(),
-            ));
-        }
-        let endpoints = self.discover_xai_endpoints(cancellation)?;
-        let method = interaction.prompt(OAuthPrompt {
-            kind: OAuthPromptKind::Select,
-            message: "Select Grok CLI login method:".to_owned(),
-            placeholder: String::new(),
-            options: vec![
-                OAuthPromptOption {
-                    id: "browser".to_owned(),
-                    label: "Browser login (default)".to_owned(),
-                    description: "Opens accounts.x.ai and waits on a loopback callback.".to_owned(),
-                },
-                OAuthPromptOption {
-                    id: "device".to_owned(),
-                    label: "Device code login (headless)".to_owned(),
-                    description: "Shows a code to enter at accounts.x.ai.".to_owned(),
-                },
-            ],
-            cancellation: cancellation.clone(),
-        })?;
-        cancellation.check()?;
-        match method.as_str() {
-            "" | "browser" => {
-                self.login_grok_cli_browser(interaction, environment, &endpoints, cancellation)
-            }
-            "device" | "device_code" => {
-                self.login_grok_cli_device(interaction, environment, &endpoints, cancellation)
-            }
-            _ => Err(OAuthError::InvalidConfiguration(format!(
-                "unknown Grok CLI login method {method:?}"
-            ))),
-        }
-    }
-
-    fn login_grok_cli_browser(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        endpoints: &XaiEndpoints,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let client_id = grok_cli_client_id(environment);
-        let scope = grok_cli_scope(environment);
-        let host = grok_cli_callback_host(environment);
-        let port = grok_cli_callback_port(environment);
-        let pkce = generate_pkce();
-        let state = random_state();
-        let nonce = random_state();
-        // The registered port first; when another login holds it, any free
-        // port, since the redirect URI names whichever one was bound.
-        let bound = LoopbackCallbackServer::bind(&host, port, GROK_CLI_CALLBACK_PATH, &state)
-            .or_else(|first| {
-                LoopbackCallbackServer::bind(&host, 0, GROK_CLI_CALLBACK_PATH, &state).map_err(
-                    |second| {
-                        OAuthError::Callback(format!(
-                            "could not bind {host}:{port} or an ephemeral port: {second} (initial error: {first})"
-                        ))
-                    },
-                )
-            });
-        let (server, bound_port) = match bound {
-            Ok(server) => {
-                let bound_port = server.local_addr()?.port();
-                (
-                    Some(server.with_cors_origins(GROK_CLI_CORS_ORIGINS)),
-                    bound_port,
-                )
-            }
-            Err(error) => {
-                interaction.notify(OAuthEvent::info(format!(
-                    "{error}. Complete login in the browser and paste the callback URL or one-time code below."
-                )));
-                (None, port)
-            }
-        };
-        let redirect_host = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-        let redirect_uri = format!("http://{redirect_host}:{bound_port}{GROK_CLI_CALLBACK_PATH}");
-        let authorization_url = self.grok_cli_authorization_url(
-            endpoints,
-            &client_id,
-            &scope,
-            &redirect_uri,
-            &pkce,
-            &state,
-            &nonce,
-        );
-        run_loopback_login_with_server(
-            interaction,
-            self.browser.clone(),
-            cancellation,
-            LoopbackLoginRequest {
-                provider_name: OAuthProviderId::GrokCli.display_name(),
-                authorization_url,
-                redirect_uri: redirect_uri.clone(),
-                expected_state: state,
-                callback_host: host,
-                callback_port: bound_port,
-                callback_path: GROK_CLI_CALLBACK_PATH.to_owned(),
-                manual_input: ManualInputPolicy::StateOrOneTimeCode,
-            },
-            server,
-            |code| {
-                let response = self.post_form(
-                    &endpoints.token,
-                    fields([
-                        ("grant_type", "authorization_code".to_owned()),
-                        ("client_id", client_id.clone()),
-                        ("code", code),
-                        ("redirect_uri", redirect_uri.clone()),
-                        ("code_verifier", pkce.verifier().to_owned()),
-                    ]),
-                    cancellation,
-                )?;
-                let payload = self.grok_cli_payload("exchange", response)?;
-                self.grok_cli_login_credential("exchange", &payload, endpoints, environment)
-            },
-        )
-    }
-
-    fn login_grok_cli_device(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        endpoints: &XaiEndpoints,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let provider = OAuthProviderId::GrokCli.display_name();
-        let client_id = grok_cli_client_id(environment);
-        let response = self.post_form(
-            &endpoints.device,
-            fields([
-                ("client_id", client_id.clone()),
-                ("scope", grok_cli_scope(environment)),
-            ]),
-            cancellation,
-        )?;
-        if !(200..300).contains(&response.status) {
-            return Err(operation_failure(
-                provider,
-                "device authorization",
-                &response,
-            ));
-        }
-        let invalid = || OAuthError::InvalidTokenResponse {
-            provider,
-            operation: "device authorization",
-        };
-        let device: DeviceAuthorization =
-            serde_json::from_slice(&response.body).map_err(|_| invalid())?;
-        let verification = if device.verification_uri_complete.is_empty() {
-            device.verification_uri.as_str()
-        } else {
-            device.verification_uri_complete.as_str()
-        };
-        if device.device_code.is_empty() || device.user_code.is_empty() || verification.is_empty() {
-            return Err(invalid());
-        }
-        let verification = grok_cli_trusted_endpoint(&self.endpoints.xai_issuer_url, verification)
-            .ok_or_else(|| {
-                OAuthError::InvalidConfiguration(format!(
-                    "Refusing non-xAI OAuth verification_uri: {verification}"
-                ))
-            })?;
-        let interval = reported_device_interval(device.interval, DEFAULT_DEVICE_INTERVAL);
-        let timeout = reported_device_timeout(device.expires_in, GROK_CLI_DEVICE_TIMEOUT);
-        interaction.notify(OAuthEvent::device_code(
-            device.user_code.clone(),
-            verification.to_string(),
-            interval,
-            timeout,
-        ));
-        interaction.notify(OAuthEvent::progress(
-            "Waiting for xAI device authorization...",
-        ));
-        // Upstream waits one interval before every poll, the first included.
-        poll_device_code(
-            self.clock.as_ref(),
-            cancellation,
-            DevicePollingPolicy::new(interval, timeout).wait_before_first_poll(),
-            || {
-                let response = self.post_form(
-                    &endpoints.token,
-                    fields([
-                        ("grant_type", XAI_DEVICE_GRANT.to_owned()),
-                        ("client_id", client_id.clone()),
-                        ("device_code", device.device_code.clone()),
-                    ]),
-                    cancellation,
-                )?;
-                if (200..300).contains(&response.status) {
-                    let payload = self.grok_cli_payload("device poll", response)?;
-                    return self
-                        .grok_cli_login_credential("device poll", &payload, endpoints, environment)
-                        .map(DevicePoll::Complete);
-                }
-                match parse_device_failure(&response).error.as_str() {
-                    "authorization_pending" => Ok(DevicePoll::Pending),
-                    "slow_down" => Ok(DevicePoll::SlowDown(None)),
-                    "expired_token" => Err(OAuthError::DeviceExpired { provider }),
-                    "access_denied" => Err(OAuthError::DeviceDenied { provider }),
-                    _ => Err(operation_failure(
-                        provider,
-                        "device token request",
-                        &response,
-                    )),
-                }
-            },
-        )
-    }
-
-    fn refresh_grok_cli(
-        &self,
-        current: &Credential,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let provider = OAuthProviderId::GrokCli.display_name();
-        let stored = current
-            .extra_string("tokenEndpoint")
-            .filter(|endpoint| !endpoint.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                current
-                    .extra("discovery")
-                    .and_then(|discovery| json_string(discovery, "token_endpoint"))
-            });
-        let token_endpoint = match stored {
-            Some(endpoint) => grok_cli_trusted_endpoint(&self.endpoints.xai_issuer_url, &endpoint)
-                .ok_or_else(|| {
-                    OAuthError::InvalidConfiguration(format!(
-                        "Refusing non-xAI OAuth token_endpoint: {endpoint}"
-                    ))
-                })?,
-            None => self.discover_xai_endpoints(cancellation)?.token,
-        };
-        if current.refresh().is_empty() {
-            return Err(OAuthError::Unauthorized {
-                provider,
-                operation: "refresh",
-                detail: Some("Missing refresh_token. Re-login required.".to_owned()),
-            });
-        }
-        let response = self.post_form(
-            &token_endpoint,
-            fields([
-                ("grant_type", "refresh_token".to_owned()),
-                ("client_id", grok_cli_client_id(environment)),
-                ("refresh_token", current.refresh().to_owned()),
-            ]),
-            cancellation,
-        )?;
-        // Upstream treats 400 like 401 and 403: the refresh token is spent
-        // or revoked and only a new login helps.
-        if matches!(response.status, 400 | 401 | 403) {
-            let detail = truncate_response(&response.body, 500);
-            return Err(OAuthError::Unauthorized {
-                provider,
-                operation: "refresh",
-                detail: (!detail.is_empty()).then_some(detail),
-            });
-        }
-        let payload = self.grok_cli_payload("refresh", response)?;
-        let access = grok_cli_token_field(&payload, "access_token").unwrap_or_default();
-        if access.is_empty() {
-            return Err(OAuthError::Unauthorized {
-                provider,
-                operation: "refresh",
-                detail: Some("the refresh returned no access_token".to_owned()),
-            });
-        }
-        let refresh = grok_cli_token_field(&payload, "refresh_token")
-            .filter(|refresh| !refresh.is_empty())
-            .unwrap_or_else(|| current.refresh().to_owned());
-        let mut refreshed = current.clone();
-        refreshed.set_access(access);
-        refreshed.set_refresh(refresh);
-        refreshed.set_expires_at_ms(self.grok_cli_expiry(&payload));
-        let id_token = grok_cli_token_field(&payload, "id_token")
-            .or_else(|| current.extra_string("idToken").map(str::to_owned))
-            .unwrap_or_default();
-        let token_type = grok_cli_token_field(&payload, "token_type")
-            .or_else(|| current.extra_string("tokenType").map(str::to_owned))
-            .unwrap_or_else(|| "Bearer".to_owned());
-        for (name, value) in [
-            ("tokenEndpoint", Value::String(token_endpoint.to_string())),
-            ("idToken", Value::String(id_token)),
-            ("tokenType", Value::String(token_type)),
-            ("baseUrl", Value::String(grok_cli_base_url(environment))),
-        ] {
-            refreshed.set_extra(name, value)?;
-        }
-        Ok(refreshed)
-    }
-
-    fn grok_cli_payload(&self, operation: &'static str, response: OAuthResponse) -> Result<Value> {
-        let provider = OAuthProviderId::GrokCli.display_name();
-        if !(200..300).contains(&response.status) {
-            return Err(token_error(provider, operation, &response));
-        }
-        serde_json::from_slice::<Value>(&response.body)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or(OAuthError::InvalidTokenResponse {
-                provider,
-                operation,
-            })
-    }
-
-    fn grok_cli_expiry(&self, payload: &Value) -> i64 {
-        let seconds = payload
-            .get("expires_in")
-            .and_then(json_seconds)
-            .unwrap_or(3_600.0);
-        self.clock
-            .now_ms()
-            .saturating_add((seconds * 1_000.0) as i64)
-            .saturating_sub(duration_millis(GROK_CLI_REFRESH_SKEW))
-    }
-
-    /// upstream `credentialsFromLoginPayload` plus the discovery document a
-    /// login records: both tokens are required, and the extras keep the
-    /// endpoint a later refresh uses.
-    fn grok_cli_login_credential(
-        &self,
-        operation: &'static str,
-        payload: &Value,
-        endpoints: &XaiEndpoints,
-        environment: &dyn OAuthEnvironment,
-    ) -> Result<Credential> {
-        let provider = OAuthProviderId::GrokCli.display_name();
-        let access = grok_cli_token_field(payload, "access_token").unwrap_or_default();
-        let refresh = grok_cli_token_field(payload, "refresh_token").unwrap_or_default();
-        if access.is_empty() || refresh.is_empty() {
-            return Err(OAuthError::InvalidTokenResponse {
-                provider,
-                operation,
-            });
-        }
-        let mut credential = Credential::oauth(access, refresh, self.grok_cli_expiry(payload));
-        for (name, value) in [
-            ("tokenEndpoint", Value::String(endpoints.token.to_string())),
-            ("discovery", grok_cli_discovery(endpoints)),
-            (
-                "idToken",
-                Value::String(grok_cli_token_field(payload, "id_token").unwrap_or_default()),
-            ),
-            (
-                "tokenType",
-                Value::String(
-                    grok_cli_token_field(payload, "token_type")
-                        .unwrap_or_else(|| "Bearer".to_owned()),
-                ),
-            ),
-            ("baseUrl", Value::String(grok_cli_base_url(environment))),
-        ] {
-            credential.set_extra(name, value)?;
-        }
-        Ok(credential)
-    }
-}
-
 #[derive(Default, Deserialize)]
 struct XaiDiscoveryDocument {
     #[serde(default)]
@@ -4799,394 +3801,6 @@ fn is_loopback_hostname(host: &str) -> bool {
             .parse::<std::net::IpAddr>()
             .map(|address| address.is_loopback())
             .unwrap_or(false)
-}
-
-impl OAuthClient {
-    fn meta_device_authorization_url(&self) -> Result<Url> {
-        endpoint(
-            &self.endpoints.meta_auth_base_url,
-            "/oidc/device/authorization/",
-        )
-    }
-
-    fn meta_token_url(&self) -> Result<Url> {
-        endpoint(&self.endpoints.meta_auth_base_url, "/oidc/device/token/")
-    }
-
-    fn meta_mint_url(&self) -> Result<Url> {
-        endpoint(&self.endpoints.meta_api_base_url, "/muse-code/key")
-    }
-
-    fn login_meta(
-        &self,
-        interaction: Arc<dyn OAuthInteraction>,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let client_id = meta_client_id(environment);
-        let response = self.post_form(
-            &self.meta_device_authorization_url()?,
-            fields([("client_id", client_id.clone())]),
-            cancellation,
-        )?;
-        if !(200..300).contains(&response.status) {
-            return Err(operation_failure(
-                OAuthProviderId::Meta.display_name(),
-                "device authorization",
-                &response,
-            ));
-        }
-        let device: DeviceAuthorization = serde_json::from_slice(&response.body).map_err(|_| {
-            OAuthError::InvalidTokenResponse {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "device authorization",
-            }
-        })?;
-        let verification = trusted_http_url(&device.verification_uri);
-        if device.device_code.is_empty() || device.user_code.is_empty() || verification.is_none() {
-            return Err(OAuthError::InvalidTokenResponse {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "device authorization",
-            });
-        }
-        let verification = trusted_http_url(&device.verification_uri_complete)
-            .or(verification)
-            .expect("verification URL was checked above");
-        let interval = reported_device_interval(device.interval, DEFAULT_DEVICE_INTERVAL);
-        let timeout = reported_device_timeout(device.expires_in, DEFAULT_DEVICE_TIMEOUT);
-        interaction.notify(OAuthEvent::device_code(
-            device.user_code.clone(),
-            verification.to_string(),
-            interval,
-            timeout,
-        ));
-        let grant = self.poll_meta_device_token(
-            &client_id,
-            &device.device_code,
-            interval,
-            timeout,
-            cancellation,
-        )?;
-        interaction.notify(OAuthEvent::progress("Requesting a Meta Model API key..."));
-        let minted = self.mint_meta(&grant.access_token, cancellation)?;
-        let identity_expires_at_ms = grant.expires_at_ms(self.clock.now_ms());
-        self.meta_credential(
-            grant.access_token,
-            grant.refresh_token,
-            identity_expires_at_ms,
-            minted.api_key,
-        )
-    }
-
-    fn poll_meta_device_token(
-        &self,
-        client_id: &str,
-        device_code: &str,
-        interval: Duration,
-        timeout: Duration,
-        cancellation: &CancellationToken,
-    ) -> Result<MetaTokenGrant> {
-        let token_url = self.meta_token_url()?;
-        let client_id = client_id.to_owned();
-        let device_code = device_code.to_owned();
-        poll_device_code(
-            self.clock.as_ref(),
-            cancellation,
-            DevicePollingPolicy::new(interval, timeout),
-            || {
-                let response = self.post_form(
-                    &token_url,
-                    fields([
-                        ("grant_type", META_DEVICE_GRANT.to_owned()),
-                        ("device_code", device_code.clone()),
-                        ("client_id", client_id.clone()),
-                    ]),
-                    cancellation,
-                )?;
-                if (200..300).contains(&response.status) {
-                    return parse_meta_token_grant(
-                        &response.body,
-                        OAuthProviderId::Meta.display_name(),
-                        "device poll",
-                    )
-                    .map(DevicePoll::Complete);
-                }
-                let failure = parse_device_failure(&response);
-                match failure.error.as_str() {
-                    "authorization_pending" => Ok(DevicePoll::Pending),
-                    "slow_down" => Ok(DevicePoll::SlowDown(None)),
-                    "expired_token" => Err(OAuthError::DeviceExpired {
-                        provider: OAuthProviderId::Meta.display_name(),
-                    }),
-                    "access_denied" => Err(OAuthError::DeviceDenied {
-                        provider: OAuthProviderId::Meta.display_name(),
-                    }),
-                    _ => Err(operation_failure(
-                        OAuthProviderId::Meta.display_name(),
-                        "device token request",
-                        &response,
-                    )),
-                }
-            },
-        )
-    }
-
-    fn refresh_meta(
-        &self,
-        current: &Credential,
-        environment: &dyn OAuthEnvironment,
-        cancellation: &CancellationToken,
-    ) -> Result<Credential> {
-        let identity = current.refresh();
-        let refresh_token = current
-            .extra_string(META_REFRESH_TOKEN_EXTRA)
-            .unwrap_or_default()
-            .to_owned();
-        let identity_expires = meta_identity_expiry(current);
-        let identity_usable = !identity.is_empty()
-            && (identity_expires == 0
-                || self
-                    .clock
-                    .now_ms()
-                    .saturating_add(duration_millis(MINIMUM_VALIDITY))
-                    < identity_expires);
-        if identity_usable {
-            match self.mint_meta(identity, cancellation) {
-                Ok(minted) => {
-                    return self.meta_credential(
-                        identity.to_owned(),
-                        refresh_token,
-                        identity_expires,
-                        minted.api_key,
-                    );
-                }
-                Err(error) if !error.is_unauthorized() => return Err(error),
-                Err(_) => {}
-            }
-        }
-
-        if refresh_token.is_empty() {
-            return Err(OAuthError::Unauthorized {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "refresh",
-                detail: Some("saved identity cannot be renewed".to_owned()),
-            });
-        }
-        let grant = self.meta_exchange(
-            environment,
-            fields([
-                ("grant_type", "refresh_token".to_owned()),
-                ("refresh_token", refresh_token.clone()),
-            ]),
-            "refresh",
-            cancellation,
-        )?;
-        let minted = self.mint_meta(&grant.access_token, cancellation)?;
-        let identity_expires_at_ms = grant.expires_at_ms(self.clock.now_ms());
-        self.meta_credential(
-            grant.access_token,
-            if grant.refresh_token.is_empty() {
-                refresh_token
-            } else {
-                grant.refresh_token
-            },
-            identity_expires_at_ms,
-            minted.api_key,
-        )
-    }
-
-    fn meta_exchange(
-        &self,
-        environment: &dyn OAuthEnvironment,
-        mut fields: BTreeMap<String, String>,
-        operation: &'static str,
-        cancellation: &CancellationToken,
-    ) -> Result<MetaTokenGrant> {
-        fields.insert("client_id".to_owned(), meta_client_id(environment));
-        let response = self.post_form(&self.meta_token_url()?, fields, cancellation)?;
-        if response.status == 404 {
-            // Meta uses a bare 404 for a dead refresh token.
-            return Err(OAuthError::Unauthorized {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation,
-                detail: None,
-            });
-        }
-        if !(200..300).contains(&response.status) {
-            return Err(token_error(
-                OAuthProviderId::Meta.display_name(),
-                operation,
-                &response,
-            ));
-        }
-        parse_meta_token_grant(
-            &response.body,
-            OAuthProviderId::Meta.display_name(),
-            operation,
-        )
-    }
-
-    fn mint_meta(&self, identity: &str, cancellation: &CancellationToken) -> Result<MetaMintedKey> {
-        if identity.is_empty() {
-            return Err(OAuthError::Unauthorized {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-                detail: Some("saved credential has no identity token".to_owned()),
-            });
-        }
-        let response = self.post_json_with_headers(
-            &self.meta_mint_url()?,
-            json!({"dca_token": identity}),
-            BTreeMap::from([
-                ("Authorization".to_owned(), format!("Bearer {identity}")),
-                ("x-api-version".to_owned(), META_API_VERSION.to_owned()),
-            ]),
-            cancellation,
-        )?;
-        if response.status == 401 || response.status == 403 {
-            return Err(OAuthError::Unauthorized {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-                detail: None,
-            });
-        }
-        if !(200..300).contains(&response.status) {
-            let problem: MetaProblem = serde_json::from_slice(&response.body).unwrap_or_default();
-            let detail = if !problem.detail.trim().is_empty() {
-                problem.detail
-            } else {
-                truncate_response(&response.body, 300)
-            };
-            return Err(OAuthError::TokenFailure {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-                status: response.status,
-                detail,
-            });
-        }
-        let minted: MetaMintedKey = serde_json::from_slice(&response.body).map_err(|_| {
-            OAuthError::InvalidTokenResponse {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-            }
-        })?;
-        if minted.require_payment {
-            let detail = if minted.action_url.is_empty() {
-                "this Meta account is not set up for the Model API yet".to_owned()
-            } else {
-                format!(
-                    "this Meta account is not set up for the Model API yet; finish setup at {}",
-                    minted.action_url
-                )
-            };
-            return Err(OAuthError::TokenFailure {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-                status: 200,
-                detail,
-            });
-        }
-        if minted.api_key.is_empty() {
-            return Err(OAuthError::InvalidTokenResponse {
-                provider: OAuthProviderId::Meta.display_name(),
-                operation: "mint",
-            });
-        }
-        Ok(minted)
-    }
-
-    fn meta_credential(
-        &self,
-        identity: String,
-        refresh_token: String,
-        identity_expires_at_ms: i64,
-        api_key: String,
-    ) -> Result<Credential> {
-        let mut expires_at_ms = self
-            .clock
-            .now_ms()
-            .saturating_add(duration_millis(META_KEY_VALIDITY));
-        if identity_expires_at_ms > 0 && identity_expires_at_ms < expires_at_ms {
-            expires_at_ms = identity_expires_at_ms;
-        }
-        let mut credential = Credential::oauth(api_key, identity, expires_at_ms);
-        if !refresh_token.is_empty() {
-            credential
-                .set_extra(META_REFRESH_TOKEN_EXTRA, Value::String(refresh_token))
-                .map_err(OAuthError::Storage)?;
-        }
-        if identity_expires_at_ms > 0 {
-            credential
-                .set_extra(
-                    META_IDENTITY_EXPIRES_EXTRA,
-                    Value::String(identity_expires_at_ms.to_string()),
-                )
-                .map_err(OAuthError::Storage)?;
-        }
-        Ok(credential)
-    }
-}
-
-#[derive(Default, Deserialize)]
-struct MetaTokenGrant {
-    #[serde(default)]
-    access_token: String,
-    #[serde(default)]
-    refresh_token: String,
-    #[serde(default)]
-    expires_in: i64,
-}
-
-impl MetaTokenGrant {
-    fn expires_at_ms(&self, now_ms: i64) -> i64 {
-        if self.expires_in <= 0 {
-            0
-        } else {
-            now_ms.saturating_add(self.expires_in.saturating_mul(1_000))
-        }
-    }
-}
-
-fn parse_meta_token_grant(
-    body: &[u8],
-    provider: &'static str,
-    operation: &'static str,
-) -> Result<MetaTokenGrant> {
-    let grant: MetaTokenGrant =
-        serde_json::from_slice(body).map_err(|_| OAuthError::InvalidTokenResponse {
-            provider,
-            operation,
-        })?;
-    if grant.access_token.is_empty() {
-        return Err(OAuthError::InvalidTokenResponse {
-            provider,
-            operation,
-        });
-    }
-    Ok(grant)
-}
-
-fn meta_identity_expiry(credential: &Credential) -> i64 {
-    credential
-        .extra_string(META_IDENTITY_EXPIRES_EXTRA)
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or_default()
-}
-
-#[derive(Default, Deserialize)]
-struct MetaMintedKey {
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    require_payment: bool,
-    #[serde(default)]
-    action_url: String,
-}
-
-#[derive(Default, Deserialize)]
-struct MetaProblem {
-    #[serde(default)]
-    detail: String,
 }
 
 #[cfg(test)]
@@ -5341,13 +3955,10 @@ mod tests {
         assert_eq!(
             implemented_provider_ids(),
             vec![
-                "anthropic",
                 "kimi-coding",
-                "meta",
                 "openai-codex",
                 "openrouter",
                 "xai",
-                "grok-cli",
                 "github-copilot"
             ]
         );
@@ -5359,6 +3970,10 @@ mod tests {
             OAuthProviderId::parse("openai-codex"),
             Some(OAuthProviderId::OpenAiCodex)
         );
+        // Providers GoshCoder signed in to before 1.3.0 have no flow now.
+        for retired in ["anthropic", "meta", "grok-cli"] {
+            assert_eq!(OAuthProviderId::parse(retired), None, "{retired}");
+        }
     }
 
     #[test]
@@ -5374,16 +3989,8 @@ mod tests {
         assert_eq!(value["expires"], 123_456);
         assert_eq!(value["accountId"], "acct-1");
 
-        let meta = Credential::oauth("model-key", "identity", 1);
-        let auth = auth_from_credential(OAuthProviderId::Meta, &meta).expect("meta auth");
-        assert_eq!(auth.api_key(), None);
-        assert_eq!(
-            auth.headers()
-                .get("Authorization")
-                .and_then(Option::as_deref),
-            Some("Bearer model-key")
-        );
-        let kimi = auth_from_credential(OAuthProviderId::KimiCoding, &meta).expect("Kimi auth");
+        let stored = Credential::oauth("model-key", "identity", 1);
+        let kimi = auth_from_credential(OAuthProviderId::KimiCoding, &stored).expect("Kimi auth");
         assert_eq!(kimi.api_key(), Some("model-key"));
         assert_eq!(
             kimi.headers()
@@ -5414,15 +4021,6 @@ mod tests {
         let clock = Arc::new(FakeClock::new(0));
         let client = test_client(transport, clock, OAuthEndpoints::default());
         let pkce = generate_pkce();
-
-        let anthropic = client.anthropic_authorization_url(&pkce, ANTHROPIC_REDIRECT_URI);
-        assert_eq!(query_value(&anthropic, "client_id"), ANTHROPIC_CLIENT_ID);
-        assert_eq!(
-            query_value(&anthropic, "redirect_uri"),
-            ANTHROPIC_REDIRECT_URI
-        );
-        assert_eq!(query_value(&anthropic, "state"), pkce.verifier());
-        assert_eq!(query_value(&anthropic, "code_challenge"), pkce.challenge());
 
         let codex = client.codex_authorization_url(&pkce, "csrf-state");
         assert_eq!(query_value(&codex, "client_id"), CODEX_CLIENT_ID);
@@ -5534,7 +4132,6 @@ mod tests {
             callback_host: "127.0.0.1".to_owned(),
             callback_port: port,
             callback_path: "/callback".to_owned(),
-            manual_input: ManualInputPolicy::Lenient,
         }
     }
 
@@ -5680,43 +4277,6 @@ mod tests {
                 .access(),
             "sk-or-v1-minted"
         );
-    }
-
-    #[test]
-    fn anthropic_copy_code_login_needs_no_loopback() {
-        let transport = Arc::new(FakeTransport::with_responses([response(
-            200,
-            br#"{"access_token":"sk-ant-oat-new","refresh_token":"rt","expires_in":3600}"#.to_vec(),
-        )]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            OAuthEndpoints::default(),
-        );
-        let interaction = Arc::new(PromptInteraction::answers(["copy_code", "pasted-code"]));
-        let credential = client
-            .login(
-                OAuthProviderId::Anthropic,
-                interaction.clone(),
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-            .expect("copy-code login");
-        assert_eq!(credential.access(), "sk-ant-oat-new");
-
-        let shown = lock_unpoisoned(&interaction.events)
-            .iter()
-            .find_map(|event| event.authorization_url.clone())
-            .expect("authorization URL shown");
-        assert_eq!(
-            query_value(&Url::parse(&shown).expect("URL"), "redirect_uri"),
-            ANTHROPIC_COPY_CODE_REDIRECT_URI
-        );
-        let requests = transport.requests();
-        let body: Value = serde_json::from_slice(requests[0].body()).expect("JSON body");
-        assert_eq!(body["code"], "pasted-code");
-        assert_eq!(body["redirect_uri"], ANTHROPIC_COPY_CODE_REDIRECT_URI);
-        assert_eq!(body["state"], body["code_verifier"]);
     }
 
     #[test]
@@ -5888,37 +4448,6 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_refresh_applies_skew_and_posts_json() {
-        let transport = Arc::new(FakeTransport::with_responses([response(
-            200,
-            br#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#
-                .to_vec(),
-        )]));
-        let clock = Arc::new(FakeClock::new(1_000_000));
-        let client = test_client(transport.clone(), clock, OAuthEndpoints::default());
-        let credential = client
-            .refresh(
-                OAuthProviderId::Anthropic,
-                &Credential::oauth("old", "old-refresh", 0),
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-            .expect("refresh");
-        assert_eq!(credential.access(), "new-access");
-        assert_eq!(credential.refresh(), "new-refresh");
-        assert_eq!(
-            credential.expires_at_ms(),
-            1_000_000 + 3_600_000 - duration_millis(ANTHROPIC_REFRESH_SKEW)
-        );
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(requests[0].body()).expect("JSON body");
-        assert_eq!(body["grant_type"], "refresh_token");
-        assert_eq!(body["refresh_token"], "old-refresh");
-        assert_eq!(body["client_id"], ANTHROPIC_CLIENT_ID);
-    }
-
-    #[test]
     fn kimi_refresh_retries_transient_failure_and_honors_backoff_clock() {
         let transport = Arc::new(FakeTransport::with_responses([
             response(500, b"{}".to_vec()),
@@ -6006,46 +4535,6 @@ mod tests {
     }
 
     #[test]
-    fn meta_refresh_remints_without_spending_identity_refresh_token() {
-        let transport = Arc::new(FakeTransport::with_responses([response(
-            200,
-            br#"{"api_key":"new-model-key","require_payment":false}"#.to_vec(),
-        )]));
-        let clock = Arc::new(FakeClock::new(1_000));
-        let client = test_client(transport.clone(), clock, OAuthEndpoints::default());
-        let mut current = Credential::oauth("old-model-key", "identity", 24 * 60 * 60 * 1_000);
-        current
-            .set_extra(
-                META_REFRESH_TOKEN_EXTRA,
-                Value::String("meta-refresh".to_owned()),
-            )
-            .expect("meta refresh extra");
-        let refreshed = client
-            .refresh(
-                OAuthProviderId::Meta,
-                &current,
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-            .expect("re-mint");
-        assert_eq!(refreshed.access(), "new-model-key");
-        assert_eq!(refreshed.refresh(), "identity");
-        assert_eq!(
-            refreshed.extra_string(META_REFRESH_TOKEN_EXTRA),
-            Some("meta-refresh")
-        );
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0]
-                .headers()
-                .get("Authorization")
-                .map(String::as_str),
-            Some("Bearer identity")
-        );
-    }
-
-    #[test]
     fn stored_oauth_refreshes_under_the_store_lock_and_persists_rotation() {
         let transport = Arc::new(FakeTransport::with_responses([response(
             200,
@@ -6056,13 +4545,13 @@ mod tests {
         let store = CredentialStore::in_memory();
         store
             .put(
-                "anthropic",
+                "kimi-coding",
                 Credential::oauth("stale", "old-refresh", clock.now_ms() - 1),
             )
             .expect("store credential");
         let auth = client
             .resolve_stored_oauth(
-                OAuthProviderId::Anthropic,
+                OAuthProviderId::KimiCoding,
                 &store,
                 &BTreeMap::new(),
                 &CancellationToken::new(),
@@ -6071,7 +4560,7 @@ mod tests {
             .expect("OAuth auth");
         assert_eq!(auth.api_key(), Some("fresh"));
         let stored = store
-            .read_raw("anthropic")
+            .read_raw("kimi-coding")
             .expect("read store")
             .expect("stored credential");
         assert_eq!(stored.access(), "fresh");
@@ -6578,72 +5067,6 @@ mod tests {
     }
 
     #[test]
-    fn meta_device_login_mints_a_model_api_key_and_keeps_identity_as_refresh() {
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(
-                200,
-                br#"{
-                    "device_code":"meta-device",
-                    "user_code":"VGGF-VLQT",
-                    "verification_uri":"https://auth.meta.com/oauth/device/",
-                    "verification_uri_complete":"https://auth.meta.com/oauth/device/?code=VGGF-VLQT",
-                    "expires_in":600,
-                    "interval":1
-                }"#
-                .to_vec(),
-            ),
-            response(
-                200,
-                br#"{"access_token":"identity-token","refresh_token":"meta-refresh","expires_in":3600}"#
-                    .to_vec(),
-            ),
-            response(
-                200,
-                br#"{"api_key":"model-api-key","require_payment":false}"#.to_vec(),
-            ),
-        ]));
-        let clock = Arc::new(FakeClock::new(0));
-        let client = test_client(transport.clone(), clock, OAuthEndpoints::default());
-        let interaction = Arc::new(PromptInteraction::answers([]));
-        let credential = client
-            .login(
-                OAuthProviderId::Meta,
-                interaction.clone(),
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-            .expect("Meta device login");
-        assert_eq!(credential.access(), "model-api-key");
-        assert_eq!(credential.refresh(), "identity-token");
-        assert_eq!(
-            credential.extra_string(META_REFRESH_TOKEN_EXTRA),
-            Some("meta-refresh")
-        );
-        assert_eq!(
-            interaction.event_kinds(),
-            vec![OAuthEventKind::DeviceCode, OAuthEventKind::Progress]
-        );
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 3);
-        // Meta redirects a request without a User-Agent to an HTML page.
-        for request in &requests {
-            assert_eq!(
-                request.headers().get("User-Agent").map(String::as_str),
-                Some(OAUTH_USER_AGENT)
-            );
-        }
-        assert_eq!(
-            requests[2]
-                .headers()
-                .get("x-api-version")
-                .map(String::as_str),
-            Some(META_API_VERSION)
-        );
-        let mint: Value = serde_json::from_slice(requests[2].body()).expect("mint JSON");
-        assert_eq!(mint["dca_token"], "identity-token");
-    }
-
-    #[test]
     fn terminal_refresh_failure_keeps_the_existing_stored_credential() {
         let transport = Arc::new(FakeTransport::with_responses([response(
             401,
@@ -6654,12 +5077,12 @@ mod tests {
         let store = CredentialStore::in_memory();
         store
             .put(
-                "anthropic",
+                "kimi-coding",
                 Credential::oauth("stale", "still-on-disk", clock.now_ms() - 1),
             )
             .expect("store credential");
         let error = match client.resolve_stored_oauth(
-            OAuthProviderId::Anthropic,
+            OAuthProviderId::KimiCoding,
             &store,
             &BTreeMap::new(),
             &CancellationToken::new(),
@@ -6669,7 +5092,7 @@ mod tests {
         };
         assert!(error.is_unauthorized());
         let preserved = store
-            .read_raw("anthropic")
+            .read_raw("kimi-coding")
             .expect("read credential")
             .expect("credential is retained");
         assert_eq!(preserved.access(), "stale");
@@ -6899,715 +5322,5 @@ mod tests {
             Err(OAuthError::TimedOut)
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    // -- Grok CLI (pi-grok-cli) ------------------------------------------------
-
-    /// A browser that answers xAI's preflight probe and then follows the
-    /// authorization URL back to the redirect URI it names, as a user who
-    /// approves the login would.
-    struct ApprovingGrokBrowser {
-        preflight: Arc<Mutex<String>>,
-        page: Arc<Mutex<String>>,
-        authorization_url: Arc<Mutex<Option<Url>>>,
-        /// How long the user takes to approve.
-        delay: Duration,
-    }
-
-    impl ApprovingGrokBrowser {
-        fn new() -> Arc<Self> {
-            Self::delayed(Duration::ZERO)
-        }
-
-        fn delayed(delay: Duration) -> Arc<Self> {
-            Arc::new(Self {
-                preflight: Arc::new(Mutex::new(String::new())),
-                page: Arc::new(Mutex::new(String::new())),
-                authorization_url: Arc::new(Mutex::new(None)),
-                delay,
-            })
-        }
-    }
-
-    impl BrowserOpener for ApprovingGrokBrowser {
-        fn open(&self, url: &Url) -> Result<()> {
-            *lock_unpoisoned(&self.authorization_url) = Some(url.clone());
-            let redirect = Url::parse(&query_value(url, "redirect_uri")).expect("redirect URI");
-            let state = query_value(url, "state");
-            let preflight = self.preflight.clone();
-            let page = self.page.clone();
-            let delay = self.delay;
-            thread::spawn(move || {
-                thread::sleep(delay);
-                let port = redirect.port().expect("redirect port");
-                let mut stream =
-                    TcpStream::connect(("127.0.0.1", port)).expect("connect for preflight");
-                write!(
-                    stream,
-                    "OPTIONS {} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.x.ai\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Private-Network: true\r\n\r\n",
-                    redirect.path()
-                )
-                .expect("write preflight");
-                let mut answer = String::new();
-                let _ = stream.read_to_string(&mut answer);
-                *lock_unpoisoned(&preflight) = answer;
-
-                let mut stream =
-                    TcpStream::connect(("127.0.0.1", port)).expect("connect for callback");
-                write!(
-                    stream,
-                    "GET {}?code=granted-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://auth.x.ai\r\n\r\n",
-                    redirect.path()
-                )
-                .expect("write callback");
-                let mut body = String::new();
-                let _ = stream.read_to_string(&mut body);
-                *lock_unpoisoned(&page) = body;
-            });
-            Ok(())
-        }
-    }
-
-    /// Chooses a login method, then either waits out the manual prompt or
-    /// pastes the given inputs one prompt at a time.
-    struct GrokInteraction {
-        method: &'static str,
-        pastes: Mutex<VecDeque<String>>,
-        authorization_url: Mutex<Option<Url>>,
-        events: Mutex<Vec<OAuthEvent>>,
-    }
-
-    impl GrokInteraction {
-        fn new(method: &'static str, pastes: &[&str]) -> Arc<Self> {
-            Arc::new(Self {
-                method,
-                pastes: Mutex::new(pastes.iter().map(|paste| (*paste).to_owned()).collect()),
-                authorization_url: Mutex::new(None),
-                events: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn progress(&self) -> Vec<String> {
-            lock_unpoisoned(&self.events)
-                .iter()
-                .filter(|event| event.kind == OAuthEventKind::Progress)
-                .map(|event| event.message.clone())
-                .collect()
-        }
-    }
-
-    impl OAuthInteraction for GrokInteraction {
-        fn prompt(&self, prompt: OAuthPrompt) -> Result<String> {
-            if prompt.kind == OAuthPromptKind::Select {
-                assert_eq!(prompt.message, "Select Grok CLI login method:");
-                assert_eq!(prompt.options[0].label, "Browser login (default)");
-                assert_eq!(prompt.options[1].label, "Device code login (headless)");
-                return Ok(self.method.to_owned());
-            }
-            let next = lock_unpoisoned(&self.pastes).pop_front();
-            match next {
-                Some(paste) => {
-                    // A paste can only name the state the URL carried.
-                    let state = lock_unpoisoned(&self.authorization_url)
-                        .as_ref()
-                        .map(|url| query_value(url, "state"))
-                        .unwrap_or_default();
-                    Ok(paste.replace("{state}", &state))
-                }
-                None => {
-                    while !prompt.cancellation.is_cancelled() {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(OAuthError::Cancelled)
-                }
-            }
-        }
-
-        fn notify(&self, event: OAuthEvent) {
-            if let Some(url) = event.authorization_url.as_deref() {
-                *lock_unpoisoned(&self.authorization_url) = Url::parse(url).ok();
-            }
-            lock_unpoisoned(&self.events).push(event);
-        }
-    }
-
-    fn grok_token_body() -> Vec<u8> {
-        br#"{"access_token":"grok-access","refresh_token":"grok-refresh","expires_in":3600,"id_token":"grok-id","token_type":"Bearer"}"#
-            .to_vec()
-    }
-
-    fn grok_environment(port: u16) -> BTreeMap<String, String> {
-        BTreeMap::from([("PI_GROK_CLI_CALLBACK_PORT".to_owned(), port.to_string())])
-    }
-
-    fn wait_for(cell: &Mutex<String>) -> String {
-        let started = Instant::now();
-        loop {
-            let value = lock_unpoisoned(cell).clone();
-            if !value.is_empty() || started.elapsed() > Duration::from_secs(5) {
-                return value;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn grok_cli_browser_login_uses_its_own_port_plan_and_verifier_only_exchange() {
-        let port = unused_loopback_port();
-        let transport = Arc::new(FakeTransport::with_responses([
-            // Discovery is unavailable; the documented endpoints are used.
-            response(404, b"no discovery".to_vec()),
-            response(200, grok_token_body()),
-        ]));
-        let browser = ApprovingGrokBrowser::new();
-        let client = OAuthClient::new(
-            transport.clone(),
-            Arc::new(FakeClock::new(1_000_000)),
-            browser.clone(),
-            OAuthEndpoints::default(),
-        );
-        let interaction = GrokInteraction::new("browser", &[]);
-        let credential = client
-            .login(
-                OAuthProviderId::GrokCli,
-                interaction.clone(),
-                &grok_environment(port),
-                &CancellationToken::new(),
-            )
-            .expect("Grok CLI browser login");
-
-        let url = lock_unpoisoned(&browser.authorization_url)
-            .clone()
-            .expect("browser opened");
-        assert_eq!(url.host_str(), Some("auth.x.ai"));
-        assert_eq!(url.path(), "/oauth2/authorize");
-        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-        assert_eq!(query_value(&url, "redirect_uri"), redirect_uri);
-        assert_eq!(query_value(&url, "client_id"), GROK_CLI_DEFAULT_CLIENT_ID);
-        assert_eq!(query_value(&url, "scope"), GROK_CLI_SCOPE);
-        assert_eq!(query_value(&url, "plan"), "generic");
-        assert_eq!(query_value(&url, "referrer"), "goshcoder");
-        assert_eq!(query_value(&url, "code_challenge_method"), "S256");
-        assert!(!query_value(&url, "nonce").is_empty());
-
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].url().as_str(), "https://auth.x.ai/oauth2/token");
-        let exchange = form(&requests[1]);
-        assert_eq!(exchange["grant_type"], "authorization_code");
-        assert_eq!(exchange["code"], "granted-code");
-        assert_eq!(exchange["redirect_uri"], redirect_uri);
-        assert_eq!(exchange["client_id"], GROK_CLI_DEFAULT_CLIENT_ID);
-        assert_eq!(
-            URL_SAFE_NO_PAD.encode(Sha256::digest(exchange["code_verifier"].as_bytes())),
-            query_value(&url, "code_challenge")
-        );
-        // Unlike the xAI flow, the exchange carries the verifier alone.
-        assert!(!exchange.contains_key("code_challenge"));
-        assert!(!exchange.contains_key("code_challenge_method"));
-
-        assert_eq!(credential.access(), "grok-access");
-        assert_eq!(credential.refresh(), "grok-refresh");
-        // Expiry runs 120 s ahead of the token's own, as upstream stores it.
-        assert_eq!(credential.expires_at_ms(), 1_000_000 + 3_600_000 - 120_000);
-        assert_eq!(
-            credential.extra_string("tokenEndpoint"),
-            Some("https://auth.x.ai/oauth2/token")
-        );
-        assert_eq!(credential.extra_string("idToken"), Some("grok-id"));
-        assert_eq!(credential.extra_string("tokenType"), Some("Bearer"));
-        assert_eq!(
-            credential.extra_string("baseUrl"),
-            Some("https://cli-chat-proxy.grok.com/v1")
-        );
-        assert_eq!(
-            credential
-                .extra("discovery")
-                .and_then(|discovery| json_string(discovery, "device_authorization_endpoint")),
-            Some("https://auth.x.ai/oauth2/device/code".to_owned())
-        );
-
-        let preflight = wait_for(&browser.preflight);
-        assert!(preflight.starts_with("HTTP/1.1 204"), "{preflight}");
-        assert!(
-            preflight.contains("Access-Control-Allow-Origin: https://auth.x.ai\r\n"),
-            "{preflight}"
-        );
-        assert!(
-            preflight.contains("Access-Control-Allow-Private-Network: true\r\n"),
-            "{preflight}"
-        );
-        let page = wait_for(&browser.page);
-        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-        assert!(page.contains("Signed in to Grok CLI"), "{page}");
-        assert!(
-            page.contains("Access-Control-Allow-Origin: https://auth.x.ai\r\n"),
-            "{page}"
-        );
-    }
-
-    #[test]
-    fn grok_cli_browser_login_falls_back_to_a_free_port_when_its_own_is_taken() {
-        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("occupy a port");
-        let port = occupied.local_addr().expect("address").port();
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(404, b"no discovery".to_vec()),
-            response(200, grok_token_body()),
-        ]));
-        let browser = ApprovingGrokBrowser::new();
-        let client = OAuthClient::new(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            browser.clone(),
-            OAuthEndpoints::default(),
-        );
-        client
-            .login(
-                OAuthProviderId::GrokCli,
-                GrokInteraction::new("", &[]),
-                &grok_environment(port),
-                &CancellationToken::new(),
-            )
-            .expect("login on the fallback port");
-        let url = lock_unpoisoned(&browser.authorization_url)
-            .clone()
-            .expect("browser opened");
-        let redirect = Url::parse(&query_value(&url, "redirect_uri")).expect("redirect URI");
-        assert_ne!(redirect.port(), Some(port));
-        assert_eq!(redirect.path(), "/callback");
-        // The exchange names the port that was actually bound.
-        assert_eq!(
-            form(&transport.requests()[1])["redirect_uri"],
-            redirect.as_str()
-        );
-        drop(occupied);
-    }
-
-    #[test]
-    fn grok_cli_an_ignored_paste_leaves_the_browser_callback_to_finish_the_login() {
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(404, b"no discovery".to_vec()),
-            response(200, grok_token_body()),
-        ]));
-        let browser = ApprovingGrokBrowser::delayed(Duration::from_millis(300));
-        let client = OAuthClient::new(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            browser.clone(),
-            OAuthEndpoints::default(),
-        );
-        // A URL without the state is not trusted, however plausible.
-        let interaction =
-            GrokInteraction::new("browser", &["http://127.0.0.1:1/callback?code=pasted-code"]);
-        client
-            .login(
-                OAuthProviderId::GrokCli,
-                interaction.clone(),
-                &grok_environment(unused_loopback_port()),
-                &CancellationToken::new(),
-            )
-            .expect("the browser callback completes the login");
-        assert_eq!(form(&transport.requests()[1])["code"], "granted-code");
-        let progress = interaction.progress();
-        assert!(
-            progress.iter().any(|message| message
-                == "Ignored pasted callback: OAuth state is missing. Paste the complete callback URL or xAI's one-time code."),
-            "{progress:?}"
-        );
-        assert!(wait_for(&browser.page).contains("Signed in to Grok CLI"));
-    }
-
-    #[test]
-    fn grok_cli_a_pasted_callback_with_the_matching_state_completes_the_login() {
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(404, b"no discovery".to_vec()),
-            response(200, grok_token_body()),
-        ]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            OAuthEndpoints::default(),
-        );
-        let interaction = GrokInteraction::new(
-            "browser",
-            &["http://127.0.0.1:1/callback?code=pasted-code&state={state}"],
-        );
-        client
-            .login(
-                OAuthProviderId::GrokCli,
-                interaction.clone(),
-                &grok_environment(unused_loopback_port()),
-                &CancellationToken::new(),
-            )
-            .expect("the matching paste completes the login");
-        assert_eq!(form(&transport.requests()[1])["code"], "pasted-code");
-        assert!(
-            !interaction
-                .progress()
-                .iter()
-                .any(|message| message.starts_with("Ignored"))
-        );
-    }
-
-    #[test]
-    fn grok_cli_strict_manual_input_matches_upstream_rules() {
-        let code = "a".repeat(32);
-        assert_eq!(
-            parse_strict_manual_input(&code, "s", "/callback"),
-            Ok(ManualCallback::Code(code.clone()))
-        );
-        // One character short of a one-time code is neither code nor query.
-        assert!(parse_strict_manual_input(&"a".repeat(31), "s", "/callback").is_err());
-        assert_eq!(
-            parse_strict_manual_input("?code=abc&state=s", "s", "/callback"),
-            Ok(ManualCallback::Code("abc".to_owned()))
-        );
-        assert_eq!(
-            parse_strict_manual_input(
-                "http://127.0.0.1:56122/callback?error=access_denied&error_description=No&state=s",
-                "s",
-                "/callback"
-            ),
-            Ok(ManualCallback::Denied("No".to_owned()))
-        );
-        assert_eq!(
-            parse_strict_manual_input("http://127.0.0.1/other?code=abc&state=s", "s", "/callback"),
-            Err("Callback URL path was not recognized.".to_owned())
-        );
-        assert_eq!(
-            parse_strict_manual_input("code=abc&state=other", "s", "/callback"),
-            Err("OAuth state did not match.".to_owned())
-        );
-        assert_eq!(
-            parse_strict_manual_input("code=abc", "s", "/callback"),
-            Err("OAuth state is missing.".to_owned())
-        );
-        assert_eq!(
-            parse_strict_manual_input("  ", "s", "/callback"),
-            Err("Pasted callback was empty.".to_owned())
-        );
-        // The lenient parser other providers use takes any bare code.
-        assert!(parse_authorization_input("too-short").is_some());
-    }
-
-    #[test]
-    fn cors_preflight_is_answered_only_where_enabled_and_only_for_xai_origins() {
-        let preflight = |server: &LoopbackCallbackServer, origin: &'static str| {
-            let port = server.local_addr().expect("address").port();
-            let client = callback_client(port, move |stream| {
-                let _ = write!(
-                    stream,
-                    "OPTIONS /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\n\r\n"
-                );
-            });
-            serve_until_done(server, client).1
-        };
-        let grok = LoopbackCallbackServer::bind("127.0.0.1", 0, "/callback", "state")
-            .expect("bind")
-            .with_cors_origins(GROK_CLI_CORS_ORIGINS);
-        let trusted = preflight(&grok, "https://accounts.x.ai");
-        assert!(trusted.starts_with("HTTP/1.1 204"), "{trusted}");
-        for header in [
-            "Access-Control-Allow-Origin: https://accounts.x.ai",
-            "Access-Control-Allow-Methods: GET, OPTIONS",
-            "Access-Control-Allow-Headers: Content-Type",
-            "Access-Control-Allow-Private-Network: true",
-            "Vary: Origin",
-        ] {
-            assert!(trusted.contains(&format!("{header}\r\n")), "{trusted}");
-        }
-        let untrusted = preflight(&grok, "https://evil.example");
-        assert!(untrusted.starts_with("HTTP/1.1 204"), "{untrusted}");
-        assert!(
-            !untrusted.contains("Access-Control-Allow-Origin"),
-            "{untrusted}"
-        );
-
-        // Every other provider's listener still refuses a non-GET request.
-        let plain =
-            LoopbackCallbackServer::bind("127.0.0.1", 0, "/callback", "state").expect("bind");
-        let refused = preflight(&plain, "https://accounts.x.ai");
-        assert!(refused.starts_with("HTTP/1.1 405"), "{refused}");
-        assert!(
-            !refused.contains("Access-Control-Allow-Origin"),
-            "{refused}"
-        );
-    }
-
-    #[test]
-    fn grok_cli_device_login_waits_before_polling_and_records_the_grant() {
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(404, b"no discovery".to_vec()),
-            response(
-                200,
-                br#"{
-                    "device_code":"grok-device",
-                    "user_code":"GROK-CODE",
-                    "verification_uri":"https://accounts.x.ai/device",
-                    "verification_uri_complete":"https://accounts.x.ai/device?code=GROK-CODE",
-                    "interval":2
-                }"#
-                .to_vec(),
-            ),
-            response(400, br#"{"error":"authorization_pending"}"#.to_vec()),
-            response(400, br#"{"error":"slow_down"}"#.to_vec()),
-            response(200, grok_token_body()),
-        ]));
-        let clock = Arc::new(FakeClock::new(0));
-        let client = test_client(transport.clone(), clock.clone(), OAuthEndpoints::default());
-        let interaction = GrokInteraction::new("device", &[]);
-        let environment = BTreeMap::from([(
-            "PI_GROK_CLI_OAUTH_SCOPE".to_owned(),
-            "openid custom".to_owned(),
-        )]);
-        let credential = client
-            .login(
-                OAuthProviderId::GrokCli,
-                interaction.clone(),
-                &environment,
-                &CancellationToken::new(),
-            )
-            .expect("device login");
-        assert_eq!(credential.access(), "grok-access");
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 5);
-        let device = form(&requests[1]);
-        assert_eq!(device["scope"], "openid custom");
-        assert_eq!(device["client_id"], GROK_CLI_DEFAULT_CLIENT_ID);
-        assert_eq!(form(&requests[2])["grant_type"], XAI_DEVICE_GRANT);
-        assert_eq!(form(&requests[2])["device_code"], "grok-device");
-        // One interval before the first poll, then slow_down adds five.
-        assert_eq!(
-            clock.sleeps(),
-            vec![
-                Duration::from_secs(2),
-                Duration::from_secs(2),
-                Duration::from_secs(7)
-            ]
-        );
-        let events = lock_unpoisoned(&interaction.events);
-        let code = events
-            .iter()
-            .find(|event| event.kind == OAuthEventKind::DeviceCode)
-            .expect("device code shown");
-        assert_eq!(code.user_code, "GROK-CODE");
-        assert_eq!(
-            code.verification_uri,
-            "https://accounts.x.ai/device?code=GROK-CODE"
-        );
-        // Upstream's default device window is 30 minutes.
-        assert_eq!(code.expires_in_seconds, 1800);
-    }
-
-    #[test]
-    fn grok_cli_device_login_refuses_a_verification_page_off_xai() {
-        let transport = Arc::new(FakeTransport::with_responses([
-            response(404, b"no discovery".to_vec()),
-            response(
-                200,
-                br#"{"device_code":"d","user_code":"u","verification_uri":"https://phish.example/device"}"#
-                    .to_vec(),
-            ),
-        ]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            OAuthEndpoints::default(),
-        );
-        let error = client
-            .login(
-                OAuthProviderId::GrokCli,
-                GrokInteraction::new("device", &[]),
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-            .err()
-            .expect("a foreign verification page is refused");
-        assert!(error.to_string().contains("phish.example"), "{error}");
-        assert_eq!(transport.requests().len(), 2, "nothing was polled");
-    }
-
-    #[test]
-    fn grok_cli_login_refuses_while_the_environment_token_is_set() {
-        let transport = Arc::new(FakeTransport::with_responses([]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            OAuthEndpoints::default(),
-        );
-        let environment = BTreeMap::from([(
-            crate::grok_cli::TOKEN_ENV.to_owned(),
-            "env-token".to_owned(),
-        )]);
-        let error = client
-            .login(
-                OAuthProviderId::GrokCli,
-                GrokInteraction::new("browser", &[]),
-                &environment,
-                &CancellationToken::new(),
-            )
-            .err()
-            .expect("login refuses");
-        assert_eq!(
-            error.to_string(),
-            "Unset GROK_CLI_OAUTH_TOKEN before logging in to Grok CLI."
-        );
-        assert!(transport.requests().is_empty());
-        // The xAI login is unaffected by the Grok CLI token.
-        assert!(matches!(
-            test_client(
-                Arc::new(FakeTransport::with_responses([])),
-                Arc::new(FakeClock::new(0)),
-                OAuthEndpoints::default()
-            )
-            .login(
-                OAuthProviderId::Xai,
-                Arc::new(PromptInteraction::answers([])),
-                &environment,
-                &CancellationToken::new(),
-            ),
-            Err(OAuthError::Cancelled)
-        ));
-    }
-
-    fn stored_grok_credential(token_endpoint: &str) -> Credential {
-        let mut credential = Credential::oauth("old-access", "old-refresh", 0);
-        credential
-            .set_extra("tokenEndpoint", Value::String(token_endpoint.to_owned()))
-            .expect("extra");
-        credential
-            .set_extra("idToken", Value::String("old-id".to_owned()))
-            .expect("extra");
-        credential
-    }
-
-    #[test]
-    fn grok_cli_refresh_uses_the_stored_endpoint_and_keeps_a_nonrotating_token() {
-        let transport = Arc::new(FakeTransport::with_responses([response(
-            200,
-            br#"{"access_token":"new-access","expires_in":"60"}"#.to_vec(),
-        )]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(5_000)),
-            OAuthEndpoints::default(),
-        );
-        let environment = BTreeMap::from([(
-            "PI_GROK_CLI_BASE_URL".to_owned(),
-            "https://proxy.example/v1/".to_owned(),
-        )]);
-        let refreshed = client
-            .refresh(
-                OAuthProviderId::GrokCli,
-                &stored_grok_credential("https://auth.x.ai/oauth2/token"),
-                &environment,
-                &CancellationToken::new(),
-            )
-            .expect("refresh");
-        let requests = transport.requests();
-        assert_eq!(requests.len(), 1, "no discovery request");
-        assert_eq!(requests[0].url().as_str(), "https://auth.x.ai/oauth2/token");
-        let body = form(&requests[0]);
-        assert_eq!(body["grant_type"], "refresh_token");
-        assert_eq!(body["refresh_token"], "old-refresh");
-        assert_eq!(body["client_id"], GROK_CLI_DEFAULT_CLIENT_ID);
-        assert_eq!(refreshed.access(), "new-access");
-        assert_eq!(refreshed.refresh(), "old-refresh");
-        assert_eq!(refreshed.expires_at_ms(), 5_000 + 60_000 - 120_000);
-        assert_eq!(refreshed.extra_string("idToken"), Some("old-id"));
-        assert_eq!(refreshed.extra_string("tokenType"), Some("Bearer"));
-        assert_eq!(
-            refreshed.extra_string("baseUrl"),
-            Some("https://proxy.example/v1")
-        );
-    }
-
-    #[test]
-    fn grok_cli_token_fields_must_be_strings() {
-        let refresh = |body: &'static [u8]| {
-            let transport = Arc::new(FakeTransport::with_responses([response(
-                200,
-                body.to_vec(),
-            )]));
-            test_client(
-                transport,
-                Arc::new(FakeClock::new(0)),
-                OAuthEndpoints::default(),
-            )
-            .refresh(
-                OAuthProviderId::GrokCli,
-                &stored_grok_credential("https://auth.x.ai/oauth2/token"),
-                &BTreeMap::new(),
-                &CancellationToken::new(),
-            )
-        };
-        let error = refresh(br#"{"access_token":12345,"expires_in":60}"#)
-            .err()
-            .expect("a numeric access token is no token");
-        assert!(error.is_unauthorized(), "{error}");
-
-        let refreshed = refresh(
-            br#"{"access_token":"new-access","refresh_token":7,"id_token":true,"token_type":1,"expires_in":60}"#,
-        )
-        .expect("refresh");
-        assert_eq!(refreshed.access(), "new-access");
-        assert_eq!(refreshed.refresh(), "old-refresh");
-        assert_eq!(refreshed.extra_string("idToken"), Some("old-id"));
-        assert_eq!(refreshed.extra_string("tokenType"), Some("Bearer"));
-    }
-
-    #[test]
-    fn grok_cli_refresh_treats_400_401_403_as_a_lost_login_and_5xx_as_transient() {
-        for (status, unauthorized) in [(400, true), (401, true), (403, true), (500, false)] {
-            let transport = Arc::new(FakeTransport::with_responses([response(
-                status,
-                br#"{"error":"invalid_request"}"#.to_vec(),
-            )]));
-            let client = test_client(
-                transport,
-                Arc::new(FakeClock::new(0)),
-                OAuthEndpoints::default(),
-            );
-            let error = client
-                .refresh(
-                    OAuthProviderId::GrokCli,
-                    &stored_grok_credential("https://auth.x.ai/oauth2/token"),
-                    &BTreeMap::new(),
-                    &CancellationToken::new(),
-                )
-                .err()
-                .expect("refresh fails");
-            assert_eq!(
-                error.is_unauthorized(),
-                unauthorized,
-                "status {status}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn grok_cli_refresh_refuses_a_stored_endpoint_off_xai_before_sending_the_token() {
-        let transport = Arc::new(FakeTransport::with_responses([]));
-        let client = test_client(
-            transport.clone(),
-            Arc::new(FakeClock::new(0)),
-            OAuthEndpoints::default(),
-        );
-        for endpoint in [
-            "https://evil.example/token",
-            "http://auth.x.ai/oauth2/token",
-        ] {
-            let error = client
-                .refresh(
-                    OAuthProviderId::GrokCli,
-                    &stored_grok_credential(endpoint),
-                    &BTreeMap::new(),
-                    &CancellationToken::new(),
-                )
-                .err()
-                .expect("untrusted endpoint");
-            assert!(error.to_string().contains("Refusing non-xAI"), "{error}");
-        }
-        assert!(transport.requests().is_empty());
     }
 }

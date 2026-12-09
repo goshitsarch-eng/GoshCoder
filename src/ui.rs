@@ -2245,15 +2245,15 @@ mod tests {
     fn palette_rows_show_label_and_description() {
         let mut app = quiet_app();
         app.dynamic_suggestions = vec![Suggestion {
-            label: "anthropic".to_owned(),
-            description: "Claude Pro / Max subscription · OAuth".to_owned(),
-            value: "/login anthropic".to_owned(),
+            label: "openai-codex".to_owned(),
+            description: "ChatGPT Plus / Pro · OAuth".to_owned(),
+            value: "/login openai-codex".to_owned(),
             execute: true,
         }];
         app.set_input("/login ");
         let screen = rows(&render(&app, 100, 24)).join("\n");
         assert!(screen.contains("ADD PROVIDER"));
-        assert!(screen.contains("▌ anthropic  Claude Pro / Max subscription · OAuth"));
+        assert!(screen.contains("▌ openai-codex  ChatGPT Plus / Pro · OAuth"));
     }
 
     #[test]

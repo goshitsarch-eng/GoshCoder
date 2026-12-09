@@ -16,7 +16,7 @@ use crate::{
         self, AuthKind, Catalog, CatalogError, Credential, CredentialKind, CredentialStore,
         Provider,
     },
-    config, grok_accounts, grok_cli, oauth,
+    config, oauth,
 };
 
 /// Executes `goshcoder providers`.
@@ -51,7 +51,14 @@ pub fn providers_command() -> Result<(), Box<dyn Error>> {
                 };
                 ("✓", format!("{}{}", authentication.source(), ambient))
             }
-            Ok(None) => ("-", provider_setup_hint(&provider)),
+            // A credential of a sign-in GoshCoder no longer performs is why
+            // the provider is not configured, and says what to do about it.
+            Ok(None) => (
+                "-",
+                catalog
+                    .retired_login(&provider.id)
+                    .unwrap_or_else(|| provider_setup_hint(&provider)),
+            ),
             // One dead OAuth login is that provider's problem, not a reason to
             // abandon the listing for every other provider.
             Err(error @ CatalogError::OAuthRefreshFailed { .. }) => ("!", error.to_string()),
@@ -105,8 +112,8 @@ pub fn models_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 const AUTH_USAGE: &str = "usage: goshcoder auth <subcommand>
 
   login <provider>   Sign in through the browser or a device code
-                     (anthropic, openai-codex, grok-cli, xai, meta, kimi-coding,
-                     openrouter)
+                     (openai-codex, xai, kimi-coding, openrouter,
+                     github-copilot)
   set <provider>     Store an API key for any provider
   list               Show stored credentials
   logout <provider>  Remove a stored credential
@@ -134,13 +141,17 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     .map(|credential| credential.provider_id.chars().count())
                     .max()
                     .unwrap_or(0);
+                let catalog = Catalog::with_default_credentials()?;
                 for credential in credentials {
-                    let kind = match credential.kind.as_str() {
-                        "oauth" => "signed in (OAuth)",
-                        "api_key" => "API key",
-                        other => other,
-                    };
-                    println!("{:<width$}  {kind}", credential.provider_id);
+                    println!(
+                        "{:<width$}  {}",
+                        credential.provider_id,
+                        stored_credential_label(
+                            catalog.provider(&credential.provider_id).is_some(),
+                            &credential.provider_id,
+                            credential.kind.as_str(),
+                        )
+                    );
                 }
             }
             Ok(())
@@ -176,6 +187,12 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 .read_raw(provider_id)?
                 .is_some_and(|credential| credential.kind() == &CredentialKind::OAuth)
             {
+                // A login GoshCoder cannot sign in to again is not replaced
+                // in passing: another tool may use it, and giving it up for
+                // a key billed per use is a step of its own.
+                if let Some(retired) = stored_login_to_remove_first(&catalog, provider_id) {
+                    return Err(command_error(retired));
+                }
                 eprintln!(
                     "note: this replaces your {provider_id} sign-in with an API key; `goshcoder auth login {provider_id}` signs in again."
                 );
@@ -223,6 +240,11 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 "Stored an API key for {provider_id} in {}",
                 config::auth_path().display()
             );
+            // A subscription token pasted as a key is stored as asked, and
+            // is no more usable for it.
+            if let Some(retired) = catalog.retired_login(provider_id) {
+                eprintln!("note: {retired}");
+            }
             Ok(())
         }
         "login" => {
@@ -237,8 +259,13 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 return Err(command_error(agent_sign_in_note(&listed)));
             }
             let Some(provider) = oauth::OAuthProviderId::parse(provider_id) else {
+                // Someone who signed in here before is told where the plan
+                // went, not only that a key is wanted.
+                let retired = catalog::retired_sign_in(provider_id)
+                    .map(|note| format!(" ({note})"))
+                    .unwrap_or_default();
                 return Err(command_error(format!(
-                    "{provider_id:?} does not support OAuth login; use `goshcoder auth set {provider_id}`"
+                    "{provider_id:?} does not support OAuth login; use `goshcoder auth set {provider_id}`{retired}"
                 )));
             };
             if oauth::metadata_for(provider).flow_support == oauth::OAuthFlowSupport::MetadataOnly {
@@ -275,84 +302,21 @@ pub fn auth_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             if provider.is_none() && !stored {
                 return Err(command_error(format!("unknown provider {provider_id:?}")));
             }
+            let was_blocked = catalog.retired_login(provider_id).is_some();
             if stored {
                 store.delete(provider_id)?;
                 println!("Removed the stored credential for {provider_id}.");
             } else {
                 println!("No stored credential for {provider_id}.");
             }
-            // A key in the environment keeps the provider usable, which would
-            // otherwise look like the logout did not work.
-            if let Some(name) = provider.as_ref().and_then(|provider| {
-                provider
-                    .env_keys
-                    .iter()
-                    .find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            }) {
-                println!(
-                    "{name} is still set in your environment, so {provider_id} remains configured."
-                );
+            if let Some(note) = after_logout_note(&catalog, provider_id, was_blocked) {
+                println!("{note}");
             }
             Ok(())
         }
         _ => Err(command_error(format!(
             "unknown auth subcommand {subcommand:?}\n\n{AUTH_USAGE}"
         ))),
-    }
-}
-
-const GROK_CLI_USAGE: &str = "usage: goshcoder grok-cli <subcommand>
-
-  usage                        Show the subscription's weekly usage
-  accounts                     List the saved Grok CLI accounts
-  accounts add [label]         Add an account and sign in to it
-  accounts login <n>           Sign in to an account again
-  accounts logout <n>          Sign out of an account
-  accounts rename <n> <label>  Rename an account
-  accounts remove <n>          Remove an account (Account 1 stays)
-  accounts use <n>             Make an account the default for new sessions
-
-Accounts are named by their number in the list, their label, or their id.";
-
-/// Executes `goshcoder grok-cli usage|accounts`.
-pub fn grok_cli_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
-    let words = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-    let catalog = Catalog::with_default_credentials()?;
-    match words.as_slice() {
-        ["usage"] => {
-            let agent_dir = catalog
-                .dynamic_paths()
-                .agent_dir
-                .clone()
-                .unwrap_or_else(config::agent_dir);
-            println!(
-                "{}",
-                grok_cli::usage_report(&catalog, &agent_dir, "").join("\n\n")
-            );
-            Ok(())
-        }
-        ["accounts", rest @ ..] => {
-            config::ensure_agent_dir()?;
-            let accounts = grok_accounts::Accounts::new(&catalog);
-            let output = grok_accounts::cli_command(&accounts, rest, &|client| {
-                client
-                    .login(
-                        oauth::OAuthProviderId::GrokCli,
-                        Arc::new(TerminalOAuthInteraction),
-                        &oauth::ProcessEnvironment,
-                        &oauth::CancellationToken::new(),
-                    )
-                    .map_err(|error| error.to_string())
-            })
-            .map_err(command_error)?;
-            println!("{output}");
-            Ok(())
-        }
-        ["help" | "-h" | "--help"] => {
-            println!("{GROK_CLI_USAGE}");
-            Ok(())
-        }
-        _ => Err(command_error(GROK_CLI_USAGE)),
     }
 }
 
@@ -461,6 +425,72 @@ pub(crate) fn cloudflare_credential_fields(
     }
 }
 
+/// How `auth list` describes one stored credential: what it is, and whether
+/// this version uses it. Entries it does not use (a provider it no longer
+/// has, a login it no longer signs in with, another tool's) stay in the
+/// file, which is shared, until `auth logout` removes them.
+fn stored_credential_label(known_provider: bool, provider_id: &str, kind: &str) -> String {
+    let what = match kind {
+        "oauth" => "login (OAuth)",
+        "api_key" => "API key",
+        other => other,
+    };
+    if !known_provider {
+        return format!(
+            "{what} for a provider this version does not have; not used (`goshcoder auth logout {provider_id}` removes it)"
+        );
+    }
+    match kind {
+        "oauth" if catalog::retired_sign_in(provider_id).is_some() => {
+            "a login GoshCoder no longer uses (`goshcoder providers` says why)".to_owned()
+        }
+        "oauth" => "signed in (OAuth)".to_owned(),
+        _ => what.to_owned(),
+    }
+}
+
+/// What `auth logout` adds once the stored credential is gone. A key in the
+/// environment keeps the provider usable, which would otherwise look like
+/// the logout did not work; where the removed credential was a login
+/// GoshCoder no longer uses, that key is what the provider is billed to from
+/// here on, and the note says so. `was_blocked` is whether such a login (or
+/// token) stood in the provider's way before the removal.
+fn after_logout_note(catalog: &Catalog, provider_id: &str, was_blocked: bool) -> Option<String> {
+    if let Some(retired) = catalog.retired_login(provider_id) {
+        return Some(retired);
+    }
+    if !catalog.is_configured(provider_id).unwrap_or(false) {
+        return None;
+    }
+    let name = catalog
+        .find_environment_keys(provider_id)
+        .into_iter()
+        .next()?;
+    Some(if was_blocked {
+        format!(
+            "{name} is set in your environment, so {provider_id} uses that key from now on, billed per use."
+        )
+    } else {
+        format!("{name} is still set in your environment, so {provider_id} remains configured.")
+    })
+}
+
+/// Why an API key cannot be stored over the login `auth.json` holds for a
+/// provider, when that login belongs to a sign-in GoshCoder no longer
+/// performs: it has to be removed first, on purpose.
+pub(crate) fn stored_login_to_remove_first(catalog: &Catalog, provider_id: &str) -> Option<String> {
+    catalog::retired_sign_in(provider_id)?;
+    let stored = catalog.credentials()?.read_raw(provider_id).ok()??;
+    (*stored.kind() == CredentialKind::OAuth).then(|| {
+        format!(
+            "auth.json holds a login for {provider_id}, which storing a key would replace. {} Nothing was changed.",
+            catalog
+                .retired_login(provider_id)
+                .unwrap_or_else(|| format!("Remove it first with `goshcoder auth logout {provider_id}`."))
+        )
+    })
+}
+
 /// What to say to someone who tries to give GoshCoder a credential for a
 /// coding agent it runs: there is none to give.
 fn agent_sign_in_note(provider: &Provider) -> String {
@@ -489,23 +519,11 @@ pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
             oauth::metadata_for(id).flow_support == oauth::OAuthFlowSupport::Implemented
         });
     if login_available {
-        // Anthropic's key variables are resolved outside the catalog's
-        // `env_keys`, which only lists them for providers without OAuth.
-        let environment = match provider.id.as_str() {
-            "anthropic" => "ANTHROPIC_API_KEY".to_owned(),
-            _ => environment,
-        };
         return match (environment.is_empty(), provider.id.as_str()) {
             // A ChatGPT subscription has no API key; that is `openai`.
             (_, "openai-codex") => {
                 format!("run: goshcoder auth login {}", provider.id)
             }
-            // Grok CLI takes a login or a bearer token, never a stored key.
-            (_, "grok-cli") => format!(
-                "run: goshcoder auth login {}, or set {}",
-                provider.id,
-                grok_cli::TOKEN_ENV
-            ),
             (true, _) => format!(
                 "run: goshcoder auth login {id}, or goshcoder auth set {id} for an API key",
                 id = provider.id
@@ -529,6 +547,9 @@ pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
         );
     }
     match provider.id.as_str() {
+        // Anthropic's key variables are resolved outside the catalog's
+        // `env_keys`.
+        "anthropic" => "set ANTHROPIC_API_KEY, or run: goshcoder auth set anthropic".to_owned(),
         "amazon-bedrock" => {
             "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, AWS_PROFILE, or AWS_BEARER_TOKEN_BEDROCK"
                 .to_owned()
@@ -652,10 +673,28 @@ mod tests {
             provider_setup_hint(&catalog.provider("openai-codex").expect("Codex")),
             "run: goshcoder auth login openai-codex"
         );
-        assert!(
-            provider_setup_hint(&catalog.provider("meta").expect("Meta"))
-                .contains("goshcoder auth set meta")
+        // Anthropic and Meta take an API key and have no sign-in to offer.
+        assert_eq!(
+            provider_setup_hint(&catalog.provider("meta").expect("Meta")),
+            "set META_API_KEY, or run: goshcoder auth set meta"
         );
+        assert_eq!(
+            provider_setup_hint(&catalog.provider("anthropic").expect("Anthropic")),
+            "set ANTHROPIC_API_KEY, or run: goshcoder auth set anthropic"
+        );
+        for provider in ["anthropic", "meta"] {
+            assert!(oauth::OAuthProviderId::parse(provider).is_none());
+            let note = catalog::retired_sign_in(provider).expect("a note");
+            assert!(note.starts_with("as of 1.3.0 GoshCoder no longer signs in to "));
+        }
+        assert_eq!(
+            catalog::retired_sign_in("anthropic").as_deref(),
+            Some(
+                "as of 1.3.0 GoshCoder no longer signs in to a Claude Pro/Max subscription. To use the plan, install Claude Code and run GoshCoder with `-m claude-code/default`."
+            )
+        );
+        assert_eq!(catalog::retired_sign_in("openai"), None);
+        assert_eq!(catalog::retired_sign_in("grok-cli"), None);
         // A coding agent GoshCoder runs is installed, not configured: its
         // hint names the program and never a variable to set or a key to
         // store, even where variables are listed to say who pays.
@@ -680,6 +719,109 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    /// Removing a login GoshCoder no longer uses is how a user moves to the
+    /// provider's API on purpose: the logout says what is used from then on.
+    #[test]
+    fn logging_out_of_a_retired_login_says_what_is_billed_from_then_on() {
+        let catalog_with = |store: &Arc<CredentialStore>, values: &'static [(&str, &str)]| {
+            Catalog::with_environment(
+                Some(Arc::clone(store)),
+                Arc::new(move |name| {
+                    values
+                        .iter()
+                        .find(|(candidate, _)| *candidate == name)
+                        .map(|(_, value)| (*value).to_owned())
+                }),
+            )
+            .expect("catalog")
+            .with_dynamic_paths(catalog::DynamicPaths::disabled())
+        };
+        let login = || Credential::oauth("access", "refresh", i64::MAX);
+
+        for (provider, values, variable) in [
+            (
+                "anthropic",
+                &[("ANTHROPIC_API_KEY", "sk-ant-api03-key")][..],
+                "ANTHROPIC_API_KEY",
+            ),
+            ("meta", &[("META_API_KEY", "meta-key")][..], "META_API_KEY"),
+        ] {
+            let store = Arc::new(CredentialStore::in_memory());
+            store.put(provider, login()).expect("store");
+            let catalog = catalog_with(&store, values);
+            // Storing a key over the login is refused; nothing is removed.
+            let refusal = stored_login_to_remove_first(&catalog, provider).expect("refused");
+            assert!(refusal.contains("which storing a key would replace"));
+            assert!(refusal.contains(&catalog.retired_login(provider).expect("explained")));
+            assert!(store.read_raw(provider).expect("read").is_some());
+
+            let was_blocked = catalog.retired_login(provider).is_some();
+            assert!(was_blocked);
+            store.delete(provider).expect("log out");
+            assert_eq!(
+                after_logout_note(&catalog, provider, was_blocked),
+                Some(format!(
+                    "{variable} is set in your environment, so {provider} uses that key from now on, billed per use."
+                ))
+            );
+            assert!(stored_login_to_remove_first(&catalog, provider).is_none());
+        }
+
+        // A subscription token in the environment is still in the way.
+        let store = Arc::new(CredentialStore::in_memory());
+        store.put("anthropic", login()).expect("store");
+        let token = catalog_with(
+            &store,
+            &[
+                ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-token"),
+                ("ANTHROPIC_API_KEY", "sk-ant-api03-key"),
+            ],
+        );
+        store.delete("anthropic").expect("log out");
+        let note = after_logout_note(&token, "anthropic", true).expect("a note");
+        assert!(
+            note.starts_with("The Claude subscription token in ANTHROPIC_OAUTH_TOKEN is not used"),
+            "{note}"
+        );
+
+        // An ordinary logout keeps its wording; with nothing left, no note.
+        let store = Arc::new(CredentialStore::in_memory());
+        let ordinary = catalog_with(&store, &[("OPENAI_API_KEY", "openai-key")]);
+        assert_eq!(
+            after_logout_note(&ordinary, "openai", false).as_deref(),
+            Some("OPENAI_API_KEY is still set in your environment, so openai remains configured.")
+        );
+        assert_eq!(after_logout_note(&ordinary, "mistral", false), None);
+        // A provider this version no longer has: removed, and nothing to add.
+        assert_eq!(after_logout_note(&ordinary, "grok-cli", false), None);
+        // Only a login is guarded; a provider with a sign-in is not.
+        store.put("xai", login()).expect("store");
+        assert!(stored_login_to_remove_first(&ordinary, "xai").is_none());
+
+        // `auth list` says which stored entries this version uses.
+        assert_eq!(
+            stored_credential_label(true, "xai", "oauth"),
+            "signed in (OAuth)"
+        );
+        assert_eq!(
+            stored_credential_label(true, "openai", "api_key"),
+            "API key"
+        );
+        assert_eq!(
+            stored_credential_label(true, "anthropic", "oauth"),
+            "a login GoshCoder no longer uses (`goshcoder providers` says why)"
+        );
+        assert_eq!(
+            stored_credential_label(true, "anthropic", "api_key"),
+            "API key"
+        );
+        assert_eq!(
+            stored_credential_label(false, "grok-cli", "oauth"),
+            "login (OAuth) for a provider this version does not have; not used (`goshcoder auth logout grok-cli` removes it)"
+        );
+        assert_eq!(stored_credential_label(true, "openai", "future"), "future");
     }
 
     #[test]

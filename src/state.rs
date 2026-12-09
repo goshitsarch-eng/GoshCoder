@@ -1055,7 +1055,6 @@ const REQUIRES_ARGUMENT: &[&str] = &[
     "/steer",
     "/followup",
     "/planner-annotate",
-    "/grok-cli-imagine",
 ];
 
 /// The built-in commands the palette offers: name, description, and whether
@@ -1124,33 +1123,6 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         true,
     ),
     ("/system", "Show or replace system prompt", false),
-    // Provider-specific commands come after the general ones, so the
-    // palette opens on the commands everyone uses.
-    (
-        "/grok-cli-imagine",
-        "Generate or edit an image with Grok Imagine",
-        false,
-    ),
-    (
-        "/grok-cli-imagine:tool",
-        "Turn the image_gen tool on or off",
-        false,
-    ),
-    (
-        "/grok-cli-usage",
-        "Show the Grok CLI subscription's usage",
-        true,
-    ),
-    (
-        "/grok-cli-accounts",
-        "List, add, or switch Grok CLI accounts",
-        false,
-    ),
-    (
-        "/grok-cli-conv",
-        "Show or rotate the Grok CLI conversation ID",
-        false,
-    ),
     ("/exit", "Exit GoshCoder", true),
     ("/quit", "Exit GoshCoder", true),
 ];

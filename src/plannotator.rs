@@ -53,11 +53,11 @@ pub const AGENT_PLAN_FILE: &str = "PLAN.md";
 /// Upstream keeps every active tool and gates only `write`/`edit`
 /// (`apps/pi-extension/index.ts` `tool_call`), trusting the planning prompt for
 /// the rest. GoshCoder sessions also carry desktop control, gateway
-/// connector calls, image generation and Ralph, which act outside the
-/// workspace or write to it, so planning here is an allow-list: reading and
-/// searching, web search, connector discovery, and Markdown plan edits (the
-/// path gate in [`Manager::before_tool_call`] still applies to `write` and
-/// `edit`). A tool the session never had is not added by being listed here.
+/// connector calls and Ralph, which act outside the workspace or write to
+/// it, so planning here is an allow-list: reading and searching, web
+/// search, connector discovery, and Markdown plan edits (the path gate in
+/// [`Manager::before_tool_call`] still applies to `write` and `edit`). A
+/// tool the session never had is not added by being listed here.
 pub const PLANNING_TOOLS: &[&str] = &[
     "read",
     "ls",
@@ -5102,7 +5102,6 @@ mod tests {
         root.write("PLAN.md", "- [ ] work\n");
         let planner = manager(&root, None);
         let blocked = [
-            "image_gen",
             "ralph_start",
             "ralph_done",
             "computer_use_linux_click",

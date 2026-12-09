@@ -44,7 +44,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     agent,
     catalog::{AuthMechanism, Catalog},
-    config, grok_accounts, grok_cli, llm, stream, turns,
+    config, llm, stream, turns,
 };
 
 /// The model-facing tool the primary model consults the advisor with.
@@ -532,9 +532,6 @@ pub struct AdvisorRef {
     /// provider resolves any other way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthMechanism>,
-    /// A Grok CLI account id, when the user picked one of several.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub account: String,
     /// Reasoning effort; empty leaves [`DEFAULT_THINKING`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub thinking: String,
@@ -568,7 +565,6 @@ pub struct Settings {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthMechanism>,
-    pub account: String,
     pub thinking: String,
     pub policy: Policy,
     pub triggers: Triggers,
@@ -602,7 +598,6 @@ impl Default for Settings {
             provider: String::new(),
             model: String::new(),
             auth: None,
-            account: String::new(),
             thinking: String::new(),
             policy: Policy::Balanced,
             triggers: Triggers::BALANCED,
@@ -683,7 +678,6 @@ impl Settings {
             provider: self.provider.clone(),
             model: self.model.clone(),
             auth: self.auth,
-            account: self.account.clone(),
             thinking: self.thinking.clone(),
         }
     }
@@ -722,7 +716,6 @@ impl Settings {
     fn sanitized(mut self) -> Self {
         self.provider = self.provider.trim().to_owned();
         self.model = self.model.trim().to_owned();
-        self.account = self.account.trim().to_owned();
         self.thinking = self.thinking.trim().to_ascii_lowercase();
         self.thresholds = self.thresholds.clamped();
         for (key, _, low, high, _) in LIMITS {
@@ -1077,11 +1070,9 @@ pub struct Billing {
 }
 
 /// OAuth logins whose result is a metered API key rather than a plan.
-const OAUTH_MINTS_API_KEY: &[&str] = &["meta", "openrouter"];
+const OAUTH_MINTS_API_KEY: &[&str] = &["openrouter"];
 /// Providers that are themselves gateways, whatever key reaches them.
 const GATEWAY_PROVIDERS: &[&str] = &["aperture", "omni"];
-/// Environment variables that carry a subscription token, not an API key.
-const SUBSCRIPTION_TOKEN_VARIABLES: &[&str] = &["ANTHROPIC_OAUTH_TOKEN", "GROK_CLI_OAUTH_TOKEN"];
 
 /// Describes who is billed when `provider_id` is used through `mechanism`.
 /// `environment` lists the provider's credential variables that are set.
@@ -1118,12 +1109,7 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
                 .first()
                 .map(String::as_str)
                 .unwrap_or("the environment");
-            if SUBSCRIPTION_TOKEN_VARIABLES.contains(&name) {
-                Billing {
-                    kind: BillingKind::Subscription,
-                    label: format!("subscription token from {name}"),
-                }
-            } else if matches!(name, "COPILOT_GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN") {
+            if matches!(name, "COPILOT_GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN") {
                 // Not a key bought by the request: a token for a GitHub
                 // account, which Copilot CLI uses in place of its sign-in.
                 Billing {
@@ -1226,6 +1212,18 @@ fn preflight(
     let overview = catalog.auth_overview(&target.provider);
     let mechanism = match (target.auth, overview.active) {
         (Some(AuthMechanism::Environment), _) if !overview.environment.is_empty() => {
+            // The variable a request would read may hold a subscription
+            // token GoshCoder no longer uses, which is no key to pin to.
+            if let Some(retired) = catalog.retired_environment_login(&target.provider) {
+                return Err(Failure::new(
+                    FailureKind::NotAuthenticated,
+                    format!(
+                        "The advisor is set to reach {} through {}, and there is none it can use. {retired} Or choose another advisor in /advisor.",
+                        target.provider,
+                        AuthMechanism::Environment.label()
+                    ),
+                ));
+            }
             AuthMechanism::Environment
         }
         (Some(pinned), Some(active)) if pinned == active => pinned,
@@ -1260,10 +1258,18 @@ fn preflight(
         (_, None) => {
             return Err(Failure::new(
                 FailureKind::NotAuthenticated,
-                format!(
-                    "The advisor's provider {} has no credentials. Run /login {} or choose another advisor in /advisor.",
-                    target.provider, target.provider
-                ),
+                match catalog.retired_login(&target.provider) {
+                    // A sign-in GoshCoder no longer performs: `/login` would
+                    // not bring it back, so say what does.
+                    Some(retired) => format!(
+                        "The advisor's provider {} has no credentials GoshCoder can use. {retired} Or choose another advisor in /advisor.",
+                        target.provider
+                    ),
+                    None => format!(
+                        "The advisor's provider {} has no credentials. Run /login {} or choose another advisor in /advisor.",
+                        target.provider, target.provider
+                    ),
+                },
             ));
         }
     };
@@ -3376,19 +3382,6 @@ impl Service {
     ) -> Result<Reply, Failure> {
         let (model, mechanism, environment) = preflight(&self.catalog, target)?;
         let session_id = advisor_session_id(request.session_id);
-        if target.provider == grok_cli::PROVIDER_ID
-            && !target.account.is_empty()
-            && !session_id.is_empty()
-        {
-            // The account the user picked, not whichever the main session
-            // rotated to.
-            grok_accounts::choose_for_session(&session_id, &target.account).map_err(|error| {
-                Failure::new(
-                    FailureKind::NotAuthenticated,
-                    format!("Could not select the advisor's Grok CLI account: {error}"),
-                )
-            })?;
-        }
         let requested_thinking = if target.thinking.is_empty() {
             DEFAULT_THINKING
         } else {
@@ -3628,9 +3621,8 @@ fn cancelled() -> Failure {
     Failure::new(FailureKind::Cancelled, "The consultation was cancelled.")
 }
 
-/// Advisory requests carry their own session id: prompt caches, gateway
-/// provenance and a Grok CLI account choice are then the advisor's, not the
-/// main conversation's.
+/// Advisory requests carry their own session id: prompt caches and gateway
+/// provenance are then the advisor's, not the main conversation's.
 pub fn advisor_session_id(session_id: &str) -> String {
     if session_id.is_empty() {
         String::new()
@@ -4581,23 +4573,20 @@ mod tests {
 
     #[test]
     fn a_lapsed_subscription_is_never_replaced_by_an_api_key() {
-        // The user pinned the Claude subscription. The login is then gone,
+        // The user pinned the Grok subscription. The login is then gone,
         // and an API key for the same provider is in the environment.
         let store = Arc::new(CredentialStore::in_memory());
-        let catalog = catalog(
-            store,
-            &[("ANTHROPIC_API_KEY", "sk-ant-metered-key-000000000")],
-        );
-        let model = first_model(&catalog, "anthropic");
+        let catalog = catalog(store, &[("XAI_API_KEY", "xai-metered-key-000000000")]);
+        let model = first_model(&catalog, "xai");
         let (responder, seen) = responder(always(SOUND));
         let service = Service::new(catalog.clone(), responder);
-        let settings = settings_for("anthropic", &model, AuthMechanism::OauthLogin);
+        let settings = settings_for("xai", &model, AuthMechanism::OauthLogin);
 
         let failure = consult(&service, &settings).expect_err("refused");
         assert_eq!(failure.kind, FailureKind::AuthMismatch);
         assert!(failure.message.contains("Nothing was sent"), "{failure}");
         assert!(failure.message.contains("billed"), "{failure}");
-        assert!(!failure.message.contains("sk-ant-metered"), "{failure}");
+        assert!(!failure.message.contains("xai-metered"), "{failure}");
         assert!(seen.lock().expect("seen").is_empty(), "no request was made");
 
         let status = target_status(&catalog, &settings.target());
@@ -4608,10 +4597,10 @@ mod tests {
 
         // Choosing the environment key explicitly is a different, allowed
         // configuration, and it is labelled as metered.
-        let explicit = settings_for("anthropic", &model, AuthMechanism::Environment);
+        let explicit = settings_for("xai", &model, AuthMechanism::Environment);
         let outcome = consult(&service, &explicit).expect("advice");
         assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
-        assert!(outcome.billing.label.contains("ANTHROPIC_API_KEY"));
+        assert!(outcome.billing.label.contains("XAI_API_KEY"));
         assert_eq!(
             seen.lock().expect("seen")[0].required_auth,
             Some(AuthMechanism::Environment)
@@ -4675,20 +4664,95 @@ mod tests {
         assert_eq!(failure.kind, FailureKind::NotAuthenticated);
     }
 
+    /// An advisor left on Claude from when GoshCoder signed in to the
+    /// subscription. The login is still in auth.json and an API key is in
+    /// the environment: the advisor says why it cannot be used and what to
+    /// do, and sends nothing to the key unless the user chose the key.
+    #[test]
+    fn a_sign_in_goshcoder_no_longer_performs_is_explained_and_never_billed_to_a_key() {
+        const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-api03-metered-key-0000");
+        let catalog = catalog(store_with_login("anthropic"), &[KEY]);
+        let model = first_model(&catalog, "anthropic");
+        let retired = catalog.retired_login("anthropic").expect("explained");
+        let (responder, seen) = responder(always(SOUND));
+        let service = Service::new(catalog.clone(), responder);
+
+        // Pinned to the login, as it was saved, or not pinned at all.
+        let pinned = settings_for("anthropic", &model, AuthMechanism::OauthLogin);
+        let unpinned = Settings {
+            auth: None,
+            ..pinned.clone()
+        };
+        for settings in [&pinned, &unpinned] {
+            let failure = consult(&service, settings).expect_err("refused");
+            assert_eq!(failure.kind, FailureKind::NotAuthenticated);
+            assert!(failure.message.contains(&retired), "{failure}");
+            assert!(
+                failure.message.contains("claude-code/default")
+                    && failure.message.contains("goshcoder auth logout anthropic"),
+                "{failure}"
+            );
+            assert!(!failure.message.contains("sk-ant-api03"), "{failure}");
+            let status = target_status(&catalog, &settings.target());
+            assert_eq!(
+                status.problem.map(|problem| problem.kind),
+                Some(FailureKind::NotAuthenticated)
+            );
+        }
+        assert!(seen.lock().expect("seen").is_empty(), "no request was made");
+
+        // The key, chosen by name, is a different and allowed configuration,
+        // labelled as what it is.
+        let explicit = settings_for("anthropic", &model, AuthMechanism::Environment);
+        let outcome = consult(&service, &explicit).expect("advice");
+        assert_eq!(outcome.billing.kind, BillingKind::ApiUsage);
+        assert!(outcome.billing.label.contains("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            seen.lock().expect("seen")[0].required_auth,
+            Some(AuthMechanism::Environment)
+        );
+
+        // A subscription token in the variable read first is no key at all.
+        let token = test_support::catalog(
+            Arc::new(CredentialStore::in_memory()),
+            &[
+                ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-subscription-token"),
+                KEY,
+            ],
+        );
+        let (responder, seen) = test_support::responder(always(SOUND));
+        let failure =
+            consult(&Service::new(token.clone(), responder), &explicit).expect_err("refused");
+        assert_eq!(failure.kind, FailureKind::NotAuthenticated);
+        assert!(
+            failure.message.contains("ANTHROPIC_OAUTH_TOKEN")
+                && failure.message.contains("claude-code/default"),
+            "{failure}"
+        );
+        assert!(!failure.message.contains("sk-ant-oat01"), "{failure}");
+        assert!(seen.lock().expect("seen").is_empty(), "no request was made");
+        // Its value is still kept away from the advisor.
+        let redactor = Redactor::for_catalog(&token, []);
+        assert_eq!(
+            redactor.redact("token sk-ant-oat01-subscription-token here"),
+            format!("token {REDACTED} here")
+        );
+    }
+
     #[test]
     fn settings_that_name_no_sign_in_are_refused_when_the_provider_has_two() {
         // An advisor.json written by hand: a provider and a model, no "auth".
         let unpinned = |model: &str| Settings {
             auth: None,
-            ..settings_for("anthropic", model, AuthMechanism::OauthLogin)
+            ..settings_for("xai", model, AuthMechanism::OauthLogin)
         };
-        const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-metered-key-000000000");
+        const KEY: (&str, &str) = ("XAI_API_KEY", "xai-metered-key-000000000");
 
         // One way to reach the provider: there is nothing to choose, and the
         // request is still held to the mechanism that was resolved.
         for (store, environment, mechanism, kind) in [
             (
-                store_with_login("anthropic"),
+                store_with_login("xai"),
                 &[][..],
                 AuthMechanism::OauthLogin,
                 BillingKind::Subscription,
@@ -4701,7 +4765,7 @@ mod tests {
             ),
         ] {
             let catalog = catalog(store, environment);
-            let model = first_model(&catalog, "anthropic");
+            let model = first_model(&catalog, "xai");
             let (responder, seen) = responder(always(SOUND));
             let outcome =
                 consult(&Service::new(catalog, responder), &unpinned(&model)).expect("advice");
@@ -4713,8 +4777,8 @@ mod tests {
         // A subscription login and a metered key side by side. Taking
         // whichever is active would let the login's disappearance turn into
         // a charge on the key, so nothing is sent until one is chosen.
-        let catalog = catalog(store_with_login("anthropic"), &[KEY]);
-        let model = first_model(&catalog, "anthropic");
+        let catalog = catalog(store_with_login("xai"), &[KEY]);
+        let model = first_model(&catalog, "xai");
         let (responder, seen) = responder(always(SOUND));
         let service = Service::new(catalog.clone(), responder);
         let failure = consult(&service, &unpinned(&model)).expect_err("refused");
@@ -4722,7 +4786,7 @@ mod tests {
         assert!(failure.message.contains("more than one way"), "{failure}");
         assert!(failure.message.contains("Nothing was sent"), "{failure}");
         assert!(failure.message.contains("\"auth\""), "{failure}");
-        assert!(!failure.message.contains("sk-ant-metered"), "{failure}");
+        assert!(!failure.message.contains("xai-metered"), "{failure}");
         assert!(seen.lock().expect("seen").is_empty(), "no request was made");
         // The panel and /advisor status say so before anything is asked.
         let status = target_status(&catalog, &unpinned(&model).target());
@@ -4736,8 +4800,7 @@ mod tests {
             (AuthMechanism::OauthLogin, BillingKind::Subscription),
             (AuthMechanism::Environment, BillingKind::ApiUsage),
         ] {
-            let outcome =
-                consult(&service, &settings_for("anthropic", &model, auth)).expect("advice");
+            let outcome = consult(&service, &settings_for("xai", &model, auth)).expect("advice");
             assert_eq!(outcome.mechanism, auth);
             assert_eq!(outcome.billing.kind, kind);
         }
@@ -4798,15 +4861,6 @@ mod tests {
         assert_eq!(
             billing("openrouter", AuthMechanism::OauthLogin, &[]).kind,
             BillingKind::ApiUsage
-        );
-        assert_eq!(
-            billing(
-                "anthropic",
-                AuthMechanism::Environment,
-                &["ANTHROPIC_OAUTH_TOKEN".to_owned()]
-            )
-            .kind,
-            BillingKind::Subscription
         );
         assert_eq!(
             billing("omni", AuthMechanism::Environment, &[]).kind,
@@ -5108,16 +5162,15 @@ mod tests {
 
     #[test]
     fn the_connection_test_reports_how_it_authenticated() {
-        let catalog = catalog(store_with_login("anthropic"), &[]);
-        let model = first_model(&catalog, "anthropic");
+        let catalog = catalog(store_with_login("xai"), &[]);
+        let model = first_model(&catalog, "xai");
         let (responder, seen) = responder(always("READY"));
         let service = Service::new(catalog, responder);
         let target = AdvisorRef {
-            provider: "anthropic".to_owned(),
+            provider: "xai".to_owned(),
             model,
             auth: Some(AuthMechanism::OauthLogin),
             thinking: llm::THINKING_HIGH.to_owned(),
-            ..AdvisorRef::default()
         };
         let report = service
             .test(

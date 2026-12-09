@@ -25,9 +25,6 @@ pub mod config;
 pub mod copilot;
 pub mod export_html;
 pub mod google_auth;
-pub mod grok_accounts;
-pub mod grok_cli;
-pub mod grok_imagine;
 mod line_editor;
 pub mod llm;
 pub mod markdown;
@@ -187,7 +184,6 @@ Usage:
   goshcoder auth <subcommand>        Manage credentials
   goshcoder omni <subcommand>        Manage an OmniRoute gateway
   goshcoder aperture <subcommand>    Manage Tailscale Aperture
-  goshcoder grok-cli <subcommand>    Grok CLI usage and accounts
   goshcoder ralph <subcommand>       Manage Ralph loops
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
@@ -561,7 +557,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Some("omni") => omni_cli::command(&args[1..]),
         Some("aperture") => aperture_cli::command(&args[1..]),
-        Some("grok-cli") => provider_cli::grok_cli_command(&args[1..]),
         Some("sessions") => sessions::command(&args[1..]),
         Some("prompts") => prompts::command(&args[1..]),
         Some("trust") => trust_command(&args[1..]),
@@ -584,7 +579,6 @@ fn unknown_command_message(command: &str) -> String {
         "auth",
         "omni",
         "aperture",
-        "grok-cli",
         "ralph",
         "sessions",
         "prompts",
@@ -2549,10 +2543,6 @@ fn finish_login(
     match result {
         Ok(()) => {
             catalog.clear_oauth_refresh_failure(provider);
-            // What the line-mode login path already does: a Grok CLI login
-            // makes `image_gen` available. It checks for the credential
-            // itself.
-            prepared.sync_image_tool();
             prepared.sync_advisor();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
@@ -3803,17 +3793,24 @@ fn dispatch_login_command<'a>(
     }
     let provider_id = (*provider_id).to_owned();
     if use_key && !api_key_login_available(catalog, &provider_id) {
-        let (key_provider, key_api) = api_key_alternative(&provider_id);
         append_view_message(
             view,
             MessageRole::Error,
             format!(
-                "{provider_id} has no API key; use /login {provider_id}, or /login {key_provider} key for the {key_api}"
+                "{provider_id} has no API key; use /login {provider_id}, or /login openai key for the OpenAI API"
             ),
         );
         return CommandDispatch::Handled;
     }
     let oauth = login_flow_available(&provider_id) && !use_key;
+    // A login GoshCoder cannot sign in to again is not replaced by a key in
+    // passing; `goshcoder auth logout` gives it up on purpose.
+    if !oauth
+        && let Some(retired) = provider_cli::stored_login_to_remove_first(catalog, &provider_id)
+    {
+        append_view_message(view, MessageRole::Error, retired);
+        return CommandDispatch::Handled;
+    }
     if fullscreen {
         if view.login.is_some() {
             append_view_message(
@@ -3841,11 +3838,17 @@ fn dispatch_login_command<'a>(
                 provider_cli::cloudflare_credential_fields(&provider_id),
                 store,
             );
+            // A subscription token in a variable is why the provider is not
+            // configured; a key stored here is what replaces it.
+            let retired = catalog
+                .retired_login(&provider_id)
+                .map(|retired| format!("{retired}\n"))
+                .unwrap_or_default();
             append_view_message(
                 view,
                 MessageRole::Notice,
                 format!(
-                    "Paste the API key for {provider_id} and press Enter; Esc cancels. It is stored in {} (mode 0600) and not shown on screen.",
+                    "{retired}Paste the API key for {provider_id} and press Enter; Esc cancels. It is stored in {} (mode 0600) and not shown on screen.",
                     home_relative(&config::auth_path().display().to_string())
                 ),
             );
@@ -3860,48 +3863,9 @@ fn dispatch_login_command<'a>(
     CommandDispatch::Suspended(Box::new(move || {
         run_self_subprocess(&["auth", subcommand, &provider_id])?;
         catalog.clear_oauth_refresh_failure(&provider_id);
-        // A Grok CLI login is what makes `image_gen` available.
-        prepared.sync_image_tool();
         prepared.sync_advisor();
         Ok(after_login_message(prepared, catalog, &provider_id))
     }))
-}
-
-/// `/grok-cli-imagine:tool [on|off|status]`: the persisted `image_gen`
-/// switch. With no argument it toggles, as upstream does.
-fn image_tool_command(prepared: &runtime::PreparedSession, rest: &str) -> Result<String, String> {
-    let argument = rest.trim().to_ascii_lowercase();
-    if !matches!(argument.as_str(), "" | "on" | "off" | "status") {
-        return Err("Usage: /grok-cli-imagine:tool [on|off|status]".to_owned());
-    }
-    let path = prepared.imagine_config_path();
-    let loaded = grok_imagine::load_config(&path);
-    let mut lines = loaded.warning.into_iter().collect::<Vec<_>>();
-    let on_off = |value: bool| if value { "on" } else { "off" };
-    if argument == "status" {
-        lines.push(format!(
-            "image_gen persisted: {}; active: {}",
-            on_off(loaded.enabled),
-            on_off(prepared.image_tool_active())
-        ));
-        return Ok(lines.join("\n"));
-    }
-    let enabled = if argument.is_empty() {
-        !loaded.enabled
-    } else {
-        argument == "on"
-    };
-    grok_imagine::save_config(&path, enabled)
-        .map_err(|error| format!("Could not save image_gen setting: {error}"))?;
-    let active = prepared.sync_image_tool();
-    lines.push(format!("image_gen: {}", on_off(enabled)));
-    if enabled && !active {
-        lines.push(
-            "It becomes available once Grok CLI is signed in (/login grok-cli) and tools are on."
-                .to_owned(),
-        );
-    }
-    Ok(lines.join("\n"))
 }
 
 /// The `/login` row of a coding agent on this computer: whose plan it is,
@@ -3970,10 +3934,14 @@ fn after_login_message(
     provider_id: &str,
 ) -> String {
     if !catalog.is_configured(provider_id).unwrap_or(false) {
-        let hint = catalog
-            .provider(provider_id)
-            .map(|provider| provider_cli::provider_setup_hint(&provider))
-            .unwrap_or_default();
+        // A subscription token pasted as a key is stored and no more usable
+        // for it: say that, not how to set a key.
+        let hint = catalog.retired_login(provider_id).unwrap_or_else(|| {
+            catalog
+                .provider(provider_id)
+                .map(|provider| provider_cli::provider_setup_hint(&provider))
+                .unwrap_or_default()
+        });
         return format!(
             "Stored a credential for {provider_id}, but the provider is still not usable: {hint}"
         );
@@ -3994,21 +3962,12 @@ fn after_login_message(
     }
 }
 
-/// Whether a provider with a login flow also takes an API key. Subscription
-/// providers (a ChatGPT plan, Grok CLI) have none.
+/// Whether a provider with a login flow also takes an API key. A ChatGPT
+/// subscription has none; the `openai` provider is the API-key route.
 fn api_key_login_available(catalog: &catalog::Catalog, provider_id: &str) -> bool {
     catalog
         .provider(provider_id)
         .is_some_and(|provider| provider.auth_kind != catalog::AuthKind::OAuthOnly)
-}
-
-/// The provider that takes an API key for the same models as a
-/// subscription-only one, and what that key is called.
-fn api_key_alternative(provider_id: &str) -> (&'static str, &'static str) {
-    match provider_id {
-        "grok-cli" => ("xai", "xAI API"),
-        _ => ("openai", "OpenAI API"),
-    }
 }
 
 fn login_flow_available(provider_id: &str) -> bool {
@@ -4124,7 +4083,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4797,71 +4756,6 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/login" => dispatch_login_command(app, view, prepared, catalog, rest, fullscreen),
-        "/grok-cli-imagine" => {
-            if rest.is_empty() {
-                append_view_message(
-                    view,
-                    MessageRole::Error,
-                    "Usage: /grok-cli-imagine <prompt> [--image|--edit <path>] [--aspect <ratio>] [--out|-o <path>]",
-                );
-                return CommandDispatch::Handled;
-            }
-            let context = prepared.imagine_context();
-            let arguments = rest.to_owned();
-            start_background_command(view, "/grok-cli-imagine", move || {
-                grok_imagine::run_command(&context, &arguments).map(|lines| lines.join("\n"))
-            });
-            CommandDispatch::Handled
-        }
-        "/grok-cli-imagine:tool" => {
-            match image_tool_command(prepared, rest) {
-                Ok(message) => append_view_message(view, MessageRole::Command, message),
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
-        "/grok-cli-usage" => {
-            let catalog = catalog.clone();
-            let agent_dir = catalog
-                .dynamic_paths()
-                .agent_dir
-                .clone()
-                .unwrap_or_else(config::agent_dir);
-            let session = prepared.request_session_id();
-            start_background_command(view, "/grok-cli-usage", move || {
-                Ok(grok_cli::usage_report(&catalog, &agent_dir, &session).join("\n\n"))
-            });
-            CommandDispatch::Handled
-        }
-        "/grok-cli-accounts" => {
-            let accounts = grok_accounts::Accounts::new(catalog);
-            match grok_accounts::chat_command(&accounts, &prepared.request_session_id(), rest) {
-                Ok(grok_accounts::AccountsCommand::Done(message)) => {
-                    append_view_message(view, MessageRole::Command, message);
-                }
-                Ok(grok_accounts::AccountsCommand::Terminal(arguments)) => {
-                    // The OAuth login owns the terminal, as /login's does.
-                    return CommandDispatch::Suspended(Box::new(move || {
-                        let mut child = vec!["grok-cli"];
-                        child.extend(arguments.iter().map(String::as_str));
-                        run_self_subprocess(&child)?;
-                        catalog.clear_oauth_refresh_failure(grok_cli::PROVIDER_ID);
-                        prepared.sync_image_tool();
-                        prepared.sync_advisor();
-                        Ok("Grok CLI accounts updated; /grok-cli-accounts lists them.".to_owned())
-                    }));
-                }
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
-        "/grok-cli-conv" => {
-            match grok_cli::conv_command(&prepared.request_session_id(), rest) {
-                Ok(message) => append_view_message(view, MessageRole::Command, message),
-                Err(error) => append_view_message(view, MessageRole::Error, error),
-            }
-            CommandDispatch::Handled
-        }
         "/omni" => dispatch_omni_command(view, catalog, rest),
         "/aperture" => dispatch_aperture_command(view, catalog, rest),
         _ if command.starts_with('/') => {
@@ -5897,7 +5791,6 @@ fn short_token_count(tokens: u64) -> String {
 const FEATURED_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai-codex",
-    "grok-cli",
     "xai",
     "meta",
     "github-copilot",
@@ -5946,11 +5839,19 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
                 description
             }
         };
-        let api_key = provider
-            .env_keys
-            .first()
-            .map(|key| format!("API key · {key}"))
-            .unwrap_or_else(|| "API key".to_owned());
+        let api_key = match provider.id.as_str() {
+            // Anthropic's key variables are resolved outside `env_keys`.
+            "anthropic" => "API key · ANTHROPIC_API_KEY".to_owned(),
+            _ => provider
+                .env_keys
+                .first()
+                .map(|key| format!("API key · {key}"))
+                .unwrap_or_else(|| "API key".to_owned()),
+        };
+        // A credential of a sign-in GoshCoder no longer performs is why the
+        // provider reads as not configured; the row says so in place of how
+        // to sign in.
+        let retired = catalog.retired_login(&provider.id);
         if provider.auth_kind == catalog::AuthKind::Agent {
             primary.push(state::Suggestion {
                 description: mark(agent_row(&provider)),
@@ -5977,13 +5878,9 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
                 execute: true,
             });
             // The key row sits right under the sign-in row, so a provider
-            // that also takes a pasted key (Meta's Model API, say) shows
-            // both ways in together instead of the key at the list's foot.
+            // that also takes a pasted key (xAI's API, say) shows both ways
+            // in together instead of the key at the list's foot.
             if api_key_login_available(catalog, &provider.id) {
-                let api_key = match provider.id.as_str() {
-                    "anthropic" => "API key · ANTHROPIC_API_KEY".to_owned(),
-                    _ => api_key,
-                };
                 primary.push(state::Suggestion {
                     description: mark(api_key),
                     value: format!("/login {} key", provider.id),
@@ -5994,7 +5891,7 @@ fn login_choices(catalog: &catalog::Catalog) -> Vec<state::Suggestion> {
             continue;
         }
         primary.push(state::Suggestion {
-            description: mark(api_key),
+            description: mark(retired.unwrap_or(api_key)),
             value: format!("/login {}", provider.id),
             label: provider.id,
             execute: true,
@@ -6015,13 +5912,8 @@ fn gateway_name(provider: &catalog::Provider) -> String {
 /// providers (new logins added later) fall back to their display name.
 fn oauth_login_description(id: &str, name: &str) -> String {
     match id {
-        "anthropic" => "Claude Pro / Max subscription · OAuth".to_owned(),
         "openai-codex" => "ChatGPT Plus / Pro · OAuth".to_owned(),
-        // Grok CLI is the route a consumer Grok subscription works on;
-        // xAI's own login reaches api.x.ai, which often refuses one.
-        "grok-cli" => "X Premium / SuperGrok subscription · OAuth".to_owned(),
         "xai" => "xAI account · device code or browser".to_owned(),
-        "meta" => "Meta account · mints a Model API key".to_owned(),
         "openrouter" => "OpenRouter account · OAuth".to_owned(),
         "kimi-coding" => "Kimi Code · OAuth".to_owned(),
         "github-copilot" => "Copilot subscription · device code".to_owned(),
@@ -7202,18 +7094,105 @@ mod tests {
             "{values:?}"
         );
         assert!(catalog.provider("meta-muse").is_none());
-        // The Meta Model API keeps both ways in, together: its sign-in row,
-        // then its pasted-key row.
+        // The Meta Model API takes a key and nothing else: one row, and no
+        // sign-in beside it.
         let position = |value: &str| values.iter().position(|candidate| *candidate == value);
-        let meta = position("/login meta").expect("Meta sign-in row");
-        assert_eq!(values[meta + 1], "/login meta key");
-        assert_eq!(choices[meta + 1].description, "API key · META_API_KEY");
+        let meta = position("/login meta").expect("Meta key row");
+        assert_eq!(choices[meta].description, "API key · META_API_KEY");
+        assert!(!values.contains(&"/login meta key"));
+        assert!(!login_flow_available("meta"));
         assert!(api_key_login_available(&catalog, "meta"));
-        // A subscription-only login has no key row, and names the provider
-        // that takes a key for the same models.
-        assert!(!values.contains(&"/login grok-cli key"));
-        assert!(!api_key_login_available(&catalog, "grok-cli"));
-        assert_eq!(api_key_alternative("grok-cli"), ("xai", "xAI API"));
+        // A subscription-only login has no key row.
+        assert!(values.contains(&"/login openai-codex"));
+        assert!(!values.contains(&"/login openai-codex key"));
+        assert!(!api_key_login_available(&catalog, "openai-codex"));
+        // Nor does a provider this version no longer has.
+        assert!(!values.iter().any(|value| value.contains("grok-cli")));
+    }
+
+    /// Anthropic and Meta take an API key and have no sign-in. A login an
+    /// earlier version stored is not used, is not replaced in passing, and
+    /// its row says what to do instead of how to sign in.
+    #[test]
+    fn the_login_picker_explains_a_login_goshcoder_no_longer_uses() {
+        let catalog_with = |store: catalog::CredentialStore, values: &'static [(&str, &str)]| {
+            catalog::Catalog::with_environment(
+                Some(std::sync::Arc::new(store)),
+                std::sync::Arc::new(move |name| {
+                    values
+                        .iter()
+                        .find(|(candidate, _)| *candidate == name)
+                        .map(|(_, value)| (*value).to_owned())
+                }),
+            )
+            .expect("catalog")
+            .with_dynamic_paths(catalog::DynamicPaths::disabled())
+        };
+        let row = |catalog: &catalog::Catalog, value: &str| {
+            login_choices(catalog)
+                .into_iter()
+                .find(|choice| choice.value == value)
+                .unwrap_or_else(|| panic!("{value} row"))
+                .description
+        };
+
+        // Nothing stored: a key row, and no second row for a sign-in.
+        let plain = catalog_with(catalog::CredentialStore::in_memory(), &[]);
+        assert_eq!(
+            row(&plain, "/login anthropic"),
+            "API key · ANTHROPIC_API_KEY"
+        );
+        assert!(
+            !login_choices(&plain)
+                .iter()
+                .any(|choice| choice.value == "/login anthropic key")
+        );
+        assert!(!login_flow_available("anthropic"));
+        assert!(provider_cli::stored_login_to_remove_first(&plain, "anthropic").is_none());
+
+        // A stored login, with an API key in the environment behind it.
+        for (provider, variable, agent) in [
+            ("anthropic", "ANTHROPIC_API_KEY", "claude-code/default"),
+            ("meta", "META_API_KEY", "muse-code/default"),
+        ] {
+            let store = catalog::CredentialStore::in_memory();
+            store
+                .put(
+                    provider,
+                    catalog::Credential::oauth("access", "refresh", i64::MAX),
+                )
+                .expect("store");
+            let values: &'static [(&str, &str)] = match provider {
+                "anthropic" => &[("ANTHROPIC_API_KEY", "sk-ant-api03-key")],
+                _ => &[("META_API_KEY", "meta-key")],
+            };
+            let catalog = catalog_with(store, values);
+            let description = row(&catalog, &format!("/login {provider}"));
+            assert_eq!(
+                Some(description.as_str()),
+                catalog.retired_login(provider).as_deref()
+            );
+            assert!(description.contains(agent), "{description}");
+            assert!(description.contains(variable), "{description}");
+            assert!(!description.contains("configured"), "{description}");
+            // Storing a key over it is refused until it is removed.
+            let refusal =
+                provider_cli::stored_login_to_remove_first(&catalog, provider).expect("refused");
+            assert!(
+                refusal.contains(&format!("goshcoder auth logout {provider}"))
+                    && refusal.ends_with("Nothing was changed."),
+                "{refusal}"
+            );
+        }
+
+        // A subscription token in the variable: explained, and a key may be
+        // stored, since nothing in auth.json is replaced.
+        let variable = catalog_with(
+            catalog::CredentialStore::in_memory(),
+            &[("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-token")],
+        );
+        assert!(row(&variable, "/login anthropic").contains("ANTHROPIC_OAUTH_TOKEN"));
+        assert!(provider_cli::stored_login_to_remove_first(&variable, "anthropic").is_none());
     }
 
     /// The setting for the coding agents: asking or yolo, for this session
@@ -8051,8 +8030,8 @@ mod tests {
     #[test]
     fn unknown_providers_get_a_generic_login_description() {
         assert_eq!(
-            oauth_login_description("anthropic", "Anthropic"),
-            "Claude Pro / Max subscription · OAuth"
+            oauth_login_description("openai-codex", "OpenAI Codex"),
+            "ChatGPT Plus / Pro · OAuth"
         );
         assert_eq!(
             oauth_login_description("acme-cloud", "Acme Cloud"),
@@ -8072,29 +8051,5 @@ mod tests {
         assert!(summary.starts_with("a=\"value\" z=\""));
         assert!(summary.ends_with("..."));
         assert!(summary.len() <= "a=\"value\" z=".len() + 63);
-    }
-
-    #[test]
-    fn the_login_picker_offers_grok_cli_as_a_subscription_without_a_key_row() {
-        let catalog =
-            catalog::Catalog::with_environment(None, Arc::new(|_| None)).expect("catalog");
-        let choices = login_choices(&catalog);
-        let values = choices
-            .iter()
-            .map(|choice| choice.value.as_str())
-            .collect::<Vec<_>>();
-        let grok = choices
-            .iter()
-            .find(|choice| choice.value == "/login grok-cli")
-            .expect("grok-cli row");
-        assert_eq!(
-            grok.description,
-            "X Premium / SuperGrok subscription · OAuth"
-        );
-        assert!(!values.contains(&"/login grok-cli key"));
-        // xAI keeps both of its ways in, and Grok CLI is listed before it.
-        assert!(values.contains(&"/login xai key"));
-        let position = |value: &str| values.iter().position(|candidate| *candidate == value);
-        assert!(position("/login grok-cli") < position("/login xai"));
     }
 }

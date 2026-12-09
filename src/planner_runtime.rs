@@ -1573,7 +1573,6 @@ mod tests {
         let mut normal = workspace.all();
         for name in [
             "web_search",
-            "image_gen",
             "ralph_start",
             "computer_use_linux_click",
             "aperture_connector_tool_call",
@@ -1609,7 +1608,6 @@ mod tests {
         }
         for name in [
             "bash",
-            "image_gen",
             "ralph_start",
             "computer_use_linux_click",
             "aperture_connector_tool_call",
