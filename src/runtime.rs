@@ -656,6 +656,27 @@ pub fn passed_over_default_model(
     None
 }
 
+/// What a session starts on once its default model is passed over
+/// ([`passed_over_default_model`]), and how that is paid for. It is said in
+/// the same notice: the default ran on a plan, and what takes its place is
+/// often an API key billed per use, which nobody chose for this session.
+fn started_instead(catalog: &Catalog, started: Option<&str>) -> String {
+    let Some(reference) = started.map(str::trim).filter(|started| !started.is_empty()) else {
+        return "This session starts with no model selected.".to_owned();
+    };
+    let provider = reference
+        .split_once('/')
+        .map_or(reference, |(provider, _)| provider);
+    let overview = catalog.auth_overview(provider);
+    match overview.active {
+        Some(mechanism) => format!(
+            "This session starts on {reference} instead, which uses: {}. `/model` chooses another.",
+            crate::advisor::billing(provider, mechanism, &overview.environment).label
+        ),
+        None => format!("This session starts on {reference} instead. `/model` chooses another."),
+    }
+}
+
 /// [`default_chat_model_reference`] that reports an unconfigured setup as
 /// `Ok(None)` instead of an error, so an interactive frontend can tell "nothing
 /// is authenticated yet" apart from a catalog failure.
@@ -1057,9 +1078,13 @@ pub fn prepare_session_with_advisor(
             &config::read_default_model(),
         )
     {
+        let started = starting_model_reference(catalog, &config).ok().flatten();
         startup_notices.push((
             LOGIN_NOTICE_KIND,
-            format!("{reference}, the default model, is not what this session starts on. {why}"),
+            format!(
+                "{reference}, the default model, is not what this session starts on. {why} {}",
+                started_instead(catalog, started.as_deref())
+            ),
         ));
     }
     let mut desktop = None;
@@ -1129,7 +1154,7 @@ pub fn prepare_session_with_advisor(
     if let Some(retired) = catalog.retired_login(&started_on.provider)
         && !startup_notices
             .iter()
-            .any(|(_, text)| text.ends_with(&retired))
+            .any(|(_, text)| text.contains(&retired))
     {
         startup_notices.push((
             LOGIN_NOTICE_KIND,
@@ -2592,6 +2617,13 @@ mod tests {
                 .expect("lookup")
                 .expect("a model");
             assert!(started.starts_with("openai/"), "{started}");
+            // The notice names it, and that it spends from a key.
+            assert_eq!(
+                started_instead(&catalog, Some(&started)),
+                format!(
+                    "This session starts on {started} instead, which uses: API key from OPENAI_API_KEY (metered API usage). `/model` chooses another."
+                )
+            );
             assert_eq!(
                 passed_over_default_model(&catalog, None, &reference),
                 Some((reference.clone(), retired.clone()))
@@ -2630,6 +2662,18 @@ mod tests {
                 .expect("lookup")
                 .expect("a model");
             assert!(started.starts_with("openai/"), "{started}");
+            // The notice says so, and how that model is paid for: the plan
+            // is not what this session spends from.
+            assert_eq!(
+                started_instead(&catalog, Some(&started)),
+                format!(
+                    "This session starts on {started} instead, which uses: API key from OPENAI_API_KEY (metered API usage). `/model` chooses another."
+                )
+            );
+            assert_eq!(
+                started_instead(&catalog_with_keys(&[]), None),
+                "This session starts with no model selected."
+            );
             // And is told why, whether the model was remembered or named in
             // `GOSHCODER_MODEL`.
             let said = Some((reference.to_owned(), removed.clone()));
