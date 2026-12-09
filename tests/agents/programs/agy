@@ -12,11 +12,13 @@ What a turn does is chosen by words in the prompt:
   "signed out"  fails as not signed in
   "quota"       fails with the allowance used up
   "vanish"      the agent exits in the middle of the turn
-A session put in its "plan" mode (a consultation) answers in the advisor's
-format and never touches anything.
+A session put in its "plan" mode never touches anything: asked to plan
+("[Planning] ..."), it answers with a plan; otherwise (a consultation) it
+answers in the advisor's format.
 """
 import json, os, sys, threading, time, uuid
 
+PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_AGY_LOG")
 DELAY = float(os.environ.get("FAKE_AGY_DELAY", "0.05"))
 out_lock = threading.Lock()
@@ -101,6 +103,9 @@ def run_prompt(request, session, text):
             return send({"id": request, "error": {"code": -32000, "message": "Authentication required"}})
         if "quota" in lower:
             return send({"id": request, "error": {"code": -32603, "message": "RESOURCE_EXHAUSTED: You have reached your quota for this model."}})
+        if info["mode"] == "plan" and lower.startswith("[planning]"):
+            say(session, PLAN)
+            return end()
         if info["mode"] == "plan":
             info["said"] = info.get("said", "") + "\n" + lower
             said = info["said"]
@@ -161,7 +166,7 @@ def run_prompt(request, session, text):
         with open(target, "w") as handle:
             handle.write(new)
         update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed", content=diff)
-        say(session, "hello.txt is written.")
+        say(session, "hello.txt is written." + (" [DONE:1] [DONE:2]" if "[done:" in lower else ""))
         end()
     except BrokenPipeError:
         os._exit(0)

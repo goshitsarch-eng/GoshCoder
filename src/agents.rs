@@ -93,6 +93,46 @@ impl Role {
     }
 }
 
+/// How much an agent may do without asking.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Permissions {
+    /// Nothing may be changed and no permission is given: a consultation,
+    /// or the planning phase of the work.
+    ReadOnly,
+    /// The agent's own rules, and what it asks is put to the user.
+    #[default]
+    Ask,
+    /// The agent's own way of running without asking, which the user chose.
+    Full,
+}
+
+impl Permissions {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Full => "full",
+        }
+    }
+
+    /// The levels a user can choose: `ask` and `full`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "ask" | "default" | "off" => Some(Self::Ask),
+            "full" | "yolo" | "on" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    fn stored(text: &str) -> Self {
+        match text {
+            "read-only" => Self::ReadOnly,
+            "full" => Self::Full,
+            _ => Self::Ask,
+        }
+    }
+}
+
 /// What a session is opened with.
 #[derive(Clone, Debug)]
 pub struct Spec {
@@ -100,6 +140,8 @@ pub struct Spec {
     /// The agent's model id; empty or `default` leaves the choice to it.
     pub model: String,
     pub role: Role,
+    /// What it may do without asking. A consultation is always read-only.
+    pub permissions: Permissions,
     /// An earlier session of this agent to continue.
     pub resume: Option<String>,
     /// Standing instructions for the session (a consultation's role).
@@ -372,6 +414,17 @@ pub trait Session: Send {
     /// Sends one message and starts the turn. `effort` is a reasoning level
     /// in GoshCoder's vocabulary, empty for the agent's default.
     fn send(&mut self, text: &str, effort: &str) -> Result<Running, Failure>;
+    /// Changes what the session may do without asking, between turns,
+    /// keeping the conversation. `Ok(false)` when the agent cannot do that
+    /// to a session that exists: the caller opens another one.
+    fn set_permissions(&mut self, _permissions: Permissions) -> Result<bool, Failure> {
+        Ok(false)
+    }
+    /// Has the agent compact its own context, as a turn of its own.
+    /// `Ok(None)` when the agent has no request for that.
+    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+        Ok(None)
+    }
     /// Ends it, stopping whatever runs.
     fn close(&mut self);
 }
@@ -730,6 +783,7 @@ struct Turn {
     control: Arc<dyn Control>,
     prefix: &'static str,
     role: Role,
+    permissions: Permissions,
     agent: &'static str,
     /// Where the agent works: files in it are named from there.
     workspace: PathBuf,
@@ -845,6 +899,8 @@ struct Live {
     users: usize,
     digest: String,
     turn: Option<Arc<Turn>>,
+    /// What `session` may do without asking.
+    permissions: Permissions,
     /// Whether `session` continues one the agent had from before.
     resumed: bool,
     /// Whether the agent turned out not to have the remembered session any
@@ -861,6 +917,7 @@ impl Live {
             users: 0,
             digest: String::new(),
             turn: None,
+            permissions: Permissions::Ask,
             resumed: false,
             forgotten: false,
         }
@@ -893,6 +950,8 @@ pub struct Bridge {
     /// Where agent session ids are remembered between runs.
     memory: Mutex<Option<PathBuf>>,
     workspace: Mutex<Option<PathBuf>>,
+    /// What the user lets agents do without asking in their work.
+    permissions: Mutex<Permissions>,
     /// Says, for a provider, who pays when that is not the agent's own
     /// sign-in; and the providers it has been said for.
     billing: Mutex<Option<BillingNote>>,
@@ -914,6 +973,7 @@ impl Bridge {
             asker: Mutex::new(None),
             memory: Mutex::new(None),
             workspace: Mutex::new(None),
+            permissions: Mutex::new(Permissions::Ask),
             billing: Mutex::new(None),
             told_of_billing: Mutex::new(BTreeSet::new()),
             interrupt_grace: INTERRUPT_GRACE,
@@ -939,6 +999,21 @@ impl Bridge {
     /// session continues the agent's.
     pub fn set_memory(&self, path: Option<PathBuf>) {
         *lock(&self.memory) = path;
+    }
+
+    /// Whether agents ask before a step in their work (`Ask`) or run in
+    /// their own no-asking mode (`Full`). The user's choice, for this
+    /// process; it takes effect with the next message. Planning and
+    /// consultations stay read-only whatever it is.
+    pub fn set_permissions(&self, permissions: Permissions) {
+        *lock(&self.permissions) = match permissions {
+            Permissions::Full => Permissions::Full,
+            _ => Permissions::Ask,
+        };
+    }
+
+    pub fn permissions(&self) -> Permissions {
+        *lock(&self.permissions)
     }
 
     /// What says who pays for an agent's work when it is not the agent's
@@ -1002,6 +1077,17 @@ impl Bridge {
             Role::Consult
         } else {
             Role::Coding
+        };
+        // Planner's planning phase is the one in which a plan can be
+        // submitted; nothing may be changed in it.
+        let planning = context
+            .tools
+            .iter()
+            .any(|tool| tool.name == crate::plannotator::SUBMIT_TOOL_NAME);
+        let permissions = match role {
+            Role::Consult => Permissions::ReadOnly,
+            Role::Coding if planning => Permissions::ReadOnly,
+            Role::Coding => self.permissions(),
         };
         let session_key = if options.session_id.is_empty() {
             "unsaved"
@@ -1081,7 +1167,14 @@ impl Bridge {
                 turn
             }
             None => self.start_turn(
-                driver, &mut live, &key, role, model, context, options, &users,
+                driver,
+                &mut live,
+                &key,
+                (role, permissions),
+                model,
+                context,
+                options,
+                &users,
             )?,
         };
         let mut step = self.next_step(&turn, &options.cancellation, sink);
@@ -1108,7 +1201,14 @@ impl Bridge {
                 break;
             }
             turn = self.start_turn(
-                driver, &mut live, &key, role, model, context, options, &users,
+                driver,
+                &mut live,
+                &key,
+                (role, permissions),
+                model,
+                context,
+                options,
+                &users,
             )?;
             step = self.next_step(&turn, &options.cancellation, sink);
         }
@@ -1142,7 +1242,7 @@ impl Bridge {
         driver: &Arc<dyn Driver>,
         live: &mut Live,
         key: &str,
-        role: Role,
+        (role, permissions): (Role, Permissions),
         model: &llm::Model,
         context: &llm::Context,
         options: &agent::RequestOptions,
@@ -1151,6 +1251,31 @@ impl Bridge {
         let failed = |failure: Failure| Stop::Failed(failure.message);
         if options.cancellation.is_cancelled() {
             return Err(Stop::Cancelled);
+        }
+        // What the session may do without asking changed (the user's
+        // choice, or planning began or ended): the agent is told, or, where
+        // it cannot change a session that exists, another is opened.
+        let mut widened = false;
+        if live.session.is_some() && live.permissions != permissions {
+            let switched = live
+                .session
+                .as_mut()
+                .expect("checked above")
+                .set_permissions(permissions);
+            match switched {
+                Ok(true) => {
+                    live.permissions = permissions;
+                    widened = permissions == Permissions::Full;
+                }
+                Ok(false) => {
+                    live.close();
+                    live.forgotten = true;
+                }
+                Err(failure) => {
+                    live.close();
+                    return Err(failed(failure));
+                }
+            }
         }
         let workspace = lock(&self.workspace)
             .clone()
@@ -1179,9 +1304,12 @@ impl Bridge {
             // A GoshCoder session continued in a later run continues the
             // agent's, when the conversation still begins as it did.
             if resume.is_none() && role == Role::Coding && !live.forgotten {
+                // A session is continued with what it was allowed when it
+                // was left, never with more or with less.
                 resume = self.remembered(key).and_then(|memory| {
                     (users.len() >= memory.users
                         && memory.users > 0
+                        && memory.permissions == permissions
                         && digest(&users[..memory.users]) == memory.digest)
                         .then_some((memory.id, memory.users))
                 });
@@ -1190,6 +1318,7 @@ impl Bridge {
                 cwd: workspace.clone(),
                 model: model.id.clone(),
                 role,
+                permissions,
                 resume: resume.as_ref().map(|(id, _)| id.clone()),
                 instructions: match role {
                     Role::Consult => context.system_prompt.clone(),
@@ -1213,6 +1342,8 @@ impl Bridge {
             };
             live.agent_session = session.id();
             live.session = Some(session);
+            live.permissions = permissions;
+            widened = permissions == Permissions::Full;
             live.model = model.id.clone();
             live.digest = digest(&users[..live.users]);
         }
@@ -1239,6 +1370,11 @@ impl Bridge {
                 "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
             );
         }
+        // An agent has no plan-submission tool: it is told to answer with
+        // the plan, which GoshCoder then puts up for review.
+        if role == Role::Coding && permissions == Permissions::ReadOnly {
+            text = format!("{}\n\n{text}", crate::plannotator::AGENT_PLANNING_NOTE);
+        }
         let effort = if options.thinking_level == llm::THINKING_OFF {
             ""
         } else {
@@ -1254,8 +1390,16 @@ impl Bridge {
                 live.close();
                 if lost {
                     live.forgotten = true;
-                    return self
-                        .start_turn(driver, live, key, role, model, context, options, users);
+                    return self.start_turn(
+                        driver,
+                        live,
+                        key,
+                        (role, permissions),
+                        model,
+                        context,
+                        options,
+                        users,
+                    );
                 }
                 return Err(failed(failure));
             }
@@ -1263,7 +1407,13 @@ impl Bridge {
         live.users = users.len();
         live.digest = digest(users);
         if role == Role::Coding {
-            self.remember(key, &live.agent_session, live.users, &live.digest);
+            self.remember(
+                key,
+                &live.agent_session,
+                live.users,
+                &live.digest,
+                live.permissions,
+            );
         }
         let turn = Arc::new(Turn {
             state: Mutex::new(TurnState::default()),
@@ -1271,6 +1421,7 @@ impl Bridge {
             control: running.control,
             prefix: driver.prefix(),
             role,
+            permissions,
             agent: driver.name(),
             workspace,
             abandoned: AtomicBool::new(false),
@@ -1285,6 +1436,13 @@ impl Bridge {
         {
             lock(&self.told_of_billing).insert(driver.provider().to_owned());
             turn.apply(Event::Notice(words));
+        }
+        // Said each time a session starts to run without asking.
+        if widened && role == Role::Coding {
+            turn.apply(Event::Notice(format!(
+                "{} is running with full permissions: it does not ask before a step, and its own safeguards for that mode are all there is. `/permissions ask` turns this off.",
+                driver.name()
+            )));
         }
         let pump = Arc::clone(&turn);
         let events = running.events;
@@ -1506,10 +1664,17 @@ impl Bridge {
     /// agent waiting: with nobody to ask, the answer is no.
     fn settle(&self, turn: &Turn, ask: &Ask, cancellation: &agent::CancellationToken) {
         let asker = lock(&self.asker).clone();
+        let approval = matches!(ask.kind, AskKind::Approval(_));
         let reply = match (turn.role, asker) {
             (Role::Consult, _) => decline(
                 ask,
                 "This session is a consultation: it may read and answer, not act.",
+            ),
+            // While a plan is being made nothing is allowed; a question is
+            // still the user's to answer.
+            (Role::Coding, _) if approval && turn.permissions == Permissions::ReadOnly => decline(
+                ask,
+                "A plan is being made: nothing may be changed until it is approved.",
             ),
             (Role::Coding, Some(asker)) => match asker(ask, cancellation) {
                 Reply::Dismissed => decline(ask, "The user declined."),
@@ -1546,10 +1711,16 @@ impl Bridge {
             id: entry.get("id")?.as_str()?.to_owned(),
             users: usize::try_from(entry.get("users")?.as_u64()?).ok()?,
             digest: entry.get("digest")?.as_str()?.to_owned(),
+            permissions: Permissions::stored(
+                entry
+                    .get("permissions")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
         })
     }
 
-    fn remember(&self, key: &str, id: &str, users: usize, digest: &str) {
+    fn remember(&self, key: &str, id: &str, users: usize, digest: &str, permissions: Permissions) {
         let Some(path) = lock(&self.memory).clone() else {
             return;
         };
@@ -1563,7 +1734,8 @@ impl Bridge {
             .unwrap_or_default();
         sessions.insert(
             key.to_owned(),
-            json!({"id": id, "users": users, "digest": digest, "at": now_millis()}),
+            json!({"id": id, "users": users, "digest": digest, "at": now_millis(),
+                   "permissions": permissions.as_str()}),
         );
         // Oldest out first.
         while sessions.len() > REMEMBERED_SESSIONS {
@@ -1590,6 +1762,7 @@ struct Memory {
     id: String,
     users: usize,
     digest: String,
+    permissions: Permissions,
 }
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
@@ -2224,6 +2397,8 @@ pub mod test_support {
         pub sent: Mutex<Vec<String>>,
         pub replies: Mutex<Vec<(String, Reply)>>,
         pub steered: Mutex<Vec<String>>,
+        /// What open sessions were told they may do without asking.
+        pub switched: Mutex<Vec<Permissions>>,
         pub interrupts: Mutex<usize>,
         pub closed: Mutex<usize>,
         changed: Condvar,
@@ -2270,6 +2445,8 @@ pub mod test_support {
         /// Open an earlier session when asked, then fail its first message
         /// as a session that is not there.
         pub loses: bool,
+        /// Change what a session may do without asking in place.
+        pub switches: bool,
     }
 
     impl ScriptedDriver {
@@ -2280,6 +2457,7 @@ pub mod test_support {
                 forgets: false,
                 waits: false,
                 loses: false,
+                switches: false,
             }
         }
     }
@@ -2290,6 +2468,7 @@ pub mod test_support {
         play: Play,
         waits: bool,
         lost: bool,
+        switches: bool,
     }
 
     struct ScriptedControl(Arc<Board>, bool);
@@ -2337,6 +2516,13 @@ pub mod test_support {
             })
         }
 
+        fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+            if self.switches {
+                lock(&self.board.switched).push(permissions);
+            }
+            Ok(self.switches)
+        }
+
         fn close(&mut self) {
             *lock(&self.board.closed) += 1;
         }
@@ -2370,6 +2556,7 @@ pub mod test_support {
                 play: Arc::clone(&self.play),
                 waits: self.waits,
                 lost: self.loses && spec.resume.is_some(),
+                switches: self.switches,
             }))
         }
     }
@@ -3091,6 +3278,211 @@ mod tests {
         bridge.set_billing_note(Some(Arc::new(|_| Some("again".to_owned()))));
         let (_, advice) = run(&bridge, &consult, &options);
         assert_eq!(advice.text(), "re: advise");
+    }
+
+    /// A request in Planner's planning phase: the plan-submission tool is
+    /// among the tools.
+    fn planning(messages: Vec<llm::Message>) -> llm::Context {
+        let mut context = coding(messages);
+        context.tools.push(llm::Tool {
+            name: crate::plannotator::SUBMIT_TOOL_NAME.to_owned(),
+            ..context.tools[0].clone()
+        });
+        context
+    }
+
+    #[test]
+    fn full_permissions_are_the_users_choice_and_never_a_consultations() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let mut scripted = ScriptedDriver::new(play);
+        scripted.switches = true;
+        let (bridge, board) = bridge(scripted);
+        let options = options("s1");
+        // Asking is where every session starts.
+        assert_eq!(bridge.permissions(), Permissions::Ask);
+        assert_eq!(Permissions::parse("yolo"), Some(Permissions::Full));
+        assert_eq!(Permissions::parse("read-only"), None, "not a choice");
+        let (_, first) = run(&bridge, &coding(vec![user("one")]), &options);
+        assert_eq!(first.text(), "re: one");
+        assert_eq!(lock(&board.opened)[0].permissions, Permissions::Ask);
+
+        // Chosen in the middle of a conversation: the agent's session is
+        // told, and the reply says what now holds.
+        bridge.set_permissions(Permissions::Full);
+        let (_, second) = run(
+            &bridge,
+            &coding(vec![user("one"), reply("re: one"), user("two")]),
+            &options,
+        );
+        assert_eq!(*lock(&board.switched), [Permissions::Full]);
+        assert_eq!(lock(&board.opened).len(), 1, "the same session");
+        assert!(
+            second
+                .text()
+                .starts_with("> the scripted agent is running with full permissions"),
+            "{}",
+            second.text()
+        );
+        assert!(second.text().ends_with("re: two"));
+        // Said when it starts, not with every message.
+        let (_, third) = run(
+            &bridge,
+            &coding(vec![
+                user("one"),
+                reply("re: one"),
+                user("two"),
+                reply("re: two"),
+                user("three"),
+            ]),
+            &options,
+        );
+        assert_eq!(third.text(), "re: three");
+
+        // A consultation is read-only whatever was chosen.
+        let consult = llm::Context {
+            tools: Vec::new(),
+            ..coding(vec![user("advise")])
+        };
+        assert_eq!(run(&bridge, &consult, &options).0, Ok(Step::Done));
+        let opened = lock(&board.opened);
+        assert_eq!(opened.last().expect("a session").role, Role::Consult);
+        assert_eq!(
+            opened.last().expect("a session").permissions,
+            Permissions::ReadOnly
+        );
+        // Only the two a user can choose are ever set.
+        bridge.set_permissions(Permissions::ReadOnly);
+        assert_eq!(bridge.permissions(), Permissions::Ask);
+    }
+
+    #[test]
+    fn an_agent_that_cannot_change_a_sessions_permissions_gets_another_session() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-agents-permissions-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let memory = directory.join("agent-sessions.json");
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {}", text.len())));
+            let _ = events.send(done());
+        });
+        // This one cannot switch in place.
+        let (first, board) = bridge(ScriptedDriver::new(Arc::clone(&play)));
+        first.set_memory(Some(memory.clone()));
+        let options = options("s1");
+        assert_eq!(
+            run(&first, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        first.set_permissions(Permissions::Full);
+        let continued = coding(vec![user("one"), reply("re: 3"), user("two")]);
+        assert_eq!(run(&first, &continued, &options).0, Ok(Step::Done));
+        let opened = lock(&board.opened);
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[1].permissions, Permissions::Full);
+        // Not the old session under a new name: a new one, told the story.
+        assert_eq!(opened[1].resume, None);
+        assert_eq!(*lock(&board.closed), 1);
+        let sent = lock(&board.sent);
+        assert!(
+            sent[1].contains("User: one") && sent[1].ends_with("two"),
+            "{}",
+            sent[1]
+        );
+        drop((opened, sent));
+
+        // A later run continues a session only with what it had when it
+        // was left: here full, so a run that asks starts its own.
+        let (later, board) = bridge(ScriptedDriver::new(Arc::clone(&play)));
+        later.set_memory(Some(memory.clone()));
+        assert_eq!(run(&later, &continued, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened)[0].resume, None);
+        let (same, board) = bridge(ScriptedDriver::new(play));
+        same.set_memory(Some(memory));
+        same.set_permissions(Permissions::Ask);
+        let again = coding(vec![
+            user("one"),
+            reply("re: 3"),
+            user("two"),
+            reply("re: x"),
+            user("three"),
+        ]);
+        assert_eq!(run(&same, &again, &options).0, Ok(Step::Done));
+        // The session left asking is the one continued when asking.
+        let opened = lock(&board.opened);
+        assert_eq!(opened[0].permissions, Permissions::Ask);
+        assert!(opened[0].resume.is_some(), "continued as it was left");
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn while_a_plan_is_made_the_agent_reads_and_answers_with_the_plan() {
+        let mut scripted = ScriptedDriver::new(Arc::new(|text, events, board| {
+            if text.ends_with("plan it") {
+                // It tries to change something, and has a question.
+                let _ = events.send(Event::Asked(write_ask("a1", "w1")));
+                let reply = board.reply_to("a1");
+                let _ = events.send(Event::Text(format!("{reply:?} ")));
+                let _ = events.send(Event::Asked(Ask {
+                    id: "q1".to_owned(),
+                    tool: None,
+                    title: "A question".to_owned(),
+                    detail: String::new(),
+                    kind: AskKind::Questions(vec![Question {
+                        id: "q".to_owned(),
+                        text: "Which?".to_owned(),
+                        ..Question::default()
+                    }]),
+                    token: Value::Null,
+                }));
+                let answered = matches!(board.reply_to("q1"), Reply::Answers(_));
+                let _ = events.send(Event::Text(format!("answered={answered}")));
+            } else {
+                let _ = events.send(Event::Text("doing it".to_owned()));
+            }
+            let _ = events.send(done());
+        }));
+        scripted.switches = true;
+        let (bridge, board) = bridge(scripted);
+        // Someone is there to answer, and would say yes to anything.
+        bridge.set_asker(Some(Arc::new(|ask, _| match &ask.kind {
+            AskKind::Approval(_) => Reply::Choice {
+                id: "allow".to_owned(),
+                feedback: String::new(),
+            },
+            AskKind::Questions(_) => Reply::Answers(vec![Answer::default()]),
+        })));
+        // Full permissions are for the work, not for planning it.
+        bridge.set_permissions(Permissions::Full);
+        let options = options("s1");
+        let (_, planned) = run(&bridge, &planning(vec![user("plan it")]), &options);
+        assert_eq!(lock(&board.opened)[0].permissions, Permissions::ReadOnly);
+        let sent = lock(&board.sent)[0].clone();
+        assert!(
+            sent.starts_with("[Planning] Do not change anything yet"),
+            "{sent}"
+        );
+        assert!(sent.ends_with("plan it"));
+        // The change was refused without the user being asked; the question
+        // was theirs to answer.
+        assert!(planned.text().contains("reject"), "{}", planned.text());
+        assert!(
+            planned.text().ends_with("answered=true"),
+            "{}",
+            planned.text()
+        );
+
+        // The plan approved, the same session does the work, as chosen.
+        let executing = coding(vec![user("plan it"), reply("the plan"), user("go")]);
+        let (_, done) = run(&bridge, &executing, &options);
+        assert!(done.text().ends_with("doing it"), "{}", done.text());
+        assert_eq!(*lock(&board.switched), [Permissions::Full]);
+        assert_eq!(lock(&board.sent)[1], "go");
+        assert_eq!(lock(&board.opened).len(), 1);
     }
 
     #[test]

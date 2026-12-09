@@ -94,6 +94,10 @@ const SESSION_FLAGS: &str = r#"Flags:
   -tools[=false]        Built-in file, shell and web tools (on in chat)
   -ralph[=false]        Long-running Ralph loops (on in chat unless -tools=false)
   -advisor[=false]      Use the model advisor for this session, or not (default: as saved)
+  -agent-permissions <ask|full>
+                        Whether a coding agent GoshCoder runs asks before a step (ask,
+                        the default) or runs in its own no-asking mode (full; -yolo is
+                        the same). Planning and the advisor stay read-only
   -planner              Start in Planner review mode (-plan is an alias)
   -C <dir>              Workspace directory for tools
   -continue             Reopen the most recent session for this workspace
@@ -3987,7 +3991,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full]\n                        Whether a coding agent GoshCoder runs asks before a step\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /grok-cli-usage       Show the Grok CLI subscription's weekly usage\n  /grok-cli-imagine <prompt> [--image <path>] [--aspect <r>] [--out <path>]\n                        Generate or edit an image with Grok Imagine\n  /grok-cli-imagine:tool [on|off|status]\n                        Offer the image_gen tool to the model, or not\n  /grok-cli-accounts [list|use|add|login|logout|rename|remove]\n                        Manage several Grok CLI accounts\n  /grok-cli-conv [status|rotate]\n                        Show or rotate the Grok CLI conversation ID\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat"
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4338,6 +4342,40 @@ fn dispatch_runtime_slash_command<'a>(
                 view,
                 MessageRole::Command,
                 resources.report(&prepared.resource_paths()).render(),
+            );
+            CommandDispatch::Handled
+        }
+        "/permissions" => {
+            let Some(bridge) = agents::bridge() else {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    "This session has no coding agents to set permissions for.",
+                );
+                return CommandDispatch::Handled;
+            };
+            match rest {
+                "" | "status" => {}
+                choice => match agents::Permissions::parse(choice) {
+                    Some(permissions) => bridge.set_permissions(permissions),
+                    None => {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            "usage: /permissions [ask|full]",
+                        );
+                        return CommandDispatch::Handled;
+                    }
+                },
+            }
+            view.activity = "Agent permissions".to_owned();
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                agent_permissions_message(
+                    bridge.permissions(),
+                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                ),
             );
             CommandDispatch::Handled
         }
@@ -6346,6 +6384,23 @@ fn home_relative(path: &str) -> String {
     }
 }
 
+/// What `/permissions` says: what holds now, and what that means.
+fn agent_permissions_message(permissions: agents::Permissions, agent_selected: bool) -> String {
+    let applies = if agent_selected {
+        ""
+    } else {
+        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, muse-code, codex-cli, antigravity). The model selected now is not one of them."
+    };
+    match permissions {
+        agents::Permissions::Full => format!(
+            "Agent permissions: full. A coding agent GoshCoder runs does not ask before a step, from your next message on. Each uses its own mode for that: Claude Code its bypassPermissions mode, Muse Code its Unrestricted profile (no approval, no sandbox), Codex no approvals with full access, Antigravity every request it makes allowed.\nUse it only where a mistake cannot hurt: a container, or a checkout you can throw away. What the agent reads can tell it to do things, and nothing here will stop it.\nPlanning and the advisor stay read-only. `/permissions ask` turns this off.{applies}"
+        ),
+        _ => format!(
+            "Agent permissions: ask. A coding agent GoshCoder runs follows its own rules, and what it asks before a step is put to you. `/permissions full` lets it run without asking.{applies}"
+        ),
+    }
+}
+
 fn runtime_sidebar(
     prepared: &runtime::PreparedSession,
     state: &agent::State,
@@ -6389,6 +6444,14 @@ fn runtime_sidebar(
             effective_thinking_level(state)
         )),
         state::SidebarLine::meta(storage),
+    ];
+    // Said for as long as it holds: the agent is not asking.
+    if agents::is_agent_api(&state.model.api)
+        && agents::bridge().is_some_and(|bridge| bridge.permissions() == agents::Permissions::Full)
+    {
+        lines.push(state::SidebarLine::accent("full permissions · not asking"));
+    }
+    lines.extend([
         state::SidebarLine::blank(),
         state::SidebarLine::section("Context"),
         state::SidebarLine::progress(context.percent),
@@ -6401,7 +6464,7 @@ fn runtime_sidebar(
             "{}% used · ${:.4} spent",
             context.percent, context.cost
         )),
-    ];
+    ]);
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
     let summary = activity_summary_with(&state.messages, state.streaming_message.as_ref());

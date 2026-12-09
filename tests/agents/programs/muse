@@ -12,11 +12,15 @@ What a turn does is chosen by words in the prompt:
   "signed out"  fails as not signed in
   "quota"       fails with the allowance used up
   "vanish"      the host exits in the middle of the turn
-A session started with approvalMode "denyUnmatched" (a consultation) answers
-in the advisor's format and never touches anything.
+A session started with approvalMode "denyUnmatched" never touches anything:
+asked to plan ("[Planning] ..."), it answers with a plan; otherwise (a
+consultation) it answers in the advisor's format. A session started with the
+":unrestricted" permission profile, or approvalMode "allowAll", asks for
+nothing. Set FAKE_MUSE_NO_PROFILES to refuse every permission profile.
 """
 import json, os, sys, threading, time, uuid
 
+PLAN = "# Greeting file\n\n## Context\nThe project has no greeting.\n\n## Approach\nWrite one.\n\n## Files to modify\n- hello.txt\n\n## Steps\n- [ ] Write hello.txt\n- [ ] Check that it reads hello\n\n## Verification\ncat hello.txt"
 LOG = os.environ.get("FAKE_MUSE_LOG")
 DELAY = float(os.environ.get("FAKE_MUSE_DELAY", "0.05"))
 out_lock = threading.Lock()
@@ -103,6 +107,9 @@ def run_turn(session, turn, text):
         if "quota" in lower:
             return finish(session, turn, "failed", {"kind": "modelError", "message": "usage limit reached", "retryable": False,
                                                      "quota": {"limitKind": "window", "resetsAtMs": int(time.time() * 1000) + 45 * 60000}})
+        if info.get("approvalMode") == "denyUnmatched" and lower.startswith("[planning]"):
+            say(session, turn, PLAN)
+            return finish(session, turn)
         if info.get("approvalMode") == "denyUnmatched":
             # A consultation may come in two steps; what was said in the
             # first still counts in the second.
@@ -161,7 +168,8 @@ def run_turn(session, turn, text):
             greeting = "hello"
 
         target = os.path.join(info["cwd"], "hello.txt")
-        if "approve" in lower:
+        unrestricted = info.get("profile") == ":unrestricted" or info.get("approvalMode") == "allowAll"
+        if "approve" in lower and not unrestricted:
             item_id = str(uuid.uuid4())
             approval = str(uuid.uuid4())
             args = {"path": "hello.txt", "content": greeting + "\n"}
@@ -198,7 +206,7 @@ def run_turn(session, turn, text):
             with open(target, "w") as handle:
                 handle.write(greeting + "\n")
             tool(session, turn, "write_file", {"path": "hello.txt", "content": greeting + "\n"}, "Wrote hello.txt", stream=False)
-            say(session, turn, "hello.txt is written.")
+            say(session, turn, "hello.txt is written." + (" [DONE:1] [DONE:2]" if "[done:" in lower else ""))
         finish(session, turn, "cancelled" if turn in cancelled else "completed")
     except BrokenPipeError:
         os._exit(0)
@@ -219,6 +227,8 @@ def handle(message):
     elif method == "initialized":
         pass
     elif method in ("session/start", "session/resume"):
+        if params.get("permissionProfile") and os.environ.get("FAKE_MUSE_NO_PROFILES"):
+            return send({"id": request, "error": {"code": -32030, "message": "the host policy excludes that profile", "data": {"kind": "commandRejected", "reason": "permission_profile_unavailable"}}})
         if params.get("permissionProfile") == ":unknown":
             return send({"id": request, "error": {"code": -32030, "message": "rejected", "data": {"kind": "commandRejected", "reason": "permission_profile_unknown"}}})
         session = params.get("sessionId") or str(uuid.uuid4())
@@ -256,6 +266,14 @@ def handle(message):
         send({"id": request, "result": {"usage": {"observedAtMs": int(time.time() * 1000), "tier": "everyday",
                                                  "window": {"usedPercent": 12, "resetsAtMs": 0, "windowDurationMins": 300},
                                                  "weekly": {"usedPercent": 4, "resetsAtMs": 0}}}})
+    elif method == "session/compact":
+        send({"id": request, "result": {"commandId": params.get("commandId")}})
+        item_id = str(uuid.uuid4())
+        notify("item/started", item(params["sessionId"], "", item_id, "compaction", "inProgress", trigger="manual"))
+        notify("item/completed", item(params["sessionId"], "", item_id, "compaction", "completed", trigger="manual", outcome="compacted"))
+    elif method == "session/setApprovalMode":
+        sessions[params["sessionId"]]["approvalMode"] = params.get("mode")
+        send({"id": request, "result": {"applyOutcome": "completed", "commandId": params.get("commandId")}})
     elif method == "session/leave":
         send({"id": request, "result": {"commandId": params.get("commandId"), "status": "accepted"}})
     elif request is not None:

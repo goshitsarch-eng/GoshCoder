@@ -78,6 +78,12 @@ pub struct SessionConfig {
     /// only when the settings allow it for `run`, and never by default.
     /// `-advisor` and `-advisor=false` decide it for one session.
     pub advisor: AdvisorUse,
+    /// Whether a coding agent GoshCoder runs asks before a step (the
+    /// default) or runs in its own mode for not asking. Only ever the
+    /// user's choice for one session: `-agent-permissions full`, `-yolo`,
+    /// or `/permissions` once inside. No settings file, project or
+    /// variable turns it on.
+    pub agent_permissions: crate::agents::Permissions,
 }
 
 impl Default for SessionConfig {
@@ -106,6 +112,7 @@ impl Default for SessionConfig {
             allow_unselected_model: false,
             live_notices: false,
             advisor: AdvisorUse::Off,
+            agent_permissions: crate::agents::Permissions::Ask,
         }
     }
 }
@@ -1037,6 +1044,7 @@ pub fn prepare_session_with_advisor(
             environment.environment_value(name)
         }));
         bridge.set_workspace(Some(cwd.clone()));
+        bridge.set_permissions(config.agent_permissions);
         // An agent that a variable sends to a paid key says so in its
         // first reply, not only where it is chosen.
         let billed = catalog.clone();
@@ -1781,6 +1789,23 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                     AdvisorUse::On
                 } else {
                     AdvisorUse::Off
+                };
+            }
+            "agent-permissions" => {
+                let value = next_value()?;
+                config.agent_permissions =
+                    crate::agents::Permissions::parse(&value).ok_or_else(|| {
+                        RuntimeError::Usage(format!(
+                            "-agent-permissions takes ask or full, not {value:?}"
+                        ))
+                    })?;
+            }
+            // The name two of the agents give it themselves.
+            "yolo" => {
+                config.agent_permissions = if bool_value(name, inline_value)? {
+                    crate::agents::Permissions::Full
+                } else {
+                    crate::agents::Permissions::Ask
                 };
             }
             unknown => {

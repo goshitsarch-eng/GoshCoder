@@ -40,6 +40,14 @@ pub const SUBMIT_TOOL_NAME: &str = "planner_submit_plan";
 /// The model-visible name of the executing-phase progress tool, upstream's
 /// `plannotator_mark_done` (Plannotator 0.27.14, `apps/pi-extension/index.ts`).
 pub const MARK_DONE_TOOL_NAME: &str = "planner_mark_done";
+/// What a coding agent GoshCoder runs is told with each message while a
+/// plan is being made. Such an agent uses its own tools, held read-only for
+/// the phase, and has none of the Planner's: it answers with the plan,
+/// which GoshCoder writes to [`AGENT_PLAN_FILE`] and puts up for the same
+/// review `planner_submit_plan` opens.
+pub const AGENT_PLANNING_NOTE: &str = "[Planning] Do not change anything yet: no edits, and no commands that change files or state. Read and search to understand what is needed. If something only the user can decide is unclear, ask and stop there. Otherwise reply with the complete plan in Markdown and nothing else: a first line `# <title>`, then Context, Approach, Files to modify, a `## Steps` section in which every step is its own unindented `- [ ] ` line, and Verification. The plan is shown to the user, who approves it or sends back changes; you will be told which.";
+/// Where a plan made by a coding agent GoshCoder runs is written for review.
+pub const AGENT_PLAN_FILE: &str = "PLAN.md";
 /// The only tools registered, and allowed to run, while planning.
 ///
 /// Upstream keeps every active tool and gates only `write`/`edit`

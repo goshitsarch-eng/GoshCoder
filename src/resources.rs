@@ -604,6 +604,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "reload",
     "resources",
     "trust",
+    "permissions",
     "ralph",
     "advisor",
     "planner",

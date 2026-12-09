@@ -48,7 +48,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     agents::{
         self, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
-        Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
     },
     llm,
 };
@@ -61,6 +61,11 @@ pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_MUSE_BIN";
 /// Muse Code bills this key, pay-as-you-go, in preference to its own
 /// sign-in.
 pub const API_KEY_ENVIRONMENT: &str = "META_API_KEY";
+/// Muse Code's own permission profiles, by the ids it gives them: one that
+/// can only read, and the one it calls Unrestricted (no approval and no
+/// sandbox; what `muse --yolo` runs with).
+const READ_ONLY_PROFILE: &str = ":read-only";
+const UNRESTRICTED_PROFILE: &str = ":unrestricted";
 
 const NAME: &str = "Muse Code";
 /// How long a request that is only an acknowledgement may take.
@@ -374,6 +379,9 @@ struct Fold {
     spoke: bool,
     /// Open requests, by the approval or prompt they belong to.
     asks: BTreeMap<String, Vec<String>>,
+    /// Whether what runs is a compaction that was asked for, which ends
+    /// with its own item.
+    compacting: bool,
 }
 
 struct Shared {
@@ -428,6 +436,7 @@ impl Shared {
         {
             let mut fold = lock(&self.fold);
             let spoke = fold.spoke;
+            let asked_to_compact = fold.compacting;
             let mut spoke_now = false;
             let state = fold.items.entry(id.clone()).or_default();
             state.kind.clone_from(&kind);
@@ -486,6 +495,41 @@ impl Shared {
                             &status,
                             backgrounded,
                         )));
+                    }
+                }
+                // Muse Code summarised its own context to make room.
+                "compaction" => {
+                    if terminal && !state.finished {
+                        state.finished = true;
+                        let outcome = text(Some(item), "outcome");
+                        let reason = text(Some(item), "reason");
+                        match outcome.as_str() {
+                            "failed" | "cancelled" => {
+                                events.push(Event::Notice(format!(
+                                    "Muse Code did not compact its context{}.",
+                                    if reason.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" ({reason})")
+                                    }
+                                )));
+                            }
+                            "noop" => {
+                                if asked_to_compact {
+                                    events.push(Event::Notice(
+                                        "Muse Code had nothing to compact.".to_owned(),
+                                    ));
+                                }
+                            }
+                            _ => events
+                                .push(Event::Notice("Muse Code compacted its context.".to_owned())),
+                        }
+                        if asked_to_compact {
+                            events.push(Event::Finished(Finish {
+                                outcome: Outcome::Completed,
+                                usage: llm::Usage::default(),
+                            }));
+                        }
                     }
                 }
                 "systemNotice" => {
@@ -1037,35 +1081,62 @@ impl Driver for MuseDriver {
         if let Some(model) = spec.model_choice() {
             params.insert("modelId".to_owned(), json!(model));
         }
-        let answer = match &spec.resume {
+        let permissions = match spec.role {
+            Role::Consult => Permissions::ReadOnly,
+            Role::Coding => spec.permissions,
+        };
+        // Muse Code takes a session's permission profile when the session
+        // is started or resumed, by the id of one of its own profiles.
+        let profile = match permissions {
+            Permissions::ReadOnly => Some(READ_ONLY_PROFILE),
+            Permissions::Full => Some(UNRESTRICTED_PROFILE),
+            Permissions::Ask => None,
+        };
+        let mut notice = None;
+        let (method, mut params) = match &spec.resume {
             Some(session) => {
                 params.insert("sessionId".to_owned(), json!(session));
                 // The transcript is GoshCoder's to show; only the state.
                 params.insert("excludeItems".to_owned(), json!(true));
-                host.request("session/resume", Value::Object(params), START_TIMEOUT)?
+                ("session/resume", params)
             }
             None => {
                 params.insert(
                     "workspaceRoot".to_owned(),
                     json!(spec.cwd.to_string_lossy()),
                 );
-                if spec.role == Role::Consult {
-                    // Nothing that needs permission is allowed, and nobody
-                    // is asked.
-                    params.insert("approvalMode".to_owned(), json!("denyUnmatched"));
-                    let mut read_only = params.clone();
-                    read_only.insert("permissionProfile".to_owned(), json!(":read-only"));
-                    match host.call("session/start", Value::Object(read_only), START_TIMEOUT)? {
-                        Ok(answer) => answer,
-                        // A host without that profile still gets the mode
-                        // above, under a new command id.
-                        Err(_) => {
-                            params.insert("commandId".to_owned(), json!(command_id()));
-                            host.request("session/start", Value::Object(params), START_TIMEOUT)?
+                ("session/start", params)
+            }
+        };
+        if permissions == Permissions::ReadOnly && spec.resume.is_none() {
+            // Nothing that needs permission is allowed, and nobody is
+            // asked.
+            params.insert("approvalMode".to_owned(), json!("denyUnmatched"));
+        }
+        let answer = match profile {
+            None => host.request(method, Value::Object(params), START_TIMEOUT)?,
+            Some(profile) => {
+                let mut picked = params.clone();
+                picked.insert("permissionProfile".to_owned(), json!(profile));
+                match host.call(method, Value::Object(picked), START_TIMEOUT)? {
+                    Ok(answer) => answer,
+                    // A host that will not give the profile. A read-only
+                    // session still has the approval mode above; one that
+                    // was to run without asking gets approvals switched
+                    // off and keeps Muse Code's sandbox, and says so.
+                    Err(refusal) => {
+                        params.insert("commandId".to_owned(), json!(command_id()));
+                        if permissions == Permissions::Full {
+                            if spec.resume.is_none() {
+                                params.insert("approvalMode".to_owned(), json!("allowAll"));
+                            }
+                            notice = Some(format!(
+                                "Muse Code would not start this session with its Unrestricted profile ({}). It runs with approvals off and Muse Code's sandbox still on.",
+                                refusal.message
+                            ));
                         }
+                        host.request(method, Value::Object(params), START_TIMEOUT)?
                     }
-                } else {
-                    host.request("session/start", Value::Object(params), START_TIMEOUT)?
                 }
             }
         };
@@ -1080,11 +1151,21 @@ impl Driver for MuseDriver {
             fold: Mutex::new(Fold::default()),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
+        // A session resumed to run without asking, on a host that would
+        // not give the profile, has its approvals switched off instead.
+        if notice.is_some() && spec.resume.is_some() {
+            host.request(
+                "session/setApprovalMode",
+                json!({"commandId": command_id(), "sessionId": shared.session, "mode": "allowAll"}),
+                REQUEST_TIMEOUT,
+            )?;
+        }
         Ok(Box::new(MuseSession {
             host,
             shared,
             instructions: spec.instructions.clone(),
             read_only: spec.role == Role::Consult,
+            notice,
         }))
     }
 }
@@ -1095,6 +1176,8 @@ struct MuseSession {
     /// Sent with the first message, then dropped.
     instructions: String,
     read_only: bool,
+    /// Said at the start of the first turn, then dropped.
+    notice: Option<String>,
 }
 
 impl Session for MuseSession {
@@ -1121,6 +1204,9 @@ impl Session for MuseSession {
                 ..Fold::default()
             };
         }
+        if let Some(notice) = self.notice.take() {
+            self.shared.emit(Event::Notice(notice));
+        }
         let mut params = json!({
             "commandId": command_id(),
             "sessionId": self.shared.session,
@@ -1146,6 +1232,33 @@ impl Session for MuseSession {
                 turn,
             }),
         })
+    }
+
+    /// `session/compact`: it ends with a compaction item, not with a turn.
+    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            compacting: true,
+            ..Fold::default()
+        };
+        let asked = self.host.request(
+            "session/compact",
+            json!({"commandId": command_id(), "sessionId": self.shared.session}),
+            REQUEST_TIMEOUT,
+        );
+        if let Err(failure) = asked {
+            lock(&self.shared.fold).events = None;
+            return Err(failure);
+        }
+        Ok(Some(Running {
+            events: receiver,
+            control: Arc::new(MuseControl {
+                host: Arc::clone(&self.host),
+                shared: Arc::clone(&self.shared),
+                turn: String::new(),
+            }),
+        }))
     }
 
     fn close(&mut self) {
@@ -1428,6 +1541,10 @@ mod tests {
             cwd: PathBuf::from("/work/project"),
             model: agents::DEFAULT_MODEL.to_owned(),
             role,
+            permissions: match role {
+                Role::Consult => Permissions::ReadOnly,
+                Role::Coding => Permissions::Ask,
+            },
             resume: None,
             instructions: String::new(),
         }
@@ -1780,6 +1897,142 @@ mod tests {
         let steer = &host.await_frame("turn/steer")["params"];
         assert_eq!(steer["expectedTurnId"], "turn-1");
         assert_eq!(steer["input"][0]["text"], "only src");
+    }
+
+    #[test]
+    fn running_without_asking_is_muse_codes_unrestricted_profile() {
+        // A host that gives the profile.
+        let gives = host(playing(|_, send| completed(send)));
+        let driver = MuseDriver::with_launcher(Arc::clone(&gives.launcher));
+        let mut session = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("session");
+        let start = &gives.frames("session/start")[0]["params"];
+        assert_eq!(start["permissionProfile"], ":unrestricted");
+        assert!(start.get("approvalMode").is_none());
+        let events = collect(&session.send("go", "").expect("turn").events);
+        assert!(!events.iter().any(|event| matches!(event, Event::Notice(_))));
+        // Asking is Muse Code's own configuration: nothing is picked.
+        driver.open(&spec(Role::Coding)).expect("session");
+        let plain = &gives.frames("session/start")[1]["params"];
+        assert!(plain.get("permissionProfile").is_none() && plain.get("approvalMode").is_none());
+        // Planning the work is read-only, as a consultation is.
+        driver
+            .open(&Spec {
+                permissions: Permissions::ReadOnly,
+                ..spec(Role::Coding)
+            })
+            .expect("session");
+        let planning = &gives.frames("session/start")[2]["params"];
+        assert_eq!(planning["permissionProfile"], ":read-only");
+        assert_eq!(planning["approvalMode"], "denyUnmatched");
+        // Muse Code fixes a session's profile when the session starts, so
+        // a change of mind is another session.
+        assert!(
+            !session
+                .set_permissions(Permissions::Ask)
+                .expect("an answer")
+        );
+
+        // A host that will not: approvals are switched off instead, its
+        // sandbox stays, and the user is told which they got.
+        let refuses = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/start") if frame["params"].get("permissionProfile").is_some() => {
+                    send(json!({"id": frame["id"], "error": {"code": -32030,
+                        "message": "the host policy excludes that profile",
+                        "data": {"kind": "commandRejected", "reason": "permission_profile_unavailable"}}}));
+                }
+                Some("session/start") => {
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": "sess-1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    completed(send);
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&refuses.launcher));
+        let mut session = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("session");
+        let starts = refuses.frames("session/start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1]["params"]["approvalMode"], "allowAll");
+        assert!(starts[1]["params"].get("permissionProfile").is_none());
+        let events = collect(&session.send("go", "").expect("turn").events);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Notice(notice)
+                if notice.contains("Unrestricted profile") && notice.contains("sandbox still on"))),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn muse_code_compacts_its_own_context_when_asked_and_says_when_it_does() {
+        let host = host(Arc::new(|frame, send| {
+            playing(|_, send| {
+                // It compacts on its own in the middle of a turn.
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"itemId": "c0", "kind": "compaction",
+                    "status": "completed", "outcome": "compacted", "trigger": "auto"}}),
+                );
+                completed(send);
+            })(frame, send);
+            if frame.get("method").and_then(Value::as_str) == Some("session/compact") {
+                send(
+                    json!({"id": frame["id"], "result": {"commandId": frame["params"]["commandId"]}}),
+                );
+                notify(
+                    send,
+                    "item/started",
+                    json!({"item": {"itemId": "c1", "kind": "compaction",
+                    "status": "inProgress", "trigger": "manual"}}),
+                );
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"itemId": "c1", "kind": "compaction",
+                    "status": "completed", "outcome": "compacted", "trigger": "manual"}}),
+                );
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let events = collect(&session.send("work", "").expect("turn").events);
+        assert!(events.contains(&Event::Notice(
+            "Muse Code compacted its context.".to_owned()
+        )));
+        // Asked for: the compaction is the whole of what runs, and its end.
+        let running = session.compact().expect("asked").expect("it can");
+        let events = collect(&running.events);
+        assert_eq!(
+            host.frames("session/compact")[0]["params"]["sessionId"],
+            "sess-1"
+        );
+        assert!(events.contains(&Event::Notice(
+            "Muse Code compacted its context.".to_owned()
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(Event::Finished(Finish {
+                outcome: Outcome::Completed,
+                ..
+            }))
+        ));
     }
 
     #[test]
