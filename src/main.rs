@@ -6476,7 +6476,16 @@ mod tests {
     fn help_and_version_are_non_interactive() {
         assert!(USAGE.contains("goshcoder omni <subcommand>"));
         assert!(USAGE.contains("OMNIROUTE_URL"));
-        assert!(env!("CARGO_PKG_VERSION").starts_with("0."));
+        // The manifest carries a plain release version; `make build` is what
+        // stamps a `-dev+<commit>` suffix on it.
+        let parts = env!("CARGO_PKG_VERSION").split('.').collect::<Vec<_>>();
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())),
+            "{parts:?}"
+        );
     }
 
     #[test]

@@ -66,6 +66,8 @@ Keys: XM = https://docs.grok.com/docs/models (+ /docs/models/<id>) ; XR = https:
 Keys: https://dev.meta.ai/docs/models.md , https://dev.meta.ai/docs/pricing-rate-limits.md , https://dev.meta.ai/docs/reasoning.md , https://dev.meta.ai/docs/muse-ember.md , https://dev.meta.ai/docs/muse-spark.md , https://dev.meta.ai/docs/muse-wonder.md , https://dev.meta.ai/docs/choose-a-model.md
 - All 7 confirmed: 1,048,576 context, prices, effort none(400)/minimal/low/medium/high/xhigh/max with max only on muse-wonder-1.0, muse-spark-1.3, muse-ember-1.0 (catalog matches, incl. max:null on contributor/1.1/1.2). muse-ember max output 524,288 confirmed; others' max output unverified. muse-wonder-1.0 is "in preview". Nothing deprecated; no chat model missing.
 - Curated muse-spark-1.3 kept ("Recommended for new work"); choose-a-model picks Muse Wonder (preview) for "The main loop of a coding agent".
+- Added 2026-12-09 (1.0.0): muse-ember-1.1, released 2026-12-08 and "Recommended for new work" among the Ember versions. Both versions share one spec table: 1,048,576 context, 524,288 max output, text/image/video/audio/PDF in, Responses endpoint, Standard mode only, effort minimal..max with default max: https://dev.meta.ai/docs/muse-ember.md . max "Supported by muse-wonder-1.0, muse-spark-1.3, muse-ember-1.1, and muse-ember-1.0", none returns 400: https://dev.meta.ai/docs/reasoning.md . Rates per 1M tokens $0.07 input, $0.35 output, $0.002 cached input, "the same rate at any context length" (no tier): https://dev.meta.ai/docs/pricing-rate-limits.md . pi's pin has no meta/muse-ember-1.1, so it is an extra.
+- Not applied: muse-ember-1.1 is free on Model API from 2026-12-08 to 2026-12-15 23:59 PT (150 RPM, 3,000,000 TPM meanwhile): pricing page above. The extra carries the standing rates, so cost shown during that week overstates what Meta bills.
 
 ### deepseek (2 models checked)
 
@@ -588,6 +590,7 @@ Downloads (untrusted, parsed with python3 -I from scratch scripts) are in `dl/`.
 - Muse Spark doc (1.3 supports minimal..max, default high, "max" not available with the Contributor variant; 1.1 has no Contributor variant; ctx 1,048,576; max output not stated): https://dev.meta.ai/docs/muse-spark
 - Muse Wonder doc (muse-wonder-1.0, preview, 1,048,576 ctx, minimal..max default max, available in Muse Code on every plan; Wonder Full only on Power/Maximum, no public id): https://dev.meta.ai/docs/muse-wonder
 - Muse Ember doc (muse-ember-1.0, 1,048,576 ctx, 524,288 max output, minimal..max default max, Muse Code on every plan): https://dev.meta.ai/docs/muse-ember
+- Added 2026-12-09 (1.0.0): muse-ember-1.1 bundled beside 1.0 with the same limits and efforts; the Availability table lists it in Muse Code on "Pay-as-you-go and every plan": https://dev.meta.ai/docs/muse-ember . Not checked against the `/v1/models` list of a subscribed account.
 
 ### Qwen Token Plan (qwen-token-plan[-cn], qwen-token-plan-individual[-cn])
 - Intl Personal list (adds glm-5.4; qwen4-max-preview retired 2026-11-25 10:00 UTC+8): https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview

@@ -601,8 +601,9 @@ is recorded in [`NOTICE`](../NOTICE).
   key (`meta` is the API-key route). The key is re-minted from the stored
   identity token every twelve hours, and the base URL Meta returns with it is
   honoured only on `https://api.meta.ai`. Requests use OpenAI Responses with the
-  Muse client identity and a `system`-role prompt. Five Muse Spark models (1.1
-  to 1.3, plus the Contributor variants) are bundled; the live list from
+  Muse client identity and a `system`-role prompt. Eight Muse models are
+  bundled (Spark 1.1 to 1.3 with the two Contributor variants, Ember 1.0 and
+  1.1, and Wonder 1.0); the live list from
   `/v1/models`, with Meta's names, limits and reasoning levels, replaces them
   after `goshcoder auth login meta-muse` (an in-chat `/login meta-muse` takes
   effect at the next session start) and is revalidated in the background at

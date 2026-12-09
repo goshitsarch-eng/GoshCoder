@@ -5528,6 +5528,7 @@ mod tests {
             muse_model_ids(&catalog),
             [
                 "muse-ember-1.0",
+                "muse-ember-1.1",
                 "muse-spark-1.1",
                 "muse-spark-1.2",
                 "muse-spark-1.2-contributor",
@@ -5579,6 +5580,68 @@ mod tests {
             meta_muse::FALLBACK_MODEL_IDS.len()
         );
         let _ = fs::remove_dir_all(agent_dir);
+    }
+
+    /// Muse Ember 1.1 (2026-12-08) on both Meta providers, before pi's
+    /// catalog carries it: the API-key route with Meta's flat rate, the
+    /// subscription route with none.
+    #[test]
+    fn muse_ember_1_1_is_offered_by_both_meta_providers() {
+        let catalog = test_catalog(&[("META_API_KEY", "test-meta-key")]);
+        for provider in ["meta", meta_muse::PROVIDER_ID] {
+            let newer = catalog
+                .model(provider, "muse-ember-1.1")
+                .unwrap_or_else(|| panic!("{provider}/muse-ember-1.1 is not in the catalog"));
+            let older = catalog
+                .model(provider, "muse-ember-1.0")
+                .unwrap_or_else(|| panic!("{provider}/muse-ember-1.0 is not in the catalog"));
+            // Meta documents one set of limits and efforts for every version.
+            assert_eq!(newer.name, "Muse Ember 1.1", "{provider}");
+            assert_eq!(newer.api, older.api, "{provider}");
+            assert_eq!(newer.base_url, older.base_url, "{provider}");
+            assert_eq!(newer.context_window, 1_048_576, "{provider}");
+            assert_eq!(newer.max_tokens, 524_288, "{provider}");
+            assert_eq!(newer.input, older.input, "{provider}");
+            assert_eq!(
+                newer.thinking_level_map, older.thinking_level_map,
+                "{provider}"
+            );
+            assert_eq!(
+                newer.thinking_level_map.get(llm::THINKING_MAX),
+                Some(&Some(llm::THINKING_MAX.to_owned())),
+                "{provider}"
+            );
+            assert_eq!(newer.compat, older.compat, "{provider}");
+            assert_eq!(newer.headers, older.headers, "{provider}");
+        }
+
+        // Pay-as-you-go: cheaper than 1.0, and the same rate at any length.
+        let metered = catalog.model("meta", "muse-ember-1.1").expect("meta model");
+        assert_eq!(metered.cost.rates.input, 0.07);
+        assert_eq!(metered.cost.rates.output, 0.35);
+        assert_eq!(metered.cost.rates.cache_read, 0.002);
+        assert!(metered.cost.tiers.is_empty(), "no long-context tier");
+        assert!(
+            !catalog
+                .model("meta", "muse-ember-1.0")
+                .expect("meta model")
+                .cost
+                .tiers
+                .is_empty()
+        );
+        // The subscription is not billed per token.
+        let subscription = catalog
+            .model(meta_muse::PROVIDER_ID, "muse-ember-1.1")
+            .expect("meta-muse model");
+        assert_eq!(subscription.cost, llm::ModelCost::default());
+
+        let resolved = catalog
+            .resolve_model("meta/muse-ember-1.1")
+            .expect("resolves with the API key");
+        assert_eq!(
+            resolved.auth().header("Authorization"),
+            Some(Some("Bearer test-meta-key"))
+        );
     }
 
     #[test]

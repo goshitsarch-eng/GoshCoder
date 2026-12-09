@@ -29,10 +29,11 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 0.9.0 (2026-12-09): see **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. The handbook is still the 0.7.0 edition, plus the two
-Advisor units and their screenshots, which describe 0.9.0; its **Audit
-findings** chapter ends every finding with its resolution.
+State for 1.0.0 (2026-12-09): see **1.0.0**, **0.9.0**, **0.8.0** and
+**0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
+two Advisor units and their screenshots, which describe the advisor as
+1.0.0 ships it; its **Audit findings** chapter ends every finding with its
+resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -158,7 +159,8 @@ renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
   the build, so a typo cannot silently keep one listed.
 
 All three were reconciled against every provider's own current sources on
-2026-12-08 (0.8.0: 78 extras, 281 overridden models, 53 hidden); the evidence,
+2026-12-08 (0.8.0: 78 extras, 281 overridden models, 53 hidden; 1.0.0 added
+Muse Ember 1.1 twice, so 80 extras); the evidence,
 one URL per fact, is in `data/catalog_sources.md`. Things that check found but
 did not change are listed there too: prices it could not confirm, Vercel AI
 Gateway `off: null` maps taken from the gateway's listing alone, and models
@@ -199,7 +201,7 @@ and size (`DynamicPaths`/`DynamicLayer` in `catalog.rs`):
   bare ids of path APIs still resolve.
 - `meta-muse` serves `extensions/meta-muse-models.json`, Meta's `/v1/models`
   payload as last fetched, re-parsed on load; a missing or unusable file
-  leaves the five bundled models from `catalog_extra.json`. `auth login
+  leaves the eight bundled models from `catalog_extra.json`. `auth login
   meta-muse` writes it, and `PreparedSession::meta_muse_session_start`
   revalidates it in the background whenever a `meta-muse` login is stored.
 - A provider routed through an Aperture proxy carries the gateway URL, API
@@ -416,6 +418,21 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
+### 1.0.0, 2026-12: Muse Ember 1.1
+
+0.9.0 with one model added. Meta released `muse-ember-1.1` on 2026-12-08;
+pi's pinned catalog does not carry it yet, so it is in
+`data/catalog_extra.json` twice: under `meta` (the API-key route, with
+Meta's flat rate and no long-context tier) and under `meta-muse` (the
+subscription route, where `meta_muse::FALLBACK_MODEL_IDS` must list the
+same ids; a test compares the two). Limits and reasoning levels are 1.0's,
+as Meta documents them for every version. A Muse Code login already saw the
+model through the live `/v1/models` list; the bundled entry is what a
+missing or unusable cache falls back to. When pi's catalog gains
+`meta/muse-ember-1.1` the duplicate test fails: delete the `meta` extra then.
+Not run against a Meta account, like every provider here. The Model API
+price is the standing one; Meta charges nothing for 1.1 until 2026-12-15.
+
 ### 0.9.0, 2026-12: the model advisor
 
 A second model reviews the primary model's work: `/advisor`, documented in
@@ -543,10 +560,10 @@ from it:
 `.github/workflows/release.yml` publishes a release:
 
 1. Bump the version in all five places that carry it: `Cargo.toml` (and
-   `Cargo.lock`, which `cargo build` rewrites), the `0.x.y-dev+` fallback in
+   `Cargo.lock`, which `cargo build` rewrites), the `x.y.z-dev+` fallback in
    the `Makefile`, `install.sh` and `install.ps1`. Skipping this is how two
    Go-era releases shipped from a tree that still claimed the previous version.
-2. Merge to `main`, then push a `v0.x.y` tag (or run the workflow by hand
+2. Merge to `main`, then push a `vX.Y.Z` tag (or run the workflow by hand
    from the Actions tab, naming the tag).
 3. The workflow validates the tag, runs `make check`, builds the archives
    with `make dist` on Linux (Linux amd64/arm64 and Windows amd64,

@@ -53,14 +53,15 @@ pub const MODELS_URL: &str = "https://api.meta.ai/v1/models";
 pub const LAUNCHER_USER_AGENT: &str = "muse-code/launcher-2";
 /// The client identity Meta requires before it honours the `max` effort.
 pub const MUSE_USER_AGENT: &str = "muse-build/pi-meta-muse-auth";
-/// The extension's five Spark models, plus Muse Ember and Muse Wonder,
-/// which Meta's docs list on every Muse Code plan (2026-12-08).
-pub const FALLBACK_MODEL_IDS: [&str; 7] = [
+/// The extension's five Spark models, plus both Muse Ember versions and
+/// Muse Wonder, which Meta's docs list on every Muse Code plan (2026-12-09).
+pub const FALLBACK_MODEL_IDS: [&str; 8] = [
     "muse-spark-1.3-contributor",
     "muse-spark-1.3",
     "muse-spark-1.2-contributor",
     "muse-spark-1.2",
     "muse-spark-1.1",
+    "muse-ember-1.1",
     "muse-ember-1.0",
     "muse-wonder-1.0",
 ];
@@ -90,7 +91,8 @@ const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// carries it; the extension's 1,007,997 is a little short of it.
 const DEFAULT_CONTEXT_WINDOW: u64 = 1_048_576;
 const DEFAULT_MAX_TOKENS: u64 = 128_000;
-/// Muse Ember's documented output limit; Meta states none for the others.
+/// Muse Ember's documented output limit, the same for every version; Meta
+/// states none for the others.
 const EMBER_MAX_TOKENS: u64 = 524_288;
 /// `Number.MAX_SAFE_INTEGER`: the extension accepts only safe integers.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -673,7 +675,7 @@ pub fn create_muse_model(id: &str, source: Option<&Map<String, Value>>) -> llm::
     }
 }
 
-/// `FALLBACK_MODELS`. The same five are bundled in `catalog_extra.json`; a
+/// `FALLBACK_MODELS`. The same list is bundled in `catalog_extra.json`; a
 /// test keeps the two identical.
 pub fn fallback_models() -> Vec<llm::Model> {
     FALLBACK_MODEL_IDS
