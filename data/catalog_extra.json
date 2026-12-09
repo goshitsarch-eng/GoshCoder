@@ -2770,5 +2770,67 @@
       "contextWindow": 200000,
       "maxTokens": 64000
     }
+  },
+  "copilot-cli": {
+    "default": {
+      "id": "default",
+      "name": "GitHub Copilot CLI (its own default model)",
+      "api": "agent-session",
+      "provider": "copilot-cli",
+      "baseUrl": "agent:copilot",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
+  },
+  "kiro-cli": {
+    "default": {
+      "id": "default",
+      "name": "Kiro (its own default model)",
+      "api": "agent-session",
+      "provider": "kiro-cli",
+      "baseUrl": "agent:kiro",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text",
+        "image"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 200000,
+      "maxTokens": 65536
+    }
   }
 }

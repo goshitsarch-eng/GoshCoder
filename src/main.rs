@@ -6628,7 +6628,7 @@ fn agent_permissions_message(
         _ => "",
     };
     let applies = if !agent_selected {
-        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, muse-code, codex-cli, antigravity). The model selected now is not one of them."
+        "\nThis applies to the coding agents GoshCoder runs for you (claude-code, codex-cli, copilot-cli, antigravity, kiro-cli, muse-code). The model selected now is not one of them."
     } else if !tools {
         "\nTools are off in this session (-tools=false), so an agent here is only consulted, read-only, and this changes nothing. Start without -tools=false to let it act."
     } else {

@@ -423,6 +423,13 @@ pub trait Session: Send {
     fn takes_images(&self) -> bool {
         false
     }
+    /// Whether the agent itself holds a session that may only read to
+    /// reading. One that does not is told to, and what it asks to do is
+    /// refused, but what it does without asking cannot be stopped from
+    /// outside it; the user is told so.
+    fn holds_to_reading(&self) -> bool {
+        true
+    }
     /// [`Self::send`] with the pictures that came with the message, in the
     /// form the agent's interface has for them. Called only for a session
     /// that [`Self::takes_images`].
@@ -944,6 +951,9 @@ struct Live {
     /// Whether the agent turned out not to have the remembered session any
     /// more, so it is not asked for it again.
     forgotten: bool,
+    /// Whether the user has been told that this agent cannot be held to
+    /// reading, for the plan being made.
+    warned: bool,
 }
 
 impl Live {
@@ -958,6 +968,7 @@ impl Live {
             permissions: Permissions::Ask,
             resumed: false,
             forgotten: false,
+            warned: false,
         }
     }
 
@@ -1540,6 +1551,13 @@ impl Bridge {
             options.thinking_level.as_str()
         };
         let session = live.session.as_mut().expect("session opened above");
+        // A plan is made read-only. An agent that has no way of its own to
+        // be held to that is told to change nothing, and what it asks to
+        // do is refused; the user is told that this is all there is.
+        let unheld = role == Role::Coding
+            && permissions == Permissions::ReadOnly
+            && !session.holds_to_reading()
+            && !live.warned;
         // Pictures go in the form the agent's interface has for them. One
         // that has none is told there were pictures, and so is the user.
         let mut unsent = None;
@@ -1622,6 +1640,13 @@ impl Bridge {
         {
             lock(&self.told_of_billing).insert(driver.provider().to_owned());
             turn.apply(Event::Notice(words));
+        }
+        if unheld {
+            live.warned = true;
+            turn.apply(Event::Notice(format!(
+                "{} has no read-only mode over this interface. It has been told to change nothing while the plan is made, and anything it asks to do is refused, but a change it makes without asking cannot be stopped from here.",
+                driver.name()
+            )));
         }
         if let Some(unsent) = unsent {
             turn.apply(Event::Notice(unsent));
@@ -2030,6 +2055,17 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
                 .noting(Arc::clone(&notes)),
         ),
         Arc::new(
+            crate::agents_acp::AcpDriver::installed(
+                crate::agents_acp::COPILOT,
+                Arc::clone(&lookup),
+            )
+            .noting(Arc::clone(&notes)),
+        ),
+        Arc::new(
+            crate::agents_acp::AcpDriver::installed(crate::agents_acp::KIRO, Arc::clone(&lookup))
+                .noting(Arc::clone(&notes)),
+        ),
+        Arc::new(
             crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
         ),
         Arc::new(crate::agents_claude::ClaudeDriver::new(Arc::clone(&lookup))),
@@ -2134,10 +2170,12 @@ pub fn noted_models(path: &Path) -> BTreeMap<String, Vec<(String, String)>> {
 
 /// Prefixes mirrored tool calls are recorded under, for reading a log
 /// without a bridge.
-pub const PREFIXES: [&str; 4] = [
+pub const PREFIXES: [&str; 6] = [
     crate::agents_muse::PREFIX,
     crate::agents_claude::PREFIX,
     crate::agents_acp::PREFIX,
+    crate::agents_acp::COPILOT_PREFIX,
+    crate::agents_acp::KIRO_PREFIX,
     crate::agents_codex::PREFIX,
 ];
 
@@ -2262,11 +2300,27 @@ pub type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub fn program(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => "muse",
-        crate::agents_acp::PROVIDER_ID => "agy",
         crate::agents_codex::PROVIDER_ID => "codex",
         crate::agents_claude::PROVIDER_ID => "claude",
-        _ => "",
+        other => protocol_agent(other).map_or("", |profile| profile.program),
     }
+}
+
+/// The command a user signs the agent behind `provider` in with.
+pub fn sign_in_command(provider: &str) -> String {
+    match provider {
+        crate::agents_acp::COPILOT_PROVIDER_ID => "copilot login".to_owned(),
+        crate::agents_acp::KIRO_PROVIDER_ID => "kiro-cli login".to_owned(),
+        other => program(other).to_owned(),
+    }
+}
+
+/// The agent behind `provider`, when it is one driven over the Agent Client
+/// Protocol.
+fn protocol_agent(provider: &str) -> Option<crate::agents_acp::Profile> {
+    crate::agents_acp::PROFILES
+        .into_iter()
+        .find(|profile| profile.provider == provider)
 }
 
 /// Where a program is: what the override variable names, else the first on
@@ -2292,10 +2346,9 @@ pub fn find_program(
 fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::find_binary(lookup),
-        crate::agents_acp::PROVIDER_ID => crate::agents_acp::find_binary(lookup),
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::find_binary(lookup),
         crate::agents_claude::PROVIDER_ID => crate::agents_claude::find_binary(lookup),
-        _ => None,
+        other => protocol_agent(other).and_then(|profile| profile.find(lookup)),
     }
 }
 
@@ -2303,10 +2356,9 @@ fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<Pa
 fn override_variable(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::BINARY_ENVIRONMENT,
-        crate::agents_acp::PROVIDER_ID => crate::agents_acp::BINARY_ENVIRONMENT,
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::BINARY_ENVIRONMENT,
         crate::agents_claude::PROVIDER_ID => crate::agents_claude::BINARY_ENVIRONMENT,
-        _ => "",
+        other => protocol_agent(other).map_or("", |profile| profile.binary_environment),
     }
 }
 
@@ -2727,6 +2779,8 @@ pub mod test_support {
         pub compacts: bool,
         /// Take pictures with a message.
         pub sees: bool,
+        /// Have no way of its own to be held to reading.
+        pub unheld: bool,
     }
 
     impl ScriptedDriver {
@@ -2740,6 +2794,7 @@ pub mod test_support {
                 switches: false,
                 compacts: false,
                 sees: false,
+                unheld: false,
             }
         }
     }
@@ -2753,6 +2808,7 @@ pub mod test_support {
         switches: bool,
         compacts: bool,
         sees: bool,
+        unheld: bool,
         /// The pictures to go with the message being sent.
         attached: Vec<String>,
     }
@@ -2806,6 +2862,10 @@ pub mod test_support {
 
         fn takes_images(&self) -> bool {
             self.sees
+        }
+
+        fn holds_to_reading(&self) -> bool {
+            !self.unheld
         }
 
         fn send_with(
@@ -2877,6 +2937,7 @@ pub mod test_support {
                 switches: self.switches,
                 compacts: self.compacts,
                 sees: self.sees,
+                unheld: self.unheld,
                 attached: Vec::new(),
             }))
         }
@@ -3457,6 +3518,64 @@ mod tests {
             .expect("answered");
         assert!(told.contains("cannot be asked to"), "{told}");
         assert!(lock(&silent_board.compacted).is_empty());
+    }
+
+    /// A plan is made read-only. An agent with no way of its own to be held
+    /// to that is told to change nothing, and the user is told, once, that
+    /// this is all that holds it. A consultation's answer is left as the
+    /// agent gave it.
+    #[test]
+    fn an_agent_nothing_holds_to_reading_is_said_to_be_when_it_plans() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {}", text.len())));
+            let _ = events.send(done());
+        });
+        let mut driver = ScriptedDriver::new(Arc::clone(&play));
+        driver.unheld = true;
+        driver.switches = true;
+        let (bridge, _) = bridge(driver);
+        let options = options("s1");
+        let warning = "has no read-only mode over this interface";
+
+        let first = planning(vec![user("plan the importer")]);
+        let (step, wrote) = run(&bridge, &first, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert!(wrote.text().contains(warning), "{}", wrote.text());
+        // Said once for the plan, not with every message of it.
+        let second = planning(vec![
+            user("plan the importer"),
+            reply("a plan"),
+            user("and the tests?"),
+        ]);
+        let (_, wrote) = run(&bridge, &second, &options);
+        assert!(!wrote.text().contains(warning), "{}", wrote.text());
+        // Work that may change things has nothing to be warned of.
+        let third = coding(vec![
+            user("plan the importer"),
+            reply("a plan"),
+            user("and the tests?"),
+            reply("those too"),
+            user("go"),
+        ]);
+        let (_, wrote) = run(&bridge, &third, &options);
+        assert!(!wrote.text().contains(warning), "{}", wrote.text());
+
+        // A consultation's reply is the advisor's to read: nothing is put
+        // in it.
+        let consult = llm::Context {
+            system_prompt: "You review plans.".to_owned(),
+            messages: vec![user("is this plan sound?")],
+            tools: Vec::new(),
+        };
+        let (_, wrote) = run(&bridge, &consult, &options);
+        assert!(!wrote.text().contains(warning), "{}", wrote.text());
+
+        // An agent that holds itself to reading is not spoken for.
+        let mut held = ScriptedDriver::new(play);
+        held.switches = true;
+        let held = Bridge::new(vec![Arc::new(held)]);
+        let (_, wrote) = run(&held, &first, &options);
+        assert!(!wrote.text().contains(warning), "{}", wrote.text());
     }
 
     /// Pictures the user attached go to the agent with the message they

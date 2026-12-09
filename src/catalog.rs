@@ -627,6 +627,30 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         auth_kind: AuthKind::Agent,
         supports_oauth: false,
     },
+    // GitHub Copilot CLI uses a GitHub token from the environment in place
+    // of the account it is signed in to, and a model provider of the
+    // user's own when one is configured. GoshCoder sets none of these and
+    // passes the environment on as it is.
+    ProviderDefinition {
+        id: crate::agents_acp::COPILOT_PROVIDER_ID,
+        name: "GitHub Copilot CLI",
+        base_url: "agent:copilot",
+        key_name: "",
+        env_keys: &crate::agents_acp::COPILOT_BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // Kiro uses its stored sign-in before `KIRO_API_KEY`, and a key spends
+    // the same subscription's credits, so no variable changes who pays.
+    ProviderDefinition {
+        id: crate::agents_acp::KIRO_PROVIDER_ID,
+        name: "Kiro",
+        base_url: "agent:kiro",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
     // GoshCoder runs the user's own Claude Code. In a non-interactive run
     // these variables make it bill something other than the account it is
     // signed in to, and GoshCoder passes the environment on as it is.
@@ -3975,6 +3999,7 @@ fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
         crate::agents_muse::PROVIDER_ID => Some("meta"),
         crate::agents_codex::PROVIDER_ID => Some("openai-codex"),
         crate::agents_claude::PROVIDER_ID => Some("anthropic"),
+        crate::agents_acp::COPILOT_PROVIDER_ID => Some("github-copilot"),
         crate::agents_acp::PROVIDER_ID => Some("google"),
         _ => None,
     }

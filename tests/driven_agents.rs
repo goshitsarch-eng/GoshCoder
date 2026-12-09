@@ -20,11 +20,23 @@ use std::{
 };
 
 /// `(provider, the program its agent is started as)`.
-const AGENTS: [(&str, &str); 4] = [
+const AGENTS: [(&str, &str); 6] = [
     ("muse-code", "muse"),
     ("antigravity", "agy"),
     ("codex-cli", "codex"),
     ("claude-code", "claude"),
+    ("copilot-cli", "copilot"),
+    ("kiro-cli", "kiro-cli"),
+];
+
+/// Each agent, and the variable that names the file its stand-in logs to.
+const LOGGED: [(&str, &str); 6] = [
+    ("muse-code", "FAKE_MUSE_LOG"),
+    ("antigravity", "FAKE_AGY_LOG"),
+    ("codex-cli", "FAKE_CODEX_LOG"),
+    ("claude-code", "FAKE_CLAUDE_LOG"),
+    ("copilot-cli", "FAKE_COPILOT_LOG"),
+    ("kiro-cli", "FAKE_KIRO_LOG"),
 ];
 
 fn python_is_here() -> bool {
@@ -155,9 +167,18 @@ fn goshcoder_reviewing(
         "GOSHCODER_AGY_BIN",
         "GOSHCODER_CODEX_BIN",
         "GOSHCODER_CLAUDE_BIN",
+        "GOSHCODER_COPILOT_BIN",
+        "GOSHCODER_KIRO_BIN",
         "META_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "COPILOT_PROVIDER_BASE_URL",
+        "COPILOT_PROVIDER_API_KEY",
+        "COPILOT_PROVIDERS_CONFIG",
+        "COPILOT_OFFLINE",
     ] {
         command.env_remove(name);
     }
@@ -342,12 +363,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    for (provider, variable) in [
-        ("muse-code", "FAKE_MUSE_LOG"),
-        ("antigravity", "FAKE_AGY_LOG"),
-        ("codex-cli", "FAKE_CODEX_LOG"),
-        ("claude-code", "FAKE_CLAUDE_LOG"),
-    ] {
+    for (provider, variable) in LOGGED {
         let model = format!("{provider}/default");
         // Said either way, with tools or with nothing said of them: with an
         // agent, full permissions bring its tools.
@@ -397,7 +413,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                 ),
                 // Started with the flag it documents, and so asking for
                 // nothing: no request for permission was answered here.
-                "antigravity" => {
+                "antigravity" | "copilot-cli" => {
                     let started = lines
                         .iter()
                         .find(|line| line["dir"] == "args")
@@ -405,7 +421,25 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                         .expect("its arguments");
                     assert_eq!(
                         started,
-                        serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                        if provider == "antigravity" {
+                            serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                        } else {
+                            serde_json::json!(["--acp", "--allow-all"])
+                        }
+                    );
+                    assert!(
+                        !lines.iter().any(|line| line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"),
+                        "{lines:?}"
+                    );
+                }
+                // Its preset for allowing everything, asked for with the
+                // session; nothing was answered here either.
+                "kiro-cli" => {
+                    assert_eq!(
+                        sent("session/new")[0]["_meta"],
+                        serde_json::json!({"kiro": {"policyPreset": ["allow-all"]}}),
+                        "{lines:?}"
                     );
                     assert!(
                         !lines.iter().any(|line| line["dir"] == "out"
@@ -458,6 +492,57 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
             run.output
         );
     }
+    // An older Kiro knows no presets: what it asks is answered yes here,
+    // which comes to the same.
+    let log = log_file();
+    let run = goshcoder(
+        &[
+            "-m",
+            "kiro-cli/default",
+            "-yolo",
+            "please approve: make a hello file",
+        ],
+        &[
+            ("FAKE_KIRO_V2", "1"),
+            ("FAKE_KIRO_LOG", log.to_str().expect("a path")),
+        ],
+    );
+    assert_eq!(
+        run.file("hello.txt").as_deref(),
+        Some("hello\n"),
+        "{}",
+        run.output
+    );
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    assert!(
+        lines.iter().any(|line| line["dir"] == "in"
+            && line["msg"]["result"]["outcome"]["optionId"] == "proceed_once"),
+        "{lines:?}"
+    );
+
+    // Copilot CLI is consulted in a run started unable to write or to run
+    // anything, which is its own way of being held to reading.
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "copilot-cli/default", "make a hello file"],
+        &[("FAKE_COPILOT_LOG", log.to_str().expect("a path"))],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    let started = recorded(&log)
+        .into_iter()
+        .find(|line| line["dir"] == "args")
+        .map(|line| line["msg"].clone());
+    let _ = fs::remove_file(&log);
+    assert_eq!(
+        started,
+        Some(serde_json::json!([
+            "--acp",
+            "--deny-tool=shell",
+            "--deny-tool=write"
+        ]))
+    );
+
     // Without full permissions and without tools an agent is consulted, and
     // touches nothing: Antigravity's ordinary run, not the one that approves.
     let log = log_file();
@@ -655,6 +740,8 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
         ("antigravity", "gemini-3-pro", "FAKE_AGY_LOG"),
         ("codex-cli", "gpt-6-luna", "FAKE_CODEX_LOG"),
         ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
+        ("copilot-cli", "gpt-6.2-sol", "FAKE_COPILOT_LOG"),
+        ("kiro-cli", "claude-opus-4.8", "FAKE_KIRO_LOG"),
     ] {
         let log = log_file();
         let reference = format!("{provider}/{model}");
@@ -690,7 +777,7 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                 assert_eq!(sent("session/start")[0]["modelId"], model, "{lines:?}");
                 assert_eq!(sent("turn/start")[0]["reasoningEffort"], "high");
             }
-            "antigravity" => {
+            "antigravity" | "copilot-cli" | "kiro-cli" => {
                 let set = sent("session/set_config_option");
                 let value_of = |id: &str| {
                     set.iter()
@@ -698,7 +785,13 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                         .map(|option| option["value"].clone())
                 };
                 assert_eq!(value_of("model"), Some(model.into()), "{lines:?}");
-                assert_eq!(value_of("thought_level"), Some("high".into()), "{lines:?}");
+                // Kiro has its own id for the option.
+                let effort = if provider == "kiro-cli" {
+                    "effortLevel"
+                } else {
+                    "thought_level"
+                };
+                assert_eq!(value_of(effort), Some("high".into()), "{lines:?}");
             }
             "codex-cli" => {
                 assert_eq!(sent("thread/start")[0]["model"], model, "{lines:?}");
@@ -734,12 +827,7 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
     // A picture by its first bytes, whatever follows them.
     const PICTURE: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}a picture";
     const BASE64: &str = "R0lGODlhAQABAGEgcGljdHVyZQ==";
-    for (provider, variable) in [
-        ("muse-code", "FAKE_MUSE_LOG"),
-        ("antigravity", "FAKE_AGY_LOG"),
-        ("codex-cli", "FAKE_CODEX_LOG"),
-        ("claude-code", "FAKE_CLAUDE_LOG"),
-    ] {
+    for (provider, variable) in LOGGED {
         let log = log_file();
         let model = format!("{provider}/default");
         let run = goshcoder(
@@ -784,7 +872,7 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
                 ]),
                 "{lines:?}"
             ),
-            "antigravity" => assert_eq!(
+            "antigravity" | "copilot-cli" | "kiro-cli" => assert_eq!(
                 sent("session/prompt")[0]["prompt"],
                 serde_json::json!([
                     {"type": "text", "text": words},
@@ -858,7 +946,10 @@ fn an_agent_that_is_not_installed_is_said_to_be() {
             .env_remove("GOSHCODER_AGY_BIN")
             .env_remove("GOSHCODER_CODEX_BIN")
             .env_remove("GOSHCODER_CLAUDE_BIN")
+            .env_remove("GOSHCODER_COPILOT_BIN")
+            .env_remove("GOSHCODER_KIRO_BIN")
             .env_remove("LOCALAPPDATA")
+            .env_remove("ProgramFiles")
             .stdin(Stdio::null())
             .output()
             .expect("goshcoder runs");

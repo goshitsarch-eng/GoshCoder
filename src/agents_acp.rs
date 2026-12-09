@@ -1,16 +1,27 @@
-//! Antigravity's command-line agent as a driven agent ([`crate::agents`]),
-//! over the Agent Client Protocol.
+//! Coding agents that speak the Agent Client Protocol, as driven agents
+//! ([`crate::agents`]): Antigravity, GitHub Copilot CLI and Kiro.
 //!
-//! `agy acp` serves the Agent Client Protocol, version 1, on its standard
-//! streams (<https://antigravity.google/docs/ide/extensions/acp>); the
-//! protocol itself is specified at <https://agentclientprotocol.com>. It is
-//! the interface Google documents for running the agent inside another
-//! program's interface, and its terms name that use ("wrapping it with a
-//! third-party user interface (e.g., via agent client protocol)"). The agent,
-//! its tools, its permission rules and its sign-in stay Antigravity's:
-//! GoshCoder sends prompts, shows what comes back, and answers what is asked.
-//! It never calls the protocol's `authenticate`, so nothing here can move a
-//! session from the user's plan to an API key.
+//! Each serves the protocol, version 1, on its standard streams, which is
+//! the interface its vendor documents for running the agent inside another
+//! program's interface (the protocol itself: <https://agentclientprotocol.com>):
+//!
+//! - `agy acp` (<https://antigravity.google/docs/ide/extensions/acp>), whose
+//!   terms name the use: "wrapping it with a third-party user interface
+//!   (e.g., via agent client protocol)";
+//! - `copilot --acp`
+//!   (<https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server>):
+//!   "It allows you to use Copilot CLI as an agent in any third-party tools,
+//!   IDEs, or automation systems that support this protocol";
+//! - `kiro-cli acp` (<https://kiro.dev/docs/cli/acp>): "Any editor
+//!   supporting ACP can integrate Kiro by spawning `kiro-cli acp` and
+//!   communicating via JSON-RPC over stdio".
+//!
+//! The agent, its tools, its permission rules and its sign-in stay the
+//! vendor's: GoshCoder sends prompts, shows what comes back, and answers
+//! what is asked. It never calls the protocol's `authenticate`, never
+//! answers a request for a token, and never asks an agent to let the
+//! client supply credentials, so nothing here can move a session from the
+//! user's plan to anything else.
 //!
 //! What this client relies on:
 //!
@@ -28,11 +39,13 @@
 //!   model, the thinking level and the planning mode, each chosen from what
 //!   the agent itself lists;
 //! - for work the user chose to run with full permissions, the agent's own
-//!   switch for that where it has one. Antigravity's is a flag of `agy acp`,
-//!   `--dangerously-skip-permissions` ("Auto-approve all tool permission
-//!   requests"). It holds for every session of one run of the agent, so that
-//!   work gets a run of its own, and a session that is to ask, or only to
-//!   read, is never served by it.
+//!   switch for that where it has one ([`Full`]). Antigravity's is a flag of
+//!   `agy acp`, `--dangerously-skip-permissions` ("Auto-approve all tool
+//!   permission requests"), and Copilot CLI's is `--allow-all` ("Enable all
+//!   permissions"). A flag holds for every session of one run of the agent,
+//!   so that work gets a run of its own, and a session that is to ask, or
+//!   only to read, is never served by it. Kiro's is a policy preset asked
+//!   for with the session (`_meta.kiro.policyPreset: ["allow-all"]`).
 //!
 //! The driver is written against the protocol, not against Antigravity:
 //! what is specific to it is one [`Profile`].
@@ -66,6 +79,29 @@ pub const PREFIX: &str = "agy_";
 /// Overrides where the `agy` program is looked for.
 pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_AGY_BIN";
 
+/// The provider GitHub Copilot CLI's models belong to. (`github-copilot` is
+/// the Copilot API, signed in to from GoshCoder; this is the program.)
+pub const COPILOT_PROVIDER_ID: &str = "copilot-cli";
+pub const COPILOT_PREFIX: &str = "copilot_";
+pub const COPILOT_BINARY_ENVIRONMENT: &str = "GOSHCODER_COPILOT_BIN";
+/// The variables that make Copilot CLI use something other than the
+/// account it is signed in to: another GitHub token, or a model provider of
+/// the user's own.
+pub const COPILOT_BILLING_ENVIRONMENT: [&str; 7] = [
+    "COPILOT_GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDERS_CONFIG",
+    "COPILOT_OFFLINE",
+];
+
+/// The provider Kiro's models belong to.
+pub const KIRO_PROVIDER_ID: &str = "kiro-cli";
+pub const KIRO_PREFIX: &str = "kiro_";
+pub const KIRO_BINARY_ENVIRONMENT: &str = "GOSHCODER_KIRO_BIN";
+
 /// How long a request that is only an acknowledgement may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Starting the agent, and opening a session (which connects its MCP
@@ -78,19 +114,51 @@ const AUTH_REQUIRED: i64 = -32000;
 /// Lines of a proposed change shown with the request to allow it.
 const PREVIEW_LINES: usize = 40;
 
+/// How an agent is given full permissions, when the user chose them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Full {
+    /// It has no switch of its own: each request for permission it makes is
+    /// answered yes here.
+    Answered,
+    /// Arguments added when it is started. They hold for every session of
+    /// that run, so the run serves that work and nothing else.
+    Launch(&'static [&'static str]),
+    /// A member of `_meta` on `session/new` and `session/load`:
+    /// `_meta.<vendor>.<key>: [<value>]`. Asked for only of an agent that
+    /// names the vendor in what it says it can do; one that does not is
+    /// [`Full::Answered`].
+    Preset {
+        vendor: &'static str,
+        key: &'static str,
+        value: &'static str,
+    },
+}
+
 /// What differs between one agent that speaks the protocol and another.
 #[derive(Clone, Copy)]
 pub struct Profile {
     pub provider: &'static str,
     pub prefix: &'static str,
     pub name: &'static str,
+    /// The program, the variable that says where it is, and the arguments
+    /// that start it serving the protocol.
+    pub program: &'static str,
+    pub binary_environment: &'static str,
+    pub arguments: &'static [&'static str],
     pub signed_out: &'static str,
+    pub not_installed: &'static str,
     /// Whether a prompt sent while a turn runs joins that turn. The protocol
     /// does not say; Antigravity documents that it does.
     pub steers: bool,
-    /// The arguments that start the agent approving every step itself,
-    /// where it documents some; empty where it does not.
-    pub approving: &'static [&'static str],
+    pub full: Full,
+    /// Arguments that start the agent unable to change anything, where it
+    /// documents some: a run of its own for consultations and for planning.
+    /// Without any, a session is held to reading only by the agent's
+    /// planning mode, where it lists one.
+    pub reading: &'static [&'static str],
+    /// The command that compacts its context when sent as a message, for an
+    /// agent that takes its commands that way and lists this one.
+    pub compact: Option<&'static str>,
 }
 
 /// Antigravity, as `agy acp`.
@@ -98,25 +166,95 @@ pub const ANTIGRAVITY: Profile = Profile {
     provider: PROVIDER_ID,
     prefix: PREFIX,
     name: "Antigravity",
+    program: "agy",
+    binary_environment: BINARY_ENVIRONMENT,
+    arguments: &["acp"],
     signed_out: "Antigravity is not signed in. Run `agy` in a terminal and sign in there, then send the message again.",
+    not_installed: "Antigravity's command-line agent is not installed, or `agy` is not on PATH. Install it from https://antigravity.google/docs/install, run `agy` once and sign in, then try again.",
     steers: true,
-    approving: &["--dangerously-skip-permissions"],
+    full: Full::Launch(&["--dangerously-skip-permissions"]),
+    reading: &[],
+    compact: None,
 };
 
-const NOT_INSTALLED: &str = "Antigravity's command-line agent is not installed, or `agy` is not on PATH. Install it from https://antigravity.google/docs/install, run `agy` once and sign in, then try again.";
+/// GitHub Copilot CLI, as `copilot --acp`. A second prompt during a turn is
+/// not documented to join it, so a message waits for the turn's end.
+pub const COPILOT: Profile = Profile {
+    provider: COPILOT_PROVIDER_ID,
+    prefix: COPILOT_PREFIX,
+    name: "GitHub Copilot CLI",
+    program: "copilot",
+    binary_environment: COPILOT_BINARY_ENVIRONMENT,
+    arguments: &["--acp"],
+    signed_out: "GitHub Copilot CLI is not signed in. Run `copilot login` in a terminal, then send the message again.",
+    not_installed: "GitHub Copilot CLI is not installed, or `copilot` is not on PATH. Install it (https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli), run `copilot login`, then try again.",
+    steers: false,
+    full: Full::Launch(&["--allow-all"]),
+    // "Deny rules always take precedence over allow rules": no shell, and
+    // nothing written, whatever else is set.
+    reading: &["--deny-tool=shell", "--deny-tool=write"],
+    compact: Some("/compact"),
+};
 
-/// Where the `agy` program is: the override, else the first on `PATH`, else
-/// where its installer puts it.
+/// Kiro, as `kiro-cli acp`. Its current server takes full permissions as a
+/// policy preset with the session; its launch flag for them belongs to the
+/// older server, and passing it would keep a current install on that one.
+pub const KIRO: Profile = Profile {
+    provider: KIRO_PROVIDER_ID,
+    prefix: KIRO_PREFIX,
+    name: "Kiro",
+    program: "kiro-cli",
+    binary_environment: KIRO_BINARY_ENVIRONMENT,
+    arguments: &["acp"],
+    signed_out: "Kiro is not signed in. Run `kiro-cli login` in a terminal, then send the message again.",
+    not_installed: "Kiro's command-line agent is not installed, or `kiro-cli` is not on PATH. Install it from https://kiro.dev/docs/cli, run `kiro-cli login`, then try again.",
+    steers: false,
+    full: Full::Preset {
+        vendor: "kiro",
+        key: "policyPreset",
+        value: "allow-all",
+    },
+    reading: &[],
+    compact: None,
+};
+
+/// Every agent this driver knows.
+pub const PROFILES: [Profile; 3] = [ANTIGRAVITY, COPILOT, KIRO];
+
+impl Profile {
+    /// Where the program is: the override, else the first on `PATH`, else
+    /// where its installer puts it.
+    pub fn find(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        let named = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+        let program = self.program;
+        let mut usual = Vec::new();
+        if let Some(home) = named("HOME").or_else(|| named("USERPROFILE")) {
+            usual.push(PathBuf::from(home).join(".local").join("bin").join(program));
+        }
+        match self.provider {
+            PROVIDER_ID => {
+                if let Some(local) = named("LOCALAPPDATA") {
+                    usual.push(PathBuf::from(local).join("agy").join("bin").join("agy.exe"));
+                }
+            }
+            KIRO_PROVIDER_ID => {
+                if let Some(programs) = named("ProgramFiles") {
+                    usual.push(
+                        PathBuf::from(programs)
+                            .join("Kiro-Cli")
+                            .join("kiro-cli.exe"),
+                    );
+                }
+            }
+            _ => {}
+        }
+        agents::find_program(program, self.binary_environment, &usual, &lookup)
+    }
+}
+
+/// Where the `agy` program is.
 pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let home = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
-    let mut usual = Vec::new();
-    if let Some(home) = home("HOME").or_else(|| home("USERPROFILE")) {
-        usual.push(PathBuf::from(home).join(".local").join("bin").join("agy"));
-    }
-    if let Some(local) = home("LOCALAPPDATA") {
-        usual.push(PathBuf::from(local).join("agy").join("bin").join("agy.exe"));
-    }
-    agents::find_program("agy", BINARY_ENVIRONMENT, &usual, &lookup)
+    ANTIGRAVITY.find(lookup)
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +370,15 @@ impl Options {
             exact.or_else(loose).map(|(value, _)| value.clone())
         })
     }
+}
+
+/// What agents call the mode in which they look and do not touch.
+const PLANNING_MODES: [&str; 4] = ["plan", "planner", "planning", "kiro_planner"];
+
+fn is_planning(id: &str, name: &str) -> bool {
+    PLANNING_MODES
+        .iter()
+        .any(|mode| plain(id) == plain(mode) || plain(name) == plain(mode))
 }
 
 /// The names an agent may give GoshCoder's reasoning levels.
@@ -476,9 +623,12 @@ struct Shared {
     fold: Mutex<Fold>,
     /// Tokens in the agent's context, as it last reported them.
     used: AtomicU64,
-    /// Whether the user chose to let the agent run without asking, so its
-    /// requests for permission are answered yes here.
+    /// Whether the user chose to let the agent run without asking, and it
+    /// has no switch of its own in force, so its requests for permission
+    /// are answered yes here.
     allow_all: AtomicBool,
+    /// The commands the agent has said it takes as messages, by name.
+    commands: Mutex<Vec<String>>,
 }
 
 /// Which of two prompts' ends is the turn's. An interrupted turn was
@@ -517,6 +667,21 @@ impl Shared {
                 if let Some(size) = update.get("size").and_then(Value::as_u64) {
                     self.emit(Event::Window(size));
                 }
+            }
+            "available_commands_update" => {
+                let names = update
+                    .get("availableCommands")
+                    .and_then(Value::as_array)
+                    .map(|commands| {
+                        commands
+                            .iter()
+                            .map(|command| text(Some(command), "name"))
+                            .map(|name| name.trim_start_matches('/').to_owned())
+                            .filter(|name| !name.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                *lock(&self.commands) = names;
             }
             "notice" => {
                 if matches!(text(Some(update), "severity").as_str(), "warning" | "error") {
@@ -913,12 +1078,23 @@ struct Capabilities {
     system_prompt: bool,
     /// Whether a prompt may carry pictures (`promptCapabilities.image`).
     images: bool,
+    /// Whether the agent names the profile's vendor in what it says it can
+    /// do, and so knows the vendor's members of `_meta`.
+    vendor: bool,
 }
 
 /// Every session of one agent process.
 struct Hub {
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
+    /// What an agent said of a session's state before the session was
+    /// known here: an agent may list its commands or its usage the moment
+    /// a session exists, ahead of this side learning the session's id from
+    /// the answer that created it. Kept, a few, until the session is.
+    early: Mutex<Vec<(String, Value)>>,
 }
+
+/// The most early updates kept.
+const EARLY_UPDATES: usize = 32;
 
 impl Hub {
     fn session(&self, params: &Value) -> Option<Arc<Shared>> {
@@ -933,8 +1109,31 @@ impl Hub {
                 method: "session/update",
                 params,
             } => {
-                if let (Some(shared), Some(update)) = (self.session(params), params.get("update")) {
-                    shared.update(update);
+                let Some(update) = params.get("update") else {
+                    return;
+                };
+                // Looked up and, if unknown, kept under one lock, so that a
+                // session registering meanwhile misses nothing.
+                let sessions = lock(&self.sessions);
+                match sessions.get(&text(Some(params), "sessionId")).cloned() {
+                    Some(shared) => {
+                        drop(sessions);
+                        shared.update(update);
+                    }
+                    // Only what describes the session: what was said in a
+                    // conversation being replayed is GoshCoder's already.
+                    None if matches!(
+                        text(Some(update), "sessionUpdate").as_str(),
+                        "available_commands_update" | "usage_update"
+                    ) =>
+                    {
+                        let mut early = lock(&self.early);
+                        if early.len() >= EARLY_UPDATES {
+                            early.remove(0);
+                        }
+                        early.push((text(Some(params), "sessionId"), update.clone()));
+                    }
+                    None => {}
                 }
             }
             Incoming::Request {
@@ -985,24 +1184,50 @@ struct Runs {
     /// Without one, that work shares the ordinary run and its requests for
     /// permission are answered yes here.
     approving_launcher: Option<Launcher>,
+    /// Starts the agent unable to change anything, where it has a way to
+    /// be started so: the run for consultations and for planning.
+    reading_launcher: Option<Launcher>,
     asking: Mutex<Option<Arc<Agent>>>,
     approving: Mutex<Option<Arc<Agent>>>,
+    reading: Mutex<Option<Arc<Agent>>>,
     notes: OnceLock<agents::ModelNotes>,
+}
+
+/// Which run of the agent serves a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Serving {
+    /// The agent as it ordinarily runs: it asks, by its own rules.
+    Asking,
+    /// Started to approve every step itself.
+    Approving,
+    /// Started unable to change anything.
+    Reading,
 }
 
 impl AcpDriver {
     /// The driver for the `agy` program on this computer.
     pub fn antigravity(lookup: agents::Lookup) -> Self {
+        Self::installed(ANTIGRAVITY, lookup)
+    }
+
+    /// The driver for the program of `profile` on this computer.
+    pub fn installed(profile: Profile, lookup: agents::Lookup) -> Self {
         let start = |extra: &'static [&'static str]| -> Launcher {
             let lookup = Arc::clone(&lookup);
             Arc::new(move || {
-                let binary = find_binary(|name| lookup(name))
-                    .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
-                let arguments = [&["acp"], extra].concat();
-                agents_rpc::spawn(&binary, &arguments, ANTIGRAVITY.name, NOT_INSTALLED)
+                let binary = profile.find(|name| lookup(name)).ok_or_else(|| {
+                    Failure::new(FailureKind::NotInstalled, profile.not_installed)
+                })?;
+                let arguments = [profile.arguments, extra].concat();
+                agents_rpc::spawn(&binary, &arguments, profile.name, profile.not_installed)
             })
         };
-        Self::with_launchers(ANTIGRAVITY, start(&[]), Some(start(ANTIGRAVITY.approving)))
+        let approving = match profile.full {
+            Full::Launch(arguments) => Some(start(arguments)),
+            Full::Answered | Full::Preset { .. } => None,
+        };
+        let reading = (!profile.reading.is_empty()).then(|| start(profile.reading));
+        Self::with_runs(profile, start(&[]), approving, reading)
     }
 
     /// A driver whose agent has no way to be started approving its own
@@ -1018,13 +1243,27 @@ impl AcpDriver {
         launcher: Launcher,
         approving: Option<Launcher>,
     ) -> Self {
+        Self::with_runs(profile, launcher, approving, None)
+    }
+
+    /// A driver with every way there is to start the agent: as it
+    /// ordinarily runs, approving every step itself, and unable to change
+    /// anything.
+    pub fn with_runs(
+        profile: Profile,
+        launcher: Launcher,
+        approving: Option<Launcher>,
+        reading: Option<Launcher>,
+    ) -> Self {
         Self {
             runs: Arc::new(Runs {
                 profile,
                 launcher,
                 approving_launcher: approving,
+                reading_launcher: reading,
                 asking: Mutex::new(None),
                 approving: Mutex::new(None),
+                reading: Mutex::new(None),
                 notes: OnceLock::new(),
             }),
         }
@@ -1039,21 +1278,37 @@ impl AcpDriver {
 }
 
 impl Runs {
-    /// Whether work at this level is served by the run that approves its
-    /// own steps.
-    fn approves(&self, role: Role, permissions: Permissions) -> bool {
-        self.approving_launcher.is_some()
-            && role == Role::Coding
-            && permissions == Permissions::Full
+    /// The run that serves a session of this kind. A consultation, and
+    /// work that may only read, go to the run that cannot change anything
+    /// where there is one; work with full permissions to the run that
+    /// approves its own steps where there is one; everything else, and
+    /// those two where the agent has no such way to be started, to the
+    /// ordinary run.
+    fn serves(&self, role: Role, permissions: Permissions) -> Serving {
+        let reads = role == Role::Consult || permissions == Permissions::ReadOnly;
+        if reads && self.reading_launcher.is_some() {
+            Serving::Reading
+        } else if !reads && permissions == Permissions::Full && self.approving_launcher.is_some() {
+            Serving::Approving
+        } else {
+            Serving::Asking
+        }
     }
 
     /// The running agent of the kind asked for, started and greeted if
     /// there is none.
-    fn agent(&self, approving: bool) -> Result<Arc<Agent>, Failure> {
+    fn agent(&self, serving: Serving) -> Result<Arc<Agent>, Failure> {
         let name = self.profile.name;
-        let (slot, launcher) = match (&self.approving_launcher, approving) {
-            (Some(launcher), true) => (&self.approving, launcher),
-            _ => (&self.asking, &self.launcher),
+        let (slot, launcher) = match serving {
+            Serving::Approving => (
+                &self.approving,
+                self.approving_launcher.as_ref().unwrap_or(&self.launcher),
+            ),
+            Serving::Reading => (
+                &self.reading,
+                self.reading_launcher.as_ref().unwrap_or(&self.launcher),
+            ),
+            Serving::Asking => (&self.asking, &self.launcher),
         };
         let mut slot = lock(slot);
         if let Some(agent) = slot.as_ref()
@@ -1063,6 +1318,7 @@ impl Runs {
         }
         let hub = Arc::new(Hub {
             sessions: Mutex::new(BTreeMap::new()),
+            early: Mutex::new(Vec::new()),
         });
         let handler: Handler = {
             let hub = Arc::clone(&hub);
@@ -1133,6 +1389,13 @@ impl Runs {
                     .and_then(|prompts| prompts.get("image"))
                     .and_then(Value::as_bool)
                     == Some(true),
+                vendor: match self.profile.full {
+                    Full::Preset { vendor, .. } => offered
+                        .and_then(|offered| offered.get("_meta"))
+                        .and_then(|meta| meta.get(vendor))
+                        .is_some_and(|known| !known.is_null()),
+                    Full::Answered | Full::Launch(_) => false,
+                },
             },
         });
         *slot = Some(Arc::clone(&agent));
@@ -1143,8 +1406,8 @@ impl Runs {
     /// serves what the session may do.
     fn open(self: &Arc<Self>, spec: &Spec) -> Result<AcpSession, Failure> {
         let name = self.profile.name;
-        let approving = self.approves(spec.role, spec.permissions);
-        let agent = self.agent(approving)?;
+        let serving = self.serves(spec.role, spec.permissions);
+        let agent = self.agent(serving)?;
         let profile = self.profile;
         let refused = |error: RpcError, doing: &str| {
             if error.code == AUTH_REQUIRED {
@@ -1155,6 +1418,19 @@ impl Runs {
         };
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        // Full permissions as the agent's own preset, asked for with the
+        // session, where that is how it takes them and it says it knows how.
+        let preset = match profile.full {
+            Full::Preset { vendor, key, value }
+                if agent.capabilities.vendor
+                    && spec.role == Role::Coding
+                    && spec.permissions == Permissions::Full =>
+            {
+                params["_meta"] = json!({vendor: {key: [value]}});
+                true
+            }
+            _ => false,
+        };
         let mut instructions = spec.instructions.trim().to_owned();
         if !instructions.is_empty() && spec.role == Role::Consult {
             instructions.push_str(agents::READ_ONLY_RULE);
@@ -1208,8 +1484,22 @@ impl Runs {
             fold: Mutex::new(Fold::default()),
             used: AtomicU64::new(0),
             allow_all: AtomicBool::new(false),
+            commands: Mutex::new(Vec::new()),
         });
-        lock(&agent.hub.sessions).insert(session, Arc::clone(&shared));
+        // Registered, and told what the agent said of it before it was.
+        let early = {
+            let mut sessions = lock(&agent.hub.sessions);
+            sessions.insert(session.clone(), Arc::clone(&shared));
+            let mut early = lock(&agent.hub.early);
+            let (mine, others) = std::mem::take(&mut *early)
+                .into_iter()
+                .partition::<Vec<_>, _>(|(of, _)| *of == session);
+            *early = others;
+            mine
+        };
+        for (_, update) in early {
+            shared.update(&update);
+        }
         let options = Options::read(&answer);
         // The mode the agent put the session in, to go back to.
         let initial_mode = options
@@ -1225,7 +1515,9 @@ impl Runs {
                 instructions: String::new(),
                 ..spec.clone()
             },
-            approving,
+            serving,
+            preset,
+            held: false,
             agent,
             shared,
             options,
@@ -1261,14 +1553,23 @@ impl Driver for AcpDriver {
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         Ok(Box::new(self.runs.open(spec)?))
     }
+
+    fn compaction_takes_instructions(&self) -> bool {
+        self.runs.profile.compact.is_some()
+    }
 }
 
 struct AcpSession {
     runs: Arc<Runs>,
     /// What the session was opened for, to open it again elsewhere.
     spec: Spec,
-    /// Whether it is served by the run that approves its own steps.
-    approving: bool,
+    /// The run of the agent that serves it.
+    serving: Serving,
+    /// Whether it was opened with the agent's preset for full permissions.
+    preset: bool,
+    /// Whether the agent itself holds the session to reading: its run
+    /// cannot change anything, or it is in the agent's planning mode.
+    held: bool,
     agent: Arc<Agent>,
     shared: Arc<Shared>,
     options: Options,
@@ -1350,17 +1651,29 @@ impl AcpSession {
     /// asking. Read-only is its planning mode, where it lists one (an agent
     /// that does not is still held back: every request for permission is
     /// then declined by the caller). Otherwise the mode the session began
-    /// in is put back. With full permissions a request the agent still
-    /// makes is answered yes here: the whole of it for an agent with no
-    /// switch of its own, and a net under the switch for one that has.
+    /// in is put back. With full permissions, an agent that has no switch
+    /// of its own in force has each request it makes answered yes here.
     fn apply(&mut self, permissions: Permissions) {
-        self.shared
-            .allow_all
-            .store(permissions == Permissions::Full, Ordering::Release);
+        // Answered here only where no switch of the agent's own is in
+        // force: what an agent still asks under its own switch is its
+        // doing, and is put to the user.
+        self.shared.allow_all.store(
+            permissions == Permissions::Full && self.serving != Serving::Approving && !self.preset,
+            Ordering::Release,
+        );
+        // The names agents give their mode for looking without touching.
         let planning = self
             .options
             .select("mode")
-            .and_then(|select| Options::value_of(select, &["plan"]));
+            .and_then(|select| Options::value_of(select, &PLANNING_MODES));
+        self.held = self.serving == Serving::Reading
+            || (permissions == Permissions::ReadOnly
+                && (planning.is_some()
+                    || self
+                        .options
+                        .modes
+                        .iter()
+                        .any(|(id, name)| is_planning(id, name))));
         let wanted = match permissions {
             Permissions::ReadOnly => planning.clone(),
             // The mode it began in, unless that was planning itself.
@@ -1384,7 +1697,7 @@ impl AcpSession {
             return;
         }
         // The older way of listing modes.
-        let is_plan = |id: &str, name: &str| plain(id) == "plan" || plain(name) == "plan";
+        let is_plan = is_planning;
         let mode = match permissions {
             Permissions::ReadOnly => self
                 .options
@@ -1415,13 +1728,20 @@ impl AcpSession {
     }
 
     fn set_effort(&mut self, effort: &str) {
+        // The protocol's category for it, or the ids agents give it.
+        let Some(option) = ["thought_level", "effortLevel", "effort", "reasoning_effort"]
+            .into_iter()
+            .find(|option| self.options.select(option).is_some())
+        else {
+            return;
+        };
         let value = self
             .options
-            .select("thought_level")
+            .select(option)
             .and_then(|select| Options::value_of(select, effort_names(effort)));
         if let Some(value) = value {
             // A level the agent will not take leaves the one it has.
-            let _ = self.set("thought_level", &value);
+            let _ = self.set(option, &value);
         }
     }
 }
@@ -1438,6 +1758,10 @@ impl Session for AcpSession {
     /// Only an agent that says its prompts take pictures is sent any.
     fn takes_images(&self) -> bool {
         self.agent.capabilities.images
+    }
+
+    fn holds_to_reading(&self) -> bool {
+        self.held
     }
 
     fn send_with(
@@ -1471,14 +1795,19 @@ impl Session for AcpSession {
     }
 
     fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
-        if self.runs.approves(self.spec.role, permissions) == self.approving {
+        let preset = self.agent.capabilities.vendor
+            && matches!(self.runs.profile.full, Full::Preset { .. })
+            && self.spec.role == Role::Coding
+            && permissions == Permissions::Full;
+        if self.runs.serves(self.spec.role, permissions) == self.serving && preset == self.preset {
             self.apply(permissions);
             self.spec.permissions = permissions;
             return Ok(true);
         }
         // Whether the agent approves its own steps is settled when it is
-        // started, for every session of that run. The session is left
-        // where it is and continued in the run that does what is wanted.
+        // started, for every session of that run, or when the session is
+        // opened. The session is left where it is and continued in the run,
+        // and with the preset, that does what is wanted.
         let spec = Spec {
             permissions,
             resume: Some(self.id()),
@@ -1495,6 +1824,47 @@ impl Session for AcpSession {
             // It cannot be continued there: the caller opens another.
             Err(_) => Ok(false),
         }
+    }
+
+    /// An agent that takes commands as messages compacts with its own, when
+    /// it has listed it; the command is the whole of that turn.
+    fn compact(&mut self, instructions: &str) -> Result<Option<Running>, Failure> {
+        let Some(command) = self.runs.profile.compact else {
+            return Ok(None);
+        };
+        let name = command.trim_start_matches('/');
+        if !lock(&self.shared.commands)
+            .iter()
+            .any(|known| known == name)
+        {
+            return Ok(None);
+        }
+        // One line: the command ends where the line does.
+        let instructions = instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let message = if instructions.is_empty() {
+            command.to_owned()
+        } else {
+            format!("{command} {instructions}")
+        };
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            ..Fold::default()
+        };
+        if let Err(failure) = prompt(&self.agent.connection, &self.shared, &message, &[], false) {
+            lock(&self.shared.fold).events = None;
+            return Err(failure);
+        }
+        Ok(Some(Running {
+            events: receiver,
+            control: Arc::new(AcpControl {
+                connection: Arc::clone(&self.agent.connection),
+                shared: Arc::clone(&self.shared),
+            }),
+        }))
     }
 
     fn close(&mut self) {
@@ -1669,6 +2039,10 @@ mod tests {
 
     fn driver(fake: &FakeAgent) -> AcpDriver {
         AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&fake.launcher))
+    }
+
+    fn driver_for_antigravity(fake: &FakeAgent) -> AcpDriver {
+        driver(fake)
     }
 
     fn spec(role: Role) -> Spec {
@@ -2171,11 +2545,239 @@ mod tests {
         assert_eq!(asking.frames("session/new").len(), 2);
     }
 
+    /// Kiro takes full permissions as a policy preset asked for with the
+    /// session, when it says it knows its own extensions. Changing the level
+    /// reopens the session with or without it. An older Kiro, which knows
+    /// none, has its requests answered yes here instead.
+    #[test]
+    fn a_preset_asked_for_with_the_session_is_kiros_full_permissions() {
+        let current = || {
+            json!({"loadSession": true,
+                   "_meta": {"kiro": {"extensionMethods": ["_kiro/session/compact"]}}})
+        };
+        let fake = agent(
+            true,
+            playing(current(), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let driver = AcpDriver::with_launcher(KIRO, Arc::clone(&fake.launcher));
+        let mut work = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        let preset = json!({"kiro": {"policyPreset": ["allow-all"]}});
+        assert_eq!(fake.frames("session/new")[0]["params"]["_meta"], preset);
+
+        // Asking again: the session is loaded without the preset.
+        assert!(work.set_permissions(Permissions::Ask).expect("reopened"));
+        let loaded = fake.frames("session/load");
+        assert_eq!(loaded[0]["params"]["sessionId"], "s1");
+        assert!(loaded[0]["params"].get("_meta").is_none(), "{loaded:?}");
+        // And full again: loaded with it.
+        assert!(work.set_permissions(Permissions::Full).expect("reopened"));
+        assert_eq!(fake.frames("session/load")[1]["params"]["_meta"], preset);
+        // A consultation never asks for it, whatever it is opened with.
+        work.close();
+        let _consult = driver
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Consult)
+            })
+            .expect("a session");
+        assert!(
+            fake.frames("session/new")[1]["params"]
+                .get("_meta")
+                .is_none()
+        );
+
+        // The older server: no preset is sent, and what it asks is answered.
+        let prompt = Arc::new(Mutex::new(Value::Null));
+        let asked = Arc::clone(&prompt);
+        let older = agent(
+            true,
+            Arc::new(move |frame, send| {
+                let asked = Arc::clone(&asked);
+                playing(json!({"loadSession": true}), move |frame, send| {
+                    *lock(&asked) = frame["id"].clone();
+                    send(
+                        json!({"id": 41, "method": "session/request_permission", "params": {
+                        "sessionId": "s1",
+                        "toolCall": {"toolCallId": "c1", "title": "cargo build", "kind": "execute"},
+                        "options": [
+                            {"optionId": "accept", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "Deny", "kind": "reject_once"}]}}),
+                    );
+                })(frame, send);
+                if frame.get("method").is_none() && frame["id"] == 41 {
+                    send(json!({"id": *lock(&prompt), "result": {"stopReason": "end_turn"}}));
+                }
+            }),
+        );
+        let mut session = AcpDriver::with_launcher(KIRO, Arc::clone(&older.launcher))
+            .open(&Spec {
+                permissions: Permissions::Full,
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert!(
+            older.frames("session/new")[0]["params"]
+                .get("_meta")
+                .is_none()
+        );
+        let events = collect(&session.send("build", "").expect("a turn").events);
+        assert!(!events.iter().any(|event| matches!(event, Event::Asked(_))));
+        assert_eq!(
+            older.await_answers(1)[0]["result"],
+            json!({"outcome": {"outcome": "selected", "optionId": "accept"}})
+        );
+    }
+
+    /// Copilot CLI can be started unable to write or to run anything: that
+    /// run serves consultations and planning, and holds them to reading by
+    /// the agent's own doing. An agent with no such start and no planning
+    /// mode is not held by anything of its own, and says so.
+    #[test]
+    fn a_run_that_cannot_change_anything_serves_what_may_only_read() {
+        let plain = || json!({"sessionCapabilities": {"close": {}}, "loadSession": true});
+        let asking = agent(
+            true,
+            playing(plain(), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let reading = agent(
+            true,
+            playing(plain(), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let driver = AcpDriver::with_runs(
+            COPILOT,
+            Arc::clone(&asking.launcher),
+            None,
+            Some(Arc::clone(&reading.launcher)),
+        );
+        let consult = driver.open(&spec(Role::Consult)).expect("a session");
+        assert!(consult.holds_to_reading());
+        assert_eq!(reading.frames("session/new").len(), 1);
+        assert!(asking.frames("initialize").is_empty());
+        drop(consult);
+
+        // Work that asks is the ordinary run; a plan to be made moves it.
+        let mut work = driver.open(&spec(Role::Coding)).expect("a session");
+        assert_eq!(asking.frames("session/new").len(), 1);
+        assert!(work.set_permissions(Permissions::ReadOnly).expect("moved"));
+        assert!(work.holds_to_reading());
+        assert_eq!(
+            reading.frames("session/load")[0]["params"]["sessionId"],
+            "s1"
+        );
+        assert!(work.set_permissions(Permissions::Ask).expect("moved"));
+        assert_eq!(
+            asking.frames("session/load")[0]["params"]["sessionId"],
+            "s1"
+        );
+        assert_eq!(COPILOT.reading, ["--deny-tool=shell", "--deny-tool=write"]);
+
+        // Kiro lists no planning mode here and has no such start.
+        let modeless = agent(
+            true,
+            Arc::new(|frame, send| {
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("initialize") => send(json!({"id": id, "result": {
+                        "protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})),
+                    Some("session/new") => send(json!({"id": id, "result": {
+                        "sessionId": "s1",
+                        "configOptions": [{"id": "mode", "category": "mode", "type": "select",
+                            "currentValue": "default",
+                            "options": [{"value": "default", "name": "Default"},
+                                        {"value": "spec", "name": "Spec"}]}]}})),
+                    _ => {}
+                }
+            }),
+        );
+        let session = AcpDriver::with_launcher(KIRO, Arc::clone(&modeless.launcher))
+            .open(&spec(Role::Consult))
+            .expect("a session");
+        assert!(!session.holds_to_reading());
+        // One that lists a planning mode is put in it, and is held by that.
+        let planner = agent(
+            true,
+            playing(json!({}), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let session = AcpDriver::with_launcher(KIRO, Arc::clone(&planner.launcher))
+            .open(&spec(Role::Consult))
+            .expect("a session");
+        assert!(session.holds_to_reading());
+    }
+
+    /// An agent that takes commands as messages compacts with its own
+    /// command, once it has listed it, and with what to keep after it.
+    #[test]
+    fn an_agent_that_lists_a_compact_command_compacts_when_sent_it() {
+        let fake = agent(
+            true,
+            Arc::new(|frame, send| {
+                playing(json!({}), |frame, send| ended(send, frame, "end_turn"))(frame, send);
+                if frame.get("method").and_then(Value::as_str) == Some("session/new") {
+                    update(
+                        send,
+                        json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+                            {"name": "compact", "description": "Summarize the conversation"}]}),
+                    );
+                }
+            }),
+        );
+        let driver = AcpDriver::with_launcher(COPILOT, Arc::clone(&fake.launcher));
+        assert!(driver.compaction_takes_instructions());
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        // The list arrives after the session opens; a turn is long enough.
+        collect(&session.send("hello", "").expect("a turn").events);
+        let running = session
+            .compact("keep the\ntest names")
+            .expect("asked")
+            .expect("it can");
+        collect(&running.events);
+        assert_eq!(
+            fake.frames("session/prompt")[1]["params"]["prompt"],
+            json!([{"type": "text", "text": "/compact keep the test names"}])
+        );
+
+        // One that lists no such command, or has none, cannot be asked.
+        let silent = agent(
+            true,
+            playing(json!({}), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let mut session = AcpDriver::with_launcher(COPILOT, Arc::clone(&silent.launcher))
+            .open(&spec(Role::Coding))
+            .expect("a session");
+        assert!(session.compact("").expect("asked").is_none());
+        let mut session = driver_for_antigravity(&fake)
+            .open(&spec(Role::Coding))
+            .expect("a session");
+        assert!(session.compact("").expect("asked").is_none());
+    }
+
     /// The real program is started with the flag Antigravity documents for
     /// this, and without it for everything else.
     #[test]
     fn antigravity_is_started_with_its_own_flag_for_full_permissions() {
-        assert_eq!(ANTIGRAVITY.approving, ["--dangerously-skip-permissions"]);
+        assert_eq!(
+            ANTIGRAVITY.full,
+            Full::Launch(&["--dangerously-skip-permissions"])
+        );
+        assert_eq!(ANTIGRAVITY.arguments, ["acp"]);
+        // GitHub Copilot CLI's, and how it is started at all.
+        assert_eq!(COPILOT.arguments, ["--acp"]);
+        assert_eq!(COPILOT.full, Full::Launch(&["--allow-all"]));
+        // Kiro takes them with the session, not when it is started.
+        assert_eq!(KIRO.arguments, ["acp"]);
+        assert_eq!(
+            KIRO.full,
+            Full::Preset {
+                vendor: "kiro",
+                key: "policyPreset",
+                value: "allow-all"
+            }
+        );
     }
 
     /// A prompt's content is blocks: the words, then each picture as the

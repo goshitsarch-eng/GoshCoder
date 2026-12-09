@@ -1123,6 +1123,22 @@ pub fn billing(provider_id: &str, mechanism: AuthMechanism, environment: &[Strin
                     kind: BillingKind::Subscription,
                     label: format!("subscription token from {name}"),
                 }
+            } else if matches!(name, "COPILOT_GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN") {
+                // Not a key bought by the request: a token for a GitHub
+                // account, which Copilot CLI uses in place of its sign-in.
+                Billing {
+                    kind: BillingKind::Subscription,
+                    label: format!(
+                        "the GitHub account whose token is in {name}, not the one Copilot CLI is signed in to"
+                    ),
+                }
+            } else if name.starts_with("COPILOT_PROVIDER") || name == "COPILOT_OFFLINE" {
+                Billing {
+                    kind: BillingKind::ApiUsage,
+                    label: format!(
+                        "a model provider of your own, because {name} is set (billed by that provider)"
+                    ),
+                }
             } else if name.starts_with("CLAUDE_CODE_USE_") {
                 // Not a key: a switch that sends the agent to a cloud
                 // provider's account.
