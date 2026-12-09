@@ -2918,7 +2918,15 @@ mod tests {
     /// an agent that says it takes those, and what cannot go is named.
     #[test]
     fn the_users_mcp_servers_go_with_a_session_in_the_protocols_shape() {
-        let files = json!({"name": "files", "command": "/opt/tools/files-server",
+        // The program's path is sent as it resolves from the workspace:
+        // on Windows a path with no drive is one on the workspace's drive.
+        let named = Path::new("/opt/tools/files-server");
+        let program = std::path::absolute(std::env::temp_dir())
+            .expect("a path")
+            .join(named)
+            .to_string_lossy()
+            .into_owned();
+        let files = json!({"name": "files", "command": program,
             "args": ["--root", "."], "env": [{"name": "API_KEY", "value": "s3cret"}]});
         let search = json!({"type": "http", "name": "search", "url": "https://mcp.example.com/mcp",
             "headers": [{"name": "Authorization", "value": "Bearer s3cret"}]});
