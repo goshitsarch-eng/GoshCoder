@@ -2810,7 +2810,43 @@ impl Catalog {
     /// Returns an independent model copy, seen through the same gateway layer
     /// as [`Catalog::provider`].
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<llm::Model> {
+        let layer = self.dynamic();
+        self.model_with_layer(&layer, provider_id, model_id)
+            .or_else(|| self.agent_model_named(&layer, provider_id, model_id))
+    }
+
+    /// [`Self::model`] for models the catalog lists, and no others.
+    fn listed_model(&self, provider_id: &str, model_id: &str) -> Option<llm::Model> {
         self.model_with_layer(&self.dynamic(), provider_id, model_id)
+    }
+
+    /// A model named for a coding agent GoshCoder runs that the catalog has
+    /// no entry for. The agent knows its own models, and not every agent
+    /// lists them, so the name is passed on as given: the agent's `default`
+    /// entry under that name. A name the agent does not know is the
+    /// agent's to refuse.
+    fn agent_model_named(
+        &self,
+        layer: &DynamicLayer,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<llm::Model> {
+        let definition = provider_definition(provider_id)?;
+        if definition.auth_kind != AuthKind::Agent || !passable_model_name(model_id) {
+            return None;
+        }
+        let default = self.model_with_layer(layer, provider_id, crate::agents::DEFAULT_MODEL)?;
+        // The same model reached over the vendor's API, where it is known.
+        let sized = agent_api_provider(provider_id)
+            .and_then(|api_provider| self.data.models.get(api_provider))
+            .and_then(|models| models.get(model_id));
+        Some(llm::Model {
+            id: model_id.to_owned(),
+            name: model_id.to_owned(),
+            context_window: sized.map_or(default.context_window, |sized| sized.context_window),
+            max_tokens: sized.map_or(default.max_tokens, |sized| sized.max_tokens),
+            ..default
+        })
     }
 
     fn model_with_layer(
@@ -3737,9 +3773,11 @@ impl Catalog {
             return Ok(self.resolved_model(model, auth));
         }
 
+        // A bare name is looked for among the models providers list: an
+        // agent takes any name, which would make every one a match.
         let mut matches = Vec::new();
         for provider_id in self.configured_provider_ids()? {
-            if self.model(&provider_id, reference).is_some() {
+            if self.listed_model(&provider_id, reference).is_some() {
                 matches.push(provider_id);
             }
         }
@@ -3748,7 +3786,7 @@ impl Catalog {
                 model_id: reference.to_owned(),
             }),
             [provider_id] => {
-                let model = self.model(provider_id, reference).ok_or_else(|| {
+                let model = self.listed_model(provider_id, reference).ok_or_else(|| {
                     CatalogError::NoConfiguredProvider {
                         model_id: reference.to_owned(),
                     }
@@ -3960,6 +3998,17 @@ fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
         crate::agents_acp::PROVIDER_ID => Some("google"),
         _ => None,
     }
+}
+
+/// Whether a model name can be handed to a coding agent as it stands: a
+/// short word of the characters model names are made of, beginning with a
+/// letter or digit so that no agent reads it as an option.
+fn passable_model_name(name: &str) -> bool {
+    name.len() <= 200
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:-[]/@+".contains(c))
 }
 
 /// A driven agent's models once it has listed them: its `default` entry,
@@ -5742,6 +5791,30 @@ mod tests {
             "Muse Spark 1.3"
         );
         assert!(catalog.model("openai", "gpt-imaginary").is_none());
+
+        // An agent knows its own models and need not list them: a name
+        // given for one is passed on as it stands, the agent's to refuse.
+        let named = catalog
+            .model("claude-code", "opus[1m]")
+            .expect("a name for the agent");
+        assert_eq!(
+            (named.id.as_str(), named.name.as_str()),
+            ("opus[1m]", "opus[1m]")
+        );
+        assert_eq!(named.api, crate::agents::API);
+        assert_eq!(named.provider, "claude-code");
+        for refused in ["", "--dangerously-skip-permissions", "two words", "a\nb"] {
+            assert!(
+                catalog.model("claude-code", refused).is_none(),
+                "{refused:?}"
+            );
+        }
+        // Named alone, a model is one some provider lists: an agent would
+        // otherwise claim every name there is.
+        assert!(matches!(
+            catalog.resolve_model("gpt-imaginary"),
+            Err(CatalogError::NoConfiguredProvider { .. })
+        ));
         let _ = fs::remove_dir_all(agent_dir);
     }
 

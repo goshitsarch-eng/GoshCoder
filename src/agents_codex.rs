@@ -170,6 +170,14 @@ impl Shared {
     }
 
     fn usage(&self, params: &Value) {
+        let window = params
+            .get("tokenUsage")
+            .and_then(|usage| usage.get("modelContextWindow"))
+            .or_else(|| params.get("modelContextWindow"))
+            .and_then(Value::as_u64);
+        if let Some(window) = window {
+            self.emit(Event::Window(window));
+        }
         let last = params.get("tokenUsage").and_then(|usage| usage.get("last"));
         let count = |name: &str| {
             last.and_then(|last| last.get(name))
@@ -1129,7 +1137,7 @@ impl Session for CodexSession {
     }
 
     /// `thread/compact/start`: Codex reports it as a turn of its own.
-    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+    fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         let (events, receiver) = mpsc::channel();
         *lock(&self.shared.fold) = Fold {
             events: Some(events),
@@ -1308,6 +1316,7 @@ mod tests {
             send,
             "thread/tokenUsage/updated",
             json!({"tokenUsage": {
+                "modelContextWindow": 272_000,
                 "last": {"inputTokens": 1000, "cachedInputTokens": 600, "outputTokens": 50,
                          "reasoningOutputTokens": 20, "totalTokens": 1050},
                 "total": {"inputTokens": 9000, "cachedInputTokens": 600, "outputTokens": 500,
@@ -1504,6 +1513,7 @@ mod tests {
             ),
             (400, 600, 50)
         );
+        assert!(events.contains(&Event::Window(272_000)), "{events:?}");
     }
 
     #[test]
@@ -1824,7 +1834,7 @@ mod tests {
         assert_eq!(planning["sandboxPolicy"], json!({"type": "readOnly"}));
 
         // Compaction is Codex's own, asked for by its own request.
-        let running = session.compact().expect("asked").expect("it can");
+        let running = session.compact("").expect("asked").expect("it can");
         let events = collect(&running.events);
         assert_eq!(
             fake.frames("thread/compact/start")[0]["params"]["threadId"],

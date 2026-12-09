@@ -387,6 +387,9 @@ struct Fold {
 struct Shared {
     session: String,
     fold: Mutex<Fold>,
+    /// How many tokens the session's context holds, once Muse Code has
+    /// said; zero until then.
+    window: AtomicU64,
 }
 
 impl Shared {
@@ -1149,6 +1152,7 @@ impl Driver for MuseDriver {
         let shared = Arc::new(Shared {
             session: session.clone(),
             fold: Mutex::new(Fold::default()),
+            window: AtomicU64::new(0),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
         // A session resumed to run without asking, on a host that would
@@ -1166,6 +1170,7 @@ impl Driver for MuseDriver {
             instructions: spec.instructions.clone(),
             read_only: spec.role == Role::Consult,
             notice,
+            sized: false,
         }))
     }
 }
@@ -1178,6 +1183,8 @@ struct MuseSession {
     read_only: bool,
     /// Said at the start of the first turn, then dropped.
     notice: Option<String>,
+    /// Whether the size of the session's context has been asked for.
+    sized: bool,
 }
 
 impl Session for MuseSession {
@@ -1207,6 +1214,12 @@ impl Session for MuseSession {
         if let Some(notice) = self.notice.take() {
             self.shared.emit(Event::Notice(notice));
         }
+        // Said again with each turn: an answer that came after the turn it
+        // was asked beside had ended was heard by nobody.
+        let window = self.shared.window.load(Ordering::Relaxed);
+        if window > 0 {
+            self.shared.emit(Event::Window(window));
+        }
         let mut params = json!({
             "commandId": command_id(),
             "sessionId": self.shared.session,
@@ -1224,6 +1237,24 @@ impl Session for MuseSession {
         };
         let turn = text(Some(&started), "turnId");
         lock(&self.shared.fold).turn.clone_from(&turn);
+        // How large the session's context is, asked once and beside the
+        // turn, which does not wait for it. A host without the request
+        // leaves the catalog's figure standing.
+        if !std::mem::replace(&mut self.sized, true) {
+            let host = Arc::clone(&self.host);
+            let shared = Arc::clone(&self.shared);
+            thread::spawn(move || {
+                if let Ok(Ok(usage)) = host.call(
+                    "session/contextUsage",
+                    json!({"sessionId": shared.session}),
+                    Duration::from_secs(10),
+                ) && let Some(window) = context_window(&usage)
+                {
+                    shared.window.store(window, Ordering::Relaxed);
+                    shared.emit(Event::Window(window));
+                }
+            });
+        }
         Ok(Running {
             events: receiver,
             control: Arc::new(MuseControl {
@@ -1235,7 +1266,7 @@ impl Session for MuseSession {
     }
 
     /// `session/compact`: it ends with a compaction item, not with a turn.
-    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+    fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         let (events, receiver) = mpsc::channel();
         *lock(&self.shared.fold) = Fold {
             events: Some(events),
@@ -1369,6 +1400,20 @@ impl Control for MuseControl {
 }
 
 /// `model/list`'s answer as `(id, label)`.
+/// `windowTokens` of a `session/contextUsage` answer, wherever in it the
+/// counts are.
+fn context_window(answer: &Value) -> Option<u64> {
+    [
+        Some(answer),
+        answer.get("usage"),
+        answer.get("contextUsage"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|counts| counts.get("windowTokens").and_then(Value::as_u64))
+    .filter(|tokens| *tokens > 0)
+}
+
 fn listed_models(listed: &Value) -> Vec<(String, String)> {
     listed
         .get("models")
@@ -1979,6 +2024,67 @@ mod tests {
         );
     }
 
+    /// How large a session's context is, asked once beside its first turn,
+    /// which does not wait for the answer, and said again with each turn
+    /// after it.
+    #[test]
+    fn the_size_of_a_sessions_context_is_asked_once() {
+        let host = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/start") => {
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": "sess-1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    // The first turn runs until it is stopped.
+                    if frame["params"]["input"][0]["text"] == "again" {
+                        completed(send);
+                    }
+                }
+                Some("session/contextUsage") => send(json!({"id": frame["id"],
+                    "result": {"windowTokens": 1_000_000, "usedTokens": 5_000}})),
+                Some("turn/interrupt") => notify(
+                    send,
+                    "turn/completed",
+                    json!({"turnId": "turn-1", "terminal": "interrupted"}),
+                ),
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let running = session.send("work", "").expect("turn");
+        // The answer arrives while the turn is under way.
+        let heard = running
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an event");
+        assert_eq!(heard, Event::Window(1_000_000));
+        assert_eq!(
+            host.frames("session/contextUsage")[0]["params"]["sessionId"],
+            "sess-1"
+        );
+        running.control.interrupt().expect("asked to stop");
+        collect(&running.events);
+
+        // Not asked again, and said with the next turn all the same.
+        let events = collect(&session.send("again", "").expect("turn").events);
+        assert_eq!(events.first(), Some(&Event::Window(1_000_000)));
+        assert!(matches!(events.last(), Some(Event::Finished(_))));
+        assert_eq!(host.frames("session/contextUsage").len(), 1);
+
+        // Wherever in the answer the counts are, and nothing from a host
+        // that gives none.
+        assert_eq!(
+            context_window(&json!({"usage": {"windowTokens": 200_000}})),
+            Some(200_000)
+        );
+        assert_eq!(context_window(&json!({"windowTokens": 0})), None);
+        assert_eq!(context_window(&json!({})), None);
+    }
+
     #[test]
     fn muse_code_compacts_its_own_context_when_asked_and_says_when_it_does() {
         let host = host(Arc::new(|frame, send| {
@@ -2017,7 +2123,7 @@ mod tests {
             "Muse Code compacted its context.".to_owned()
         )));
         // Asked for: the compaction is the whole of what runs, and its end.
-        let running = session.compact().expect("asked").expect("it can");
+        let running = session.compact("").expect("asked").expect("it can");
         let events = collect(&running.events);
         assert_eq!(
             host.frames("session/compact")[0]["params"]["sessionId"],

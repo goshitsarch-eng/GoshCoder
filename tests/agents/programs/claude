@@ -159,7 +159,9 @@ def main():
     def result(subtype="success", text="", is_error=False):
         say({"type": "result", "subtype": subtype, "is_error": is_error, "result": text, "session_id": session,
              "num_turns": state["turns"], "total_cost_usd": 0.0, "stop_reason": "end_turn",
-             "usage": {"input_tokens": 900, "output_tokens": 120}, "permission_denials": []})
+             "usage": {"input_tokens": 900, "output_tokens": 120}, "permission_denials": [],
+             "modelUsage": {option("--model", "fake-default"): {
+                 "inputTokens": 900, "outputTokens": 120, "contextWindow": 1000000}}})
 
     def permitted(tool_name, tool_input, identifier):
         """Asks when there is a tool to ask; a run with none denies."""
@@ -178,7 +180,7 @@ def main():
             return result("success", "Not logged in · Please run /login", True)
         if "quota" in lower:
             return result("error_during_execution", "You've hit your session limit · resets 3:45pm", True)
-        if lower == "/compact":
+        if lower == "/compact" or lower.startswith("/compact "):
             say({"type": "system", "subtype": "compact_boundary", "session_id": session,
                  "compact_metadata": {"trigger": "manual", "pre_tokens": 2400}})
             return result()

@@ -530,6 +530,9 @@ impl Shared {
         if let Some(notice) = notice {
             self.emit(Event::Notice(notice));
         }
+        if let Some(window) = context_window(line) {
+            self.emit(Event::Window(window));
+        }
         self.abandon_requests("The turn is over.");
         self.emit(Event::Finished(Finish { outcome, usage }));
     }
@@ -602,6 +605,20 @@ fn remainder(streamed: &str, done: &mut usize, whole: &str) -> String {
         .strip_prefix(unclaimed)
         .unwrap_or(if unclaimed.is_empty() { whole } else { "" })
         .to_owned()
+}
+
+/// The context size of the model that did the turn's work, from the
+/// result's `modelUsage`: the model that wrote the most, where a smaller
+/// one helped on the side.
+fn context_window(result: &Value) -> Option<u64> {
+    let count = |model: &Value, name: &str| model.get(name).and_then(Value::as_u64).unwrap_or(0);
+    result
+        .get("modelUsage")
+        .and_then(Value::as_object)?
+        .values()
+        .filter(|model| count(model, "contextWindow") > 0)
+        .max_by_key(|model| (count(model, "outputTokens"), count(model, "contextWindow")))
+        .map(|model| count(model, "contextWindow"))
 }
 
 fn usage_of(usage: &Value) -> llm::Usage {
@@ -947,6 +964,10 @@ impl Driver for ClaudeDriver {
         NAME
     }
 
+    fn compaction_takes_instructions(&self) -> bool {
+        true
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let resumed = spec.resume.is_some();
@@ -1249,14 +1270,25 @@ impl Session for ClaudeSession {
         Ok(true)
     }
 
-    /// `/compact` is a command Claude Code runs itself, sent as a message.
-    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+    /// `/compact` is a command Claude Code runs itself, sent as a message,
+    /// with what to keep after it.
+    fn compact(&mut self, instructions: &str) -> Result<Option<Running>, Failure> {
         let effort = self
             .process
             .as_ref()
             .map(|process| process.effort.clone())
             .unwrap_or_default();
-        self.start("/compact", &effort).map(Some)
+        // One line: the command ends where the line does.
+        let instructions = instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = if instructions.is_empty() {
+            "/compact".to_owned()
+        } else {
+            format!("/compact {instructions}")
+        };
+        self.start(&command, &effort).map(Some)
     }
 
     fn close(&mut self) {
@@ -1492,9 +1524,13 @@ mod tests {
     }
 
     fn result(subtype: &str, words: &str, is_error: bool) -> Value {
+        // The model that did the work, and a smaller one that helped.
         json!({"type": "result", "subtype": subtype, "is_error": is_error, "result": words,
                "session_id": "sess-1", "num_turns": 1, "total_cost_usd": 0.0,
-               "usage": {"input_tokens": 9, "output_tokens": 9}})
+               "usage": {"input_tokens": 9, "output_tokens": 9},
+               "modelUsage": {
+                   "claude-helper": {"outputTokens": 3, "contextWindow": 200_000},
+                   "claude-main": {"outputTokens": 40, "contextWindow": 1_000_000}}})
     }
 
     fn delta(kind: &str, field: &str, words: &str) -> Value {
@@ -1647,6 +1683,9 @@ mod tests {
             ),
             (100, 600, 20)
         );
+        // How large the context of the model that did the work is.
+        assert!(events.contains(&Event::Window(1_000_000)), "{events:?}");
+        assert!(!events.contains(&Event::Window(200_000)));
         // The session's id is the one Claude Code reports.
         assert_eq!(session.id(), "sess-1");
 
@@ -1876,7 +1915,8 @@ mod tests {
         let relay = Relay::start().expect("a relay");
         let fake = fake(
             Arc::new(|line, say| {
-                if line["message"]["content"] == "/compact" {
+                let said = line["message"]["content"].as_str().unwrap_or_default();
+                if said == "/compact" || said.starts_with("/compact ") {
                     say(
                         json!({"type": "system", "subtype": "compact_boundary", "session_id": "sess-1",
                                "compact_metadata": {"trigger": "manual", "pre_tokens": 150_000}}),
@@ -1937,7 +1977,7 @@ mod tests {
         assert_eq!(lock(&fake.launches).len(), 3);
 
         // Compaction is Claude Code's own command, sent as a message.
-        let running = session.compact().expect("asked").expect("it can");
+        let running = session.compact("").expect("asked").expect("it can");
         let events = collect(&running.events);
         assert_eq!(
             lock(&fake.heard).last().expect("a line")["message"]["content"],
@@ -1946,6 +1986,16 @@ mod tests {
         assert!(events.contains(&Event::Notice(
             "Claude Code compacted its context, which held 150000 tokens.".to_owned()
         )));
+        // What to keep goes after the command, on its line.
+        let running = session
+            .compact("keep the\ntest names")
+            .expect("asked")
+            .expect("it can");
+        collect(&running.events);
+        assert_eq!(
+            lock(&fake.heard).last().expect("a line")["message"]["content"],
+            "/compact keep the test names"
+        );
     }
 
     #[test]

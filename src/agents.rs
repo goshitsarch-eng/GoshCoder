@@ -42,7 +42,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
@@ -387,6 +387,9 @@ pub enum Event {
         id: String,
     },
     Notice(String),
+    /// How many tokens the agent says the context of the model in use
+    /// holds, where it says.
+    Window(u64),
     Finished(Finish),
 }
 
@@ -421,8 +424,10 @@ pub trait Session: Send {
         Ok(false)
     }
     /// Has the agent compact its own context, as a turn of its own.
-    /// `Ok(None)` when the agent has no request for that.
-    fn compact(&mut self) -> Result<Option<Running>, Failure> {
+    /// `instructions` say what to keep, for an agent that takes them
+    /// ([`Driver::compaction_takes_instructions`]). `Ok(None)` when the
+    /// agent has no request for compacting.
+    fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         Ok(None)
     }
     /// Ends it, stopping whatever runs.
@@ -438,6 +443,10 @@ pub trait Driver: Send + Sync {
     /// Its name in a sentence.
     fn name(&self) -> &'static str;
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure>;
+    /// Whether its compaction can be told what to keep.
+    fn compaction_takes_instructions(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -792,7 +801,14 @@ struct Turn {
     /// Set when the agent said it takes what was added once the turn is
     /// over.
     later: AtomicBool,
+    /// The model the turn runs under, as `provider/id`, and where the
+    /// context sizes agents report are kept, by that.
+    model: String,
+    windows: Windows,
 }
+
+/// The context size each agent has reported for a model, by `provider/id`.
+type Windows = Arc<Mutex<BTreeMap<String, u64>>>;
 
 impl Turn {
     fn apply(&self, event: Event) {
@@ -844,6 +860,11 @@ impl Turn {
             }
             Event::Settled { id } => state.asks.retain(|ask| ask.id != id),
             Event::Notice(text) => state.say(&format!("\n\n> {text}\n\n")),
+            Event::Window(tokens) => {
+                if tokens > 0 {
+                    lock(&self.windows).insert(self.model.clone(), tokens);
+                }
+            }
             Event::Finished(finish) => {
                 if state.finish.is_none() {
                     state.finish = Some(finish);
@@ -956,6 +977,7 @@ pub struct Bridge {
     /// sign-in; and the providers it has been said for.
     billing: Mutex<Option<BillingNote>>,
     told_of_billing: Mutex<BTreeSet<String>>,
+    windows: Windows,
     /// How long an interrupted agent is given to end its turn.
     interrupt_grace: Duration,
 }
@@ -976,6 +998,7 @@ impl Bridge {
             permissions: Mutex::new(Permissions::Ask),
             billing: Mutex::new(None),
             told_of_billing: Mutex::new(BTreeSet::new()),
+            windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
         }
     }
@@ -1236,6 +1259,113 @@ impl Bridge {
         step
     }
 
+    /// How many tokens the agent has said the context of this model holds,
+    /// once it has said. The catalog's figure for a model reached through
+    /// an agent is a guess until then.
+    pub fn window(&self, provider: &str, model: &str) -> Option<u64> {
+        lock(&self.windows)
+            .get(&format!("{provider}/{model}"))
+            .copied()
+    }
+
+    /// Has the agent working in this conversation compact its own context,
+    /// and returns what there is to tell the user. The agent works from its
+    /// own record of the conversation, not GoshCoder's, so that is the one
+    /// compacted; GoshCoder's is left whole.
+    pub fn compact(
+        &self,
+        provider: &str,
+        session_id: &str,
+        instructions: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        let driver = self
+            .driver(provider)
+            .ok_or_else(|| format!("GoshCoder has no driver for the agent provider {provider}."))?;
+        let name = driver.name();
+        let session_key = if session_id.is_empty() {
+            "unsaved"
+        } else {
+            session_id
+        };
+        let key = format!("{provider}|{}|{session_key}", Role::Coding.as_str());
+        let nothing = || {
+            format!(
+                "{name} has no session open in this conversation yet, so there is nothing of its to compact. One opens with your next message."
+            )
+        };
+        let live = lock(&self.live).get(&key).cloned().ok_or_else(nothing)?;
+        let mut live = lock(&live);
+        if live
+            .turn
+            .as_ref()
+            .is_some_and(|turn| lock(&turn.state).finish.is_none())
+        {
+            return Err(format!("Wait for {name} to finish before compacting."));
+        }
+        let session = live.session.as_mut().ok_or_else(nothing)?;
+        let instructions = instructions.trim();
+        let running = match session.compact(instructions) {
+            Ok(Some(running)) => running,
+            Ok(None) => {
+                return Ok(format!(
+                    "{name} keeps its own context and compacts it when it needs to; it cannot be asked to. Nothing was changed."
+                ));
+            }
+            Err(failure) => return Err(failure.message),
+        };
+        let mut notes = Vec::new();
+        let mut interrupted: Option<Instant> = None;
+        loop {
+            match running.events.recv_timeout(TICK) {
+                Ok(Event::Notice(text)) => notes.push(text),
+                Ok(Event::Window(tokens)) if tokens > 0 => {
+                    lock(&self.windows).insert(format!("{provider}/{}", live.model), tokens);
+                }
+                // Compacting changes nothing outside the agent; anything it
+                // asks on the way is not for this.
+                Ok(Event::Asked(ask)) => {
+                    let _ = running
+                        .control
+                        .reply(&ask, &decline(&ask, "The context is being compacted."));
+                }
+                Ok(Event::Finished(finish)) => match finish.outcome {
+                    Outcome::Completed => break,
+                    Outcome::Cancelled => return Err("compaction cancelled".to_owned()),
+                    Outcome::Failed(failure) => return Err(failure.message),
+                },
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if interrupted.is_none() && cancelled() {
+                        interrupted = Some(Instant::now());
+                        let _ = running.control.interrupt();
+                    }
+                    // An agent that does not stop is closed; the next
+                    // message starts it again with the conversation so far.
+                    if interrupted.is_some_and(|at| at.elapsed() >= self.interrupt_grace) {
+                        live.close();
+                        return Err("compaction cancelled".to_owned());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    live.close();
+                    return Err(format!("{name} stopped answering while compacting."));
+                }
+            }
+        }
+        let mut told = if notes.is_empty() {
+            format!("{name} compacted its context.")
+        } else {
+            notes.join(" ")
+        };
+        if !instructions.is_empty() && !driver.compaction_takes_instructions() {
+            told.push_str(&format!(
+                " {name}'s compaction takes no instructions, so yours were not used."
+            ));
+        }
+        Ok(told)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_turn(
         &self,
@@ -1426,6 +1556,8 @@ impl Bridge {
             workspace,
             abandoned: AtomicBool::new(false),
             later: AtomicBool::new(false),
+            model: format!("{}/{}", model.provider, model.id),
+            windows: Arc::clone(&self.windows),
         });
         // Work that a variable sends to a paid key instead of the agent's
         // own sign-in is said to be, before any of it is shown.
@@ -2399,6 +2531,11 @@ pub mod test_support {
         pub steered: Mutex<Vec<String>>,
         /// What open sessions were told they may do without asking.
         pub switched: Mutex<Vec<Permissions>>,
+        /// The reasoning level each message was sent with.
+        pub efforts: Mutex<Vec<String>>,
+        /// What the agent was told to keep, each time it was asked to
+        /// compact its context.
+        pub compacted: Mutex<Vec<String>>,
         pub interrupts: Mutex<usize>,
         pub closed: Mutex<usize>,
         changed: Condvar,
@@ -2447,6 +2584,8 @@ pub mod test_support {
         pub loses: bool,
         /// Change what a session may do without asking in place.
         pub switches: bool,
+        /// Compact a session's context when asked.
+        pub compacts: bool,
     }
 
     impl ScriptedDriver {
@@ -2458,6 +2597,7 @@ pub mod test_support {
                 waits: false,
                 loses: false,
                 switches: false,
+                compacts: false,
             }
         }
     }
@@ -2469,6 +2609,7 @@ pub mod test_support {
         waits: bool,
         lost: bool,
         switches: bool,
+        compacts: bool,
     }
 
     struct ScriptedControl(Arc<Board>, bool);
@@ -2500,11 +2641,12 @@ pub mod test_support {
             self.id.clone()
         }
 
-        fn send(&mut self, text: &str, _: &str) -> Result<Running, Failure> {
+        fn send(&mut self, text: &str, effort: &str) -> Result<Running, Failure> {
             if self.lost {
                 return Err(Failure::new(FailureKind::NoSession, "no such session"));
             }
             lock(&self.board.sent).push(text.to_owned());
+            lock(&self.board.efforts).push(effort.to_owned());
             let (sender, events) = std::sync::mpsc::channel();
             let play = Arc::clone(&self.play);
             let board = Arc::clone(&self.board);
@@ -2521,6 +2663,22 @@ pub mod test_support {
                 lock(&self.board.switched).push(permissions);
             }
             Ok(self.switches)
+        }
+
+        fn compact(&mut self, instructions: &str) -> Result<Option<Running>, Failure> {
+            if !self.compacts {
+                return Ok(None);
+            }
+            lock(&self.board.compacted).push(instructions.to_owned());
+            let (sender, events) = std::sync::mpsc::channel();
+            let _ = sender.send(Event::Notice(
+                "The scripted agent compacted its context, which held 90,000 tokens.".to_owned(),
+            ));
+            let _ = sender.send(done());
+            Ok(Some(Running {
+                events,
+                control: Arc::new(ScriptedControl(Arc::clone(&self.board), self.waits)),
+            }))
         }
 
         fn close(&mut self) {
@@ -2557,6 +2715,7 @@ pub mod test_support {
                 waits: self.waits,
                 lost: self.loses && spec.resume.is_some(),
                 switches: self.switches,
+                compacts: self.compacts,
             }))
         }
     }
@@ -3069,6 +3228,73 @@ mod tests {
         assert_eq!(opened[2].resume.as_deref(), Some("agent-session-2"));
         assert_eq!(opened[2].model_choice(), Some("other-model"));
         assert_eq!(lock(&board.sent)[4], "tres");
+    }
+
+    /// The agent works from its own record of the conversation, so it is
+    /// the agent that compacts it: asked to, where it can be asked, and
+    /// with the conversation going on in the same session afterwards.
+    #[test]
+    fn the_agents_context_is_the_agents_to_compact() {
+        let play: Play = Arc::new(|text, events, _| {
+            // How large its context is, as an agent says in passing.
+            let _ = events.send(Event::Window(1_000_000));
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        });
+        let mut driver = ScriptedDriver::new(Arc::clone(&play));
+        driver.compacts = true;
+        let (bridge, board) = bridge(driver);
+        let provider = crate::agents_muse::PROVIDER_ID;
+        let never = || false;
+
+        // Nothing of the agent's exists before the first message.
+        let early = bridge
+            .compact(provider, "s1", "", &never)
+            .expect_err("no session");
+        assert!(early.contains("no session open"), "{early}");
+        assert_eq!(bridge.window(provider, "default"), None);
+
+        let mut options = options("s1");
+        let first = coding(vec![user("one")]);
+        assert_eq!(run(&bridge, &first, &options).0, Ok(Step::Done));
+        // What the agent said of its context is what GoshCoder goes by.
+        assert_eq!(bridge.window(provider, "default"), Some(1_000_000));
+        assert_eq!(bridge.window(provider, "another"), None);
+
+        let told = bridge.compact(provider, "s1", "", &never).expect("asked");
+        assert_eq!(
+            told,
+            "The scripted agent compacted its context, which held 90,000 tokens."
+        );
+        // What to keep is passed on, and said to be lost on an agent that
+        // takes none.
+        let told = bridge
+            .compact(provider, "s1", "  keep the test names ", &never)
+            .expect("asked");
+        assert!(told.ends_with("so yours were not used."), "{told}");
+        assert_eq!(*lock(&board.compacted), ["", "keep the test names"]);
+        // Another conversation's agent session is not this one's.
+        assert!(bridge.compact(provider, "s2", "", &never).is_err());
+
+        // The conversation goes on where it was, and each message carries
+        // the reasoning level asked for: the agent's own when it is off.
+        options.thinking_level = llm::THINKING_OFF.to_owned();
+        let second = coding(vec![user("one"), reply("re: one"), user("two")]);
+        assert_eq!(run(&bridge, &second, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened).len(), 1);
+        assert_eq!(*lock(&board.sent), ["one", "two"]);
+        assert_eq!(*lock(&board.efforts), ["high", ""]);
+
+        // An agent that cannot be asked says so, and nothing is changed.
+        let silent = ScriptedDriver::new(play);
+        let silent_board = Arc::clone(&silent.board);
+        let silent = Bridge::new(vec![Arc::new(silent)]);
+        assert_eq!(run(&silent, &first, &options).0, Ok(Step::Done));
+        let told = silent
+            .compact(provider, "s1", "", &never)
+            .expect("answered");
+        assert!(told.contains("cannot be asked to"), "{told}");
+        assert!(lock(&silent_board.compacted).is_empty());
     }
 
     #[test]

@@ -4574,6 +4574,28 @@ fn dispatch_runtime_slash_command<'a>(
             view.turn_pending = true;
             view.activity = "Compacting context".to_owned();
             view.activity_since = Some(Instant::now());
+            // A coding agent GoshCoder runs works from its own record of
+            // the conversation: that is the context to compact, and it is
+            // the agent that compacts it.
+            let model = agent.state().model;
+            if agents::is_agent_api(&model.api) {
+                let session = prepared.request_session_id();
+                let notices = prepared.runtime.notice_sender();
+                thread::spawn(move || {
+                    let completion = TurnCompletion::new(turn_sender);
+                    let since = agent.abort_count();
+                    let result = match agents::bridge() {
+                        Some(bridge) => {
+                            bridge.compact(&model.provider, &session, &instructions, &|| {
+                                agent.abort_count() != since
+                            })
+                        }
+                        None => Err("No coding agent is set up in this session.".to_owned()),
+                    };
+                    completion.finish(result.map(|told| notices.push("compaction", told)));
+                });
+                return CommandDispatch::Handled;
+            }
             thread::spawn(move || {
                 let completion = TurnCompletion::new(turn_sender);
                 let result = compaction::compact(&agent, &instructions)
@@ -6255,7 +6277,7 @@ fn context_usage(state: &agent::State) -> ContextUsage {
             .collect::<Vec<_>>();
         stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &tools).tokens
     };
-    let limit = state.model.context_window;
+    let limit = context_limit(&state.model);
     let percent = if limit == 0 {
         0
     } else {
@@ -6267,6 +6289,20 @@ fn context_usage(state: &agent::State) -> ContextUsage {
         percent,
         cost: compaction::conversation_cost(&state.messages, &state.compactions),
     }
+}
+
+/// How many tokens the model's context holds. For a coding agent GoshCoder
+/// runs that is what the agent itself has said, once it has: the catalog's
+/// figure for a model reached through an agent is a guess, and the agent
+/// reports its tokens against its own.
+fn context_limit(model: &llm::Model) -> u64 {
+    if agents::is_agent_api(&model.api)
+        && let Some(window) =
+            agents::bridge().and_then(|bridge| bridge.window(&model.provider, &model.id))
+    {
+        return window;
+    }
+    model.context_window
 }
 
 /// What the session has done so far, for the sidebar's Activity section.
@@ -6570,7 +6606,7 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
     } else {
         "not recording".to_owned()
     };
-    let context_limit = state.model.context_window;
+    let context_limit = context_limit(&state.model);
     let context = if context_limit == 0 {
         format!("{} tokens", compact_number(estimate.tokens))
     } else {

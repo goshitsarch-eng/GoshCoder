@@ -504,6 +504,9 @@ impl Shared {
                 if let Some(used) = update.get("used").and_then(Value::as_u64) {
                     self.used.store(used, Ordering::Relaxed);
                 }
+                if let Some(size) = update.get("size").and_then(Value::as_u64) {
+                    self.emit(Event::Window(size));
+                }
             }
             "notice" => {
                 if matches!(text(Some(update), "severity").as_str(), "warning" | "error") {
@@ -1622,6 +1625,8 @@ mod tests {
             .collect::<String>();
         assert_eq!(texts, "Running the tests.\n\nAll pass.");
         assert!(events.contains(&Event::Thinking("Tests first.".to_owned())));
+        // How large the context is, as the agent says with its usage.
+        assert!(events.contains(&Event::Window(200_000)), "{events:?}");
         // Output streams as the content grows, then the whole is the result.
         assert!(events.contains(&Event::ToolOutput {
             id: "t1".to_owned(),

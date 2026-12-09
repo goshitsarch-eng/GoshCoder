@@ -273,6 +273,8 @@ def handle(message):
         send({"id": request, "result": {"usage": {"observedAtMs": int(time.time() * 1000), "tier": "everyday",
                                                  "window": {"usedPercent": 12, "resetsAtMs": 0, "windowDurationMins": 300},
                                                  "weekly": {"usedPercent": 4, "resetsAtMs": 0}}}})
+    elif method == "session/contextUsage":
+        send({"id": request, "result": {"windowTokens": 1048576, "usedTokens": 2100}})
     elif method == "session/compact":
         send({"id": request, "result": {"commandId": params.get("commandId")}})
         item_id = str(uuid.uuid4())

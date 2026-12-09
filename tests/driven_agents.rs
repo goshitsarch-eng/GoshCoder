@@ -409,6 +409,104 @@ fn a_plan_is_made_read_only_reviewed_and_then_carried_out() {
     }
 }
 
+/// What the stand-in for `provider` recorded of a run, one JSON value a
+/// line.
+fn recorded(log: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The model and the thinking level chosen in GoshCoder are the agent's for
+/// the run, said to each agent in the way it takes them. A model name the
+/// catalog does not list is passed on as it stands: the agent knows its own.
+#[test]
+fn the_model_and_thinking_level_asked_for_are_the_agents() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    static SEQUENCE: AtomicU32 = AtomicU32::new(0);
+    for (provider, model, variable) in [
+        ("muse-code", "muse-ember-1.1", "FAKE_MUSE_LOG"),
+        ("antigravity", "gemini-3-pro", "FAKE_AGY_LOG"),
+        ("codex-cli", "gpt-6-luna", "FAKE_CODEX_LOG"),
+        ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
+    ] {
+        let log = std::env::temp_dir().join(format!(
+            "goshcoder-driven-log-{}-{}.jsonl",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&log);
+        let reference = format!("{provider}/{model}");
+        let run = goshcoder(
+            &[
+                "-m",
+                &reference,
+                "-thinking",
+                "high",
+                "-tools",
+                "make a hello file",
+            ],
+            &[(variable, log.to_str().expect("a path"))],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        // What GoshCoder sent under `method`, as the stand-in logged it.
+        let sent = |method: &str| {
+            lines
+                .iter()
+                .filter(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                .map(|line| line["msg"]["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        match provider {
+            "muse-code" => {
+                assert_eq!(sent("session/start")[0]["modelId"], model, "{lines:?}");
+                assert_eq!(sent("turn/start")[0]["reasoningEffort"], "high");
+            }
+            "antigravity" => {
+                let set = sent("session/set_config_option");
+                let value_of = |id: &str| {
+                    set.iter()
+                        .find(|option| option["configId"] == id)
+                        .map(|option| option["value"].clone())
+                };
+                assert_eq!(value_of("model"), Some(model.into()), "{lines:?}");
+                assert_eq!(value_of("thought_level"), Some("high".into()), "{lines:?}");
+            }
+            "codex-cli" => {
+                assert_eq!(sent("thread/start")[0]["model"], model, "{lines:?}");
+                assert_eq!(sent("turn/start")[0]["effort"], "high");
+            }
+            _ => {
+                let arguments = lines
+                    .iter()
+                    .find(|line| line["kind"] == "args")
+                    .and_then(|line| line["value"].as_array().cloned())
+                    .expect("its arguments");
+                let after = |flag: &str| {
+                    arguments
+                        .iter()
+                        .position(|argument| argument == flag)
+                        .and_then(|at| arguments.get(at + 1).cloned())
+                };
+                assert_eq!(after("--model"), Some(model.into()), "{arguments:?}");
+                assert_eq!(after("--effort"), Some("high".into()), "{arguments:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_agent_that_is_not_installed_is_said_to_be() {
     // No stand-ins on PATH at all.
