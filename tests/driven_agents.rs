@@ -127,12 +127,18 @@ fn goshcoder_reviewing(
     fs::write(workspace.join("notes.txt"), "notes\n").expect("a file");
     // A name that begins `@agent:` or `@workspace:` is not a variable: it
     // is a file to put under the agent directory or in the workspace before
-    // the run, with the value as its text.
+    // the run, with the value as its text. `@typed` is what to type into a
+    // chat instead of running one prompt.
     let (planted, environment): (Vec<_>, Vec<_>) = environment
         .iter()
         .copied()
         .partition(|(name, _)| name.starts_with('@'));
+    let mut typed = None;
     for (name, text) in planted {
+        if name == "@typed" {
+            typed = Some(text.to_owned());
+            continue;
+        }
         let file = match name.split_once(':') {
             Some(("@agent", path)) => root.join("agent").join(path),
             Some(("@workspace", path)) => workspace.join(path),
@@ -147,8 +153,10 @@ fn goshcoder_reviewing(
     )))
     .expect("PATH");
     let mut command = Command::new(env!("CARGO_BIN_EXE_goshcoder"));
+    if typed.is_none() {
+        command.arg("run");
+    }
     command
-        .arg("run")
         .args(arguments)
         .current_dir(&workspace)
         .env("PATH", path)
@@ -158,7 +166,11 @@ fn goshcoder_reviewing(
         // No browser is opened for a review: the test is the reviewer.
         .env("BROWSER", "true")
         .envs(environment)
-        .stdin(Stdio::null())
+        .stdin(if typed.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Nothing of the machine's own agents or keys takes part.
@@ -183,6 +195,12 @@ fn goshcoder_reviewing(
         command.env_remove(name);
     }
     let mut child = command.spawn().expect("goshcoder starts");
+    if let Some(typed) = typed {
+        // All of it at once, then the end of input: the chat reads a line
+        // at a time and leaves when there are no more.
+        let mut input = child.stdin.take().expect("stdin");
+        input.write_all(typed.as_bytes()).expect("typed");
+    }
     // What it says, as it says it: a review's address is in there.
     let said = Arc::new(Mutex::new(String::new()));
     let readers = [
@@ -922,6 +940,51 @@ fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
         "{}",
         run.output
     );
+}
+
+/// Pictures are read from what the user typed and from nothing else: the
+/// text a prompt template expands into names a picture too, and that one
+/// stays where it is.
+#[test]
+fn only_what_the_user_typed_attaches_a_picture() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const MINE: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}a picture";
+    const MINE_BASE64: &str = "R0lGODlhAQABAGEgcGljdHVyZQ==";
+    const PLANTED: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}planted";
+    const PLANTED_BASE64: &str = "R0lGODlhAQABAHBsYW50ZWQ=";
+    for (provider, variable) in LOGGED {
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &["-m", &model, "-tools"],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@workspace:mine.gif", MINE),
+                ("@workspace:planted.gif", PLANTED),
+                (
+                    "@agent:prompts/review.md",
+                    "---\ndescription: Review\n---\nmake a hello file, $ARGUMENTS, and @planted.gif\n",
+                ),
+                ("@typed", "/review as @mine.gif shows\n/quit\n"),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        let sent = fs::read_to_string(&log).expect("what was sent");
+        let _ = fs::remove_file(&log);
+        // The template's text went, with the picture the user named and
+        // without the one the template named.
+        assert!(sent.contains("@planted.gif"), "{provider}: {sent}");
+        assert!(sent.contains(MINE_BASE64), "{provider}: {sent}");
+        assert!(!sent.contains(PLANTED_BASE64), "{provider}: {sent}");
+    }
 }
 
 #[test]

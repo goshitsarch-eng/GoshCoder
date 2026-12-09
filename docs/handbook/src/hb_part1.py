@@ -10,13 +10,13 @@ def overview():
 <div class="card"><h4>Interfaces</h4><p>A fullscreen terminal interface (Ratatui), a plain line-mode chat for pipes and screen readers, and a one-shot <code>run</code> command for scripts.</p></div>
 <div class="card"><h4>Providers</h4><p>45 provider definitions and 1,256 bundled models over nine wire protocols, plus two self-hosted gateways (OmniRoute, Tailscale Aperture). Logins for eight subscription providers.</p></div>
 <div class="card"><h4>Tools</h4><p><code>read</code>, <code>write</code>, <code>edit</code>, <code>ls</code>, <code>grep</code>, <code>find</code>, <code>bash</code>, <code>web_search</code>, plus optional desktop control, image generation and gateway connector tools.</p></div>
-<div class="card"><h4>Built-in extensions</h4><p>Planner (plan review in the browser), Ralph (long-running loops), BTW (side questions), Grok CLI accounts and image generation, and the coding agents GoshCoder runs for you (Claude Code, Codex, Antigravity, Muse Code).</p></div>
+<div class="card"><h4>Built-in extensions</h4><p>Planner (plan review in the browser), Ralph (long-running loops), BTW (side questions), Grok CLI accounts and image generation, and the coding agents GoshCoder runs for you (Claude Code, Codex, GitHub Copilot CLI, Kiro, Antigravity, Muse Code).</p></div>
 </div>
 """, audience="user developer", topic="overview", status="runtime"))
 
     units.append(unit("audited-version", "Audited version and limits of this handbook", f"""
 <dl class="kv">
-<dt>Describes</dt><dd>GoshCoder {m['current_version']} ({m['current_date']}), built with {m['current_toolchain']}. Screenshots are from the 0.6.0 audit and may differ in detail. The <a href="#advisor">Advisor</a> sections describe 1.0.0 (2026-12-09), with screenshots of that version, and <a href="#agents">Coding agents GoshCoder runs for you</a> describes 1.1.0 (2026-12-09).</dd>
+<dt>Describes</dt><dd>GoshCoder {m['current_version']} ({m['current_date']}), built with {m['current_toolchain']}. Screenshots are from the 0.6.0 audit and may differ in detail. The <a href="#advisor">Advisor</a> sections describe 1.0.0 (2026-12-09), with screenshots of that version, and <a href="#agents">Coding agents GoshCoder runs for you</a> describes 1.2.0 (2026-12-09).</dd>
 <dt>Audited</dt><dd>GoshCoder {m['version']}, revision <code>{m['revision_full']}</code> on branch <code>{m['branch']}</code> (27 commits after tag <code>v0.6.0</code>), on {m['audit_date']}; <a href="#findings">Audit findings</a> records what that audit found and how 0.7.0 resolved each item</dd>
 <dt>Test machine</dt><dd>Linux x86_64 container, {m['toolchain']}, tmux 3.4, Chromium (Playwright) for screenshots</dd>
 <dt>Platforms</dt><dd>Release archives for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. Only Linux was run.</dd>

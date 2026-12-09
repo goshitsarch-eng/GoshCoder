@@ -20,12 +20,12 @@ Windows.
 
 - **Works with the models you already pay for.** Sign in with a Claude Pro/Max,
   ChatGPT Plus/Pro, GitHub Copilot, Grok or Kimi subscription, or use an API
-  key for any of 46 providers: Anthropic, OpenAI, Google, xAI, Meta, DeepSeek,
+  key for any of 45 providers: Anthropic, OpenAI, Google, xAI, Meta, DeepSeek,
   Mistral, Bedrock, OpenRouter and more.
 - **Runs the coding agent you already have.** If your plan only works inside
   the vendor's own agent, GoshCoder can run that agent for you (Claude Code,
-  Codex, Antigravity or Muse Code, as installed and signed in on your
-  computer) and show its work here.
+  Codex, GitHub Copilot CLI, Kiro, Antigravity or Muse Code, as installed and
+  signed in on your computer) and show its work here.
 - **Real coding tools.** It can read, search, edit and create files and run
   shell commands, confined to your project folder.
 - **Conversations that keep.** Every session is saved; pick up where you left
@@ -136,12 +136,13 @@ Worth knowing before you turn it on:
 ## The coding agent you already have
 
 Some plans only work inside the vendor's own coding agent. If you have Claude
-Code, Codex, Antigravity or Muse Code installed and signed in, GoshCoder can
-run it for you and show its work in this interface:
+Code, Codex, GitHub Copilot CLI, Kiro, Antigravity or Muse Code installed and
+signed in, GoshCoder can run it for you and show its work in this interface:
 
 ```sh
 goshcoder providers                # says which agents are installed, and who pays
-goshcoder -m claude-code/default   # or codex-cli/…, antigravity/…, muse-code/…
+goshcoder -m claude-code/default   # or codex-cli/…, copilot-cli/…, kiro-cli/…,
+                                   # antigravity/…, muse-code/…
 ```
 
 The agent does the work, with its own tools, permission rules and sign-in.
@@ -159,19 +160,30 @@ Worth knowing:
   it carries out what you approved. `/compact` asks the agent to compact its
   own context, and `/model` and the thinking level are passed on to it. Any
   model the agent knows can be named: `-m claude-code/opus[1m]`.
-- `-yolo` (or `/permissions full`) runs the agent in its own
-  allow-everything mode: every tool, nothing asked, no sandbox (Claude
-  Code's `--dangerously-skip-permissions`, and each other agent's
-  equivalent). It is for that session only, and nothing but you turns it
-  on. Planning and the advisor stay read-only. Use it in a container or a
-  checkout you can throw away.
+- `/permissions` is the setting for yolo. It opens a picker: `ask` (the
+  default), `full` for this session, `full always` to save it for every
+  session on this computer, and `ask always` to take that back. `-yolo` on
+  the command line does the same for one run. Full permissions is
+  the agent's own allow-everything mode: every tool, nothing asked, no
+  sandbox (Claude Code's `--dangerously-skip-permissions`, and each other
+  agent's equivalent). Nothing but you turns it on, and nothing in a project
+  can. Use it in a container or a checkout you can throw away.
+- Pictures go to the agent too. Write `@` before a picture's path
+  (`look at @shot.png`), or drag the file onto the terminal. This works with
+  any model that takes pictures, not only the agents.
+- Planning and the advisor are meant to be read-only. Claude Code, Codex,
+  Copilot CLI and Muse Code are held to that by their own switches.
+  Antigravity and Kiro have no such switch from outside, so there it rests on
+  what the agent is told, and GoshCoder says so when one of them plans.
 - The agent pays the way it is signed in. If a variable such as
   `ANTHROPIC_API_KEY` or `META_API_KEY` would make it bill a key instead,
   GoshCoder tells you, and leaves it as it is.
 - Each vendor has terms for this. The
   [reference](docs/reference.md#the-vendors-terms) quotes them; note OpenAI's
-  (local and open-source use only) and Anthropic's (running Claude Code in a
-  product has conditions, one of which is for whoever distributes it).
+  (local and open-source use only), Anthropic's (running Claude Code in a
+  product has conditions, one of which is for whoever distributes it) and
+  Kiro's (its subscription covers "ACP compatible IDEs", and GoshCoder is a
+  terminal program that speaks that protocol, which is a judgement for you).
 - It is tested against stand-ins written from each vendor's documentation
   (the screenshot is one of them), not yet against the real agents.
 

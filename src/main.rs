@@ -1401,6 +1401,7 @@ fn line_interactive_loop(
         }
         // Built-ins before templates and skills, and expanded text is a
         // prompt, never a command (see `is_builtin_command`).
+        let typed = input;
         let (input, expanded) = if is_builtin_command(input) {
             (input.to_owned(), false)
         } else {
@@ -1501,7 +1502,9 @@ fn line_interactive_loop(
                 eprintln!("error: {error}");
                 continue;
             }
-            let images = match pictures_for(&input, prepared) {
+            // What was typed is read for pictures, never what a template
+            // or skill expanded into.
+            let images = match pictures_for(typed, prepared) {
                 Ok(images) => images,
                 Err(problem) => {
                     eprintln!("error: {problem}");
@@ -2813,17 +2816,14 @@ fn submit_interactive_input<'a>(
         return CommandDispatch::Handled;
     }
     // Pictures the user named with `@` go with the message. Only what they
-    // typed is read for them: a template's text names none.
-    let images = if expanded {
-        Vec::new()
-    } else {
-        match pictures_for(&input, prepared) {
-            Ok(images) => images,
-            Err(problem) => {
-                app.set_input(&typed);
-                append_view_message(view, MessageRole::Error, problem);
-                return CommandDispatch::Handled;
-            }
+    // typed is read for them, arguments to a template included: the text a
+    // template or skill expands into names none.
+    let images = match pictures_for(&typed, prepared) {
+        Ok(images) => images,
+        Err(problem) => {
+            app.set_input(&typed);
+            append_view_message(view, MessageRole::Error, problem);
+            return CommandDispatch::Handled;
         }
     };
     if follow_up {

@@ -263,19 +263,20 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{grok_cli,grok_accounts,grok_imagine}.rs` | Grok CLI provider, several accounts and rotation, Grok Imagine |
 | `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop, the JSON-RPC transport three of them share, and the helper that brings permission prompts back |
-| `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | One driver per agent: Muse Code, Antigravity (Agent Client Protocol), Codex, Claude Code |
+| `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | The drivers: Muse Code, the Agent Client Protocol (Antigravity, GitHub Copilot CLI, Kiro), Codex, Claude Code |
+| `src/attachments.rs` | Pictures named with `@` in a message: finding them, the limits, and the message they make |
 | `data/*.json` | Generated model catalog, extra models, and overrides (compiled in) |
 | `docs/handbook/` | The HTML handbook and its screenshots |
 
 ## Provider coverage
 
-The built-in catalog has 49 providers and 1,697 bundled models. 1,645 of them
+The built-in catalog has 51 providers and 1,699 bundled models. 1,645 of them
 use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
 `google-vertex`, `mistral-conversations`, `bedrock-converse-stream`. 40 are
 Radius models on pi's own `pi-messages` protocol, which is not ported; the
-model pickers leave them out. The remaining 12 are entries for the four
+model pickers leave them out. The remaining 14 are entries for the six
 [coding agents GoshCoder runs for you](#coding-agents-goshcoder-runs-for-you),
 whose requests go to a program on your computer rather than to a server.
 
@@ -720,6 +721,21 @@ than its box shows its position (`3/45`) in the title. The composer grows to
 eight visible lines (`Shift+Enter`/`Ctrl+J` inserts a newline) and edits by
 grapheme, so an emoji or accented letter is never split. Tool calls render as
 compact cards; `Ctrl+O` expands their output and `Ctrl+T` toggles thinking.
+
+**Pictures.** Write `@` before a picture's path to send it with your
+message: `@shot.png`, `@"my shot.png"`, `@~/Pictures/a.jpg`. Dragging a
+picture onto the terminal pastes its path, and a paste that is nothing but
+the paths of pictures is turned into such mentions for you. It works the
+same in line mode and in `goshcoder run "… @shot.png"`. A file is a picture
+by its first bytes (PNG, JPEG, GIF or WebP), not its name, and anything else
+beginning with `@` stays the text it is. Only what you wrote yourself is
+read for mentions, never a template's text or a model's. A picture over
+5 MB, an eleventh picture, or a model that takes none stops the message and
+says why, with your text back in the editor, rather than leaving something
+out quietly. The transcript shows a line for each picture sent; GoshCoder has
+no way to draw one. There is no reading of pictures from the clipboard, and
+pictures are sent as they are, not resized.
+
 `/compact [focus]` creates a Pi-style structured summary while retaining recent
 turns; the same compaction runs automatically before a prompt (and after a
 run, and between the turns of a run so large tool results are summarised
@@ -787,28 +803,33 @@ front end to a program you already have.
 | `antigravity` | Google's Antigravity | `agy` | `agy acp`, the [Agent Client Protocol](https://agentclientprotocol.com) v1 | [Other editors (ACP)](https://antigravity.google/docs/ide/extensions/acp) |
 | `codex-cli` | OpenAI's Codex | `codex` | `codex app-server` | [Codex App Server](https://developers.openai.com/codex/app-server) |
 | `claude-code` | Anthropic's Claude Code | `claude` | `claude -p` with JSON on its standard streams | [Run Claude Code programmatically](https://code.claude.com/docs/en/headless) |
+| `copilot-cli` | GitHub Copilot CLI | `copilot` | `copilot --acp`, the Agent Client Protocol v1 | [Copilot CLI ACP server](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) |
+| `kiro-cli` | AWS's Kiro | `kiro-cli` | `kiro-cli acp`, the Agent Client Protocol v1 | [Kiro CLI: ACP](https://kiro.dev/docs/cli/acp) |
 
 These are separate from the providers that reach the same vendors' models
 over an API or a login of GoshCoder's own (`meta`, `google`, `openai`,
-`openai-codex`, `anthropic`). Meta and Anthropic restrict a subscription to
+`openai-codex`, `anthropic`, `github-copilot`). `copilot-cli` is the Copilot
+program on your computer; `github-copilot` is the Copilot API, signed in to
+from GoshCoder. Meta and Anthropic restrict a subscription to
 their own agent; for those two plans, `muse-code` and `claude-code` are the
 routes their terms describe.
 
 ### Using one
 
-1. Install the agent and run it once in a terminal (`muse`, `agy`, `codex` or
-   `claude`). Sign in there. GoshCoder has no login for it and takes no key
-   for it: `goshcoder auth set claude-code` says so.
+1. Install the agent and sign in to it in a terminal: run `muse`, `agy`,
+   `codex` or `claude` once, `copilot login`, or `kiro-cli login`. GoshCoder
+   has no login for it and takes no key for it: `goshcoder auth set
+   claude-code` says so.
 2. `goshcoder providers` shows it as installed and says who pays.
 3. Choose one of its models: `/model`, or `goshcoder -m claude-code/default`.
 4. Work as you do with any model.
 
 `<provider>/default` is whatever model the agent is set up to use. The other
-models are the agent's own list: Muse Code, Antigravity and Codex say what
-they offer when a session starts, and GoshCoder keeps that list
-(`extensions/agent-models.json`), so they appear in `/model` after the first
-use. Claude Code's are its documented aliases (`fable`, `opus`, `sonnet`,
-`haiku`).
+models are the agent's own list: Muse Code, Antigravity, Codex, Copilot CLI
+and Kiro say what they offer when a session starts, and GoshCoder keeps that
+list (`extensions/agent-models.json`), so they appear in `/model` after the
+first use. Claude Code's are its documented aliases (`fable`, `opus`,
+`sonnet`, `haiku`).
 
 An agent knows its own models better than GoshCoder does, so any name can be
 given: `-m claude-code/opus[1m]`, `/model codex-cli/<a model Codex has>`. A
@@ -822,6 +843,8 @@ its provider is still looked for only among the models providers list.)
 | Antigravity | the session's `model` option | the session's thinking-level option, by the nearest name it offers |
 | Codex | `model` when the thread starts | `effort` with each turn |
 | Claude Code | `--model` | `--effort` (a different level starts a new run that continues the session) |
+| Copilot CLI | the session's `model` option | the session's reasoning-effort option |
+| Kiro | the session's `model` option | the session's `effortLevel` option |
 
 Changing the model in the middle of a conversation (`/model`, `Ctrl+L`)
 continues the agent's session under the new model. With thinking off, no
@@ -835,7 +858,16 @@ otherwise. Files inside the workspace are named from it.
 
 If the program is somewhere GoshCoder does not look, name it:
 `GOSHCODER_MUSE_BIN`, `GOSHCODER_AGY_BIN`, `GOSHCODER_CODEX_BIN`,
-`GOSHCODER_CLAUDE_BIN`.
+`GOSHCODER_CLAUDE_BIN`, `GOSHCODER_COPILOT_BIN`, `GOSHCODER_KIRO_BIN`.
+
+**Pictures.** A picture you attach (`@shot.png`; see [Use](#use)) goes to the
+agent with the message it came with, in the form its interface has for one:
+image content blocks for Claude Code, image input items for Codex, image
+input parts for Muse Code, and the protocol's image blocks for Antigravity,
+Copilot CLI and Kiro when they say their prompts take pictures. An agent with
+no form for pictures is told there were some, and so are you. Earlier
+pictures are not sent again, and a message with pictures that you send while
+the agent is working is sent whole when the turn is over.
 
 `goshcoder run` follows its own rule about tools. Without `-tools` the agent
 is opened read-only, as for a consultation, and answers from what it can
@@ -854,6 +886,8 @@ The choices are the agent's own.
 | Antigravity | the options it offers, such as allow once, always allow, deny | asked in the conversation; answer with your next message |
 | Codex | allow once, allow for the session, decline, decline and stop | options or your own words |
 | Claude Code | allow, or deny with a note to the model | options or your own words |
+| Copilot CLI | the options it offers, such as allow once, always allow, reject | asked in the conversation; answer with your next message |
+| Kiro | the options it offers, such as accept, always accept, reject | asked in the conversation; answer with your next message |
 
 - **Nothing waits for an answer that cannot come.** In `goshcoder run`, where
   nobody can be asked, the step is declined, the agent is told so, and the
@@ -883,18 +917,38 @@ returns `allow` or `deny`. See [Security notes](#security-notes).
 An agent can be run in its own allow-everything mode ("yolo"): every tool it
 has, nothing asked first, and no sandbox where the mode lifts one. This is
 the agent's mode, not GoshCoder answering yes on your behalf. It is off
-unless you turn it on for a session, and nothing else turns it on: not a
-settings file, not a project's configuration, not an environment variable.
+unless you turn it on, and only you can: for one session, or as a setting of
+your own for every session.
 
 ```sh
 goshcoder -m claude-code/default -yolo            # or -agent-permissions full
 goshcoder run -m muse-code/default -yolo "..."
 ```
 
-In a session, `/permissions full` turns it on from the next message and
-`/permissions ask` turns it off; `/permissions` says which it is. While it is
-on the sidebar says `full permissions · allow all`, and each time an agent
-session starts in it the reply begins by saying so.
+In the interface, `/permissions` opens the setting:
+
+| Choice | What it does |
+| --- | --- |
+| `ask` | agents ask before a step, for this session (the default) |
+| `full` | yolo, for this session |
+| `full always` | yolo in every session on this computer, saved |
+| `ask always` | asking in every session again, saved |
+
+The same words work typed: `/permissions full always`. While full
+permissions hold, the sidebar says `full permissions · allow all`; each time
+an agent session starts in them the reply begins by saying so; a session
+that starts with the saved setting says so at once; and `/status` says which
+is in force and which is saved.
+
+- **The saved setting is yours alone.** It is one word in
+  `extensions/agent-settings.json` in your own agent directory
+  (`~/.goshcoder/agent`), written only by `/permissions … always`. Nothing in
+  a project, a repository or the environment is read for it, so a checkout
+  cannot switch it on.
+- **A flag decides for its session.** `-yolo`, `-yolo=false` and
+  `-agent-permissions ask|full` override the saved setting for that run.
+- **A saved setting brings no tools.** `goshcoder run` asking a question
+  still only asks; only `-yolo` on the command line brings `-tools` with it.
 
 Each agent is put in the mode it documents for this, which is the agent's to
 enforce and to limit:
@@ -905,6 +959,8 @@ enforce and to limit:
 | Muse Code | its Unrestricted permission profile: no approvals, no sandbox | a host that will not give the profile: every approval is then given with its sandbox left on, and the reply says that this is less |
 | Codex | approval policy `never` with the `danger-full-access` sandbox policy, for each turn (what its `--dangerously-bypass-approvals-and-sandbox` sets) | nothing GoshCoder knows of |
 | Antigravity | started as `agy acp --dangerously-skip-permissions` ("Auto-approve all tool permission requests") | its deny rules, and its terminal sandbox if your Antigravity settings turn that on |
+| Copilot CLI | started as `copilot --acp --allow-all` ("Enable all permissions": tools, paths and URLs) | "Deny rules always take precedence over allow rules, even when `--allow-all` is set"; an administrator can disable the flag |
+| Kiro | its `allow-all` policy preset, asked for with the session (`_meta.kiro.policyPreset`): "Every capability except `sandbox_network`" | your deny rules, and writes to `.git`, `.vscode` and its own `.kiro` directories, which still ask. An older Kiro that knows no presets has each request it makes answered yes here instead |
 
 - **With an agent, full permissions bring tools.** `goshcoder run` leaves
   tools off unless `-tools` is given, and an agent without tools is only
@@ -914,13 +970,13 @@ enforce and to limit:
 - **Where it does not apply.** A consultation (the advisor) and a Planner
   planning phase are read-only whatever this is set to. Turning it on while
   a plan is being made changes nothing until the plan is approved.
-- **Antigravity's switch is for a whole run of the agent**, every session of
-  it. So full-permission work is served by a run of its own, started with
-  the flag, and a session that asks, plans or is consulted is always served
-  by the ordinary one. Changing the level moves the session between them
-  (closed in one, continued in the other).
+- **Antigravity's and Copilot CLI's switches are for a whole run of the
+  agent**, every session of it. So full-permission work is served by a run
+  of its own, started with the flag, and a session that asks, plans or is
+  consulted is never served by it. Changing the level moves the session
+  between them (closed in one, continued in the other).
 - **Changing it mid-conversation** keeps the agent's session where the agent
-  can carry it over (Claude Code, Codex, Antigravity). Muse Code takes a
+  can carry it over (Claude Code, Codex, Antigravity, Copilot CLI, Kiro). Muse Code takes a
   permission profile only when a session starts, so it gets a new session,
   told the conversation so far. A session left at one level is never resumed
   later at the other.
@@ -946,7 +1002,9 @@ tools, so GoshCoder does the part they do:
 1. While a plan is being made the agent's session is read-only, by the same
    means as a consultation (see the table under
    [As the advisor](#as-the-advisor-and-with-the-advisor)), and it is told to
-   answer with the plan: a title, and steps as a checklist.
+   answer with the plan: a title, and steps as a checklist. Antigravity and
+   Kiro have no means of their own to be held to that; when one of them
+   makes a plan, the reply says so once.
 2. When a planning turn ends with a plan, GoshCoder saves it as `PLAN.md` in
    the workspace (`plans/agent-plan.md` if you already have a `PLAN.md` of
    your own, which is never overwritten) and opens the same review
@@ -987,27 +1045,32 @@ from GoshCoder's. GoshCoder sends it only what is new.
   | Muse Code | `session/compact` |
   | Codex | `thread/compact/start` |
   | Antigravity | cannot be asked over ACP; it compacts itself |
+  | Copilot CLI | its own `/compact`, sent as a message once it has listed the command, with what you wrote after it as what to keep |
+  | Kiro | cannot be asked here; it compacts itself (at 80% of its context by default) |
 
   Muse Code's and Codex's take no instructions, and you are told when yours
   were not used. Before the first message there is no agent session, and so
   nothing to compact.
 - **The context gauge** shows the agent's own figures: the tokens it reports
   for its last request, against the context size it reports for the model in
-  use (Claude Code and Codex with each turn, Antigravity with its usage,
-  Muse Code when asked). Until an agent has said how large its context is,
+  use (Claude Code and Codex with each turn, Antigravity and Copilot CLI
+  with their usage, Muse Code when asked; Kiro reports a percentage only). Until an agent has said how large its context is,
   the size shown is the catalog's guess.
 
 ### Stopping, and messages while it works
 
 `Esc` stops the turn the way each agent documents: Muse Code and Codex are
-sent an interrupt, Antigravity a cancel, and Claude Code the interrupt signal
+sent an interrupt, Antigravity, Copilot CLI and Kiro a cancel, and Claude
+Code the interrupt signal
 (on Windows, where a signal cannot be sent, its run is ended and the session
 is continued in a new one). An agent that has not stopped after eight seconds
 is closed; your next message starts it again, told the conversation so far.
 
 A message you send while the agent is working joins the running turn for
-Muse Code, Codex and Antigravity. Claude Code takes one message at a time, so
-it is sent when the turn is over and answered in the same reply.
+Muse Code, Codex and Antigravity. Claude Code takes one message at a time,
+and Copilot CLI and Kiro do not document what a second prompt does to a
+running turn, so for those three it is sent when the turn is over and
+answered in the same reply.
 
 ### Sessions
 
@@ -1021,7 +1084,11 @@ it is sent when the turn is over and answered in the same reply.
   one is started and given the conversation so far as text. The same happens
   when the agent no longer has the session, and when a conversation that was
   compacted under an API model is continued with an agent.
-- Only text is sent. Images you attach are not passed to an agent.
+- Pictures you attach are sent with their message (see **Using one**).
+  Nothing else but text is.
+- If the conversation went to another model and comes back to the agent,
+  the agent is told what was said meanwhile, by you and by the other model,
+  and acts only on what is still unanswered.
 - If you switch from an agent to an API model in the middle of a
   conversation, the agent's steps are in the history as ordinary tool calls
   and results.
@@ -1043,6 +1110,14 @@ and never changes it:
 - **Codex** uses whichever sign-in it has stored. When that is an API key,
   GoshCoder says so once.
 - **Antigravity** bills an API key only when its own settings say so.
+- **Copilot CLI** uses a GitHub token in `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`
+  or `GITHUB_TOKEN` in place of the account it is signed in to ("An
+  environment variable silently overrides a stored OAuth token"), and a model
+  provider of your own when `COPILOT_PROVIDER_*`, `COPILOT_PROVIDERS_CONFIG`
+  or `COPILOT_OFFLINE` configures one. `GH_TOKEN` is often set for other
+  tools: `goshcoder providers` says when one of these is deciding.
+- **Kiro** uses its stored sign-in before `KIRO_API_KEY`, and a key spends
+  the same subscription's credits, so no variable changes who pays.
 
 When a variable sends the work to a key, the first reply says so in the
 conversation as well. When a plan's allowance runs out the turn fails with
@@ -1053,18 +1128,26 @@ Antigravity, the size of its context). No cost is shown.
 ### As the advisor, and with the advisor
 
 An agent can be the [advisor](#model-advisor). Its consultation is a session
-of its own, opened so that it cannot change anything and asks nobody:
+of its own, which is to read and answer and change nothing. How far that is
+enforced depends on the agent:
 
-| Agent | How its consultation is kept read-only |
-| --- | --- |
-| Muse Code | started with `approvalMode: denyUnmatched` and the `:read-only` permission profile |
-| Antigravity | put in its planning mode where it lists one; every request for permission is declined |
-| Codex | started with `sandbox: read-only` and `approvalPolicy: never` |
-| Claude Code | started with only `Read`, `Glob` and `Grep`, no MCP tools, and no way to ask |
+| Agent | How its consultation is kept read-only | Enforced by |
+| --- | --- | --- |
+| Muse Code | started with `approvalMode: denyUnmatched` and the `:read-only` permission profile | the agent |
+| Codex | started with `sandbox: read-only` and `approvalPolicy: never` | the agent |
+| Claude Code | started with only `Read`, `Glob` and `Grep`, no MCP tools, and no way to ask | the agent |
+| Copilot CLI | a run of its own started with `--deny-tool=shell --deny-tool=write`; its planning mode where it lists one; every request for permission declined | the agent |
+| Antigravity | its planning mode where it lists one; every request for permission declined; told to change nothing | nothing, where it lists no planning mode |
+| Kiro | its planning mode where it lists one; every request for permission declined; told to change nothing | nothing, where it lists no planning mode |
 
-Antigravity's is the weakest of the four: if its own settings let it run
-steps without asking and it lists no planning mode, nothing here stops it.
-The other three are enforced by the agent itself.
+**Antigravity and Kiro cannot be held to reading from outside them.** Both
+allow changes to files inside the workspace without asking, by default, and
+neither documents a read-only mode or a flag for one on this interface. A
+consultation or a plan with one of them relies on the instruction it is
+given and on its own planning mode if it lists one; what it asks to do is
+refused, but what it does without asking cannot be stopped here. Prefer one
+of the other four as the advisor if that matters to you. While one of these
+two makes a plan, the reply says this once.
 
 An agent that does the work can have any advisor. The advisor reviews when
 the agent's turn ends, on what the agent reported and the changes GoshCoder
@@ -1123,6 +1206,41 @@ are theirs.
   the program can do. The same page says a product may say that it "runs
   Claude Code" and may not use the name as part of its own product or feature
   name, and gives a contact for questions about a particular use.
+- **GitHub.** "ACP (the Agent Client Protocol) is an open standard for
+  interacting with AI agents. It allows you to use Copilot CLI as an agent in
+  any third-party tools, IDEs, or automation systems that support this
+  protocol."
+  ([About Copilot CLI](https://docs.github.com/en/copilot/concepts/copilot-surfaces/copilot-cli));
+  its uses include "Custom frontends: Create specialized interfaces for
+  specific developer workflows."
+  ([ACP server](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server)).
+  The [GitHub Copilot CLI License](https://github.com/github/copilot-cli/blob/main/LICENSE.md)
+  grants a licence "to install and run copies of the GitHub Copilot CLI" and
+  says "Nothing in this License restricts your choice of license for your
+  application or service, including distribution under an open source
+  license." GoshCoder does not bundle or modify the CLI. Two things to know:
+  "ACP support in GitHub Copilot CLI is in public preview and subject to
+  change", and GitHub's Acceptable Use Policies forbid reselling access to
+  the service, so this is for your own Copilot plan on your own computer.
+- **AWS (Kiro).** "Any editor supporting ACP can integrate Kiro by spawning
+  `kiro-cli acp` and communicating via JSON-RPC over stdio."
+  ([Kiro CLI: ACP](https://kiro.dev/docs/cli/acp)); "ACP (Agent Client
+  Protocol) connects an editor, application, or custom integration to the
+  Kiro agent." ([ACP](https://kiro.dev/docs/acp)). Kiro's FAQ says where a
+  subscription may be used: "Kiro subscriptions can be used with Kiro IDE,
+  Kiro CLI, Kiro Web, Kiro for iOS and Android apps, Kiro Crew, ACP
+  compatible IDEs, and automation in software development (ex: reviews
+  during CI/CD). Use through third-party automation harnesses (such as
+  OpenClaw) that route requests outside of Kiro's native interfaces is not
+  permitted." ([FAQ](https://kiro.dev/faq/)). GoshCoder goes only through
+  `kiro-cli` itself, with the sign-in `kiro-cli` holds, and never offers to
+  supply credentials in its place. That FAQ sentence names "ACP compatible
+  IDEs", which is narrower than the documentation's "editor, application, or
+  custom integration"; GoshCoder is an interactive coding interface with you
+  at the keyboard, which is how it is meant to be used with Kiro. The Kiro
+  CLI is licensed as AWS Content
+  ([Kiro licence](https://kiro.dev/license/)): GoshCoder does not bundle,
+  modify or redistribute it.
 
 ### Tested, simulated, not verified
 
@@ -1135,11 +1253,20 @@ are theirs.
 | The advisor's review of an agent's plan before the user's | unit test with scripted primary and advisor |
 | The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions as each agent's own mode (and a refused mode failing rather than falling back), a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
 | The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the same stand-ins |
-| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex or Claude Code themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
+| Pictures: what is attached and what is not, and the form each agent is sent them in | unit tests, and the end-to-end suite reading what each stand-in received |
+| The saved full-permissions setting: that it applies, gives way to a flag, brings no tools, and cannot be planted by a project | unit tests and the end-to-end suite |
+| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex, Claude Code, GitHub Copilot CLI or Kiro themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
 | Windows | compiled for, not run |
 
 Where the documentation leaves something open, the code says what it does
-about it. The two that matter most: the arguments Claude Code passes to its
+about it. For Copilot CLI and Kiro in particular, the vendors do not state
+the ids of their session modes and options, whether a prompt sent during a
+turn joins it, or what running out of allowance looks like on this
+interface; GoshCoder reads modes and options from what the agent lists, sends
+a later message when the turn is over, and recognises an allowance error by
+its words. Kiro's own example of a prompt names its content `content` where
+the protocol names it `prompt`; GoshCoder sends what the protocol says. The
+two that matter most for the other agents: the arguments Claude Code passes to its
 permission tool are not listed, so they are read by the names the Agent SDK
 uses and shown whole when they are missing; and Antigravity's answer to a
 message sent during a turn is not specified, so a turn ends when every
@@ -1698,7 +1825,18 @@ boundary matters:
   temporary directory, removed with the session), never on a command line.
   The token allows asking a question, not answering one: a process that
   learned it could put a prompt on your screen and could not approve
-  anything.
+  anything. **Full permissions** for an agent are only ever your own choice:
+  a flag, `/permissions`, or the setting you saved in
+  `extensions/agent-settings.json` in your own agent directory (mode 0600).
+  Nothing in a project, a repository or the environment can turn them on, an
+  advisor consultation and a plan never run with them, and an agent that
+  refuses the mode fails the turn rather than running in another.
+- **Pictures** go to the model or agent you are talking to and nowhere else.
+  Only `@` mentions in text you typed or pasted are read; a mention in a
+  prompt template, a project file or a model's reply attaches nothing, so a
+  repository cannot have a file of yours sent by naming it. A mention may
+  point outside the workspace, as anything you type may: it is your own
+  instruction. The bytes are stored in the session file with the message.
 - **Prompt archives** written by `prompts backup` are read back as untrusted
   input: member names are re-derived and re-validated rather than trusted, any
   member that is not a regular file is refused, and both the entry count and the
@@ -1748,14 +1886,19 @@ the reason. What remains worth knowing:
   either side. It is tested with scripted model responses and against a
   scripted local gateway through the shipped binary; see
   [Tested, simulated, not verified](#tested-simulated-not-verified).
-- The four coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
-  Claude Code) have not been run for real either: each is tested against a
-  stand-in written from its vendor's documentation. Expect the first real
-  run of each to turn something up. Known limits besides that: images are
-  not passed to an agent; the advisor's holds before a step do not apply
-  inside an agent's turn; an agent's models appear in `/model` only after
-  its first session; on Windows the code is compiled and not run, and
-  stopping a Claude Code turn there ends its run and resumes the session.
+- The six coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
+  Claude Code, GitHub Copilot CLI, Kiro) have not been run for real either:
+  each is tested against a stand-in written from its vendor's documentation.
+  Expect the first real run of each to turn something up. Known limits
+  besides that: Antigravity and Kiro cannot be held to reading from outside
+  them, so a consultation or a plan with one of them rests on what it is
+  told (see **As the advisor, and with the advisor**); the advisor's holds
+  before a step do not apply inside an agent's turn; an agent's models
+  appear in `/model` only after its first session; on Windows the code is
+  compiled and not run, and stopping a Claude Code turn there ends its run
+  and resumes the session.
+- Pictures are attached by path only: nothing is read from the clipboard,
+  nothing is resized, and a picture over 5 MB is refused.
 
 ## Deviations from pi
 
