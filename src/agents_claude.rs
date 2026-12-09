@@ -1158,7 +1158,16 @@ impl ClaudeSession {
         use crate::mcp_config::Transport;
         let mut entries = Map::new();
         let mut left_out = Vec::new();
+        // The helper the advisor is consulted through comes as a server of
+        // that name. This session has a helper under it already, for its
+        // permission questions: the one helper is told to offer both tools.
+        let advised = servers
+            .iter()
+            .find(|server| server.name == agents_relay::SERVER);
         for server in servers {
+            if server.name == agents_relay::SERVER && self.helper.is_some() {
+                continue;
+            }
             let entry = match &server.transport {
                 // Claude Code's file has a command, its arguments and its
                 // environment, and nowhere to say where it runs.
@@ -1183,7 +1192,12 @@ impl ClaudeSession {
         }
         // Last, so that nothing takes the helper's name.
         if let Some(helper) = &self.helper {
-            entries.insert(agents_relay::SERVER.to_owned(), helper.clone());
+            let mut helper = helper.clone();
+            if advised.is_some() {
+                helper["env"][agents_relay::TOOLS_ENVIRONMENT] =
+                    json!([agents_relay::TOOL, agents_relay::ADVISOR_TOOL].join(","));
+            }
+            entries.insert(agents_relay::SERVER.to_owned(), helper);
         }
         let mut asking = Vec::new();
         if !entries.is_empty() {
@@ -1198,6 +1212,18 @@ impl ClaudeSession {
             asking.extend([
                 "--permission-prompt-tool".to_owned(),
                 format!("mcp__{}__{}", agents_relay::SERVER, agents_relay::TOOL),
+            ]);
+        }
+        // Consulting the advisor changes nothing, and the user turned the
+        // advisor on: it is not a step to ask them about each time.
+        if advised.is_some() {
+            asking.extend([
+                "--allowedTools".to_owned(),
+                format!(
+                    "mcp__{}__{}",
+                    agents_relay::SERVER,
+                    agents_relay::ADVISOR_TOOL
+                ),
             ]);
         }
         self.asking = asking;

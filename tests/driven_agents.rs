@@ -1102,6 +1102,136 @@ fn an_agent_that_asks_before_every_tool_reads_and_does_nothing_else() {
     assert_eq!(answers, ["once"], "{lines:?}");
 }
 
+/// A coding agent runs its own tools and cannot call one of GoshCoder's, so
+/// with the advisor on it is given a helper with one tool, told so, and can
+/// ask the advisor in the middle of its work. Here the agent is each of the
+/// ones that speak the Agent Client Protocol, and the advisor is another
+/// agent: the question goes from the first, through the helper and
+/// GoshCoder, to the second, and the answer comes back the same way.
+#[test]
+fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const ADVISOR: &str = r#"{"enabled": true, "provider": "claude-code", "model": "default",
+        "auth": "agent-login", "nonInteractive": true}"#;
+    for (provider, variable) in LOGGED {
+        // Codex and Muse Code are given no servers, so no helper either:
+        // their work is reviewed when a turn ends, as before.
+        if ["codex-cli", "muse-code", "claude-code"].contains(&provider) {
+            continue;
+        }
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &[
+                "-m",
+                &model,
+                "-tools",
+                "consult first, then make a hello file",
+            ],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@agent:advisor.json", ADVISOR),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        // What the advisor said reached the agent, which said it on.
+        assert!(
+            run.output.contains("the advisor answered:")
+                && run.output.contains("Recommendation status"),
+            "{provider}: {}",
+            run.output
+        );
+        // The agent was given the helper, and told once what it is for.
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let opened = lines
+            .iter()
+            .find(|line| line["dir"] == "in" && line["msg"]["method"] == "session/new")
+            .map(|line| line["msg"]["params"]["mcpServers"].clone())
+            .expect("a session");
+        let helper = opened
+            .as_array()
+            .and_then(|servers| servers.iter().find(|server| server["name"] == "goshcoder"))
+            .unwrap_or_else(|| panic!("{provider}: no helper among {opened}"));
+        assert_eq!(helper["args"], serde_json::json!(["agent-relay"]));
+        let prompts = lines
+            .iter()
+            .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "session/prompt")
+            .map(|line| line["msg"]["params"]["prompt"].to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            prompts[0].contains("this session has an advisor"),
+            "{provider}: {prompts:?}"
+        );
+    }
+}
+
+/// Claude Code already has a helper of GoshCoder's, for its permission
+/// questions. With the advisor on that one helper is told to offer the
+/// advisor too, and Claude Code is told it may call it without asking.
+#[test]
+fn claude_codes_helper_offers_the_advisor_when_the_advisor_is_on() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const ADVISOR: &str = r#"{"enabled": true, "provider": "antigravity", "model": "default",
+        "auth": "agent-login", "nonInteractive": true}"#;
+    for (advisor, tools) in [(Some(ADVISOR), "approve,consult_advisor"), (None, "")] {
+        let log = log_file();
+        let mut environment = vec![("FAKE_CLAUDE_LOG", log.to_str().expect("a path"))];
+        if let Some(settings) = advisor {
+            environment.push(("@agent:advisor.json", settings));
+        }
+        let run = goshcoder(
+            &["-m", "claude-code/default", "-tools", "make a hello file"],
+            &environment,
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{}",
+            run.output
+        );
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let helper = lines
+            .iter()
+            .find(|line| line["kind"] == "mcp")
+            .map(|line| line["value"]["goshcoder"].clone())
+            .expect("the servers it was pointed at");
+        assert_eq!(
+            helper["env"]["GOSHCODER_RELAY_TOOLS"]
+                .as_str()
+                .unwrap_or_default(),
+            tools,
+            "{helper}"
+        );
+        let arguments = lines
+            .iter()
+            .find(|line| line["kind"] == "args")
+            .and_then(|line| line["value"].as_array().cloned())
+            .expect("its arguments");
+        let allowed = arguments
+            .iter()
+            .position(|argument| argument == "--allowedTools")
+            .and_then(|at| arguments.get(at + 1).cloned());
+        assert_eq!(
+            allowed,
+            advisor.map(|_| "mcp__goshcoder__consult_advisor".into()),
+            "{arguments:?}"
+        );
+    }
+}
+
 /// Pictures are read from what the user typed and from nothing else: the
 /// text a prompt template expands into names a picture too, and that one
 /// stays where it is.

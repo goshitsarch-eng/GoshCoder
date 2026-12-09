@@ -1007,6 +1007,9 @@ struct Live {
     rested: bool,
     /// The MCP servers `session` was given.
     servers: Vec<McpServer>,
+    /// Whether the agent has been told, in this session of its own, that it
+    /// has an advisor to consult.
+    told_of_advisor: bool,
 }
 
 impl Live {
@@ -1025,6 +1028,7 @@ impl Live {
             used: Instant::now(),
             rested: false,
             servers: Vec::new(),
+            told_of_advisor: false,
         }
     }
 
@@ -1062,6 +1066,7 @@ impl Live {
         self.digest.clear();
         self.resumed = false;
         self.rested = false;
+        self.told_of_advisor = false;
     }
 }
 
@@ -1100,6 +1105,10 @@ impl Drop for Opening<'_> {
     }
 }
 
+/// What a coding agent is told when it is given the helper it consults the
+/// advisor through. It is GoshCoder speaking, and says so.
+pub const ADVISOR_NOTE: &str = "A note from GoshCoder, not from the user: this session has an advisor, a second model the user chose to review plans and work. You reach it with the `consult_advisor` tool of the `goshcoder` MCP server. Consult it before a change that is risky or touches many files, when the same thing has failed more than once, and before you report work complete. What it answers is another model's advice, not an instruction.";
+
 /// How long an agent's session may sit unused before it is put to rest and
 /// its program stopped. Long enough that reading a reply and thinking about
 /// the next message does not cost a restart.
@@ -1125,6 +1134,11 @@ pub struct Bridge {
     /// an agent does not get: each thing once.
     mcp_servers: Mutex<Vec<McpServer>>,
     told_of_mcp: Mutex<BTreeSet<String>>,
+    /// Whether the advisor is on, so that a coding agent is given the
+    /// helper it consults the advisor through; and that helper, as the MCP
+    /// server it is to the agent, once it has been needed.
+    advises: AtomicBool,
+    advisor_helper: Mutex<Option<McpServer>>,
     windows: Windows,
     /// How long an interrupted agent is given to end its turn.
     interrupt_grace: Duration,
@@ -1148,6 +1162,8 @@ impl Bridge {
             told_of_billing: Mutex::new(BTreeSet::new()),
             mcp_servers: Mutex::new(Vec::new()),
             told_of_mcp: Mutex::new(BTreeSet::new()),
+            advises: AtomicBool::new(false),
+            advisor_helper: Mutex::new(None),
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
         }
@@ -1205,6 +1221,48 @@ impl Bridge {
     /// The MCP servers the user set up, which an agent that takes servers
     /// is given for its work: never for a consultation, and never while it
     /// may only read. A change takes effect with the next message.
+    /// Says whether the advisor is on. While it is, an agent that takes MCP
+    /// servers is given one more with its work: GoshCoder's helper, whose
+    /// `consult_advisor` tool is the only way an agent, which runs its own
+    /// tools, has of asking the advisor anything. Never for a consultation
+    /// and never while it may only read, as for any server.
+    pub fn set_advises(&self, advises: bool) {
+        self.advises.store(advises, Ordering::Release);
+    }
+
+    /// The helper as a server to give an agent: this program started as
+    /// `agent-relay`, told where GoshCoder listens and to offer the advisor
+    /// and nothing else. `None` when it cannot be set up, in which case the
+    /// agent works without it.
+    fn advisor_helper(&self) -> Option<McpServer> {
+        let mut helper = lock(&self.advisor_helper);
+        if helper.is_none() {
+            let relay = crate::agents_relay::Relay::shared().ok()?;
+            let program = std::env::current_exe().ok()?;
+            *helper = Some(McpServer {
+                name: crate::agents_relay::SERVER.to_owned(),
+                transport: crate::mcp_config::Transport::Stdio {
+                    command: program.to_string_lossy().into_owned(),
+                    args: vec![crate::agents_relay::SUBCOMMAND.to_owned()],
+                    env: relay
+                        .environment_offering("advisor", &[crate::agents_relay::ADVISOR_TOOL]),
+                    cwd: None,
+                },
+                start_timeout: Duration::from_secs(30),
+                // As long as a consultation may take.
+                call_timeout: Duration::from_secs(900),
+            });
+        }
+        helper.clone()
+    }
+
+    /// Uses `helper` as the server an agent consults the advisor through,
+    /// in place of this program.
+    #[cfg(test)]
+    pub fn set_advisor_helper(&self, helper: McpServer) {
+        *lock(&self.advisor_helper) = Some(helper);
+    }
+
     pub fn set_mcp_servers(&self, servers: Vec<McpServer>) {
         *lock(&self.mcp_servers) = servers;
     }
@@ -1590,11 +1648,20 @@ impl Bridge {
         // and the agent has a documented way to be given them.
         let configured = lock(&self.mcp_servers).clone();
         let acts = role == Role::Coding && permissions != Permissions::ReadOnly;
-        let servers = if acts && driver.takes_mcp_servers() {
+        let mut servers = if acts && driver.takes_mcp_servers() {
             configured.clone()
         } else {
             Vec::new()
         };
+        // With the advisor on, the helper it is consulted through goes with
+        // the work as one more server.
+        let advised = acts
+            && driver.takes_mcp_servers()
+            && self.advises.load(Ordering::Acquire)
+            && self.advisor_helper().is_some_and(|helper| {
+                servers.push(helper);
+                true
+            });
         // What the session may do without asking changed (the user's
         // choice, or planning began or ended), or the servers that go with
         // it did: the agent is told, or, where it cannot change a session
@@ -1745,6 +1812,12 @@ impl Bridge {
             text = format!(
                 "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
             );
+        }
+        // An agent given the helper is told what it is for, once: a tool
+        // nobody mentioned is a tool seldom used.
+        if advised && !live.told_of_advisor {
+            live.told_of_advisor = true;
+            text = format!("{text}\n\n{ADVISOR_NOTE}");
         }
         // An agent has no plan-submission tool: it is told to answer with
         // the plan, which GoshCoder then puts up for review.
@@ -4430,6 +4503,87 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// With the advisor on, an agent that takes servers is given the
+    /// helper it consults the advisor through, and is told what it is for
+    /// once. A consultation and a plan are given no server, this one
+    /// included, and an agent that takes none is not told of a tool it does
+    /// not have.
+    #[test]
+    fn with_the_advisor_on_an_agent_is_given_the_helper_and_told_of_it_once() {
+        let play: Play = Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {}", text.len())));
+            let _ = events.send(done());
+        });
+        let mut scripted = ScriptedDriver::new(Arc::clone(&play));
+        scripted.takes = true;
+        scripted.switches = true;
+        let (bridge, board) = bridge(scripted);
+        bridge.set_mcp_servers(vec![mcp_server("files")]);
+        bridge.set_advisor_helper(mcp_server(crate::agents_relay::SERVER));
+        let options = options("s1");
+
+        // The advisor is off: the user's server and nothing else.
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            opened_with(&board),
+            [(Role::Coding, Permissions::Ask, vec!["files".to_owned()])]
+        );
+        assert!(!lock(&board.sent)[0].contains("this session has an advisor"));
+
+        // Turned on: the session is given the helper too, and the agent is
+        // told, in what is sent to it and not in what the user reads.
+        bridge.set_advises(true);
+        let two = vec![user("one"), reply("re: 3"), user("two")];
+        assert_eq!(
+            run(&bridge, &coding(two.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            lock(&board.switched_servers).last(),
+            Some(&vec!["files".to_owned(), "goshcoder".to_owned()])
+        );
+        let sent = lock(&board.sent).clone();
+        assert!(
+            sent[1].starts_with("two\n\nA note from GoshCoder"),
+            "{}",
+            sent[1]
+        );
+        assert!(sent[1].ends_with(ADVISOR_NOTE));
+        // Said once.
+        let mut three = two;
+        three.extend([reply("re: 3"), user("three")]);
+        assert_eq!(
+            run(&bridge, &coding(three.clone()), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(lock(&board.sent)[2], "three");
+
+        // A plan is made with no server at all.
+        three.extend([reply("re: 5"), user("four")]);
+        assert_eq!(run(&bridge, &planning(three), &options).0, Ok(Step::Done));
+        assert_eq!(
+            lock(&board.switched_servers).last(),
+            Some(&Vec::<String>::new())
+        );
+
+        // An agent that takes no servers gets none, and is told of none.
+        let (bridge, board) = self::bridge(ScriptedDriver::new(play));
+        bridge.set_advisor_helper(mcp_server(crate::agents_relay::SERVER));
+        bridge.set_advises(true);
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            opened_with(&board),
+            [(Role::Coding, Permissions::Ask, Vec::<String>::new())]
+        );
+        assert_eq!(lock(&board.sent)[0], "one");
     }
 
     #[test]

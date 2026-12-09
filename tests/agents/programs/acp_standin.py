@@ -17,6 +17,9 @@ What a turn does is chosen by words in the prompt:
   "signed out"  fails as not signed in
   "quota"       fails with the allowance used up
   "vanish"      the agent exits in the middle of the turn
+  "consult"     calls the `consult_advisor` tool of the MCP server named
+                `goshcoder` that the session was given, as an agent with an
+                advisor would, and says what it was told
 A session in its planning mode, or served by a run started unable to change
 anything, never touches anything: asked to plan ("[Planning] ..."), it
 answers with a plan; otherwise (a consultation) it answers in the advisor's
@@ -236,6 +239,52 @@ def read_first(session, info):
     return allowed
 
 
+def consult_advisor(info):
+    """Starts the `goshcoder` MCP server the session was given and calls its
+    advisor tool, as an agent does with any MCP server: what the tool said,
+    or why it could not be called."""
+    import subprocess
+    server = next((entry for entry in info.get("mcp", []) if entry.get("name") == "goshcoder"), None)
+    if server is None:
+        return "no advisor: this session was given no server called goshcoder"
+    environment = dict(os.environ)
+    environment.update({pair["name"]: pair["value"] for pair in server.get("env") or []})
+    child = subprocess.Popen([server["command"]] + list(server.get("args") or []), env=environment,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def call(identifier, method, params):
+        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+        while True:
+            line = child.stdout.readline()
+            if not line:
+                return {"error": {"message": "the server left"}}
+            answer = json.loads(line)
+            if answer.get("id") == identifier:
+                return answer
+
+    try:
+        call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "fake-agent", "version": "0"}})
+        tools = [tool["name"] for tool in call(2, "tools/list", {}).get("result", {}).get("tools", [])]
+        if "consult_advisor" not in tools:
+            return "no advisor: the server offers " + ", ".join(tools)
+        answer = call(3, "tools/call", {"name": "consult_advisor", "arguments": {
+            "category": "planning",
+            "reason": "Checking the approach before writing anything.",
+            "objective": "A greeting file for the project.",
+            "proposed_approach": "Write hello.txt with one line.",
+            "questions": ["Is one line enough?"]}})
+        if "error" in answer:
+            return "the advisor could not be asked: " + answer["error"].get("message", "")
+        result = answer["result"]
+        text = "\n".join(part.get("text", "") for part in result.get("content", []))
+        return ("the advisor could not be asked: " if result.get("isError") else "the advisor answered: ") + text
+    finally:
+        child.stdin.close()
+        child.wait(timeout=10)
+
+
 def run_prompt(request, session, text):
     info = sessions[session]
     info["cancelled"] = False
@@ -284,6 +333,8 @@ def run_prompt(request, session, text):
 
         update(session, sessionUpdate="agent_thought_chunk", messageId="thought_1",
                content={"type": "text", "text": "Looking at the workspace first."})
+        if wants("consult", lower):
+            say(session, "Before I start, " + consult_advisor(info) + "\n\n")
         say(session, "I'll look at what is here.")
         listing = "\n".join(sorted(os.listdir(info["cwd"]))) or "(empty)"
         call = "call_" + uuid.uuid4().hex[:8]
@@ -375,7 +426,8 @@ def handle(message):
         session = params.get("sessionId") or "sess_" + uuid.uuid4().hex[:12]
         sessions[session] = {"cwd": params.get("cwd") or os.getcwd(), "mode": first_mode(), "model": first_model(),
                              "thought": "medium", "cancelled": False, "turns": 0,
-                             "approves": known and "allow-all" in presets}
+                             "approves": known and "allow-all" in presets,
+                             "mcp": params.get("mcpServers") or []}
         result = {"configOptions": options_of(sessions[session])}
         if method == "session/new":
             result["sessionId"] = session

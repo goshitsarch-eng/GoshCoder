@@ -232,6 +232,9 @@ impl PreparedSession {
         // A coding agent cannot be given the tool below: it is answered
         // through the helper GoshCoder gives it, while the tool is wanted.
         crate::agents_relay::set_advisor(wanted.then(|| self.advisor.agent_advisor()));
+        if let Some(bridge) = crate::agents::bridge() {
+            bridge.set_advises(wanted);
+        }
         let offered = match self.planner.as_ref() {
             Some(planner) => planner.has_normal_tool(advisor::TOOL_NAME),
             None => self
