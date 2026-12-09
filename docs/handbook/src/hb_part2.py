@@ -101,6 +101,7 @@ def manual():
         ("/btw …", "Side questions that do not enter the transcript", "#btw"),
         ("/ralph …", "Long-running loops", "#ralph"),
         ("/planner, /planner-review, /planner-annotate, /planner-last", "Planning mode and browser review", "#planner"),
+        ("/advisor [on|off|model|policy|consult|status|history|test|retry|override|cancel|reset|set …]", "A second model that reviews the work", "#advisor"),
         ("/omni …", "OmniRoute gateway", "#omniroute"),
         ("/aperture …, /aperture:onboarding, /aperture:settings", "Tailscale Aperture gateway", "#aperture"),
         ("/grok-cli-usage, -accounts, -conv, -imagine, -imagine:tool", "Grok CLI subscription tools", "#grok-cli"),
@@ -202,6 +203,8 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
         ("ralph_start, ralph_done", "loop fields", "Ralph loops (chat only, on by default)"),
         ("planner_submit_plan", "filePath", "Only while planning"),
         ("planner_mark_done", "step", "Only while executing an approved plan"),
+        ("consult_advisor", "category, reason, objective, proposed_approach, context, constraints, files, errors, attempts, questions", "Only with the advisor on and a policy other than disabled; see <a href=\"#advisor\">Advisor</a>"),
+        ("respond_to_advisor", "decision, explanation", "Records what the primary model does with a <code>revise</code>: adopt, adopt_partly or reject, with its reasons"),
         ("aperture_connector_*", "varies", "Only with Aperture connectors enabled; <code>aperture_connector_output</code> pages a large result"),
     ]
     u.append(unit("tools", "Tools the model can use", f"""
@@ -374,6 +377,95 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 <p>The phase and checklist are stored per repository in <code>~/.goshcoder/agent/planner/</code> and shared by every window on that repository. The page accepts requests only from this machine with a matching Host header. While planning only an allow-list of tools is offered (read, ls, grep, find, Markdown-only write and edit, web search, Aperture's list/search/describe, and <code>planner_submit_plan</code>); executing restores the session's own tools plus <code>planner_mark_done</code>, and never adds tools a <code>-tools=false</code> session lacks.</p>
 """, topic="extensions", status="runtime"))
 
+    policies = [
+        ("disabled", "Never. <code>/advisor consult</code> still works.", "Nothing"),
+        ("on-demand", "When it judges it useful.", "Nothing"),
+        ("balanced", "On its plan, on significant architecture, when work spreads across subsystems, when a check keeps failing or regresses, before high-risk operations, and before reporting substantial work complete.", "All of those except architecture, which no program can detect"),
+        ("strict", "As balanced, sooner, and at each implementation stage.", "The same with lower thresholds, plus stage checkpoints"),
+        ("custom", "Whatever you switch on.", "Whatever you switch on"),
+    ]
+    u.append(unit("advisor", "Advisor: a second model that reviews the work", f"""
+<p>One model does the work; a second one reviews it where a second opinion is worth a request. The <strong>primary model</strong> keeps the tools, the edits and the responsibility. The <strong>advisor</strong> has no tools and changes nothing: it is sent a question with evidence and answers with an assessment, risks, a recommended approach, the verification it wants, open questions, and one of <code>proceed</code>, <code>revise</code> or <code>escalate</code>. It is off until you set it up, and while it is off a session is exactly as it was without it.</p>
+<p>Any model in <code>/model</code> can advise any other: same provider or another, subscription login, API key or gateway. A Claude, ChatGPT, Copilot, Grok or Kimi subscription advises through the login you already have; no API key is needed because a model is advising.</p>
+<ol class="steps">
+<li><strong>Open the settings:</strong> <code>/advisor</code>. Choose a provider and a model, check <em>Sign-in and billing</em>, and turn it on. <code>t</code> sends one tiny request and reports how it was answered: subscription, API key, gateway or cloud account.</li>
+<li><strong>Work as usual.</strong> The primary model consults the advisor when the policy calls for it, and GoshCoder holds file changes at the enforced points until it has.</li>
+<li><strong>Read the advice</strong> in the transcript (<code>Ctrl+O</code> expands it), in <code>/advisor status</code> and <code>/advisor history</code>, and in the sidebar's Advisor block.</li>
+</ol>
+{fig("advisor-settings", "<code>/advisor</code>: the advisor, its sign-in and the connection test, then the consultation policy with the triggers it stands for.", "Advisor settings panel: Primary and Advisor lines naming gateway billing, the Advisor section with provider, model, sign-in and a passed connection test, and the Consultation section with policy Balanced and its triggers.")}
+{fig("advisor-settings-limits", "Further down: limits, what happens when the advisor cannot be reached, how advice is shown, and where the settings are saved.", "Advisor settings panel scrolled to Limits (8 consultations per task, 40 per session, 3 revision rounds, context and response budgets, timeout, retries), When the advisor is unavailable, Display and Saved in.")}
+<h4>Who is billed</h4>
+<p>The credential is <strong>pinned</strong>. Where a provider can be reached more than one way, you choose which, and every consultation checks that the provider still resolves to that source. If it does not (a subscription lapsed and an API key is in the environment, say) the consultation is refused with <code>auth-mismatch</code> and nothing is sent. Every advice card, the status report and the connection test name the source.</p>
+<div class="callout warn"><p>An advisor on a <strong>different provider</strong> is sent excerpts of your session: your requests, project instructions, recent command output, the working-tree diff and the files under discussion. GoshCoder says so when you choose one and keeps a <em>Different providers</em> line in the panel. Credentials it knows are removed from what is sent, key-shaped text after that, and files that usually hold secrets are not attached.</p></div>
+<h4>Policies</h4>
+{table(["Policy", "The primary model consults", "Enforced by GoshCoder"], [[f"<code>{a}</code>", b, c] for a, b, c in policies])}
+<p><em>Enforced</em> means at the tool, not in the prompt: a <code>write</code>, <code>edit</code>, file-changing or high-risk shell command, <code>planner_submit_plan</code> or <code>ralph_done</code> that is due a consultation is not run, and its result is a message beginning <code>Advisor gate:</code>. Under Balanced that happens before a task's fourth file change if nothing was consulted, when changes reach three areas of the project, when the same check has failed three times running or a passing one starts failing, before a high-risk command or protected path, and at the end of a turn when four or more file changes have had no final review. High-risk commands are recognised by pattern (<code>sudo</code>, recursive deletes, force-pushes and history rewrites, <code>git reset --hard</code>, destructive SQL, dependency changes, deploys, a downloaded script piped to a shell); add your own paths with <em>Protected paths</em>.</p>
+<p>The advisor's approval never loosens anything: workspace confinement, Planner restrictions, project trust and <code>-tools=false</code> hold whatever it says.</p>
+{fig("advisor-consulting", "The primary model is waiting on the advisor. The sidebar and the status line say so; Esc stops it.", "Transcript with a running advisor card for a planning consultation, the sidebar showing consulting, planning, 0.7s, and the status line Waiting on the advisor.")}
+{fig("advisor-revise", "The advisor answered <code>revise</code>. File changes are held until the primary model sends a corrected plan or records why not.", "Advisor card: planning, revise, 3 risks raised, assessed independently before seeing the proposal; the sidebar shows number 1 revise, unanswered.")}
+{fig("advisor-advice-expanded", "<code>Ctrl+O</code>: the advisor's independent assessment, written before it saw the proposal, then its evaluation of the proposal.", "Expanded advisor card with an Independent assessment section followed by Evaluation of the proposal: assessment, three identified risks, recommended approach, required verification.")}
+<h4>Independent review</h4>
+<p>For planning, architecture, risk and final-verification consultations, and any the policy required, the advisor is asked in two steps. First it is sent the problem and the evidence only (your requests, the reason for the consultation, the checks and tool activity GoshCoder recorded, the diff, the files) and writes its own assessment. That assessment is saved. Only then is it shown what the primary model proposes. This keeps it from simply agreeing with a confident summary. It costs a second request; <em>Independent review</em> can be set to always or off.</p>
+<h4>A <code>revise</code> has to be answered</h4>
+<p>After <code>revise</code> or <code>escalate</code>, gated work waits for one of: a new consultation that ends in <code>proceed</code>; <code>respond_to_advisor</code> with <code>adopt</code> (at the planning checkpoint the corrected plan still has to go back); <code>respond_to_advisor</code> with <code>reject</code> or <code>adopt_partly</code> and a real justification, which you are shown and the advisor sees next time; or you. An <code>escalate</code> is yours to settle: the advisor cannot withdraw it by answering a later question.</p>
+{fig("advisor-workflow", "A whole task under the Strict policy: plan revised, corrected plan approved, files written, tests run, final review requested by GoshCoder and passed.", "Transcript with advisor cards planning revise and planning proceed, two write cards, a bash card running unit tests, an advisor gate line requesting a final review, and an advisor card final verification proceed; the sidebar shows 3 consults, 3 of 8 this task.")}
+<h4>When the two models disagree</h4>
+<p>After three <code>revise</code> verdicts in a row (<em>Revision rounds before you decide</em>) the exchange stops. Nothing more is sent, the work is held, and you are shown each model's position, the risks the advisor still sees, the evidence GoshCoder recorded, and your choices. Nothing is decided for you.</p>
+{fig("advisor-disagreement", "The revision limit was reached: both positions, the unresolved risks, the recorded evidence, and four choices.", "Notice listing Where each stands for the primary model and the advisor, Risks the advisor considers unresolved, Verification the advisor asks for, Evidence GoshCoder recorded and Your options, above a picker titled The models disagree with Keep the primary model's approach, Allow more rounds, Turn the advisor off and Decide myself.")}
+<h4>Stale evidence</h4>
+<p>GoshCoder keeps its own record of file changes and of test, build and lint runs. A check that ran before the latest change is stale and is shown as such. A final review is refused, before any request is made, when the newest check is older than the latest change; and a review that passed stops counting as soon as a file changes. Changes GoshCoder did not make itself are noticed through git.</p>
+{fig("advisor-status", "<code>/advisor status</code>: models, the pinned sign-in, the task's counts, whether the last review still covers the files, and usage as the provider reported it.", "Notice: Advisor on, policy Strict, primary and advisor models, sign-in gateway pinned, this task 2 file changes and 3 of 8 consultations used, Review number 3 passed and the files are as it reviewed them, this session 3 consultations with token counts, last advice.")}
+<h4>Commands</h4>
+{code("""/advisor                      settings panel (a summary in line mode)
+/advisor on | off
+/advisor model [provider/model]
+/advisor policy [disabled|on-demand|balanced|strict|custom]
+/advisor consult [question]   ask the advisor yourself
+/advisor status
+/advisor history [n]          list, or show consultation n in full
+/advisor test                 check the connection and how it is billed
+/advisor retry                try a paused consultation again; allow more rounds
+/advisor override             let the waiting step through once; keep the primary's approach
+/advisor cancel               stop a consultation in progress
+/advisor reset [settings]     forget this session's advisory history, or the saved settings
+/advisor settings             every setting, its key and where the value comes from
+/advisor set [--project] <key> <value>    /advisor unset [--project] <key>""")}
+<p>Asking in words works too: "get a second opinion on the locking" or "ask the advisor whether this schema is sane" makes a consultation required for that task.</p>
+<h4>Limits, failures, and the rest of GoshCoder</h4>
+<ul>
+<li><strong>Limits:</strong> 8 consultations per task, 40 per session, 3 revision rounds, 24,000 tokens of context, a 2,000-token reply, 180 s, 2 retries, all adjustable. Identical questions on unchanged evidence are answered from the record without a request.</li>
+<li><strong>When the advisor cannot be reached</strong> the failure is named (<code>auth-expired</code>, <code>rate-limited</code>, <code>network</code>, <code>timeout</code>, <code>context-too-large</code>, <code>invalid-response</code>, <code>unsupported</code> and others). An optional consultation then continues with a warning, pauses, or tries the fallback advisor you named, as you chose. A <em>required</em> one pauses the task until you retry, override once, or turn the advisor off. GoshCoder never picks another model, provider or credential by itself.</li>
+<li><strong>Planner:</strong> a plan is reviewed by the advisor before it is shown to you. <strong>Ralph:</strong> a loop is consulted when it stalls, not every iteration.</li>
+<li><strong>Sessions:</strong> consultations, answers, overrides and disagreements are saved with the session and come back on <code>-continue</code> and <code>/resume</code>; after a compaction the decisions are restated to the primary model from that record.</li>
+<li><strong>Settings</strong> are global (<code>advisor.json</code> in the agent directory) with per-project overrides in <code>.goshcoder/advisor.json</code>, which are ignored until you <code>/trust</code> the project. <code>s</code> in the panel switches which one you are editing.</li>
+<li><strong><code>goshcoder run</code></strong> uses the advisor only with <code>-advisor</code> or the <code>nonInteractive</code> setting, and stops with a non-zero status where an interactive session would ask you.</li>
+<li><strong>Tokens</strong> are shown as the provider reports them. No cost is shown for the advisor.</li>
+</ul>
+<p>The complete description, with every setting key, is in the <a href="{REPO_ROOT}docs/reference.md#model-advisor">reference</a>.</p>
+""", topic="extensions security", status="runtime"))
+
+    u.append(unit("advisor-verification", "Advisor: what was verified, and what was not", f"""
+<p>The screenshots above are of the shipped binary talking to a <strong>scripted gateway on localhost</strong>: an OpenAI-compatible server that plays both models from a script ({src('scripts/advisor-eval.py')}). Everything between the two ends is real: the interface, the agent loop, the tools, the HTTP transport, the session file.</p>
+{table(["What", "How it was checked"], [
+    ["Settings, layering, project trust, pinned credentials, refusal when a credential changes", "Unit tests against the real catalog and credential code"],
+    ["Gates at the tool boundary, thresholds, high-risk patterns, limits, duplicate detection, stale evidence, the revision bound", "Deterministic unit tests"],
+    ["A whole task in a session, compaction, reopening, Planner, Ralph", "Tests with scripted model replies through the real agent loop and session log"],
+    ["The same through the binary, fullscreen and line mode; nothing of the proposal in the first step of a two-step review", "By hand and by <code>advisor-eval.py --mock</code>, checked on the wire"],
+    ["Expired logins, rate limits, outages, timeouts, malformed replies", "Simulated provider responses"],
+    ["<strong>Real providers and real subscriptions</strong>", "<strong>Not verified.</strong> No consultation has been made with a real account on either side. The advisor uses the same request path as the primary model, so a working provider is expected to work as an advisor; that is an expectation, not a result"],
+])}
+<h4>What it costs</h4>
+<p>{src('scripts/advisor-eval.py')} runs one task three ways and records requests, time, tokens where reported, the task's own tests and acceptance checks the model never saw. Against the scripted gateway: 3 primary requests with the advisor off; 6 primary and 2 advisor requests with Balanced; 6 primary and 4 advisor requests with independent review. The request counts are real. The script's advisor knows the answer, so its better acceptance score (6 of 6 against 1 of 6) shows the workflow working, not that advice helps. Run it with <code>--primary</code> and <code>--advisor</code> on your own accounts to measure that.</p>
+<h4>Limits</h4>
+<ul>
+<li>Shell commands are classified by pattern; a script that deletes or publishes in a way the patterns do not know is not caught. The gate is a tripwire, not a sandbox.</li>
+<li>The primary model can still write its solution into a field meant for evidence, and the first step would then see it.</li>
+<li>A justification for setting advice aside is checked for existence, not for merit.</li>
+<li>Any file change makes every earlier check stale; GoshCoder does not know which test covers which file. Outside a git repository, changes made by other programs are not noticed.</li>
+<li>Revision rounds and a disagreement in progress are not carried across closing and reopening a session; your next message decides.</li>
+</ul>
+""", audience="user developer", topic="extensions coverage", status="blocked"))
+
     u.append(unit("omniroute", "OmniRoute gateway", f"""
 <p><a href="https://github.com/md-riaz/omniroute-agent-extension">OmniRoute</a> is a self-hosted OpenAI-compatible router. Point GoshCoder at it once and its models appear as <code>omni/…</code>.</p>
 {code('''goshcoder omni setup      # prompts for the URL (default http://127.0.0.1:20128) and an optional key
@@ -458,6 +550,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
         ("-tools[=false]", "File, shell and web tools (on in chat, off in run)"),
         ("-ralph[=false]", "Ralph loops (on in chat)"),
         ("-planner, -plan", "Start in planning mode (only if the stored phase is idle)"),
+        ("-advisor[=false]", "Use the model advisor for this session, or not (default: as saved; <code>run</code> uses it only with this flag or the <code>nonInteractive</code> setting)"),
         ("-C &lt;dir&gt;", "Workspace directory"),
         ("-continue", "Reopen the latest session with content"),
         ("-resume", "Pick a session at startup (chat only)"),
@@ -489,10 +582,11 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 ├── web-search.json           web search settings (hand-written)
 ├── omniroute.json            OmniRoute gateway and synced models
 ├── pi-btw.json               BTW settings
+├── advisor.json              model advisor settings (no credentials)
 ├── planner/&lt;hash&gt;-&lt;repo&gt;.json      Planner phase per repository
 ├── extensions/aperture.json, aperture-cache.json, meta-muse-models.json
 └── grok-cli/accounts.json, quota-cache.json, config.json</pre>
-<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>. Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
+<p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>, and <code>.goshcoder/advisor.json</code> for a project's own advisor settings (read only in a trusted project). Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
 """, topic="config reference", status="runtime"))
 
     envs = [

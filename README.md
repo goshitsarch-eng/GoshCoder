@@ -28,6 +28,10 @@ Windows.
   off with `goshcoder -continue`, or browse with `-resume`.
 - **Plan first, if you like.** `/planner` has the agent write a plan you review
   and approve in your browser before it touches any code.
+- **A second opinion from any model.** `/advisor` has a second model, on any
+  provider and through the login you already have, review the plan before
+  work starts, weigh in on risky steps and stuck debugging, and check the
+  result before the agent calls it done.
 - **Long jobs and side questions.** Ralph loops (`/ralph`) work through a task
   over many iterations; `/btw` asks a quick side question without cluttering
   the conversation.
@@ -78,12 +82,52 @@ A few things worth knowing:
 | `Ctrl+L` or `/model` | switch model |
 | `/login` | add another provider |
 | `/resume` | go back to an earlier conversation |
+| `/advisor` | have a second model review plans and finished work |
 | `/compact` | summarise a long conversation to free up room |
 | `Esc` | stop the current reply |
 | `/help`, `/hotkeys` | list commands and shortcuts |
 
 For one-off questions in scripts, use `goshcoder run "your question"` (add
 `-tools` to let it use tools).
+
+## A second model as advisor
+
+One model does the work; another reviews it at the moments that matter. The
+advisor can be any model GoshCoder can reach, on the same provider or a
+different one, paid for however you already pay for it: a Claude, ChatGPT,
+Copilot, Grok or Kimi subscription works without an API key.
+
+```text
+/advisor                  choose a model, a policy, limits; test the connection
+/advisor on
+```
+
+![A task where the advisor asked for the plan to be revised, approved the corrected plan, and reviewed the finished work](docs/screenshots/advisor.png)
+
+With the default **Balanced** policy the primary model consults the advisor
+on its plan, before high-risk operations, when the same check keeps failing,
+and before it reports substantial work complete, and GoshCoder holds file
+changes at those points until it has. For the decisions that matter the
+advisor first assesses the problem from the evidence alone, and only then is
+shown what the primary model proposes. A `revise` has to be answered. If the
+two models still disagree after three rounds, the exchange stops and both
+positions are put to you.
+
+Worth knowing before you turn it on:
+
+- An advisor on another provider is sent excerpts of your session: requests,
+  project instructions, diffs and the files under discussion. GoshCoder says
+  so when you choose one, and leaves credentials out.
+- The sign-in you pick is pinned. If a subscription stops working, the
+  consultation fails and says so; it is never quietly sent through an API key
+  instead.
+- It costs requests and time on both accounts. `scripts/advisor-eval.py`
+  measures how much on your own tasks, with the advisor off, on, and with
+  independent review.
+- The screenshot and the tests use scripted models on a local gateway. The
+  feature has not yet been run against real provider accounts; the
+  [reference](docs/reference.md#model-advisor) says exactly what was tested
+  and how.
 
 ## Good to know
 

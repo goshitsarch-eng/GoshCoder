@@ -1707,7 +1707,12 @@ impl Tracker {
 
     /// The workspace roots, so absolute paths are read as project paths.
     pub fn set_roots(&mut self, roots: Vec<String>) {
-        self.roots = roots;
+        // Compared against paths whose separators are already `/`, so a
+        // Windows workspace (`C:\work\repo`) has to be written the same way.
+        self.roots = roots
+            .into_iter()
+            .map(|root| root.replace('\\', "/"))
+            .collect();
     }
 
     /// Applies changed settings. Gates whose trigger was switched off stop
@@ -3131,6 +3136,17 @@ mod tests {
     fn paths_resolve_to_project_areas() {
         let roots = vec!["/work/repo".to_owned()];
         assert_eq!(normalize_path("/work/repo/src/a.rs", &roots), "src/a.rs");
+        // A Windows workspace and a path under it, in either spelling.
+        let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+        tracker.set_roots(vec![r"C:\work\repo".to_owned()]);
+        assert_eq!(
+            normalize_path(r"C:\work\repo\src\a.rs", &tracker.roots),
+            "src/a.rs"
+        );
+        assert_eq!(
+            normalize_path("C:/work/repo/src/a.rs", &tracker.roots),
+            "src/a.rs"
+        );
         assert_eq!(normalize_path("./src/../Cargo.toml", &roots), "Cargo.toml");
         assert_eq!(
             normalize_path("/work/repository/x", &roots),

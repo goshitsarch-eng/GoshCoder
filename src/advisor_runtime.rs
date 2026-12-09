@@ -4374,6 +4374,8 @@ mod tests {
         assert_eq!(harness.prepared.advisor.overview().snapshot.overrides, 1);
     }
 
+    // Runs a real `sh`, like the shell tests in `tools.rs`.
+    #[cfg(unix)]
     #[test]
     fn a_final_review_is_refused_on_results_from_before_the_last_change() {
         let harness = harness(

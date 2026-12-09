@@ -209,6 +209,7 @@ dashes both work, and values can be given as `-flag=value`:
 | `-thinking` | `off`, `minimal`, `low`, `medium` (default, as in pi), `high`, `xhigh`, `max`; clamped to what the model supports |
 | `-tools` | Enable built-in file, shell and web tools (default true in chat, false in `run`). `-tools=false` removes them, and Planner phases never add them back: planning only narrows the session's tools, and executing adds only `planner_mark_done` |
 | `-ralph` | Enable long-running Ralph loops (default in chat; use `-ralph=false` to disable) |
+| `-advisor` | Use the [model advisor](#model-advisor) for this session, or not with `-advisor=false`. Without the flag chat follows the saved settings, and `run` uses the advisor only when `nonInteractive` is set |
 | `-planner` | Start in Planner planning mode, unless the repository's stored phase is already planning or executing (`-plan` remains an alias) |
 | `-fullscreen` | Use the full-screen alternate-screen TUI (default true on an interactive terminal) |
 | `-C` | Workspace directory for tools |
@@ -258,6 +259,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{plannotator,planner_runtime}.rs` | Planner mode, browser review, tool gating, and checklist progress |
 | `src/{ralph,ralph_runtime,ralph_cli}.rs` | Durable iterative development loops |
 | `src/{btw,btw_runtime}.rs` | Ephemeral context-aware side threads and settings |
+| `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{grok_cli,grok_accounts,grok_imagine}.rs` | Grok CLI provider, several accounts and rotation, Grok Imagine |
@@ -784,6 +786,417 @@ exit status is 128 plus the signal number. On Windows, Ctrl-C during a
 line-mode reply aborts the reply instead of ending chat, and AltGr characters
 (`@ { } [ ] \ | ~` on many European layouts) are typed in both editors.
 
+## Model advisor
+
+A second model that reviews the primary model's work at the points where a
+second opinion is worth a request: before it commits to a plan, before a risky
+operation, when debugging stalls, and before it says it is finished. The
+primary model stays responsible for the work, the tools and the result; the
+advisor has no tools and edits nothing. The idea is Claude Code's advisor
+without its limits: any model GoshCoder can reach may advise any other, across
+providers and across kinds of account.
+
+It is off until you set it up, and with it off a session's tools and system
+prompt are exactly what they were before the feature existed.
+
+```text
+/advisor                         # the settings panel (fullscreen)
+/advisor model anthropic/<model> # or pick one in the panel
+/advisor on
+/advisor test                    # one tiny request; says how it is billed
+```
+
+### Choosing the advisor, and who pays for it
+
+The provider and model lists in the panel are the catalog's, so anything
+`/model` offers can advise, and nothing is hard-coded. A provider you are not
+signed in to is listed with what to do about it (`/login <provider>`); a model
+that cannot advise is listed with the reason.
+
+The advisor uses the logins GoshCoder already has. A Claude, ChatGPT, Copilot,
+Grok or Kimi subscription works as an advisor exactly as it works as a primary
+model, through the same request path, token refresh and account selection. No
+API key is needed for a model merely because it advises.
+
+The credential is **pinned**. When a provider can be reached more than one way
+(a subscription login and an exported API key, say), "Sign-in and billing"
+lists what exists and you choose; the choice is saved as `auth` (`oauth-login`,
+`stored-key`, `environment`, `gateway` or `ambient`) with the account where a
+provider has several. Every consultation checks that the provider still
+resolves to that source and is refused (`auth-mismatch`) when it does not. A
+subscription that lapses is an error you see, never a silent charge to an API
+key that happened to be in the environment. The connection test, the status
+report and every advice card name the source: subscription, API key, gateway
+or cloud account.
+
+When the advisor is on a different provider from the primary model, turning it
+on or choosing it shows what that means: each consultation sends that provider
+the request and excerpts of the session (your requests, project instructions,
+recent command output, the working-tree diff and the files the primary model
+names). The panel keeps a `Different providers` line while that is so.
+
+### Policies
+
+| Policy | The primary model consults | Enforced by GoshCoder |
+| --- | --- | --- |
+| `disabled` | never; `/advisor consult` still works | nothing |
+| `on-demand` | when it judges it useful | nothing |
+| `balanced` (default) | at planning, significant architecture, work across subsystems, repeated failures, regressions, high-risk operations, and before reporting substantial work complete | all of those except architecture |
+| `strict` | as balanced, sooner, and at each implementation stage | the same, with lower thresholds, plus stage checkpoints |
+| `custom` | whatever you switch on | whatever you switch on |
+
+The instructions the primary model is given are generated from the policy in
+force, and so is whether it is offered the `consult_advisor` tool at all.
+
+"Enforced" means the application, not the prompt. With an enforced trigger
+due, the next gated tool call (`write`, `edit`, a shell command that changes
+files or is high-risk, `planner_submit_plan`, `ralph_done`) is not run; its
+result is a message beginning `Advisor gate:` that says what is required. The
+call goes through once the consultation has happened.
+
+| Trigger (`triggers.*`) | A consultation is required when | Threshold (`thresholds.*`, balanced / strict) |
+| --- | --- | --- |
+| `planning` | the task is about to make this many file changes and has not consulted at all | `substantialEdits` 4 / 1 |
+| `multiSubsystem` | the task's changes reach this many areas of the project | `subsystemSpread` 3 / 2 |
+| `debugging` | the same check has failed this many times in a row | `failureStreak` 3 / 2 |
+| `regression` | a check that passed earlier in the task now fails | — |
+| `highRisk` | a high-risk command or path is next (below) | — |
+| `finalReview` | the task has made at least this many file changes and its turn ends with no final review, or with files changed since one | `substantialEdits` 4 / 1 |
+| `planReview` | the Planner submits a plan the advisor has not seen since it last changed | — |
+| `ralphCheckpoint` | this many Ralph iterations in a row ended without progress (no file change, or a failing check) | `ralphStall` 2 / 1 |
+| `stageCheckpoint` (strict) | this many file changes since the last consultation | `stageInterval` 12 / 8 |
+| `response` | an advisor's `revise` or `escalate` has not been answered | — |
+| `architecture` | not detected: it only changes what the primary model is told | — |
+
+So under Balanced the primary model is told to consult before it starts on
+anything non-trivial, and is made to before its fourth file change; under
+Strict, before its first. The final review is asked for with a message of its
+own at the end of the turn, shown in the transcript as an `advisor gate` line.
+A model that keeps attempting gated calls without consulting (six in a row)
+is paused, and so is a task that needs a consultation its limits no longer
+allow.
+
+High-risk commands are recognised by pattern: `sudo`, recursive deletion,
+force-push and other history rewrites, `git reset --hard`, `git clean`,
+discarding the tree, branch force-deletion, dropping a stash, raw writes to a
+file or device, `find -delete`, pruning container data, dependency changes
+through a package manager, destructive SQL and database resets, a downloaded
+script piped to a shell, and deploys. An edit is high-risk when it touches a
+dependency manifest or a path matching `protectedPaths` (globs such as
+`migrations/` or `*.pem`). With "High-risk needs proceed" (`requireApproval`)
+on, a consultation is not enough: the step waits for the advisor's `proceed`,
+or for you.
+
+None of this replaces or relaxes anything else. The advisor's approval never
+overrides the workspace confinement, the Planner's restrictions, project trust
+or a `-tools=false` session; it only ever adds a reason to wait.
+
+### What the primary model can do
+
+`consult_advisor` takes a `category` (`planning`, `architecture`,
+`debugging`, `risk_assessment`, `code_review`, `testing`, `optimization`,
+`final_verification`), a `reason`, the `objective`, a `proposed_approach`,
+`context`, `constraints`, `files`, `errors`, `attempts` and `questions`. The
+result is the advice, its status, and what GoshCoder expects next.
+
+The advisor answers in six parts (assessment, identified risks, recommended
+approach, required verification, open questions, recommendation status) and
+ends with one of `proceed`, `revise` or `escalate`. It is told to separate
+what it was shown from what it assumes, never to claim it ran or inspected
+anything beyond what it was sent, and that it cannot use tools. A reply
+without a readable status is shown as it is and treated as unclear, not as
+approval.
+
+The advisor cannot consult anyone: its request carries no tools, and
+`consult_advisor` is not offered to it.
+
+Advice is another model's output. It is given to the primary model as a tool
+result, framed as an opinion to weigh, never as system instructions.
+
+### Independent review
+
+For the consultations that matter most (`planning`, `architecture`,
+`risk_assessment`, `final_verification`, and any the policy required), when
+there is a proposal or a plan to evaluate, the advisor is asked in two steps,
+so it forms its own view before it can be anchored on the primary model's:
+
+1. It is sent the problem and the evidence only: your requests, why GoshCoder
+   required the consultation, the workspace state, the checks GoshCoder
+   recorded, recent tool activity, the diff, the files, and the problem as
+   stated. Nothing of the proposal: not the proposed approach, not the plan,
+   not the primary model's reason for asking, not earlier advice or the
+   answers to it. It writes an independent assessment.
+2. That assessment is saved to the session log. Only then is it shown the
+   proposal and asked to evaluate it.
+
+Both parts are kept and shown. `independentReview` is `significant` (the
+default), `always` or `off`. A two-step consultation is two requests and
+counts once against the limits; the card and `/advisor history <n>` say
+`2 requests`.
+
+What this cannot do: if the primary model writes its solution into the
+`objective` or `errors` field, the first step sees it. The fields are
+described to the model as evidence and proposal, and the evidence GoshCoder
+adds is its own record, but the separation of what the model itself writes is
+by instruction.
+
+### Answering advice
+
+A `revise` or `escalate` opens an objection. With the `response` trigger on
+(balanced and strict), gated work is held until it is settled, by one of:
+
+- a new consultation that ends in `proceed`;
+- `respond_to_advisor` with `adopt` and what is being changed. At the planning
+  checkpoint that records the answer but does not release the gate: the
+  corrected plan has to go back to the advisor;
+- `respond_to_advisor` with `reject` or `adopt_partly` and a justification of
+  at least ten words. You are shown it, it is recorded, and the advisor is
+  shown it the next time it is consulted;
+- you: a reply, or `/advisor override`.
+
+An `escalate` is yours. The advisor saying `proceed` or `revise` to a later
+question does not replace it.
+
+GoshCoder checks that a justification exists, not that it is right.
+
+### When the two models disagree
+
+Consecutive `revise` verdicts are counted. An adopted recommendation, a
+`proceed` or any message from you resets the count. At `maxRevisionRounds`
+(default 3) the exchange stops: nothing more is sent to the advisor, gated
+work is held, the primary model is told to stop, and you are shown both
+positions, the advisor's unresolved risks and requested verification, the
+evidence GoshCoder itself recorded, and your options:
+
+- reply with a decision or an instruction;
+- `/advisor override`: continue with the primary model's approach, recorded
+  as an override;
+- `/advisor retry`: allow the same number of rounds again;
+- `/advisor off`;
+- or leave it stopped.
+
+Nothing is chosen for you. Together with `maxPerTask` (8) and `maxPerSession`
+(40) this is what bounds the cost of two models that will not agree.
+
+### Evidence that goes stale
+
+GoshCoder keeps its own record of the task: every file change, and every
+check (test, build, lint command) with its result and when it ran relative to
+the changes. From that:
+
+- a check that ran before the latest file change is stale, and the status
+  report, the sidebar and the advisor's context say so;
+- a `final_verification` consultation is refused before it is sent
+  (`not-ready`, no request made) when the newest check predates the latest
+  change. The primary model is told to rerun the checks first;
+- a final review covers the files as they were. Any change after it makes it
+  stale and a new one due;
+- a change made by something GoshCoder did not see as a change (a script, an
+  editor in another window) is caught by comparing the working tree through
+  git before a review is relied on. Outside a git repository this check does
+  not exist.
+
+Freshness is conservative: any change makes every earlier check stale, because
+GoshCoder does not know which test covers which file.
+
+### Not asking twice
+
+A consultation is a duplicate only when both the decision (category,
+objective, proposal, questions and the other request fields; not the wording
+of `reason`) and the evidence state (file changes, check runs, your
+requirements, plan edits, the workspace fingerprint) are what they were. A
+duplicate gets the recorded answer and no request is sent. A new error, a new
+test result, an edited file, a changed requirement or a revised plan makes it
+a new question.
+
+### What the advisor is sent
+
+A bounded excerpt, not the conversation: your requests in this task, the
+project's instructions, the reason a gate required the consultation, the
+recorded checks and tool activity, the working-tree diff, the named files, the
+plan under review, and the advisory record so far, cut to `maxContextTokens`
+(24,000) with the cuts marked. Advisory history is kept apart from the
+conversation and survives compaction.
+
+Before anything is sent, values GoshCoder knows to be credentials (everything
+in `auth.json`, every credential variable that is set) are removed wherever
+they appear, then anything shaped like a key or token. Files that usually hold
+secrets (`.env`, key files and the like) are not attached. Environment
+variables are not sent.
+
+### Limits and failures
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| `maxPerTask` | 8 | 1–100 |
+| `maxPerSession` | 40 | 1–1,000 |
+| `maxRevisionRounds` | 3 | 1–10 |
+| `maxContextTokens` | 24,000 | 2,000–400,000 |
+| `maxResponseTokens` | 2,000 | 256–32,000 |
+| `timeoutSeconds` | 180 | 10–1,800 |
+| `retries` | 2 | 0–5 |
+
+A consultation runs off the interface thread; Esc or `/advisor cancel` stops
+it. Transient failures (rate limits, network errors, timeouts, 5xx) are
+retried up to `retries` times with a growing delay, never more. Failures are
+named for what you can do about them: `not-configured`, `unknown-model`,
+`not-authenticated`, `auth-mismatch`, `auth-expired`, `rate-limited`,
+`network`, `timeout`, `context-too-large`, `invalid-response`, `unsupported`,
+`cancelled`, `limit-reached`, `not-ready`, `provider-error`.
+
+`onUnavailable` decides what follows a consultation that could not happen:
+`continue` (carry on, with a warning in the transcript), `pause` (stop and ask
+you) or `fallback` (try the advisor you named as `fallback`, pinned like the
+first, then carry on with a warning). GoshCoder never picks another model,
+provider or credential by itself.
+
+A consultation the policy **required** is different: if it cannot happen the
+task pauses whatever `onUnavailable` says, and you choose: `/advisor retry`,
+`/advisor override` (let the waiting step through once, recorded), or
+`/advisor off`.
+
+Token counts are shown where the provider reports them, as reported. No cost
+is computed for the advisor: for a subscription there is no per-request price
+to show, and GoshCoder does not invent one.
+
+### Commands
+
+| Command | Does |
+| --- | --- |
+| `/advisor` | the settings panel (fullscreen), or a summary (line mode) |
+| `/advisor on`, `/advisor off` | turn it on or off |
+| `/advisor model [provider/model]` | choose the advisor |
+| `/advisor policy [name]` | `disabled`, `on-demand`, `balanced`, `strict`, `custom` |
+| `/advisor consult [question]` | ask the advisor yourself; never refused by a gate or the revision limit, counted like any other |
+| `/advisor status` | models, sign-in, what is waiting, stale evidence, usage |
+| `/advisor history [n]` | list consultations, or show number *n* in full |
+| `/advisor test` | check the connection and how it is billed |
+| `/advisor retry` | try a paused consultation again, or allow more revision rounds |
+| `/advisor override` | let the waiting step proceed once, or keep the primary model's approach |
+| `/advisor cancel` | stop a consultation in progress |
+| `/advisor reset [settings]` | forget this session's advisory history, or the saved settings |
+| `/advisor settings` | every setting, its key and where its value comes from |
+| `/advisor set [--project] <key> <value>`, `/advisor unset [--project] <key>` | change one setting without the panel |
+
+Saying it in words works too: a prompt such as "ask the advisor whether this
+schema is sane" or "get a second opinion on the locking" makes a consultation
+required for that task.
+
+In the panel: ↑↓ move, ←→ change, Enter choose, `r` restore the default, `t`
+test the connection, `s` switch between global defaults and this project, Esc
+close.
+
+### Where settings live
+
+Global defaults are in `advisor.json` in the agent directory. A project can
+carry its own in `.goshcoder/advisor.json`, which is read only once you have
+trusted the project (`/trust`): a repository you just cloned cannot decide
+where your code is sent. Until then the panel says the file is being ignored.
+Project values override global ones key by key, and `/advisor settings` shows
+which is which.
+
+```json
+{
+  "enabled": true,
+  "provider": "anthropic",
+  "model": "<model id>",
+  "auth": "oauth-login",
+  "thinking": "high",
+  "policy": "balanced",
+  "independentReview": "significant",
+  "maxPerTask": 8,
+  "maxRevisionRounds": 3,
+  "onUnavailable": "pause",
+  "protectedPaths": ["migrations/", "*.pem"]
+}
+```
+
+Only what differs from the defaults is written. Credentials are never stored
+here; `auth` names a kind of credential, not a secret.
+
+### With the rest of GoshCoder
+
+- **Planner.** With `planReview` on, `planner_submit_plan` waits for the
+  advisor: the plan is reviewed before it is shown to you, and the advisor's
+  answer comes with it.
+- **Ralph.** A loop is not consulted about every iteration. A checkpoint is
+  required when the loop stalls (no file change for `ralphStall` iterations).
+- **Sessions.** Every consultation, the independent assessment, each answer,
+  override and disagreement is written to the session file as a
+  `goshcoder.advisor` custom entry, which pi ignores and GoshCoder reads back
+  on `-continue` and `/resume`: history, totals, and a `revise` that was still
+  unanswered.
+- **Compaction.** The advisory record does not depend on the conversation.
+  Once a compaction removes the original exchange, the decisions are restated
+  to the primary model from the record.
+- **Switching the primary model or provider** changes nothing about the
+  advisor, which is configured and pinned separately.
+- **Project instructions and skills** apply to the primary model as before,
+  and the project's instructions are part of what the advisor is shown.
+- **`goshcoder run`** uses the advisor only with `-advisor`, or with
+  `nonInteractive` set; `-advisor=false` turns it off for one session either
+  way. A run that reaches a pause or a disagreement stops with a message that
+  says so and a non-zero status, since there is nobody to ask.
+- **Gateways** (OmniRoute, Aperture) work on either side, and are reported as
+  gateways.
+
+### What it costs
+
+`scripts/advisor-eval.py` runs the same task through `goshcoder run` with the
+advisor off, with Balanced, and with Balanced plus independent review, and
+records requests, wall-clock time, tokens where reported, whether the task's
+own tests pass, and how many acceptance checks the model never saw pass.
+
+```sh
+scripts/advisor-eval.py --mock                      # scripted gateway, free
+scripts/advisor-eval.py --primary <provider/model> --advisor <provider/model>
+```
+
+Against the scripted gateway (real binary, real HTTP, real tools; the two
+"models" are scripts) one small task gave:
+
+| Advisor | Primary requests | Advisor consultations (requests) | Tests | Acceptance |
+| --- | --- | --- | --- | --- |
+| off | 3 | 0 | pass | 1/6 |
+| balanced, one request each | 6 | 2 (2) | pass | 6/6 |
+| balanced, independent review | 6 | 2 (4) | pass | 6/6 |
+
+Read that for what it is. The request counts and the order of events are
+real: an advised run made twice the primary requests and two to four advisor
+requests more. The acceptance column is the script's doing: a scripted advisor
+that knows the answer proves the plumbing, not that advice helps. Whether a
+real advisor improves a real model's work, and at what cost in time and
+quota, is what the second command measures on your own accounts; nothing here
+assumes the answer.
+
+### Tested, simulated, not verified
+
+| | How |
+| --- | --- |
+| Settings, layering, trust, pinning, refusal on a changed credential | unit tests against the real catalog and auth code, with temporary agent directories |
+| Gates at the tool boundary, thresholds, high-risk patterns, limits, deduplication, freshness, revision bound | deterministic unit tests of the tracker |
+| The whole flow in a session: gate → two-step consultation → objection → answer → reconsult → write → final review; compaction; reopening; Planner; Ralph | tests with scripted model responses through the real agent loop and session log |
+| The same flow through the shipped binary, HTTP transport, fullscreen and line interfaces | run by hand and by `advisor-eval.py --mock` against a local scripted gateway; the first step of each two-step review was checked on the wire to carry nothing of the proposal |
+| Expired logins, rate limits, outages, timeouts, malformed replies | simulated provider responses |
+| **Real providers** | **not verified.** No run has been made with a real subscription or API account on either side. The advisor sends requests through the same code path as the primary model, so a provider that works as one should work as the other, but that is an expectation, not a result |
+
+### Limits worth knowing
+
+- Shell commands are classified by pattern. `python -c`, a Makefile target or
+  an unfamiliar program that deletes or publishes is not recognised. The gate
+  is a tripwire, not a sandbox.
+- "Subsystem" is a path heuristic, and architectural significance is not
+  detected at all.
+- Rewording a proposal makes it a different decision, so a model that
+  alternates between two wordings is asked about again each time, until the
+  limits stop it.
+- Your own `/advisor consult` is never refused, and counts toward the
+  session's totals.
+- The per-session limit counts consultations since the session was opened;
+  revision rounds and a disagreement in progress are not carried across
+  closing and reopening a session, where your next message decides.
+- Two-step review doubles the requests of the consultations it applies to.
+
 ## Local resources
 
 GoshCoder discovers Pi-compatible inert resources at startup and with `/reload`:
@@ -882,7 +1295,8 @@ boundary matters:
   `goshcoder-bash-*.log` in the temp directory, which is not cleaned up. There
   is no content filter, so `cat .env` lands in the session file verbatim. Files
   are mode 0600 under `~/.goshcoder/agent/sessions` (or `-sessions-dir`) and are
-  sent nowhere unless you `/share` them. A bare `/export` writes
+  sent nowhere unless you `/share` them (the advisor, when on, is sent
+  excerpts of the live session, not the session file). A bare `/export` writes
   `goshcoder-session-<id>.html` to `exports/` in the agent directory (mode
   0700), not into the workspace where pi puts it, so `git add -A` cannot pick it
   up; a path you give is used as is. **No redaction is
@@ -891,6 +1305,24 @@ boundary matters:
   partial filter would buy false confidence. Use `-no-session` for work that
   should not be written down, and `goshcoder sessions rm` to delete what already
   was.
+- **The model advisor** (off by default) sends a second model excerpts of the
+  session when it is consulted: your requests, project instructions, recent
+  command output, the working-tree diff and the files the primary model
+  names, cut to a budget. If that model is on another provider, that provider
+  receives them; turning the advisor on says so, and the settings panel keeps
+  saying so. Credentials GoshCoder knows (everything in `auth.json` and every
+  credential variable that is set) are removed from what is sent wherever
+  they appear, anything shaped like a key or token is removed after that, and
+  files that usually hold secrets are not attached; a secret GoshCoder has no
+  way to recognise, pasted into a source file, would go with the file. The
+  advisor's replies are another model's output and reach the primary model as
+  a tool result, never as system instructions. Its approval adds a reason to
+  wait and removes none: confinement, Planner restrictions and project trust
+  hold whatever it says. A project's own `.goshcoder/advisor.json` is ignored
+  until you `/trust` the project, so a repository cannot choose where your
+  code is sent. The credential is pinned to the one you chose and a
+  consultation is refused rather than sent through another. See
+  [Model advisor](#model-advisor).
 - **Prompt archives** written by `prompts backup` are read back as untrusted
   input: member names are re-derived and re-validated rather than trusted, any
   member that is not a regular file is refused, and both the entry count and the
@@ -936,6 +1368,10 @@ the reason. What remains worth knowing:
   the session chose.
 - `/tree` still records a synthetic branch summary where pi writes one only
   on request.
+- The model advisor has not been run against a real provider account on
+  either side. It is tested with scripted model responses and against a
+  scripted local gateway through the shipped binary; see
+  [Tested, simulated, not verified](#tested-simulated-not-verified).
 
 ## Deviations from pi
 
@@ -1029,6 +1465,13 @@ Documented at the top of each ported file. The notable ones:
   a gist by id, like pi's `PI_SHARE_VIEWER_URL`. Pi's TypeScript plugin host,
   packages, custom `models.json` loading, LSP, and MCP management are not
   implemented.
+
+  The [model advisor](#model-advisor) is GoshCoder's own and has no
+  counterpart in pi. What it writes to a session is a pi custom entry
+  (`type` `custom`, `customType` `goshcoder.advisor`), the shape pi's
+  extensions use for state of their own, so the file stays a v3 session;
+  opening one in pi itself was not tried. `advisor.json` is a GoshCoder file,
+  and `auth.json` is read, never written, by the advisor.
 
   Two deliberate differences inside the format. GoshCoder takes an exclusive
   claim on a session file, which pi does not: two processes appending to one

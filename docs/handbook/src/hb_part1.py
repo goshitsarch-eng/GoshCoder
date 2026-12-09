@@ -16,7 +16,7 @@ def overview():
 
     units.append(unit("audited-version", "Audited version and limits of this handbook", f"""
 <dl class="kv">
-<dt>Describes</dt><dd>GoshCoder {m['current_version']} ({m['current_date']}), built with {m['current_toolchain']}. Screenshots are from the 0.6.0 audit and may differ in detail.</dd>
+<dt>Describes</dt><dd>GoshCoder {m['current_version']} ({m['current_date']}), built with {m['current_toolchain']}. Screenshots are from the 0.6.0 audit and may differ in detail. The <a href="#advisor">Advisor</a> sections describe 0.9.0 (2026-12-09), with screenshots of that version.</dd>
 <dt>Audited</dt><dd>GoshCoder {m['version']}, revision <code>{m['revision_full']}</code> on branch <code>{m['branch']}</code> (27 commits after tag <code>v0.6.0</code>), on {m['audit_date']}; <a href="#findings">Audit findings</a> records what that audit found and how 0.7.0 resolved each item</dd>
 <dt>Test machine</dt><dd>Linux x86_64 container, {m['toolchain']}, tmux 3.4, Chromium (Playwright) for screenshots</dd>
 <dt>Platforms</dt><dd>Release archives for Linux amd64/arm64, macOS amd64/arm64 and Windows amd64. Only Linux was run.</dd>
