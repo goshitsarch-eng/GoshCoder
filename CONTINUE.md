@@ -29,8 +29,8 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.0.0 (2026-12-09): see **1.0.0**, **0.9.0**, **0.8.0** and
-**0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
+State for 1.1.0 (2026-12-09): see **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0**
+and **0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
 two Advisor units and their screenshots, which describe the advisor as
 1.0.0 ships it; its **Audit findings** chapter ends every finding with its
 resolution.
@@ -111,6 +111,7 @@ something goes wrong:
 | Tools and workspace confinement | `src/tools.rs` |
 | Gateways | `src/omniroute.rs`, `src/aperture*.rs`, session start in `src/runtime.rs` |
 | Grok CLI provider (pi-grok-cli) | `src/grok_cli.rs`, `src/grok_imagine.rs`, `src/grok_accounts.rs`; OAuth deltas in `src/oauth.rs`, request hooks in `providers.rs` |
+| Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (one driver each), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
 | Model advisor | `src/advisor.rs` (settings, two-layer store, request and prompts, redaction, the one tool-less request), `src/advisor_policy.rs` (the deterministic tracker and gates), `src/advisor_runtime.rs` (session wiring, tools, digest, session log), `src/advisor_ui.rs` (panel, `/advisor`, sidebar, cards); `scripts/advisor-eval.py` |
 | Fullscreen interface | `src/state.rs` (editor/palette), `src/ui.rs` (rendering), `src/main.rs` (event loop, slash commands), `src/tui_login.rs` (`/login` inside the interface) |
 | Line-mode chat | `src/line_editor.rs` (raw-mode prompt, Ctrl-C handling) |
@@ -417,6 +418,66 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 1.1.0, 2026-12: coding agents GoshCoder runs
+
+GoshCoder can run the user's own Muse Code, Antigravity, Codex or Claude
+Code and show its work: `docs/reference.md`, **Coding agents GoshCoder runs
+for you**. What a contributor needs beyond that:
+
+- **The shape.** A model whose `api` is `agent-session` is not sent a
+  request. `providers::run_driven_agent` hands the request to
+  `agents::Bridge::run`, which starts (or continues) an agent turn and
+  returns the reply so far, in order, up to the agent's next tool call. That
+  call is recorded as a tool call of an *external family* (a name prefix:
+  `muse_`, `agy_`, `codex_`, `claude_`) whose executor does not run anything:
+  it waits for the agent's own result (`Bridge::await_call`). So one agent
+  turn is several GoshCoder requests, the transcript and the session log look
+  like any other, and nothing in the agent loop knows the difference. Calls
+  are recorded under GoshCoder's own tool names after the prefix where there
+  is a counterpart; `agents::localized` strips the prefix for display, the
+  session summary and the advisor's evidence. Add a prefix to
+  `agents::PREFIXES` with any new driver, or its calls will be shown raw.
+- **Roles.** A request with no tools is a consultation (`Role::Consult`): a
+  separate agent session, opened read-only by the driver, in which the bridge
+  answers every question with a refusal. A request with tools is the work.
+- **A driver** implements `Driver`/`Session`/`Control` and turns its agent's
+  output into `agents::Event`s. It must end every turn with exactly one
+  `Finished`, answer or withdraw (`Settled`) everything it `Asked`, and
+  classify failures (`NotInstalled`, `SignedOut`, `Quota`, `NoSession`,
+  `Later`). `Later` from `steer` means "send it when the turn is over", which
+  the bridge then does; `NoSession` on a resumed session makes the bridge
+  start over once with the conversation as a preamble.
+- **Never do these in a driver:** read or pass a credential, call a login or
+  answer a token request, strip variables from the child's environment
+  (Anthropic's terms forbid restricting a sign-in method; say who pays
+  instead, through the provider's `env_keys`), grant a permission nobody
+  chose, or go beyond the vendor's documented interface. Where the
+  documentation is silent the module comment says what is done about it.
+- **Who pays** is told from `ProviderDefinition::env_keys` of an
+  `AuthKind::Agent` provider: the variables that make the agent bill
+  something other than its sign-in. They are never set or read as
+  credentials by GoshCoder.
+- **Models.** `default` is bundled for each agent; the rest is what the
+  agent lists, kept by `agents::note_models` in
+  `extensions/agent-models.json` and merged by the catalog's dynamic layer
+  (`agent_models`). Do not bundle model ids for an agent that lists its own.
+- **Testing.** Each driver has an in-memory agent
+  (`agents_rpc::test_support`, or a fake launcher for Claude Code); the
+  bridge has `agents::test_support::ScriptedDriver`. The stand-ins in
+  `tests/agents/programs` are Python and are the only end-to-end coverage, so
+  keep them in step with the drivers. Their directory must not be called
+  `bin`: `.gitignore` ignores that name.
+- **Not verified:** any real agent, and Windows at run time. The first
+  report from a real Claude Code, Codex, Antigravity or Muse Code run should
+  be read against the driver's module comment before anything else.
+- The earlier `meta-muse` login and the `anthropic` subscription login are
+  unchanged, as asked. They use a subscription credential outside the
+  vendor's own agent, which Meta's and Anthropic's terms restrict to that
+  agent; `muse-code` and `claude-code` are the routes those terms describe.
+- Also in this release: tool processes no longer share the console on
+  Windows (`process::detach_console`), frames are drawn as one synchronized
+  update, and a paste that arrives as keystrokes is one paste.
 
 ### 1.0.0, 2026-12: Muse Ember 1.1
 

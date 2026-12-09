@@ -466,6 +466,36 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 </ul>
 """, audience="user developer", topic="extensions coverage", status="blocked"))
 
+    u.append(unit("agents", "Coding agents GoshCoder runs for you", f"""
+<p>Some plans only work inside the vendor's own coding agent. If you have that agent installed and signed in, GoshCoder can run it for you and show its work here, with GoshCoder's sessions, commands and advisor around it. The agent does the work, with its own tools, its own permission rules and sandbox, and its own sign-in. GoshCoder sends your messages, shows what the agent says and does, puts its questions to you and passes your answers back.</p>
+{table(["Provider", "Agent", "Program", "How GoshCoder drives it"], [
+    ["<code>muse-code</code>", "Meta's Muse Code", "<code>muse</code>", "<code>muse serve</code>, its session protocol"],
+    ["<code>antigravity</code>", "Google's Antigravity", "<code>agy</code>", "<code>agy acp</code>, the Agent Client Protocol"],
+    ["<code>codex-cli</code>", "OpenAI's Codex", "<code>codex</code>", "<code>codex app-server</code>"],
+    ["<code>claude-code</code>", "Anthropic's Claude Code", "<code>claude</code>", "<code>claude -p</code> with JSON on its standard streams"],
+])}
+<ol class="steps">
+<li><strong>Install the agent and sign in to it</strong> in a terminal (<code>muse</code>, <code>agy</code>, <code>codex</code> or <code>claude</code>). GoshCoder has no login for it and stores no key for it.</li>
+<li><strong>Check:</strong> <code>goshcoder providers</code> shows the agent as installed and says who pays.</li>
+<li><strong>Choose one of its models:</strong> <code>/model</code>, or <code>goshcoder -m claude-code/default</code>. <code>default</code> is whatever the agent is set up to use; the agent's other models appear after its first session.</li>
+<li><strong>Work as usual.</strong></li>
+</ol>
+{fig("agents-approval", "An agent asked a question, was answered, and now asks before changing a file. The choices are the agent's own. (The agent here is a stand-in for Claude Code written from its documentation; see below.)", "Transcript of a session on claude-code/sonnet: a bash card, a question with its answer, then a notice Change this file? with a diff of hello.txt, and a prompt offering Allow and Deny with a hint that typing declines with a note.")}
+<h4>When the agent asks</h4>
+<ul>
+<li>A step the agent wants permission for, or a question it has, appears as a prompt. Choose, or where the hint says so type your own words: for a permission that declines with your note for the model.</li>
+<li><strong>Nothing waits for an answer that cannot come.</strong> <code>goshcoder run</code> declines and says so; <code>Esc</code> declines; stopping the turn withdraws what is open. GoshCoder never answers for you.</li>
+<li><strong>What the agent may do is set in the agent.</strong> Its own rules and sandbox decide what it asks about. GoshCoder's switches for its own tools (<code>-tools=false</code>, workspace confinement, Planner's read-only phase, the advisor's holds before a step) do not reach inside an agent's turn.</li>
+</ul>
+<h4>Who pays</h4>
+<p>The agent, the way it is signed in. If a variable would make it bill a key instead of your plan (<code>META_API_KEY</code> for Muse Code; <code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code> or <code>CLAUDE_CODE_USE_BEDROCK</code>/<code>VERTEX</code>/<code>FOUNDRY</code> for Claude Code), GoshCoder says so in <code>goshcoder providers</code>, on the <code>/login</code> row and in the first reply, and leaves it as it is. When a plan's allowance runs out the turn fails with the agent's message; nothing is switched.</p>
+<h4>With the advisor</h4>
+<p>An agent can be the <a href="#advisor">advisor</a>: its consultation is a separate session opened so that it cannot change anything. An agent that does the work can have any advisor, which reviews when the agent's turn ends and whose <code>revise</code> is handed to the agent as its next message.</p>
+<div class="callout warn"><p><strong>Not verified against the real agents.</strong> Each of the four is tested against a stand-in written from its vendor's documentation ({src('tests/agents')}), through the shipped binary. That shows GoshCoder does what the documentation asks of a client, not that the agents behave as documented. Windows is compiled for and not run.</p></div>
+<div class="callout"><p><strong>The vendors' terms.</strong> Each vendor says what running its agent from another program requires; the <a href="{REPO_ROOT}docs/reference.md#the-vendors-terms">reference</a> quotes the passages. Two to read before relying on this: OpenAI permits Codex's app-server sign-in for local and open-source applications and never for commercial or hosted services, and Anthropic's conditions for running Claude Code in a product include agreeing to its Commercial Terms, which is for whoever distributes GoshCoder. GoshCoder is not affiliated with any of these companies.</p></div>
+<p>Sessions, stopping, messages sent while the agent works, and everything else: <a href="{REPO_ROOT}docs/reference.md#coding-agents-goshcoder-runs-for-you">reference</a>.</p>
+""", audience="user developer", topic="extensions security", status="blocked"))
+
     u.append(unit("omniroute", "OmniRoute gateway", f"""
 <p><a href="https://github.com/md-riaz/omniroute-agent-extension">OmniRoute</a> is a self-hosted OpenAI-compatible router. Point GoshCoder at it once and its models appear as <code>omni/…</code>.</p>
 {code('''goshcoder omni setup      # prompts for the URL (default http://127.0.0.1:20128) and an optional key

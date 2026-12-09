@@ -22,6 +22,10 @@ Windows.
   ChatGPT Plus/Pro, GitHub Copilot, Grok or Kimi subscription, or use an API
   key for any of 46 providers: Anthropic, OpenAI, Google, xAI, Meta, DeepSeek,
   Mistral, Bedrock, OpenRouter and more.
+- **Runs the coding agent you already have.** If your plan only works inside
+  the vendor's own agent, GoshCoder can run that agent for you (Claude Code,
+  Codex, Antigravity or Muse Code, as installed and signed in on your
+  computer) and show its work here.
 - **Real coding tools.** It can read, search, edit and create files and run
   shell commands, confined to your project folder.
 - **Conversations that keep.** Every session is saved; pick up where you left
@@ -128,6 +132,38 @@ Worth knowing before you turn it on:
   feature has not yet been run against real provider accounts; the
   [reference](docs/reference.md#model-advisor) says exactly what was tested
   and how.
+
+## The coding agent you already have
+
+Some plans only work inside the vendor's own coding agent. If you have Claude
+Code, Codex, Antigravity or Muse Code installed and signed in, GoshCoder can
+run it for you and show its work in this interface:
+
+```sh
+goshcoder providers                # says which agents are installed, and who pays
+goshcoder -m claude-code/default   # or codex-cli/…, antigravity/…, muse-code/…
+```
+
+The agent does the work, with its own tools, permission rules and sign-in.
+GoshCoder sends your messages, shows what it does, and asks you when it wants
+permission or has a question. It never sees the agent's login, and it can be
+your advisor too, read-only.
+
+![A session where the agent asked a question, was answered, and now asks before changing a file](docs/screenshots/agents.png)
+
+Worth knowing:
+
+- What the agent may do is set in the agent, not here. GoshCoder's own tool
+  switches do not reach inside its work.
+- The agent pays the way it is signed in. If a variable such as
+  `ANTHROPIC_API_KEY` or `META_API_KEY` would make it bill a key instead,
+  GoshCoder tells you, and leaves it as it is.
+- Each vendor has terms for this. The
+  [reference](docs/reference.md#the-vendors-terms) quotes them; note OpenAI's
+  (local and open-source use only) and Anthropic's (running Claude Code in a
+  product has conditions, one of which is for whoever distributes it).
+- It is tested against stand-ins written from each vendor's documentation
+  (the screenshot is one of them), not yet against the real agents.
 
 ## Good to know
 

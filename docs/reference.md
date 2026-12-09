@@ -264,18 +264,22 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{grok_cli,grok_accounts,grok_imagine}.rs` | Grok CLI provider, several accounts and rotation, Grok Imagine |
 | `src/meta_muse.rs` | Meta Muse Code subscription login, key mint, and live Muse Spark model list |
+| `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop, the JSON-RPC transport three of them share, and the helper that brings permission prompts back |
+| `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | One driver per agent: Muse Code, Antigravity (Agent Client Protocol), Codex, Claude Code |
 | `data/*.json` | Generated model catalog, extra models, and overrides (compiled in) |
 | `docs/handbook/` | The HTML handbook and its screenshots |
 
 ## Provider coverage
 
-The built-in catalog has 46 providers and 1,691 bundled models. 1,651 of them
+The built-in catalog has 50 providers and 1,705 bundled models. 1,653 of them
 use one of nine wire protocols the live responder serves:
 `openai-completions`, `anthropic-messages`, `openai-responses`,
 `openai-codex-responses`, `azure-openai-responses`, `google-generative-ai`,
-`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`. The other
-40 are Radius models on pi's own `pi-messages` protocol, which is not ported;
-the model pickers leave them out.
+`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`. 40 are
+Radius models on pi's own `pi-messages` protocol, which is not ported; the
+model pickers leave them out. The remaining 12 are entries for the four
+[coding agents GoshCoder runs for you](#coding-agents-goshcoder-runs-for-you),
+whose requests go to a program on your computer rather than to a server.
 
 The live responder also serves `omni-prompt-tools`: the prompt-emulated tool
 protocol for OmniRoute models that cannot emit native tool calls, layered
@@ -786,6 +790,237 @@ on `/exit`: the terminal is restored, an interrupted reply is saved, and the
 exit status is 128 plus the signal number. On Windows, Ctrl-C during a
 line-mode reply aborts the reply instead of ending chat, and AltGr characters
 (`@ { } [ ] \ | ~` on many European layouts) are typed in both editors.
+
+## Coding agents GoshCoder runs for you
+
+Some plans can only be used through the vendor's own coding agent. GoshCoder
+can run that agent for you (the one you installed and signed in to) and show
+its work in GoshCoder's interface, with GoshCoder's sessions, advisor and
+commands around it.
+
+The agent does the work. It runs its own loop with its own tools, its own
+permission rules and sandbox, and its own sign-in. GoshCoder sends it your
+messages, shows what it says and does as it reports them, puts its questions
+to you, and passes your answers back. That is the whole of it: GoshCoder is a
+front end to a program you already have.
+
+| Provider | Agent | Program | How it is driven | Vendor's documentation |
+| --- | --- | --- | --- | --- |
+| `muse-code` | Meta's Muse Code | `muse` | `muse serve`, its session protocol | [Drive it from your own program](https://dev.meta.ai/docs/muse-code) |
+| `antigravity` | Google's Antigravity | `agy` | `agy acp`, the [Agent Client Protocol](https://agentclientprotocol.com) v1 | [Other editors (ACP)](https://antigravity.google/docs/ide/extensions/acp) |
+| `codex-cli` | OpenAI's Codex | `codex` | `codex app-server` | [Codex App Server](https://developers.openai.com/codex/app-server) |
+| `claude-code` | Anthropic's Claude Code | `claude` | `claude -p` with JSON on its standard streams | [Run Claude Code programmatically](https://code.claude.com/docs/en/headless) |
+
+These are separate from the providers that reach the same vendors' models
+over an API or a login of GoshCoder's own (`meta`, `meta-muse`, `google`,
+`openai`, `openai-codex`, `anthropic`), which are unchanged. Meta and
+Anthropic restrict a subscription to their own agent; for those two plans,
+`muse-code` and `claude-code` are the routes their terms describe.
+
+### Using one
+
+1. Install the agent and run it once in a terminal (`muse`, `agy`, `codex` or
+   `claude`). Sign in there. GoshCoder has no login for it and takes no key
+   for it: `goshcoder auth set claude-code` says so.
+2. `goshcoder providers` shows it as installed and says who pays.
+3. Choose one of its models: `/model`, or `goshcoder -m claude-code/default`.
+4. Work as you do with any model.
+
+`<provider>/default` is whatever model the agent is set up to use. The other
+models are the agent's own list: Muse Code, Antigravity and Codex say what
+they offer when a session starts, and GoshCoder keeps that list
+(`extensions/agent-models.json`), so they appear in `/model` after the first
+use. Claude Code's are its documented aliases (`fable`, `opus`, `sonnet`,
+`haiku`). The reasoning level you set is passed on under the agent's name for
+it where it has one.
+
+What the agent says, thinks and does appears as it would for any model. Its
+tool calls are shown under the names of GoshCoder's own tools where there is a
+counterpart (a shell command as `bash`, a file change as `edit` or `write`,
+with a diff where the agent reports one) and under the agent's own name
+otherwise. Files inside the workspace are named from it.
+
+If the program is somewhere GoshCoder does not look, name it:
+`GOSHCODER_MUSE_BIN`, `GOSHCODER_AGY_BIN`, `GOSHCODER_CODEX_BIN`,
+`GOSHCODER_CLAUDE_BIN`.
+
+### When the agent asks
+
+An agent that asks before a step, or has a question, asks you in GoshCoder.
+The choices are the agent's own.
+
+| Agent | Asking permission | Questions |
+| --- | --- | --- |
+| Muse Code | the choices it offers, such as once, for the session, or reject with a note to the model | options or your own words |
+| Antigravity | the options it offers, such as allow once, always allow, deny | asked in the conversation; answer with your next message |
+| Codex | allow once, allow for the session, decline, decline and stop | options or your own words |
+| Claude Code | allow, or deny with a note to the model | options or your own words |
+
+- **Nothing waits for an answer that cannot come.** In `goshcoder run`, where
+  nobody can be asked, the step is declined, the agent is told so, and the
+  output says it happened. `Esc` on a question declines it. Stopping a turn
+  withdraws what is open.
+- **GoshCoder never answers for you**, and never answers yes on its own.
+- **It does not widen what an agent may do.** A request from Codex for wider
+  permissions is granted nothing; those are set in Codex. A question marked
+  as a secret is not put to you here.
+- **The agent's rules are the agent's.** Its allow and deny rules, permission
+  mode and sandbox decide what it asks about, exactly as when you run it
+  yourself. GoshCoder's own controls on its own tools (`-tools=false`,
+  workspace confinement, Planner's read-only phase, the advisor's holds before
+  a step) do not reach inside an agent's turn, because the steps are not
+  GoshCoder's. Use the agent's own settings to restrict it.
+
+Claude Code's prompts come back through its documented
+`--permission-prompt-tool`: a tool on an MCP server the run starts. That
+server is a second, short-lived GoshCoder (`goshcoder agent-relay`) which
+passes each request to the one you are looking at over a loopback socket and
+returns `allow` or `deny`. See [Security notes](#security-notes).
+
+### Stopping, and messages while it works
+
+`Esc` stops the turn the way each agent documents: Muse Code and Codex are
+sent an interrupt, Antigravity a cancel, and Claude Code the interrupt signal
+(on Windows, where a signal cannot be sent, its run is ended and the session
+is continued in a new one). An agent that has not stopped after eight seconds
+is closed; your next message starts it again, told the conversation so far.
+
+A message you send while the agent is working joins the running turn for
+Muse Code, Codex and Antigravity. Claude Code takes one message at a time, so
+it is sent when the turn is over and answered in the same reply.
+
+### Sessions
+
+- A GoshCoder session has one agent session for the work, and a separate,
+  read-only one if the same agent is also the advisor.
+- Continuing a GoshCoder session (`-continue`, `/resume`) continues the
+  agent's. GoshCoder remembers which agent session belongs to which of its
+  own in `extensions/agent-sessions.json`: ids, a message count and a digest,
+  nothing of the conversation.
+- After a rewind, a branch or a compaction the agent's session no longer
+  matches, so a new one is started and given the conversation so far as text.
+  The same happens when the agent no longer has the session.
+- Only text is sent. Images you attach are not passed to an agent.
+- If you switch from an agent to an API model in the middle of a
+  conversation, the agent's steps are in the history as ordinary tool calls
+  and results.
+
+### Who pays
+
+The agent does, the way it is signed in. GoshCoder shows what it can know,
+in `goshcoder providers`, on the provider's `/login` row and in `/advisor`,
+and never changes it:
+
+- **Muse Code** bills `META_API_KEY` in preference to its sign-in when that
+  variable is set.
+- **Claude Code**, in a run like this one, bills something other than the
+  account it is signed in to when `CLAUDE_CODE_USE_BEDROCK`,
+  `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_AUTH_TOKEN`
+  or `ANTHROPIC_API_KEY` is set. GoshCoder passes your environment on as it
+  is, because removing a variable would be restricting a way Claude Code has
+  of signing in.
+- **Codex** uses whichever sign-in it has stored. When that is an API key,
+  GoshCoder says so once.
+- **Antigravity** bills an API key only when its own settings say so.
+
+When a variable sends the work to a key, the first reply says so in the
+conversation as well. When a plan's allowance runs out the turn fails with
+the agent's message; GoshCoder does not switch to another account, another
+provider or pay-as-you-go. Token counts are the agent's own figures (for
+Antigravity, the size of its context). No cost is shown.
+
+### As the advisor, and with the advisor
+
+An agent can be the [advisor](#model-advisor). Its consultation is a session
+of its own, opened so that it cannot change anything and asks nobody:
+
+| Agent | How its consultation is kept read-only |
+| --- | --- |
+| Muse Code | started with `approvalMode: denyUnmatched` and the `:read-only` permission profile |
+| Antigravity | put in its planning mode where it lists one; every request for permission is declined |
+| Codex | started with `sandbox: read-only` and `approvalPolicy: never` |
+| Claude Code | started with only `Read`, `Glob` and `Grep`, no MCP tools, and no way to ask |
+
+Antigravity's is the weakest of the four: if its own settings let it run
+steps without asking and it lists no planning mode, nothing here stops it.
+The other three are enforced by the agent itself.
+
+An agent that does the work can have any advisor. The advisor reviews when
+the agent's turn ends, on what the agent reported and the changes GoshCoder
+recorded, and a `revise` is handed to the agent as its next message. The
+holds the advisor places before a step do not apply, for the reason above.
+
+### What GoshCoder does and does not do
+
+- It runs the program you installed, unmodified, through the interface its
+  vendor documents for that, and says who it is (`goshcoder`) where the
+  interface asks.
+- It never reads, stores or sends an agent's credential, never signs in for
+  it, and never answers a request for a token.
+- It does not use an agent as a bare model for GoshCoder's own tools: the
+  agent runs its own loop.
+- It does not rotate accounts or work around a limit.
+
+### The vendors' terms
+
+These are the passages this feature relies on, as they read on 2026-12-09.
+Terms change; read them yourself before relying on them. GoshCoder is not
+affiliated with or endorsed by any of these companies, and the product names
+are theirs.
+
+- **Meta.** "Beyond the CLI, you can drive a Muse Code session from your own
+  program over a stable, versioned session protocol. `muse serve` runs the
+  protocol" ([Muse Code](https://dev.meta.ai/docs/muse-code)). A subscription
+  "works only through the Muse Code CLI"
+  ([Subscriptions](https://dev.meta.ai/docs/muse-code/subscriptions)), which
+  is what is run here.
+- **Google.** The [Antigravity terms](https://antigravity.google/terms)
+  forbid "using entitlements or credentials (such as OAuth tokens) provided by
+  the Antigravity service directly within third-party software" and
+  "repurposing the Antigravity harness to act as a raw model proxy for an
+  external agent loop or inference backend", and name as supported "running
+  the unmodified Antigravity harness through its supported interfaces—such as
+  wrapping it with a third-party user interface (e.g., via agent client
+  protocol)".
+- **OpenAI.** "If you've built a local or open-source application using Codex
+  app-server authentication, you can continue using it, though we recommend
+  migrating to Sign in with ChatGPT … App-server authentication has never
+  been permitted for commercial or hosted services."
+  ([Codex App Server](https://developers.openai.com/codex/app-server)).
+  GoshCoder is a local, open-source program. Do not offer it as a hosted or
+  commercial service with this provider.
+- **Anthropic.** "Preinstalling or running Claude Code in your products or
+  services … requires agreeing to our Commercial Terms of Service" and two
+  conditions: "The Claude Code binary must not be modified", with no
+  authentication method removed, disabled or restricted, and "Customers may
+  not pay for, resell, or intermediate Claude usage on their end users'
+  behalf": each user signs in with their own credentials and is billed under
+  their own agreement
+  ([Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+  GoshCoder meets the two conditions by construction. Agreeing to the
+  Commercial Terms is a step for whoever distributes GoshCoder, not something
+  the program can do. The same page says a product may say that it "runs
+  Claude Code" and may not use the name as part of its own product or feature
+  name, and gives a contact for questions about a particular use.
+
+### Tested, simulated, not verified
+
+| | How |
+| --- | --- |
+| Each interface's requests, events, approvals, questions, interrupts, failures, resumed sessions | unit tests against an in-memory agent that speaks the interface |
+| The bridge: one turn across several requests, ordering, asking, declining with nobody there, cancelling, lost agents, continued and forgotten sessions, deferred messages | unit tests with a scripted driver |
+| The permission helper: the MCP server, the socket, the token, cancelled calls | unit tests over real pipes and sockets |
+| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
+| The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions | by hand, against the same stand-ins |
+| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex or Claude Code themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
+| Windows | compiled for, not run |
+
+Where the documentation leaves something open, the code says what it does
+about it. The two that matter most: the arguments Claude Code passes to its
+permission tool are not listed, so they are read by the names the Agent SDK
+uses and shown whole when they are missing; and Antigravity's answer to a
+message sent during a turn is not specified, so a turn ends when every
+message sent in it has been answered.
 
 ## Model advisor
 
@@ -1329,6 +1564,19 @@ boundary matters:
   code is sent. The credential is pinned to the one you chose and a
   consultation is refused rather than sent through another. See
   [Model advisor](#model-advisor).
+- **A coding agent GoshCoder runs** ([above](#coding-agents-goshcoder-runs-for-you))
+  is your own program doing what its own settings allow: GoshCoder's tool
+  switches and workspace confinement do not apply to its steps, so restrict
+  it in its own configuration. It inherits GoshCoder's environment, as it
+  would inherit your shell's. What it writes back is shown as text and never
+  acted on as an instruction. Claude Code's permission questions reach
+  GoshCoder through a socket that listens on the loopback interface only and
+  takes a random token before anything else; the token is handed to the
+  helper in a file only you can read (in a private directory under the
+  temporary directory, removed with the session), never on a command line.
+  The token allows asking a question, not answering one: a process that
+  learned it could put a prompt on your screen and could not approve
+  anything.
 - **Prompt archives** written by `prompts backup` are read back as untrusted
   input: member names are re-derived and re-validated rather than trusted, any
   member that is not a regular file is refused, and both the entry count and the
@@ -1378,6 +1626,14 @@ the reason. What remains worth knowing:
   either side. It is tested with scripted model responses and against a
   scripted local gateway through the shipped binary; see
   [Tested, simulated, not verified](#tested-simulated-not-verified).
+- The four coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
+  Claude Code) have not been run for real either: each is tested against a
+  stand-in written from its vendor's documentation. Expect the first real
+  run of each to turn something up. Known limits besides that: images are
+  not passed to an agent; the advisor's holds before a step do not apply
+  inside an agent's turn; an agent's models appear in `/model` only after
+  its first session; on Windows the code is compiled and not run, and
+  stopping a Claude Code turn there ends its run and resumes the session.
 
 ## Deviations from pi
 
