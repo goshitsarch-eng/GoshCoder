@@ -829,6 +829,11 @@ key that happened to be in the environment. The connection test, the status
 report and every advice card name the source: subscription, API key, gateway
 or cloud account.
 
+A settings file written by hand can leave `auth` out. With one way to reach
+the provider, that one is used. With two, nothing is sent (`not-configured`)
+until one is chosen, in the panel or by adding `auth`: who pays is not
+something to settle by which credential happens to win.
+
 When the advisor is on a different provider from the primary model, turning it
 on or choosing it shows what that means: each consultation sends that provider
 the request and excerpts of the session (your requests, project instructions,

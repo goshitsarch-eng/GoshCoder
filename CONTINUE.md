@@ -430,7 +430,9 @@ What a contributor needs that the user documentation does not say:
   account) the user chose; `catalog` resolves with that pin and a
   consultation is refused (`auth-mismatch`) when the provider would resolve
   another way. Never add a fallback between mechanisms: a lapsed
-  subscription must be an error, not a charge to an API key.
+  subscription must be an error, not a charge to an API key. Settings with
+  no `auth` (a file written by hand) use the provider's only mechanism and
+  are refused (`not-configured`) while it has two.
 - **Enforcement is at the tool boundary and deterministic.**
   `advisor_runtime::gate` wraps `write`, `edit`, `bash`,
   `planner_submit_plan` and `ralph_done`; `advisor_policy::Tracker` decides

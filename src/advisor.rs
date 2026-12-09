@@ -1194,6 +1194,22 @@ fn preflight(
             AuthMechanism::Environment
         }
         (Some(pinned), Some(active)) if pinned == active => pinned,
+        // Settings written by hand (or carried in a project) may name no
+        // sign-in. With one way to reach the provider there is nothing to
+        // choose. With two, using "whichever is active" would let a login
+        // that goes away turn into a charge on the key behind it, so the
+        // choice has to be made and saved first.
+        (None, Some(active)) if overview.environment_shadowed => {
+            return Err(Failure::new(
+                FailureKind::NotConfigured,
+                format!(
+                    "The advisor's provider {} can be reached in more than one way ({}, and {}), and the advisor's settings do not say which. Nothing was sent, because the choice decides who is billed. Choose under Sign-in and billing in /advisor, or set \"auth\" in advisor.json.",
+                    target.provider,
+                    active.label(),
+                    AuthMechanism::Environment.label()
+                ),
+            ));
+        }
         (None, Some(active)) => active,
         (Some(pinned), Some(active)) => {
             return Err(Failure::new(
@@ -4561,6 +4577,74 @@ mod tests {
             seen.lock().expect("seen")[0].required_auth,
             Some(AuthMechanism::Environment)
         );
+    }
+
+    #[test]
+    fn settings_that_name_no_sign_in_are_refused_when_the_provider_has_two() {
+        // An advisor.json written by hand: a provider and a model, no "auth".
+        let unpinned = |model: &str| Settings {
+            auth: None,
+            ..settings_for("anthropic", model, AuthMechanism::OauthLogin)
+        };
+        const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-metered-key-000000000");
+
+        // One way to reach the provider: there is nothing to choose, and the
+        // request is still held to the mechanism that was resolved.
+        for (store, environment, mechanism, kind) in [
+            (
+                store_with_login("anthropic"),
+                &[][..],
+                AuthMechanism::OauthLogin,
+                BillingKind::Subscription,
+            ),
+            (
+                Arc::new(CredentialStore::in_memory()),
+                &[KEY][..],
+                AuthMechanism::Environment,
+                BillingKind::ApiUsage,
+            ),
+        ] {
+            let catalog = catalog(store, environment);
+            let model = first_model(&catalog, "anthropic");
+            let (responder, seen) = responder(always(SOUND));
+            let outcome =
+                consult(&Service::new(catalog, responder), &unpinned(&model)).expect("advice");
+            assert_eq!(outcome.mechanism, mechanism);
+            assert_eq!(outcome.billing.kind, kind);
+            assert_eq!(seen.lock().expect("seen")[0].required_auth, Some(mechanism));
+        }
+
+        // A subscription login and a metered key side by side. Taking
+        // whichever is active would let the login's disappearance turn into
+        // a charge on the key, so nothing is sent until one is chosen.
+        let catalog = catalog(store_with_login("anthropic"), &[KEY]);
+        let model = first_model(&catalog, "anthropic");
+        let (responder, seen) = responder(always(SOUND));
+        let service = Service::new(catalog.clone(), responder);
+        let failure = consult(&service, &unpinned(&model)).expect_err("refused");
+        assert_eq!(failure.kind, FailureKind::NotConfigured);
+        assert!(failure.message.contains("more than one way"), "{failure}");
+        assert!(failure.message.contains("Nothing was sent"), "{failure}");
+        assert!(failure.message.contains("\"auth\""), "{failure}");
+        assert!(!failure.message.contains("sk-ant-metered"), "{failure}");
+        assert!(seen.lock().expect("seen").is_empty(), "no request was made");
+        // The panel and /advisor status say so before anything is asked.
+        let status = target_status(&catalog, &unpinned(&model).target());
+        assert_eq!(
+            status.problem.map(|problem| problem.kind),
+            Some(FailureKind::NotConfigured)
+        );
+
+        // Either choice, once it is written down, is honoured.
+        for (auth, kind) in [
+            (AuthMechanism::OauthLogin, BillingKind::Subscription),
+            (AuthMechanism::Environment, BillingKind::ApiUsage),
+        ] {
+            let outcome =
+                consult(&service, &settings_for("anthropic", &model, auth)).expect("advice");
+            assert_eq!(outcome.mechanism, auth);
+            assert_eq!(outcome.billing.kind, kind);
+        }
     }
 
     #[test]

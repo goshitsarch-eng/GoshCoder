@@ -772,7 +772,8 @@ def main() -> int:
     parser.add_argument(
         "--advisor-auth",
         default="",
-        help="pin the advisor's sign-in: oauth-login, stored-key, environment, gateway, ambient",
+        help="pin the advisor's sign-in: oauth-login, stored-key, environment, gateway, ambient. "
+        "Needed when the advisor's provider has both a login and an exported API key",
     )
     parser.add_argument("--binary", default=shutil.which("goshcoder") or "goshcoder")
     parser.add_argument("--tasks", default="", help="comma-separated; default: all (mock: slugify)")
