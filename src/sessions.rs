@@ -77,6 +77,9 @@ pub fn run_with_confirmation(
 ) -> Result<(), Box<dyn Error>> {
     match args.split_first() {
         None => list(store, cwd, &[], output, diagnostics),
+        // `goshcoder sessions --all`: with no subcommand named, flags are
+        // the list's, which is what the list's own hint tells people to type.
+        Some((flag, _)) if flag.starts_with('-') => list(store, cwd, args, output, diagnostics),
         Some((subcommand, rest)) => match subcommand.as_str() {
             "list" => list(store, cwd, rest, output, diagnostics),
             "show" => show(store, cwd, rest, output, diagnostics),
@@ -963,6 +966,44 @@ mod tests {
             })),
             ..Entry::default()
         }
+    }
+
+    /// The list says to type `--all` for every workspace, so that has to
+    /// work as typed, with or without `list` before it.
+    #[test]
+    fn the_flag_the_list_tells_people_to_use_works_without_naming_the_list() {
+        let root = temp_root("all-flag");
+        let store = Store::new(root.join("sessions"));
+        let mut writer = store
+            .create_with_id(root.join("elsewhere"), None, "session-elsewhere")
+            .expect("create");
+        writer
+            .append(assistant("work in another place"))
+            .expect("append");
+        writer.close().expect("close");
+        let here = root.join("here");
+
+        let listed = |arguments: &[&str]| {
+            let (mut output, mut diagnostics) = (Vec::new(), Vec::new());
+            let arguments = arguments
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect::<Vec<_>>();
+            run(&store, &here, &arguments, &mut output, &mut diagnostics).map(|()| {
+                (
+                    String::from_utf8(output).expect("text"),
+                    String::from_utf8(diagnostics).expect("text"),
+                )
+            })
+        };
+        let (_, hint) = listed(&[]).expect("lists");
+        assert!(hint.contains("use --all to see every workspace"), "{hint}");
+        let (bare, _) = listed(&["--all"]).expect("the flag alone");
+        assert!(bare.contains("session-elsewhere"), "{bare}");
+        let (named, _) = listed(&["list", "--all"]).expect("the flag with the subcommand");
+        assert_eq!(bare, named);
+        assert!(listed(&["--nope"]).is_err());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -464,9 +464,9 @@ pub(crate) fn cloudflare_credential_fields(
 /// What to say to someone who tries to give GoshCoder a credential for a
 /// coding agent it runs: there is none to give.
 fn agent_sign_in_note(provider: &Provider) -> String {
-    let program = crate::agents::program(&provider.id);
+    let command = crate::agents::sign_in_command(&provider.id);
     format!(
-        "{name} is a coding agent GoshCoder runs for you. It keeps its own sign-in, and GoshCoder takes no key or login for it: run `{program}` in a terminal and sign in there, then choose one of its models ({id}/…).",
+        "{name} is a coding agent GoshCoder runs for you. It keeps its own sign-in, and GoshCoder takes no key or login for it: run `{command}` in a terminal and sign in there, then choose one of its models ({id}/…).",
         name = provider.name,
         id = provider.id
     )
@@ -476,9 +476,9 @@ pub(crate) fn provider_setup_hint(provider: &Provider) -> String {
     // Nothing is set or stored for an agent GoshCoder runs; its variables
     // are listed to say who pays, not to be set.
     if provider.auth_kind == AuthKind::Agent {
-        let program = crate::agents::program(&provider.id);
+        let command = crate::agents::sign_in_command(&provider.id);
         return format!(
-            "not installed: install it, run `{program}` once and sign in there; GoshCoder then runs it for you"
+            "not installed: install it, run `{command}` once and sign in there; GoshCoder then runs it for you"
         );
     }
     let environment = provider.env_keys.join(" or ");
@@ -664,6 +664,8 @@ mod tests {
             ("antigravity", "`agy`"),
             ("codex-cli", "`codex`"),
             ("claude-code", "`claude`"),
+            ("copilot-cli", "`copilot login`"),
+            ("kiro-cli", "`kiro-cli login`"),
         ] {
             let listed = catalog.provider(provider).expect("an agent");
             let hint = provider_setup_hint(&listed);

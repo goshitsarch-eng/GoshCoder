@@ -29,9 +29,8 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.1.0 (2026-12-09): see **After 1.1.0**, **1.1.0**, **1.0.0**,
-**0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The work under **After
-1.1.0** is on the feature branch and in no release yet. The handbook is still the 0.7.0 edition, plus the
+State for 1.2.0 (2026-12-09): see **1.2.0**, **1.1.0**, **1.0.0**,
+**0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
 two Advisor units and their screenshots, which describe the advisor as
 1.0.0 ships it; its **Audit findings** chapter ends every finding with its
 resolution.
@@ -109,7 +108,7 @@ something goes wrong:
 | Tools and workspace confinement | `src/tools.rs` |
 | Gateways | `src/omniroute.rs`, `src/aperture*.rs`, session start in `src/runtime.rs` |
 | Grok CLI provider (pi-grok-cli) | `src/grok_cli.rs`, `src/grok_imagine.rs`, `src/grok_accounts.rs`; OAuth deltas in `src/oauth.rs`, request hooks in `providers.rs` |
-| Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (one driver each), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
+| Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (the drivers; `acp` serves Antigravity, Copilot CLI and Kiro by `Profile`), `src/attachments.rs` (pictures named with `@`), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
 | Model advisor | `src/advisor.rs` (settings, two-layer store, request and prompts, redaction, the one tool-less request), `src/advisor_policy.rs` (the deterministic tracker and gates), `src/advisor_runtime.rs` (session wiring, tools, digest, session log), `src/advisor_ui.rs` (panel, `/advisor`, sidebar, cards); `scripts/advisor-eval.py` |
 | Fullscreen interface | `src/state.rs` (editor/palette), `src/ui.rs` (rendering), `src/main.rs` (event loop, slash commands), `src/tui_login.rs` (`/login` inside the interface) |
 | Line-mode chat | `src/line_editor.rs` (raw-mode prompt, Ctrl-C handling) |
@@ -411,34 +410,95 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
-### After 1.1.0 (unreleased): permissions, planning, context, and no `meta-muse`
+### 1.2.0, 2026-12: six agents, full permissions, pictures, and no `meta-muse`
 
-On `claude/gosher-cross-provider-advisor-iofen6`; not on `main`, in no
-release. All of it is about the coding agents GoshCoder runs, documented in
-the reference under **Full permissions**, **Planning** and **Context and
-compaction**.
+All of it is about the coding agents GoshCoder runs, except pictures, which
+are for every model. Documented in the reference under **Coding agents
+GoshCoder runs for you** (**Full permissions**, **Planning**, **Context and
+compaction**, **Pictures**, **The vendors' terms**).
+
+- **Two more agents: GitHub Copilot CLI (`copilot-cli`) and Kiro
+  (`kiro-cli`)**, both over the Agent Client Protocol, which each vendor
+  documents for third-party clients (the reference quotes them). There is no
+  product named "Kiro Code"; the user meant Kiro's CLI. `agents_acp.rs` is
+  now one driver with a `Profile` per agent (`ANTIGRAVITY`, `COPILOT`,
+  `KIRO`): program, arguments, how it is given full permissions
+  (`Full::Launch` flags for a run of its own, `Full::Preset` sent with the
+  session, `Full::Answered` here), the arguments of a read-only run
+  (`reading`), whether it takes a compact command, whether it can be
+  steered. `Runs` keeps up to three runs of a program (`Serving::Asking`,
+  `Approving`, `Reading`) and `Runs::serves` decides which serves a session;
+  never serve a consultation or a plan from the approving run. A new agent
+  that speaks the protocol is a `Profile`, a provider definition in
+  `catalog.rs`, an entry in `data/catalog_extra.json`, a launcher over
+  `tests/agents/programs/acp_standin.py`, and a row in `AGENTS` in
+  `tests/driven_agents.rs`. **Rules that came with them:** never call
+  `authenticate`, never offer to supply a credential (Kiro's
+  `--auth-method=client` is exactly that; do not use it), and say which
+  variables change who pays (`COPILOT_BILLING_ENVIRONMENT`).
+- **Antigravity and Kiro cannot be held to reading.** Neither has a
+  read-only mode over the protocol and both write in the workspace without
+  asking by default. `Session::holds_to_reading` says so, the bridge warns
+  once when such an agent plans, and the reference's read-only table has an
+  "Enforced by" column. Copilot CLI is held by a third run started with
+  `--deny-tool=shell --deny-tool=write`. If either vendor documents a
+  read-only switch, use it and flip `holds_to_reading`.
+- **The yolo setting.** `/permissions` is a picker (`ask`, `full`,
+  `full always`, `ask always`). The two `always` choices save
+  `{"permissions":"full"}` or remove it in `extensions/agent-settings.json`
+  in the agent directory (`agents::saved_permissions`, `save_permissions`,
+  mode 0600); `prepare_session_with_advisor` applies it when no flag was
+  given, with a startup notice. The user asked for this setting, which is
+  why the rule below now allows it. It brings no tools.
+- **Pictures** (`src/attachments.rs`). GoshCoder had no way to attach one.
+  `@path` in what the user typed (quoted, `~`, `file://`) is a picture when
+  the file's first bytes say PNG, JPEG, GIF or WebP; 5 MiB each, ten a
+  message; a paste that is only pictures' paths becomes mentions
+  (`attachments::dropped`, which is what dragging a file onto a terminal
+  produces). `pictures_for` in `main.rs` reads **what was typed, before a
+  template or skill is expanded**, in all three modes: text GoshCoder did
+  not get from the user must never attach a file. A model that takes no
+  pictures stops the message. Drivers: `Session::send_with` and
+  `takes_images`; each agent's own form is in its driver (`user_content`,
+  `user_input`, the Muse `turn/start` parts, the protocol's `image` block
+  when `promptCapabilities.image`). The bridge's digest of the conversation
+  counts a picture by type, length and both ends, so text-only digests are
+  what they were.
+- **Away and back.** When another model answered between two of an agent's
+  turns, the agent is told what was said (`agents::conversation_between`)
+  instead of being left with a gap.
+- **Fixes from the full pass:** a protocol agent's `available_commands_update`
+  or `usage_update` that arrived before its session was registered was
+  dropped (`Hub::early` now keeps the last 32 and replays them); `Settled`
+  could be lost when an agent ended the turn the moment it was cancelled
+  (`withdraw_requests` says it first); `goshcoder sessions --all` without a
+  subcommand; a bare `/resume` opens the picker in the fullscreen
+  interface; unknown commands suggest the nearest one.
 
 - **What a session may do without asking** is `agents::Permissions`:
   `ReadOnly`, `Ask`, `Full`. A consultation is always `ReadOnly`. The work
   is `ReadOnly` while Planner is planning (the bridge sees
   `planner_submit_plan` among the request's tools) and otherwise the level
-  the user chose for the session, `Ask` unless they said `Full`
-  (`-yolo`, `-agent-permissions full`, `/permissions full`). **`Full` is
-  only ever the user's explicit choice for one session.** Do not add a
-  settings key, a project setting or an environment variable for it, and do
-  not let a consultation or a planning phase have it. Each driver maps the
+  the user chose, `Ask` unless they said `Full` (`-yolo`,
+  `-agent-permissions full`, `/permissions full`, or the setting they saved
+  with `/permissions full always`). **`Full` is only ever the user's own
+  choice, made at their keyboard or saved in their own agent directory.** Do
+  not add a project setting or an environment variable for it, do not read
+  it from anywhere a repository can write, and do not let a consultation or
+  a planning phase have it. Each driver maps the
   three levels to the agent's own modes (`Session::set_permissions` where a
   session can change, a new session where it cannot); a remembered session
   is resumed only at the level it was left at. **`Full` means the agent's
   own allow-everything mode** (the user was explicit: "not just no prompts
   but it's allow all and full tool access"): Claude Code
   `--permission-mode bypassPermissions` with no tool limits, Muse Code's
-  `:unrestricted` profile, Codex `never` + `dangerFullAccess`, and
-  Antigravity `agy acp --dangerously-skip-permissions`. That last flag is
-  for a whole run of the agent, so `agents_acp::Runs` keeps two (`asking`,
-  `approving`) and only `Role::Coding` at `Full` is ever served by the
-  second; a session moves between them by `session/close` and
-  `session/resume`. Do not serve a consultation or a planning session from
+  `:unrestricted` profile, Codex `never` + `dangerFullAccess`,
+  Antigravity `agy acp --dangerously-skip-permissions`, Copilot CLI
+  `copilot --acp --allow-all`, and Kiro's `allow-all` policy preset. A
+  launch flag is for a whole run of the agent, so `agents_acp::Runs` keeps
+  separate runs and only `Role::Coding` at `Full` is ever served by the
+  approving one; a session moves between them by `session/close` and
+  `session/resume` (or `session/load`). Do not serve a consultation or a planning session from
   the approving run. A mode the agent refuses fails the turn; never fall
   back to a lesser one or set anything (`IS_SANDBOX` and the like) to get
   round a refusal. What an agent still asks in its mode (Claude Code: ask
@@ -462,7 +522,8 @@ compaction**.
   `turns.rs`): compacting GoshCoder's record would change the digest the
   bridge keeps of the conversation and start a new agent session. `/compact`
   goes to `Bridge::compact`, which calls `Session::compact` (Claude Code,
-  Muse Code, Codex; Antigravity has none). Drivers report the agent's
+  Muse Code, Codex, and Copilot CLI by its `/compact` command once listed;
+  Antigravity and Kiro have none). Drivers report the agent's
   context size as `Event::Window`; the bridge keeps it per `provider/model`
   for the gauge (`Bridge::window`), in memory only.
 - **Model names.** `Catalog::model` passes a name the catalog does not list
@@ -477,7 +538,7 @@ compaction**.
   subscription works only through Muse Code, and `muse-code` runs Muse Code.
   A `meta-muse` credential left in `auth.json` is ignored, and `auth logout`
   now removes a stored credential for a provider this version does not
-  have. Counts are 49 providers and 1,697 models. **Still open, for the
+  have. Counts are 51 providers and 1,699 models. **Still open, for the
   owner:** the `meta` provider's own login (ported with the other OAuth
   logins) signs in at auth.meta.com by device code and mints a Model API key
   at `api.meta.ai/muse-code/key`, with the same client id the removed flow
@@ -487,9 +548,14 @@ compaction**.
   of permissions restarts it) could end the turn of the run that replaced
   it. Each run now has a generation, and a reader thread ignores a run that
   is no longer current.
-- **Tests added:** `tests/driven_agents.rs` now also runs full permissions,
-  a plan turned back, revised, approved and carried out, and the model and
-  thinking level asked for, for all four stand-ins.
+- **Tests added:** `tests/driven_agents.rs` now also runs full permissions
+  (by flag and saved, and that a project cannot save them), a plan turned
+  back, revised, approved and carried out, the model and thinking level
+  asked for, and a picture named in the prompt, for all six stand-ins.
+- **Not done, and nothing here shows otherwise:** no real agent has been
+  run. Copilot CLI's protocol server is in public preview, and Kiro's FAQ
+  speaks of "ACP compatible IDEs"; both are quoted in the reference with the
+  open point stated.
 
 ### 1.1.0, 2026-12: coding agents GoshCoder runs
 

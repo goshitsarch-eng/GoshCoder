@@ -1039,6 +1039,7 @@ pub fn dynamic_palette_argument(input: &str) -> Option<&str> {
         "/resume ",
         "/advisor model ",
         "/advisor policy ",
+        "/permissions ",
     ]
     .into_iter()
     .find_map(|prefix| input.strip_prefix(prefix))
@@ -1109,7 +1110,7 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
     ),
     (
         "/permissions",
-        "Whether a coding agent asks before a step",
+        "Let coding agents run without asking (yolo), or not",
         false,
     ),
     ("/planner", "Toggle planning mode", true),
@@ -1644,6 +1645,8 @@ mod tests {
         assert_eq!(suggestions[0].label, "anthropic/claude-sonnet-5");
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(dynamic_palette_argument("/thinking "), Some(""));
+        assert_eq!(dynamic_palette_argument("/permissions "), Some(""));
+        assert_eq!(dynamic_palette_argument("/permissions"), None);
         assert_eq!(dynamic_palette_argument("/help"), None);
     }
 

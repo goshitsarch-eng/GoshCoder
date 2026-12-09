@@ -211,9 +211,10 @@ impl fmt::Display for CatalogError {
                 {
                     Some(definition) => {
                         let program = crate::agents::program(provider_id);
+                        let sign_in = crate::agents::sign_in_command(provider_id);
                         write!(
                             formatter,
-                            "{} is not installed, or `{program}` is not on PATH. Install it, run `{program}` once in a terminal and sign in there, then try again.",
+                            "{} is not installed, or `{program}` is not on PATH. Install it, run `{sign_in}` once in a terminal and sign in there, then try again.",
                             definition.name
                         )
                     }
@@ -622,6 +623,30 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         id: crate::agents_codex::PROVIDER_ID,
         name: "Codex",
         base_url: "agent:codex",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // GitHub Copilot CLI uses a GitHub token from the environment in place
+    // of the account it is signed in to, and a model provider of the
+    // user's own when one is configured. GoshCoder sets none of these and
+    // passes the environment on as it is.
+    ProviderDefinition {
+        id: crate::agents_acp::COPILOT_PROVIDER_ID,
+        name: "GitHub Copilot CLI",
+        base_url: "agent:copilot",
+        key_name: "",
+        env_keys: &crate::agents_acp::COPILOT_BILLING_ENVIRONMENT,
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
+    // Kiro uses its stored sign-in before `KIRO_API_KEY`, and a key spends
+    // the same subscription's credits, so no variable changes who pays.
+    ProviderDefinition {
+        id: crate::agents_acp::KIRO_PROVIDER_ID,
+        name: "Kiro",
+        base_url: "agent:kiro",
         key_name: "",
         env_keys: &[],
         auth_kind: AuthKind::Agent,
@@ -3975,6 +4000,7 @@ fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
         crate::agents_muse::PROVIDER_ID => Some("meta"),
         crate::agents_codex::PROVIDER_ID => Some("openai-codex"),
         crate::agents_claude::PROVIDER_ID => Some("anthropic"),
+        crate::agents_acp::COPILOT_PROVIDER_ID => Some("github-copilot"),
         crate::agents_acp::PROVIDER_ID => Some("google"),
         _ => None,
     }

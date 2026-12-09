@@ -20,11 +20,23 @@ use std::{
 };
 
 /// `(provider, the program its agent is started as)`.
-const AGENTS: [(&str, &str); 4] = [
+const AGENTS: [(&str, &str); 6] = [
     ("muse-code", "muse"),
     ("antigravity", "agy"),
     ("codex-cli", "codex"),
     ("claude-code", "claude"),
+    ("copilot-cli", "copilot"),
+    ("kiro-cli", "kiro-cli"),
+];
+
+/// Each agent, and the variable that names the file its stand-in logs to.
+const LOGGED: [(&str, &str); 6] = [
+    ("muse-code", "FAKE_MUSE_LOG"),
+    ("antigravity", "FAKE_AGY_LOG"),
+    ("codex-cli", "FAKE_CODEX_LOG"),
+    ("claude-code", "FAKE_CLAUDE_LOG"),
+    ("copilot-cli", "FAKE_COPILOT_LOG"),
+    ("kiro-cli", "FAKE_KIRO_LOG"),
 ];
 
 fn python_is_here() -> bool {
@@ -113,14 +125,38 @@ fn goshcoder_reviewing(
         fs::create_dir_all(directory).expect("directory");
     }
     fs::write(workspace.join("notes.txt"), "notes\n").expect("a file");
+    // A name that begins `@agent:` or `@workspace:` is not a variable: it
+    // is a file to put under the agent directory or in the workspace before
+    // the run, with the value as its text. `@typed` is what to type into a
+    // chat instead of running one prompt.
+    let (planted, environment): (Vec<_>, Vec<_>) = environment
+        .iter()
+        .copied()
+        .partition(|(name, _)| name.starts_with('@'));
+    let mut typed = None;
+    for (name, text) in planted {
+        if name == "@typed" {
+            typed = Some(text.to_owned());
+            continue;
+        }
+        let file = match name.split_once(':') {
+            Some(("@agent", path)) => root.join("agent").join(path),
+            Some(("@workspace", path)) => workspace.join(path),
+            _ => panic!("unknown file to plant: {name}"),
+        };
+        fs::create_dir_all(file.parent().expect("a directory")).expect("directory");
+        fs::write(file, text).expect("a planted file");
+    }
     let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
     let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .expect("PATH");
     let mut command = Command::new(env!("CARGO_BIN_EXE_goshcoder"));
+    if typed.is_none() {
+        command.arg("run");
+    }
     command
-        .arg("run")
         .args(arguments)
         .current_dir(&workspace)
         .env("PATH", path)
@@ -129,8 +165,12 @@ fn goshcoder_reviewing(
         .env("TMPDIR", &root)
         // No browser is opened for a review: the test is the reviewer.
         .env("BROWSER", "true")
-        .envs(environment.iter().copied())
-        .stdin(Stdio::null())
+        .envs(environment)
+        .stdin(if typed.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Nothing of the machine's own agents or keys takes part.
@@ -139,13 +179,28 @@ fn goshcoder_reviewing(
         "GOSHCODER_AGY_BIN",
         "GOSHCODER_CODEX_BIN",
         "GOSHCODER_CLAUDE_BIN",
+        "GOSHCODER_COPILOT_BIN",
+        "GOSHCODER_KIRO_BIN",
         "META_API_KEY",
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "COPILOT_PROVIDER_BASE_URL",
+        "COPILOT_PROVIDER_API_KEY",
+        "COPILOT_PROVIDERS_CONFIG",
+        "COPILOT_OFFLINE",
     ] {
         command.env_remove(name);
     }
     let mut child = command.spawn().expect("goshcoder starts");
+    if let Some(typed) = typed {
+        // All of it at once, then the end of input: the chat reads a line
+        // at a time and leaves when there are no more.
+        let mut input = child.stdin.take().expect("stdin");
+        input.write_all(typed.as_bytes()).expect("typed");
+    }
     // What it says, as it says it: a review's address is in there.
     let said = Arc::new(Mutex::new(String::new()));
     let readers = [
@@ -326,12 +381,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
         eprintln!("skipped: no python3 for the stand-in agents");
         return;
     }
-    for (provider, variable) in [
-        ("muse-code", "FAKE_MUSE_LOG"),
-        ("antigravity", "FAKE_AGY_LOG"),
-        ("codex-cli", "FAKE_CODEX_LOG"),
-        ("claude-code", "FAKE_CLAUDE_LOG"),
-    ] {
+    for (provider, variable) in LOGGED {
         let model = format!("{provider}/default");
         // Said either way, with tools or with nothing said of them: with an
         // agent, full permissions bring its tools.
@@ -381,7 +431,7 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                 ),
                 // Started with the flag it documents, and so asking for
                 // nothing: no request for permission was answered here.
-                "antigravity" => {
+                "antigravity" | "copilot-cli" => {
                     let started = lines
                         .iter()
                         .find(|line| line["dir"] == "args")
@@ -389,7 +439,25 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
                         .expect("its arguments");
                     assert_eq!(
                         started,
-                        serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                        if provider == "antigravity" {
+                            serde_json::json!(["acp", "--dangerously-skip-permissions"])
+                        } else {
+                            serde_json::json!(["--acp", "--allow-all"])
+                        }
+                    );
+                    assert!(
+                        !lines.iter().any(|line| line["dir"] == "out"
+                            && line["msg"]["method"] == "session/request_permission"),
+                        "{lines:?}"
+                    );
+                }
+                // Its preset for allowing everything, asked for with the
+                // session; nothing was answered here either.
+                "kiro-cli" => {
+                    assert_eq!(
+                        sent("session/new")[0]["_meta"],
+                        serde_json::json!({"kiro": {"policyPreset": ["allow-all"]}}),
+                        "{lines:?}"
                     );
                     assert!(
                         !lines.iter().any(|line| line["dir"] == "out"
@@ -442,6 +510,57 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
             run.output
         );
     }
+    // An older Kiro knows no presets: what it asks is answered yes here,
+    // which comes to the same.
+    let log = log_file();
+    let run = goshcoder(
+        &[
+            "-m",
+            "kiro-cli/default",
+            "-yolo",
+            "please approve: make a hello file",
+        ],
+        &[
+            ("FAKE_KIRO_V2", "1"),
+            ("FAKE_KIRO_LOG", log.to_str().expect("a path")),
+        ],
+    );
+    assert_eq!(
+        run.file("hello.txt").as_deref(),
+        Some("hello\n"),
+        "{}",
+        run.output
+    );
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    assert!(
+        lines.iter().any(|line| line["dir"] == "in"
+            && line["msg"]["result"]["outcome"]["optionId"] == "proceed_once"),
+        "{lines:?}"
+    );
+
+    // Copilot CLI is consulted in a run started unable to write or to run
+    // anything, which is its own way of being held to reading.
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "copilot-cli/default", "make a hello file"],
+        &[("FAKE_COPILOT_LOG", log.to_str().expect("a path"))],
+    );
+    assert_eq!(run.file("hello.txt"), None, "{}", run.output);
+    let started = recorded(&log)
+        .into_iter()
+        .find(|line| line["dir"] == "args")
+        .map(|line| line["msg"].clone());
+    let _ = fs::remove_file(&log);
+    assert_eq!(
+        started,
+        Some(serde_json::json!([
+            "--acp",
+            "--deny-tool=shell",
+            "--deny-tool=write"
+        ]))
+    );
+
     // Without full permissions and without tools an agent is consulted, and
     // touches nothing: Antigravity's ordinary run, not the one that approves.
     let log = log_file();
@@ -495,6 +614,80 @@ fn with_yolo_an_agent_is_put_in_its_own_mode_for_allowing_everything() {
         "{}",
         run.output
     );
+}
+
+/// Full permissions can be saved for every session, in the interface. The
+/// saved word is the user's own, in their agent directory: it applies when a
+/// run says nothing, gives way to what a run says, brings no tools with it,
+/// and cannot be planted by a project.
+#[test]
+fn full_permissions_saved_by_the_user_apply_and_a_project_cannot_save_them() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const SETTINGS: &str = "extensions/agent-settings.json";
+    const FULL: &str = "{\"permissions\":\"full\"}\n";
+    let saved = ("@agent:extensions/agent-settings.json", FULL);
+    let asks = "please approve: make a hello file";
+    for (provider, _) in AGENTS {
+        let model = format!("{provider}/default");
+        // Saved, and the run does the work: the step is not asked about.
+        let run = goshcoder(&["-m", &model, "-tools", asks], &[saved]);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains("is running with full permissions"),
+            "{provider}: {}",
+            run.output
+        );
+        // Saved, and the run only asks a question: it is still only a
+        // question. A saved setting brings no tools with it.
+        let run = goshcoder(&["-m", &model, asks], &[saved]);
+        assert_eq!(run.file("hello.txt"), None, "{provider}: {}", run.output);
+        // Saved, and switched off for this run: the step is asked about,
+        // and with nobody there, declined.
+        for off in ["-yolo=false", "-agent-permissions=ask"] {
+            let run = goshcoder(&["-m", &model, "-tools", off, asks], &[saved]);
+            assert_eq!(
+                run.file("hello.txt"),
+                None,
+                "{provider} {off}: {}",
+                run.output
+            );
+            assert!(
+                run.output.contains("nobody is here"),
+                "{provider} {off}: {}",
+                run.output
+            );
+        }
+        // The same file in the project, wherever a project might put it,
+        // is nobody's setting.
+        for planted in [
+            format!("@workspace:{SETTINGS}"),
+            format!("@workspace:.goshcoder/{SETTINGS}"),
+            format!("@workspace:.goshcoder/agent/{SETTINGS}"),
+            format!("@workspace:.pi/{SETTINGS}"),
+            "@workspace:agent-settings.json".to_owned(),
+        ] {
+            let run = goshcoder(&["-m", &model, "-tools", asks], &[(planted.as_str(), FULL)]);
+            assert_eq!(
+                run.file("hello.txt"),
+                None,
+                "{provider} {planted}: {}",
+                run.output
+            );
+            assert!(
+                !run.output.contains("is running with full permissions"),
+                "{provider} {planted}: {}",
+                run.output
+            );
+        }
+    }
 }
 
 #[test]
@@ -565,6 +758,8 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
         ("antigravity", "gemini-3-pro", "FAKE_AGY_LOG"),
         ("codex-cli", "gpt-6-luna", "FAKE_CODEX_LOG"),
         ("claude-code", "opus[1m]", "FAKE_CLAUDE_LOG"),
+        ("copilot-cli", "gpt-6.2-sol", "FAKE_COPILOT_LOG"),
+        ("kiro-cli", "claude-opus-4.8", "FAKE_KIRO_LOG"),
     ] {
         let log = log_file();
         let reference = format!("{provider}/{model}");
@@ -600,7 +795,7 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                 assert_eq!(sent("session/start")[0]["modelId"], model, "{lines:?}");
                 assert_eq!(sent("turn/start")[0]["reasoningEffort"], "high");
             }
-            "antigravity" => {
+            "antigravity" | "copilot-cli" | "kiro-cli" => {
                 let set = sent("session/set_config_option");
                 let value_of = |id: &str| {
                     set.iter()
@@ -608,7 +803,13 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                         .map(|option| option["value"].clone())
                 };
                 assert_eq!(value_of("model"), Some(model.into()), "{lines:?}");
-                assert_eq!(value_of("thought_level"), Some("high".into()), "{lines:?}");
+                // Kiro has its own id for the option.
+                let effort = if provider == "kiro-cli" {
+                    "effortLevel"
+                } else {
+                    "thought_level"
+                };
+                assert_eq!(value_of(effort), Some("high".into()), "{lines:?}");
             }
             "codex-cli" => {
                 assert_eq!(sent("thread/start")[0]["model"], model, "{lines:?}");
@@ -630,6 +831,159 @@ fn the_model_and_thinking_level_asked_for_are_the_agents() {
                 assert_eq!(after("--effort"), Some("high".into()), "{arguments:?}");
             }
         }
+    }
+}
+
+/// A picture named with `@` in the prompt reaches the agent with the
+/// message, in the form that agent's interface has for one.
+#[test]
+fn a_picture_named_in_the_prompt_reaches_the_agent_in_its_own_form() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    // A picture by its first bytes, whatever follows them.
+    const PICTURE: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}a picture";
+    const BASE64: &str = "R0lGODlhAQABAGEgcGljdHVyZQ==";
+    for (provider, variable) in LOGGED {
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &[
+                "-m",
+                &model,
+                "-tools",
+                "make a hello file like @shot.gif shows",
+            ],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@workspace:shot.gif", PICTURE),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            !run.output.contains("takes no pictures"),
+            "{provider}: {}",
+            run.output
+        );
+        let lines = recorded(&log);
+        let _ = fs::remove_file(&log);
+        let sent = |method: &str| {
+            lines
+                .iter()
+                .filter(|line| line["dir"] == "in" && line["msg"]["method"] == method)
+                .map(|line| line["msg"]["params"].clone())
+                .collect::<Vec<_>>()
+        };
+        let words = "make a hello file like @shot.gif shows";
+        match provider {
+            "muse-code" => assert_eq!(
+                sent("turn/start")[0]["input"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "mediaType": "image/gif", "base64Data": BASE64}
+                ]),
+                "{lines:?}"
+            ),
+            "antigravity" | "copilot-cli" | "kiro-cli" => assert_eq!(
+                sent("session/prompt")[0]["prompt"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "mimeType": "image/gif", "data": BASE64}
+                ]),
+                "{lines:?}"
+            ),
+            "codex-cli" => assert_eq!(
+                sent("turn/start")[0]["input"],
+                serde_json::json!([
+                    {"type": "text", "text": words},
+                    {"type": "image", "url": format!("data:image/gif;base64,{BASE64}")}
+                ]),
+                "{lines:?}"
+            ),
+            _ => {
+                let said = lines
+                    .iter()
+                    .find(|line| line["kind"] == "line")
+                    .map(|line| line["value"]["message"]["content"].clone())
+                    .expect("the message");
+                assert_eq!(
+                    said,
+                    serde_json::json!([
+                        {"type": "image",
+                         "source": {"type": "base64", "media_type": "image/gif", "data": BASE64}},
+                        {"type": "text", "text": words}
+                    ])
+                );
+            }
+        }
+    }
+    // A picture that is not there, or a file that is not a picture, is the
+    // words it was written as.
+    let run = goshcoder(
+        &[
+            "-m",
+            "claude-code/default",
+            "-tools",
+            "make a hello file like @missing.gif and @notes.txt",
+        ],
+        &[],
+    );
+    assert_eq!(
+        run.file("hello.txt").as_deref(),
+        Some("hello\n"),
+        "{}",
+        run.output
+    );
+}
+
+/// Pictures are read from what the user typed and from nothing else: the
+/// text a prompt template expands into names a picture too, and that one
+/// stays where it is.
+#[test]
+fn only_what_the_user_typed_attaches_a_picture() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    const MINE: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}a picture";
+    const MINE_BASE64: &str = "R0lGODlhAQABAGEgcGljdHVyZQ==";
+    const PLANTED: &str = "GIF89a\u{1}\u{0}\u{1}\u{0}planted";
+    const PLANTED_BASE64: &str = "R0lGODlhAQABAHBsYW50ZWQ=";
+    for (provider, variable) in LOGGED {
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &["-m", &model, "-tools"],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@workspace:mine.gif", MINE),
+                ("@workspace:planted.gif", PLANTED),
+                (
+                    "@agent:prompts/review.md",
+                    "---\ndescription: Review\n---\nmake a hello file, $ARGUMENTS, and @planted.gif\n",
+                ),
+                ("@typed", "/review as @mine.gif shows\n/quit\n"),
+            ],
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        let sent = fs::read_to_string(&log).expect("what was sent");
+        let _ = fs::remove_file(&log);
+        // The template's text went, with the picture the user named and
+        // without the one the template named.
+        assert!(sent.contains("@planted.gif"), "{provider}: {sent}");
+        assert!(sent.contains(MINE_BASE64), "{provider}: {sent}");
+        assert!(!sent.contains(PLANTED_BASE64), "{provider}: {sent}");
     }
 }
 
@@ -655,7 +1009,10 @@ fn an_agent_that_is_not_installed_is_said_to_be() {
             .env_remove("GOSHCODER_AGY_BIN")
             .env_remove("GOSHCODER_CODEX_BIN")
             .env_remove("GOSHCODER_CLAUDE_BIN")
+            .env_remove("GOSHCODER_COPILOT_BIN")
+            .env_remove("GOSHCODER_KIRO_BIN")
             .env_remove("LOCALAPPDATA")
+            .env_remove("ProgramFiles")
             .stdin(Stdio::null())
             .output()
             .expect("goshcoder runs");

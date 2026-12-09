@@ -1193,6 +1193,19 @@ impl Session for MuseSession {
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        self.send_with(message, &[], effort)
+    }
+
+    fn takes_images(&self) -> bool {
+        true
+    }
+
+    fn send_with(
+        &mut self,
+        message: &str,
+        images: &[llm::ImageContent],
+        effort: &str,
+    ) -> Result<Running, Failure> {
         let mut words = message.to_owned();
         let instructions = std::mem::take(&mut self.instructions);
         if !instructions.trim().is_empty() {
@@ -1220,10 +1233,23 @@ impl Session for MuseSession {
         if window > 0 {
             self.shared.emit(Event::Window(window));
         }
+        // The words, then each picture as an `image` part: its base64 and
+        // its media type.
+        let mut input = Vec::with_capacity(images.len() + 1);
+        if !words.is_empty() || images.is_empty() {
+            input.push(json!({"type": "text", "text": words}));
+        }
+        input.extend(images.iter().map(|image| {
+            json!({
+                "type": "image",
+                "mediaType": image.mime_type,
+                "base64Data": image.data,
+            })
+        }));
         let mut params = json!({
             "commandId": command_id(),
             "sessionId": self.shared.session,
-            "input": [{"type": "text", "text": words}],
+            "input": input,
         });
         if !effort.is_empty() {
             params["reasoningEffort"] = json!(effort);
@@ -2083,6 +2109,34 @@ mod tests {
         );
         assert_eq!(context_window(&json!({"windowTokens": 0})), None);
         assert_eq!(context_window(&json!({})), None);
+    }
+
+    /// A turn's input is parts: the words, then each picture as an `image`
+    /// part with its base64 and media type.
+    #[test]
+    fn pictures_go_as_image_parts_after_the_words() {
+        let host = host(playing(|_, send| completed(send)));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        assert!(session.takes_images());
+        let picture = llm::ImageContent {
+            data: "AAAA".to_owned(),
+            mime_type: "image/webp".to_owned(),
+        };
+        collect(
+            &session
+                .send_with("what is this?", std::slice::from_ref(&picture), "")
+                .expect("turn")
+                .events,
+        );
+        collect(&session.send_with("", &[picture], "").expect("turn").events);
+        let part = json!({"type": "image", "mediaType": "image/webp", "base64Data": "AAAA"});
+        let turns = host.frames("turn/start");
+        assert_eq!(
+            turns[0]["params"]["input"],
+            json!([{"type": "text", "text": "what is this?"}, part])
+        );
+        assert_eq!(turns[1]["params"]["input"], json!([part]));
     }
 
     #[test]
