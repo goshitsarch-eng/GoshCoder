@@ -28,6 +28,11 @@ pub mod google_auth;
 mod line_editor;
 pub mod llm;
 pub mod markdown;
+pub mod mcp;
+pub mod mcp_client;
+pub mod mcp_config;
+pub mod mcp_http;
+pub mod mcp_manager;
 pub mod mistral;
 pub mod oauth;
 pub mod omni_cli;
@@ -163,11 +168,12 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   delete <name>        Delete a loop
 "
         .to_owned(),
-        "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. Trust is kept per repository root in the agent directory.\n".to_owned(),
+        "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. So do the MCP servers in its .mcp.json, which are programs the\nrepository chose. Trust is kept per repository root in the agent directory.\n".to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
         "auth" => return None,
-        "omni" | "aperture" => return None,
+        // These print their own.
+        "omni" | "aperture" | "mcp" => return None,
         _ => return None,
     })
 }
@@ -188,6 +194,7 @@ Usage:
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
   goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
+  goshcoder mcp <subcommand>         List, add, or remove your MCP servers
   goshcoder version                  Print the version
 
 `run` and `chat` speak `openai-completions`, `openai-responses`,
@@ -497,7 +504,7 @@ fn trust_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                 "No longer trusting"
             };
             println!(
-                "{verb} {}: its own SYSTEM.md, prompts and skills {} load.",
+                "{verb} {}: its own SYSTEM.md, prompts, skills and MCP servers {} load.",
                 root.display(),
                 if trusted { "now" } else { "no longer" }
             );
@@ -561,6 +568,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("sessions") => sessions::command(&args[1..]),
         Some("prompts") => prompts::command(&args[1..]),
         Some("trust") => trust_command(&args[1..]),
+        Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
@@ -584,6 +592,7 @@ fn unknown_command_message(command: &str) -> String {
         "sessions",
         "prompts",
         "trust",
+        "mcp",
         "version",
         "help",
     ];
@@ -4117,7 +4126,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4543,9 +4552,9 @@ fn dispatch_runtime_slash_command<'a>(
                 "status" => {
                     let paths = prepared.resource_paths();
                     let state = if paths.trust_project {
-                        "is trusted: its SYSTEM.md, prompts and skills load"
+                        "is trusted: its SYSTEM.md, prompts, skills and MCP servers load"
                     } else {
-                        "is not trusted: its SYSTEM.md, prompts and skills are not loaded"
+                        "is not trusted: its SYSTEM.md, prompts, skills and MCP servers are not loaded"
                     };
                     append_view_message(
                         view,
@@ -4563,17 +4572,44 @@ fn dispatch_runtime_slash_command<'a>(
                 Ok(resources) => {
                     let paths = prepared.resource_paths();
                     view.activity = "Project trust updated".to_owned();
+                    let servers = prepared
+                        .mcp_trust_note()
+                        .map(|note| format!(" {note}"))
+                        .unwrap_or_default();
                     append_view_message(
                         view,
                         MessageRole::Notice,
                         format!(
-                            "{verb} {}. Its own instructions apply to future turns.\n\n{}",
+                            "{verb} {}. Its own instructions apply to future turns.{servers}\n\n{}",
                             paths.project_root().display(),
                             resources.report(&paths).render()
                         ),
                     );
                 }
                 Err(error) => append_view_message(view, MessageRole::Error, error.to_string()),
+            }
+            CommandDispatch::Handled
+        }
+        "/mcp" => {
+            let (action, name) = rest
+                .split_once(char::is_whitespace)
+                .map_or((rest, ""), |(action, name)| (action, name.trim()));
+            match action {
+                "" | "list" | "status" => {
+                    append_view_message(view, MessageRole::Command, prepared.mcp_overview());
+                }
+                "reconnect" | "restart" => {
+                    match prepared.mcp_reconnect((!name.is_empty()).then_some(name)) {
+                        Ok(said) => {
+                            view.activity = "MCP servers".to_owned();
+                            append_view_message(view, MessageRole::Notice, said);
+                        }
+                        Err(error) => append_view_message(view, MessageRole::Error, error),
+                    }
+                }
+                _ => {
+                    append_view_message(view, MessageRole::Error, "usage: /mcp [reconnect [name]]")
+                }
             }
             CommandDispatch::Handled
         }

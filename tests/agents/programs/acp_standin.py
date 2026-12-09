@@ -6,7 +6,10 @@ Written from the protocol's specification (agentclientprotocol.com) and each
 vendor's page about its ACP server; these are test doubles, not the agents.
 Every frame received is appended to the file named by FAKE_<AGENT>_LOG, when
 set (AGY, COPILOT, KIRO, KIMI, VIBE, OPENCODE, GROK, DEVIN), and so are the
-arguments the program was started with.
+arguments the program was started with. With FAKE_ACP_MCP_HTTP set the agent
+says it takes MCP servers reached over HTTP (`mcpCapabilities.http`);
+otherwise it takes only ones that are programs, like an agent that says
+nothing of it.
 
 What a turn does is chosen by words in the prompt:
   "approve"     an edit that asks for permission before it writes hello.txt
@@ -351,6 +354,8 @@ def handle(message):
                "sessionCapabilities": flavour("sessions")}
         if FLAVOUR == "kiro" and not os.environ.get("FAKE_KIRO_V2"):
             can["_meta"] = {"kiro": {"extensionMethods": ["_kiro/session/compact", "_kiro/account/getUsage"]}}
+        if os.environ.get("FAKE_ACP_MCP_HTTP"):
+            can["mcpCapabilities"] = {"http": True, "sse": False}
         send({"id": request, "result": {
             "protocolVersion": 1,
             "agentCapabilities": can,

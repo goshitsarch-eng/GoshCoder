@@ -261,10 +261,11 @@ pub fn raw_tool_name(name: &str) -> &str {
 /// The file is only read. Upstream stopped registering the server in
 /// `mcp.json` when its Pi integration became native (v0.5.0) and now only
 /// looks for a leftover entry to point the user at it
-/// (`hasLegacyRegistration` in `pi/extension/index.ts`). Nothing in GoshCoder
-/// reads that file either, so an entry an earlier release wrote is reported,
-/// never rewritten. Unreadable, oversized, or malformed files count as no
-/// entry.
+/// (`hasLegacyRegistration` in `pi/extension/index.ts`). GoshCoder reads the
+/// file for the user's own servers (`crate::mcp_config`) but never starts
+/// an entry by this server's name from it, so one an earlier release wrote
+/// is reported, never rewritten, and the server is never registered twice.
+/// Unreadable, oversized, or malformed files count as no entry.
 pub fn has_legacy_registration(config_path: impl AsRef<Path>) -> bool {
     let Ok(file) = File::open(config_path.as_ref()) else {
         return false;

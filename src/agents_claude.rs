@@ -993,6 +993,11 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    /// `--mcp-config` names a file of servers for one run.
+    fn takes_mcp_servers(&self) -> bool {
+        true
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let resumed = spec.resume.is_some();
@@ -1014,9 +1019,10 @@ impl Driver for ClaudeDriver {
         // the helper that asks. Only the user can read them.
         let files = private_directory()?;
         let mut arguments = Vec::new();
-        let mut asking = Vec::new();
         let mut instructions = spec.instructions.trim().to_owned();
         let mut registration = None;
+        // The server a run asks its permission questions through.
+        let mut helper = None;
         match spec.role {
             Role::Consult => {
                 if !instructions.is_empty() {
@@ -1028,23 +1034,11 @@ impl Driver for ClaudeDriver {
                     let key = uuid::Uuid::now_v7().to_string();
                     registration =
                         Some(relay.register(&key, Arc::clone(&shared) as Arc<dyn Asked>));
-                    let config = files.join("mcp.json");
-                    let mut servers = Map::new();
-                    servers.insert(
-                        agents_relay::SERVER.to_owned(),
-                        json!({
-                            "command": self.helper.to_string_lossy(),
-                            "args": [agents_relay::SUBCOMMAND],
-                            "env": relay.environment(&key),
-                        }),
-                    );
-                    write_private(&config, &json!({"mcpServers": servers}).to_string())?;
-                    asking.extend([
-                        "--mcp-config".to_owned(),
-                        config.to_string_lossy().into_owned(),
-                        "--permission-prompt-tool".to_owned(),
-                        format!("mcp__{}__{}", agents_relay::SERVER, agents_relay::TOOL),
-                    ]);
+                    helper = Some(json!({
+                        "command": self.helper.to_string_lossy(),
+                        "args": [agents_relay::SUBCOMMAND],
+                        "env": relay.environment(&key),
+                    }));
                 }
             }
         }
@@ -1059,12 +1053,15 @@ impl Driver for ClaudeDriver {
         if let Some(model) = spec.model_choice() {
             arguments.extend(["--model".to_owned(), model.to_owned()]);
         }
-        Ok(Box::new(ClaudeSession {
+        let mut session = ClaudeSession {
             launcher: Arc::clone(&self.launcher),
             shared,
             cwd,
             arguments,
-            asking,
+            asking: Vec::new(),
+            helper,
+            servers: Vec::new(),
+            left_out: Vec::new(),
             permissions: match spec.role {
                 Role::Consult => Permissions::ReadOnly,
                 Role::Coding => spec.permissions,
@@ -1073,7 +1070,11 @@ impl Driver for ClaudeDriver {
             process: None,
             stop_grace: self.stop_grace,
             _registration: registration,
-        }))
+        };
+        if spec.role == Role::Coding {
+            session.point_at_servers(&spec.mcp_servers)?;
+        }
+        Ok(Box::new(session))
     }
 }
 
@@ -1128,8 +1129,16 @@ struct ClaudeSession {
     cwd: PathBuf,
     /// What every run of this session is started with.
     arguments: Vec<String>,
-    /// What points a run at the helper that asks the user.
+    /// What points a run that may act at its MCP servers: the helper that
+    /// asks the user, and the user's own. A run that only reads gets none
+    /// of it.
     asking: Vec<String>,
+    /// The helper's entry in the file of servers.
+    helper: Option<Value>,
+    /// The user's MCP servers the file was written for, and the ones of
+    /// them it could not hold, each with why.
+    servers: Vec<agents::McpServer>,
+    left_out: Vec<String>,
     /// What the next run may do without asking.
     permissions: Permissions,
     files: PathBuf,
@@ -1139,6 +1148,64 @@ struct ClaudeSession {
 }
 
 impl ClaudeSession {
+    /// Writes the file of MCP servers a run that may act is pointed at
+    /// (`--mcp-config`): the user's own, in Claude Code's shape, and the
+    /// helper that asks for permission, under the name kept for it. The
+    /// file holds whatever the user put in `env` and `headers`; like every
+    /// file of the session it is the user's alone to read and goes when
+    /// the session does.
+    fn point_at_servers(&mut self, servers: &[agents::McpServer]) -> Result<(), Failure> {
+        use crate::mcp_config::Transport;
+        let mut entries = Map::new();
+        let mut left_out = Vec::new();
+        for server in servers {
+            let entry = match &server.transport {
+                // Claude Code's file has a command, its arguments and its
+                // environment, and nowhere to say where it runs.
+                Transport::Stdio { cwd: Some(_), .. } => {
+                    left_out.push(format!(
+                        "{} (it is set to run in a directory of its own, which {NAME} cannot be told)",
+                        server.name
+                    ));
+                    continue;
+                }
+                Transport::Stdio {
+                    command, args, env, ..
+                } => json!({"command": command, "args": args, "env": env}),
+                Transport::Http { url, headers } => {
+                    json!({"type": "http", "url": url, "headers": headers})
+                }
+                Transport::Sse { url, headers } => {
+                    json!({"type": "sse", "url": url, "headers": headers})
+                }
+            };
+            entries.insert(server.name.clone(), entry);
+        }
+        // Last, so that nothing takes the helper's name.
+        if let Some(helper) = &self.helper {
+            entries.insert(agents_relay::SERVER.to_owned(), helper.clone());
+        }
+        let mut asking = Vec::new();
+        if !entries.is_empty() {
+            let config = self.files.join("mcp.json");
+            write_private(&config, &json!({"mcpServers": entries}).to_string())?;
+            asking.extend([
+                "--mcp-config".to_owned(),
+                config.to_string_lossy().into_owned(),
+            ]);
+        }
+        if self.helper.is_some() {
+            asking.extend([
+                "--permission-prompt-tool".to_owned(),
+                format!("mcp__{}__{}", agents_relay::SERVER, agents_relay::TOOL),
+            ]);
+        }
+        self.asking = asking;
+        self.servers = servers.to_vec();
+        self.left_out = left_out;
+        Ok(())
+    }
+
     /// The running program, started (or started again, continuing the
     /// session) if there is none or the reasoning level changed.
     fn process(&mut self, effort: &str) -> Result<Arc<Process>, Failure> {
@@ -1304,13 +1371,33 @@ impl Session for ClaudeSession {
     /// The mode is set when a run starts, so the run is ended; the next
     /// message starts another that continues the session.
     fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
-        if self.permissions != permissions {
+        let servers = self.servers.clone();
+        self.set_permissions_with(permissions, &servers)
+    }
+
+    /// The servers are named when a run starts too: the file is written
+    /// again, and the next run is pointed at it.
+    fn set_permissions_with(
+        &mut self,
+        permissions: Permissions,
+        servers: &[agents::McpServer],
+    ) -> Result<bool, Failure> {
+        let mut changed = self.permissions != permissions;
+        if servers != self.servers.as_slice() {
+            self.point_at_servers(servers)?;
+            changed = true;
+        }
+        if changed {
             self.permissions = permissions;
             if let Some(process) = self.process.take() {
                 process.stop(self.stop_grace);
             }
         }
         Ok(true)
+    }
+
+    fn mcp_left_out(&self) -> Vec<String> {
+        self.left_out.clone()
     }
 
     /// `/compact` is a command Claude Code runs itself, sent as a message,
@@ -1538,6 +1625,7 @@ mod tests {
             },
             resume: None,
             instructions: String::new(),
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -1951,6 +2039,205 @@ mod tests {
         session.close();
         assert_eq!(answer_from(helper)["behavior"], "deny");
         assert!(!config.exists());
+    }
+
+    /// The user's MCP servers go in the file a run that may act is pointed
+    /// at, in Claude Code's own shape and beside the helper that asks; a
+    /// run that only reads is pointed at no file at all.
+    #[test]
+    fn the_users_mcp_servers_are_in_the_file_a_run_that_may_act_is_pointed_at() {
+        use crate::mcp_config::Transport;
+        let server = |name: &str, transport| agents::McpServer {
+            name: name.to_owned(),
+            transport,
+            start_timeout: Duration::from_secs(30),
+            call_timeout: Duration::from_secs(120),
+        };
+        let pairs = |name: &str, value: &str| {
+            std::collections::BTreeMap::from([(name.to_owned(), value.to_owned())])
+        };
+        let users = vec![
+            server(
+                "files",
+                Transport::Stdio {
+                    command: "npx".to_owned(),
+                    args: vec!["-y".to_owned(), "files-server".to_owned()],
+                    env: pairs("API_KEY", "s3cret"),
+                    cwd: None,
+                },
+            ),
+            server(
+                "rooted",
+                Transport::Stdio {
+                    command: "rooted".to_owned(),
+                    args: Vec::new(),
+                    env: std::collections::BTreeMap::new(),
+                    cwd: Some(PathBuf::from("/srv/data")),
+                },
+            ),
+            server(
+                "search",
+                Transport::Http {
+                    url: "https://mcp.example.com/mcp".to_owned(),
+                    headers: pairs("Authorization", "Bearer s3cret"),
+                },
+            ),
+            server(
+                "events",
+                Transport::Sse {
+                    url: "https://mcp.example.com/sse".to_owned(),
+                    headers: std::collections::BTreeMap::new(),
+                },
+            ),
+        ];
+        let relay = Relay::start().expect("a relay");
+        let fake = fake(Arc::new(|_, say| say(result("success", "", false))), None);
+        let driver = driver(&fake, Some(relay));
+        assert!(Driver::takes_mcp_servers(&driver));
+        let mut session = driver
+            .open(&Spec {
+                mcp_servers: users.clone(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        collect(&session.send("go", "").expect("a turn").events);
+        let launch = |index: usize| lock(&fake.launches)[index].clone();
+        let servers_of = |launch: &Launch| -> Value {
+            let config = flag(launch, "--mcp-config").expect("a file of servers");
+            serde_json::from_str(&std::fs::read_to_string(config).expect("the file")).expect("JSON")
+        };
+        let written = servers_of(&launch(0));
+        let servers = written["mcpServers"].as_object().expect("servers");
+        assert_eq!(
+            servers.keys().collect::<Vec<_>>(),
+            ["events", "files", "goshcoder", "search"]
+        );
+        assert_eq!(
+            servers["files"],
+            json!({"command": "npx", "args": ["-y", "files-server"], "env": {"API_KEY": "s3cret"}})
+        );
+        assert_eq!(
+            servers["search"],
+            json!({"type": "http", "url": "https://mcp.example.com/mcp",
+                   "headers": {"Authorization": "Bearer s3cret"}})
+        );
+        assert_eq!(
+            servers["events"],
+            json!({"type": "sse", "url": "https://mcp.example.com/sse", "headers": {}})
+        );
+        // The helper is still the one that is asked for permission.
+        assert_eq!(servers["goshcoder"]["args"], json!(["agent-relay"]));
+        assert_eq!(
+            flag(&launch(0), "--permission-prompt-tool"),
+            Some("mcp__goshcoder__approve")
+        );
+        // What Claude Code's file has no place for is named, not dropped
+        // in silence.
+        assert_eq!(
+            session.mcp_left_out(),
+            [
+                "rooted (it is set to run in a directory of its own, which Claude Code cannot be told)"
+            ]
+        );
+        // The values are in the file, which only the user reads, and not
+        // among the program's arguments.
+        assert!(
+            !launch(0)
+                .arguments
+                .iter()
+                .any(|argument| argument.contains("s3cret"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let config = flag(&launch(0), "--mcp-config").expect("a file").to_owned();
+            let mode = std::fs::metadata(config)
+                .expect("the file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "nobody else reads the file");
+        }
+
+        // A plan is made: the next run only reads, with no file of servers
+        // and every MCP tool refused.
+        assert!(
+            session
+                .set_permissions_with(Permissions::ReadOnly, &[])
+                .expect("an answer")
+        );
+        collect(&session.send("plan", "").expect("a turn").events);
+        assert_eq!(flag(&launch(1), "--mcp-config"), None);
+        assert_eq!(flag(&launch(1), "--disallowedTools"), Some("mcp__*"));
+        assert!(session.mcp_left_out().is_empty());
+
+        // The plan is carried out: the servers are back, as they are set
+        // up by then.
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users[..1])
+                .expect("an answer")
+        );
+        collect(&session.send("build", "").expect("a turn").events);
+        let written = servers_of(&launch(2));
+        assert_eq!(
+            written["mcpServers"]
+                .as_object()
+                .expect("servers")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["files", "goshcoder"]
+        );
+        // Nothing changed: the run goes on.
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users[..1])
+                .expect("an answer")
+        );
+        collect(&session.send("more", "").expect("a turn").events);
+        assert_eq!(lock(&fake.launches).len(), 3);
+        session.close();
+
+        // A consultation is pointed at nothing, whatever it is opened with,
+        // and without the helper a file is written for the servers alone.
+        let consulted = fake_consultation(&driver, &fake, &users);
+        assert_eq!(flag(&consulted, "--mcp-config"), None);
+        let bare = ClaudeDriver::with_launcher(Arc::clone(&fake.launcher), None);
+        let mut session = bare
+            .open(&Spec {
+                mcp_servers: users[..1].to_vec(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        collect(&session.send("go", "").expect("a turn").events);
+        let last = lock(&fake.launches).last().cloned().expect("a run");
+        assert_eq!(flag(&last, "--permission-prompt-tool"), None);
+        assert_eq!(
+            servers_of(&last)["mcpServers"]
+                .as_object()
+                .expect("servers")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["files"]
+        );
+        session.close();
+    }
+
+    /// Opens a consultation with `servers` (which the bridge never does)
+    /// and returns what its run was started with.
+    fn fake_consultation(
+        driver: &ClaudeDriver,
+        fake: &Fake,
+        servers: &[agents::McpServer],
+    ) -> Launch {
+        let mut session = driver
+            .open(&Spec {
+                mcp_servers: servers.to_vec(),
+                ..spec(Role::Consult)
+            })
+            .expect("a session");
+        collect(&session.send("advise", "").expect("a turn").events);
+        session.close();
+        lock(&fake.launches).last().cloned().expect("a run")
     }
 
     #[test]

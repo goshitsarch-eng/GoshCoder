@@ -28,7 +28,11 @@
 //! - `initialize` with protocol version 1, identifying itself as `goshcoder`
 //!   and offering none of the optional client services (no file system, no
 //!   terminal), so the agent uses its own;
-//! - `session/new`, `session/resume` (or `session/load`), `session/close`;
+//! - `session/new`, `session/resume` (or `session/load`), `session/close`,
+//!   each of the first three with the user's own MCP servers for work that
+//!   may act, in the protocol's shape: a server that is a program always,
+//!   one reached over HTTP or SSE only when the agent says it takes those
+//!   (`agentCapabilities.mcpCapabilities`);
 //! - `session/prompt`, whose answer ends the turn, and the `session/update`
 //!   notifications `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 //!   `tool_call_update`, `usage_update` and `notice`;
@@ -1305,6 +1309,61 @@ struct Capabilities {
     /// Whether the agent names the profile's vendor in what it says it can
     /// do, and so knows the vendor's members of `_meta`.
     vendor: bool,
+    /// Whether a session may be given MCP servers reached over HTTP, and
+    /// over SSE (`mcpCapabilities`). One that is a program always may.
+    mcp_http: bool,
+    mcp_sse: bool,
+}
+
+/// The user's MCP servers in the protocol's shape, for an agent that can
+/// do what `capabilities` say, and the ones it cannot be given with why.
+fn mcp_servers(
+    servers: &[agents::McpServer],
+    capabilities: Capabilities,
+    cwd: &Path,
+) -> (Vec<Value>, Vec<String>) {
+    use crate::mcp_config::Transport;
+    let pairs = |pairs: &BTreeMap<String, String>| {
+        pairs
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>()
+    };
+    let mut given = Vec::new();
+    let mut left_out = Vec::new();
+    for server in servers {
+        let name = &server.name;
+        match &server.transport {
+            // The protocol has a command, its arguments and its
+            // environment, and nowhere to say where it runs.
+            Transport::Stdio { cwd: Some(_), .. } => left_out.push(format!(
+                "{name} (it is set to run in a directory of its own, which this agent cannot be told)"
+            )),
+            Transport::Stdio {
+                command, args, env, ..
+            } => given.push(json!({
+                "name": name,
+                // The protocol asks for the program's path.
+                "command": crate::mcp_client::resolve_program(command, env, cwd)
+                    .map_or_else(|_| command.clone(), |path| path.to_string_lossy().into_owned()),
+                "args": args,
+                "env": pairs(env),
+            })),
+            Transport::Http { url, headers } if capabilities.mcp_http => given.push(json!({
+                "type": "http", "name": name, "url": url, "headers": pairs(headers),
+            })),
+            Transport::Sse { url, headers } if capabilities.mcp_sse => given.push(json!({
+                "type": "sse", "name": name, "url": url, "headers": pairs(headers),
+            })),
+            Transport::Http { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over HTTP)"));
+            }
+            Transport::Sse { .. } => {
+                left_out.push(format!("{name} (it takes no servers reached over SSE)"));
+            }
+        }
+    }
+    (given, left_out)
 }
 
 /// Every session of one agent process.
@@ -1598,6 +1657,13 @@ impl Runs {
                 .and_then(|sessions| sessions.get(name))
                 .is_some_and(|capability| !capability.is_null())
         };
+        let takes = |transport: &str| {
+            offered
+                .and_then(|offered| offered.get("mcpCapabilities"))
+                .and_then(|servers| servers.get(transport))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
         let agent = Arc::new(Agent {
             connection,
             hub,
@@ -1621,6 +1687,8 @@ impl Runs {
                         .is_some_and(|known| !known.is_null()),
                     Full::Answered | Full::Launch(_) | Full::Mode(_) => false,
                 },
+                mcp_http: takes("http"),
+                mcp_sse: takes("sse"),
             },
         });
         *slot = Some(Arc::clone(&agent));
@@ -1643,7 +1711,10 @@ impl Runs {
             }
         };
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
-        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        // The user's own servers, for work that may act; what this agent
+        // cannot be given is left out, and the user told.
+        let (servers, left_out) = mcp_servers(&spec.mcp_servers, agent.capabilities, &cwd);
+        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": servers});
         // Full permissions as the agent's own preset, asked for with the
         // session, where that is how it takes them and it says it knows how.
         let preset = match profile.full {
@@ -1745,6 +1816,7 @@ impl Runs {
             serving,
             preset,
             held: false,
+            left_out,
             agent,
             shared,
             options,
@@ -1799,6 +1871,11 @@ impl Driver for AcpDriver {
     fn compaction_takes_instructions(&self) -> bool {
         self.runs.profile.compact.is_some()
     }
+
+    /// `session/new`, `session/load` and `session/resume` all take them.
+    fn takes_mcp_servers(&self) -> bool {
+        true
+    }
 }
 
 struct AcpSession {
@@ -1812,6 +1889,8 @@ struct AcpSession {
     /// Whether the agent itself holds the session to reading: its run
     /// cannot change anything, or it is in the agent's planning mode.
     held: bool,
+    /// The MCP servers of the user's it was not given, each with why.
+    left_out: Vec<String>,
     agent: Arc<Agent>,
     shared: Arc<Shared>,
     options: Options,
@@ -2086,22 +2165,40 @@ impl Session for AcpSession {
     }
 
     fn set_permissions(&mut self, permissions: Permissions) -> Result<bool, Failure> {
+        let servers = self.spec.mcp_servers.clone();
+        self.set_permissions_with(permissions, &servers)
+    }
+
+    fn mcp_left_out(&self) -> Vec<String> {
+        self.left_out.clone()
+    }
+
+    fn set_permissions_with(
+        &mut self,
+        permissions: Permissions,
+        servers: &[agents::McpServer],
+    ) -> Result<bool, Failure> {
         let preset = self.agent.capabilities.vendor
             && matches!(self.runs.profile.full, Full::Preset { .. })
             && self.spec.role == Role::Coding
             && permissions == Permissions::Full;
-        if self.runs.serves(self.spec.role, permissions) == self.serving && preset == self.preset {
+        if self.runs.serves(self.spec.role, permissions) == self.serving
+            && preset == self.preset
+            && servers == self.spec.mcp_servers
+        {
             self.apply(permissions)?;
             self.spec.permissions = permissions;
             return Ok(true);
         }
         // Whether the agent approves its own steps is settled when it is
         // started, for every session of that run, or when the session is
-        // opened. The session is left where it is and continued in the run,
-        // and with the preset, that does what is wanted.
+        // opened, and so are the MCP servers a session has. The session is
+        // left where it is and continued in the run, with the preset and
+        // the servers, that does what is wanted.
         let spec = Spec {
             permissions,
             resume: Some(self.id()),
+            mcp_servers: servers.to_vec(),
             ..self.spec.clone()
         };
         self.leave(true);
@@ -2347,6 +2444,7 @@ mod tests {
             },
             resume: None,
             instructions: String::new(),
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -2751,6 +2849,187 @@ mod tests {
         };
         assert_eq!(ask.title, "Run this command?");
         running.control.interrupt().expect("stopped");
+    }
+
+    /// The user's MCP servers, of every kind there is.
+    fn users_servers() -> Vec<agents::McpServer> {
+        use crate::mcp_config::Transport;
+        let server = |name: &str, transport| agents::McpServer {
+            name: name.to_owned(),
+            transport,
+            start_timeout: Duration::from_secs(30),
+            call_timeout: Duration::from_secs(120),
+        };
+        let pairs = |name: &str, value: &str| BTreeMap::from([(name.to_owned(), value.to_owned())]);
+        vec![
+            server(
+                "files",
+                Transport::Stdio {
+                    command: "/opt/tools/files-server".to_owned(),
+                    args: vec!["--root".to_owned(), ".".to_owned()],
+                    env: pairs("API_KEY", "s3cret"),
+                    cwd: None,
+                },
+            ),
+            server(
+                "rooted",
+                Transport::Stdio {
+                    command: "/opt/tools/rooted".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: Some(PathBuf::from("/srv/data")),
+                },
+            ),
+            server(
+                "search",
+                Transport::Http {
+                    url: "https://mcp.example.com/mcp".to_owned(),
+                    headers: pairs("Authorization", "Bearer s3cret"),
+                },
+            ),
+            server(
+                "events",
+                Transport::Sse {
+                    url: "https://mcp.example.com/sse".to_owned(),
+                    headers: BTreeMap::new(),
+                },
+            ),
+        ]
+    }
+
+    /// The user's MCP servers go with a session in the protocol's own
+    /// shape: a program always, a server reached over HTTP or SSE only to
+    /// an agent that says it takes those, and what cannot go is named.
+    #[test]
+    fn the_users_mcp_servers_go_with_a_session_in_the_protocols_shape() {
+        let files = json!({"name": "files", "command": "/opt/tools/files-server",
+            "args": ["--root", "."], "env": [{"name": "API_KEY", "value": "s3cret"}]});
+        let search = json!({"type": "http", "name": "search", "url": "https://mcp.example.com/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer s3cret"}]});
+        let events = json!({"type": "sse", "name": "events",
+            "url": "https://mcp.example.com/sse", "headers": []});
+        let quiet = |frame: &Value, send: &Send| ended(send, frame, "end_turn");
+
+        // An agent that says it takes servers over HTTP, and not over SSE.
+        let fake = agent(
+            true,
+            playing(
+                json!({"loadSession": true, "mcpCapabilities": {"http": true, "sse": false}}),
+                quiet,
+            ),
+        );
+        let driver = driver(&fake);
+        assert!(Driver::takes_mcp_servers(&driver));
+        let mut session = driver
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            fake.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files, search])
+        );
+        assert_eq!(
+            session.mcp_left_out(),
+            [
+                "rooted (it is set to run in a directory of its own, which this agent cannot be told)",
+                "events (it takes no servers reached over SSE)"
+            ]
+        );
+
+        // A plan is made read-only: the session is continued without its
+        // servers, and with them again when the plan is carried out.
+        assert!(
+            session
+                .set_permissions_with(Permissions::ReadOnly, &[])
+                .expect("moved")
+        );
+        let loaded = fake.frames("session/load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["params"]["sessionId"], "s1");
+        assert_eq!(loaded[0]["params"]["mcpServers"], json!([]));
+        assert!(session.mcp_left_out().is_empty());
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users_servers())
+                .expect("moved")
+        );
+        assert_eq!(
+            fake.frames("session/load")[1]["params"]["mcpServers"],
+            json!([files, search])
+        );
+        // The same servers again: the session stays as it is.
+        assert!(
+            session
+                .set_permissions_with(Permissions::Ask, &users_servers())
+                .expect("unchanged")
+        );
+        assert!(
+            session
+                .set_permissions(Permissions::Ask)
+                .expect("unchanged")
+        );
+        assert_eq!(fake.frames("session/load").len(), 2);
+        assert_eq!(fake.frames("session/new").len(), 1);
+
+        // An agent that says nothing of what it takes is given programs
+        // only; one that takes SSE too is given all three.
+        let plain = agent(true, playing(json!({}), quiet));
+        let session = AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&plain.launcher))
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            plain.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files])
+        );
+        assert_eq!(session.mcp_left_out().len(), 3);
+        assert!(
+            session.mcp_left_out()[1].starts_with("search (it takes no servers reached over HTTP)")
+        );
+        let every = agent(
+            true,
+            playing(
+                json!({"mcpCapabilities": {"http": true, "sse": true}}),
+                quiet,
+            ),
+        );
+        AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&every.launcher))
+            .open(&Spec {
+                mcp_servers: users_servers(),
+                ..spec(Role::Coding)
+            })
+            .expect("a session");
+        assert_eq!(
+            every.frames("session/new")[0]["params"]["mcpServers"],
+            json!([files, search, events])
+        );
+    }
+
+    /// A program named without its directory is sent as the path it is
+    /// found at, which is what the protocol asks for.
+    #[cfg(unix)]
+    #[test]
+    fn a_servers_command_is_sent_as_the_path_it_is_found_at() {
+        let named = agents::McpServer {
+            transport: crate::mcp_config::Transport::Stdio {
+                command: "sh".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+            ..users_servers().remove(0)
+        };
+        let (given, left_out) = mcp_servers(&[named], Capabilities::default(), Path::new("/"));
+        assert!(left_out.is_empty());
+        let command = Path::new(given[0]["command"].as_str().expect("a command"));
+        assert!(
+            command.is_absolute() && command.ends_with("sh"),
+            "{command:?}"
+        );
     }
 
     /// Antigravity approves its own steps when it is started to, for every

@@ -18,8 +18,8 @@ use crate::{
     advisor_runtime::{self, AdvisorRuntime, AdvisorUse},
     agent, aperture, aperture_cli, aperture_mcp, aperture_tools, btw_runtime,
     catalog::Catalog,
-    computeruse, config, llm, omni_cli, omniroute, planner_runtime, plannotator, ralph,
-    ralph_runtime,
+    computeruse, config, llm, mcp, mcp_config, omni_cli, omniroute, planner_runtime, plannotator,
+    ralph, ralph_runtime,
     resources::{self, ResourcePaths, ResourceSet},
     session::{SessionNoticeSender, SessionOptions, SessionRuntime, SessionSelection},
     stream,
@@ -30,6 +30,10 @@ use crate::{
 /// Registers tools that arrive after a session started, from whichever
 /// thread fetched them.
 pub type ToolRegistrar = Arc<dyn Fn(Vec<agent::Tool>) + Send + Sync>;
+
+/// Takes tools that arrived after a session started out of it again, by
+/// name, from whichever thread learned they are gone.
+pub type ToolRemover = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// The command path that supplied a shared session configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -165,6 +169,9 @@ pub struct PreparedSession {
     /// The lazily spawned computer-use-linux server behind the `mcp` tool.
     /// Closed with the session so the desktop server never outlives it.
     desktop: Option<computeruse::McpSession>,
+    /// The user's own MCP servers, in a session that has tools. Ended with
+    /// the session.
+    mcp: Option<mcp::Manager>,
     /// The absolute working directory, which paths the user names are
     /// resolved in.
     cwd: PathBuf,
@@ -361,6 +368,12 @@ impl PreparedSession {
         ));
         let resources = self.reload_resources()?;
         self.sync_advisor();
+        // A project's `.mcp.json` is read only while it is trusted: its
+        // servers start now, or end.
+        if let Some(manager) = self.mcp.as_ref() {
+            let _ = manager.apply(self.load_mcp_config(), mcp::Restart::Changed);
+            self.sync_mcp();
+        }
         Ok(resources)
     }
 
@@ -801,10 +814,23 @@ pub fn project_resource_notices(
             .map(|path| format!("  {}", relative(path)))
             .collect::<Vec<_>>()
             .join("\n");
+        let servers = resources
+            .untrusted
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == mcp_config::PROJECT_FILE)
+            })
+            .count();
+        let what = match (servers, resources.untrusted.len() - servers) {
+            (0, _) => "instructions",
+            (_, 0) => "MCP servers",
+            _ => "instructions and MCP servers",
+        };
         notices.push((
             "Project",
             format!(
-                "This workspace has its own instructions, which are not loaded until you trust it:\n{listed}\nCheck them, then /trust to load them (remembered for {}).",
+                "This workspace has its own {what}, which are not loaded until you trust it:\n{listed}\nCheck them, then /trust to load them (remembered for {}).",
                 paths.project_root().display()
             ),
         ));
@@ -1227,6 +1253,15 @@ pub fn prepare_session_with_advisor(
         planner.as_ref(),
         ralph.as_ref(),
     ));
+    // Without tools there are no MCP servers either: nothing is read.
+    let mcp = config.enable_tools.then(|| {
+        let notices = runtime.notice_sender();
+        mcp::Manager::new(
+            cwd.clone(),
+            tool_sink(runtime.agent(), planner.as_ref()),
+            Arc::new(move |text| notices.push(mcp::NOTICE_KIND, text)),
+        )
+    });
     let prepared = PreparedSession {
         advisor,
         btw,
@@ -1240,12 +1275,50 @@ pub fn prepare_session_with_advisor(
         config,
         catalog: catalog.clone(),
         desktop,
+        mcp,
         cwd: cwd.clone(),
     };
     prepared.aperture_session_start();
     prepared.omni_session_start();
+    prepared.mcp_session_start();
     prepared.sync_advisor();
     Ok(prepared)
+}
+
+/// How tools that arrive after a session started join it, and leave it
+/// again. With a planner attached they join its ordinary set, so a phase
+/// change neither unregisters them nor offers them while a plan is made;
+/// otherwise they are merged into the live agent directly.
+fn tool_sink(
+    agent: &agent::Agent,
+    planner: Option<&planner_runtime::PlannerRuntime>,
+) -> mcp::ToolSink {
+    if let Some(planner) = planner {
+        return mcp::ToolSink {
+            add: planner.tool_extender(),
+            remove: planner.tool_remover(),
+        };
+    }
+    let adds = agent.clone();
+    let removes = agent.clone();
+    mcp::ToolSink {
+        add: Arc::new(move |tools| {
+            adds.update_tools(|current| {
+                let mut names = current
+                    .iter()
+                    .map(|tool| tool.name.clone())
+                    .collect::<BTreeSet<_>>();
+                current.extend(
+                    tools
+                        .into_iter()
+                        .filter(|tool| names.insert(tool.name.clone())),
+                );
+            });
+        }),
+        remove: Arc::new(move |names| {
+            removes.update_tools(|current| current.retain(|tool| !names.contains(&tool.name)));
+        }),
+    }
 }
 
 /// The project's instruction files, as the advisor is shown them.
@@ -1287,6 +1360,155 @@ impl Drop for PreparedSession {
         if let Some(desktop) = self.desktop.take() {
             desktop.close();
         }
+        // The user's MCP servers end with the session that started them.
+        if let Some(mcp) = self.mcp.take() {
+            self.runtime.agent().set_before_request(None);
+            mcp.shutdown();
+        }
+    }
+}
+
+/// What `/mcp` says in a session that has no tools.
+const MCP_OFF: &str = "MCP servers are not used in this session: its tools are off (-tools=false).";
+
+impl PreparedSession {
+    /// Reads the user's `mcp.json` and, for a trusted project, its
+    /// `.mcp.json`. A catalog with no agent directory (tests, embedders)
+    /// reads no user file, so such sessions never start what is set up on
+    /// the host.
+    fn load_mcp_config(&self) -> mcp_config::Loaded {
+        let resources = self.resource_paths();
+        let paths = mcp_config::Paths {
+            user_file: self
+                .catalog
+                .dynamic_paths()
+                .agent_dir
+                .as_ref()
+                .map(|directory| directory.join(mcp_config::USER_FILE)),
+            workspace: self.cwd.clone(),
+            project_root: resources.project_root(),
+            project_trusted: resources.trust_project,
+        };
+        mcp_config::load(&paths, &|name| self.catalog.environment_value(name))
+    }
+
+    /// The session_start of the user's MCP servers: they are read, what
+    /// cannot be used is said, and the rest start in the background. With
+    /// no server set up this is one small file read and nothing else.
+    fn mcp_session_start(&self) {
+        if let Some(manager) = self.mcp.as_ref() {
+            let loaded = self.load_mcp_config();
+            let notices = self.runtime.notice_sender();
+            for notice in mcp::startup_notices(&loaded) {
+                notices.push(mcp::NOTICE_KIND, notice);
+            }
+            let _ = manager.apply(loaded, mcp::Restart::Changed);
+        }
+        self.sync_mcp();
+    }
+
+    /// Brings the rest of the session in line with the servers that are
+    /// set up: the coding agents GoshCoder runs are handed them, model
+    /// requests wait for the ones still starting, and they start, unless
+    /// the session is on a coding agent, which runs its own copies. They
+    /// start then with the first request to one of GoshCoder's own models,
+    /// and are ended again when the work goes back to an agent.
+    fn sync_mcp(&self) {
+        let servers = self
+            .mcp
+            .as_ref()
+            .map(mcp::Manager::agent_servers)
+            .unwrap_or_default();
+        if let Some(bridge) = crate::agents::bridge() {
+            bridge.set_mcp_servers(servers);
+        }
+        let Some(manager) = self.mcp.as_ref() else {
+            return;
+        };
+        let agent = self.runtime.agent();
+        if !manager.has_servers() {
+            agent.set_before_request(None);
+            return;
+        }
+        let waiter = manager.waiter();
+        agent.set_before_request(Some(Arc::new(move |model, cancellation| {
+            if crate::agents::is_agent_api(&model.api) {
+                waiter.pause();
+            } else {
+                waiter.before_request(cancellation);
+            }
+        })));
+        if !crate::agents::is_agent_api(&agent.state().model.api) {
+            manager.start();
+        }
+    }
+
+    /// What a change of the project's trust means for its `.mcp.json`, to
+    /// say with the rest of what `/trust` says. Nothing when the project
+    /// has no such file or the session has no tools.
+    pub fn mcp_trust_note(&self) -> Option<String> {
+        self.mcp.as_ref()?;
+        let paths = self.resource_paths();
+        let file = mcp_config::project_file(&self.cwd, &paths.project_root())?;
+        Some(if paths.trust_project {
+            format!("{} is read now: /mcp shows its servers.", file.display())
+        } else {
+            format!(
+                "{} is no longer read, and its servers are ended.",
+                file.display()
+            )
+        })
+    }
+
+    /// `/mcp`: the servers, where each is from, how it stands and its tools.
+    pub fn mcp_overview(&self) -> String {
+        let Some(manager) = self.mcp.as_ref() else {
+            return MCP_OFF.to_owned();
+        };
+        let mut overview = manager.overview();
+        let model = self.runtime.agent().state().model;
+        if manager.has_servers()
+            && crate::agents::is_agent_api(&model.api)
+            && let Some(bridge) = crate::agents::bridge()
+            && let Some(driver) = bridge.driver(&model.provider)
+        {
+            let name = driver.name();
+            overview.push_str(&if driver.takes_mcp_servers() {
+                format!(
+                    "\n{name} is given these servers for its work (not while a plan is made, and not when it is only consulted) and runs them itself."
+                )
+            } else {
+                format!(
+                    "\n{name} uses the MCP servers set up in {name} itself: GoshCoder's are not passed to it."
+                )
+            });
+        }
+        overview
+    }
+
+    /// `/mcp reconnect [name]`: reads the configuration again and starts
+    /// one server, or all of them, afresh. What was added to a file since
+    /// starts, and what was taken out of it ends.
+    pub fn mcp_reconnect(&self, name: Option<&str>) -> std::result::Result<String, String> {
+        let Some(manager) = self.mcp.as_ref() else {
+            return Err(MCP_OFF.to_owned());
+        };
+        let restarted = manager.apply(
+            self.load_mcp_config(),
+            name.map_or(mcp::Restart::All, mcp::Restart::Named),
+        );
+        self.sync_mcp();
+        restarted?;
+        let said = if !manager.is_started() {
+            "The configuration was read again. Nothing is started here while a coding agent does the work.".to_owned()
+        } else if let Some(name) = name {
+            format!("Starting {name} again.")
+        } else if manager.has_servers() {
+            "Starting the servers again.".to_owned()
+        } else {
+            "The configuration was read again.".to_owned()
+        };
+        Ok(format!("{said}\n\n{}", self.mcp_overview()))
     }
 }
 
@@ -1302,23 +1524,7 @@ impl PreparedSession {
     /// The registration callback used from background threads.
     #[must_use]
     pub fn tool_registrar(&self) -> ToolRegistrar {
-        if let Some(planner) = self.planner.as_ref() {
-            return planner.tool_extender();
-        }
-        let agent = self.runtime.agent().clone();
-        Arc::new(move |tools| {
-            let mut current = agent.state().tools;
-            let mut names = current
-                .iter()
-                .map(|tool| tool.name.clone())
-                .collect::<BTreeSet<_>>();
-            current.extend(
-                tools
-                    .into_iter()
-                    .filter(|tool| names.insert(tool.name.clone())),
-            );
-            agent.set_tools(current);
-        })
+        tool_sink(self.runtime.agent(), self.planner.as_ref()).add
     }
 
     /// The session_start work of both Aperture extensions: notify pending
@@ -1547,8 +1753,11 @@ fn desktop_mcp_tool(
     };
     // Upstream stopped registering the server in mcp.json when its pi
     // integration became native (0.5.0) and only points at a leftover entry.
-    // Nothing in GoshCoder reads that file, so the entry earlier releases
-    // wrote is reported, never rewritten (handbook F-49).
+    // The file is where the user's own MCP servers are set up now
+    // (`mcp_config`), but an entry by this server's name is never started
+    // from it (`mcp_config::BUILT_IN_NAME`): the tool registered here is the
+    // one copy that runs. The entry earlier releases wrote is therefore
+    // still unused, and is reported, never rewritten (handbook F-49).
     let mcp_config = agent_dir.join("mcp.json");
     if !quiet && computeruse::has_legacy_registration(&mcp_config) {
         notices.push((
@@ -2734,6 +2943,440 @@ mod tests {
             resolved.is_none(),
             "a gateway-routed credential must not be sent to api.openai.com"
         );
+    }
+
+    /// A catalog with one API key, whose agent directory is `agent_dir`.
+    fn catalog_in(agent_dir: &Path) -> (Catalog, String) {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|name| match name {
+                "OPENAI_API_KEY" => Some("test-key".to_owned()),
+                "MCP_TEST_TOKEN" => Some("s3cret-token".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog")
+        .with_dynamic_paths(crate::catalog::DynamicPaths::for_agent_dir(agent_dir));
+        let model = catalog
+            .provider("openai")
+            .and_then(|provider| provider.models().last().map(|model| model.id.clone()))
+            .expect("OpenAI model");
+        (catalog, format!("openai/{model}"))
+    }
+
+    /// A model that calls `tool` once and then says it is done, and what
+    /// each of its requests was offered: the tools and the system prompt.
+    #[allow(clippy::type_complexity)]
+    fn model_calling(
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> (
+        agent::AssistantResponder,
+        Arc<Mutex<Vec<(Vec<llm::Tool>, String)>>>,
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let tool = tool.to_owned();
+        let responder: agent::AssistantResponder = Arc::new(move |_, context, _| {
+            let mut seen = lock_value(&seen);
+            seen.push((context.tools.clone(), context.system_prompt.clone()));
+            Ok(if seen.len() == 1 {
+                llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                        id: "call-1".to_owned(),
+                        name: tool.clone(),
+                        arguments: arguments
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect(),
+                        thought_signature: String::new(),
+                        namespace: String::new(),
+                    })],
+                    stop_reason: stream::STOP_TOOL_USE.to_owned(),
+                    ..llm::AssistantMessage::default()
+                }
+            } else {
+                llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::text("done")],
+                    stop_reason: stream::STOP_STOP.to_owned(),
+                    ..llm::AssistantMessage::default()
+                }
+            })
+        });
+        (responder, requests)
+    }
+
+    /// The text of every tool result in the transcript.
+    fn tool_result_texts(prepared: &PreparedSession) -> Vec<(String, bool, String)> {
+        prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::ToolResult(result) => Some((
+                    result.tool_name.clone(),
+                    result.is_error,
+                    result
+                        .content
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sessions_model_is_offered_the_users_mcp_servers_and_calls_them() {
+        use crate::mcp_client::test_support::{
+            eventually, logged, python_is_here, received, scratch, stand_in_path,
+        };
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("session");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let log = root.join("log.jsonl");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()],
+                         "env": {"FAKE_MCP_LOG": log, "FROM_CONFIG": "${MCP_TEST_TOKEN}",
+                                 "FAKE_MCP_DELAY": "0.2"}},
+                "needs-key": {"command": "never-started", "env": {"KEY": "${MCP_NOT_SET}"}},
+                "off": {"command": "never-started", "disabled": true},
+                // Never a second copy of the desktop server GoshCoder runs.
+                "computer-use-linux": {"command": "never-started", "args": ["mcp"]},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__env", serde_json::json!({"name": "FROM_CONFIG"}));
+
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: true,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        // What cannot be used is said at the start, with the variable's
+        // name and never a value.
+        let notices = drain_session_notices(&prepared.runtime).join("\n");
+        assert!(
+            notices.contains("MCP: needs-key, in your mcp.json, is not used: the environment variable MCP_NOT_SET is not set"),
+            "{notices}"
+        );
+        assert!(!notices.contains("s3cret-token"));
+
+        // The first request waits for the server, which is still starting,
+        // and is offered its tools: as tools, and nowhere in the prompt.
+        prepared
+            .runtime
+            .agent()
+            .prompt("what is FROM_CONFIG?")
+            .expect("the turn runs");
+        let requests = lock_value(&requests).clone();
+        assert_eq!(requests.len(), 2);
+        let (offered, system_prompt) = &requests[0];
+        let echo = offered
+            .iter()
+            .find(|tool| tool.name == "mcp__fake__echo")
+            .expect("the first request already has the server's tools");
+        assert_eq!(echo.description, "Says back what it is given.");
+        assert_eq!(echo.parameters["required"], serde_json::json!(["text"]));
+        assert!(!system_prompt.contains("mcp__"), "{system_prompt}");
+        assert!(!system_prompt.contains("Says back") && !system_prompt.contains("PWNED"));
+        assert!(
+            offered
+                .iter()
+                .all(|tool| !tool.description.contains("PWNED"))
+        );
+        // The built-in tools are still there beside them.
+        assert!(offered.iter().any(|tool| tool.name == "read"));
+        // The call reached the server, which had the configured variable.
+        assert_eq!(
+            tool_result_texts(&prepared),
+            [(
+                "mcp__fake__env".to_owned(),
+                false,
+                "s3cret-token".to_owned()
+            )]
+        );
+        assert_eq!(received(&log, "tools/call").len(), 1);
+        // Only the one server that is set up to run was started.
+        let overview = prepared.mcp_overview();
+        assert!(
+            overview.contains("  fake (user): ready, 11 tools"),
+            "{overview}"
+        );
+        assert!(
+            overview.contains(
+                "    stdio python3 (1 argument) · env: FAKE_MCP_DELAY, FAKE_MCP_LOG, FROM_CONFIG"
+            ),
+            "{overview}"
+        );
+        assert!(overview.contains(
+            "  needs-key (user): failed: the environment variable MCP_NOT_SET is not set"
+        ));
+        assert!(overview.contains("  off (user): disabled"));
+        assert!(
+            overview.contains(
+                "  computer-use-linux (user): not used: GoshCoder runs this server itself"
+            )
+        );
+        assert!(!overview.contains("s3cret-token"), "{overview}");
+
+        // `/mcp reconnect` starts it again; a name that is not set up is
+        // refused.
+        let said = prepared.mcp_reconnect(Some("fake")).expect("reconnect");
+        assert!(said.starts_with("Starting fake again."), "{said}");
+        assert!(prepared.mcp_reconnect(Some("ghost")).is_err());
+        eventually("the server is started a second time", || {
+            received(&log, "initialize").len() == 2
+        });
+
+        // The session's end is the servers' end.
+        prepared.runtime.close().expect("close session");
+        drop(prepared);
+        eventually("both runs of the server are ended", || {
+            logged(&log)
+                .iter()
+                .filter(|(kind, _)| kind == "eof")
+                .count()
+                == 2
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn without_tools_no_mcp_server_is_read_or_started() {
+        use crate::mcp_client::test_support::{logged, python_is_here, scratch, stand_in_path};
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("no-tools");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let log = root.join("log.jsonl");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()], "env": {"FAKE_MCP_LOG": log}},
+                "broken": {"command": "x", "env": {"KEY": "${MCP_NOT_SET}"}},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__echo", serde_json::json!({"text": "hi"}));
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: false,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        prepared
+            .runtime
+            .agent()
+            .prompt("call it anyway")
+            .expect("the turn runs");
+
+        // Nothing was offered, the call found no tool, nothing was said of
+        // the configuration and no server ever ran.
+        let requests = lock_value(&requests).clone();
+        assert!(requests.iter().all(|(tools, _)| tools.is_empty()));
+        assert_eq!(
+            tool_result_texts(&prepared),
+            [(
+                "mcp__fake__echo".to_owned(),
+                true,
+                "Tool mcp__fake__echo not found".to_owned()
+            )]
+        );
+        assert!(
+            drain_session_notices(&prepared.runtime)
+                .iter()
+                .all(|notice| !notice.starts_with("MCP"))
+        );
+        assert!(logged(&log).is_empty());
+        assert!(prepared.mcp_overview().contains("tools are off"));
+        assert!(prepared.mcp_reconnect(None).is_err());
+        prepared.runtime.close().expect("close session");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn while_a_plan_is_made_a_session_offers_no_mcp_tool() {
+        use crate::mcp_client::test_support::{python_is_here, scratch, stand_in_path};
+        if !python_is_here() {
+            eprintln!("skipped: no python3 for the stand-in MCP server");
+            return;
+        }
+        let root = scratch("planning");
+        let agent_dir = root.join("agent");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::write(
+            agent_dir.join(mcp_config::USER_FILE),
+            serde_json::json!({"mcpServers": {
+                "fake": {"command": "python3", "args": [stand_in_path()], "env": {"FAKE_MCP_DELAY": "0.4"}},
+            }})
+            .to_string(),
+        )
+        .expect("mcp.json");
+        let (catalog, model_ref) = catalog_in(&agent_dir);
+        let (responder, requests) =
+            model_calling("mcp__fake__echo", serde_json::json!({"text": "hi"}));
+        let mut prepared = prepare_session(
+            &catalog,
+            SessionConfig {
+                model_ref,
+                workdir: workspace.clone(),
+                enable_tools: true,
+                load_planner: true,
+                no_session: true,
+                ..SessionConfig::default()
+            },
+            Some(responder),
+            Vec::new(),
+        )
+        .expect("prepare session");
+        let offered = |prepared: &PreparedSession| {
+            prepared
+                .runtime
+                .agent()
+                .state()
+                .tools
+                .iter()
+                .filter(|tool| tool.name.starts_with(mcp::TOOL_PREFIX))
+                .count()
+        };
+
+        // Planning begins while the server is still starting. The request
+        // waits for the server all the same, and is offered none of it; the
+        // call the model makes regardless never reaches the server.
+        assert_eq!(
+            prepared.toggle_planner().expect("toggle planner"),
+            plannotator::Phase::Planning
+        );
+        prepared
+            .runtime
+            .agent()
+            .prompt("plan it")
+            .expect("the turn runs");
+        let requests = lock_value(&requests).clone();
+        assert!(!requests.is_empty());
+        for (tools, _) in &requests {
+            assert!(
+                tools
+                    .iter()
+                    .all(|tool| !tool.name.starts_with(mcp::TOOL_PREFIX)),
+                "planning offered an MCP tool"
+            );
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool.name == plannotator::SUBMIT_TOOL_NAME)
+            );
+        }
+        assert_eq!(offered(&prepared), 0);
+        let results = tool_result_texts(&prepared);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1, "the call is an error: {results:?}");
+        assert!(!results[0].2.contains("echo: hi"), "{results:?}");
+        // The server is ready all the while; its tools come with the end
+        // of planning.
+        assert!(
+            prepared
+                .mcp_overview()
+                .contains("fake (user): ready, 11 tools")
+        );
+        assert_eq!(
+            prepared.toggle_planner().expect("toggle planner"),
+            plannotator::Phase::Idle
+        );
+        assert_eq!(offered(&prepared), 11);
+
+        let planner_state = prepared
+            .planner
+            .as_ref()
+            .map(|planner| planner.workspace_state_path().to_path_buf());
+        prepared.runtime.close().expect("close session");
+        drop(prepared);
+        if let Some(path) = planner_state {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_untrusted_projects_mcp_file_is_named_and_not_loaded() {
+        let root = crate::mcp_client::test_support::scratch("untrusted");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join(".goshcoder")).expect("workspace");
+        // Not even JSON: an untrusted project's file is not opened.
+        std::fs::write(workspace.join(mcp_config::PROJECT_FILE), "{ not json").expect("file");
+        let mut paths = ResourcePaths::new(&workspace, root.join("agent"))
+            .expect("paths")
+            .without_user_home();
+        paths.trust_project = false;
+        let found = resources::discover(&paths).expect("discover");
+        let notices = project_resource_notices(&paths, &found);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].1.starts_with(
+                "This workspace has its own MCP servers, which are not loaded until you trust it:\n  .mcp.json\nCheck them, then /trust to load them"
+            ),
+            "{}",
+            notices[0].1
+        );
+        assert!(found.report(&paths).render().contains(".mcp.json"));
+
+        // Beside instructions of the project's, both are named.
+        std::fs::write(workspace.join(".goshcoder/SYSTEM.md"), "be terse").expect("file");
+        let found = resources::discover(&paths).expect("discover");
+        let notices = project_resource_notices(&paths, &found);
+        assert!(
+            notices[0]
+                .1
+                .starts_with("This workspace has its own instructions and MCP servers,")
+        );
+
+        // Trusted, there is nothing left to say here: `/mcp` shows them.
+        paths.trust_project = true;
+        let found = resources::discover(&paths).expect("discover");
+        assert!(found.untrusted.is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

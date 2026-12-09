@@ -1118,6 +1118,7 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
     ("/compact", "Summarize older context", false),
     ("/reload", "Reload local resources", true),
     ("/resources", "Show loaded resources", true),
+    ("/mcp", "Show your MCP servers and their tools", true),
     (
         "/trust",
         "Load this workspace's own prompts and skills",
@@ -1218,6 +1219,17 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                 ("cancel", "Stop a consultation in progress", true),
                 ("reset", "Forget this session's advisory history", true),
                 ("help", "Show the advisor commands", true),
+            ],
+        ),
+        (
+            "/mcp ",
+            &[
+                ("list", "Show the servers and their tools", true),
+                (
+                    "reconnect",
+                    "Start a server again, or all of them: [name]",
+                    false,
+                ),
             ],
         ),
         (

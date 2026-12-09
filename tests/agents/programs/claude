@@ -7,7 +7,8 @@ double, not Claude Code. It starts the MCP server named by --mcp-config and
 asks the tool named by --permission-prompt-tool for permission the way the
 documentation describes, so the whole path through GoshCoder's helper is
 exercised. What it was started with and every line it is sent are appended to
-the file named by FAKE_CLAUDE_LOG, when set.
+the file named by FAKE_CLAUDE_LOG, when set, and so are the servers in the file
+--mcp-config names (as "mcp"), which is gone by the time a test could read it.
 
 What a turn does is chosen by words in the prompt:
   "approve"     an edit of hello.txt that needs permission
@@ -118,6 +119,8 @@ def main():
         print("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons",
               file=sys.stderr)
         return 1
+    if option("--mcp-config"):
+        log("mcp", json.load(open(option("--mcp-config"))).get("mcpServers"))
     permission = None
     if option("--permission-prompt-tool"):
         permission = PermissionTool(option("--mcp-config"), option("--permission-prompt-tool"))

@@ -1633,6 +1633,7 @@ mod tests {
             },
             resume: None,
             instructions: String::new(),
+            mcp_servers: Vec::new(),
         }
     }
 

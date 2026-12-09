@@ -65,16 +65,76 @@ impl std::error::Error for AgentError {}
 
 /// Cooperative cancellation shared by a running provider request and its
 /// active tools.
-#[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    watchers: Mutex<CancellationWatchers>,
+}
+
+#[derive(Default)]
+struct CancellationWatchers {
+    next: u64,
+    waiting: BTreeMap<u64, Box<dyn FnOnce() + Send>>,
+}
+
+impl fmt::Debug for CancellationToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("CancellationToken")
+            .field(&self.is_cancelled())
+            .finish()
+    }
+}
 
 impl CancellationToken {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        // Taken out before they run, so a watcher may use the token.
+        let waiting = std::mem::take(&mut lock(&self.0.watchers).waiting);
+        for (_, wake) in waiting {
+            wake();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Runs `wake` once when the token is cancelled, on the cancelling
+    /// thread, or at once when it already is: for a caller that blocks on a
+    /// channel or a condition variable and must not look at the token in a
+    /// loop. Dropping the returned watch withdraws `wake`.
+    #[must_use = "the watch withdraws its callback when dropped"]
+    pub fn on_cancel(&self, wake: impl FnOnce() + Send + 'static) -> CancellationWatch {
+        let mut watchers = lock(&self.0.watchers);
+        // Read under the lock `cancel` takes after setting the flag: a
+        // cancellation either is seen here or finds the watcher registered.
+        if self.is_cancelled() {
+            drop(watchers);
+            wake();
+            return CancellationWatch(None);
+        }
+        let id = watchers.next;
+        watchers.next += 1;
+        watchers.waiting.insert(id, Box::new(wake));
+        CancellationWatch(Some((Arc::downgrade(&self.0), id)))
+    }
+}
+
+/// A callback registered with [`CancellationToken::on_cancel`], for as long
+/// as this is kept.
+pub struct CancellationWatch(Option<(Weak<CancellationState>, u64)>);
+
+impl Drop for CancellationWatch {
+    fn drop(&mut self) {
+        if let Some((state, id)) = self.0.take()
+            && let Some(state) = state.upgrade()
+        {
+            lock(&state.watchers).waiting.remove(&id);
+        }
     }
 }
 
@@ -308,6 +368,14 @@ pub struct CompletedTurn<'a> {
 /// transcript, switch the model, or change the thinking level. It is not
 /// invoked after the final turn of a run.
 pub type PrepareNextTurn = Arc<dyn Fn(&Agent, &CompletedTurn<'_>) + Send + Sync + 'static>;
+
+/// Runs on the loop thread before each model request, before the request's
+/// tools and transcript are read: what it registers with [`Agent::set_tools`]
+/// is offered in that request. It is given the model the request goes to and
+/// the run's cancellation, may block (tools that are still being fetched),
+/// and must return when the run is cancelled. Installed with
+/// [`Agent::set_before_request`].
+pub type BeforeRequest = Arc<dyn Fn(&llm::Model, &CancellationToken) + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub struct InitialState {
@@ -549,6 +617,7 @@ struct AgentInner {
     listener_panic_reported: AtomicBool,
     responder: AssistantResponder,
     prepare_next_turn: Mutex<Option<PrepareNextTurn>>,
+    before_request: Mutex<Option<BeforeRequest>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     tool_execution: ToolExecutionMode,
@@ -707,6 +776,7 @@ impl Agent {
                 listener_panic_reported: AtomicBool::new(false),
                 responder,
                 prepare_next_turn: Mutex::new(None),
+                before_request: Mutex::new(None),
                 steering_mode: options.steering_mode,
                 follow_up_mode: options.follow_up_mode,
                 tool_execution: options.tool_execution,
@@ -844,6 +914,13 @@ impl Agent {
         lock(&self.inner.state).tools = tools;
     }
 
+    /// Changes the tools in one step, so that two threads adding theirs
+    /// cannot lose each other's, and without copying the transcript the
+    /// way reading [`Self::state`] first would.
+    pub fn update_tools(&self, change: impl FnOnce(&mut Vec<Tool>)) {
+        change(&mut lock(&self.inner.state).tools);
+    }
+
     /// Registers tool families that something other than this process runs:
     /// an agent GoshCoder drives reports the calls it makes, and they are
     /// recorded here as ordinary tool calls so the transcript, the session
@@ -864,6 +941,12 @@ impl Agent {
     /// A hook installed during a run applies from that run's next turn.
     pub fn set_prepare_next_turn(&self, hook: Option<PrepareNextTurn>) {
         *lock(&self.inner.prepare_next_turn) = hook;
+    }
+
+    /// Installs or removes the hook that runs before each model request;
+    /// see [`BeforeRequest`].
+    pub fn set_before_request(&self, hook: Option<BeforeRequest>) {
+        *lock(&self.inner.before_request) = hook;
     }
 
     /// Replaces both context messages and their retained compaction metadata.
@@ -1387,6 +1470,13 @@ impl Agent {
     }
 
     fn request_assistant(&self, cancellation: CancellationToken) -> llm::AssistantMessage {
+        let before_request = lock(&self.inner.before_request).clone();
+        if let Some(hook) = before_request {
+            let model = lock(&self.inner.state).model.clone();
+            // A hook that panics costs the request what it would have
+            // added, not the run.
+            let _ = catch_unwind(AssertUnwindSafe(|| hook(&model, &cancellation)));
+        }
         let (model, context, thinking_level) = {
             let state = lock(&self.inner.state);
             (

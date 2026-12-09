@@ -2343,7 +2343,9 @@ fn edit_diff(base: &str, replacements: &[TextReplacement]) -> EditDiff {
 
 /// Kills the child's whole process tree, as pi's `killProcessTree` does, and
 /// returns whether the tree (not just the immediate child) is known dead.
-fn kill_process_tree(child: &mut Child) -> bool {
+/// On Unix the child must have been started as the leader of its own
+/// process group.
+pub(crate) fn kill_process_tree(child: &mut Child) -> bool {
     #[cfg(unix)]
     let group_killed = {
         // `process_group(0)` made the child lead a group whose id equals its

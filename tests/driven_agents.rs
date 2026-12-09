@@ -1152,6 +1152,243 @@ fn only_what_the_user_typed_attaches_a_picture() {
     }
 }
 
+/// The MCP servers a test sets up in the user's `mcp.json`: a program
+/// with a token from the environment, and a server reached over HTTP with
+/// one in a header. Neither is real: a session on a coding agent starts
+/// none of them itself.
+const USERS_SERVERS: &str = r#"{"mcpServers": {
+  "files": {"command": "files-mcp-server", "args": ["--root", "."], "env": {"FILES_TOKEN": "${MCP_E2E_TOKEN}"}},
+  "search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_E2E_TOKEN}"}},
+  "off": {"command": "never", "disabled": true}
+}}"#;
+const TOKEN: &str = "t0ken-for-the-servers";
+
+/// The user's own MCP servers are handed to an agent that has a documented
+/// way to take them, for its work and for nothing else: in the Agent Client
+/// Protocol's shape to the three that speak it, in Claude Code's file of
+/// servers to Claude Code. What the user put in `env` and in a header goes
+/// to the agent and is never printed.
+#[test]
+fn the_users_mcp_servers_go_to_an_agent_for_its_work_and_never_for_a_consultation() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let taking = [
+        ("antigravity", "FAKE_AGY_LOG"),
+        ("copilot-cli", "FAKE_COPILOT_LOG"),
+        ("kiro-cli", "FAKE_KIRO_LOG"),
+        ("claude-code", "FAKE_CLAUDE_LOG"),
+    ];
+    for (provider, variable) in taking {
+        let model = format!("{provider}/default");
+        let protocol = provider != "claude-code";
+        // The servers in the session the protocol's agents were opened
+        // with, or in the file Claude Code was pointed at.
+        let given = |lines: &[serde_json::Value]| -> Option<serde_json::Value> {
+            if protocol {
+                lines
+                    .iter()
+                    .find(|line| line["dir"] == "in" && line["msg"]["method"] == "session/new")
+                    .map(|line| line["msg"]["params"]["mcpServers"].clone())
+            } else {
+                lines
+                    .iter()
+                    .find(|line| line["kind"] == "mcp")
+                    .map(|line| line["value"].clone())
+            }
+        };
+        let run_with = |arguments: &[&str], more: &[(&str, &str)]| {
+            let log = log_file();
+            let mut environment = vec![
+                ("@agent:mcp.json", USERS_SERVERS),
+                ("MCP_E2E_TOKEN", TOKEN),
+                (variable, log.to_str().expect("a path")),
+            ];
+            environment.extend_from_slice(more);
+            let mut all = vec!["-m", model.as_str()];
+            all.extend_from_slice(arguments);
+            let run = goshcoder(&all, &environment);
+            let lines = recorded(&log);
+            let _ = fs::remove_file(&log);
+            (run, lines)
+        };
+
+        // The work itself.
+        let (run, lines) = run_with(&["-tools", "make a hello file"], &[]);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        let servers = given(&lines).unwrap_or_else(|| panic!("{provider}: {lines:?}"));
+        if protocol {
+            // A program, with its variable expanded. The server reached
+            // over HTTP is left out for an agent that does not say it
+            // takes those, and the user is told which.
+            assert_eq!(
+                servers,
+                serde_json::json!([{
+                    "name": "files", "command": "files-mcp-server", "args": ["--root", "."],
+                    "env": [{"name": "FILES_TOKEN", "value": TOKEN}],
+                }]),
+                "{provider}"
+            );
+            assert!(
+                run.output.contains(
+                    "was not given this MCP server: search (it takes no servers reached over HTTP)"
+                ),
+                "{provider}: {}",
+                run.output
+            );
+        } else {
+            assert_eq!(
+                servers["files"],
+                serde_json::json!({"command": "files-mcp-server", "args": ["--root", "."],
+                                   "env": {"FILES_TOKEN": TOKEN}}),
+                "{provider}"
+            );
+            assert_eq!(
+                servers["search"],
+                serde_json::json!({"type": "http", "url": "https://mcp.example.com/mcp",
+                                   "headers": {"Authorization": format!("Bearer {TOKEN}")}}),
+                "{provider}"
+            );
+            // Beside the helper that asks for permission, and nothing else.
+            let names = servers
+                .as_object()
+                .expect("servers")
+                .keys()
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["files", "goshcoder", "search"], "{provider}");
+        }
+        // The agent runs the servers; GoshCoder started none of them
+        // itself, and printed nothing of what is in them.
+        assert!(
+            !run.output.contains("did not start"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(!run.output.contains(TOKEN), "{provider}: {}", run.output);
+
+        // An agent that says it takes servers over HTTP is given that one
+        // too, in the protocol's shape.
+        if protocol {
+            let (run, lines) = run_with(
+                &["-tools", "make a hello file"],
+                &[("FAKE_ACP_MCP_HTTP", "1")],
+            );
+            let servers = given(&lines).unwrap_or_else(|| panic!("{provider}: {lines:?}"));
+            assert_eq!(
+                servers[1],
+                serde_json::json!({"type": "http", "name": "search",
+                    "url": "https://mcp.example.com/mcp",
+                    "headers": [{"name": "Authorization", "value": format!("Bearer {TOKEN}")}]}),
+                "{provider}"
+            );
+            assert!(
+                !run.output.contains("was not given"),
+                "{provider}: {}",
+                run.output
+            );
+        }
+
+        // A consultation: no tools were asked for, or they were turned off.
+        for arguments in [
+            &["is it fine to strip hyphens from slugs?"][..],
+            &["-tools=false", "is it fine to strip hyphens from slugs?"],
+        ] {
+            let (run, lines) = run_with(arguments, &[]);
+            assert!(
+                run.output.contains("Recommendation status: revise"),
+                "{provider} {arguments:?}: {}",
+                run.output
+            );
+            if protocol {
+                assert_eq!(
+                    given(&lines),
+                    Some(serde_json::json!([])),
+                    "{provider} {arguments:?}"
+                );
+            } else {
+                assert_eq!(given(&lines), None, "{provider} {arguments:?}: {lines:?}");
+            }
+            let sent = lines.iter().map(ToString::to_string).collect::<String>();
+            assert!(
+                !sent.contains("files-mcp-server"),
+                "{provider} {arguments:?}"
+            );
+            assert!(!sent.contains(TOKEN), "{provider} {arguments:?}");
+            assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
+        }
+    }
+}
+
+/// Codex and Muse Code have no documented way to be handed servers for one
+/// session, so they are handed none, and the user is told, once, that the
+/// agent uses the ones set up in the agent itself.
+#[test]
+fn an_agent_with_no_way_to_take_servers_uses_its_own_and_says_so() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    for (provider, variable, name) in [
+        ("codex-cli", "FAKE_CODEX_LOG", "Codex"),
+        ("muse-code", "FAKE_MUSE_LOG", "Muse Code"),
+    ] {
+        let model = format!("{provider}/default");
+        let log = log_file();
+        let run = goshcoder(
+            &["-m", &model, "-tools", "make a hello file"],
+            &[
+                ("@agent:mcp.json", USERS_SERVERS),
+                ("MCP_E2E_TOKEN", TOKEN),
+                (variable, log.to_str().expect("a path")),
+            ],
+        );
+        let sent = recorded(&log)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        let _ = fs::remove_file(&log);
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}: {}",
+            run.output
+        );
+        assert!(
+            run.output.contains(&format!(
+                "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it."
+            )),
+            "{provider}: {}",
+            run.output
+        );
+        assert_eq!(
+            run.output.matches("uses the MCP servers set up in").count(),
+            1,
+            "{provider}: {}",
+            run.output
+        );
+        // Nothing of them reached the agent, and nothing was started here.
+        assert!(
+            !sent.contains("files-mcp-server") && !sent.contains(TOKEN),
+            "{provider}: {sent}"
+        );
+        assert!(
+            !run.output.contains("did not start"),
+            "{provider}: {}",
+            run.output
+        );
+
+        // With no server set up there is nothing to say.
+        let run = goshcoder(&["-m", &model, "-tools", "make a hello file"], &[]);
+        assert!(!run.output.contains("MCP"), "{provider}: {}", run.output);
+    }
+}
+
 #[test]
 fn an_agent_that_is_not_installed_is_said_to_be() {
     // No stand-ins on PATH at all.
