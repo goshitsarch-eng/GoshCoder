@@ -3103,8 +3103,9 @@ pub fn record_report(record: &Record, responses: &[ResponseRecord]) -> String {
             format!(" (shortened to fit: {})", record.shortened.join(", "))
         }
     ));
-    if record.attempts > 1 {
-        report.push_str(&format!("\nAttempts: {}", record.attempts));
+    let retries = record.attempts.saturating_sub(record.requests.max(1));
+    if retries > 0 {
+        report.push_str(&format!("\nRetries: {retries}"));
     }
     if !record.fallback.is_empty() {
         report.push_str(&format!(
@@ -3301,12 +3302,12 @@ fn advice_footer(
     billing: &str,
     input: u64,
     output: u64,
-    attempts: u64,
+    retries: u64,
     shortened: &[String],
 ) -> String {
     let mut parts = vec![billing.to_owned(), tokens_text(input, output)];
-    if attempts > 1 {
-        parts.push(format!("{attempts} attempts"));
+    if retries > 0 {
+        parts.push(plural(retries, "retry", "retries"));
     }
     if !shortened.is_empty() {
         parts.push(format!("context shortened: {}", shortened.join(", ")));
@@ -3470,7 +3471,7 @@ pub fn card(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Me
         &field("billing"),
         number("inputTokens"),
         number("outputTokens"),
-        number("attempts"),
+        number("attempts").saturating_sub(number("requests").max(1)),
         &shortened,
     );
     if number("requests") > 1 {
@@ -3603,7 +3604,7 @@ pub fn consulted_card(consulted: &Consulted, display: Display) -> Message {
             &record.billing,
             record.input_tokens,
             record.output_tokens,
-            u64::from(record.attempts),
+            u64::from(record.attempts.saturating_sub(record.requests.max(1))),
             &record.shortened
         )
     );
@@ -5136,7 +5137,7 @@ mod tests {
             "target": "anthropic/claude",
             "billing": "existing subscription login (/login)",
             "durationMs": 9_000,
-            "attempts": 2,
+            "attempts": 3,
             "requests": 2,
             "inputTokens": 5_000,
             "outputTokens": 900,
@@ -5161,8 +5162,9 @@ mod tests {
             "{}",
             shown.detail
         );
+        // Two requests are the two steps; the third send was a retry.
         assert!(
-            shown.detail.ends_with("· 2 attempts · 2 requests"),
+            shown.detail.ends_with("· 1 retry · 2 requests"),
             "{}",
             shown.detail
         );

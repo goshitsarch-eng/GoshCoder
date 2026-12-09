@@ -2754,21 +2754,46 @@ pub fn parse_advice(text: &str) -> Advice {
     let summary = first_sentences(&summary_source, 240);
     let risks = sections[1]
         .iter()
-        .filter(|line| {
+        .filter_map(|line| {
             let line = line.trim_start();
-            line.starts_with("- ")
-                || line.starts_with("* ")
-                || line.starts_with("• ")
-                || line.split_once(['.', ')']).is_some_and(|(number, _)| {
-                    !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+            ["- ", "* ", "• "]
+                .iter()
+                .find_map(|bullet| line.strip_prefix(bullet))
+                .or_else(|| {
+                    line.split_once(['.', ')'])
+                        .filter(|(number, _)| {
+                            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+                        })
+                        .map(|(_, item)| item)
                 })
         })
+        .filter(|item| !says_none(item))
         .count();
     Advice {
         text,
         status,
         summary,
         risks,
+    }
+}
+
+/// Whether a list item says there is nothing to list ("None of note.",
+/// "No significant risks."), as opposed to naming something absent that is
+/// itself the risk ("No rollback.").
+fn says_none(item: &str) -> bool {
+    let item = item.trim().to_lowercase();
+    let words = item
+        .split(|character: char| !character.is_alphanumeric() && character != '/')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    match words.as_slice() {
+        [] => true,
+        ["none" | "nothing" | "n/a", ..] => true,
+        ["no", rest @ ..] => rest
+            .iter()
+            .take(3)
+            .any(|word| matches!(*word, "risk" | "risks" | "concerns" | "issues")),
+        _ => false,
     }
 }
 
@@ -4434,6 +4459,12 @@ mod tests {
         assert_eq!(advice.status, Status::Revise);
         assert_eq!(advice.summary, "The plan skips input validation.");
         assert_eq!(advice.risks, 2);
+        // "None of note." is not a risk; "No rollback." is one.
+        assert_eq!(parse_advice(test_support::SOUND).risks, 0);
+        assert_eq!(
+            parse_advice("2. Identified risks\n- No significant risks.\n- No rollback.\n1. N/A\n\n6. Recommendation status: proceed").risks,
+            1
+        );
 
         let markdown = "## 1. Assessment\nFine.\n\n## 2. Identified risks\n1. One\n\n**6. Recommendation status**\nProceed, with the test added.";
         let advice = parse_advice(markdown);
