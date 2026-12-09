@@ -1,5 +1,5 @@
-//! Placeholder for the Claude Code driver; see `agents_muse.rs` for the
-//! first one.
+//! Claude Code as a driven agent ([`crate::agents`]).
 
-/// The prefix its tool calls are recorded under.
+pub const PROVIDER_ID: &str = "claude-code";
+/// The prefix Claude Code's tool calls are recorded under.
 pub const PREFIX: &str = "claude_";

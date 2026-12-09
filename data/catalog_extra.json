@@ -2900,5 +2900,35 @@
       "contextWindow": 1048576,
       "maxTokens": 65536
     }
+  },
+  "codex-cli": {
+    "default": {
+      "id": "default",
+      "name": "Codex (its own default model)",
+      "api": "agent-session",
+      "provider": "codex-cli",
+      "baseUrl": "agent:codex",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 272000,
+      "maxTokens": 128000
+    }
   }
 }

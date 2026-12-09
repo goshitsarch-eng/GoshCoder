@@ -1314,6 +1314,7 @@ impl Bridge {
             };
             if let Some(end) = tool.end.clone() {
                 let activity = tool.start.activity.clone();
+                let interrupted = state.interrupted_at.is_some();
                 drop(state);
                 let mut details = Map::new();
                 details.insert("agent".to_owned(), json!(turn.agent));
@@ -1322,7 +1323,9 @@ impl Bridge {
                     details.insert("diff".to_owned(), json!(end.diff));
                 }
                 let output = if end.output.trim().is_empty() {
-                    if end.is_error {
+                    if end.is_error && interrupted {
+                        "Interrupted.".to_owned()
+                    } else if end.is_error {
                         "The call failed without output.".to_owned()
                     } else {
                         "Done.".to_owned()
@@ -1515,6 +1518,9 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
             crate::agents_acp::AcpDriver::antigravity(Arc::clone(&lookup))
                 .noting(Arc::clone(&notes)),
         ),
+        Arc::new(
+            crate::agents_codex::CodexDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+        ),
     ]);
     bridge.set_memory(Some(crate::config::agent_sessions_path()));
     install(bridge)
@@ -1616,10 +1622,11 @@ pub fn noted_models(path: &Path) -> BTreeMap<String, Vec<(String, String)>> {
 
 /// Prefixes mirrored tool calls are recorded under, for reading a log
 /// without a bridge.
-pub const PREFIXES: [&str; 3] = [
+pub const PREFIXES: [&str; 4] = [
     crate::agents_muse::PREFIX,
     crate::agents_claude::PREFIX,
     crate::agents_acp::PREFIX,
+    crate::agents_codex::PREFIX,
 ];
 
 /// Whether `name` is a tool call a driven agent made.
@@ -1744,6 +1751,7 @@ pub fn program(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => "muse",
         crate::agents_acp::PROVIDER_ID => "agy",
+        crate::agents_codex::PROVIDER_ID => "codex",
         _ => "",
     }
 }
@@ -1772,6 +1780,7 @@ fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<Pa
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::find_binary(lookup),
         crate::agents_acp::PROVIDER_ID => crate::agents_acp::find_binary(lookup),
+        crate::agents_codex::PROVIDER_ID => crate::agents_codex::find_binary(lookup),
         _ => None,
     }
 }
@@ -1781,6 +1790,7 @@ fn override_variable(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::BINARY_ENVIRONMENT,
         crate::agents_acp::PROVIDER_ID => crate::agents_acp::BINARY_ENVIRONMENT,
+        crate::agents_codex::PROVIDER_ID => crate::agents_codex::BINARY_ENVIRONMENT,
         _ => "",
     }
 }

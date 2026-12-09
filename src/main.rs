@@ -6,6 +6,7 @@ pub mod agent;
 pub mod agents;
 pub mod agents_acp;
 pub mod agents_claude;
+pub mod agents_codex;
 pub mod agents_muse;
 pub mod agents_rpc;
 pub mod aperture;

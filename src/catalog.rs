@@ -612,6 +612,18 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         auth_kind: AuthKind::Agent,
         supports_oauth: false,
     },
+    // The app server uses whichever sign-in Codex has stored, a ChatGPT
+    // plan or an API key; no variable changes that, and the driver says so
+    // when it is a key.
+    ProviderDefinition {
+        id: crate::agents_codex::PROVIDER_ID,
+        name: "Codex",
+        base_url: "agent:codex",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
     ProviderDefinition {
         id: "minimax",
         name: "MiniMax",
@@ -3913,6 +3925,17 @@ impl DynamicLayer {
     }
 }
 
+/// The provider that serves, over its API, the models a driven agent runs.
+fn agent_api_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id {
+        crate::agents_muse::PROVIDER_ID => Some(meta_muse::PROVIDER_ID),
+        crate::agents_codex::PROVIDER_ID => Some("openai-codex"),
+        crate::agents_claude::PROVIDER_ID => Some("anthropic"),
+        crate::agents_acp::PROVIDER_ID => Some("google"),
+        _ => None,
+    }
+}
+
 /// A driven agent's models once it has listed them: its `default` entry,
 /// then what it listed, in its order. A listed model the bundled catalog
 /// knows keeps what the catalog says of it; any other is the default entry
@@ -3930,16 +3953,27 @@ fn agent_models(data: &BuiltinData, paths: &DynamicPaths) -> BTreeMap<String, Ve
             }
             let bundled = data.models.get(&provider_id)?;
             let default = bundled.get(crate::agents::DEFAULT_MODEL)?;
+            // The same model reached over the vendor's API: how large its
+            // context is does not depend on the way to it.
+            let over_api = agent_api_provider(&provider_id)
+                .and_then(|api_provider| data.models.get(api_provider));
             let mut models = vec![default.clone()];
             for (id, name) in listed {
                 if models.iter().any(|model| model.id == id) {
                     continue;
                 }
-                models.push(bundled.get(&id).cloned().unwrap_or_else(|| llm::Model {
-                    id,
-                    name,
-                    ..default.clone()
-                }));
+                let model = bundled.get(&id).cloned().unwrap_or_else(|| {
+                    let sized = over_api.and_then(|models| models.get(&id));
+                    llm::Model {
+                        context_window: sized
+                            .map_or(default.context_window, |sized| sized.context_window),
+                        max_tokens: sized.map_or(default.max_tokens, |sized| sized.max_tokens),
+                        id,
+                        name,
+                        ..default.clone()
+                    }
+                });
+                models.push(model);
             }
             Some((provider_id, models))
         })

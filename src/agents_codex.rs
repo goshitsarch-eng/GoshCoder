@@ -1,0 +1,1797 @@
+//! Codex as a driven agent ([`crate::agents`]), over `codex app-server`.
+//!
+//! The app server is the interface OpenAI documents for building Codex into
+//! another program (<https://developers.openai.com/codex/app-server>): threads,
+//! turns, streamed items and approval requests, as JSON-RPC over the
+//! program's standard streams with the `"jsonrpc"` member left out. This is a
+//! client of that, written against the documentation and the schema the
+//! program itself generates (`codex app-server generate-json-schema`); none
+//! of Codex is bundled.
+//!
+//! GoshCoder identifies itself as `goshcoder` in the handshake and uses the
+//! stable surface only (no `experimentalApi`). Codex keeps its own sign-in:
+//! this client reads whether there is one (`account/read`) and never starts a
+//! login, supplies a key or a token, or answers a request for one. OpenAI's
+//! note on that page applies to how it is used: an app-server sign-in may be
+//! used by local and open-source applications, and "has never been permitted
+//! for commercial or hosted services".
+//!
+//! What this client relies on:
+//!
+//! - `initialize` then the `initialized` notification;
+//! - `account/read`, `model/list`;
+//! - `thread/start` (and `thread/resume`), `turn/start`, `turn/steer`,
+//!   `turn/interrupt`, `thread/unsubscribe`;
+//! - the `item/started` and `item/completed` notifications with their
+//!   deltas, `thread/tokenUsage/updated`, `serverRequest/resolved` and
+//!   `turn/completed`;
+//! - the approval requests `item/commandExecution/requestApproval` and
+//!   `item/fileChange/requestApproval`, and `item/tool/requestUserInput`.
+//!
+//! A coding session leaves the approval policy and the sandbox to Codex's own
+//! configuration. A consultation is started read-only (`sandbox:
+//! "read-only"`, `approvalPolicy: "never"`).
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    agents::{
+        self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
+        Finish, Outcome, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+    },
+    agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, lock, text},
+    llm,
+};
+
+pub const PROVIDER_ID: &str = "codex-cli";
+/// The prefix Codex's tool calls are recorded under.
+pub const PREFIX: &str = "codex_";
+/// Overrides where the `codex` program is looked for.
+pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_CODEX_BIN";
+
+const NAME: &str = "Codex";
+/// How long a request that is only an acknowledgement may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Starting the server, and a thread (which starts its MCP servers).
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lines of a proposed change shown with the request to allow it.
+const PREVIEW_LINES: usize = 40;
+
+const NOT_INSTALLED: &str = "Codex is not installed, or `codex` is not on PATH. Install it from https://developers.openai.com/codex/cli, run `codex` once and sign in, then try again.";
+const SIGNED_OUT: &str = "Codex is not signed in. Run `codex login` in a terminal (or `codex`, and sign in there), then send the message again.";
+
+/// Where the `codex` program is: the override, else the first on `PATH`.
+pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    agents::find_program("codex", BINARY_ENVIRONMENT, &[], &lookup)
+}
+
+// ---------------------------------------------------------------------------
+// One thread's view of the event stream
+
+#[derive(Default)]
+struct ItemState {
+    kind: String,
+    /// Characters of text (or reasoning) already passed on.
+    streamed: usize,
+    /// The reasoning section the last delta belonged to.
+    section: i64,
+    announced: bool,
+    finished: bool,
+    /// A file change's proposed edits, kept for the request to allow them.
+    changes: Vec<Value>,
+}
+
+#[derive(Default)]
+struct Fold {
+    events: Option<Sender<Event>>,
+    turn: String,
+    items: BTreeMap<String, ItemState>,
+    /// Whether an earlier message of this turn produced text, so the next
+    /// one starts a new paragraph.
+    spoke: bool,
+    /// Requests not yet answered: the ask's id, Codex's request, and
+    /// whether it is a question (not an approval).
+    pending: BTreeMap<String, (Value, bool)>,
+    /// The last model request's token counts.
+    usage: llm::Usage,
+}
+
+struct Shared {
+    thread: String,
+    cwd: PathBuf,
+    fold: Mutex<Fold>,
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        let mut fold = lock(&self.fold);
+        let last = matches!(event, Event::Finished(_));
+        if let Some(events) = &fold.events {
+            let _ = events.send(event);
+        }
+        if last {
+            fold.events = None;
+            fold.turn.clear();
+        }
+    }
+
+    fn notified(&self, method: &str, params: &Value) {
+        match method {
+            "item/started" | "item/completed" => {
+                if let Some(item) = params.get("item") {
+                    self.item(item, method == "item/completed");
+                }
+            }
+            "item/agentMessage/delta" => self.delta(params, "agentMessage"),
+            "item/reasoning/summaryTextDelta" => self.delta(params, "reasoning"),
+            "item/commandExecution/outputDelta" => self.delta(params, "commandExecution"),
+            "thread/tokenUsage/updated" => self.usage(params),
+            "serverRequest/resolved" => {
+                let request = params.get("requestId").cloned().unwrap_or(Value::Null);
+                let settled = {
+                    let mut fold = lock(&self.fold);
+                    let ask = fold
+                        .pending
+                        .iter()
+                        .find(|(_, held)| held.0 == request)
+                        .map(|(ask, _)| ask.clone());
+                    ask.inspect(|ask| {
+                        fold.pending.remove(ask);
+                    })
+                };
+                if let Some(id) = settled {
+                    self.emit(Event::Settled { id });
+                }
+            }
+            "turn/completed" => self.turn_completed(params),
+            "thread/closed" => {
+                let open = !lock(&self.fold).turn.is_empty();
+                if open {
+                    self.emit(Event::Finished(Finish::failed(Failure::other(
+                        "Codex closed the thread in the middle of the turn.",
+                    ))));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn usage(&self, params: &Value) {
+        let last = params.get("tokenUsage").and_then(|usage| usage.get("last"));
+        let count = |name: &str| {
+            last.and_then(|last| last.get(name))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let cached = count("cachedInputTokens");
+        let written = count("cacheWriteInputTokens");
+        // Codex counts what was read from its cache as input too.
+        let input = count("inputTokens").saturating_sub(cached);
+        let output = count("outputTokens");
+        lock(&self.fold).usage = llm::Usage {
+            input,
+            output,
+            cache_read: cached,
+            cache_write: written,
+            reasoning: Some(count("reasoningOutputTokens")).filter(|tokens| *tokens > 0),
+            total_tokens: count("totalTokens").max(input + output + cached),
+            ..llm::Usage::default()
+        };
+    }
+
+    fn item(&self, item: &Value, completed: bool) {
+        let id = text(Some(item), "id");
+        let kind = text(Some(item), "type");
+        let mut events = Vec::new();
+        {
+            let mut fold = lock(&self.fold);
+            let spoke = fold.spoke;
+            let mut spoke_now = false;
+            let state = fold.items.entry(id.clone()).or_default();
+            state.kind.clone_from(&kind);
+            match kind.as_str() {
+                "agentMessage" => {
+                    // Whatever the deltas did not carry arrives with the
+                    // completed item.
+                    if completed && !state.finished {
+                        let full = text(Some(item), "text");
+                        let have = state.streamed;
+                        let total = full.chars().count();
+                        if total > have {
+                            let rest = full.chars().skip(have).collect::<String>();
+                            let lead = if have == 0 && spoke { "\n\n" } else { "" };
+                            events.push(Event::Text(format!("{lead}{rest}")));
+                            state.streamed = total;
+                        }
+                        state.finished = true;
+                        spoke_now = total > 0;
+                    }
+                }
+                "reasoning" => {
+                    if completed && !state.finished {
+                        let full = item
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            })
+                            .unwrap_or_default();
+                        let have = state.streamed;
+                        if full.chars().count() > have {
+                            events.push(Event::Thinking(full.chars().skip(have).collect()));
+                        }
+                        state.finished = true;
+                    }
+                }
+                "commandExecution"
+                | "fileChange"
+                | "mcpToolCall"
+                | "webSearch"
+                | "collabAgentToolCall" => {
+                    if kind == "fileChange"
+                        && let Some(changes) = item.get("changes").and_then(Value::as_array)
+                    {
+                        state.changes.clone_from(changes);
+                    }
+                    if !state.announced {
+                        state.announced = true;
+                        events.push(Event::ToolStarted(tool_start(&id, &kind, item, &self.cwd)));
+                    }
+                    let status = text(Some(item), "status");
+                    let ended = completed || (!status.is_empty() && status != "inProgress");
+                    if ended && !state.finished {
+                        state.finished = true;
+                        events.push(Event::ToolFinished(tool_end(
+                            &id, &kind, item, &status, &self.cwd,
+                        )));
+                    }
+                }
+                _ => {}
+            }
+            fold.spoke |= spoke_now;
+        }
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    fn delta(&self, params: &Value, of: &str) {
+        let id = text(Some(params), "itemId");
+        let delta = text(Some(params), "delta");
+        if delta.is_empty() {
+            return;
+        }
+        let event = {
+            let mut fold = lock(&self.fold);
+            let spoke = fold.spoke;
+            let mut spoke_now = false;
+            // A delta may be the first that is heard of its item.
+            let state = fold.items.entry(id.clone()).or_default();
+            if state.kind.is_empty() {
+                of.clone_into(&mut state.kind);
+            }
+            let event = match of {
+                "agentMessage" => {
+                    let lead = if state.streamed == 0 && spoke {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                    state.streamed += delta.chars().count();
+                    spoke_now = true;
+                    Event::Text(format!("{lead}{delta}"))
+                }
+                "reasoning" => {
+                    // Sections are joined by a blank line in the full text.
+                    let section = params
+                        .get("summaryIndex")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let lead = if state.streamed > 0 && state.section != section {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                    state.section = section;
+                    state.streamed += delta.chars().count() + lead.chars().count();
+                    Event::Thinking(format!("{lead}{delta}"))
+                }
+                _ => Event::ToolOutput { id, delta },
+            };
+            fold.spoke |= spoke_now;
+            event
+        };
+        self.emit(event);
+    }
+
+    /// Records a request for the user and gives it its id; `None` when
+    /// nobody is in a turn to be asked.
+    fn hold(&self, request: &Value, question: bool) -> Option<String> {
+        let mut fold = lock(&self.fold);
+        fold.events.as_ref()?;
+        let id = format!("request-{}", request.to_string().trim_matches('"'));
+        fold.pending.insert(id.clone(), (request.clone(), question));
+        Some(id)
+    }
+
+    fn approval(&self, connection: &Connection, request: &Value, method: &str, params: &Value) {
+        let Some(id) = self.hold(request, false) else {
+            let _ = connection.respond(request, json!({"decision": "cancel"}));
+            return;
+        };
+        let item = text(Some(params), "itemId");
+        let reason = text(Some(params), "reason");
+        let with_reason = |detail: String| {
+            if reason.is_empty() {
+                detail
+            } else if detail.is_empty() {
+                reason.clone()
+            } else {
+                format!("{detail}\n\n{reason}")
+            }
+        };
+        let (title, detail) = if method == "item/fileChange/requestApproval" {
+            let changes = lock(&self.fold)
+                .items
+                .get(&item)
+                .map(|state| state.changes.clone())
+                .unwrap_or_default();
+            let files = changes
+                .iter()
+                .map(|change| agents::workspace_path(&text(Some(change), "path"), &self.cwd))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let preview = agents::clip_lines(&changes_diff(&changes), PREVIEW_LINES);
+            let detail = if preview.is_empty() {
+                files
+            } else {
+                format!("{files}\n\n{preview}")
+            };
+            let title = if changes.len() > 1 {
+                "Change these files?"
+            } else {
+                "Change this file?"
+            };
+            (title.to_owned(), with_reason(detail))
+        } else if let Some(network) = params
+            .get("networkApprovalContext")
+            .filter(|network| !network.is_null())
+        {
+            let host = text(Some(network), "host");
+            let protocol = text(Some(network), "protocol");
+            let detail = if protocol.is_empty() {
+                host
+            } else {
+                format!("{host} ({protocol})")
+            };
+            ("Reach this host?".to_owned(), with_reason(detail))
+        } else {
+            (
+                "Run this command?".to_owned(),
+                with_reason(text(Some(params), "command")),
+            )
+        };
+        // Codex may say which answers it takes; otherwise all four.
+        let offered = params
+            .get("availableDecisions")
+            .and_then(Value::as_array)
+            .map(|offered| {
+                offered
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|offered| !offered.is_empty());
+        let choices = [
+            ("accept", "Allow once", true, ""),
+            (
+                "acceptForSession",
+                "Allow for this session",
+                true,
+                "for the rest of this session",
+            ),
+            ("decline", "Decline", false, ""),
+            (
+                "cancel",
+                "Decline and stop",
+                false,
+                "also ends what it is doing",
+            ),
+        ]
+        .into_iter()
+        .filter(|(decision, ..)| {
+            offered
+                .as_ref()
+                .is_none_or(|offered| offered.iter().any(|offered| offered == decision))
+        })
+        .map(|(decision, label, allows, note)| Choice {
+            id: decision.to_owned(),
+            label: label.to_owned(),
+            allows,
+            note: note.to_owned(),
+            takes_feedback: false,
+        })
+        .collect::<Vec<_>>();
+        self.emit(Event::Asked(Ask {
+            id,
+            tool: Some(item).filter(|item| !item.is_empty()),
+            title,
+            detail,
+            kind: AskKind::Approval(choices),
+            token: Value::Null,
+        }));
+    }
+
+    fn question(&self, connection: &Connection, request: &Value, params: &Value) {
+        let nothing = json!({"answers": {}});
+        let asked = params
+            .get("questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // A secret is for Codex, typed into Codex: it does not pass through
+        // here.
+        if asked
+            .iter()
+            .any(|question| question.get("isSecret").and_then(Value::as_bool) == Some(true))
+        {
+            let _ = connection.respond(request, nothing);
+            self.emit(Event::Notice(
+                "A step asked for a secret, which GoshCoder does not pass on. Give it to Codex in Codex itself.".to_owned(),
+            ));
+            return;
+        }
+        let Some(id) = self.hold(request, true) else {
+            let _ = connection.respond(request, nothing);
+            return;
+        };
+        let questions = asked
+            .iter()
+            .map(|question| Question {
+                id: text(Some(question), "id"),
+                header: text(Some(question), "header"),
+                text: text(Some(question), "question"),
+                options: question
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|options| {
+                        options
+                            .iter()
+                            .map(|option| {
+                                (
+                                    text(Some(option), "label"),
+                                    text(Some(option), "description"),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                multiple: false,
+            })
+            .collect::<Vec<_>>();
+        self.emit(Event::Asked(Ask {
+            id,
+            tool: Some(text(Some(params), "itemId")).filter(|item| !item.is_empty()),
+            title: "A question".to_owned(),
+            detail: String::new(),
+            kind: AskKind::Questions(questions),
+            token: Value::Null,
+        }));
+    }
+
+    /// Every request still open is answered as a turn being stopped.
+    fn abandon_requests(&self, connection: &Connection) {
+        let pending = std::mem::take(&mut lock(&self.fold).pending);
+        for (ask, (request, question)) in pending {
+            let answer = if question {
+                json!({"answers": {}})
+            } else {
+                json!({"decision": "cancel"})
+            };
+            let _ = connection.respond(&request, answer);
+            self.emit(Event::Settled { id: ask });
+        }
+    }
+
+    fn turn_completed(&self, params: &Value) {
+        let turn = params.get("turn");
+        let usage = {
+            let fold = lock(&self.fold);
+            let id = text(turn, "id");
+            if !fold.turn.is_empty() && !id.is_empty() && fold.turn != id {
+                return;
+            }
+            fold.usage.clone()
+        };
+        let outcome = match text(turn, "status").as_str() {
+            "completed" => Outcome::Completed,
+            "interrupted" => Outcome::Cancelled,
+            _ => Outcome::Failed(turn_failure(turn.and_then(|turn| turn.get("error")))),
+        };
+        self.emit(Event::Finished(Finish { outcome, usage }));
+    }
+}
+
+fn turn_failure(error: Option<&Value>) -> Failure {
+    let message = [text(error, "message"), text(error, "additionalDetails")]
+        .into_iter()
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let message = if message.is_empty() {
+        "the turn failed without saying why".to_owned()
+    } else {
+        message
+    };
+    let info = error
+        .and_then(|error| error.get("codexErrorInfo"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match info {
+        "unauthorized" => Failure::new(FailureKind::SignedOut, SIGNED_OUT),
+        "usageLimitExceeded"
+        | "sessionBudgetExceeded"
+        | "rateLimitExceeded"
+        | "apiKeySpendLimitExceeded"
+        | "projectSpendLimitExceeded"
+        | "organizationSpendLimitExceeded" => Failure::new(
+            FailureKind::Quota,
+            format!(
+                "Codex's usage allowance is used up. GoshCoder does not switch to another account or to pay-as-you-go on its own. ({message})"
+            ),
+        ),
+        _ => Failure::other(format!("Codex: {message}")),
+    }
+}
+
+/// The edits of a file change as one diff, file by file.
+fn changes_diff(changes: &[Value]) -> String {
+    changes
+        .iter()
+        .map(|change| text(Some(change), "diff"))
+        .filter(|diff| !diff.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tool_start(id: &str, kind: &str, item: &Value, cwd: &std::path::Path) -> ToolStart {
+    let mut arguments = BTreeMap::new();
+    let mut set = |name: &str, value: Value| {
+        arguments.insert(name.to_owned(), value);
+    };
+    let (name, activity) = match kind {
+        "commandExecution" => {
+            let command = text(Some(item), "command");
+            set("command", json!(command));
+            let directory = text(Some(item), "cwd");
+            if !directory.is_empty() && std::path::Path::new(&directory) != cwd {
+                set("cwd", json!(directory));
+            }
+            ("shell".to_owned(), Activity::Shell { command })
+        }
+        "fileChange" => {
+            let changes = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let files = changes
+                .iter()
+                .map(|change| text(Some(change), "path"))
+                .collect::<Vec<_>>();
+            let first = changes.first();
+            let path = text(first, "path");
+            let adds = text(first.and_then(|first| first.get("kind")), "type") == "add";
+            if files.len() > 1 {
+                set("files", json!(files));
+            }
+            let activity = if path.is_empty() {
+                Activity::Other
+            } else if adds {
+                Activity::Write { path }
+            } else {
+                Activity::Edit { path }
+            };
+            ("apply_patch".to_owned(), activity)
+        }
+        "mcpToolCall" => {
+            match item.get("arguments") {
+                Some(Value::Object(object)) => arguments.extend(object.clone()),
+                Some(Value::Null) | None => {}
+                Some(other) => {
+                    arguments.insert("arguments".to_owned(), other.clone());
+                }
+            }
+            let name = format!(
+                "{}.{}",
+                text(Some(item), "server"),
+                text(Some(item), "tool")
+            );
+            let activity = agents::classify(&name, &arguments);
+            (name, activity)
+        }
+        "webSearch" => {
+            arguments.insert("query".to_owned(), json!(text(Some(item), "query")));
+            ("web_search".to_owned(), Activity::Other)
+        }
+        _ => {
+            let prompt = text(Some(item), "prompt");
+            if !prompt.is_empty() {
+                arguments.insert("prompt".to_owned(), json!(prompt));
+            }
+            ("subagent".to_owned(), Activity::Other)
+        }
+    };
+    ToolStart {
+        id: id.to_owned(),
+        name,
+        arguments,
+        activity,
+        label: String::new(),
+    }
+}
+
+fn tool_end(id: &str, kind: &str, item: &Value, status: &str, cwd: &std::path::Path) -> ToolEnd {
+    let mut is_error = matches!(status, "failed" | "declined");
+    let mut diff = String::new();
+    let mut output = match kind {
+        "commandExecution" => {
+            let code = item.get("exitCode").and_then(Value::as_i64);
+            is_error |= code.is_some_and(|code| code != 0);
+            let mut output = text(Some(item), "aggregatedOutput");
+            if let Some(code) = code.filter(|code| *code != 0) {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push_str(&format!("(exit code {code})"));
+            }
+            output
+        }
+        "fileChange" => {
+            let changes = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            diff = changes_diff(&changes);
+            let files = changes
+                .iter()
+                .map(|change| agents::workspace_path(&text(Some(change), "path"), cwd))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if files.is_empty() || is_error {
+                String::new()
+            } else {
+                format!("Changed {files}.")
+            }
+        }
+        "mcpToolCall" => {
+            let failure = text(item.get("error"), "message");
+            if failure.is_empty() {
+                item.get("result")
+                    .and_then(|result| result.get("content"))
+                    .and_then(Value::as_array)
+                    .map(|content| {
+                        content
+                            .iter()
+                            .map(|block| text(Some(block), "text"))
+                            .filter(|words| !words.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            } else {
+                is_error = true;
+                failure
+            }
+        }
+        _ => String::new(),
+    };
+    if status == "declined" && output.is_empty() {
+        output = "Not allowed.".to_owned();
+    }
+    ToolEnd {
+        id: id.to_owned(),
+        output,
+        is_error,
+        diff,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The running server
+
+/// Every thread of one server process.
+struct Hub {
+    threads: Mutex<BTreeMap<String, Arc<Shared>>>,
+}
+
+impl Hub {
+    fn thread(&self, params: &Value) -> Option<Arc<Shared>> {
+        lock(&self.threads)
+            .get(&text(Some(params), "threadId"))
+            .cloned()
+    }
+
+    fn receive(&self, connection: &Connection, incoming: Incoming<'_>) {
+        match incoming {
+            Incoming::Notification { method, params } => {
+                if let Some(shared) = self.thread(params) {
+                    shared.notified(method, params);
+                }
+            }
+            Incoming::Request { id, method, params } => {
+                let shared = self.thread(params);
+                match (method, shared) {
+                    (
+                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+                        Some(shared),
+                    ) => shared.approval(connection, id, method, params),
+                    (
+                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
+                        None,
+                    ) => {
+                        let _ = connection.respond(id, json!({"decision": "cancel"}));
+                    }
+                    ("item/tool/requestUserInput", Some(shared)) => {
+                        shared.question(connection, id, params);
+                    }
+                    ("item/tool/requestUserInput", None) => {
+                        let _ = connection.respond(id, json!({"answers": {}}));
+                    }
+                    // Wider permissions are Codex's own settings to give:
+                    // none is granted from here.
+                    ("item/permissions/requestApproval", shared) => {
+                        let _ = connection.respond(id, json!({"permissions": {}}));
+                        if let Some(shared) = shared {
+                            shared.emit(Event::Notice(
+                                "A step asked for wider permissions than the session has, and was given none. They are widened in Codex's own settings.".to_owned(),
+                            ));
+                        }
+                    }
+                    ("mcpServer/elicitation/request", _) => {
+                        let _ =
+                            connection.respond(id, json!({"action": "decline", "content": null}));
+                    }
+                    // Sign-in tokens, attestations and client-run tools were
+                    // not offered.
+                    _ => {
+                        let _ =
+                            connection.refuse(id, &format!("GoshCoder does not serve `{method}`."));
+                    }
+                }
+            }
+        }
+    }
+
+    fn lost(&self, failure: &Failure) {
+        for shared in lock(&self.threads).values() {
+            shared.emit(Event::Finished(Finish::failed(failure.clone())));
+        }
+    }
+}
+
+struct Server {
+    connection: Arc<Connection>,
+    hub: Arc<Hub>,
+}
+
+/// Codex, driven over `codex app-server`.
+pub struct CodexDriver {
+    launcher: Launcher,
+    server: Mutex<Option<Arc<Server>>>,
+    notes: Option<agents::ModelNotes>,
+    /// Whether it has been said that Codex bills an API key.
+    told_of_key: AtomicBool,
+}
+
+impl CodexDriver {
+    /// The driver for the `codex` program on this computer.
+    pub fn new(lookup: agents::Lookup) -> Self {
+        Self::with_launcher(Arc::new(move || {
+            let binary = find_binary(|name| lookup(name))
+                .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
+            agents_rpc::spawn(&binary, &["app-server"], NAME, NOT_INSTALLED)
+        }))
+    }
+
+    pub fn with_launcher(launcher: Launcher) -> Self {
+        Self {
+            launcher,
+            server: Mutex::new(None),
+            notes: None,
+            told_of_key: AtomicBool::new(false),
+        }
+    }
+
+    /// Tells `notes` the models Codex lists, each time it is started.
+    #[must_use]
+    pub fn noting(mut self, notes: agents::ModelNotes) -> Self {
+        self.notes = Some(notes);
+        self
+    }
+
+    /// The running server, started and greeted if there is none.
+    fn server(&self) -> Result<Arc<Server>, Failure> {
+        let mut slot = lock(&self.server);
+        if let Some(server) = slot.as_ref()
+            && server.connection.alive()
+        {
+            return Ok(Arc::clone(server));
+        }
+        let hub = Arc::new(Hub {
+            threads: Mutex::new(BTreeMap::new()),
+        });
+        let handler: Handler = {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |connection, incoming| hub.receive(connection, incoming))
+        };
+        let lost: Lost = {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |failure| hub.lost(failure))
+        };
+        // Codex leaves the `jsonrpc` member out.
+        let connection = Connection::start((self.launcher)()?, NAME, false, handler, lost);
+        let greeted = connection
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "goshcoder",
+                        "title": "GoshCoder",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+                START_TIMEOUT,
+            )
+            .and_then(|answer| answer.map_err(|error| error.failure(NAME, "start a connection")))
+            .and_then(|_| connection.notify("initialized", json!({})));
+        if let Err(failure) = greeted {
+            connection.stop();
+            return Err(failure);
+        }
+        let server = Arc::new(Server { connection, hub });
+        *slot = Some(Arc::clone(&server));
+        // What it offers is asked once, beside whatever was asked for.
+        if let Some(notes) = self.notes.clone() {
+            let listing = Arc::clone(&server.connection);
+            thread::spawn(move || {
+                if let Ok(listed) =
+                    listing.request("model/list", json!({"limit": 100}), REQUEST_TIMEOUT)
+                {
+                    notes(PROVIDER_ID, &listed_models(&listed));
+                }
+            });
+        }
+        Ok(server)
+    }
+}
+
+/// `model/list`'s answer as `(id, name)`.
+fn listed_models(listed: &Value) -> Vec<(String, String)> {
+    listed
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter(|model| model.get("hidden").and_then(Value::as_bool) != Some(true))
+                .map(|model| {
+                    let id = [text(Some(model), "model"), text(Some(model), "id")]
+                        .into_iter()
+                        .find(|id| !id.is_empty())
+                        .unwrap_or_default();
+                    (id, text(Some(model), "displayName"))
+                })
+                .filter(|(id, _)| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Codex's name for one of GoshCoder's reasoning levels.
+fn effort_name(effort: &str) -> &str {
+    match effort {
+        // The most it has a name for.
+        "max" => "xhigh",
+        other => other,
+    }
+}
+
+impl Driver for CodexDriver {
+    fn provider(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn prefix(&self) -> &'static str {
+        PREFIX
+    }
+
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let server = self.server()?;
+        let connection = &server.connection;
+        // Who pays is Codex's to know; GoshCoder asks, and says.
+        let account = connection.request(
+            "account/read",
+            json!({"refreshToken": false}),
+            REQUEST_TIMEOUT,
+        )?;
+        let signed_in = account
+            .get("account")
+            .is_some_and(|account| !account.is_null());
+        if !signed_in && account.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true) {
+            return Err(Failure::new(FailureKind::SignedOut, SIGNED_OUT));
+        }
+        let notice = (text(account.get("account"), "type") == "apiKey"
+            && !self.told_of_key.swap(true, Ordering::AcqRel))
+        .then(|| {
+            "Codex is signed in with an API key, so this work is billed to that key and not to a ChatGPT plan. Which one it uses is chosen in Codex (`codex login`).".to_owned()
+        });
+
+        let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        let mut params = Map::new();
+        if let Some(model) = spec.model_choice() {
+            params.insert("model".to_owned(), json!(model));
+        }
+        params.insert("cwd".to_owned(), json!(cwd.to_string_lossy()));
+        let mut instructions = spec.instructions.trim().to_owned();
+        if spec.role == Role::Consult {
+            // Nothing is written and nobody is asked.
+            params.insert("sandbox".to_owned(), json!("read-only"));
+            params.insert("approvalPolicy".to_owned(), json!("never"));
+            if !instructions.is_empty() {
+                instructions.push_str(agents::READ_ONLY_RULE);
+            }
+        }
+        if !instructions.is_empty() {
+            params.insert("developerInstructions".to_owned(), json!(instructions));
+        }
+        let answer = match &spec.resume {
+            Some(thread) => {
+                params.insert("threadId".to_owned(), json!(thread));
+                // The transcript is GoshCoder's to show; only the state.
+                params.insert("excludeTurns".to_owned(), json!(true));
+                connection.request("thread/resume", Value::Object(params), START_TIMEOUT)?
+            }
+            None => connection.request("thread/start", Value::Object(params), START_TIMEOUT)?,
+        };
+        let thread = text(answer.get("thread"), "id");
+        if thread.is_empty() {
+            return Err(Failure::protocol(
+                "Codex started a thread without saying which.",
+            ));
+        }
+        let shared = Arc::new(Shared {
+            thread: thread.clone(),
+            cwd,
+            fold: Mutex::new(Fold::default()),
+        });
+        lock(&server.hub.threads).insert(thread, Arc::clone(&shared));
+        Ok(Box::new(CodexSession {
+            server,
+            shared,
+            notice,
+        }))
+    }
+}
+
+struct CodexSession {
+    server: Arc<Server>,
+    shared: Arc<Shared>,
+    /// Said at the start of the first turn, then dropped.
+    notice: Option<String>,
+}
+
+impl Session for CodexSession {
+    fn id(&self) -> String {
+        self.shared.thread.clone()
+    }
+
+    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            ..Fold::default()
+        };
+        if let Some(notice) = self.notice.take() {
+            self.shared.emit(Event::Notice(notice));
+        }
+        let connection = &self.server.connection;
+        let params = |effort: &str| {
+            let mut params = json!({
+                "threadId": self.shared.thread,
+                "input": [{"type": "text", "text": message}],
+            });
+            if !effort.is_empty() {
+                params["effort"] = json!(effort_name(effort));
+            }
+            params
+        };
+        let started = match connection.call("turn/start", params(effort), REQUEST_TIMEOUT) {
+            Ok(Ok(started)) => Ok(started),
+            // A level this model does not take leaves the one it has.
+            Ok(Err(_)) if !effort.is_empty() => {
+                connection.request("turn/start", params(""), REQUEST_TIMEOUT)
+            }
+            Ok(Err(error)) => Err(error.failure(NAME, "start a turn")),
+            Err(failure) => Err(failure),
+        };
+        let started = match started {
+            Ok(started) => started,
+            Err(failure) => {
+                lock(&self.shared.fold).events = None;
+                return Err(failure);
+            }
+        };
+        let turn = text(started.get("turn"), "id");
+        lock(&self.shared.fold).turn.clone_from(&turn);
+        Ok(Running {
+            events: receiver,
+            control: Arc::new(CodexControl {
+                connection: Arc::clone(connection),
+                shared: Arc::clone(&self.shared),
+                turn,
+            }),
+        })
+    }
+
+    fn close(&mut self) {
+        lock(&self.server.hub.threads).remove(&self.shared.thread);
+        let connection = Arc::clone(&self.server.connection);
+        if connection.alive() {
+            let turn = lock(&self.shared.fold).turn.clone();
+            self.shared.abandon_requests(&connection);
+            // Stops what runs and lets go of the thread. Nothing depends on
+            // the answers.
+            let thread = self.shared.thread.clone();
+            thread::spawn(move || {
+                if !turn.is_empty() {
+                    let _ = connection.call(
+                        "turn/interrupt",
+                        json!({"threadId": thread, "turnId": turn}),
+                        Duration::from_secs(10),
+                    );
+                }
+                let _ = connection.call(
+                    "thread/unsubscribe",
+                    json!({"threadId": thread}),
+                    Duration::from_secs(10),
+                );
+            });
+        }
+        self.shared
+            .emit(Event::Finished(Finish::failed(Failure::other(
+                "The session was closed.",
+            ))));
+    }
+}
+
+struct CodexControl {
+    connection: Arc<Connection>,
+    shared: Arc<Shared>,
+    turn: String,
+}
+
+impl Control for CodexControl {
+    fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
+        // Already answered: the turn was stopped meanwhile.
+        let Some((request, _)) = lock(&self.shared.fold).pending.remove(&ask.id) else {
+            return Ok(());
+        };
+        let result = match (&ask.kind, reply) {
+            (AskKind::Approval(_), Reply::Choice { id, .. }) => json!({"decision": id}),
+            // An approval nobody can refuse is refused by stopping.
+            (AskKind::Approval(_), _) => json!({"decision": "cancel"}),
+            (AskKind::Questions(_), Reply::Answers(answers)) => {
+                json!({"answers": answers.iter().map(answer_entry).collect::<Map<_, _>>()})
+            }
+            (AskKind::Questions(_), _) => json!({"answers": {}}),
+        };
+        self.connection.respond(&request, result)
+    }
+
+    fn interrupt(&self) -> Result<(), Failure> {
+        self.shared.abandon_requests(&self.connection);
+        self.connection
+            .request(
+                "turn/interrupt",
+                json!({"threadId": self.shared.thread, "turnId": self.turn}),
+                REQUEST_TIMEOUT,
+            )
+            .map(|_| ())
+    }
+
+    fn steer(&self, message: &str) -> Result<(), Failure> {
+        self.connection
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId": self.shared.thread,
+                    "expectedTurnId": self.turn,
+                    "input": [{"type": "text", "text": message}],
+                }),
+                REQUEST_TIMEOUT,
+            )
+            .map(|_| ())
+    }
+}
+
+/// One question's answer as Codex takes it: the labels chosen, or what was
+/// typed.
+fn answer_entry(answer: &Answer) -> (String, Value) {
+    let given = if answer.selected.is_empty() {
+        vec![answer.text.clone()]
+    } else {
+        answer.selected.clone()
+    };
+    (answer.question.clone(), json!({"answers": given}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents_rpc::test_support::{FakeAgent, Respond, Send, agent};
+    use std::sync::mpsc::Receiver;
+
+    /// A server that greets, reports `account`, opens threads, and plays
+    /// `turn` for each turn.
+    fn playing(
+        account: Value,
+        turn: impl Fn(&Value, &Send) + std::marker::Send + Sync + 'static,
+    ) -> Respond {
+        Arc::new(move |frame, send| {
+            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+            match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => send(json!({"id": id, "result": {
+                    "userAgent": "codex/0", "platformFamily": "unix", "platformOs": "linux"}})),
+                Some("account/read") => send(json!({"id": id, "result": account})),
+                Some("model/list") => send(json!({"id": id, "result": {"data": [
+                    {"id": "gpt-sol", "model": "gpt-sol", "displayName": "GPT Sol", "hidden": false},
+                    {"id": "gpt-old", "model": "gpt-old", "displayName": "GPT Old", "hidden": true}],
+                    "nextCursor": null}})),
+                Some("thread/start" | "thread/resume") => {
+                    let thread = frame["params"]
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("thr_1");
+                    send(
+                        json!({"id": id, "result": {"thread": {"id": thread, "sessionId": thread}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    send(
+                        json!({"id": id, "result": {"turn": {"id": "turn_1", "status": "inProgress", "items": [], "error": null}}}),
+                    );
+                    turn(frame, send);
+                }
+                Some("turn/steer") => send(json!({"id": id, "result": {"turnId": "turn_1"}})),
+                Some("turn/interrupt" | "thread/unsubscribe") => {
+                    send(json!({"id": id, "result": {}}));
+                }
+                _ => {}
+            }
+        })
+    }
+
+    fn plan() -> Value {
+        json!({"account": {"type": "chatgpt", "email": null, "planType": "plus"}, "requiresOpenaiAuth": true})
+    }
+
+    fn notify(send: &Send, method: &str, mut params: Value) {
+        params["threadId"] = json!("thr_1");
+        params["turnId"] = json!("turn_1");
+        send(json!({"method": method, "params": params}));
+    }
+
+    fn completed(send: &Send, status: &str, error: Value) {
+        notify(
+            send,
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage": {
+                "last": {"inputTokens": 1000, "cachedInputTokens": 600, "outputTokens": 50,
+                         "reasoningOutputTokens": 20, "totalTokens": 1050},
+                "total": {"inputTokens": 9000, "cachedInputTokens": 600, "outputTokens": 500,
+                          "reasoningOutputTokens": 20, "totalTokens": 9500}}}),
+        );
+        send(
+            json!({"method": "turn/completed", "params": {"threadId": "thr_1",
+            "turn": {"id": "turn_1", "status": status, "items": [], "error": error}}}),
+        );
+    }
+
+    fn driver(fake: &FakeAgent) -> CodexDriver {
+        CodexDriver::with_launcher(Arc::clone(&fake.launcher))
+    }
+
+    fn spec(role: Role) -> Spec {
+        Spec {
+            cwd: std::env::temp_dir(),
+            model: agents::DEFAULT_MODEL.to_owned(),
+            role,
+            resume: None,
+            instructions: String::new(),
+        }
+    }
+
+    fn collect(events: &Receiver<Event>) -> Vec<Event> {
+        let mut collected = Vec::new();
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the turn ends");
+            let last = matches!(event, Event::Finished(_));
+            collected.push(event);
+            if last {
+                return collected;
+            }
+        }
+    }
+
+    fn next(events: &Receiver<Event>, wanted: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an event");
+            if wanted(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_is_started_as_goshcoder_and_read_back_as_events() {
+        let fake = agent(
+            false,
+            playing(plan(), |_, send| {
+                notify(
+                    send,
+                    "item/started",
+                    json!({"item": {"type": "reasoning", "id": "r1", "summary": [], "content": []}}),
+                );
+                notify(
+                    send,
+                    "item/reasoning/summaryTextDelta",
+                    json!({"itemId": "r1", "delta": "Tests first.", "summaryIndex": 0}),
+                );
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"type": "reasoning", "id": "r1", "summary": ["Tests first."], "content": []}}),
+                );
+                notify(
+                    send,
+                    "item/started",
+                    json!({"item": {"type": "agentMessage", "id": "m1", "text": ""}}),
+                );
+                notify(
+                    send,
+                    "item/agentMessage/delta",
+                    json!({"itemId": "m1", "delta": "Running "}),
+                );
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"type": "agentMessage", "id": "m1", "text": "Running the tests."}}),
+                );
+                notify(
+                    send,
+                    "item/started",
+                    json!({"item": {"type": "commandExecution", "id": "c1",
+                    "command": "cargo test", "cwd": "/work", "status": "inProgress", "commandActions": []}}),
+                );
+                notify(
+                    send,
+                    "item/commandExecution/outputDelta",
+                    json!({"itemId": "c1", "delta": "running 3 tests\n"}),
+                );
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"type": "commandExecution", "id": "c1",
+                    "command": "cargo test", "cwd": "/work", "status": "failed", "commandActions": [],
+                    "aggregatedOutput": "running 3 tests\n1 failed", "exitCode": 101}}),
+                );
+                notify(
+                    send,
+                    "item/started",
+                    json!({"item": {"type": "agentMessage", "id": "m2", "text": ""}}),
+                );
+                notify(
+                    send,
+                    "item/agentMessage/delta",
+                    json!({"itemId": "m2", "delta": "One fails."}),
+                );
+                notify(
+                    send,
+                    "item/completed",
+                    json!({"item": {"type": "agentMessage", "id": "m2", "text": "One fails."}}),
+                );
+                completed(send, "completed", Value::Null);
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a thread");
+        assert_eq!(session.id(), "thr_1");
+        let running = session.send("run the tests", "max").expect("a turn");
+        let events = collect(&running.events);
+
+        // No `jsonrpc` member, as Codex writes its own frames.
+        let greeting = &fake.frames("initialize")[0];
+        assert!(greeting.get("jsonrpc").is_none());
+        assert_eq!(greeting["params"]["clientInfo"]["name"], "goshcoder");
+        // Only the stable surface is asked for.
+        assert!(greeting["params"].get("capabilities").is_none());
+        assert_eq!(fake.frames("initialized").len(), 1);
+        // A coding thread is left to Codex's own approval policy and sandbox.
+        let started = &fake.frames("thread/start")[0]["params"];
+        assert!(started.get("sandbox").is_none() && started.get("approvalPolicy").is_none());
+        assert!(started.get("model").is_none());
+        let turn = &fake.frames("turn/start")[0]["params"];
+        assert_eq!(
+            turn["input"],
+            json!([{"type": "text", "text": "run the tests"}])
+        );
+        assert_eq!(turn["effort"], "xhigh");
+
+        let texts = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(texts, "Running the tests.\n\nOne fails.");
+        assert!(events.contains(&Event::Thinking("Tests first.".to_owned())));
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolStarted(start) => Some(start.clone()),
+                _ => None,
+            })
+            .expect("a command");
+        assert_eq!(start.name, "shell");
+        assert_eq!(
+            start.activity,
+            Activity::Shell {
+                command: "cargo test".to_owned()
+            }
+        );
+        assert!(events.contains(&Event::ToolOutput {
+            id: "c1".to_owned(),
+            delta: "running 3 tests\n".to_owned()
+        }));
+        assert!(events.contains(&Event::ToolFinished(ToolEnd {
+            id: "c1".to_owned(),
+            output: "running 3 tests\n1 failed\n(exit code 101)".to_owned(),
+            is_error: true,
+            diff: String::new(),
+        })));
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed);
+        // The last request's counts; what came from the cache is not input
+        // twice.
+        assert_eq!(
+            (
+                finish.usage.input,
+                finish.usage.cache_read,
+                finish.usage.output
+            ),
+            (400, 600, 50)
+        );
+    }
+
+    #[test]
+    fn approvals_and_questions_are_asked_and_answered_as_codex_takes_them() {
+        let fake = agent(
+            false,
+            Arc::new(|frame, send| {
+                playing(plan(), |_, send| {
+                    notify(
+                        send,
+                        "item/started",
+                        json!({"item": {"type": "fileChange", "id": "f1", "status": "inProgress",
+                        "changes": [{"path": "/work/a.rs", "kind": {"type": "update", "move_path": null},
+                                     "diff": "@@ -1 +1 @@\n-old\n+new"}]}}),
+                    );
+                    send(
+                        json!({"id": 40, "method": "item/fileChange/requestApproval", "params": {
+                        "threadId": "thr_1", "turnId": "turn_1", "itemId": "f1", "startedAtMs": 1,
+                        "reason": "outside the writable roots"}}),
+                    );
+                })(frame, send);
+                if frame.get("method").is_some() {
+                    return;
+                }
+                // Each answer brings the next request, then the end.
+                if frame["id"] == 40 {
+                    notify(send, "serverRequest/resolved", json!({"requestId": 40}));
+                    notify(
+                        send,
+                        "item/completed",
+                        json!({"item": {"type": "fileChange", "id": "f1", "status": "completed",
+                        "changes": [{"path": "/work/a.rs", "kind": {"type": "update", "move_path": null},
+                                     "diff": "@@ -1 +1 @@\n-old\n+new"}]}}),
+                    );
+                    send(
+                        json!({"id": 41, "method": "item/tool/requestUserInput", "params": {
+                        "threadId": "thr_1", "turnId": "turn_1", "itemId": "q1", "isBlocking": true, "autoResolutionMs": null,
+                        "questions": [{"id": "style", "header": "Style", "question": "Tabs or spaces?",
+                                       "options": [{"label": "tabs", "description": "as it is"}, {"label": "spaces", "description": ""}]}]}}),
+                    );
+                } else if frame["id"] == 41 {
+                    completed(send, "completed", Value::Null);
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a thread");
+        let running = session.send("fix it", "").expect("a turn");
+
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Change this file?");
+        assert!(
+            ask.detail.starts_with("/work/a.rs\n\n@@ -1 +1 @@"),
+            "{}",
+            ask.detail
+        );
+        assert!(ask.detail.ends_with("outside the writable roots"));
+        let AskKind::Approval(choices) = &ask.kind else {
+            panic!("not an approval");
+        };
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| (choice.id.as_str(), choice.allows))
+                .collect::<Vec<_>>(),
+            [
+                ("accept", true),
+                ("acceptForSession", true),
+                ("decline", false),
+                ("cancel", false)
+            ]
+        );
+        running
+            .control
+            .reply(
+                &ask,
+                &Reply::Choice {
+                    id: "acceptForSession".to_owned(),
+                    feedback: String::new(),
+                },
+            )
+            .expect("answered");
+
+        // The change is made before the question is put.
+        let mut seen = Vec::new();
+        let question = loop {
+            match next(&running.events, |_| true) {
+                Event::Asked(question) => break question,
+                event => seen.push(event),
+            }
+        };
+        let AskKind::Questions(questions) = &question.kind else {
+            panic!("not a question");
+        };
+        assert_eq!(questions[0].text, "Tabs or spaces?");
+        assert_eq!(
+            questions[0].options[0],
+            ("tabs".to_owned(), "as it is".to_owned())
+        );
+        running
+            .control
+            .reply(
+                &question,
+                &Reply::Answers(vec![Answer {
+                    question: "style".to_owned(),
+                    selected: vec!["spaces".to_owned()],
+                    text: String::new(),
+                }]),
+            )
+            .expect("answered");
+        collect(&running.events);
+        let events = seen;
+        let answers = fake.await_answers(2);
+        assert_eq!(
+            answers[0],
+            json!({"id": 40, "result": {"decision": "acceptForSession"}})
+        );
+        assert_eq!(
+            answers[1],
+            json!({"id": 41, "result": {"answers": {"style": {"answers": ["spaces"]}}}})
+        );
+        let end = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolFinished(end) => Some(end.clone()),
+                _ => None,
+            })
+            .expect("the change ends");
+        assert_eq!(end.output, "Changed /work/a.rs.");
+        assert_eq!(end.diff, "@@ -1 +1 @@\n-old\n+new");
+    }
+
+    #[test]
+    fn stopping_a_turn_answers_what_is_open_and_interrupts() {
+        let fake = agent(
+            false,
+            Arc::new(|frame, send| {
+                playing(plan(), |_, send| {
+                    send(
+                        json!({"id": 7, "method": "item/commandExecution/requestApproval", "params": {
+                        "threadId": "thr_1", "turnId": "turn_1", "itemId": "c9", "startedAtMs": 1,
+                        "command": "rm -rf build", "cwd": "/work", "availableDecisions": ["accept", "decline"]}}),
+                    );
+                })(frame, send);
+                if frame.get("method").and_then(Value::as_str) == Some("turn/interrupt") {
+                    completed(send, "interrupted", Value::Null);
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a thread");
+        let running = session.send("clean", "").expect("a turn");
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Run this command?");
+        assert_eq!(ask.detail, "rm -rf build");
+        // Only what Codex said it takes is offered.
+        let AskKind::Approval(choices) = &ask.kind else {
+            panic!("not an approval");
+        };
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["accept", "decline"]
+        );
+        running.control.interrupt().expect("interrupted");
+        let events = collect(&running.events);
+        assert!(events.contains(&Event::Settled { id: ask.id.clone() }));
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Cancelled);
+        assert_eq!(fake.await_answers(1)[0]["result"]["decision"], "cancel");
+        let interrupt = fake.await_frame("turn/interrupt");
+        assert_eq!(
+            interrupt["params"],
+            json!({"threadId": "thr_1", "turnId": "turn_1"})
+        );
+    }
+
+    #[test]
+    fn a_consultation_is_read_only_and_a_thread_is_continued_by_its_id() {
+        let fake = agent(
+            false,
+            playing(plan(), |_, send| completed(send, "completed", Value::Null)),
+        );
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let notes: agents::ModelNotes = {
+            let noted = Arc::clone(&noted);
+            Arc::new(move |provider, models| {
+                lock(&noted).push((provider.to_owned(), models.to_vec()));
+            })
+        };
+        let driver = driver(&fake).noting(notes);
+        let mut consult = spec(Role::Consult);
+        consult.model = "gpt-sol".to_owned();
+        consult.instructions = "You review plans.".to_owned();
+        let mut session = driver.open(&consult).expect("a thread");
+        let started = &fake.frames("thread/start")[0]["params"];
+        assert_eq!(started["sandbox"], "read-only");
+        assert_eq!(started["approvalPolicy"], "never");
+        assert_eq!(started["model"], "gpt-sol");
+        let standing = started["developerInstructions"]
+            .as_str()
+            .expect("instructions");
+        assert!(
+            standing.starts_with("You review plans.") && standing.contains("only read and answer")
+        );
+        collect(&session.send("is this sound?", "").expect("a turn").events);
+        // Standing instructions are not repeated in the message.
+        assert_eq!(
+            fake.frames("turn/start")[0]["params"]["input"][0]["text"],
+            "is this sound?"
+        );
+
+        let mut earlier = spec(Role::Coding);
+        earlier.resume = Some("thr_old".to_owned());
+        let resumed = driver.open(&earlier).expect("resumed");
+        assert_eq!(resumed.id(), "thr_old");
+        let resume = &fake.frames("thread/resume")[0]["params"];
+        assert_eq!(resume["threadId"], "thr_old");
+        assert_eq!(resume["excludeTurns"], true);
+
+        // The models it lists, without the ones it hides.
+        fake.await_frame("model/list");
+        for _ in 0..400 {
+            if !lock(&noted).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *lock(&noted),
+            [(
+                PROVIDER_ID.to_owned(),
+                vec![("gpt-sol".to_owned(), "GPT Sol".to_owned())]
+            )]
+        );
+    }
+
+    #[test]
+    fn who_pays_is_asked_of_codex_and_failures_say_what_they_are() {
+        // Nobody signed in.
+        let nobody = agent(
+            false,
+            playing(
+                json!({"account": null, "requiresOpenaiAuth": true}),
+                |_, _| {},
+            ),
+        );
+        let failure = driver(&nobody)
+            .open(&spec(Role::Coding))
+            .err()
+            .expect("signed out");
+        assert_eq!(failure.kind, FailureKind::SignedOut);
+        assert!(failure.message.contains("codex login"));
+        assert!(nobody.frames("thread/start").is_empty());
+
+        // A key is said once, as what it is: paid by the key.
+        let key = agent(
+            false,
+            playing(
+                json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true}),
+                |_, send| completed(send, "completed", Value::Null),
+            ),
+        );
+        let keyed = driver(&key);
+        let mut session = keyed.open(&spec(Role::Coding)).expect("a thread");
+        let events = collect(&session.send("hello", "").expect("a turn").events);
+        assert!(events.iter().any(
+            |event| matches!(event, Event::Notice(notice) if notice.contains("billed to that key"))
+        ));
+        let mut again = keyed.open(&spec(Role::Consult)).expect("a thread");
+        let events = collect(&again.send("hello", "").expect("a turn").events);
+        assert!(!events.iter().any(|event| matches!(event, Event::Notice(_))));
+
+        let spent = agent(
+            false,
+            playing(plan(), |_, send| {
+                completed(
+                    send,
+                    "failed",
+                    json!({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}),
+                );
+            }),
+        );
+        let driver = driver(&spent);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a thread");
+        let events = collect(&session.send("hello", "").expect("a turn").events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        let Outcome::Failed(failure) = &finish.outcome else {
+            panic!("not a failure");
+        };
+        assert_eq!(failure.kind, FailureKind::Quota);
+        assert!(
+            failure
+                .message
+                .contains("does not switch to another account")
+        );
+        assert!(failure.message.contains("usage limit"));
+    }
+
+    #[test]
+    fn what_was_not_offered_is_refused_and_wider_permissions_are_not_given() {
+        let fake = agent(
+            false,
+            Arc::new(|frame, send| {
+                playing(plan(), |_, send| {
+                    send(
+                        json!({"id": 50, "method": "item/permissions/requestApproval", "params": {
+                        "threadId": "thr_1", "turnId": "turn_1", "itemId": "p1", "cwd": "/work",
+                        "permissions": {"network": {"enabled": true}}}}),
+                    );
+                    send(
+                        json!({"id": 51, "method": "account/chatgptAuthTokens/refresh", "params": {"reason": "unauthorized"}}),
+                    );
+                    send(
+                        json!({"id": 52, "method": "item/tool/requestUserInput", "params": {
+                        "threadId": "thr_1", "turnId": "turn_1", "itemId": "q2", "isBlocking": true, "autoResolutionMs": null,
+                        "questions": [{"id": "token", "header": "Token", "question": "Paste the token", "isSecret": true}]}}),
+                    );
+                })(frame, send);
+                if frame.get("method").is_none() && frame["id"] == 52 {
+                    completed(send, "completed", Value::Null);
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a thread");
+        let events = collect(&session.send("go", "").expect("a turn").events);
+        let answers = fake.await_answers(3);
+        assert_eq!(answers[0], json!({"id": 50, "result": {"permissions": {}}}));
+        // A request for sign-in tokens is not one GoshCoder serves.
+        assert_eq!(answers[1]["id"], 51);
+        assert_eq!(answers[1]["error"]["code"], -32601);
+        // A secret is never asked for here.
+        assert_eq!(answers[2], json!({"id": 52, "result": {"answers": {}}}));
+        assert!(!events.iter().any(|event| matches!(event, Event::Asked(_))));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Notice(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_new_file_is_a_write_and_the_program_is_found_on_the_path() {
+        let start = tool_start(
+            "f",
+            "fileChange",
+            &json!({"changes": [{"path": "/work/new.rs", "kind": {"type": "add"}, "diff": "+x"},
+                                {"path": "/work/b.rs", "kind": {"type": "update"}, "diff": "-y"}]}),
+            std::path::Path::new("/work"),
+        );
+        assert_eq!(
+            start.activity,
+            Activity::Write {
+                path: "/work/new.rs".to_owned()
+            }
+        );
+        assert_eq!(
+            start.arguments["files"],
+            json!(["/work/new.rs", "/work/b.rs"])
+        );
+        let declined = tool_end(
+            "c",
+            "commandExecution",
+            &json!({"status": "declined", "aggregatedOutput": null, "exitCode": null}),
+            "declined",
+            std::path::Path::new("/work"),
+        );
+        assert_eq!(
+            (declined.output.as_str(), declined.is_error),
+            ("Not allowed.", true)
+        );
+
+        let said = |name: &str| (name == BINARY_ENVIRONMENT).then(|| "/opt/codex/codex".to_owned());
+        assert_eq!(find_binary(said), Some(PathBuf::from("/opt/codex/codex")));
+        let nowhere = |name: &str| (name == "PATH").then(|| "/nonexistent".to_owned());
+        assert_eq!(find_binary(nowhere), None);
+        assert!(!agents::installed(PROVIDER_ID, &nowhere));
+    }
+}
