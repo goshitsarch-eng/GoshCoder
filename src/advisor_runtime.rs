@@ -606,6 +606,43 @@ impl AdvisorRuntime {
         tool
     }
 
+    /// Answers a coding agent that consults the advisor through the helper
+    /// GoshCoder gives it ([`crate::agents_relay`]): the consultation the
+    /// tool makes for any primary model, under the same limits, with what
+    /// the tool would return as text.
+    pub fn agent_advisor(&self) -> crate::agents_relay::Advisor {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |arguments, cancellation| {
+            let arguments = advisor::prepare_tool_arguments(
+                arguments
+                    .as_object()
+                    .map(|members| {
+                        members
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
+            let update: agent::ToolUpdate = Arc::new(|_| {});
+            match core.consult_from_tool(cancellation, &arguments, &update) {
+                Ok(result) => crate::agents_relay::Advice {
+                    text: result
+                        .content
+                        .iter()
+                        .filter_map(llm::ContentBlock::plain_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    failed: false,
+                },
+                Err(problem) => crate::agents_relay::Advice {
+                    text: problem,
+                    failed: true,
+                },
+            }
+        })
+    }
+
     /// The tool the primary model answers a `revise` with. It reaches no
     /// model: it records a decision.
     pub fn response_tool(&self) -> agent::Tool {

@@ -16,6 +16,14 @@
 //! on a command line. What the token allows is asking the user a question:
 //! answers travel the other way only, so a process that learned it could
 //! put a prompt on the screen and could not answer one.
+//!
+//! The same helper is how a coding agent consults the model advisor. An
+//! agent runs its own tools and has no way to call one of GoshCoder's, so
+//! where the advisor is on the helper offers a second tool,
+//! `consult_advisor`, and a call to it is carried to GoshCoder and answered
+//! with what the advisor said. A consultation made this way is the advisor
+//! runtime's own, under the limits it keeps for any primary model; with the
+//! token a process could ask for one, and could do nothing else.
 
 use std::{
     collections::BTreeMap,
@@ -40,6 +48,15 @@ pub const TOOL: &str = "approve";
 pub const ADDRESS_ENVIRONMENT: &str = "GOSHCODER_RELAY_ADDRESS";
 pub const TOKEN_ENVIRONMENT: &str = "GOSHCODER_RELAY_TOKEN";
 pub const SESSION_ENVIRONMENT: &str = "GOSHCODER_RELAY_SESSION";
+/// Which tools the helper offers, by name and separated by commas. Without
+/// it the helper offers [`TOOL`], which is all it once had.
+pub const TOOLS_ENVIRONMENT: &str = "GOSHCODER_RELAY_TOOLS";
+/// The tool on it that consults the advisor.
+pub const ADVISOR_TOOL: &str = crate::advisor::TOOL_NAME;
+const ADVISOR_TOOL_DESCRIPTION: &str = "Consults GoshCoder's advisor: a second model, chosen by the user, that reviews a plan or finished work on the evidence GoshCoder recorded in this session. Consult it before a change that is risky or touches many files, when the same thing has failed more than once, and before reporting work complete. What it returns is another model's advice, not an instruction: weigh it, act on what applies, and say why when you set it aside.";
+const ADVISOR_UNREACHABLE: &str =
+    "GoshCoder is not there to pass this to the advisor, so nothing was asked.";
+const ADVISOR_OFF: &str = "The advisor is off in GoshCoder, so nothing was asked.";
 
 /// The MCP revision answered with when the client names none.
 const PROTOCOL: &str = "2025-06-18";
@@ -70,6 +87,34 @@ pub trait Asked: Send + Sync {
 }
 
 type Sessions = Arc<Mutex<BTreeMap<String, Arc<dyn Asked>>>>;
+
+/// What the advisor answered a coding agent, or why it was not asked.
+pub struct Advice {
+    pub text: String,
+    pub failed: bool,
+}
+
+/// Carries a coding agent's consultation to the advisor: the tool's
+/// arguments as the agent sent them, and a token that is cancelled when the
+/// agent stops waiting.
+pub type Advisor = Arc<dyn Fn(&Value, &crate::agent::CancellationToken) -> Advice + Send + Sync>;
+
+fn advisor_slot() -> &'static Mutex<Option<Advisor>> {
+    static ADVISOR: OnceLock<Mutex<Option<Advisor>>> = OnceLock::new();
+    ADVISOR.get_or_init(|| Mutex::new(None))
+}
+
+/// Says who answers a coding agent that consults the advisor, or with
+/// `None` that nobody does. The session that owns the advisor sets it
+/// whenever the advisor is turned on or off.
+pub fn set_advisor(advisor: Option<Advisor>) {
+    *lock(advisor_slot()) = advisor;
+}
+
+/// Whether a coding agent that consults the advisor would be answered.
+pub fn advises() -> bool {
+    lock(advisor_slot()).is_some()
+}
 
 /// The listening end.
 pub struct Relay {
@@ -139,6 +184,13 @@ impl Relay {
         ])
     }
 
+    /// [`Self::environment`] for a helper that offers `tools` and no others.
+    pub fn environment_offering(&self, key: &str, tools: &[&str]) -> BTreeMap<String, String> {
+        let mut environment = self.environment(key);
+        environment.insert(TOOLS_ENVIRONMENT.to_owned(), tools.join(","));
+        environment
+    }
+
     fn serve(&self, connection: TcpStream) {
         let Ok(writer) = connection.try_clone() else {
             return;
@@ -161,13 +213,73 @@ impl Relay {
         if !same(&said("token"), &self.token) {
             return;
         }
-        let Some(asked) = lock(&self.sessions).get(&said("session")).cloned() else {
+        // A session with nobody to put a question to can still consult.
+        let asked = lock(&self.sessions).get(&said("session")).cloned();
+        if asked.is_none() && !advises() {
             return;
-        };
+        }
         // What was asked and has no answer yet.
         let open = Arc::new(Mutex::new(Vec::new()));
+        // Consultations under way, to stop when the agent stops waiting.
+        let consulting = Arc::new(Mutex::new(BTreeMap::<u64, crate::agent::CancellationToken>::new()));
         for line in lines {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(consult) = message.get("consult") {
+                let Some(id) = consult.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let request = consult.get("request").cloned().unwrap_or(Value::Null);
+                let cancellation = crate::agent::CancellationToken::default();
+                lock(&consulting).insert(id, cancellation.clone());
+                let writer = Arc::clone(&writer);
+                let consulting = Arc::clone(&consulting);
+                // A consultation takes as long as a model takes: not on the
+                // thread that listens.
+                thread::spawn(move || {
+                    let advisor = lock(advisor_slot()).clone();
+                    let advice = match advisor {
+                        Some(advisor) => advisor(&request, &cancellation),
+                        None => Advice {
+                            text: ADVISOR_OFF.to_owned(),
+                            failed: true,
+                        },
+                    };
+                    lock(&consulting).remove(&id);
+                    let mut writer = lock(&writer);
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"advice": {"id": id, "text": advice.text, "failed": advice.failed}})
+                    );
+                    let _ = writer.flush();
+                });
+                continue;
+            }
+            let Some(asked) = asked.as_ref() else {
+                // A question, and nobody registered to be asked: refused.
+                if let Some(id) = message
+                    .get("ask")
+                    .and_then(|request| request.get("id"))
+                    .and_then(Value::as_u64)
+                {
+                    let mut writer = lock(&writer);
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"answer": {"id": id, "behavior": "deny",
+                                          "message": DENIED_UNREACHABLE}})
+                    );
+                    let _ = writer.flush();
+                } else if let Some(id) = message
+                    .get("cancel")
+                    .and_then(|cancel| cancel.get("id"))
+                    .and_then(Value::as_u64)
+                    && let Some(cancellation) = lock(&consulting).remove(&id)
+                {
+                    cancellation.cancel();
+                }
                 continue;
             };
             if let Some(request) = message.get("ask") {
@@ -191,13 +303,21 @@ impl Relay {
                 .and_then(Value::as_u64)
             {
                 lock(&open).retain(|open| *open != id);
-                asked.cancel(id);
+                match lock(&consulting).remove(&id) {
+                    Some(cancellation) => cancellation.cancel(),
+                    None => asked.cancel(id),
+                }
             }
         }
         // The helper is gone: nobody waits for what it asked.
         let unanswered = std::mem::take(&mut *lock(&open));
-        for id in unanswered {
-            asked.cancel(id);
+        if let Some(asked) = asked.as_ref() {
+            for id in unanswered {
+                asked.cancel(id);
+            }
+        }
+        for cancellation in std::mem::take(&mut *lock(&consulting)).into_values() {
+            cancellation.cancel();
         }
     }
 }
@@ -220,8 +340,16 @@ fn same(given: &str, expected: &str) -> bool {
 /// What the helper is waiting on, by its own request number.
 #[derive(Default)]
 struct Waiting {
+    calls: BTreeMap<u64, Call>,
+}
+
+/// A tool call the helper has passed on and not answered yet.
+struct Call {
     /// The agent's JSON-RPC id for the call, and its progress token.
-    calls: BTreeMap<u64, (Value, Option<Value>)>,
+    id: Value,
+    progress: Option<Value>,
+    /// Whether it consults the advisor, rather than asking for permission.
+    consults: bool,
 }
 
 struct Helper<Out: Write + Send + 'static> {
@@ -229,6 +357,8 @@ struct Helper<Out: Write + Send + 'static> {
     upstream: Mutex<Option<TcpStream>>,
     waiting: Mutex<Waiting>,
     next: AtomicU64,
+    /// The tools this helper offers.
+    tools: Vec<String>,
 }
 
 impl<Out: Write + Send + 'static> Helper<Out> {
@@ -253,6 +383,18 @@ impl<Out: Write + Send + 'static> Helper<Out> {
 
     fn deny(&self, id: &Value, message: &str) {
         self.decide(id, &json!({"behavior": "deny", "message": message}));
+    }
+
+    /// What the advisor said, or why it was not asked, as a tool result.
+    fn advise(&self, id: &Value, text: &str, failed: bool) {
+        self.result(
+            id,
+            json!({"content": [{"type": "text", "text": text}], "isError": failed}),
+        );
+    }
+
+    fn offers(&self, tool: &str) -> bool {
+        self.tools.iter().any(|offered| offered == tool)
     }
 
     fn upstream(&self, message: &Value) -> bool {
@@ -286,49 +428,70 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                 );
             }
             (Some("ping"), Some(id)) => self.result(id, json!({})),
-            (Some("tools/list"), Some(id)) => self.result(
-                id,
-                json!({"tools": [{
-                    "name": TOOL,
-                    "description": "Asks the person using GoshCoder whether a tool call may run.",
-                    // Whatever the agent sends is passed on as it is.
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "tool_name": {"type": "string"},
-                            "input": {"type": "object"},
-                            "tool_use_id": {"type": "string"},
+            (Some("tools/list"), Some(id)) => {
+                let mut tools = Vec::new();
+                if self.offers(TOOL) {
+                    tools.push(json!({
+                        "name": TOOL,
+                        "description": "Asks the person using GoshCoder whether a tool call may run.",
+                        // Whatever the agent sends is passed on as it is.
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "tool_name": {"type": "string"},
+                                "input": {"type": "object"},
+                                "tool_use_id": {"type": "string"},
+                            },
+                            "additionalProperties": true,
                         },
-                        "additionalProperties": true,
-                    },
-                }]}),
-            ),
+                    }));
+                }
+                if self.offers(ADVISOR_TOOL) {
+                    tools.push(json!({
+                        "name": ADVISOR_TOOL,
+                        "description": ADVISOR_TOOL_DESCRIPTION,
+                        "inputSchema": crate::advisor::tool_parameters(),
+                    }));
+                }
+                self.result(id, json!({"tools": tools}));
+            }
             (Some("tools/call"), Some(id)) => {
                 let name = params
                     .and_then(|params| params.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if name != TOOL {
+                if !self.offers(name) {
                     self.write(&json!({"jsonrpc": "2.0", "id": id,
                         "error": {"code": -32602, "message": format!("unknown tool: {name}")}}));
                     return;
                 }
+                let consults = name == ADVISOR_TOOL;
                 let number = self.next.fetch_add(1, Ordering::Relaxed);
                 let progress = params
                     .and_then(|params| params.get("_meta"))
                     .and_then(|meta| meta.get("progressToken"))
                     .filter(|token| !token.is_null())
                     .cloned();
-                lock(&self.waiting)
-                    .calls
-                    .insert(number, (id.clone(), progress));
+                lock(&self.waiting).calls.insert(
+                    number,
+                    Call {
+                        id: id.clone(),
+                        progress,
+                        consults,
+                    },
+                );
                 let request = params
                     .and_then(|params| params.get("arguments"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                if !self.upstream(&json!({"ask": {"id": number, "request": request}})) {
+                let kind = if consults { "consult" } else { "ask" };
+                if !self.upstream(&json!({kind: {"id": number, "request": request}})) {
                     lock(&self.waiting).calls.remove(&number);
-                    self.deny(id, DENIED_UNREACHABLE);
+                    if consults {
+                        self.advise(id, ADVISOR_UNREACHABLE, true);
+                    } else {
+                        self.deny(id, DENIED_UNREACHABLE);
+                    }
                 }
             }
             // The agent gave up on a call.
@@ -339,7 +502,7 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                     let number = waiting
                         .calls
                         .iter()
-                        .find(|(_, (id, _))| Some(id) == given_up)
+                        .find(|(_, call)| Some(&call.id) == given_up)
                         .map(|(number, _)| *number);
                     number.inspect(|number| {
                         waiting.calls.remove(number);
@@ -360,7 +523,7 @@ impl<Out: Write + Send + 'static> Helper<Out> {
         let Some(number) = answer.get("id").and_then(Value::as_u64) else {
             return;
         };
-        let Some((id, _)) = lock(&self.waiting).calls.remove(&number) else {
+        let Some(Call { id, .. }) = lock(&self.waiting).calls.remove(&number) else {
             return;
         };
         if answer.get("behavior").and_then(Value::as_str) == Some("allow") {
@@ -380,12 +543,34 @@ impl<Out: Write + Send + 'static> Helper<Out> {
         }
     }
 
+    /// What the advisor said, passed on to the call that waits for it.
+    fn advised(&self, advice: &Value) {
+        let Some(number) = advice.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(Call { id, .. }) = lock(&self.waiting).calls.remove(&number) else {
+            return;
+        };
+        self.advise(
+            &id,
+            advice
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            advice.get("failed").and_then(Value::as_bool) == Some(true),
+        );
+    }
+
     /// GoshCoder is gone: whatever waits is refused.
     fn abandoned(&self) {
         *lock(&self.upstream) = None;
         let calls = std::mem::take(&mut lock(&self.waiting).calls);
-        for (id, _) in calls.into_values() {
-            self.deny(&id, DENIED_UNREACHABLE);
+        for call in calls.into_values() {
+            if call.consults {
+                self.advise(&call.id, ADVISOR_UNREACHABLE, true);
+            } else {
+                self.deny(&call.id, DENIED_UNREACHABLE);
+            }
         }
     }
 
@@ -393,26 +578,32 @@ impl<Out: Write + Send + 'static> Helper<Out> {
         let tokens = lock(&self.waiting)
             .calls
             .values()
-            .filter_map(|(_, progress)| progress.clone())
+            .filter_map(|call| Some((call.progress.clone()?, call.consults)))
             .collect::<Vec<_>>();
-        for (count, token) in tokens.into_iter().enumerate() {
+        for (count, (token, consults)) in tokens.into_iter().enumerate() {
+            let message = if consults {
+                "waiting for the advisor"
+            } else {
+                "waiting for the user's answer"
+            };
             self.write(
                 &json!({"jsonrpc": "2.0", "method": "notifications/progress",
                 "params": {"progressToken": token, "progress": count + 1,
-                           "message": "waiting for the user's answer"}}),
+                           "message": message}}),
             );
         }
     }
 }
 
-/// Serves the permission tool over `input` and `output`, asking GoshCoder
-/// through `upstream`. Returns when the agent closes `input`.
+/// Serves `tools` over `input` and `output`, asking GoshCoder through
+/// `upstream`. Returns when the agent closes `input`.
 pub fn serve<In, Out>(
     input: In,
     output: Out,
     upstream: Option<TcpStream>,
     token: &str,
     session: &str,
+    tools: &[&str],
     still_waiting: Duration,
 ) where
     In: Read,
@@ -423,6 +614,7 @@ pub fn serve<In, Out>(
         upstream: Mutex::new(None),
         waiting: Mutex::new(Waiting::default()),
         next: AtomicU64::new(1),
+        tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
     });
     if let Some(mut stream) = upstream {
         let said = writeln!(
@@ -436,10 +628,13 @@ pub fn serve<In, Out>(
             let answers = Arc::clone(&helper);
             thread::spawn(move || {
                 for line in BufReader::new(reading).lines().map_while(Result::ok) {
-                    if let Ok(message) = serde_json::from_str::<Value>(&line)
-                        && let Some(answer) = message.get("answer")
-                    {
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(answer) = message.get("answer") {
                         answers.answered(answer);
+                    } else if let Some(advice) = message.get("advice") {
+                        answers.advised(advice);
                     }
                 }
                 answers.abandoned();
@@ -473,12 +668,24 @@ pub fn serve_stdio() -> i32 {
         // Only ever a port on this computer.
         .filter(|address| address.ip().is_loopback())
         .and_then(|address| TcpStream::connect_timeout(&address, Duration::from_secs(10)).ok());
+    // Told which tools to offer; told nothing, the one it began with.
+    let named = variable(TOOLS_ENVIRONMENT);
+    let tools = if named.trim().is_empty() {
+        vec![TOOL]
+    } else {
+        named
+            .split(',')
+            .map(str::trim)
+            .filter(|tool| [TOOL, ADVISOR_TOOL].contains(tool))
+            .collect()
+    };
     serve(
         std::io::stdin().lock(),
         std::io::stdout(),
         upstream,
         &variable(TOKEN_ENVIRONMENT),
         &variable(SESSION_ENVIRONMENT),
+        &tools,
         STILL_WAITING,
     );
     0
@@ -519,6 +726,17 @@ mod tests {
 
     /// Starts a helper for `session` against `relay`, saying `token`.
     fn helper(relay: &Relay, token: &str, session: &str, tick: Duration) -> Client {
+        helper_offering(relay, token, session, &[TOOL], tick)
+    }
+
+    /// [`helper`], offering `tools`.
+    fn helper_offering(
+        relay: &Relay,
+        token: &str,
+        session: &str,
+        tools: &'static [&'static str],
+        tick: Duration,
+    ) -> Client {
         let (helper_reads, say) = std::io::pipe().expect("pipe");
         let (hears, helper_writes) = std::io::pipe().expect("pipe");
         let upstream = TcpStream::connect(relay.address).ok();
@@ -530,6 +748,7 @@ mod tests {
                 upstream,
                 &token,
                 &session,
+                tools,
                 tick,
             );
         });
@@ -576,6 +795,65 @@ mod tests {
     fn call(id: u64, arguments: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                "params": {"name": TOOL, "arguments": arguments}})
+    }
+
+    /// A coding agent has no way to call a tool of GoshCoder's, so the
+    /// advisor reaches it as a tool of the helper: the call is carried to
+    /// whoever answers for the advisor, and what they say comes back as the
+    /// tool's result.
+    #[test]
+    fn a_coding_agent_consults_the_advisor_through_the_helper() {
+        let relay = Relay::start().expect("a relay");
+        set_advisor(Some(Arc::new(|request, _| Advice {
+            text: format!(
+                "advice on: {}",
+                request["objective"].as_str().unwrap_or_default()
+            ),
+            failed: false,
+        })));
+        // A session nobody registered to be asked questions can consult.
+        let mut client = helper_offering(
+            &relay,
+            &relay.token,
+            "nobody-to-ask",
+            &[ADVISOR_TOOL],
+            STILL_WAITING,
+        );
+        client.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let tools = client.hear()["result"]["tools"].clone();
+        assert_eq!(tools.as_array().map(Vec::len), Some(1), "{tools}");
+        assert_eq!(tools[0]["name"], ADVISOR_TOOL);
+        assert_eq!(tools[0]["inputSchema"], crate::advisor::tool_parameters());
+
+        let consult = |id: u64| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": ADVISOR_TOOL, "arguments": {"objective": "ship it"}}})
+        };
+        client.send(consult(2));
+        let result = client.hear();
+        assert_eq!(result["id"], 2);
+        assert_eq!(
+            result["result"]["content"][0]["text"],
+            "advice on: ship it"
+        );
+        assert_eq!(result["result"]["isError"], false);
+
+        // The tool for permission is not offered here, and is not there.
+        client.send(call(3, json!({"tool_name": "Bash"})));
+        let refused = client.hear();
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unknown tool")),
+            "{refused}"
+        );
+
+        // With the advisor off nothing is asked, and that is said.
+        set_advisor(None);
+        client.send(consult(4));
+        let result = client.hear();
+        assert_eq!(result["result"]["isError"], true);
+        assert_eq!(result["result"]["content"][0]["text"], ADVISOR_OFF);
     }
 
     #[test]
@@ -657,7 +935,15 @@ mod tests {
         let (helper_reads, mut say) = std::io::pipe().expect("pipe");
         let (hears, helper_writes) = std::io::pipe().expect("pipe");
         thread::spawn(move || {
-            serve(helper_reads, helper_writes, None, "", "", STILL_WAITING);
+            serve(
+                helper_reads,
+                helper_writes,
+                None,
+                "",
+                "",
+                &[TOOL],
+                STILL_WAITING,
+            );
         });
         writeln!(say, "{}", call(1, json!({"tool_name": "Bash"}))).expect("sent");
         let mut line = String::new();

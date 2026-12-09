@@ -222,6 +222,9 @@ impl PreparedSession {
     pub fn sync_advisor(&self) -> bool {
         self.advisor.refresh_target();
         let wanted = self.advisor.wants_tool();
+        // A coding agent cannot be given the tool below: it is answered
+        // through the helper GoshCoder gives it, while the tool is wanted.
+        crate::agents_relay::set_advisor(wanted.then(|| self.advisor.agent_advisor()));
         let offered = match self.planner.as_ref() {
             Some(planner) => planner.has_normal_tool(advisor::TOOL_NAME),
             None => self
