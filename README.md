@@ -18,16 +18,20 @@ Windows.
 
 ## What you get
 
-- **Works with the models you already pay for.** Sign in with a Claude Pro/Max,
-  ChatGPT Plus/Pro, GitHub Copilot, Grok or Kimi subscription, or use an API
-  key for any of 45 providers: Anthropic, OpenAI, Google, xAI, Meta, DeepSeek,
-  Mistral, Bedrock, OpenRouter and more.
+- **Works with the models you already pay for.** Sign in with a ChatGPT
+  Plus/Pro, GitHub Copilot or Kimi subscription, or bring an API key: 44
+  providers in all, among them Anthropic, OpenAI, Google, xAI, Meta,
+  DeepSeek, Mistral, Bedrock and OpenRouter.
 - **Runs the coding agent you already have.** If your plan only works inside
-  the vendor's own agent, GoshCoder can run that agent for you (Claude Code,
-  Codex, GitHub Copilot CLI, Kiro, Antigravity or Muse Code, as installed and
-  signed in on your computer) and show its work here.
+  the vendor's own agent, GoshCoder can run that agent for you and show its
+  work here: Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
+  CLI, Mistral Vibe, OpenCode, Devin, Kiro, Antigravity or Muse Code, as
+  installed and signed in on your computer. A Claude, Grok or Muse Code plan
+  is used this way, through its own agent.
 - **Real coding tools.** It can read, search, edit and create files and run
   shell commands, confined to your project folder.
+- **Your MCP servers.** Set one up with `goshcoder mcp add` and its tools go
+  to whichever model is working, including a coding agent GoshCoder runs.
 - **Conversations that keep.** Every session is saved; pick up where you left
   off with `goshcoder -continue`, or browse with `-resume`.
 - **Plan first, if you like.** `/planner` has the agent write a plan you review
@@ -41,6 +45,10 @@ Windows.
   the conversation.
 - **Built-in web search**, plus optional gateways (OmniRoute, Tailscale
   Aperture) and desktop control on Linux.
+- **Stays light in long sessions.** Since 1.3.0 a key press or a streamed
+  frame costs what changed, not the length of the conversation (measured on
+  a 3.5 MB session: 8.9 ms of CPU a key press down to 0.7 ms), and an agent
+  you have not used for ten minutes is stopped until your next message.
 
 ## Install
 
@@ -74,6 +82,9 @@ key, and start typing.
 
 ![The provider picker that opens on first launch](docs/screenshots/first-launch.png)
 
+(The picture is from 1.1.0. Three rows it shows are gone since 1.3.0: the
+`anthropic` subscription, `grok-cli` and the `meta` account sign-in.)
+
 Type `/` at any time to see what you can do:
 
 ![The command palette, listing commands such as /help, /model and /login](docs/screenshots/commands.png)
@@ -98,8 +109,9 @@ For one-off questions in scripts, use `goshcoder run "your question"` (add
 
 One model does the work; another reviews it at the moments that matter. The
 advisor can be any model GoshCoder can reach, on the same provider or a
-different one, paid for however you already pay for it: a Claude, ChatGPT,
-Copilot, Grok or Kimi subscription works without an API key.
+different one, paid for however you already pay for it: a ChatGPT, Copilot
+or Kimi subscription works without an API key, and a Claude, Grok or Muse
+Code plan advises through its own agent.
 
 ```text
 /advisor                  choose a model, a policy, limits; test the connection
@@ -135,20 +147,37 @@ Worth knowing before you turn it on:
 
 ## The coding agent you already have
 
-Some plans only work inside the vendor's own coding agent. If you have Claude
-Code, Codex, GitHub Copilot CLI, Kiro, Antigravity or Muse Code installed and
-signed in, GoshCoder can run it for you and show its work in this interface:
+Some plans only work inside the vendor's own coding agent. GoshCoder can run
+eleven of them for you and show the work in this interface, if the agent is
+installed and signed in: Claude Code, Codex, GitHub Copilot CLI, Grok Build,
+Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, Antigravity and Muse
+Code.
 
 ```sh
 goshcoder providers                # says which agents are installed, and who pays
-goshcoder -m claude-code/default   # or codex-cli/…, copilot-cli/…, kiro-cli/…,
-                                   # antigravity/…, muse-code/…
+goshcoder -m claude-code/default   # or codex-cli/…, copilot-cli/…, grok-build/…,
+                                   # kimi-cli/…, mistral-vibe/…, opencode-cli/…,
+                                   # devin-cli/…, kiro-cli/…, antigravity/…,
+                                   # muse-code/…
 ```
+
+This is how a Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used.
+Until 1.2.0 GoshCoder also signed in to a Claude Pro/Max subscription, to
+the Grok CLI's endpoint and to a Meta account itself, as the vendor's own
+client; 1.3.0 removed those three logins. A login left over from them is not
+used, and is never quietly replaced by an API key: `goshcoder providers`
+says what to do. The [reference](docs/reference.md#use) has the details.
 
 The agent does the work, with its own tools, permission rules and sign-in.
 GoshCoder sends your messages, shows what it does, and asks you when it wants
 permission or has a question. It never sees the agent's login, and it can be
 your advisor too, read-only.
+
+With `/advisor` on, the agent doing the work can consult the advisor itself:
+it is given a `consult_advisor` tool and told so. GoshCoder also asks the
+advisor to review when a turn that changed several files ends. (Codex and
+Muse Code are not given the tool yet; their work is reviewed at the end of a
+turn.)
 
 ![A session where the agent asked a question, was answered, and now asks before changing a file](docs/screenshots/agents.png)
 
@@ -168,32 +197,44 @@ Worth knowing:
   sandbox (Claude Code's `--dangerously-skip-permissions`, and each other
   agent's equivalent). Nothing but you turns it on, and nothing in a project
   can. Use it in a container or a checkout you can throw away.
+- Your MCP servers (`goshcoder mcp add`, or `mcp.json`) go to the agent with
+  its work, and it runs them itself. Not while it plans, not when it is only
+  consulted, and not yet for Codex or Muse Code, which use the servers set up
+  in themselves.
 - Pictures go to the agent too. Write `@` before a picture's path
   (`look at @shot.png`), or drag the file onto the terminal. This works with
   any model that takes pictures, not only the agents.
 - Planning and the advisor are meant to be read-only. Claude Code, Codex,
-  Copilot CLI and Muse Code are held to that by their own switches.
-  Antigravity and Kiro have no such switch from outside, so there it rests on
-  what the agent is told, and GoshCoder says so when one of them plans.
+  Copilot CLI and Muse Code are held to that by their own switches, and Kimi
+  Code CLI, Mistral Vibe, Grok Build and Devin by their own asking, which
+  GoshCoder answers no. Antigravity, Kiro and OpenCode cannot be held to it
+  from outside, so there it rests on what the agent is told.
+- "Ask" means the agent as it ordinarily runs. OpenCode allows everything by
+  default, so GoshCoder cannot make it ask; set its permissions in OpenCode.
 - The agent pays the way it is signed in. If a variable such as
   `ANTHROPIC_API_KEY` or `META_API_KEY` would make it bill a key instead,
   GoshCoder tells you, and leaves it as it is.
 - Each vendor has terms for this. The
   [reference](docs/reference.md#the-vendors-terms) quotes them; note OpenAI's
   (local and open-source use only), Anthropic's (running Claude Code in a
-  product has conditions, one of which is for whoever distributes it) and
+  product has conditions, one of which is for whoever distributes it),
   Kiro's (its subscription covers "ACP compatible IDEs", and GoshCoder is a
-  terminal program that speaks that protocol, which is a judgement for you).
+  terminal program that speaks that protocol, which is a judgement for you),
+  Kimi's (its subscription is "for interactive use only") and Mistral's
+  (use through another program may be counted as API usage). xAI's legal
+  pages could not be read when this was written.
 - It is tested against stand-ins written from each vendor's documentation
-  (the screenshot is one of them), not yet against the real agents.
+  (the screenshot is one of them), not yet against any of the real agents.
+  ZCode and Cursor's command-line agent were looked at and not added; the
+  reference says why.
 
 ## Good to know
 
 - The agent's tools act with your permissions inside the folder you started
   it in. Commit or back up work you care about before asking for big changes.
-- A repository's own prompts, skills and system prompt only load after you
-  run `/trust` in it, so a project you just cloned can't change how the agent
-  behaves.
+- A repository's own prompts, skills, system prompt and MCP servers
+  (`.mcp.json`) only load after you run `/trust` in it, so a project you
+  just cloned can't change how the agent behaves or start a program.
 - Settings, logins and saved sessions live in `~/.goshcoder/agent`.
 
 ## Learn more

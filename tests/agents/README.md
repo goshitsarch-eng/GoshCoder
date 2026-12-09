@@ -91,6 +91,16 @@ Variables that change how a stand-in behaves:
 | `FAKE_KIRO_V2=1` | `kiro-cli` is the older server that knows no presets |
 | `FAKE_VIBE_NO_AUTO=1` | `vibe-acp` leaves `auto-approve` out of its modes, as an administrator can |
 | `FAKE_<AGENT>_FORGETS=1` | the stand-in refuses to continue a session it is asked to resume |
+| `FAKE_ACP_MCP_HTTP=1` | a protocol stand-in says it takes MCP servers reached over HTTP (`mcpCapabilities.http`); otherwise only ones that are programs |
+
+MCP servers and the advisor. Each stand-in records the MCP servers a session
+was given: the protocol ones in the `session/new` frame they log, `claude`
+as a line of kind `mcp` holding what its `--mcp-config` file named. A prompt
+with the word `consult` makes a protocol stand-in start the server called
+`goshcoder` among them, call its `consult_advisor` tool as an agent with an
+advisor would, and say what it was told; with no such server it says so.
+The stand-in MCP server itself is `tests/mcp/server.py` (its switches are in
+its docstring), used by `tests/mcp_servers.rs` and the unit tests.
 
 Adding a stand-in for another protocol agent is an entry in `FLAVOURS` and a
 launcher file named after its program (copy `kimi`); then add its row to

@@ -305,6 +305,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (and the rest it gives a session nothing is using), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
 | `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | The drivers: Muse Code, the Agent Client Protocol (eight agents, one `Profile` each: Antigravity, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), Codex, Claude Code |
+| `src/{mcp,mcp_manager,mcp_client,mcp_http,mcp_config}.rs` | Your own MCP servers: the files, the client over a program's streams and over HTTP, a session's servers, and their tools |
 | `src/attachments.rs` | Pictures named with `@` in a message: finding them, the limits, and the message they make |
 | `data/*.json` | Generated model catalog, extra models, and overrides (compiled in) |
 | `docs/handbook/` | The HTML handbook and its screenshots |
@@ -577,7 +578,9 @@ is recorded in [`NOTICE`](../NOTICE).
     forgets the MCP session, the session is re-established and the request
     sent again; read-only requests also survive one transient failure. This
     keeps the original's own MCP client and meta-tools; upstream moved to
-    pi's built-in MCP support in 0.17.0, which GoshCoder does not have.
+    pi's built-in MCP support in 0.17.0. GoshCoder's own support for
+    [MCP servers](#mcp-servers) is separate from this and for servers you
+    set up yourself.
 
   `/aperture onboarding` (also `/aperture:onboarding`) is the first-run wizard
   — URL with inline health check, capability choice, provider selection,
@@ -710,6 +713,19 @@ colours; with `NO_COLOR` set it draws in the terminal's own colours instead,
 showing the selection in reverse video. Line mode (`-fullscreen=false`) is the
 better choice with a screen reader.
 
+**Long conversations.** Since 1.3.0 a frame costs what changed since the
+last one, not the length of the conversation. Before, every redraw copied
+the whole conversation out of the agent, rebuilt what is drawn, counted its
+tokens, summed its cost and compared every message with the row cache, on
+each key press and up to sixty times a second while a reply streamed; on a
+3.5 MB session that was about 9 ms of CPU a frame. Now only the messages
+added since the last frame are copied and rendered, and the context figure,
+the title and the sidebar's activity summary are kept for the messages they
+were worked out from. Measured on that one session, on one machine: a key
+press went from 8.9 ms of CPU to 0.7 ms, and a long reply streaming from
+4.6 s of CPU to 1.2 s. A streaming reply is drawn about 30 times a second,
+20 on Windows, where each frame also passes through the console host.
+
 On Linux and macOS chat ends cleanly on SIGTERM or a closed terminal as it does
 on `/exit`: the terminal is restored, an interrupted reply is saved, and the
 exit status is 128 plus the signal number. On Windows, Ctrl-C during a
@@ -737,28 +753,64 @@ front end to a program you already have.
 | `claude-code` | Anthropic's Claude Code | `claude` | `claude -p` with JSON on its standard streams | [Run Claude Code programmatically](https://code.claude.com/docs/en/headless) |
 | `copilot-cli` | GitHub Copilot CLI | `copilot` | `copilot --acp`, the Agent Client Protocol v1 | [Copilot CLI ACP server](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) |
 | `kiro-cli` | AWS's Kiro | `kiro-cli` | `kiro-cli acp`, the Agent Client Protocol v1 | [Kiro CLI: ACP](https://kiro.dev/docs/cli/acp) |
+| `kimi-cli` | Moonshot AI's Kimi Code CLI | `kimi` | `kimi acp`, the Agent Client Protocol v1 | [`kimi acp`](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp) |
+| `mistral-vibe` | Mistral Vibe | `vibe-acp` | `vibe-acp`, the Agent Client Protocol | [Vibe in other clients](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides) |
+| `opencode-cli` | OpenCode | `opencode` | `opencode acp`, the Agent Client Protocol v1 | [ACP](https://opencode.ai/docs/cli/acp/) |
+| `grok-build` | xAI's Grok Build | `grok` | `grok agent stdio`, the Agent Client Protocol | [Headless scripting](https://docs.grok.com/build/cli/headless-scripting) |
+| `devin-cli` | Cognition's Devin (the Devin CLI) | `devin` | `devin acp`, the Agent Client Protocol | [CLI commands](https://docs.devin.ai/cli/reference/commands.md) |
+
+The last five came with 1.3.0. GoshCoder speaks version 1 of the protocol to
+all eight agents that use it. The table gives a version where the vendor's
+page was seen to name one; Cognition's names none for Devin.
 
 These are separate from the providers that reach the same vendors' models
 over an API or a login of GoshCoder's own (`meta`, `google`, `openai`,
-`openai-codex`, `anthropic`, `github-copilot`). `copilot-cli` is the Copilot
-program on your computer; `github-copilot` is the Copilot API, signed in to
-from GoshCoder. Meta and Anthropic restrict a subscription to
-their own agent; for those two plans, `muse-code` and `claude-code` are the
-routes their terms describe.
+`openai-codex`, `anthropic`, `github-copilot`, `kimi-coding`, `mistral`,
+`opencode` and `opencode-go`, `xai`). `copilot-cli` is the Copilot program on
+your computer; `github-copilot` is the Copilot API, signed in to from
+GoshCoder. `kimi-cli` is the `kimi` program; `kimi-coding` is the Kimi Code
+API. Meta and Anthropic restrict a subscription to their own agent; for those
+two plans, `muse-code` and `claude-code` are the routes their terms describe.
+A SuperGrok or X Premium+ plan is used through `grok-build`: the `grok-cli`
+provider that signed in as the Grok CLI was removed in 1.3.0 (see
+[Use](#use)).
+
+**Two that were looked at and not added.**
+
+- **ZCode** (Z.ai) is a desktop application. Its documentation describes no
+  command-line, protocol or headless interface that another program could
+  drive ([install](https://zcode.z.ai/en/docs/install)), so there is nothing
+  for GoshCoder to run. Z.ai's GLM Coding Plan "may only be used within
+  officially supported tools and products"
+  ([usage policy](https://docs.z.ai/devpack/usage-policy.md)), and
+  [the tools it lists](https://docs.z.ai/devpack/tool/others.md) include
+  Claude Code and OpenCode. So that plan can be used here by running Claude
+  Code or OpenCode configured for it, as `claude-code` or `opencode-cli`.
+  Not every Z.ai plan can: "The Start Plan can only be used in the official
+  ZCode app".
+- **Cursor's command-line agent.** Its documentation now redirects to Grok
+  Build's: "The new Grok Build CLI combines the best of the two CLIs, the
+  Grok CLI and the Cursor CLI"
+  ([What's new](https://docs.grok.com/build/whats-new)), and Grok Build is
+  here as `grok-build`. The older `cursor-agent acp` is still published in
+  the protocol's registry, but its flow asks the client to call
+  `authenticate`, which GoshCoder never does for any agent, and its
+  documentation could only be read second-hand.
 
 ### Using one
 
 1. Install the agent and sign in to it in a terminal: run `muse`, `agy`,
-   `codex` or `claude` once, `copilot login`, or `kiro-cli login`. GoshCoder
-   has no login for it and takes no key for it: `goshcoder auth set
-   claude-code` says so.
+   `codex` or `claude` once, or `copilot login`, `kiro-cli login`,
+   `kimi login`, `vibe --setup`, `opencode auth login`, `grok login` or
+   `devin auth login`. GoshCoder has no login for it and takes no key for
+   it: `goshcoder auth set claude-code` says so.
 2. `goshcoder providers` shows it as installed and says who pays.
 3. Choose one of its models: `/model`, or `goshcoder -m claude-code/default`.
 4. Work as you do with any model.
 
 `<provider>/default` is whatever model the agent is set up to use. The other
-models are the agent's own list: Muse Code, Antigravity, Codex, Copilot CLI
-and Kiro say what they offer when a session starts, and GoshCoder keeps that
+models are the agent's own list: Muse Code, Codex and the eight protocol
+agents say what they offer when a session starts, and GoshCoder keeps that
 list (`extensions/agent-models.json`), so they appear in `/model` after the
 first use. Claude Code's are its documented aliases (`fable`, `opus`,
 `sonnet`, `haiku`).
@@ -777,6 +829,21 @@ its provider is still looked for only among the models providers list.)
 | Claude Code | `--model` | `--effort` (a different level starts a new run that continues the session) |
 | Copilot CLI | the session's `model` option | the session's reasoning-effort option |
 | Kiro | the session's `model` option | the session's `effortLevel` option |
+| Kimi Code CLI | the session's `model` option | the session's `thinking` option, where the model has levels (`low` to `max`) |
+| Mistral Vibe | the session's `model` option | the session's `thinking` option |
+| OpenCode | the session's `model` option (its values are `provider/model`) | the session's `effort` option |
+| Grok Build | the session's `model` option | the session's `reasoning_effort` option (`minimal` to `xhigh`) |
+| Devin | the option it lists for the model | the option it lists for thinking effort |
+
+The eight protocol agents are read the same way: the option the agent marks
+as its model or its thinking level, or else one with an id GoshCoder knows
+(`model`; `thought_level`, `effortLevel`, `effort`, `reasoning_effort`,
+`thinking`), and within it the value whose id or name is the level asked
+for. Cognition says "ACP clients can select Devin models, thinking effort,
+and speed through session configuration controls" and does not give their
+ids, so with Devin a level that cannot be placed is left as the agent has
+it, and asking for a model when it lists no model option fails with a
+message that says so.
 
 Changing the model in the middle of a conversation (`/model`, `Ctrl+L`)
 continues the agent's session under the new model. With thinking off, no
@@ -790,16 +857,26 @@ otherwise. Files inside the workspace are named from it.
 
 If the program is somewhere GoshCoder does not look, name it:
 `GOSHCODER_MUSE_BIN`, `GOSHCODER_AGY_BIN`, `GOSHCODER_CODEX_BIN`,
-`GOSHCODER_CLAUDE_BIN`, `GOSHCODER_COPILOT_BIN`, `GOSHCODER_KIRO_BIN`.
+`GOSHCODER_CLAUDE_BIN`, `GOSHCODER_COPILOT_BIN`, `GOSHCODER_KIRO_BIN`,
+`GOSHCODER_KIMI_BIN`, `GOSHCODER_VIBE_BIN`, `GOSHCODER_OPENCODE_BIN`,
+`GOSHCODER_GROK_BIN`, `GOSHCODER_DEVIN_BIN`. A protocol agent's program is
+looked for on `PATH`, then in `~/.local/bin`, then where its installer is
+known to put it (`~/.opencode/bin` for OpenCode, `~/.grok/bin` for Grok
+Build). Whether an agent is installed is looked up at most every thirty
+seconds, so one you have just installed can take that long to appear.
 
 **Pictures.** A picture you attach (`@shot.png`; see [Use](#use)) goes to the
 agent with the message it came with, in the form its interface has for one:
 image content blocks for Claude Code, image input items for Codex, image
-input parts for Muse Code, and the protocol's image blocks for Antigravity,
-Copilot CLI and Kiro when they say their prompts take pictures. An agent with
-no form for pictures is told there were some, and so are you. Earlier
-pictures are not sent again, and a message with pictures that you send while
-the agent is working is sent whole when the turn is over.
+input parts for Muse Code, and the protocol's image blocks for the eight
+protocol agents when they say their prompts take pictures. Kimi Code CLI,
+Mistral Vibe and OpenCode document that theirs do. Grok Build does not say
+so over this interface, so it is sent none. For Devin it is whatever the
+agent says when it starts; its documentation does not state it for this
+interface. An agent with no form for pictures is told there were some, and
+so are you. Earlier pictures are not sent again, and a message with pictures
+that you send while the agent is working is sent whole when the turn is
+over.
 
 `goshcoder run` follows its own rule about tools. Without `-tools` the agent
 is opened read-only, as for a consultation, and answers from what it can
@@ -820,6 +897,11 @@ The choices are the agent's own.
 | Claude Code | allow, or deny with a note to the model | options or your own words |
 | Copilot CLI | the options it offers, such as allow once, always allow, reject | asked in the conversation; answer with your next message |
 | Kiro | the options it offers, such as accept, always accept, reject | asked in the conversation; answer with your next message |
+| Kimi Code CLI | the options it offers: allow once, always allow, reject | asked in the conversation; answer with your next message |
+| Mistral Vibe | the options it offers | asked in the conversation; answer with your next message |
+| OpenCode | the options it offers, when your OpenCode permissions make it ask at all | asked in the conversation; answer with your next message |
+| Grok Build | the options it offers | asked in the conversation; answer with your next message |
+| Devin | the options it offers | asked in the conversation; answer with your next message |
 
 - **Nothing waits for an answer that cannot come.** In `goshcoder run`, where
   nobody can be asked, the step is declined, the agent is told so, and the
@@ -837,12 +919,29 @@ The choices are the agent's own.
   workspace confinement, Planner's read-only phase, the advisor's holds before
   a step) do not reach inside an agent's turn, because the steps are not
   GoshCoder's. Use the agent's own settings to restrict it.
+- **"Ask" is the agent as it ordinarily runs, which is not the same for
+  each.** As its vendor documents it: Kimi Code CLI reads without asking and
+  asks before edits and commands; Mistral Vibe starts in its `accept-edits`
+  policy ("Auto-approves file edits. Still asks for shell commands and other
+  sensitive tools."); Grok Build runs only "Read-only tools and built-in
+  read-only shell commands" unprompted; Devin's "read-only operations are
+  auto-approved while writes and shell commands require your explicit
+  approval". **OpenCode allows everything by default**: its base policy is
+  `{ "action": "*", "resource": "*", "effect": "allow" }`, with reading
+  `*.env` files the one thing it asks about
+  ([permissions](https://opencode.ai/docs/permissions/)). GoshCoder's `ask`
+  level leaves OpenCode as your own OpenCode configuration has it and cannot
+  make it ask: with the defaults, it edits files and runs commands without a
+  prompt reaching you. Set its permissions in OpenCode if you want to be
+  asked.
 
 Claude Code's prompts come back through its documented
 `--permission-prompt-tool`: a tool on an MCP server the run starts. That
 server is a second, short-lived GoshCoder (`goshcoder agent-relay`) which
 passes each request to the one you are looking at over a loopback socket and
-returns `allow` or `deny`. See [Security notes](#security-notes).
+returns `allow` or `deny`. The same helper is how an agent consults the
+[advisor](#as-the-advisor-and-with-the-advisor). See
+[Security notes](#security-notes).
 
 ### Full permissions
 
@@ -893,6 +992,11 @@ enforce and to limit:
 | Antigravity | started as `agy acp --dangerously-skip-permissions` ("Auto-approve all tool permission requests") | its deny rules, and its terminal sandbox if your Antigravity settings turn that on |
 | Copilot CLI | started as `copilot --acp --allow-all` ("Enable all permissions": tools, paths and URLs) | "Deny rules always take precedence over allow rules, even when `--allow-all` is set"; an administrator can disable the flag |
 | Kiro | its `allow-all` policy preset, asked for with the session (`_meta.kiro.policyPreset`): "Every capability except `sandbox_network`" | your deny rules, and writes to `.git`, `.vscode` and its own `.kiro` directories, which still ask. An older Kiro that knows no presets has each request it makes answered yes here instead |
+| Kimi Code CLI | the session's `auto` mode: "Never Ask mode: everything runs and is decided automatically; only plans in Plan mode wait for your review". Its `yolo` mode is not the one: for all its name it is "Ask When Needed mode", in which "risky actions, questions, and plans still ask" | nothing GoshCoder knows of. A session that does not offer `auto` fails the turn |
+| Mistral Vibe | the session's `auto-approve` mode: "Skips approval prompts for every tool, including shell commands." | an administrator can turn the mode off (`enable_auto_approve=false`); the session then does not offer it, and the turn fails |
+| OpenCode | nothing to switch: it already allows everything unless your own OpenCode permissions say otherwise (see **When the agent asks**). What those permissions make it ask is answered yes here | what your OpenCode permissions deny |
+| Grok Build | started as `grok agent --always-approve stdio` ("Run without interactive tool-permission prompts. Alias: --yolo") | "deny rules and hooks still apply" |
+| Devin | the session's Bypass Permissions mode, found by its name among the modes the session lists, since Cognition does not document their ids | nothing GoshCoder knows of. A session that does not offer the mode fails the turn |
 
 - **With an agent, full permissions bring tools.** `goshcoder run` leaves
   tools off unless `-tools` is given, and an agent without tools is only
@@ -902,21 +1006,30 @@ enforce and to limit:
 - **Where it does not apply.** A consultation (the advisor) and a Planner
   planning phase are read-only whatever this is set to. Turning it on while
   a plan is being made changes nothing until the plan is approved.
-- **Antigravity's and Copilot CLI's switches are for a whole run of the
-  agent**, every session of it. So full-permission work is served by a run
-  of its own, started with the flag, and a session that asks, plans or is
-  consulted is never served by it. Changing the level moves the session
-  between them (closed in one, continued in the other).
+- **Antigravity's, Copilot CLI's and Grok Build's switches are for a whole
+  run of the agent**, every session of it. So full-permission work is served
+  by a run of its own, started with the flag, and a session that asks, plans
+  or is consulted is never served by it. Changing the level moves the
+  session between them (closed in one, continued in the other).
+- **Kimi Code CLI's, Mistral Vibe's and Devin's are a mode of the
+  session**, set when the work starts and put back to the mode the session
+  began in when you return to `ask`. Devin also has a flag for it
+  (`--permission-mode dangerous`: "All permission prompts are
+  auto-approved."); GoshCoder does not pass it, because whether `devin acp`
+  honours it is not documented.
 - **Changing it mid-conversation** keeps the agent's session where the agent
-  can carry it over (Claude Code, Codex, Antigravity, Copilot CLI, Kiro). Muse Code takes a
-  permission profile only when a session starts, so it gets a new session,
-  told the conversation so far. A session left at one level is never resumed
-  later at the other.
+  can carry it over (Claude Code, Codex and the eight protocol agents). Muse
+  Code takes a permission profile only when a session starts, so it gets a
+  new session, told the conversation so far. A session left at one level is
+  never resumed later at the other.
 - **A refused mode is a failed turn, not a lesser mode.** If the agent will
   not start in it, you see the agent's own message (Claude Code as root:
-  "cannot be used with root/sudo privileges") and nothing runs. GoshCoder
-  does not quietly fall back to asking, and does not set anything to get
-  round the refusal.
+  "cannot be used with root/sudo privileges") and nothing runs. If a session
+  of Kimi Code CLI, Mistral Vibe or Devin does not offer the mode, the turn
+  fails saying that the agent "did not offer its mode for allowing
+  everything" and that the work was not started with anything less, and no
+  message is sent to the agent. GoshCoder does not quietly fall back to
+  asking, and does not set anything to get round the refusal.
 - **What an agent still asks is still asked.** In this mode Claude Code
   still wants an answer for the cases in the table; they are put to you, and
   in `goshcoder run`, where nobody is there, declined. Questions an agent
@@ -934,9 +1047,12 @@ tools, so GoshCoder does the part they do:
 1. While a plan is being made the agent's session is read-only, by the same
    means as a consultation (see the table under
    [As the advisor](#as-the-advisor-and-with-the-advisor)), and it is told to
-   answer with the plan: a title, and steps as a checklist. Antigravity and
-   Kiro have no means of their own to be held to that; when one of them
-   makes a plan, the reply says so once.
+   answer with the plan: a title, and steps as a checklist. Antigravity,
+   Kiro and OpenCode cannot be held to that from outside them. When an agent
+   offers no mode for reading at all and does not ask before it changes
+   things, the reply says so once while the plan is made. OpenCode does
+   offer one (`plan`), so no such line appears for it, although that mode
+   leaves the shell to your OpenCode permissions.
 2. When a planning turn ends with a plan, GoshCoder saves it as `PLAN.md` in
    the workspace (`plans/agent-plan.md` if you already have a `PLAN.md` of
    your own, which is never overwritten) and opens the same review
@@ -953,9 +1069,10 @@ have changed goes to the agent as advice; once it is content, or at the
 revision limit, or if it cannot be reached (which you are told), the plan
 comes to you. You decide on the plan either way.
 
-Each agent's own plan mode is not used: the agents differ in what theirs
-does, and this way a plan is the same thing in GoshCoder whichever agent
-made it.
+Each agent's own plan mode is used only to keep it from changing things
+where the table says so, never for its planning workflow: the agents differ
+in what theirs does, and this way a plan is the same thing in GoshCoder
+whichever agent made it.
 
 ### Context and compaction
 
@@ -979,30 +1096,47 @@ from GoshCoder's. GoshCoder sends it only what is new.
   | Antigravity | cannot be asked over ACP; it compacts itself |
   | Copilot CLI | its own `/compact`, sent as a message once it has listed the command, with what you wrote after it as what to keep |
   | Kiro | cannot be asked here; it compacts itself (at 80% of its context by default) |
+  | Kimi Code CLI | its own `/compact [instructions]`, sent as a message once it has listed the command |
+  | Mistral Vibe | its own `/compact [instructions]`, sent the same way |
+  | OpenCode | its own `/compact` ("/compact runs compaction"), sent the same way |
+  | Grok Build | its own `/compact [context]`, sent the same way; it also compacts itself |
+  | Devin | its own `/compact` ("Force conversation compaction"), sent the same way; it also compacts itself |
 
   Muse Code's and Codex's take no instructions, and you are told when yours
-  were not used. Before the first message there is no agent session, and so
-  nothing to compact.
+  were not used. What you write after `/compact` is sent to OpenCode and
+  Devin with the command as it is to the others, but neither documents that
+  its command reads it. An agent that takes its commands as messages is sent
+  one only after it has listed it; until then, and for an agent with no such
+  request, you are told that it cannot be asked. Before the first message
+  there is no agent session, and so nothing to compact; the same is said of
+  a session that has been put to rest (see **Sessions**) until your next
+  message takes it up.
 - **The context gauge** shows the agent's own figures: the tokens it reports
   for its last request, against the context size it reports for the model in
-  use (Claude Code and Codex with each turn, Antigravity and Copilot CLI
-  with their usage, Muse Code when asked; Kiro reports a percentage only). Until an agent has said how large its context is,
-  the size shown is the catalog's guess.
+  use (Claude Code and Codex with each turn; Antigravity, Copilot CLI, Kimi
+  Code CLI, Mistral Vibe and OpenCode with their usage updates; Muse Code
+  when asked; Kiro reports a percentage only). Grok Build reports its usage
+  with the end of a turn in a form GoshCoder does not read, and Devin's is
+  not documented, so for those two the gauge has nothing from the agent.
+  Until an agent has said how large its context is, the size shown is the
+  catalog's guess.
 
 ### Stopping, and messages while it works
 
 `Esc` stops the turn the way each agent documents: Muse Code and Codex are
-sent an interrupt, Antigravity, Copilot CLI and Kiro a cancel, and Claude
-Code the interrupt signal
+sent an interrupt, the eight protocol agents a cancel, and Claude Code the
+interrupt signal
 (on Windows, where a signal cannot be sent, its run is ended and the session
 is continued in a new one). An agent that has not stopped after eight seconds
 is closed; your next message starts it again, told the conversation so far.
 
 A message you send while the agent is working joins the running turn for
-Muse Code, Codex and Antigravity. Claude Code takes one message at a time,
-and Copilot CLI and Kiro do not document what a second prompt does to a
-running turn, so for those three it is sent when the turn is over and
-answered in the same reply.
+Muse Code, Codex and Antigravity. For every other agent it is sent when the
+turn is over and answered in the same reply: Claude Code takes one message
+at a time; Kimi Code CLI, Mistral Vibe and OpenCode refuse a second prompt
+while a turn runs; and for Copilot CLI, Kiro, Grok Build and Devin the
+documentation read does not say what a second prompt does to a running
+turn.
 
 ### Sessions
 
@@ -1012,6 +1146,19 @@ answered in the same reply.
   agent's. GoshCoder remembers which agent session belongs to which of its
   own in `extensions/agent-sessions.json`: ids, a message count and a digest,
   nothing of the conversation.
+- **An agent nothing is using is stopped.** An agent's program is often
+  hundreds of megabytes, and until 1.3.0 it ran from its first turn until
+  you left GoshCoder, even after you had moved to another model. Now a
+  session that nothing has used for ten minutes, and that has no turn in
+  hand, is put to rest: closed, with what GoshCoder knows of it kept. Each
+  program that no session is using any more is then stopped. Your next
+  message to that agent starts it again and continues the agent's own
+  session, sent only what is new, provided the conversation and the
+  permission level are what they were; otherwise it starts a session as
+  described below. The fullscreen interface looks once a minute; line mode
+  and `goshcoder run` look when a request reaches an agent. A consultation's
+  session that was put to rest is not taken up again: the next consultation
+  opens its own.
 - After a rewind or a branch the agent's session no longer matches, so a new
   one is started and given the conversation so far as text. The same happens
   when the agent no longer has the session, and when a conversation that was
@@ -1050,12 +1197,37 @@ and never changes it:
   tools: `goshcoder providers` says when one of these is deciding.
 - **Kiro** uses its stored sign-in before `KIRO_API_KEY`, and a key spends
   the same subscription's credits, so no variable changes who pays.
+- **Kimi Code CLI** uses a model of your own naming, with its key, in place
+  of the account it is signed in to when `KIMI_MODEL_API_KEY` is set (with
+  `KIMI_MODEL_NAME`), and whatever serves the address in `KIMI_CODE_BASE_URL`
+  in place of Kimi Code's own service. GoshCoder says so for either. A plain
+  `KIMI_API_KEY` is "not read automatically" by the CLI, so it changes
+  nothing here; it is the `kimi-coding` provider's variable.
+- **Mistral Vibe** uses a `MISTRAL_API_KEY` in the environment before the
+  key it was set up with, and GoshCoder says so when that variable is set.
+  It is also the `mistral` provider's variable, so it is often set for that.
+  Separately, Mistral may count this use against a different allowance of
+  the same account: see **The vendors' terms**.
+- **OpenCode** pays through whichever provider you connected in it, and "A
+  saved account takes precedence over an environment connection", so there
+  is no one variable to show. Its `/login` row says "whatever OpenCode is
+  connected to".
+- **Grok Build** uses `XAI_API_KEY` only when it is not signed in. Its
+  documented order, first to last, is `model.api_key`, `model.env_key`, the
+  active session token, `XAI_API_KEY`
+  ([enterprise](https://docs.grok.com/build/enterprise)). So the variable
+  being set does not say who pays, and GoshCoder shows none. A key written
+  into Grok Build's own model settings comes before its sign-in, and
+  GoshCoder cannot see that.
+- **Devin**'s protocol server uses the account of the key in
+  `WINDSURF_API_KEY`, when that is set, before the one you signed in to with
+  `devin auth login`. GoshCoder says so.
 
 When a variable sends the work to a key, the first reply says so in the
 conversation as well. When a plan's allowance runs out the turn fails with
 the agent's message; GoshCoder does not switch to another account, another
 provider or pay-as-you-go. Token counts are the agent's own figures (for
-Antigravity, the size of its context). No cost is shown.
+the protocol agents, the size of their context). No cost is shown.
 
 ### As the advisor, and with the advisor
 
@@ -1071,20 +1243,59 @@ enforced depends on the agent:
 | Copilot CLI | a run of its own started with `--deny-tool=shell --deny-tool=write`; its planning mode where it lists one; every request for permission declined | the agent |
 | Antigravity | its planning mode where it lists one; every request for permission declined; told to change nothing | nothing, where it lists no planning mode |
 | Kiro | its planning mode where it lists one; every request for permission declined; told to change nothing | nothing, where it lists no planning mode |
+| Kimi Code CLI | its `plan` mode ("Read-only planning; no tool execution."); every request for permission declined; told to change nothing | the agent's asking before edits and commands, each request declined here. Its `plan` mode is described more softly elsewhere in its documentation (it "will prioritize read-only tools", and Bash is "handled under the regular allow rules"), so the mode alone is not relied on |
+| Mistral Vibe | its `ask` policy ("Asks before running any tool."), in which each request to read or to search is allowed once and every other is declined; told to change nothing | the agent's asking, answered here. Vibe has no planning mode, and says "Turning off edit and write_file isn't a read-only boundary" |
+| OpenCode | its `plan` mode, which "denies edits except files under ~/.opencode/plan"; every request for permission declined; told to change nothing | nothing for the shell: in that mode "shell commands remain permission-controlled", and OpenCode's permissions allow them by default |
+| Grok Build | its ask or plan mode where it lists one; otherwise its own asking before changes, with every request declined; told to change nothing | the agent's asking, if it asks over this interface as documented. It lists no modes when a session starts |
+| Devin | its Plan mode ("Read-only tool access ensures no code is modified"); every request for permission declined; told to change nothing | the agent: the mode, and outside it the asking before writes and commands |
 
-**Antigravity and Kiro cannot be held to reading from outside them.** Both
-allow changes to files inside the workspace without asking, by default, and
-neither documents a read-only mode or a flag for one on this interface. A
-consultation or a plan with one of them relies on the instruction it is
+**Antigravity, Kiro and OpenCode cannot be held to reading from outside
+them.** Antigravity and Kiro allow changes to files inside the workspace
+without asking, by default, and neither documents a read-only mode or a flag
+for one on this interface. OpenCode's `plan` mode stops edits and leaves the
+shell to permissions that allow everything unless you changed them. A
+consultation or a plan with one of the three relies on the instruction it is
 given and on its own planning mode if it lists one; what it asks to do is
-refused, but what it does without asking cannot be stopped here. Prefer one
-of the other four as the advisor if that matters to you. While one of these
-two makes a plan, the reply says this once.
+refused, but what it does without asking cannot be stopped here. While one
+of the three makes a plan, the reply says this once. Prefer one of the
+other eight as the advisor if that matters to you.
 
-An agent that does the work can have any advisor. The advisor reviews when
-the agent's turn ends, on what the agent reported and the changes GoshCoder
-recorded, and a `revise` is handed to the agent as its next message. The
-holds the advisor places before a step do not apply, for the reason above.
+Of those eight, Muse Code, Codex, Claude Code and Copilot CLI are held by a
+switch of their own that GoshCoder sets. Kimi Code CLI, Mistral Vibe, Grok
+Build and Devin are held by their own asking, which GoshCoder answers no
+(for Mistral Vibe: yes once to a read or a search, no to everything else).
+That holds as far as those agents ask as their vendors document, which has
+not been tried against the real programs; Grok Build's documented plan mode
+"gates edit tools, not the shell—bash can still write via redirection", and
+its ask mode, in which "File edits, deletes, and shell commands are
+refused", is not documented as something a client can choose.
+
+An agent that does the work can have any advisor, and the advisor is
+reached two ways:
+
+- **The agent asks it.** An agent runs its own tools and cannot call one of
+  GoshCoder's, so with the advisor on it is given a tool of its own to
+  consult with: `consult_advisor`, on the `goshcoder` MCP server that goes
+  with its work (the helper described under
+  [When the agent asks](#when-the-agent-asks)). The agent is told once, in
+  the first message that goes with it, that the tool is there and what it
+  is for. A consultation made this way is the same one any primary model
+  makes, under the same limits per task and per session, and shows in the
+  sidebar while it runs. This reaches the eight agents that speak the Agent
+  Client Protocol and Claude Code, whose helper for permission questions
+  offers the advisor too and may be called without asking. **Codex and Muse
+  Code are not given the tool yet**: see [MCP servers](#mcp-servers).
+  Whether an agent uses a tool it has is the agent's choice.
+- **GoshCoder asks for it.** When the agent's turn ends and the policy
+  calls for a review (under Balanced, a turn that changed four or more
+  files with no final review), GoshCoder consults the advisor on what the
+  agent reported and the changes it recorded, and a `revise` is handed to
+  the agent as its next message. With a small change under Balanced nothing
+  is reviewed, which is the policy and not a fault; `/advisor` asks for a
+  consultation at any time.
+
+The holds the advisor places before a step do not apply, for the reason
+above: nothing of the agent's passes through GoshCoder before it runs.
 
 ### What GoshCoder does and does not do
 
@@ -1092,7 +1303,8 @@ holds the advisor places before a step do not apply, for the reason above.
   vendor documents for that, and says who it is (`goshcoder`) where the
   interface asks.
 - It never reads, stores or sends an agent's credential, never signs in for
-  it, and never answers a request for a token.
+  it, never calls the protocol's `authenticate`, and never answers a request
+  for a token.
 - It does not use an agent as a bare model for GoshCoder's own tools: the
   agent runs its own loop.
 - It does not rotate accounts or work around a limit.
@@ -1173,21 +1385,128 @@ are theirs.
   CLI is licensed as AWS Content
   ([Kiro licence](https://kiro.dev/license/)): GoshCoder does not bundle,
   modify or redistribute it.
+- **Moonshot AI (Kimi Code CLI).** `kimi acp` "communicates with an ACP
+  client … via JSON-RPC over stdin/stdout"
+  ([`kimi acp`](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp)).
+  The project's README says "Drive a Kimi Code CLI session straight from
+  Zed, JetBrains, or any Agent Client Protocol client with `kimi acp`.", and
+  its page on other agents lists, for the case "Embed Kimi Code into another
+  client such as an IDE or custom client", "ACP via `kimi acp`"
+  ([other agents](https://moonshotai.github.io/kimi-code/en/customization/other-agents)).
+  The CLI is [MIT-licensed](https://github.com/MoonshotAI/kimi-code/blob/main/LICENSE).
+  The subscription has rules of its own
+  ([community guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html)):
+  "Kimi Code subscriptions are for interactive use only. We're compatible
+  with mainstream coding tools and agent frameworks (Kimi CLI, VS Code,
+  Claude Code, OpenCode, OpenClaw, etc.)"; "Don't spoof or alter client
+  identity information"; and "Don't use Kimi Code for non-interactive
+  automation … such as scripted batch execution or data annotation
+  pipelines". GoshCoder runs the `kimi` program itself, with the sign-in it
+  holds, and says it is `goshcoder`. Two things follow for you. Use
+  `kimi-cli` with yourself at the keyboard: `goshcoder run` in a script or a
+  scheduled job with a Kimi Code subscription is the non-interactive
+  automation those rules exclude. And GoshCoder is not one of the tools the
+  list names; "etc." is as far as the text goes.
+- **Mistral (Mistral Vibe).** "Vibe implements the Agent Client Protocol
+  (ACP) and is published in the ACP registry. This means you can run Vibe in
+  ACP-compatible clients outside the CLI, the VS Code extension, and Vibe
+  Code Web."
+  ([Vibe in other clients](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides)).
+  Vibe is Apache-2.0 licensed. Two open points. First, how it is counted:
+  "Usage made through non-Mistral products, such as third-party coding tools
+  and harnesses, counts toward the API monthly usage."
+  ([Subscriptions](https://docs.mistral.ai/admin/billing-usage/subscriptions)),
+  and `vibe-acp` forwards the name the client gives for itself, here
+  `goshcoder`, to Mistral's backend. So work done through GoshCoder may be
+  counted as API usage of your plan and not as Vibe usage, and "Free mode
+  includes only Vibe usage." Whether Mistral counts it that way was not
+  tried. Second, Mistral's consumer terms say not to "Integrate or combine
+  the Mistral AI Products with any products you may offer or make available
+  to third parties … without our prior written authorization"
+  ([terms](https://legal.mistral.ai/terms/eu-consumers-terms-of-service)).
+  Whether that reaches a program that starts the open-source CLI on the
+  user's own computer is unclear from the text; it is a question for whoever
+  distributes GoshCoder.
+- **OpenCode.** `opencode acp` speaks "newline-delimited JSON-RPC messages
+  over stdin and stdout, using ACP protocol version 1", and the same page
+  says "Other ACP clients use the same command and `acp` argument" and "This
+  section is for ACP client authors."
+  ([ACP](https://opencode.ai/docs/cli/acp/)). OpenCode is
+  [MIT-licensed](https://github.com/anomalyco/opencode/blob/dev/LICENSE),
+  and its [terms of service](https://opencode.ai/legal/terms-of-service)
+  (dated 25 November 2026) leave the program under that licence and forbid
+  reselling accounts, keys or credits of its hosted services. Of those
+  services: "OpenCode Go is designed for OpenCode and other coding agents
+  that produce similar types of requests."
+  ([OpenCode Go](https://opencode.ai/docs/console/go/)), and "Free-tier chat
+  models are only available from within OpenCode." Here they are used from
+  within OpenCode, which is the program that runs. What OpenCode is
+  connected to otherwise (an Anthropic, OpenAI or other account) has that
+  provider's terms.
+- **xAI (Grok Build).** `grok agent stdio` "runs Grok as an ACP agent over
+  JSON-RPC on stdin/stdout."
+  ([Headless scripting](https://docs.grok.com/build/cli/headless-scripting));
+  "Run grok agent stdio as an ACP server for any ACP client"
+  ([JetBrains](https://docs.grok.com/build/agents-window/integrations/jetbrains)),
+  and xAI's documentation says "ACP usage is billed like any other agent
+  usage on your Grok Build plan."
+  "Use it interactively, headlessly in scripts or bots, or through the Agent
+  Client Protocol (ACP) in other apps"
+  ([overview](https://docs.grok.com/build/overview.md)), and "Grok Build
+  also provides full ACP support to build your own bots and agent
+  orchestration apps"
+  ([announcement](https://grok.com/news/grok-build-cli)). What could not be
+  settled: **xAI's legal pages could not be read** when this was written
+  (they answered 403), so nothing here is checked against xAI's terms of
+  service. The protocol's registry lists Grok Build as proprietary, under
+  Cursor's and xAI's terms; a source tree is public under Apache-2.0 at
+  `github.com/xai-org/grok-build`, and whether it matches the shipped
+  program is unclear. The page on usage limits speaks of "eligible
+  first-party usage only across supported Grok and Cursor surfaces"
+  ([usage limits](https://docs.grok.com/x-subscription/usage-limits.md));
+  how that sits with the sentence about ACP billing above is xAI's to say.
+  GoshCoder runs the `grok` program itself and does not bundle or modify it.
+- **Cognition (Devin).** The Devin CLI is "a local coding agent that runs
+  directly in your terminal"
+  ([Devin CLI](https://docs.devin.ai/cli/index.md)), and `devin acp` "speaks
+  JSON-RPC over stdin/stdout and is not meant to be run interactively"
+  ([commands](https://docs.devin.ai/cli/reference/commands.md)).
+  Cognition's documentation says the CLI "can be launched as an Agent Client
+  Protocol server by ACP-aware editors", and its changelog records "Improved
+  authentication in third-party ACP clients, including JetBrains and Zed"
+  ([changelog](https://docs.devin.ai/cli/changelog/stable.md)). The CLI is
+  proprietary. The
+  [Platform Terms of Service](https://cognition.com/legal/platform-terms-of-service)
+  (16 November 2026) have no clause limiting which client may be used; they
+  forbid reverse engineering, building competing products and sharing access
+  with people who are not authorised users, and they anticipate use with
+  "IDEs, IDE Plugins not provided by Licensor, GitHub, Web Search, MCP
+  Servers, APIs". GoshCoder does not bundle or modify the CLI. **One open
+  point on sign-in.** Cognition's documentation says "The ACP server reads
+  credentials from `WINDSURF_API_KEY` if set, otherwise from the credentials
+  stored by `devin auth login`. It can also accept credentials at runtime
+  via the ACP `authenticate` request." GoshCoder relies on the stored
+  sign-in and never
+  calls `authenticate`. But a changelog entry of April 2026 reads "Fixed ACP
+  sessions to require host-provided credentials instead of silently falling
+  back to local CLI credentials". If that describes the current program, a
+  session GoshCoder opens may be refused as not signed in although `devin
+  auth login` succeeded. Which of the two holds has not been tried.
 
 ### Tested, simulated, not verified
 
 | | How |
 | --- | --- |
 | Each interface's requests, events, approvals, questions, interrupts, failures, resumed sessions | unit tests against an in-memory agent that speaks the interface |
-| The bridge: one turn across several requests, ordering, asking, declining with nobody there, cancelling, lost agents, continued and forgotten sessions, deferred messages | unit tests with a scripted driver |
+| The bridge: one turn across several requests, ordering, asking, declining with nobody there, cancelling, lost agents, continued and forgotten sessions, deferred messages, a session put to rest and taken up again | unit tests with a scripted driver |
 | The permission helper: the MCP server, the socket, the token, cancelled calls | unit tests over real pipes and sockets |
-| Full permissions (each agent's own mode, Antigravity's separate run, tools brought with it, the contradiction with `-tools=false`), planning's read-only phase, compaction on request, context sizes, a model or level changed mid-conversation | unit tests of the bridge, of each driver and of the flags |
+| Full permissions (each agent's own mode, the separate run of an agent that takes a flag, tools brought with it, the contradiction with `-tools=false`), planning's read-only phase, compaction on request, context sizes, a model or level changed mid-conversation | unit tests of the bridge, of each driver and of the flags |
 | The advisor's review of an agent's plan before the user's | unit test with scripted primary and advisor |
-| The shipped binary with each agent: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions as each agent's own mode (and a refused mode failing rather than falling back), a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
-| The fullscreen interface with each agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the same stand-ins |
+| The shipped binary with each of the eleven agents: work, a declined step, a consultation, signed out, out of allowance, not installed, full permissions as each agent's own mode (and a mode that is refused, or that the session does not offer, failing rather than falling back), a consultation held to reading by an agent's own asking, a plan turned back then approved and carried out, the model and thinking level asked for | `tests/driven_agents.rs` against the eleven stand-ins in `tests/agents/programs` (Unix, needs `python3`) |
+| The fullscreen interface with an agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the stand-ins of the six agents 1.2.0 had. The five added in 1.3.0 go through the same driver as three of those six and are covered by the end-to-end suite above |
 | Pictures: what is attached and what is not, and the form each agent is sent them in | unit tests, and the end-to-end suite reading what each stand-in received |
 | The saved full-permissions setting: that it applies, gives way to a flag, brings no tools, and cannot be planted by a project | unit tests and the end-to-end suite |
-| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex, Claude Code, GitHub Copilot CLI or Kiro themselves. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
+| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex, Claude Code, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build or Devin themselves, or with a real account of any of them. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
 | Windows | compiled for, not run |
 
 Where the documentation leaves something open, the code says what it does
@@ -1203,6 +1522,24 @@ permission tool are not listed, so they are read by the names the Agent SDK
 uses and shown whole when they are missing; and Antigravity's answer to a
 message sent during a turn is not specified, so a turn ends when every
 message sent in it has been answered.
+
+For the five added in 1.3.0, written from the documentation of Kimi Code
+2.9.1, Mistral Vibe 3.2.2 and OpenCode 2.5.0, and of Grok Build and the
+Devin CLI as published on 2026-12-09:
+
+- **Devin** documents neither the ids of its modes and options nor the
+  protocol version it speaks, and its changelog leaves open whether a
+  session opens on the stored sign-in (see **The vendors' terms**).
+  GoshCoder finds its modes by name.
+- **Grok Build** lists no modes when a session starts and does not say its
+  prompts take pictures; how it asks for permission over this interface
+  without `--always-approve` is described for its own interface, not for
+  this one.
+- **OpenCode** asks about almost nothing unless you configure it to, so the
+  `ask` level and the read-only phases rest on your OpenCode permissions.
+- **Mistral Vibe** has no mode that cannot change anything; reading is held
+  by its asking before every tool. Mistral may count the use as API usage.
+- **Kimi Code CLI**'s subscription is "for interactive use only".
 
 ## Model advisor
 
@@ -1231,16 +1568,21 @@ The provider and model lists in the panel are the catalog's, so anything
 signed in to is listed with what to do about it (`/login <provider>`); a model
 that cannot advise is listed with the reason.
 
-The advisor uses the logins GoshCoder already has. A Claude, ChatGPT, Copilot,
-Grok or Kimi subscription works as an advisor exactly as it works as a primary
-model, through the same request path, token refresh and account selection. No
-API key is needed for a model merely because it advises.
+The advisor uses the logins GoshCoder already has. A ChatGPT, Copilot or Kimi
+subscription works as an advisor exactly as it works as a primary model,
+through the same request path and token refresh. No API key is needed for a
+model merely because it advises. A Claude, Grok or Muse Code plan advises
+through its own agent (`claude-code`, `grok-build`, `muse-code`), read-only:
+see [As the advisor, and with the advisor](#as-the-advisor-and-with-the-advisor).
+An advisor that was set up on the Claude subscription login before 1.3.0 is
+not moved to an API key: its check fails with the explanation given under
+[Use](#use) until you choose again.
 
 The credential is **pinned**. When a provider can be reached more than one way
 (a subscription login and an exported API key, say), "Sign-in and billing"
 lists what exists and you choose; the choice is saved as `auth` (`oauth-login`,
-`stored-key`, `environment`, `gateway` or `ambient`) with the account where a
-provider has several. Every consultation checks that the provider still
+`stored-key`, `environment`, `gateway` or `ambient`, and `agent-login` for a
+coding agent GoshCoder runs). Every consultation checks that the provider still
 resolves to that source and is refused (`auth-mismatch`) when it does not. A
 subscription that lapses is an error you see, never a silent charge to an API
 key that happened to be in the environment. The connection test, the status
@@ -1521,7 +1863,7 @@ which is which.
 ```json
 {
   "enabled": true,
-  "provider": "anthropic",
+  "provider": "openai-codex",
   "model": "<model id>",
   "auth": "oauth-login",
   "thinking": "high",
@@ -1620,6 +1962,126 @@ assumes the answer.
   closing and reopening a session, where your next message decides.
 - Two-step review doubles the requests of the consultations it applies to.
 
+## MCP servers
+
+GoshCoder can use Model Context Protocol servers you set up: their tools are
+offered to GoshCoder's own models, and the same servers are handed to a
+coding agent GoshCoder runs, so that whichever does the work has them.
+Tools are the whole of it; see **Not supported** below.
+
+### Setting one up
+
+```sh
+goshcoder mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+goshcoder mcp add tracker --env TOKEN='${TRACKER_TOKEN}' -- tracker-mcp
+goshcoder mcp add docs --url https://example.com/mcp --header 'Authorization: Bearer ${DOCS_TOKEN}'
+goshcoder mcp list
+goshcoder mcp remove docs
+```
+
+These edit `mcp.json` in the agent directory, which you can also write by
+hand. It has the shape other tools use:
+
+```json
+{
+  "mcpServers": {
+    "files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
+    "docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}
+  }
+}
+```
+
+| Kind | Keys |
+| --- | --- |
+| A program (stdio) | `command`, `args`, `env`, `cwd` |
+| Remote | `url`, `headers`, `type` (`http`, `streamable-http` or `sse`; worked out when absent) |
+| Either | `disabled`, `timeout` (seconds to start and list tools, default 30), `toolTimeout` (seconds for one call, default 120) |
+
+- `${VAR}` and `${VAR:-default}` are filled in from the environment in
+  `command`, `args`, `env` values, `cwd`, `url` and header values. A
+  variable that is not set and has no default makes that server unusable,
+  and it is said which variable; the server is not started with an empty
+  value in its place.
+- A name is letters, digits, `_` and `-`, at most 64 characters.
+  `goshcoder` is kept for GoshCoder's own helper.
+- The file is written with mode 0600, since it can hold tokens. Keys this
+  version does not know are kept when the file is edited.
+- A program's environment is GoshCoder's own plus its `env`. It runs in the
+  workspace unless `cwd` says otherwise.
+
+**A project's servers.** `.mcp.json` in the workspace (or at the repository
+root) is read only in a project you trust. A server is a program a
+repository chose to run on your computer, so in a project you have not
+trusted the file is not opened at all; chat says at startup that it is
+there, and `/trust` starts its servers. A project's server does not replace
+one of yours with the same name.
+
+### In a session
+
+`/mcp` lists each server with where it came from, its state (starting,
+ready with its tools, failed and why, disabled) and its tools.
+`/mcp reconnect [name]` reads both files again and starts one server or all
+of them again. Only the names of `env` variables and headers are ever
+shown, never their values.
+
+Each tool is offered to the model as `mcp__<server>__<tool>`. A name that
+does not fit what model providers accept (64 characters of letters, digits,
+`_` and `-`) is shortened and ends in eight characters that keep it
+distinct. A tool's result is its text, cut at 2,000 lines or 50 KiB like any
+tool's, and up to four pictures.
+
+- With no server set up there is nothing: no thread, no process.
+- Servers start in the background when the session does. The first request
+  waits for those still starting, up to their `timeout`, then goes on
+  without them and says which; their tools join a later request.
+- `-tools=false` means no MCP tools. While a plan is being made in
+  [Planner](#extensions), MCP tools are neither offered nor run.
+- What a server says of its tools and what its tools return go to the model
+  as tool descriptions and tool results, like any tool's, and never into
+  the system prompt.
+- A stopped turn stops a call that is running, and the server is told.
+
+### With a coding agent
+
+A session on a coding agent starts none of these servers itself. The agent
+is given them for its work and runs its own copies, in the way its vendor
+documents: in the list of servers a session is opened with for the eight
+agents that speak the Agent Client Protocol, and in the file Claude Code's
+`--mcp-config` names.
+
+- Only for the work itself, and only where it may act. A consultation gets
+  none, and while a plan is being made the agent's session is given none;
+  it has them back when the plan is carried out.
+- An agent takes what it says it takes. Every protocol agent takes servers
+  that are programs; one that does not say it takes servers reached over
+  HTTP is not given those, and the reply says once which were left out. A
+  server with a `cwd` is not passed on, because neither form can say where
+  a server runs.
+- Whatever is in `env` and `headers` goes to the agent's process, which
+  needs it to start the server, and nowhere else: not to a model provider,
+  the advisor, a log or the transcript.
+- **Codex and Muse Code are not given servers yet.** They use the ones set
+  up in themselves, and the reply says so once when you have servers set
+  up here. Muse Code documents a way to be given them and Codex's is in its
+  published schema; neither is wired in this version.
+- Whether an agent asks before calling one of these tools is the agent's
+  own rule, as for any of its tools.
+
+### Not supported
+
+Resources, prompts, sampling, elicitation, logging, progress and
+completions. Sign-in flows: a server that wants a token gets it from
+`headers`, and one that answers 401 is reported with that advice. The
+older SSE transport for GoshCoder's own models (such a server is still
+handed to an agent that takes it). A server's `instructions`, its tools'
+output schemas and annotations are ignored. A server lists at most 256
+tools here, and a tool whose input schema is over 64 KiB is left out and
+said to be.
+
+Nothing here has been run against a real MCP server: it is tested against a
+stand-in (`tests/mcp/server.py`) and an HTTP server inside the tests, so
+what passes shows that GoshCoder does what the protocol asks of a client.
+
 ## Local resources
 
 GoshCoder discovers Pi-compatible inert resources at startup and with `/reload`:
@@ -1646,7 +2108,8 @@ opens with a notice listing what it skipped; `/trust` (or `goshcoder trust
 [dir]`) loads them and remembers the repository root in
 `trusted-projects.json` in the agent directory, and `/trust off` forgets it.
 `AGENTS.md`/`CLAUDE.md` context and everything in your agent directory load
-either way.
+either way. A workspace's `.mcp.json` is held to the same rule, more
+strictly: untrusted, it is not read at all ([MCP servers](#mcp-servers)).
 
 Use `/resources` to inspect what was loaded; it also lists what is waiting for
 `/trust`, and any warning raised during discovery, such as a context file
@@ -1694,22 +2157,43 @@ boundary matters:
   leading `!` runs the rest as a command and uses its output, and `$NAME` or
   `${NAME}` is taken from the environment (`$$` and `$!` are a literal `$` and
   `!`); `auth set` and `/login` say so when a key you paste would be read that
-  way. Anthropic's browser login puts the PKCE verifier in the
-  sign-in address it prints and copies to the clipboard, as pi does. The 0600
-  here and below is a Unix guarantee: Windows has no permission bits, so those
-  files are protected by whatever ACLs they inherit from your user profile
-  instead.
+  way. A credential of a sign-in GoshCoder no longer performs (see
+  [Use](#use)) is never sent anywhere and never deleted for you; messages
+  about it name the file or the variable that holds it, never its value. The
+  0600 here and below is a Unix guarantee: Windows has no permission bits, so
+  those files are protected by whatever ACLs they inherit from your user
+  profile instead.
 - **Local servers** (OAuth callback, Planner review) bind loopback only, check
   the `Host` header when one is sent, validate the state or CSRF token
   (OpenRouter's callback relies on a random path instead), and set no-store and
   CSP headers. Loopback does not keep out other users of the same machine.
 - **How requests identify themselves.** Most providers see GoshCoder (or pi's
-  shapes, where a provider expects them). Two integrations present another
-  client's identity because their endpoints accept nothing else, exactly as
-  the upstream extensions do: Grok CLI sends the official Grok CLI's client
-  identifier, version and user agent; and Anthropic subscription logins use
-  the Claude Code request shape that `sk-ant-oat` tokens require. Using a subscription this way is
-  subject to that provider's terms, which is a decision for you. Web search
+  shapes, where a provider expects them). The two integrations this note used
+  to name are gone: until 1.2.0 Grok CLI sent the official Grok CLI's client
+  identifier, version and user agent, and Anthropic subscription logins used
+  the Claude Code request shape. 1.3.0 removed both, with the Meta login that
+  minted a key through the Muse Code key endpoint, and runs the vendors' own
+  programs instead. Four of the logins that remain still sign in as an
+  application the vendor registered for a client of its own, as pi's do:
+  - `github-copilot` signs in with the GitHub OAuth application of VS Code's
+    Copilot Chat, and its requests carry that editor's headers (its user
+    agent, `Editor-Version`, `Editor-Plugin-Version`,
+    `Copilot-Integration-Id`);
+  - `openai-codex` signs in with the Codex CLI's client id. Its requests say
+    `originator: goshcoder` and carry a `goshcoder` user agent;
+  - `xai` signs in with the client id of xAI's command-line client and asks
+    for its `grok-cli:access` scope, the same client id the removed
+    `grok-cli` provider used;
+  - `kimi-coding` signs in with the Kimi CLI's client id. Kimi's rules for a
+    Kimi Code subscription include "Don't spoof or alter client identity
+    information"
+    ([community guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html)).
+
+  The fifth, `openrouter`, mints an ordinary API key. Using a subscription
+  through one of the four is subject to that provider's terms, which is a
+  decision for you; where the vendor has an agent GoshCoder can run
+  (`copilot-cli`, `codex-cli`, `grok-build`, `kimi-cli`), running that agent
+  is the route the vendor documents for other programs. Web search
   identifies itself to Exa as `goshcoder`.
 - **Session transcripts** contain every file the agent read and every command's
   output. `read` returns up to 2000 lines or 50 KiB, and `bash` the last 2000
@@ -1757,7 +2241,13 @@ boundary matters:
   temporary directory, removed with the session), never on a command line.
   The token allows asking a question, not answering one: a process that
   learned it could put a prompt on your screen and could not approve
-  anything. **Full permissions** for an agent are only ever your own choice:
+  anything. With the advisor on, the same helper carries an agent's
+  consultations to it, so the token also allows asking the advisor
+  something: that spends the advisor's allowance, within the limits the
+  advisor keeps for any model, and sends the advisor what a consultation
+  sends it. For the agents that speak the Agent Client Protocol the helper's
+  address and token go to the agent with the session, in the list of MCP
+  servers, rather than in a file. **Full permissions** for an agent are only ever your own choice:
   a flag, `/permissions`, or the setting you saved in
   `extensions/agent-settings.json` in your own agent directory (mode 0600).
   Nothing in a project, a repository or the environment can turn them on, an
@@ -1794,8 +2284,10 @@ the gate before every release.
 The gaps earlier releases listed here are closed: planner state is
 workspace-scoped, BTW threads are saved with the session, and sessions export
 to HTML and share as gists. What remains unported is pi's TypeScript plugin
-host and package manager, custom `models.json` loading, LSP, and MCP
-management; see **Deviations from pi** for the details and the reasoning.
+host and package manager, custom `models.json` loading and LSP; see
+**Deviations from pi** for the details and the reasoning. MCP servers are
+supported as of 1.3.0, for tools only: see [MCP servers](#mcp-servers) for
+what is left out.
 
 The 2026-10-08 audit of 0.6.0 found 62 defects; they are listed, with
 evidence and reproduction steps, under **Audit findings** in the
@@ -1810,25 +2302,36 @@ the reason. What remains worth knowing:
 - The Windows-specific code (Git Bash discovery, console Ctrl-C, AltGr input)
   builds and passes the test suite on Windows in CI, but the interactive
   parts were not tried by hand; `install.ps1` is only parse-checked.
-- `/btw` side questions use the default Grok CLI account rather than the one
-  the session chose.
 - `/tree` still records a synthetic branch summary where pi writes one only
   on request.
 - The model advisor has not been run against a real provider account on
   either side. It is tested with scripted model responses and against a
   scripted local gateway through the shipped binary; see
   [Tested, simulated, not verified](#tested-simulated-not-verified).
-- The six coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
-  Claude Code, GitHub Copilot CLI, Kiro) have not been run for real either:
-  each is tested against a stand-in written from its vendor's documentation.
-  Expect the first real run of each to turn something up. Known limits
-  besides that: Antigravity and Kiro cannot be held to reading from outside
-  them, so a consultation or a plan with one of them rests on what it is
-  told (see **As the advisor, and with the advisor**); the advisor's holds
-  before a step do not apply inside an agent's turn; an agent's models
-  appear in `/model` only after its first session; on Windows the code is
-  compiled and not run, and stopping a Claude Code turn there ends its run
-  and resumes the session.
+- The eleven coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
+  Claude Code, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe,
+  OpenCode, Grok Build, Devin) have not been run for real either: each is
+  tested against a stand-in written from its vendor's documentation. Expect
+  the first real run of each to turn something up. Known limits besides
+  that: Antigravity, Kiro and OpenCode cannot be held to reading from
+  outside them, so a consultation or a plan with one of them rests on what
+  it is told (see **As the advisor, and with the advisor**); OpenCode asks
+  about almost nothing unless your own OpenCode permissions make it, so the
+  `ask` level does not make it ask; Grok Build is sent no pictures and
+  reports no context figures GoshCoder reads; Devin may refuse a session
+  that relies on its stored sign-in, and xAI's terms could not be read (both
+  under **The vendors' terms**); the advisor's holds before a step do not
+  apply inside an agent's turn; an agent's models appear in `/model` only
+  after its first session; on Windows the code is compiled and not run, and
+  stopping a Claude Code turn there ends its run and resumes the session.
+- The three logins removed in 1.3.0 (`grok-cli`, the Claude Pro/Max login of
+  `anthropic`, the device login of `meta`) took with them the Grok CLI
+  extras that had no counterpart elsewhere: several accounts with rotation,
+  the weekly usage report, and Grok Imagine with its `image_gen` tool.
+  GoshCoder has no image generation now.
+- Four remaining logins still sign in with a vendor client's OAuth
+  application (see **How requests identify themselves** under
+  [Security notes](#security-notes)).
 - Pictures are attached by path only: nothing is read from the clipboard,
   nothing is resized, and a picture over 5 MB is refused.
 
@@ -1845,18 +2348,23 @@ Documented at the top of each ported file. The notable ones:
   fallback is not ported).
 - **No SDKs.** Provider requests are hand-rolled blocking HTTP plus an SSE reader
   rather than the OpenAI, Anthropic, Google, and AWS SDKs.
-- **OAuth.** Login and refresh are ported for Anthropic, OpenAI Codex, Kimi
-  Code, xAI, Grok CLI, Meta, GitHub Copilot, and OpenRouter.
-  Every one of them
-  except the pure subscriptions (OpenAI Codex and Grok CLI, whose API-key
-  counterparts are `openai` and `xai`) also accepts an API
-  key, so a developer account never has to go through a subscription login.
+- **OAuth.** Login and refresh are ported for OpenAI Codex, Kimi Code, xAI,
+  GitHub Copilot, and OpenRouter. Every one of them except the pure
+  subscription (OpenAI Codex, whose API-key counterpart is `openai`) also
+  accepts an API key, so a developer account never has to go through a
+  subscription login.
+  - **Not ported any more: Anthropic.** pi has a Claude Pro/Max login, and
+    GoshCoder ported it, with the Claude Code request shape its tokens need,
+    until 1.2.0. 1.3.0 removed the login and that request shape: `anthropic`
+    takes an API key, requests with a key are what they were, and the plan
+    is used by running Claude Code
+    ([`claude-code`](#coding-agents-goshcoder-runs-for-you)). A Claude login
+    pi wrote to a shared `auth.json` is therefore something GoshCoder leaves
+    alone and does not use; see [Use](#use) for what it does instead.
   - **Browser sign-in** answers the browser only after the code exchange, as
     pi's callback server does, so the page reports a rejected code instead of
     claiming success; a provider redirect carrying `error=` ends the login
-    with its reason. Anthropic falls back to a free loopback port when 53692
-    is taken, and offers pi's copy-code login for a machine whose browser
-    cannot reach this one.
+    with its reason.
   - **OpenRouter** uses pi's PKCE flow, which mints a permanent API key
     through a state-less callback on an ephemeral port with a random path.
   - **xAI (Grok)** uses xAI's own OIDC server at `auth.x.ai`: PKCE S256 over a
@@ -1867,17 +2375,16 @@ Documented at the top of each ported file. The notable ones:
     its own entitlement checks afterwards: a login can succeed and inference
     still answer 403 for an account without the plan the endpoint wants. That
     is xAI's decision, not a client bug, and `XAI_API_KEY` is unaffected. A
-    subscription is what the separate **`grok-cli`** provider is for: it
-    signs in the same way but sends requests to the endpoint the official
-    Grok CLI uses, which accepts subscription tokens (see **Extensions**).
-  - **Meta** signs in by device code at `auth.meta.com` and then mints a Model
-    API key at `api.meta.ai/muse-code/key`; the key is what requests carry, and
-    Meta re-mints it about once a day, which the stored expiry accounts for.
+    SuperGrok or X Premium+ plan is used by running Grok Build
+    ([`grok-build`](#coding-agents-goshcoder-runs-for-you)). The separate
+    `grok-cli` provider, which signed in the same way and sent requests to
+    the endpoint the official Grok CLI uses, was removed in 1.3.0.
+  - **Meta** has no sign-in. Until 1.2.0 a device login at `auth.meta.com`
+    minted a Model API key at `api.meta.ai/muse-code/key`; 1.3.0 removed it.
     Meta's Model API is served on the OpenAI Responses shape at
-    `api.meta.ai/v1`, as in pi's catalog, and the key travels as an
-    `Authorization` header. A key you paste yourself (`/login meta key`,
-    `goshcoder auth set meta`, or `META_API_KEY`) is sent the same way and
-    needs no Meta sign-in at all.
+    `api.meta.ai/v1`, as in pi's catalog, and a key you supply (`/login meta
+    key`, `goshcoder auth set meta`, or `META_API_KEY`) travels as an
+    `Authorization` header.
   - **GitHub Copilot** is pi's `github-copilot.ts`: GitHub's device-code
     login (github.com, or a GitHub Enterprise domain you name), then a
     short-lived Copilot token minted from the subscription at
@@ -1902,9 +2409,9 @@ Documented at the top of each ported file. The notable ones:
     left in `auth.json` is not read or used; `goshcoder auth logout
     meta-muse` removes it. An advisor or a saved default that named a
     `meta-muse` model has to be pointed at `muse-code` (or `meta`).
-  - The client ids both flows use are public desktop clients with no secret --
-    PKCE and the device flow replace one. `GOSHCODER_XAI_OAUTH_CLIENT_ID` and
-    `GOSHCODER_META_OAUTH_CLIENT_ID` override them for an account registered
+  - The client id the xAI flow uses is a public desktop client with no
+    secret -- PKCE and the device flow replace one.
+    `GOSHCODER_XAI_OAUTH_CLIENT_ID` overrides it for an account registered
     against a different application.
 - **Interface.** Interactive chat uses a Ratatui alternate-screen TUI with a
   command palette, model-aware thinking picker, live activity, fixed transcript,
@@ -1924,8 +2431,10 @@ Documented at the top of each ported file. The notable ones:
   pi does, but only after an explicit confirmation that spells out what
   leaves the machine; `GOSHCODER_SHARE_VIEWER_URL` names a viewer that renders
   a gist by id, like pi's `PI_SHARE_VIEWER_URL`. Pi's TypeScript plugin host,
-  packages, custom `models.json` loading, LSP, and MCP management are not
-  implemented.
+  packages, custom `models.json` loading and LSP are not implemented. MCP
+  servers are GoshCoder's own implementation ([MCP servers](#mcp-servers)),
+  reading the `mcp.json` shape other tools use; it offers a server's tools
+  and none of the protocol's other features.
 
   The [model advisor](#model-advisor) is GoshCoder's own and has no
   counterpart in pi. What it writes to a session is a pi custom entry
@@ -2011,7 +2520,9 @@ It is a derivative work of [pi](https://github.com/earendil-works/pi),
 Copyright (c) 2025 Mario Zechner, used under the MIT License.
 [`NOTICE`](../NOTICE) reproduces that copyright and credits every other project
 adapted here — `pi-web-access`, Plannotator, `pi-ralph-wiggum`,
-`pi-claude-code-tui`, OmniRoute, `pi-btw`, Aperture, computer-use-linux
-and `pi-grok-cli` — with its author, repository and
+`pi-claude-code-tui`, OmniRoute, `pi-btw`, Aperture and
+computer-use-linux — with its author, repository and
 licence. If you redistribute GoshCoder or a build of it, carry `NOTICE` with
-it: that is the condition every one of those licences attaches.
+it: that is the condition every one of those licences attaches. (`pi-grok-cli`
+was credited there until 1.2.0; its adaptation was removed in 1.3.0, and the
+credit with it.)

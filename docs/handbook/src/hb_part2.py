@@ -104,7 +104,7 @@ def manual():
         ("/advisor [on|off|model|policy|consult|status|history|test|retry|override|cancel|reset|set …]", "A second model that reviews the work", "#advisor"),
         ("/omni …", "OmniRoute gateway", "#omniroute"),
         ("/aperture …, /aperture:onboarding, /aperture:settings", "Tailscale Aperture gateway", "#aperture"),
-        ("/grok-cli-usage, -accounts, -conv, -imagine, -imagine:tool", "Grok CLI subscription tools", "#grok-cli"),
+        ("/permissions [ask|full] [always]", "What the coding agents GoshCoder runs may do without asking", "#agents"),
         ("/skill:&lt;name&gt; [text], /&lt;template&gt; [args]", "Run a skill or prompt template", "#resources"),
         ("/exit, /quit", "Leave chat", ""),
     ]
@@ -120,7 +120,7 @@ def manual():
     u.append(unit("models", "Choosing a model and reasoning level", f"""
 <p>Models are named <code>provider/model</code>, for example <code>anthropic/claude-sonnet-5</code>. A bare id works when only one configured provider has it.</p>
 <ul>
-<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, Grok CLI, xAI, Meta, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
+<li><strong>At startup</strong> the model is chosen from, in order: <code>-m</code>; the <code>GOSHCODER_MODEL</code> environment variable (an unknown value is skipped with a notice); the model you last picked (stored in <code>~/.goshcoder/agent/default-model</code>); the first configured provider in a built-in preference list (OpenAI Codex, Anthropic, Kimi, OpenAI, Azure, DeepSeek, xAI, Meta, Google, Vertex, Z.AI, Moonshot, MiniMax, Mistral, Xiaomi, Copilot, OpenCode, Bedrock, Cloudflare); OmniRoute's <code>auto</code>; any model of the first configured provider.</li>
 <li><strong>In chat</strong> use <code>/model</code>, {kb('Ctrl','L')}, or {kb('Ctrl','P')} to cycle. A choice made this way (or by a first login) is remembered; <code>-m</code> is not.</li>
 <li><strong>Reasoning</strong>: levels are <code>off</code>, <code>minimal</code>, <code>low</code>, <code>medium</code> (default), <code>high</code>, <code>xhigh</code>, <code>max</code>. Each model supports a subset, and the requested level is clamped to it; <code>/thinking</code> and {kb('Shift','Tab')} offer only supported levels. <code>-thinking &lt;level&gt;</code> sets it at startup.</li>
 </ul>
@@ -132,40 +132,45 @@ goshcoder models anthropic    # every model of one provider''')}
     u.append(unit("login", "Logging in and adding API keys", f"""
 <p>Credentials are kept in <code>~/.goshcoder/agent/auth.json</code> (mode 0600 on Unix), in pi's format. Adding one login never removes another.</p>
 <h4>Inside chat</h4>
-<p><code>/login</code> opens the picker. Providers with both a subscription login and an API key have two rows; <code>/login &lt;provider&gt; key</code> goes straight to the key prompt. The login runs inside the interface; <kbd>Esc</kbd> or {kb('Ctrl','C')} cancels.</p>
-{fig("login-method-choice", "Choosing the Anthropic login method: browser, or copy-code for a machine whose browser cannot reach this one.", "Anthropic login method picker with Browser login (default) and Copy code login (headless).")}
-{fig("login-oauth-waiting", "Waiting for the browser. The sign-in address is shown and copied to the clipboard through the terminal (OSC 52); you can also paste the final redirect URL. Parameters are redacted in this image.", "Notice with the claude.ai authorization URL (parameters redacted) and a prompt asking to paste the redirect URL or code.")}
+<p><code>/login</code> opens the picker. Providers with both a subscription login and an API key have two rows; <code>/login &lt;provider&gt; key</code> goes straight to the key prompt. The login runs inside the interface; <kbd>Esc</kbd> or {kb('Ctrl','C')} cancels. Where a provider has two ways to sign in (browser and device code), a picker asks which. The sign-in address, or the device code, is shown and also copied to the clipboard through the terminal (OSC 52); for a browser login you can paste the final redirect URL instead of waiting for the browser.</p>
 <h4>From the shell</h4>
 {code('''goshcoder providers                 # what is configured, and how to set up the rest
-goshcoder auth login anthropic      # browser or copy-code
+goshcoder auth login openai-codex   # browser or device code
 goshcoder auth set openai           # store an API key (prompted, not echoed)
 goshcoder auth list                 # stored credentials (names only)
-goshcoder auth logout anthropic     # remove a stored credential''')}
+goshcoder auth logout openai        # remove a stored credential''')}
 <p><code>auth logout</code> removes only the stored entry; a key in an environment variable keeps the provider configured.</p>
 <h4>Subscription logins</h4>
 {table(["Provider", "Account", "Methods"], [
- ["<code>anthropic</code>", "Claude Pro / Max", "Browser (port 53692, or any free port), copy-code"],
  ["<code>openai-codex</code>", "ChatGPT Plus / Pro", "Browser (port 1455), device code"],
  ["<code>kimi-coding</code>", "Kimi Code", "Device code"],
- ["<code>xai</code>", "Grok subscription against api.x.ai", "Device code (default), browser (port 56121)"],
- ["<code>grok-cli</code>", "X Premium / SuperGrok via the Grok CLI endpoint", "Browser (port 56122, or any free port), device code"],
- ["<code>meta</code>", "Meta account; mints a Model API key", "Device code"],
+ ["<code>xai</code>", "An xAI account, against api.x.ai", "Device code (default), browser (port 56121)"],
+ ["<code>github-copilot</code>", "GitHub Copilot (github.com or a GitHub Enterprise domain)", "Device code"],
  ["<code>openrouter</code>", "OpenRouter; mints a permanent key", "Browser (random local port)"],
 ])}
-<p><code>openai-codex</code> and <code>grok-cli</code> take no API key; their key-based counterparts are <code>openai</code> and <code>xai</code>. A Muse Code or Claude Code plan is used by running the agent itself: see <a href="#agents">Coding agents GoshCoder runs for you</a>. Browser logins race the local callback against a pasted redirect URL, so a remote browser works too.</p>
-{fig("first-launch-login-picker", "The same picker on first launch.", "Add Provider picker.")}
+<p><code>openai-codex</code> takes no API key; its key-based counterpart is <code>openai</code>. A Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used by running the vendor's agent itself: see <a href="#agents">Coding agents GoshCoder runs for you</a>. Browser logins race the local callback against a pasted redirect URL, so a remote browser works too.</p>
+<p>Three logins that earlier versions had were removed in 1.3.0: see <a href="#removed-logins">Logins removed in 1.3.0</a>.</p>
 """, topic="providers install", status="runtime"))
 
+    u.append(unit("removed-logins", "Logins removed in 1.3.0", f"""
+<p>Until 1.2.0 GoshCoder also had logins for <code>anthropic</code> (Claude Pro / Max), <code>grok-cli</code> (X Premium / SuperGrok through the Grok CLI's endpoint) and <code>meta</code> (a Meta account, which minted a Model API key). Those three signed in as the vendor's own client, and 1.3.0 removed them: each plan is now used by running that client (<code>claude-code</code>, <code>grok-build</code>, <code>muse-code</code>). <code>anthropic</code> and <code>meta</code> remain as API-key providers.</p>
+<ul>
+<li><strong>What a leftover credential does: nothing.</strong> A Claude or Meta login still in <code>auth.json</code>, a Claude subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code>, or an <code>sk-ant-oat</code> value given where a key goes is not sent anywhere. It also does not give way to an API key behind it: the provider reads as not configured, so that you are never moved from a plan to per-use billing without asking. <code>goshcoder providers</code>, the <code>/login</code> picker, model selection, the advisor's checks and a notice at startup say where the credential is held and what to do.</li>
+<li><strong>Moving to the API on purpose:</strong> <code>goshcoder auth logout anthropic</code> (or <code>meta</code>), then set <code>ANTHROPIC_API_KEY</code> (<code>META_API_KEY</code>) or run <code>goshcoder auth set anthropic</code>. For a token in a variable, unset it. <code>auth set</code> over such a login is refused until <code>auth logout</code> has removed it. Nothing is deleted for you: pi may still be using the entry.</li>
+<li><strong><code>grok-cli</code></strong> is no longer a provider. A <code>grok-cli</code> entry in <code>auth.json</code> and <code>GROK_CLI_OAUTH_TOKEN</code> are read by nothing; <code>goshcoder auth logout grok-cli</code> removes the entry.</li>
+</ul>
+""", topic="providers security", status="source"))
+
     prov = [
-        ("anthropic", "ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_OAUTH_TOKEN", "Login or key"),
+        ("anthropic", "ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN", "Key. A subscription token in <code>ANTHROPIC_OAUTH_TOKEN</code> is not used and leaves the provider unconfigured: see <a href=\"#removed-logins\">Logins removed in 1.3.0</a>"),
         ("openai", "OPENAI_API_KEY", "Key"), ("openai-codex", "—", "Login only"),
         ("azure-openai-responses", "AZURE_OPENAI_API_KEY + AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME", "Key"),
         ("google", "GEMINI_API_KEY", "Key"),
         ("google-vertex", "GOOGLE_CLOUD_API_KEY, or project + location + ADC / GOOGLE_OAUTH_ACCESS_TOKEN", "Key or ambient"),
         ("amazon-bedrock", "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, a profile with static keys, or AWS_BEARER_TOKEN_BEDROCK", "Ambient (F-19)"),
         ("mistral", "MISTRAL_API_KEY", "Key"), ("deepseek", "DEEPSEEK_API_KEY", "Key"),
-        ("xai", "XAI_API_KEY", "Login or key"), ("grok-cli", "GROK_CLI_OAUTH_TOKEN (bearer, no refresh)", "Login"),
-        ("meta", "META_API_KEY", "Login or key"),
+        ("xai", "XAI_API_KEY", "Login or key"),
+        ("meta", "META_API_KEY", "Key"),
         ("kimi-coding", "KIMI_API_KEY", "Login or key"), ("moonshotai, moonshotai-cn", "MOONSHOT_API_KEY", "Key"),
         ("zai, zai-coding-cn", "ZAI_API_KEY, ZAI_CODING_CN_API_KEY", "Key"),
         ("minimax, minimax-cn", "MINIMAX_API_KEY, MINIMAX_CN_API_KEY", "Key"),
@@ -174,15 +179,16 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
         ("opencode, opencode-go", "OPENCODE_API_KEY", "Key"),
         ("qwen-token-plan(-cn, -individual)", "QWEN_TOKEN_PLAN_API_KEY, QWEN_TOKEN_PLAN_CN_API_KEY", "Key"),
         ("xiaomi, xiaomi-token-plan-ams/-cn/-sgp", "XIAOMI_API_KEY, XIAOMI_TOKEN_PLAN_*_API_KEY", "Key"),
-        ("ant-ling", "ANT_LING_API_KEY", "Key"), ("github-copilot", "COPILOT_GITHUB_TOKEN", "Key (bare token)"),
+        ("ant-ling", "ANT_LING_API_KEY", "Key"), ("github-copilot", "COPILOT_GITHUB_TOKEN", "Login, or a bare token"),
         ("cloudflare-ai-gateway, cloudflare-workers-ai", "CLOUDFLARE_API_KEY + CLOUDFLARE_ACCOUNT_ID (+ CLOUDFLARE_GATEWAY_ID)", "Key — currently broken (F-03)"),
         ("radius", "RADIUS_API_KEY", "Key; no bundled models"),
         ("omni", "OMNIROUTE_API_KEY (optional)", "Gateway, see OmniRoute"),
         ("aperture", "—", "Gateway, see Aperture"),
+        ("muse-code, antigravity, codex-cli, claude-code, copilot-cli, kiro-cli, kimi-cli, mistral-vibe, opencode-cli, grok-build, devin-cli", "—", "A coding agent on your computer, which keeps its own sign-in: see <a href=\"#agents\">Coding agents</a>"),
     ]
     u.append(unit("providers", "Providers and API-key environment variables", f"""
-<p>GoshCoder knows 45 providers and 1,256 bundled models across nine wire protocols: <code>openai-completions</code>, <code>openai-responses</code>, <code>openai-codex-responses</code>, <code>azure-openai-responses</code>, <code>anthropic-messages</code>, <code>google-generative-ai</code>, <code>google-vertex</code>, <code>mistral-conversations</code> and <code>bedrock-converse-stream</code>. OmniRoute models that cannot call tools natively use a tenth, prompt-emulated adapter. Requests go straight to each provider over HTTPS; there are no vendor SDKs.</p>
-<p>A key stored with <code>auth set</code> wins over an environment variable. A stored OAuth login is used as-is (if its refresh fails you must log in again; environment keys are not used as a fallback).</p>
+<p>As of 1.3.0 GoshCoder knows 55 providers and 1,694 bundled models. Requests to a provider's API use one of nine wire protocols: <code>openai-completions</code>, <code>openai-responses</code>, <code>openai-codex-responses</code>, <code>azure-openai-responses</code>, <code>anthropic-messages</code>, <code>google-generative-ai</code>, <code>google-vertex</code>, <code>mistral-conversations</code> and <code>bedrock-converse-stream</code>. OmniRoute models that cannot call tools natively use a tenth, prompt-emulated adapter. Requests go straight to each provider over HTTPS; there are no vendor SDKs. Eleven of the providers are not APIs at all but <a href="#agents">coding agents GoshCoder runs</a> on your computer.</p>
+<p>A key stored with <code>auth set</code> wins over an environment variable. A stored OAuth login is used as-is (if its refresh fails you must log in again; environment keys are not used as a fallback). The same goes for a login GoshCoder no longer performs (<a href="#removed-logins">removed in 1.3.0</a>): it is not used, and no environment key takes its place.</p>
 {table(["Provider id", "Environment variables", "How to authenticate"], [[f"<code>{a}</code>", f"<code>{esc(b)}</code>" if b != "—" else "—", c] for a, b, c in prov], "wrapcode")}
 <p>Stored keys and keys in <code>auth.json</code> may reference the environment (<code>$NAME</code>) or a command (<code>!command</code>), as in pi (<a href="#F-58">F-58</a>).</p>
 """, topic="providers reference", status="runtime"))
@@ -198,7 +204,6 @@ goshcoder auth logout anthropic     # remove a stored credential''')}
         ("bash", "command, timeout", "Runs bash in the workspace (<code>/bin/bash</code>, else <code>bash</code> on PATH, else <code>sh</code>; Git Bash on Windows); optional <code>timeout</code> in seconds, 120 s without one; keeps the last 2,000 lines or 50 KB and saves the whole output to a 0600 temp file; no stdin"),
         ("web_search", "query or queries, numResults, recencyFilter, domainFilter, provider", "See Web search"),
         ("mcp", "server, search, tool, args", "Linux desktop control, only when computer-use-linux is installed"),
-        ("image_gen", "prompt, image, aspect_ratio", "Grok Imagine, only with a Grok CLI login"),
         ("ralph_start, ralph_done", "loop fields", "Ralph loops (chat only, on by default)"),
         ("planner_submit_plan", "filePath", "Only while planning"),
         ("planner_mark_done", "step", "Only while executing an approved plan"),
@@ -385,7 +390,7 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
     ]
     u.append(unit("advisor", "Advisor: a second model that reviews the work", f"""
 <p>One model does the work; a second one reviews it where a second opinion is worth a request. The <strong>primary model</strong> keeps the tools, the edits and the responsibility. The <strong>advisor</strong> has no tools and changes nothing: it is sent a question with evidence and answers with an assessment, risks, a recommended approach, the verification it wants, open questions, and one of <code>proceed</code>, <code>revise</code> or <code>escalate</code>. It is off until you set it up, and while it is off a session is exactly as it was without it.</p>
-<p>Any model in <code>/model</code> can advise any other: same provider or another, subscription login, API key or gateway. A Claude, ChatGPT, Copilot, Grok or Kimi subscription advises through the login you already have; no API key is needed because a model is advising.</p>
+<p>Any model in <code>/model</code> can advise any other: same provider or another, subscription login, API key or gateway. A ChatGPT, Copilot or Kimi subscription advises through the login you already have; no API key is needed because a model is advising. A Claude, Grok or Muse Code plan advises through its own agent, read-only (see <a href="#agents">Coding agents</a>).</p>
 <ol class="steps">
 <li><strong>Open the settings:</strong> <code>/advisor</code>. Choose a provider and a model, check <em>Sign-in and billing</em>, and turn it on. <code>t</code> sends one tiny request and reports how it was answered: subscription, API key, gateway or cloud account.</li>
 <li><strong>Work as usual.</strong> The primary model consults the advisor when the policy calls for it, and GoshCoder holds file changes at the enforced points until it has.</li>
@@ -465,6 +470,23 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 </ul>
 """, audience="user developer", topic="extensions coverage", status="blocked"))
 
+    u.append(unit("mcp", "MCP servers", f"""
+<p>GoshCoder can use Model Context Protocol servers you set up. Their tools are offered to GoshCoder's own models as <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>, and the same servers are handed to a <a href="#agents">coding agent</a> GoshCoder runs. Tools are the whole of it: resources, prompts, sampling, sign-in flows and the older SSE transport are not supported.</p>
+<ol class="steps">
+<li><strong>Add one:</strong> <code>goshcoder mcp add files -- npx -y @modelcontextprotocol/server-filesystem .</code> for a program, or <code>goshcoder mcp add docs --url https://example.com/mcp --header 'Authorization: Bearer ${{DOCS_TOKEN}}'</code> for a remote one. They are written to <code>mcp.json</code> in the agent directory, in the <code>mcpServers</code> shape other tools use, readable only by you.</li>
+<li><strong>Check:</strong> <code>goshcoder mcp list</code>, or <code>/mcp</code> in a session, which shows each server's state and tools. <code>/mcp reconnect</code> reads the file again.</li>
+<li><strong>Work as usual.</strong> The first request waits for servers that are still starting, for a bounded time, and says which it went on without.</li>
+</ol>
+<ul>
+<li><code>${{VAR}}</code> in a command, argument, <code>env</code> value, URL or header is filled in from the environment; an unset variable stops that server, and it is said which.</li>
+<li>A project's <code>.mcp.json</code> is read only after <code>/trust</code>: a server is a program a repository chose to run. Untrusted, the file is not opened.</li>
+<li>With no server set up there is no thread and no process. <code>-tools=false</code> means no MCP tools, and none are offered or run while a plan is being made.</li>
+<li>Only the names of <code>env</code> variables and headers are ever shown, never their values.</li>
+</ul>
+<div class="callout warn"><p><strong>Not verified against a real server.</strong> It is tested against a stand-in server and an HTTP server inside the tests ({src('tests/mcp')}).</p></div>
+<p>Keys, limits and everything else: <a href="{REPO_ROOT}docs/reference.md#mcp-servers">reference</a>.</p>
+""", audience="user developer", topic="extensions", status="blocked"))
+
     u.append(unit("agents", "Coding agents GoshCoder runs for you", f"""
 <p>Some plans only work inside the vendor's own coding agent. If you have that agent installed and signed in, GoshCoder can run it for you and show its work here, with GoshCoder's sessions, commands and advisor around it. The agent does the work, with its own tools, its own permission rules and sandbox, and its own sign-in. GoshCoder sends your messages, shows what the agent says and does, puts its questions to you and passes your answers back.</p>
 {table(["Provider", "Agent", "Program", "How GoshCoder drives it"], [
@@ -474,9 +496,16 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
     ["<code>claude-code</code>", "Anthropic's Claude Code", "<code>claude</code>", "<code>claude -p</code> with JSON on its standard streams"],
     ["<code>copilot-cli</code>", "GitHub Copilot CLI", "<code>copilot</code>", "<code>copilot --acp</code>, the Agent Client Protocol"],
     ["<code>kiro-cli</code>", "AWS's Kiro", "<code>kiro-cli</code>", "<code>kiro-cli acp</code>, the Agent Client Protocol"],
+    ["<code>kimi-cli</code>", "Moonshot AI's Kimi Code CLI", "<code>kimi</code>", "<code>kimi acp</code>, the Agent Client Protocol"],
+    ["<code>mistral-vibe</code>", "Mistral Vibe", "<code>vibe-acp</code>", "<code>vibe-acp</code>, the Agent Client Protocol"],
+    ["<code>opencode-cli</code>", "OpenCode", "<code>opencode</code>", "<code>opencode acp</code>, the Agent Client Protocol"],
+    ["<code>grok-build</code>", "xAI's Grok Build", "<code>grok</code>", "<code>grok agent stdio</code>, the Agent Client Protocol"],
+    ["<code>devin-cli</code>", "Cognition's Devin (the Devin CLI)", "<code>devin</code>", "<code>devin acp</code>, the Agent Client Protocol"],
 ])}
+<p>The last five came with 1.3.0. This is also how a Claude, Grok (SuperGrok, X Premium+) or Muse Code plan is used since 1.3.0, which <a href="#removed-logins">removed the logins</a> that signed in to those plans from GoshCoder itself.</p>
+<p><strong>Looked at and not added.</strong> <em>ZCode</em> is a desktop application with no interface another program can drive; a Z.ai GLM Coding Plan is for the tools Z.ai lists, and can be used here by running Claude Code or OpenCode configured for it. <em>Cursor's command-line agent</em>: its documentation now redirects to Grok Build, which combines the two programs, and its older protocol flow asks the client to call <code>authenticate</code>, which GoshCoder never does.</p>
 <ol class="steps">
-<li><strong>Install the agent and sign in to it</strong> in a terminal (<code>muse</code>, <code>agy</code>, <code>codex</code> or <code>claude</code> once; <code>copilot login</code>; <code>kiro-cli login</code>). GoshCoder has no login for it and stores no key for it.</li>
+<li><strong>Install the agent and sign in to it</strong> in a terminal: <code>muse</code>, <code>agy</code>, <code>codex</code> or <code>claude</code> once; <code>copilot login</code>; <code>kiro-cli login</code>; <code>kimi login</code>; <code>vibe --setup</code>; <code>opencode auth login</code>; <code>grok login</code>; <code>devin auth login</code>. GoshCoder has no login for it and stores no key for it.</li>
 <li><strong>Check:</strong> <code>goshcoder providers</code> shows the agent as installed and says who pays.</li>
 <li><strong>Choose one of its models:</strong> <code>/model</code>, or <code>goshcoder -m claude-code/default</code>. <code>default</code> is whatever the agent is set up to use; the agent's other models appear after its first session.</li>
 <li><strong>Work as usual.</strong></li>
@@ -487,11 +516,12 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
 <li>A step the agent wants permission for, or a question it has, appears as a prompt. Choose, or where the hint says so type your own words: for a permission that declines with your note for the model.</li>
 <li><strong>Nothing waits for an answer that cannot come.</strong> <code>goshcoder run</code> declines and says so; <code>Esc</code> declines; stopping the turn withdraws what is open. GoshCoder never answers for you.</li>
 <li><strong>What the agent may do is set in the agent.</strong> Its own rules and sandbox decide what it asks about. GoshCoder's switches for its own tools (<code>-tools=false</code>, workspace confinement, the advisor's holds before a step) do not reach inside an agent's turn.</li>
+<li><strong>“Ask” is the agent as it ordinarily runs</strong>, and the agents differ. Kimi Code CLI, Grok Build and Devin are documented to ask before edits and commands; Mistral Vibe starts in a policy that approves file edits itself and asks for shell commands. <strong>OpenCode allows everything by default</strong> and asks only where your own OpenCode permissions say so, so GoshCoder cannot make it ask: set its permissions in OpenCode.</li>
 </ul>
 <h4>Models and thinking</h4>
-<p><code>/model</code> and the thinking level are passed on to the agent in the way it takes them, and changing the model mid-conversation continues the agent's session under the new one. An agent knows its own models, so any name can be given, listed or not: <code>-m claude-code/opus[1m]</code>, <code>/model codex-cli/&lt;a model Codex has&gt;</code>. A name the agent does not know is the agent's to refuse.</p>
+<p><code>/model</code> and the thinking level are passed on to the agent in the way it takes them, and changing the model mid-conversation continues the agent's session under the new one. An agent knows its own models, so any name can be given, listed or not: <code>-m claude-code/opus[1m]</code>, <code>/model codex-cli/&lt;a model Codex has&gt;</code>. A name the agent does not know is the agent's to refuse. Devin's options for model and thinking effort are not documented by id; GoshCoder finds them by what the session lists, and a level it cannot place is left as the agent has it.</p>
 <h4>Pictures</h4>
-<p>Write <code>@</code> before a picture's path to send it with your message: <code>look at @shot.png</code>, <code>@"my shot.png"</code>, <code>@~/Pictures/a.jpg</code>. Dragging a picture onto the terminal pastes its path, and a paste that is only pictures' paths becomes such mentions. PNG, JPEG, GIF and WebP are taken, told by the file's first bytes; up to ten a message, 5 MB each. Each agent gets the picture in its own form. An agent that says it takes none (some do, over the Agent Client Protocol) is told a picture was left out, and so are you. This is not only for agents: any model that takes pictures gets them the same way, and one that does not stops the message with your text back in the editor. Only what you typed is read for pictures, never a template's text or a model's.</p>
+<p>Write <code>@</code> before a picture's path to send it with your message: <code>look at @shot.png</code>, <code>@"my shot.png"</code>, <code>@~/Pictures/a.jpg</code>. Dragging a picture onto the terminal pastes its path, and a paste that is only pictures' paths becomes such mentions. PNG, JPEG, GIF and WebP are taken, told by the file's first bytes; up to ten a message, 5 MB each. Each agent gets the picture in its own form. An agent that does not say it takes pictures over the Agent Client Protocol (Grok Build does not) is told a picture was left out, and so are you. This is not only for agents: any model that takes pictures gets them the same way, and one that does not stops the message with your text back in the editor. Only what you typed is read for pictures, never a template's text or a model's.</p>
 <h4>Planning</h4>
 <p><a href="#planner">Planner</a> works with an agent. While a plan is being made the agent's session is read-only and it answers with the plan; GoshCoder saves that as <code>PLAN.md</code> (never over a file of yours) and opens the usual review. Approve, and the agent is told to carry it out and marks steps with <code>[DONE:n]</code>; ask for changes, and it answers with the plan again. If the <a href="#advisor">advisor</a>'s policy has it see plans first, it sees the agent's before you do.</p>
 {table(["Agent", "What holds it to reading while it plans or advises"], [
@@ -499,20 +529,53 @@ goshcoder ralph list | start | status | stop | complete | resume | archive | del
     ["Codex", "Its read-only sandbox"],
     ["Muse Code", "Its Read-only profile, with anything unmatched denied"],
     ["Copilot CLI", "A run of its own started with the shell and writing tools denied"],
-    ["Antigravity, Kiro", "<strong>Nothing from outside.</strong> A planning mode is chosen when the agent lists one, requests are declined and it is told to change nothing, but both let the agent write in the workspace without asking. GoshCoder says so once when one of them plans."],
+    ["Kimi Code CLI", "Its <code>plan</code> mode, and its own asking before edits and commands, with every request declined"],
+    ["Mistral Vibe", "Its <code>ask</code> policy, in which it asks before every tool: a request to read or to search is allowed once, every other is declined. It has no planning mode"],
+    ["Grok Build", "Its ask or plan mode where the session lists one (its documentation lists none over this interface); otherwise its own asking before changes, with every request declined"],
+    ["Devin", "Its Plan mode, and outside it its asking before writes and commands, with every request declined"],
+    ["Antigravity, Kiro", "<strong>Nothing from outside.</strong> A planning mode is chosen when the agent lists one, requests are declined and it is told to change nothing, but both let the agent write in the workspace without asking. GoshCoder says so once when one of them plans in a session that lists no planning mode."],
+    ["OpenCode", "<strong>Nothing from outside, for the shell.</strong> Its <code>plan</code> mode is chosen, which keeps it from editing, but that mode leaves shell commands to OpenCode's own permissions, which allow them by default. No line is printed about it, because it does list a mode for reading."],
 ])}
 <h4>Context and compaction</h4>
-<p>An agent keeps its own context and compacts it itself, so GoshCoder's automatic compaction is off for an agent. <code>/compact</code> asks the agent to compact (Claude Code, Muse Code and Codex can be asked, and Copilot CLI once it has listed its <code>/compact</code> command; Antigravity and Kiro cannot, and you are told) and the conversation goes on in the same agent session. The context gauge shows the agent's own token count against the context size the agent reports.</p>
+<p>An agent keeps its own context and compacts it itself, so GoshCoder's automatic compaction is off for an agent. <code>/compact</code> asks the agent to compact and the conversation goes on in the same agent session. Claude Code, Muse Code and Codex can be asked directly; Copilot CLI, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build and Devin once they have listed their <code>/compact</code> command; Antigravity and Kiro cannot, and you are told. The context gauge shows the agent's own token count against the context size the agent reports; Grok Build and Devin report nothing GoshCoder reads, so for them it shows the catalog's guess.</p>
 <h4>Full permissions</h4>
-<p><code>-yolo</code> (or <code>-agent-permissions full</code>) at start, or <code>/permissions full</code> in a session, runs the agent in its own allow-everything mode: every tool, nothing asked first, no sandbox where the mode lifts one. That is Claude Code's <code>bypassPermissions</code> (what <code>--dangerously-skip-permissions</code> sets), Muse Code's Unrestricted profile, Codex with approval policy <code>never</code> and the <code>danger-full-access</code> sandbox, Antigravity started as <code>agy acp --dangerously-skip-permissions</code> and Copilot CLI as <code>copilot --acp --allow-all</code>, each in a run of its own that consultations and planning never share, and Kiro's <code>allow-all</code> policy preset (on a Kiro too old to have presets, each request it makes is answered yes instead). With an agent, <code>goshcoder run -yolo</code> brings <code>-tools</code> with it; <code>-yolo -tools=false</code> is refused. The sidebar says <code>full permissions · allow all</code> while it is on.</p>
-<p><strong>The setting.</strong> <code>/permissions</code> opens a picker with four choices: <code>ask</code> and <code>full</code> for this session, and <code>full always</code> and <code>ask always</code>, which save the choice for every session on this computer (in <code>extensions/agent-settings.json</code> in your agent directory, readable only by you). A flag at start overrides what is saved, for that run. Full permissions are off unless you turn them on: nothing in a project, a repository or the environment can, and a saved setting brings no tools with it, so <code>goshcoder run</code> still needs <code>-tools</code> or <code>-yolo</code>. An agent that refuses the mode (Claude Code does as root) fails the turn with its own message; nothing falls back to a lesser mode.</p>
+<p><code>-yolo</code> (or <code>-agent-permissions full</code>) at start, or <code>/permissions full</code> in a session, runs the agent in its own allow-everything mode: every tool, nothing asked first, no sandbox where the mode lifts one.</p>
+{table(["Agent", "What full permissions are"], [
+    ["Claude Code", "<code>bypassPermissions</code>, which is what <code>--dangerously-skip-permissions</code> sets"],
+    ["Muse Code", "Its Unrestricted profile"],
+    ["Codex", "Approval policy <code>never</code> with the <code>danger-full-access</code> sandbox"],
+    ["Antigravity", "Started as <code>agy acp --dangerously-skip-permissions</code>, in a run of its own"],
+    ["Copilot CLI", "Started as <code>copilot --acp --allow-all</code>, in a run of its own"],
+    ["Kiro", "Its <code>allow-all</code> policy preset (on a Kiro too old to have presets, each request it makes is answered yes instead)"],
+    ["Kimi Code CLI", "The session's <code>auto</code> mode. Not its <code>yolo</code> mode, which still asks about what it finds risky"],
+    ["Mistral Vibe", "The session's <code>auto-approve</code> mode, which an administrator can turn off"],
+    ["OpenCode", "Nothing to switch: it already allows everything unless your OpenCode permissions say otherwise, and what those make it ask is answered yes"],
+    ["Grok Build", "Started as <code>grok agent --always-approve stdio</code>, in a run of its own"],
+    ["Devin", "The session's Bypass Permissions mode, found by its name"],
+])}
+<p>A run started with a flag serves only full-permission work; consultations and planning never share it. With an agent, <code>goshcoder run -yolo</code> brings <code>-tools</code> with it; <code>-yolo -tools=false</code> is refused. The sidebar says <code>full permissions · allow all</code> while it is on.</p>
+<p><strong>The setting.</strong> <code>/permissions</code> opens a picker with four choices: <code>ask</code> and <code>full</code> for this session, and <code>full always</code> and <code>ask always</code>, which save the choice for every session on this computer (in <code>extensions/agent-settings.json</code> in your agent directory, readable only by you). A flag at start overrides what is saved, for that run. Full permissions are off unless you turn them on: nothing in a project, a repository or the environment can, and a saved setting brings no tools with it, so <code>goshcoder run</code> still needs <code>-tools</code> or <code>-yolo</code>. An agent that refuses the mode (Claude Code does as root), or a session of Kimi Code CLI, Mistral Vibe or Devin that does not offer it, fails the turn and says so; nothing falls back to a lesser mode.</p>
 <div class="callout warn"><p><strong>Use full permissions only where a mistake cannot hurt</strong>: a container, or a checkout you can throw away. What an agent reads can tell it to do things, and in this mode nothing asks you first. Planning and the advisor stay read-only whatever it is set to.</p></div>
+<h4>An agent nothing is using is stopped</h4>
+<p>An agent's program is often hundreds of megabytes. Since 1.3.0 an agent session that nothing has used for ten minutes, and that has no turn in hand, is put to rest: closed, with what GoshCoder knows of it kept, and the program is stopped once no session of it is in use. Your next message starts the agent again and continues its own session, sent only what is new. Before 1.3.0 the program ran until you left GoshCoder, even after you had moved to another model.</p>
 <h4>Who pays</h4>
-<p>The agent, the way it is signed in. If a variable would make it bill a key instead of your plan (<code>META_API_KEY</code> for Muse Code; <code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code> or <code>CLAUDE_CODE_USE_BEDROCK</code>/<code>VERTEX</code>/<code>FOUNDRY</code> for Claude Code; <code>COPILOT_GITHUB_TOKEN</code>, <code>GH_TOKEN</code> or <code>GITHUB_TOKEN</code>, which make Copilot CLI use that token's GitHub account, and its <code>COPILOT_PROVIDER</code> variables, which point it at another model provider), GoshCoder says so in <code>goshcoder providers</code>, on the <code>/login</code> row and in the first reply, and leaves it as it is. When a plan's allowance runs out the turn fails with the agent's message; nothing is switched.</p>
+<p>The agent, the way it is signed in. If a variable would make it bill something other than your plan, GoshCoder says so in <code>goshcoder providers</code>, on the <code>/login</code> row and in the first reply, and leaves it as it is:</p>
+{table(["Agent", "Variables that change who pays"], [
+    ["Muse Code", "<code>META_API_KEY</code>"],
+    ["Claude Code", "<code>ANTHROPIC_API_KEY</code>, <code>ANTHROPIC_AUTH_TOKEN</code>, <code>CLAUDE_CODE_USE_BEDROCK</code>, <code>CLAUDE_CODE_USE_VERTEX</code>, <code>CLAUDE_CODE_USE_FOUNDRY</code>"],
+    ["Copilot CLI", "<code>COPILOT_GITHUB_TOKEN</code>, <code>GH_TOKEN</code> or <code>GITHUB_TOKEN</code> (that token's GitHub account), and its <code>COPILOT_PROVIDER</code> variables (another model provider)"],
+    ["Kimi Code CLI", "<code>KIMI_MODEL_API_KEY</code> (a model of your own naming, with its key) and <code>KIMI_CODE_BASE_URL</code> (another service)"],
+    ["Mistral Vibe", "<code>MISTRAL_API_KEY</code>, used before the key Vibe was set up with"],
+    ["Devin", "<code>WINDSURF_API_KEY</code>, whose account is used before the one signed in to"],
+    ["Codex, Antigravity, Kiro, OpenCode, Grok Build", "None that GoshCoder can show. Codex uses whichever sign-in it has stored (GoshCoder says when that is an API key); OpenCode pays through whatever provider you connected in it; Grok Build uses <code>XAI_API_KEY</code> only when it is not signed in"],
+])}
+<p>When a plan's allowance runs out the turn fails with the agent's message; nothing is switched.</p>
 <h4>With the advisor</h4>
-<p>An agent can be the <a href="#advisor">advisor</a>: its consultation is a separate session opened read-only, held to that as the table under Planning says (so not enforced for Antigravity or Kiro). An agent that does the work can have any advisor, which reviews when the agent's turn ends and whose <code>revise</code> is handed to the agent as its next message.</p>
-<div class="callout warn"><p><strong>Not verified against the real agents.</strong> Each of the six is tested against a stand-in written from its vendor's documentation ({src('tests/agents')}), through the shipped binary. That shows GoshCoder does what the documentation asks of a client, not that the agents behave as documented. Windows is compiled for and not run.</p></div>
-<div class="callout"><p><strong>The vendors' terms.</strong> Each vendor says what running its agent from another program requires; the <a href="{REPO_ROOT}docs/reference.md#the-vendors-terms">reference</a> quotes the passages. Three to read before relying on this: OpenAI permits Codex's app-server sign-in for local and open-source applications and never for commercial or hosted services; Anthropic's conditions for running Claude Code in a product include agreeing to its Commercial Terms, which is for whoever distributes GoshCoder; and Kiro's subscription is said to cover “ACP compatible IDEs”, while GoshCoder is a terminal program speaking that protocol to <code>kiro-cli</code> itself. Copilot CLI's protocol server is in public preview. GoshCoder is not affiliated with any of these companies.</p></div>
+<p>An agent can be the <a href="#advisor">advisor</a>: its consultation is a separate session opened read-only, held to that as the table under Planning says (so not enforced for Antigravity, Kiro or OpenCode). An agent that does the work can have any advisor, and it is reached two ways. <strong>The agent asks it:</strong> an agent runs its own tools and cannot call one of GoshCoder's, so with the advisor on it is given a <code>consult_advisor</code> tool (on a small MCP server of GoshCoder's that goes with its work) and told once that it has it. That reaches the eight agents that speak the Agent Client Protocol and Claude Code; Codex and Muse Code are not given it yet. <strong>GoshCoder asks for it:</strong> when the agent's turn ends and the policy calls for a review (under Balanced, four or more files changed), the advisor reviews what the agent reported and what GoshCoder recorded, and a <code>revise</code> is handed to the agent as its next message. With a small change under Balanced nothing is reviewed; that is the policy.</p>
+<h4>Your MCP servers</h4>
+<p><a href="#mcp">MCP servers</a> you set up go to the agent with its work, and the agent runs them itself: in the session's list of servers for the eight protocol agents, and in the file Claude Code's <code>--mcp-config</code> names. Not while a plan is made, not for a consultation, and not yet for Codex or Muse Code, which use the servers set up in themselves (the reply says so once).</p>
+<div class="callout warn"><p><strong>Not verified against the real agents.</strong> Each of the eleven is tested against a stand-in written from its vendor's documentation ({src('tests/agents')}), through the shipped binary. Nothing has been run against a real agent or a real account. That shows GoshCoder does what the documentation asks of a client, not that the agents behave as documented. Windows is compiled for and not run.</p></div>
+<div class="callout"><p><strong>The vendors' terms.</strong> Each vendor says what running its agent from another program requires; the <a href="{REPO_ROOT}docs/reference.md#the-vendors-terms">reference</a> quotes the passages. To read before relying on this: OpenAI permits Codex's app-server sign-in for local and open-source applications and never for commercial or hosted services; Anthropic's conditions for running Claude Code in a product include agreeing to its Commercial Terms, which is for whoever distributes GoshCoder; Kiro's subscription is said to cover “ACP compatible IDEs”, while GoshCoder is a terminal program speaking that protocol to <code>kiro-cli</code> itself; Copilot CLI's protocol server is in public preview; a Kimi Code subscription is “for interactive use only”, so not for <code>goshcoder run</code> in scripts; Mistral counts use through other programs toward the API usage of a plan, and <code>vibe-acp</code> passes on the name GoshCoder gives for itself; Devin's changelog leaves open whether a session opens on the sign-in <code>devin auth login</code> stored, which is the only one GoshCoder relies on; and xAI's legal pages could not be read when this was written. GoshCoder is not affiliated with any of these companies.</p></div>
 <p>Sessions, stopping, messages sent while the agent works, and everything else: <a href="{REPO_ROOT}docs/reference.md#coding-agents-goshcoder-runs-for-you">reference</a>.</p>
 """, audience="user developer", topic="extensions security", status="blocked"))
 
@@ -537,25 +600,20 @@ goshcoder aperture pin <tool> · unpin <tool>''')}
 <p>Not tested here (no gateway available); the description comes from the code.</p>
 """, topic="extensions providers", status="source"))
 
-    u.append(unit("grok-cli", "Grok CLI subscription, accounts and Grok Imagine", f"""
-<p>The <code>grok-cli</code> provider uses an X Premium or SuperGrok subscription through the endpoint the official Grok CLI uses. It is separate from <code>xai</code> (the API).</p>
-{code('''goshcoder auth login grok-cli
-goshcoder grok-cli usage                 # weekly usage, tier, reset (UTC)
-goshcoder grok-cli accounts [add [label] | login <n> | logout <n> | rename <n> <label> | remove <n> | use <n>]
-/grok-cli-usage · /grok-cli-accounts … · /grok-cli-conv [status|rotate]
-/grok-cli-imagine <prompt> [--image <path>] [--aspect <ratio>] [--out <path>]
-/grok-cli-imagine:tool [on|off|status]   # offer image_gen to the model''')}
+    u.append(unit("grok-cli", "Grok CLI, its accounts and Grok Imagine (removed in 1.3.0)", f"""
+<p>Versions up to 1.2.0 had a <code>grok-cli</code> provider that used an X Premium or SuperGrok subscription through the endpoint the official Grok CLI uses, presenting itself as that client. It came with several accounts and rotation between them, a weekly usage report, and Grok Imagine (the <code>/grok-cli-imagine</code> command and the <code>image_gen</code> tool). All of it was removed in 1.3.0: the provider, its login, <code>goshcoder grok-cli</code>, every <code>/grok-cli-…</code> command, its ten bundled models and the <code>PI_GROK_CLI_*</code> and <code>GROK_CLI_*</code> variables.</p>
 <ul>
-<li><strong>Several accounts:</strong> account 1 is the normal login; others are stored in <code>~/.goshcoder/agent/grok-cli/accounts.json</code>. When an account's balance is exhausted (HTTP 402) the session moves to the next logged-in account and continues.</li>
-<li><strong>Grok Imagine</strong> generates or edits images (PNG, JPEG or WebP up to 400 KiB). Images are saved as <code>&lt;session dir&gt;/&lt;session id&gt;/images/N.jpg</code>; the interface shows the path, not the image.</li>
-<li><code>GROK_CLI_OAUTH_TOKEN</code> overrides any login. <code>PI_GROK_CLI_*</code> variables override the endpoint, models and login parameters.</li>
+<li><strong>The plan is used by running Grok Build:</strong> install it, run <code>grok login</code>, and choose <code>grok-build/default</code>. See <a href="#agents">Coding agents GoshCoder runs for you</a>.</li>
+<li><strong>The API</strong> is the <code>xai</code> provider, by login or <code>XAI_API_KEY</code>, as before.</li>
+<li><strong>What is left behind:</strong> a <code>grok-cli</code> entry in <code>auth.json</code> is not read (<code>goshcoder auth logout grok-cli</code> removes it), and neither is <code>GROK_CLI_OAUTH_TOKEN</code>. The <code>grok-cli/</code> directory in the agent directory (extra accounts, quota cache, the image switch) is no longer read and can be deleted. A session saved on a <code>grok-cli</code> model opens on another model, with a notice.</li>
+<li><strong>Not replaced:</strong> several accounts, the usage report and image generation. GoshCoder has no image generation now.</li>
 </ul>
-<p>Only the logged-out states were exercised (<code>usage</code>, <code>accounts</code>, <code>/grok-cli-conv</code>, <code>/grok-cli-imagine:tool status</code>).</p>
-""", topic="extensions providers", status="blocked"))
+""", topic="extensions providers", status="source"))
 
     u.append(unit("meta", "Meta", f"""
-<p><code>meta</code> reaches Meta's Model API: it signs in by device code at auth.meta.com and mints a Model API key, or takes one you paste (<code>/login meta key</code>, <code>goshcoder auth set meta</code>, <code>META_API_KEY</code>).</p>
+<p><code>meta</code> reaches Meta's Model API with a key: paste one (<code>/login meta key</code>, <code>goshcoder auth set meta</code>) or set <code>META_API_KEY</code>.</p>
 {code("goshcoder auth set meta   # then pick meta/muse-spark-1.3")}
+<p>There is no Meta sign-in. Versions up to 1.2.0 signed in to a Meta account by device code and minted a Model API key through the Muse Code key endpoint; 1.3.0 removed that login. A Meta login it left in <code>auth.json</code> is not used and does not give way to <code>META_API_KEY</code>: <code>goshcoder auth logout meta</code> removes it, after which a key is what the provider uses (see <a href="#removed-logins">Logins removed in 1.3.0</a>).</p>
 <p>A Muse Code <em>subscription</em> is used by running Muse Code itself: <a href="#agents"><code>muse-code</code></a>. Versions up to 1.1.0 also had a <code>meta-muse</code> provider that signed in to the subscription from GoshCoder; Meta says a subscription works only through Muse Code, so it was removed. A <code>meta-muse</code> entry left in <code>auth.json</code> is not used, and <code>goshcoder auth logout meta-muse</code> removes it.</p>
 <p>Not exercised (no Meta account).</p>
 """, topic="extensions providers", status="blocked"))
@@ -635,8 +693,8 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 ├── pi-btw.json               BTW settings
 ├── advisor.json              model advisor settings (no credentials)
 ├── planner/&lt;hash&gt;-&lt;repo&gt;.json      Planner phase per repository
-├── extensions/aperture.json, aperture-cache.json, agent-models.json, agent-sessions.json
-└── grok-cli/accounts.json, quota-cache.json, config.json</pre>
+└── extensions/aperture.json, aperture-cache.json, agent-models.json, agent-sessions.json, agent-settings.json</pre>
+<p>A <code>grok-cli/</code> directory left by 1.2.0 or earlier is no longer read (<a href="#grok-cli">Grok CLI was removed in 1.3.0</a>) and can be deleted.</p>
 <p>In the workspace: <code>.ralph/</code> (Ralph loops), and optionally <code>.pi/</code> or <code>.goshcoder/</code> with <code>SYSTEM.md</code>, <code>APPEND_SYSTEM.md</code>, <code>prompts/</code> and <code>skills/</code>, and <code>.goshcoder/advisor.json</code> for a project's own advisor settings (read only in a trusted project). Files GoshCoder creates are 0600 and directories 0700 on Unix; Windows relies on the profile's ACLs. If neither <code>HOME</code> nor <code>USERPROFILE</code> nor <code>GOSHCODER_AGENT_DIR</code> is set, GoshCoder refuses to start rather than putting credentials in the current directory.</p>
 """, topic="config reference", status="runtime"))
 
@@ -645,14 +703,10 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
         ("GOSHCODER_MODEL", "Default model (wins over the remembered one)"),
         ("GOSHCODER_SHARE_VIEWER_URL", "Viewer base URL printed after /share"),
         ("GOSHCODER_OAUTH_CALLBACK_HOST, PI_OAUTH_CALLBACK_HOST", "Loopback bind host for browser logins"),
-        ("GOSHCODER_XAI_OAUTH_CLIENT_ID, GOSHCODER_META_OAUTH_CLIENT_ID", "Alternative OAuth client ids"),
+        ("GOSHCODER_XAI_OAUTH_CLIENT_ID", "Alternative OAuth client id for the xAI login"),
         ("KIMI_CODE_OAUTH_HOST, KIMI_OAUTH_HOST", "Kimi login host"),
         ("OMNIROUTE_URL, OMNIROUTE_API_KEY", "OmniRoute server and key"),
-        ("GROK_CLI_OAUTH_TOKEN", "Grok CLI bearer token (overrides logins)"),
-        ("PI_GROK_CLI_BASE_URL, GROK_CLI_BASE_URL, GOSHCODER_GROK_CLI_BASE_URL", "Grok CLI endpoint"),
-        ("PI_GROK_CLI_MODELS, PI_GROK_CLI_VERSION_URL", "Grok CLI model list filter, version pointer"),
-        ("PI_GROK_CLI_OAUTH_CLIENT_ID, PI_GROK_CLI_OAUTH_SCOPE, PI_GROK_CLI_CALLBACK_HOST, PI_GROK_CLI_CALLBACK_PORT", "Grok CLI login parameters"),
-        ("PI_GROK_CLI_IMAGINE_BASE_URL, PI_GROK_CLI_IMAGINE_MODEL", "Grok Imagine endpoint and model"),
+        ("GOSHCODER_MUSE_BIN, GOSHCODER_AGY_BIN, GOSHCODER_CODEX_BIN, GOSHCODER_CLAUDE_BIN, GOSHCODER_COPILOT_BIN, GOSHCODER_KIRO_BIN, GOSHCODER_KIMI_BIN, GOSHCODER_VIBE_BIN, GOSHCODER_OPENCODE_BIN, GOSHCODER_GROK_BIN, GOSHCODER_DEVIN_BIN", "Where a coding agent's program is, when GoshCoder does not find it"),
         ("KAGI_API_KEY, EXA_API_KEY", "Web search keys"),
         ("COMPUTER_USE_LINUX_BIN", "Path to the desktop-control server"),
         ("AWS_REGION, AWS_DEFAULT_REGION, AWS_PROFILE, AWS_SHARED_CREDENTIALS_FILE, AWS_CONFIG_FILE, AWS_BEDROCK_SKIP_AUTH, AWS_BEDROCK_FORCE_CACHE, PI_CACHE_RETENTION", "Bedrock"),
@@ -663,7 +717,7 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
         ("GOSHCODER_INSTALL_DIR, GOSHCODER_VERSION, GOSHCODER_FROM_SOURCE", "Installers"),
     ]
     u.append(unit("environment", "Environment variables", f"""
-<p>Provider API-key variables are listed under <a href="#providers">Providers</a>. Everything else:</p>
+<p>Provider API-key variables are listed under <a href="#providers">Providers</a>. Everything else (the <code>GROK_CLI_*</code> and <code>PI_GROK_CLI_*</code> variables went with <a href="#grok-cli">Grok CLI</a> in 1.3.0 and are read by nothing):</p>
 {table(["Variable", "Effect"], [[f"<code>{esc(a)}</code>", b] for a, b in envs], "wrapcode")}
 """, topic="config reference", status="source"))
 

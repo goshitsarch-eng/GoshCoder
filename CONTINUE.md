@@ -29,10 +29,11 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 1.2.0 (2026-12-09): see **1.2.0**, **1.1.0**, **1.0.0**,
-**0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The handbook is still the 0.7.0 edition, plus the
-two Advisor units and their screenshots, which describe the advisor as
-1.0.0 ships it; its **Audit findings** chapter ends every finding with its
+State for 1.3.0 (2026-12-09): see **1.3.0**, **1.2.0**, **1.1.0**,
+**1.0.0**, **0.9.0**, **0.8.0** and **0.7.0 overhaul** below. The handbook is
+still the 0.7.0 edition, plus the two Advisor units and their screenshots,
+which describe the advisor as 1.0.0 ships it, and the agents unit, which
+describes 1.3.0; its **Audit findings** chapter ends every finding with its
 resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
@@ -79,7 +80,7 @@ from these when catching up again; clone it under `reference/` first.
 | @narumitw/pi-btw | 0.50.0, plus 0.65.0's session lifetime and routing | threads are saved with the session, which upstream does not do |
 | @aliou/pi-ts-aperture | 0.21.1 | GoshCoder keeps its own connector MCP client instead of pi's built-in MCP |
 | @avifen/computer-use-linux (formerly @agent-sh) | 0.7.67 | GoshCoder no longer writes `mcp.json`, as upstream stopped doing in 0.5.0 |
-| pi-grok-cli | 0.9.4 through `3f5837a` | |
+| pi-grok-cli | 0.9.4 through `3f5837a` | **removed in 1.3.0**: the adaptation, its provider and its NOTICE credit are gone; nothing to catch up with |
 
 ## Goal
 
@@ -88,9 +89,12 @@ GitHub Copilot was out of scope until 0.8.0, when the user asked for their
 Copilot subscription to work; it is ported from pi's `github-copilot.ts`.
 Everything under that is done: Chinese
 providers are plain API-key providers on ported protocols (Kimi additionally
-has OAuth), Anthropic has PKCE/loopback and copy-code logins and Codex
-PKCE/loopback and device-code logins, all with refresh, and `openai-codex-responses` is ported end to end. The same is true of
-xAI and Meta, added later.
+has OAuth), Codex has PKCE/loopback and device-code logins with refresh, and
+`openai-codex-responses` is ported end to end. xAI, added later, has a login
+and a key. Anthropic and Meta take an API key only since 1.3.0: their
+logins (Anthropic's PKCE/loopback and copy-code, Meta's device code) were
+removed with the Grok CLI provider, and those plans are used by running
+Claude Code, Muse Code and Grok Build (see **1.3.0**).
 
 ## Layout
 
@@ -99,7 +103,7 @@ something goes wrong:
 
 | Concern | Where |
 | --- | --- |
-| Model data, credentials, auth resolution | `src/catalog.rs`, data in `data/*.json` |
+| Model data, credentials, auth resolution (and the logins no longer performed: `RETIRED_LOGINS`) | `src/catalog.rs`, data in `data/*.json` |
 | OAuth logins and refresh | `src/oauth.rs` |
 | Wire protocols and streaming | `src/providers.rs`, `src/stream.rs`, `src/bedrock.rs`, `src/mistral.rs` |
 | Chat-only OmniRoute models | `src/omni_prompt_tools.rs` (protocol), glue in `providers.rs` |
@@ -107,10 +111,9 @@ something goes wrong:
 | Session files (pi v3 JSONL) | `src/sessionlog.rs`, `src/session.rs` |
 | Tools and workspace confinement | `src/tools.rs` |
 | Gateways | `src/omniroute.rs`, `src/aperture*.rs`, session start in `src/runtime.rs` |
-| Grok CLI provider (pi-grok-cli) | `src/grok_cli.rs`, `src/grok_imagine.rs`, `src/grok_accounts.rs`; OAuth deltas in `src/oauth.rs`, request hooks in `providers.rs` |
-| Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (the drivers; `acp` serves Antigravity, Copilot CLI and Kiro by `Profile`), `src/attachments.rs` (pictures named with `@`), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
+| Coding agents GoshCoder runs | `src/agents.rs` (the bridge: what a driver reports, how a turn becomes several requests, asking the user, remembered sessions, learned models), `src/agents_rpc.rs` (JSON-RPC over a child's standard streams), `src/agents_{muse,acp,codex,claude}.rs` (the drivers; `acp` serves eight agents, one `Profile` each: Antigravity, Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), `src/attachments.rs` (pictures named with `@`), `src/agents_relay.rs` (Claude Code's permission prompts: the MCP helper and the loopback socket); glue in `providers.rs` (`run_driven_agent`), `agent.rs` (external tool families), `catalog.rs` (`AuthKind::Agent`, the learned-models layer); stand-ins in `tests/agents/programs`, end-to-end in `tests/driven_agents.rs` |
 | Model advisor | `src/advisor.rs` (settings, two-layer store, request and prompts, redaction, the one tool-less request), `src/advisor_policy.rs` (the deterministic tracker and gates), `src/advisor_runtime.rs` (session wiring, tools, digest, session log), `src/advisor_ui.rs` (panel, `/advisor`, sidebar, cards); `scripts/advisor-eval.py` |
-| Fullscreen interface | `src/state.rs` (editor/palette), `src/ui.rs` (rendering), `src/main.rs` (event loop, slash commands), `src/tui_login.rs` (`/login` inside the interface) |
+| Fullscreen interface | `src/state.rs` (editor/palette), `src/ui.rs` (rendering, `TranscriptCache`), `src/main.rs` (event loop, slash commands, `TranscriptMemo`: what a frame keeps from the last one), `src/tui_login.rs` (`/login` inside the interface) |
 | Line-mode chat | `src/line_editor.rs` (raw-mode prompt, Ctrl-C handling) |
 | Handbook | `docs/handbook/index.html`, generated by `python3 docs/handbook/src/build.py` from the modules in `docs/handbook/src/`; screenshots in `docs/handbook/screenshots/` |
 
@@ -158,7 +161,9 @@ renamed in 1.0.3. The current data is pi 1.8.0's pin `sha256-b7931392…`
 
 All three were reconciled against every provider's own current sources on
 2026-12-08 (0.8.0: 78 extras, 281 overridden models, 53 hidden; 1.0.0 added
-Muse Ember 1.1 twice, so 80 extras); the evidence,
+Muse Ember 1.1 twice, so 80 extras; 1.2.0 had 86; 1.3.0 has 81, the ten
+`grok-cli` entries gone and five agents' `default` entries added); the
+evidence,
 one URL per fact, is in `data/catalog_sources.md`. Things that check found but
 did not change are listed there too: prices it could not confirm, Vercel AI
 Gateway `off: null` maps taken from the gateway's listing alone, and models
@@ -233,8 +238,9 @@ is installed; the server is spawned lazily and closed with the session.
   cross-model replay normalizes. This tripped up test expectations repeatedly
   in the Go port; keep the rule in mind when a provider test surprises you.
 - Anthropic: `cache_control` on the system block, the last tool and the last
-  user block, the beta header set pi sends, adaptive thinking for models that
-  ask for it, and the Claude Code identity shape for `sk-ant-oat` tokens.
+  user block, the beta header set pi sends, and adaptive thinking for models
+  that ask for it. The Claude Code identity shape that `sk-ant-oat` tokens
+  needed went in 1.3.0 with the subscription login; do not port it back.
 - OAuth token endpoints and callback ports are the ones pi uses; xAI's
   discovered endpoints are pinned to the issuer host. `Auth` deliberately
   implements no `Debug` or `Display`.
@@ -245,28 +251,11 @@ is installed; the server is spawned lazily and closed with the session.
 - The `openai-responses` builder honours `compat.supportsDeveloperRole`
   (default true, as pi); an entry that sets it false gets a `system`
   message.
-- Grok CLI (`grok-cli`) is an `openai-responses` provider with three hooks
-  in the request path, all keyed on the provider id: `run_stream` passes the
-  body through `grok_cli::prepare_payload`, and `send_streaming_request`
-  adds the version and conversation headers per attempt and owns the retry
-  budget (`grok_cli::RequestAttempt`: 426 refreshes the version, 401/502/520
-  rotate the conversation, the generic retry is off). The conversation
-  generation lives in the session log; `runtime::prepare_session` registers
-  the session's `SessionCustomRecorder` under the agent's request session id,
-  and the store reads the newest `grok-cli-conv-id-v1` entry on the current
-  branch, so forks and resumes need no extra bookkeeping. `/resume`,
-  `/clone` and `/import` give the agent the new session's id
-  (`adopt_writer`); `/new` and `/clear` stay in the same session file, so
-  the id does not change. The Grok CLI store follows the open session.
-- Grok CLI accounts: Account 1 is `auth.json`'s `grok-cli` login; further
-  accounts live in `<agent_dir>/grok-cli/accounts.json`, which exists only
-  when the catalog knows an agent directory (an injected test environment
-  without one sees Account 1 alone). `catalog_assistant_responder` swaps in
-  the token of the account the session chose (`grok_accounts::Accounts::
-  request_token`), and `resolve_auth` falls back to a saved account when
-  `auth.json` has no login. Exhaustion rotation is an agent subscription
-  that queues upstream's continuation as a follow-up on the failed turn;
-  `turns::finish_run` picks it up like any queued message.
+- Grok CLI (`grok-cli`) and its three hooks in the request path, its
+  conversation generations in the session log and its accounts file were
+  removed in 1.3.0. `SessionCustomRecorder` stays, for the other users of
+  custom session entries (Planner, the advisor); `grok-cli-*` entries in an
+  old session file are read by nothing.
 
 ## Sessions
 
@@ -410,7 +399,248 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
 
+### 1.3.0, 2026-12: eleven agents, three logins fewer, and a frame that costs what changed
+
+Documented in the reference under **Use** (**Logins removed in 1.3.0**),
+**Coding agents GoshCoder runs for you** (every table there has eleven rows
+now, and **The vendors' terms** has one entry per vendor with its quotes and
+URLs), and **Security notes** (**How requests identify themselves**). Counts
+are 55 providers and 1,694 models.
+
+- **Three logins removed, because they signed in as the vendor's own
+  client.** `grok-cli` whole (the pi-grok-cli port: `src/grok_cli.rs`,
+  `grok_accounts.rs`, `grok_imagine.rs`, its login and request hooks, its
+  accounts and usage, Grok Imagine and the `image_gen` tool, the
+  `/grok-cli-*` commands and `goshcoder grok-cli`, its ten bundled models,
+  its NOTICE credit); the `anthropic` Claude Pro/Max login and the Claude
+  Code request shape its tokens needed; the `meta` device login that minted
+  a key at the Muse Code key endpoint. `anthropic` and `meta` take an API
+  key, and requests with one are what they were. The plans are used by
+  running the vendor's program: `claude-code`, `muse-code`, and the new
+  `grok-build`. Do not port any of the three back.
+- **The retired-login rule, which is the part to keep.** Nothing moves a
+  user from a subscription to per-use billing by itself. A credential such
+  a sign-in left behind (a stored login, a subscription token in
+  `ANTHROPIC_OAUTH_TOKEN`, an `sk-ant-oat` value given as a key) is never
+  sent, **still owns its provider**, and resolution stops at it: it does not
+  fall through to an API key further down the order. It lives in
+  `src/catalog.rs`: the `RETIRED_LOGINS` table of `RetiredLogin`s (add a row
+  there if another login is ever retired; `RETIRED_LOGINS_SINCE` is the
+  version its messages name), `Catalog::retired_holder`, which walks
+  `resolve_auth`'s order without the network, `Catalog::retired_login` and
+  `retired_environment_login` for the wording, and
+  `CatalogError::RetiredLogin`. Whatever shows a provider as not configured
+  must ask `retired_login` first, or the user sees "set ANTHROPIC_API_KEY"
+  while one is set: `provider_cli` (`providers`, `auth list`, `auth set`,
+  which refuses over such a login through `stored_login_to_remove_first`
+  until `auth logout`, and `after_logout_note`), the `/login` picker and key
+  prompt in `main.rs`, `runtime::retired_default_model` and the session
+  start notices, and the advisor's checks in `advisor.rs`. Messages name
+  files and variables, never values. Stored credentials are never deleted
+  for the user: `auth.json` is shared with pi. `grok-cli` is not in the
+  table because the provider no longer exists: its entry in `auth.json`
+  reads as "a provider this version does not have", and
+  `GROK_CLI_OAUTH_TOKEN` signs nothing in, `xai` included. The tests are in
+  `catalog.rs` under "Sign-ins GoshCoder no longer performs".
+- **Five more agents over the Agent Client Protocol:** `kimi-cli` (`kimi
+  acp`), `mistral-vibe` (`vibe-acp`), `opencode-cli` (`opencode acp`),
+  `grok-build` (`grok agent stdio`), `devin-cli` (`devin acp`). What the
+  driver learned for them, all in `Profile` in `src/agents_acp.rs`:
+  - `Full::Mode(names)`: full permissions as a mode of the session, found
+    by id or by name among what the session lists (Kimi's `auto`, Vibe's
+    `auto-approve`, Devin's Bypass Permissions). A session that does not
+    offer the mode is refused the work in `AcpSession::apply`; nothing
+    lesser is put in its place and no prompt is sent. Kimi's `yolo` is not
+    its allow-everything mode, whatever the name says. Devin's
+    `--permission-mode dangerous` flag is not passed, because whether `devin
+    acp` honours it is not documented.
+  - A run's arguments are given **whole** (`arguments`, `Full::Launch`,
+    `reading`), not as a flag appended, since Grok Build's switch sits
+    between the words of its command: `grok agent --always-approve stdio`.
+  - `reading_modes` are each agent's own modes for looking without
+    touching, in order of preference. `reads_by_asking` marks an agent whose
+    reading mode is one that asks before every tool (Mistral Vibe's `ask`:
+    it has no planning mode): `Shared::allow_reads` then answers yes, once,
+    to a request whose kind is `read`, `search` or `think`, and leaves every
+    other to be declined. `asks_before_changing` marks an agent that, left
+    as it starts, asks before it writes or runs a command (Kimi, Grok Build,
+    Devin): it is held to reading by having every request declined, whatever
+    mode it is in, and `Session::holds_to_reading` says so.
+  - OpenCode is `Full::Answered` with nothing to switch: it allows
+    everything unless the user's own OpenCode permissions say otherwise. Its
+    `plan` mode stops edits and leaves the shell to those permissions, so it
+    **cannot be held to reading**, like Antigravity and Kiro. One thing to
+    know: because it lists a `plan` mode, `holds_to_reading` is true for it
+    and the one-time "has no read-only mode" notice is not shown. The
+    reference says both; if the notice should appear for OpenCode, that is a
+    change to `holds_to_reading` (a profile flag for "its reading mode does
+    not hold the shell").
+  - The bridge builds its drivers from `agents_acp::PROFILES`
+    (`agents::bridge`), and `agents::protocol_agent` answers `program`,
+    `sign_in_command`'s default and the binary override from the same table.
+- **Adding a protocol agent now:** a `Profile` in `agents_acp.rs` (with its
+  provider id, prefix, binary variable and, if a variable changes who pays,
+  a `*_BILLING_ENVIRONMENT` constant), added to `PROFILES`; its prefix in
+  `agents::PREFIXES`; its sign-in command in `agents::sign_in_command`; a
+  provider definition in `catalog.rs` (`AuthKind::Agent`, `env_keys` the
+  billing variables) and a row in `agent_api_provider`; a `default` entry in
+  `data/catalog_extra.json`; a label in `advisor::billing` for each billing
+  variable and a row in `agent_row` in `main.rs`; the lists of agents in the
+  help text and the `/permissions` messages in `main.rs`; a flavour in
+  `FLAVOURS` in `tests/agents/programs/acp_standin.py` plus a launcher file
+  named after the program; and rows in `AGENTS` and `LOGGED` in
+  `tests/driven_agents.rs`, which then runs every test for it. Then the
+  reference's tables, the vendor's terms with quotes, and
+  `data/catalog_sources.md`.
+- **Rules that came with them.** Never call `authenticate` (Devin and
+  Cursor's old flow invite it; the answer is no). Offer no client file
+  system or terminal in `initialize` (Kimi routes file work to a client
+  that offers them). Say `goshcoder` in `clientInfo` and nothing else (Kimi:
+  "Don't spoof or alter client identity information"; Mistral's `vibe-acp`
+  forwards the name). Quote a vendor only from a page that was read.
+- **Looked at and not added, so that nobody adds them without reading
+  why:** ZCode (a desktop application with no interface another program can
+  drive; a Z.ai GLM Coding Plan is used by running Claude Code or OpenCode
+  configured for it) and Cursor's command-line agent (its documentation
+  redirects to Grok Build, which combines the two; its old protocol flow
+  asks the client to call `authenticate`).
+- **Open points, all in the reference, none settled by a test:** xAI's
+  legal pages could not be read (403); Devin's changelog has a line about
+  requiring host-provided credentials, which may mean a session does not
+  open on the stored sign-in; Mistral counts use through other programs as
+  API usage; Kimi's subscription is "for interactive use only"; Grok Build
+  lists no modes over the protocol and takes no pictures, and its usage
+  arrives in the prompt result's `_meta.usage`, which the driver does not
+  read (only `usage_update`). **For the owner:** four logins that remain
+  still sign in with a vendor client's OAuth application (`github-copilot`
+  with VS Code Copilot Chat's and its headers, `openai-codex` with the Codex
+  CLI's, `xai` with the client id `grok-cli` used and its `grok-cli:access`
+  scope, `kimi-coding` with the Kimi CLI's). They are as they were. Each of
+  those vendors has an agent GoshCoder runs, and whether these logins go the
+  way of the three above is the owner's decision, not yet made.
+- **A frame costs what changed** (`src/agent.rs`, `main.rs`, `state.rs`,
+  `ui.rs`). Every redraw used to copy the whole conversation out of the
+  agent, rebuild what is drawn, count its tokens, sum its cost, walk the
+  session tree for the title, summarise tool calls for the sidebar and
+  compare every message with the row cache: 9 ms of CPU a frame on a 3.5 MB
+  session, on each key press and up to sixty times a second while a reply
+  streamed. The design now:
+  - `agent::Snapshot` is the agent's state as the interface last saw it;
+    `Agent::refresh` brings it up to date in place, copying only the
+    messages added since. The agent's state carries a `generation` that is
+    bumped whenever the list is replaced, cut or cleared rather than added
+    to, and a different generation means copy everything. Anything new that
+    changes the list other than by appending must bump it.
+    `Snapshot::messages_key` (generation and length) names the finished
+    messages, so whatever is worked out from them alone is keyed on it.
+  - `TranscriptMemo` in `main.rs` keeps, with the key each was built from:
+    the finished transcript (a reply still arriving is added on top at
+    `arriving_at`), the tokens and cost behind the context gauge, the
+    session's title, and the sidebar's activity summary.
+  - The interface's copy keeps its start and replaces only its end:
+    `App::replace_messages_from(kept, rest)`. `App::drawn_prefix` is how
+    many leading messages are exactly the ones drawn last time. **Change
+    `App::messages` only through `replace_messages` and
+    `replace_messages_from`**, which keep that true; a direct write draws
+    stale rows.
+  - `ui::TranscriptCache::sync` takes the caller's word for that prefix and
+    does not compare it (the comparison alone was most of a frame), and
+    `visible` hands out the rows on screen without gathering them all.
+  - Streaming redraws at about 30 frames a second, 20 on Windows
+    (`STREAM_FRAME`); the spinner stays at 10.
+
+  Measured on that session: a key press 8.9 ms of CPU to 0.7 ms, a long
+  reply streaming 4.6 s of CPU to 1.2 s. The scripts that measured it were
+  one-off and are not in the repository. The idea, for the next change on
+  this path: make a long synthetic session (megabytes, many tool calls),
+  open it in the real interface, and read the process's CPU time around a
+  burst of key presses and around one long streamed reply. A unit benchmark
+  of one function would not have found this: the cost was spread over every
+  step of a frame.
+- **An agent's program nothing is using is stopped** (`src/agents.rs`). It
+  used to run from its first turn until GoshCoder was left.
+  `Bridge::rest_idle(limit)` puts to rest every session unused for `limit`
+  (`agents::IDLE_LIMIT`, ten minutes) that has no turn in hand: `Live::rest`
+  closes the agent's session and keeps what is known of it, and the next
+  message continues the agent's own session with only what is new, when it
+  is the work session, the same conversation and the same permission level.
+  Then each driver's `Driver::rest` stops the programs no session is using
+  (the protocol driver's three runs, Codex's server, Muse Code's host;
+  Claude Code has a run per session, which closing ends).
+  `agents::Openings` holds a rest off while a session is being opened on a
+  program: take `openings.begin()` **before** taking the program in a
+  driver's `open`, or a rest can stop it under a session that has not
+  registered yet. The fullscreen interface looks once a minute
+  (`AGENT_REST_CHECK`), on a thread of its own because closing can wait on
+  the agent; `Bridge::run` looks too, for callers with no clock.
+  `agents::installed` keeps its answer for thirty seconds (it was asked
+  every three, across every directory on `PATH`), and on Windows a name
+  with no extension is no longer tried.
+- **The report behind the last two.** The user reported that GoshCoder made
+  Windows Terminal lag in its other tabs. Nothing here runs Windows, and
+  the cause was not reproduced. The frame cost, the lower frame rate on
+  Windows, stopping idle agents and the cached lookup are what was done
+  about it; whether they cure it is not known.
+- **Tests added:** `tests/driven_agents.rs` runs every test for all eleven
+  stand-ins and adds a full-permission mode the session does not offer
+  (`FAKE_VIBE_NO_AUTO`) and a consultation held to reading by asking;
+  `agents.rs` has a session put to rest and taken up again.
+- **MCP servers** (`src/mcp*.rs`; reference: **MCP servers**). The user's
+  `mcp.json` in the agent directory and, in a trusted project only, the
+  workspace's `.mcp.json`. `mcp_config.rs` reads and edits the files
+  (`${VAR}`, `goshcoder mcp`), `mcp_client.rs` is the client over a
+  program's streams (on `agents_rpc::Connection`), `mcp_http.rs` over
+  streamable HTTP, `mcp_manager.rs` holds one session's servers, and
+  `mcp.rs` turns a server's tools into session tools named
+  `mcp__<server>__<tool>`. **Rules to keep:** a project's file is not
+  opened in an untrusted project (a server is a program a repository chose
+  to run); with no server there is no thread and no process; a session on a
+  coding agent starts none of its own (the agent runs its copies, and two
+  of one server can fight over a port); the Planner's planning phase
+  neither offers nor runs an MCP tool; values of `env` and `headers` are
+  never shown, logged or sent anywhere but to the server or the agent that
+  starts it. Tools only: resources, prompts, sampling, elicitation, sign-in
+  flows and the older SSE transport are not there.
+- **Servers for the agents.** `Spec::mcp_servers`, given by the bridge only
+  for `Role::Coding` at `Ask` or `Full` (`Driver::takes_mcp_servers`,
+  `Session::set_permissions_with`). The protocol driver sends them with
+  `session/new`, `session/load` and `session/resume`; Claude Code gets them
+  in its `--mcp-config` file. **Codex and Muse Code are not wired**, and
+  the user is told. Muse Code documents it (`initialize` with
+  `requestedCapabilities: ["sessionMcp"]`, then `config.mcpServers` on
+  `session/start` and `session/resume`); Codex has `config` on
+  `thread/start` and `thread/resume` in its published schema, with
+  `mcp_servers` inside it shown only by its own tests. What stopped it
+  here: a Codex thread keeps the servers it started with, so a plan made in
+  that thread would have them, and neither could be tried.
+- **The advisor, for an agent.** An agent cannot call GoshCoder's tools, so
+  the helper (`goshcoder agent-relay`, `agents_relay.rs`) has a second
+  tool, `consult_advisor`, answered by `AdvisorRuntime::agent_advisor`,
+  which is the consult tool's own code path and so under its limits.
+  `PreparedSession::sync_advisor` says who answers
+  (`agents_relay::set_advisor`) and tells the bridge (`Bridge::set_advises`)
+  each time the advisor goes on or off. The bridge adds the helper to the
+  servers an agent is given (name `goshcoder`, which is why users cannot
+  take that name) and puts `agents::ADVISOR_NOTE` in the first message that
+  goes with it. Claude Code has the helper already: its one helper is told
+  to offer both tools (`GOSHCODER_RELAY_TOOLS`) and the tool is allowed
+  without asking. Since the helper goes as a server, Codex and Muse Code do
+  not have it; wire their servers and they get it. The end-of-turn review
+  (`review_for_agent`) is unchanged and is what they still have.
+- **Docs to redo when someone can:** `docs/screenshots/first-launch.png` and
+  the handbook's `first-launch-login-picker.png` still show the three
+  removed login rows (the captions say so); the handbook no longer shows
+  `login-method-choice.png` and `login-oauth-waiting.png`, which were
+  Anthropic's login. The 0.9.0 notes below say how screenshots are made.
+- **Not done, and nothing here shows otherwise:** no real agent has been
+  run, none of the eleven, and no real account was used. The five new
+  profiles are written from the vendors' documentation as it read on
+  2026-12-09 (Kimi Code 2.9.1, Mistral Vibe 3.2.2, OpenCode 2.5.0).
+
 ### 1.2.0, 2026-12: six agents, full permissions, pictures, and no `meta-muse`
+
+(What this section says of Antigravity, Copilot CLI and Kiro holds for the
+five agents 1.3.0 added too, unless **1.3.0** above says otherwise.)
 
 All of it is about the coding agents GoshCoder runs, except pictures, which
 are for every model. Documented in the reference under **Coding agents
@@ -543,7 +773,8 @@ compaction**, **Pictures**, **The vendors' terms**).
   logins) signs in at auth.meta.com by device code and mints a Model API key
   at `api.meta.ai/muse-code/key`, with the same client id the removed flow
   used. It was left as it is because only the subscription login was asked
-  to go; a pasted `META_API_KEY` needs none of it.
+  to go; a pasted `META_API_KEY` needs none of it. (Settled in 1.3.0: that
+  login was removed.)
 - **A fix found on the way:** a Claude Code run that was replaced (a change
   of permissions restarts it) could end the turn of the run that replaced
   it. Each run now has a generation, and a reader thread ignores a run that
@@ -614,7 +845,8 @@ for you**. What a contributor needs beyond that:
   (**After 1.1.0**). The `anthropic` subscription login still uses a
   subscription credential outside the vendor's own agent, which Anthropic's
   terms restrict to that agent; `claude-code` is the route those terms
-  describe. Whether it stays is the owner's decision, not yet made.
+  describe. Whether it stays is the owner's decision, not yet made. (Made
+  in 1.3.0: it was removed.)
 - Also in this release: tool processes no longer share the console on
   Windows (`process::detach_console`), frames are drawn as one synchronized
   update, and a paste that arrives as keystrokes is one paste.
@@ -714,11 +946,12 @@ What a contributor needs that the user documentation does not say:
   `Sec-Fetch-Site: same-origin` is accepted beside a matching `Origin`.
 - **Scrolling while streaming**: `ui::TranscriptCache` re-renders only
   messages that changed (300-message debug bench: 20 ms per frame against
-  278 ms), streaming frames are drawn at about 60 fps and the spinner at
-  10 fps, and a view scrolled up stays put when a streamed reply loses rows.
+  278 ms), streaming frames are drawn at about 60 fps (30 since 1.3.0, 20 on
+  Windows) and the spinner at 10 fps, and a view scrolled up stays put when
+  a streamed reply loses rows.
 - **Catalog**: every provider and model checked against vendor sources (see
   the catalog files above), stale curated defaults replaced, and the Grok CLI
-  fallback version raised to 1.0.106.
+  fallback version raised to 1.0.106 (Grok CLI was removed in 1.3.0).
 - **xhigh/max**: offered wherever a model's map names them; the check added
   them where vendors document them (GPT-6, Kimi K3 on Bedrock, Grok 4.20
   multi-agent, Muse Ember/Wonder, several hosts) and removed them where
