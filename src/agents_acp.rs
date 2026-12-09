@@ -1190,6 +1190,7 @@ struct Runs {
     asking: Mutex<Option<Arc<Agent>>>,
     approving: Mutex<Option<Arc<Agent>>>,
     reading: Mutex<Option<Arc<Agent>>>,
+    openings: agents::Openings,
     notes: OnceLock<agents::ModelNotes>,
 }
 
@@ -1264,6 +1265,7 @@ impl AcpDriver {
                 asking: Mutex::new(None),
                 approving: Mutex::new(None),
                 reading: Mutex::new(None),
+                openings: agents::Openings::default(),
                 notes: OnceLock::new(),
             }),
         }
@@ -1405,6 +1407,7 @@ impl Runs {
     /// Starts a session, or continues one, in the run of the agent that
     /// serves what the session may do.
     fn open(self: &Arc<Self>, spec: &Spec) -> Result<AcpSession, Failure> {
+        let _opening = self.openings.begin();
         let name = self.profile.name;
         let serving = self.serves(spec.role, spec.permissions);
         let agent = self.agent(serving)?;
@@ -1552,6 +1555,21 @@ impl Driver for AcpDriver {
 
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         Ok(Box::new(self.runs.open(spec)?))
+    }
+
+    fn rest(&self) {
+        let runs = &self.runs;
+        runs.openings.unless_opening(|| {
+            for slot in [&runs.asking, &runs.approving, &runs.reading] {
+                let mut slot = lock(slot);
+                if let Some(agent) = slot.as_ref()
+                    && lock(&agent.hub.sessions).is_empty()
+                {
+                    agent.connection.stop();
+                    *slot = None;
+                }
+            }
+        });
     }
 
     fn compaction_takes_instructions(&self) -> bool {

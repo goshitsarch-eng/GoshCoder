@@ -962,6 +962,7 @@ fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd
 pub struct MuseDriver {
     launcher: Launcher,
     host: Mutex<Option<Arc<Host>>>,
+    openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
 }
 
@@ -979,6 +980,7 @@ impl MuseDriver {
         Self {
             launcher,
             host: Mutex::new(None),
+            openings: agents::Openings::default(),
             notes: None,
         }
     }
@@ -1077,7 +1079,20 @@ impl Driver for MuseDriver {
         NAME
     }
 
+    fn rest(&self) {
+        self.openings.unless_opening(|| {
+            let mut slot = lock(&self.host);
+            if let Some(host) = slot.as_ref()
+                && lock(&host.sessions).is_empty()
+            {
+                host.stop();
+                *slot = None;
+            }
+        });
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let _opening = self.openings.begin();
         let host = self.host()?;
         let mut params = Map::new();
         params.insert("commandId".to_owned(), json!(command_id()));

@@ -813,6 +813,7 @@ struct Server {
 pub struct CodexDriver {
     launcher: Launcher,
     server: Mutex<Option<Arc<Server>>>,
+    openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
     /// Whether it has been said that Codex bills an API key.
     told_of_key: AtomicBool,
@@ -832,6 +833,7 @@ impl CodexDriver {
         Self {
             launcher,
             server: Mutex::new(None),
+            openings: agents::Openings::default(),
             notes: None,
             told_of_key: AtomicBool::new(false),
         }
@@ -960,7 +962,20 @@ impl Driver for CodexDriver {
         NAME
     }
 
+    fn rest(&self) {
+        self.openings.unless_opening(|| {
+            let mut slot = lock(&self.server);
+            if let Some(server) = slot.as_ref()
+                && lock(&server.hub.threads).is_empty()
+            {
+                server.connection.stop();
+                *slot = None;
+            }
+        });
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let _opening = self.openings.begin();
         let server = self.server()?;
         let connection = &server.connection;
         // Who pays is Codex's to know; GoshCoder asks, and says.

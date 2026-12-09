@@ -1761,6 +1761,8 @@ fn event_loop(
     // tenth of a second.
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    // When coding agents left unused were last looked for.
+    let mut last_rest = Instant::now();
     // Events read ahead while looking for a paste, and when one last ended.
     let mut replay = std::collections::VecDeque::<Event>::new();
     let mut last_paste: Option<Instant> = None;
@@ -1781,6 +1783,14 @@ fn event_loop(
             | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
+        }
+        // A coding agent nothing has used for a while is stopped, off this
+        // thread: closing one can wait on the agent.
+        if last_rest.elapsed() >= AGENT_REST_CHECK {
+            last_rest = Instant::now();
+            if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
+                thread::spawn(move || bridge.rest_idle(agents::IDLE_LIMIT));
+            }
         }
         let animating = app.streaming
             || view.turn_pending
@@ -5529,15 +5539,22 @@ struct TranscriptMemo {
     context: Option<(ContextKey, (u64, f64))>,
     /// The session's title, for the finished messages and notices it was
     /// read at: reading it walks the session's tree.
-    title: Option<(((u64, usize), u64), Option<String>)>,
+    title: Option<TitleMemo>,
     /// The sidebar's activity summary of the finished messages.
-    activity: Option<((u64, usize), (ActivitySummary, BTreeSet<String>))>,
+    activity: Option<ActivityMemo>,
 }
 
+/// Names the finished messages something was worked out from; see
+/// [`agent::Snapshot::messages_key`].
+type MessagesKey = (u64, usize);
 /// The finished messages, the notice edits, and the pastes: count and bytes.
-type TranscriptKey = ((u64, usize), u64, (usize, usize));
+type TranscriptKey = (MessagesKey, u64, (usize, usize));
 /// The finished messages and the prompt's and tools' sizes.
-type ContextKey = ((u64, usize), usize, usize);
+type ContextKey = (MessagesKey, usize, usize);
+/// A title, with the finished messages and notice edits it was read at.
+type TitleMemo = ((MessagesKey, u64), Option<String>);
+/// An activity summary and the paths it has seen, with its messages.
+type ActivityMemo = (MessagesKey, (ActivitySummary, BTreeSet<String>));
 
 /// The agent's messages and the anchored notices as the transcript shows
 /// them, and where a message still arriving would go among them.
@@ -6071,6 +6088,8 @@ const SPINNER_FRAME: Duration = Duration::from_millis(100);
 const STREAM_FRAME: Duration = Duration::from_millis(if cfg!(windows) { 50 } else { 33 });
 /// How long an idle loop waits for a key before looking at the agent again.
 const IDLE_POLL: Duration = Duration::from_millis(100);
+/// How often the interface looks for coding agents left unused.
+const AGENT_REST_CHECK: Duration = Duration::from_secs(60);
 
 /// "12s" under a minute, "1:05" after.
 fn format_elapsed(elapsed: Duration) -> String {

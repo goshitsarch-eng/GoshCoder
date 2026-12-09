@@ -468,6 +468,11 @@ pub trait Driver: Send + Sync {
     fn name(&self) -> &'static str;
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure>;
     /// Whether its compaction can be told what to keep.
+    /// Stops any process of the agent's that no session is using. Called
+    /// after sessions were put to rest for sitting unused: an agent's
+    /// program is often hundreds of megabytes of someone's memory, and one
+    /// the user moved on from should not keep it.
+    fn rest(&self) {}
     fn compaction_takes_instructions(&self) -> bool {
         false
     }
@@ -954,10 +959,15 @@ struct Live {
     /// Whether the user has been told that this agent cannot be held to
     /// reading, for the plan being made.
     warned: bool,
+    /// When a request last used this session.
+    used: Instant,
+    /// Whether `session` was closed for sitting unused, with everything
+    /// else kept, so that the next message takes it up where it was left.
+    rested: bool,
 }
 
 impl Live {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             session: None,
             agent_session: String::new(),
@@ -969,6 +979,27 @@ impl Live {
             resumed: false,
             forgotten: false,
             warned: false,
+            used: Instant::now(),
+            rested: false,
+        }
+    }
+
+    /// Whether the agent has a turn that is not over, or one whose outcome
+    /// has not been handed on yet.
+    fn busy(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| {
+            let state = lock(&turn.state);
+            state.finish.is_none() || !state.drained()
+        })
+    }
+
+    /// Closes the agent's session and keeps what is known of it: the next
+    /// message continues it. For a session nothing has used for a while.
+    fn rest(&mut self) {
+        self.turn = None;
+        if let Some(mut session) = self.session.take() {
+            session.close();
+            self.rested = true;
         }
     }
 
@@ -986,8 +1017,49 @@ impl Live {
         self.users = 0;
         self.digest.clear();
         self.resumed = false;
+        self.rested = false;
     }
 }
+
+/// Counts the sessions being opened on a program a driver shares between
+/// sessions, so that [`Driver::rest`] does not stop the program under one
+/// that has it in hand and has not registered yet.
+#[derive(Default)]
+pub struct Openings(Mutex<usize>);
+
+impl Openings {
+    /// Marks a session as being opened until the guard is dropped. Taken
+    /// before the driver's program is, so that either this is seen by a
+    /// rest in progress or the rest is over and its result is.
+    pub fn begin(&self) -> Opening<'_> {
+        *lock(&self.0) += 1;
+        Opening(self)
+    }
+
+    /// Runs `stop` unless a session is being opened, and holds openings off
+    /// while it runs.
+    pub fn unless_opening(&self, stop: impl FnOnce()) {
+        let opening = lock(&self.0);
+        if *opening == 0 {
+            stop();
+        }
+    }
+}
+
+/// A session being opened; see [`Openings::begin`].
+pub struct Opening<'a>(&'a Openings);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut opening = lock(&self.0.0);
+        *opening = opening.saturating_sub(1);
+    }
+}
+
+/// How long an agent's session may sit unused before it is put to rest and
+/// its program stopped. Long enough that reading a reply and thinking about
+/// the next message does not cost a restart.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// Everything GoshCoder knows about the agents it drives.
 pub struct Bridge {
@@ -1099,6 +1171,38 @@ impl Bridge {
             .collect()
     }
 
+    /// Puts to rest every agent session nothing has used for `limit` and
+    /// that has no turn in hand, then has each driver stop the programs no
+    /// session is using. A session at rest is continued by the next message
+    /// to it. Returns how many were put to rest.
+    pub fn rest_idle(&self, limit: Duration) -> usize {
+        let sessions = lock(&self.live).values().cloned().collect::<Vec<_>>();
+        let mut rested = 0;
+        for live in sessions {
+            // One in use right now is not waited for.
+            let Ok(mut live) = live.try_lock() else {
+                continue;
+            };
+            if live.session.is_some() && live.used.elapsed() >= limit && !live.busy() {
+                live.rest();
+                rested += 1;
+            }
+        }
+        if rested > 0 {
+            for driver in &self.drivers {
+                driver.rest();
+            }
+        }
+        rested
+    }
+
+    /// Whether any agent session is open.
+    pub fn has_sessions(&self) -> bool {
+        lock(&self.live)
+            .values()
+            .any(|live| live.try_lock().map_or(true, |live| live.session.is_some()))
+    }
+
     /// Ends every agent session, stopping what runs. For leaving GoshCoder.
     pub fn close_all(&self) {
         let sessions = std::mem::take(&mut *lock(&self.live));
@@ -1153,6 +1257,10 @@ impl Bridge {
                 .or_insert_with(|| Arc::new(Mutex::new(Live::new()))),
         );
         let mut live = lock(&live);
+        live.used = Instant::now();
+        // Sessions other conversations left unused are put to rest here
+        // too, for a caller that has no clock of its own to do it by.
+        self.rest_idle(IDLE_LIMIT);
 
         let users = said(context);
         // A turn left over from an earlier run. One the agent never ended
@@ -1456,7 +1564,17 @@ impl Bridge {
             && users.len() >= live.users
             && digest(&users[..live.users]) == live.digest;
         let model_changed = live.session.is_some() && live.model != model.id;
-        let mut resume = None;
+        // A session put to rest for sitting unused is taken up where it was
+        // left, when this is still the conversation it was in and it would
+        // be allowed what it was.
+        let mut resume = (live.session.is_none()
+            && live.rested
+            && role == Role::Coding
+            && !live.agent_session.is_empty()
+            && live.permissions == permissions
+            && users.len() >= live.users
+            && digest(&users[..live.users]) == live.digest)
+            .then(|| (live.agent_session.clone(), live.users));
         if !same {
             // A change of model continues the agent's session under the new
             // one; a different conversation starts another.
@@ -2277,8 +2395,10 @@ pub fn local_view(call: &llm::ToolCall) -> Option<llm::ToolCall> {
 /// have. An empty `PATH` entry is skipped, not read as the working directory.
 pub fn find_on_path(program: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let path = lookup("PATH")?;
+    // A file with no extension is not a program to Windows; what npm
+    // installs beside its `.cmd` under that name is a script for a shell.
     let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ""]
+        &[".exe", ".cmd", ".bat"]
     } else {
         &[""]
     };
@@ -2380,7 +2500,10 @@ fn override_variable(provider: &str) -> &'static str {
 }
 
 /// Whether the agent behind `provider` is installed where GoshCoder looks.
-/// Asked often (every model list), so the answer is kept for a moment.
+/// Asked often (every model list, for every agent), and answering means
+/// looking in every directory on `PATH` under every name a program can
+/// have, which on Windows is thousands of lookups: the answer is kept for
+/// half a minute, which is soon enough to notice an agent just installed.
 pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bool {
     static KNOWN: OnceLock<Mutex<BTreeMap<String, (Instant, bool)>>> = OnceLock::new();
     let override_name = override_variable(provider);
@@ -2402,7 +2525,7 @@ pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bo
     });
     let known = KNOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some((at, found)) = lock(known).get(&key)
-        && at.elapsed() < Duration::from_secs(3)
+        && at.elapsed() < Duration::from_secs(30)
     {
         return *found;
     }
@@ -3751,6 +3874,53 @@ mod tests {
     /// A conversation can leave an agent for another model and come back.
     /// What the user said meanwhile was answered by that model: the agent
     /// is told of the exchange and acts only on what is still unanswered.
+    /// A session nothing has used for a while is closed, so that the
+    /// agent's program need not stay in memory, and the next message to it
+    /// continues the agent's own session with only what is new.
+    #[test]
+    fn a_session_left_unused_is_put_to_rest_and_taken_up_again() {
+        let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
+            let _ = events.send(Event::Text(format!("re: {text}")));
+            let _ = events.send(done());
+        })));
+        let options = options("s1");
+        assert_eq!(
+            run(&bridge, &coding(vec![user("one")]), &options).0,
+            Ok(Step::Done)
+        );
+        assert!(bridge.has_sessions());
+
+        // Used a moment ago: left alone, however often it is looked at.
+        assert_eq!(bridge.rest_idle(Duration::from_secs(600)), 0);
+        assert_eq!(*lock(&board.closed), 0);
+        // Unused for as long as the limit: closed.
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+        assert_eq!(*lock(&board.closed), 1);
+        assert!(!bridge.has_sessions());
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 0, "already at rest");
+
+        let next = coding(vec![user("one"), reply("re: one"), user("two")]);
+        assert_eq!(run(&bridge, &next, &options).0, Ok(Step::Done));
+        let opened = lock(&board.opened).clone();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].resume, None);
+        assert_eq!(
+            opened[1].resume.as_deref(),
+            Some("agent-session-1"),
+            "the agent's own session is continued"
+        );
+        // Only what is new is said to it, with nothing about a conversation
+        // it is told it joined late.
+        assert_eq!(lock(&board.sent).last().map(String::as_str), Some("two"));
+
+        // A conversation that is no longer the one the session was in is
+        // not continued in it.
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+        let other = coding(vec![user("something else entirely")]);
+        assert_eq!(run(&bridge, &other, &options).0, Ok(Step::Done));
+        assert_eq!(lock(&board.opened)[2].resume, None);
+    }
+
     #[test]
     fn an_agent_is_told_what_another_model_answered_while_it_was_away() {
         let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
