@@ -1,0 +1,2009 @@
+//! Antigravity's command-line agent as a driven agent ([`crate::agents`]),
+//! over the Agent Client Protocol.
+//!
+//! `agy acp` serves the Agent Client Protocol, version 1, on its standard
+//! streams (<https://antigravity.google/docs/ide/extensions/acp>); the
+//! protocol itself is specified at <https://agentclientprotocol.com>. It is
+//! the interface Google documents for running the agent inside another
+//! program's interface, and its terms name that use ("wrapping it with a
+//! third-party user interface (e.g., via agent client protocol)"). The agent,
+//! its tools, its permission rules and its sign-in stay Antigravity's:
+//! GoshCoder sends prompts, shows what comes back, and answers what is asked.
+//! It never calls the protocol's `authenticate`, so nothing here can move a
+//! session from the user's plan to an API key.
+//!
+//! What this client relies on:
+//!
+//! - `initialize` with protocol version 1, identifying itself as `goshcoder`
+//!   and offering none of the optional client services (no file system, no
+//!   terminal), so the agent uses its own;
+//! - `session/new`, `session/resume` (or `session/load`), `session/close`;
+//! - `session/prompt`, whose answer ends the turn, and the `session/update`
+//!   notifications `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
+//!   `tool_call_update`, `usage_update` and `notice`;
+//! - `session/request_permission`, answered with the option the user chose,
+//!   or `cancelled` when the turn is stopped;
+//! - `session/cancel`;
+//! - `session/set_config_option` (and the older `session/set_mode`) for the
+//!   model, the thinking level and the planning mode, each chosen from what
+//!   the agent itself lists.
+//!
+//! The driver is written against the protocol, not against Antigravity:
+//! what is specific to it is one [`Profile`].
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+
+use crate::{
+    agents::{
+        self, Activity, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
+        Outcome, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+    },
+    agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, RpcError, lock, text},
+    llm,
+};
+
+pub const PROVIDER_ID: &str = "antigravity";
+/// The prefix Antigravity's tool calls are recorded under.
+pub const PREFIX: &str = "agy_";
+/// Overrides where the `agy` program is looked for.
+pub const BINARY_ENVIRONMENT: &str = "GOSHCODER_AGY_BIN";
+
+/// How long a request that is only an acknowledgement may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Starting the agent, and opening a session (which connects its MCP
+/// servers, and for `session/load` replays the conversation).
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// The protocol version this client speaks.
+const PROTOCOL_VERSION: u64 = 1;
+/// The protocol's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
+/// Lines of a proposed change shown with the request to allow it.
+const PREVIEW_LINES: usize = 40;
+
+/// What differs between one agent that speaks the protocol and another.
+#[derive(Clone, Copy)]
+pub struct Profile {
+    pub provider: &'static str,
+    pub prefix: &'static str,
+    pub name: &'static str,
+    pub signed_out: &'static str,
+    /// Whether a prompt sent while a turn runs joins that turn. The protocol
+    /// does not say; Antigravity documents that it does.
+    pub steers: bool,
+}
+
+/// Antigravity, as `agy acp`.
+pub const ANTIGRAVITY: Profile = Profile {
+    provider: PROVIDER_ID,
+    prefix: PREFIX,
+    name: "Antigravity",
+    signed_out: "Antigravity is not signed in. Run `agy` in a terminal and sign in there, then send the message again.",
+    steers: true,
+};
+
+const NOT_INSTALLED: &str = "Antigravity's command-line agent is not installed, or `agy` is not on PATH. Install it from https://antigravity.google/docs/install, run `agy` once and sign in, then try again.";
+
+/// Where the `agy` program is: the override, else the first on `PATH`, else
+/// where its installer puts it.
+pub fn find_binary(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
+    let mut usual = Vec::new();
+    if let Some(home) = home("HOME").or_else(|| home("USERPROFILE")) {
+        usual.push(PathBuf::from(home).join(".local").join("bin").join("agy"));
+    }
+    if let Some(local) = home("LOCALAPPDATA") {
+        usual.push(PathBuf::from(local).join("agy").join("bin").join("agy.exe"));
+    }
+    agents::find_program("agy", BINARY_ENVIRONMENT, &usual, &lookup)
+}
+
+// ---------------------------------------------------------------------------
+// What the agent lets a client choose
+
+/// One of the agent's pickers.
+#[derive(Clone, Debug, Default)]
+struct Select {
+    id: String,
+    category: String,
+    current: String,
+    /// `(value, name)`.
+    values: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Options {
+    selects: Vec<Select>,
+    /// `(id, name)` of the session modes, where the agent lists them the
+    /// older way.
+    modes: Vec<(String, String)>,
+}
+
+/// Letters and digits, lowercased: `Extra High`, `extra-high` and
+/// `extraHigh` are one name.
+fn plain(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+impl Options {
+    fn read(answer: &Value) -> Self {
+        let mut selects = Vec::new();
+        for option in answer
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let kind = text(Some(option), "type");
+            if !kind.is_empty() && kind != "select" {
+                continue;
+            }
+            let mut values = Vec::new();
+            for entry in option
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                // A group holds the entries one level down.
+                match entry.get("options").and_then(Value::as_array) {
+                    Some(grouped) => values.extend(
+                        grouped
+                            .iter()
+                            .map(|entry| (text(Some(entry), "value"), text(Some(entry), "name"))),
+                    ),
+                    None => values.push((text(Some(entry), "value"), text(Some(entry), "name"))),
+                }
+            }
+            values.retain(|(value, _)| !value.is_empty());
+            selects.push(Select {
+                id: text(Some(option), "id"),
+                category: text(Some(option), "category"),
+                current: text(Some(option), "currentValue"),
+                values,
+            });
+        }
+        let modes = answer
+            .get("modes")
+            .and_then(|modes| modes.get("availableModes"))
+            .and_then(Value::as_array)
+            .map(|modes| {
+                modes
+                    .iter()
+                    .map(|mode| (text(Some(mode), "id"), text(Some(mode), "name")))
+                    .filter(|(id, _)| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { selects, modes }
+    }
+
+    /// The picker of a category; an agent that names none is read by the
+    /// picker's id.
+    fn select(&self, category: &str) -> Option<&Select> {
+        self.selects
+            .iter()
+            .find(|select| select.category == category)
+            .or_else(|| self.selects.iter().find(|select| select.id == category))
+    }
+
+    /// The models the agent offers: `(value, name)`.
+    fn models(&self) -> Vec<(String, String)> {
+        self.select("model")
+            .map(|select| select.values.clone())
+            .unwrap_or_default()
+    }
+
+    /// The agent's value for `wanted`, which may be its value or its name.
+    fn value_of(select: &Select, wanted: &[&str]) -> Option<String> {
+        wanted.iter().find_map(|wanted| {
+            let exact = select.values.iter().find(|(value, _)| value == wanted);
+            let loose = || {
+                let wanted = plain(wanted);
+                select
+                    .values
+                    .iter()
+                    .find(|(value, name)| plain(value) == wanted || plain(name) == wanted)
+            };
+            exact.or_else(loose).map(|(value, _)| value.clone())
+        })
+    }
+}
+
+/// The names an agent may give GoshCoder's reasoning levels.
+fn effort_names(effort: &str) -> &'static [&'static str] {
+    match effort {
+        "minimal" => &["minimal", "low"],
+        "low" => &["low"],
+        "medium" => &["medium"],
+        "high" => &["high"],
+        "xhigh" => &["xhigh", "extra", "extra high"],
+        "max" => &["max", "maximum"],
+        _ => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One session's view of the event stream
+
+#[derive(Default)]
+struct ToolState {
+    announced: bool,
+    finished: bool,
+    title: String,
+    name: String,
+    kind: String,
+    input: Value,
+    output: Value,
+    locations: Vec<String>,
+    content: Vec<Value>,
+    /// The text of `content` already passed on.
+    shown: String,
+}
+
+impl ToolState {
+    fn merge(&mut self, update: &Value) {
+        for (field, slot) in [
+            ("title", &mut self.title),
+            ("name", &mut self.name),
+            ("kind", &mut self.kind),
+        ] {
+            if let Some(value) = update.get(field).and_then(Value::as_str) {
+                value.clone_into(slot);
+            }
+        }
+        if let Some(input) = update.get("rawInput").filter(|input| !input.is_null()) {
+            self.input = input.clone();
+        }
+        if let Some(output) = update.get("rawOutput").filter(|output| !output.is_null()) {
+            self.output = output.clone();
+        }
+        if let Some(locations) = update.get("locations").and_then(Value::as_array) {
+            self.locations = locations
+                .iter()
+                .map(|location| text(Some(location), "path"))
+                .filter(|path| !path.is_empty())
+                .collect();
+        }
+        // The content of an update replaces what was there.
+        if let Some(content) = update.get("content").and_then(Value::as_array) {
+            self.content.clone_from(content);
+        }
+    }
+
+    fn arguments(&self) -> BTreeMap<String, Value> {
+        let mut arguments = BTreeMap::new();
+        match &self.input {
+            Value::Object(object) => arguments.extend(object.clone()),
+            Value::Null => {}
+            other => {
+                arguments.insert("input".to_owned(), other.clone());
+            }
+        }
+        arguments
+    }
+
+    fn argument(&self, names: &[&str]) -> Option<String> {
+        names.iter().find_map(|name| match self.input.get(*name) {
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            Some(Value::Array(parts)) if !parts.is_empty() => Some(
+                parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            _ => None,
+        })
+    }
+
+    /// The file the call is about: where the agent says it is working, else
+    /// what its arguments or its proposed change name.
+    fn path(&self) -> Option<String> {
+        self.locations
+            .first()
+            .cloned()
+            .or_else(|| {
+                self.argument(&[
+                    "path",
+                    "file_path",
+                    "filePath",
+                    "absolute_path",
+                    "file",
+                    "filename",
+                ])
+            })
+            .or_else(|| {
+                self.content
+                    .iter()
+                    .find(|item| text(Some(item), "type") == "diff")
+                    .map(|item| text(Some(item), "path"))
+                    .filter(|path| !path.is_empty())
+            })
+    }
+
+    fn command(&self) -> String {
+        self.argument(&["command", "cmd", "script"])
+            .unwrap_or_else(|| self.title.clone())
+    }
+
+    /// The protocol gives every call a kind; the kind, not the tool's name,
+    /// says what the call does.
+    fn activity(&self) -> Activity {
+        let path = self.path();
+        match self.kind.as_str() {
+            "execute" => {
+                let command = self.command();
+                if command.is_empty() {
+                    Activity::Other
+                } else {
+                    Activity::Shell { command }
+                }
+            }
+            // Deleting and moving change files as an edit does.
+            "edit" | "delete" | "move" => {
+                path.map_or(Activity::Other, |path| Activity::Edit { path })
+            }
+            "read" => path.map_or(Activity::Other, |path| Activity::Read { path }),
+            "search" => {
+                let pattern = self
+                    .argument(&["pattern", "query", "regex", "glob"])
+                    .unwrap_or_else(|| self.title.clone());
+                if pattern.is_empty() {
+                    Activity::Other
+                } else {
+                    Activity::Search { pattern }
+                }
+            }
+            _ => agents::classify(&self.tool_name(), &self.arguments()),
+        }
+    }
+
+    fn tool_name(&self) -> String {
+        [&self.name, &self.kind]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "tool".to_owned())
+    }
+
+    fn start(&self, id: &str) -> ToolStart {
+        ToolStart {
+            id: id.to_owned(),
+            name: self.tool_name(),
+            arguments: self.arguments(),
+            activity: self.activity(),
+            label: self.title.clone(),
+        }
+    }
+
+    /// What the call wrote out, as text.
+    fn words(&self) -> String {
+        self.content
+            .iter()
+            .filter(|item| text(Some(item), "type") == "content")
+            .map(|item| text(item.get("content"), "text"))
+            .filter(|words| !words.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The changes the call proposes or made, as a diff.
+    fn diff(&self) -> String {
+        self.content
+            .iter()
+            .filter(|item| text(Some(item), "type") == "diff")
+            .map(|item| {
+                agents::line_diff(&text(Some(item), "oldText"), &text(Some(item), "newText"))
+            })
+            .filter(|diff| !diff.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn end(&self, id: &str, failed: bool, cwd: &Path) -> ToolEnd {
+        let mut output = self.words();
+        if output.is_empty() {
+            output = match &self.output {
+                Value::Null => String::new(),
+                Value::String(words) => words.clone(),
+                other => other.to_string(),
+            };
+        }
+        let diff = self.diff();
+        if output.is_empty()
+            && !diff.is_empty()
+            && let Some(path) = self.path()
+        {
+            output = format!("Changed {}.", agents::workspace_path(&path, cwd));
+        }
+        ToolEnd {
+            id: id.to_owned(),
+            output,
+            is_error: failed,
+            diff,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Fold {
+    events: Option<Sender<Event>>,
+    /// Prompts sent and not yet answered: the turn ends with the last.
+    open: usize,
+    interrupted: bool,
+    outcome: Option<Outcome>,
+    tools: BTreeMap<String, ToolState>,
+    /// Whether text was passed on, the message it belonged to, and whether
+    /// something else happened since.
+    spoke: bool,
+    message: String,
+    broke: bool,
+    thought: String,
+    /// Requests for permission not yet answered: the ask's id, and the id
+    /// of the agent's request.
+    pending: BTreeMap<String, Value>,
+}
+
+struct Shared {
+    session: String,
+    cwd: PathBuf,
+    profile: Profile,
+    fold: Mutex<Fold>,
+    /// Tokens in the agent's context, as it last reported them.
+    used: AtomicU64,
+}
+
+/// Which of two prompts' ends is the turn's. An interrupted turn was
+/// cancelled if any of them says so; otherwise a failure outranks an end,
+/// which outranks a prompt the agent set aside for a later one.
+fn weightier(interrupted: bool, outcome: &Outcome) -> u8 {
+    match (outcome, interrupted) {
+        (Outcome::Cancelled, true) | (Outcome::Failed(_), false) => 3,
+        (Outcome::Failed(_), true) | (Outcome::Completed, false) => 2,
+        (Outcome::Completed, true) | (Outcome::Cancelled, false) => 1,
+    }
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        let mut fold = lock(&self.fold);
+        let last = matches!(event, Event::Finished(_));
+        if let Some(events) = &fold.events {
+            let _ = events.send(event);
+        }
+        if last {
+            fold.events = None;
+            fold.open = 0;
+        }
+    }
+
+    fn update(&self, update: &Value) {
+        match text(Some(update), "sessionUpdate").as_str() {
+            "agent_message_chunk" => self.said(update, false),
+            "agent_thought_chunk" => self.said(update, true),
+            "tool_call" | "tool_call_update" => self.tool(update),
+            "usage_update" => {
+                if let Some(used) = update.get("used").and_then(Value::as_u64) {
+                    self.used.store(used, Ordering::Relaxed);
+                }
+            }
+            "notice" => {
+                if matches!(text(Some(update), "severity").as_str(), "warning" | "error") {
+                    let words = [
+                        text(Some(update), "title"),
+                        text(Some(update), "description"),
+                    ]
+                    .into_iter()
+                    .filter(|words| !words.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                    if !words.is_empty() {
+                        self.emit(Event::Notice(words));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn said(&self, update: &Value, thought: bool) {
+        let words = text(update.get("content"), "text");
+        if words.is_empty() {
+            return;
+        }
+        let message = text(Some(update), "messageId");
+        let event = {
+            let mut fold = lock(&self.fold);
+            if thought {
+                let lead =
+                    if !fold.thought.is_empty() && !message.is_empty() && fold.thought != message {
+                        "\n\n"
+                    } else {
+                        ""
+                    };
+                if !message.is_empty() {
+                    fold.thought = message;
+                }
+                fold.broke = true;
+                Event::Thinking(format!("{lead}{words}"))
+            } else {
+                // A new message starts a new paragraph; an agent that does
+                // not number its messages is read by what came between.
+                let new = if message.is_empty() {
+                    fold.broke
+                } else {
+                    fold.message != message
+                };
+                let lead = if fold.spoke && new { "\n\n" } else { "" };
+                fold.message = message;
+                fold.spoke = true;
+                fold.broke = false;
+                Event::Text(format!("{lead}{words}"))
+            }
+        };
+        self.emit(event);
+    }
+
+    /// A tool call as first reported, a later update to it, or the call a
+    /// request for permission is about.
+    fn tool(&self, update: &Value) {
+        let id = text(Some(update), "toolCallId");
+        if id.is_empty() {
+            return;
+        }
+        let mut events = Vec::new();
+        {
+            let mut fold = lock(&self.fold);
+            fold.broke = true;
+            let state = fold.tools.entry(id.clone()).or_default();
+            let before = state.announced.then(|| state.start(&id));
+            state.merge(update);
+            let start = state.start(&id);
+            // A call is told of again when more is known about it.
+            if !state.finished && before.as_ref() != Some(&start) {
+                state.announced = true;
+                events.push(Event::ToolStarted(start));
+            }
+            if !state.finished {
+                let words = state.words();
+                if let Some(more) = words.strip_prefix(state.shown.as_str())
+                    && !more.is_empty()
+                {
+                    events.push(Event::ToolOutput {
+                        id: id.clone(),
+                        delta: more.to_owned(),
+                    });
+                }
+                state.shown = words;
+                let status = text(Some(update), "status");
+                if matches!(status.as_str(), "completed" | "failed") {
+                    state.finished = true;
+                    events.push(Event::ToolFinished(state.end(
+                        &id,
+                        status == "failed",
+                        &self.cwd,
+                    )));
+                }
+            }
+        }
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    fn permission(&self, connection: &Connection, request: &Value, params: &Value) {
+        let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+        let call = params.get("toolCall");
+        // The call gets its card even when the request is the first that is
+        // heard of it.
+        if let Some(call) = call {
+            self.tool(call);
+        }
+        let tool = text(call, "toolCallId");
+        let choices = params
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .map(|option| {
+                        let kind = text(Some(option), "kind");
+                        Choice {
+                            id: text(Some(option), "optionId"),
+                            label: text(Some(option), "name"),
+                            allows: kind.starts_with("allow"),
+                            note: match kind.as_str() {
+                                "allow_always" => "from now on, without asking".to_owned(),
+                                "reject_always" => "from now on".to_owned(),
+                                _ => String::new(),
+                            },
+                            takes_feedback: false,
+                        }
+                    })
+                    .filter(|choice| !choice.id.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let id = format!("permission-{}", request.to_string().trim_matches('"'));
+        let (title, detail) = {
+            let mut fold = lock(&self.fold);
+            // Nobody is in a turn to be asked, or there is nothing to choose.
+            if fold.events.is_none() || choices.is_empty() {
+                drop(fold);
+                let _ = connection.respond(request, cancelled);
+                return;
+            }
+            fold.pending.insert(id.clone(), request.clone());
+            fold.tools.get(&tool).map_or_else(
+                || ("Allow this?".to_owned(), String::new()),
+                |state| {
+                    let path = state
+                        .path()
+                        .map(|path| agents::workspace_path(&path, &self.cwd))
+                        .unwrap_or_default();
+                    match state.kind.as_str() {
+                        "execute" => ("Run this command?".to_owned(), state.command()),
+                        "edit" => {
+                            let preview = agents::clip_lines(&state.diff(), PREVIEW_LINES);
+                            let detail = if preview.is_empty() {
+                                path
+                            } else {
+                                format!("{path}\n\n{preview}")
+                            };
+                            ("Change this file?".to_owned(), detail)
+                        }
+                        "delete" => ("Delete this file?".to_owned(), path),
+                        "move" => ("Move this file?".to_owned(), path),
+                        "read" => ("Read this file?".to_owned(), path),
+                        "fetch" => ("Fetch this?".to_owned(), state.title.clone()),
+                        _ => {
+                            let what = [&state.title, &state.name]
+                                .into_iter()
+                                .find(|what| !what.is_empty())
+                                .map_or("this", String::as_str);
+                            let words = state.words();
+                            let detail = if !words.is_empty() {
+                                words
+                            } else if state.input.is_null() {
+                                String::new()
+                            } else {
+                                state.input.to_string()
+                            };
+                            (format!("Allow {what}?"), detail)
+                        }
+                    }
+                },
+            )
+        };
+        self.emit(Event::Asked(Ask {
+            id,
+            tool: Some(tool).filter(|tool| !tool.is_empty()),
+            title,
+            detail,
+            kind: AskKind::Approval(choices),
+            token: Value::Null,
+        }));
+    }
+
+    /// Every request for permission still open is answered as the protocol
+    /// asks of a turn that is being stopped.
+    fn abandon_requests(&self, connection: &Connection) {
+        let pending = std::mem::take(&mut lock(&self.fold).pending);
+        for (ask, request) in pending {
+            let _ = connection.respond(&request, json!({"outcome": {"outcome": "cancelled"}}));
+            self.emit(Event::Settled { id: ask });
+        }
+    }
+
+    fn failure(&self, error: &RpcError) -> Failure {
+        let name = self.profile.name;
+        let lower = error.message.to_ascii_lowercase();
+        if error.code == AUTH_REQUIRED || lower.contains("authentication required") {
+            return Failure::new(FailureKind::SignedOut, self.profile.signed_out);
+        }
+        if [
+            "quota",
+            "rate limit",
+            "resource_exhausted",
+            "resource exhausted",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+        {
+            return Failure::new(
+                FailureKind::Quota,
+                format!(
+                    "{name}'s usage allowance is used up. GoshCoder does not switch to another account or to pay-as-you-go on its own. ({})",
+                    error.message
+                ),
+            );
+        }
+        // No code: the agent is gone, and the message already says so.
+        if error.code == 0 {
+            Failure::other(error.message.clone())
+        } else {
+            Failure::other(format!("{name}: {}", error.message))
+        }
+    }
+
+    /// A prompt was answered: the turn is over when every prompt sent in it
+    /// has been.
+    fn prompt_answered(&self, answer: &Result<Value, RpcError>, added: bool) {
+        let name = self.profile.name;
+        let mut notices = Vec::new();
+        let outcome = match answer {
+            Ok(result) => Some(match text(Some(result), "stopReason").as_str() {
+                "cancelled" => Outcome::Cancelled,
+                "refusal" => Outcome::Failed(Failure::other(format!(
+                    "{name} declined to go on with this request."
+                ))),
+                "max_tokens" => {
+                    notices.push(format!(
+                        "{name} stopped at its output limit. Send \"continue\" to go on."
+                    ));
+                    Outcome::Completed
+                }
+                "max_turn_requests" => {
+                    notices.push(format!(
+                        "{name} stopped at its limit of steps for one turn. Send \"continue\" to go on."
+                    ));
+                    Outcome::Completed
+                }
+                _ => Outcome::Completed,
+            }),
+            // A message added to a running turn that the agent would not
+            // take does not end the turn it was added to.
+            Err(error) if added => {
+                notices.push(format!(
+                    "{name} did not take the added message: {}",
+                    error.message
+                ));
+                None
+            }
+            Err(error) => Some(Outcome::Failed(self.failure(error))),
+        };
+        let finish = {
+            let mut fold = lock(&self.fold);
+            fold.open = fold.open.saturating_sub(1);
+            if let Some(outcome) = outcome {
+                let interrupted = fold.interrupted;
+                let keep = fold.outcome.as_ref().is_some_and(|held| {
+                    weightier(interrupted, held) >= weightier(interrupted, &outcome)
+                });
+                if !keep {
+                    fold.outcome = Some(outcome);
+                }
+            }
+            if fold.open > 0 || fold.events.is_none() {
+                None
+            } else {
+                let used = self.used.load(Ordering::Relaxed);
+                Some(Finish {
+                    outcome: fold.outcome.take().unwrap_or(Outcome::Completed),
+                    // What the agent reports is the size of its context,
+                    // not what a turn cost.
+                    usage: llm::Usage {
+                        input: used,
+                        total_tokens: used,
+                        ..llm::Usage::default()
+                    },
+                })
+            }
+        };
+        for notice in notices {
+            self.emit(Event::Notice(notice));
+        }
+        if let Some(finish) = finish {
+            self.emit(Event::Finished(finish));
+        }
+    }
+}
+
+/// Sends one prompt; its answer is the end of the turn (or of its part in
+/// it).
+fn prompt(
+    connection: &Connection,
+    shared: &Arc<Shared>,
+    words: &str,
+    added: bool,
+) -> Result<(), Failure> {
+    lock(&shared.fold).open += 1;
+    let answered = Arc::clone(shared);
+    let sent = connection.send(
+        "session/prompt",
+        json!({
+            "sessionId": shared.session,
+            "prompt": [{"type": "text", "text": words}],
+        }),
+        move |answer| answered.prompt_answered(&answer, added),
+    );
+    if sent.is_err() {
+        let mut fold = lock(&shared.fold);
+        fold.open = fold.open.saturating_sub(1);
+    }
+    sent
+}
+
+// ---------------------------------------------------------------------------
+// The running agent
+
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    load: bool,
+    resume: bool,
+    close: bool,
+    system_prompt: bool,
+}
+
+/// Every session of one agent process.
+struct Hub {
+    sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
+}
+
+impl Hub {
+    fn session(&self, params: &Value) -> Option<Arc<Shared>> {
+        lock(&self.sessions)
+            .get(&text(Some(params), "sessionId"))
+            .cloned()
+    }
+
+    fn receive(&self, connection: &Connection, incoming: Incoming<'_>) {
+        match incoming {
+            Incoming::Notification {
+                method: "session/update",
+                params,
+            } => {
+                if let (Some(shared), Some(update)) = (self.session(params), params.get("update")) {
+                    shared.update(update);
+                }
+            }
+            Incoming::Request {
+                id,
+                method: "session/request_permission",
+                params,
+            } => match self.session(params) {
+                Some(shared) => shared.permission(connection, id, params),
+                None => {
+                    let _ = connection.respond(id, json!({"outcome": {"outcome": "cancelled"}}));
+                }
+            },
+            // The optional client services (files, terminals, forms) were
+            // not offered.
+            Incoming::Request { id, method, .. } => {
+                let _ = connection.refuse(id, &format!("GoshCoder does not serve `{method}`."));
+            }
+            Incoming::Notification { .. } => {}
+        }
+    }
+
+    fn lost(&self, failure: &Failure) {
+        for shared in lock(&self.sessions).values() {
+            shared.emit(Event::Finished(Finish::failed(failure.clone())));
+        }
+    }
+}
+
+struct Agent {
+    connection: Arc<Connection>,
+    hub: Arc<Hub>,
+    capabilities: Capabilities,
+}
+
+/// An agent that speaks the Agent Client Protocol on its standard streams.
+pub struct AcpDriver {
+    profile: Profile,
+    launcher: Launcher,
+    agent: Mutex<Option<Arc<Agent>>>,
+    notes: Option<agents::ModelNotes>,
+}
+
+impl AcpDriver {
+    /// The driver for the `agy` program on this computer.
+    pub fn antigravity(lookup: agents::Lookup) -> Self {
+        Self::with_launcher(
+            ANTIGRAVITY,
+            Arc::new(move || {
+                let binary = find_binary(|name| lookup(name))
+                    .ok_or_else(|| Failure::new(FailureKind::NotInstalled, NOT_INSTALLED))?;
+                agents_rpc::spawn(&binary, &["acp"], ANTIGRAVITY.name, NOT_INSTALLED)
+            }),
+        )
+    }
+
+    pub fn with_launcher(profile: Profile, launcher: Launcher) -> Self {
+        Self {
+            profile,
+            launcher,
+            agent: Mutex::new(None),
+            notes: None,
+        }
+    }
+
+    /// Tells `notes` the models the agent lists, each time a session opens.
+    #[must_use]
+    pub fn noting(mut self, notes: agents::ModelNotes) -> Self {
+        self.notes = Some(notes);
+        self
+    }
+
+    /// The running agent, started and greeted if there is none.
+    fn agent(&self) -> Result<Arc<Agent>, Failure> {
+        let name = self.profile.name;
+        let mut slot = lock(&self.agent);
+        if let Some(agent) = slot.as_ref()
+            && agent.connection.alive()
+        {
+            return Ok(Arc::clone(agent));
+        }
+        let hub = Arc::new(Hub {
+            sessions: Mutex::new(BTreeMap::new()),
+        });
+        let handler: Handler = {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |connection, incoming| hub.receive(connection, incoming))
+        };
+        let lost: Lost = {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |failure| hub.lost(failure))
+        };
+        let connection = Connection::start((self.launcher)()?, name, true, handler, lost);
+        let greeted = connection
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    // The agent reads, writes and runs things itself.
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": false, "writeTextFile": false},
+                        "terminal": false,
+                    },
+                    "clientInfo": {
+                        "name": "goshcoder",
+                        "title": "GoshCoder",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+                START_TIMEOUT,
+            )
+            .and_then(|answer| answer.map_err(|error| error.failure(name, "start a connection")))
+            .and_then(|answer| {
+                let version = answer.get("protocolVersion").and_then(Value::as_u64);
+                if version == Some(PROTOCOL_VERSION) {
+                    Ok(answer)
+                } else {
+                    Err(Failure::protocol(format!(
+                        "{name} speaks version {} of the Agent Client Protocol; GoshCoder speaks version {PROTOCOL_VERSION}.",
+                        version.map_or_else(|| "?".to_owned(), |version| version.to_string())
+                    )))
+                }
+            });
+        let answer = match greeted {
+            Ok(answer) => answer,
+            Err(failure) => {
+                connection.stop();
+                return Err(failure);
+            }
+        };
+        let offered = answer.get("agentCapabilities");
+        let sessions = offered.and_then(|offered| offered.get("sessionCapabilities"));
+        let has = |name: &str| {
+            sessions
+                .and_then(|sessions| sessions.get(name))
+                .is_some_and(|capability| !capability.is_null())
+        };
+        let agent = Arc::new(Agent {
+            connection,
+            hub,
+            capabilities: Capabilities {
+                load: offered
+                    .and_then(|offered| offered.get("loadSession"))
+                    .and_then(Value::as_bool)
+                    == Some(true),
+                resume: has("resume"),
+                close: has("close"),
+                system_prompt: has("systemPrompt"),
+            },
+        });
+        *slot = Some(Arc::clone(&agent));
+        Ok(agent)
+    }
+}
+
+impl Driver for AcpDriver {
+    fn provider(&self) -> &'static str {
+        self.profile.provider
+    }
+
+    fn prefix(&self) -> &'static str {
+        self.profile.prefix
+    }
+
+    fn name(&self) -> &'static str {
+        self.profile.name
+    }
+
+    fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+        let name = self.profile.name;
+        let agent = self.agent()?;
+        let profile = self.profile;
+        let refused = |error: RpcError, doing: &str| {
+            if error.code == AUTH_REQUIRED {
+                Failure::new(FailureKind::SignedOut, profile.signed_out)
+            } else {
+                error.failure(name, doing)
+            }
+        };
+        let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        let mut params = json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        let mut instructions = spec.instructions.trim().to_owned();
+        if !instructions.is_empty() && spec.role == Role::Consult {
+            instructions.push_str(agents::READ_ONLY_RULE);
+        }
+        // Standing instructions go where the agent takes them, when it says
+        // it does; otherwise with the first message.
+        if agent.capabilities.system_prompt && !instructions.is_empty() {
+            params["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": instructions}],
+            });
+            instructions.clear();
+        }
+        let (session, answer) = match &spec.resume {
+            Some(session) => {
+                let method = if agent.capabilities.resume {
+                    "session/resume"
+                } else if agent.capabilities.load {
+                    // The conversation is replayed to a session that is not
+                    // listening yet: GoshCoder has its own record of it.
+                    "session/load"
+                } else {
+                    return Err(Failure::other(format!(
+                        "{name} cannot continue an earlier session."
+                    )));
+                };
+                params["sessionId"] = json!(session);
+                let answer = agent
+                    .connection
+                    .call(method, params, START_TIMEOUT)?
+                    .map_err(|error| refused(error, "continue the session"))?;
+                (session.clone(), answer)
+            }
+            None => {
+                let answer = agent
+                    .connection
+                    .call("session/new", params, START_TIMEOUT)?
+                    .map_err(|error| refused(error, "start a session"))?;
+                (text(Some(&answer), "sessionId"), answer)
+            }
+        };
+        if session.is_empty() {
+            return Err(Failure::protocol(format!(
+                "{name} started a session without saying which."
+            )));
+        }
+        let shared = Arc::new(Shared {
+            session: session.clone(),
+            cwd: cwd.clone(),
+            profile,
+            fold: Mutex::new(Fold::default()),
+            used: AtomicU64::new(0),
+        });
+        lock(&agent.hub.sessions).insert(session, Arc::clone(&shared));
+        let mut session = AcpSession {
+            agent,
+            shared,
+            options: Options::read(&answer),
+            instructions,
+        };
+        if let Some(notes) = &self.notes {
+            notes(profile.provider, &session.options.models());
+        }
+        if let Err(failure) = session.configure(spec) {
+            session.close();
+            return Err(failure);
+        }
+        Ok(Box::new(session))
+    }
+}
+
+struct AcpSession {
+    agent: Arc<Agent>,
+    shared: Arc<Shared>,
+    options: Options,
+    /// Sent with the first message, then dropped.
+    instructions: String,
+}
+
+impl AcpSession {
+    fn set(&mut self, category: &str, value: &str) -> Result<(), Failure> {
+        let Some(select) = self.options.select(category).cloned() else {
+            return Ok(());
+        };
+        if select.current == value {
+            return Ok(());
+        }
+        let answer = self.agent.connection.request(
+            "session/set_config_option",
+            json!({
+                "sessionId": self.shared.session,
+                "configId": select.id,
+                "value": value,
+            }),
+            REQUEST_TIMEOUT,
+        )?;
+        // The answer lists every option again: one choice can change what
+        // another offers.
+        let listed = Options::read(&answer);
+        if listed.selects.is_empty() {
+            if let Some(held) = self
+                .options
+                .selects
+                .iter_mut()
+                .find(|held| held.id == select.id)
+            {
+                value.clone_into(&mut held.current);
+            }
+        } else {
+            self.options.selects = listed.selects;
+        }
+        Ok(())
+    }
+
+    /// The model the session was asked for, and for a consultation the
+    /// agent's planning mode, in which it changes nothing.
+    fn configure(&mut self, spec: &Spec) -> Result<(), Failure> {
+        let name = self.shared.profile.name;
+        if let Some(model) = spec.model_choice() {
+            let Some(select) = self.options.select("model") else {
+                return Err(Failure::other(format!(
+                    "{name} does not let its model be chosen from outside. Use its default model, and choose in {name} itself."
+                )));
+            };
+            let Some(value) = Options::value_of(select, &[model]) else {
+                let offered = select
+                    .values
+                    .iter()
+                    .map(|(value, _)| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(Failure::other(format!(
+                    "{name} does not offer a model called {model}. It offers: {offered}."
+                )));
+            };
+            self.set("model", &value)?;
+        }
+        if spec.role == Role::Consult {
+            let planning = self
+                .options
+                .select("mode")
+                .and_then(|select| Options::value_of(select, &["plan"]));
+            if let Some(value) = planning {
+                // An agent that will not plan is still held back: every
+                // request for permission in a consultation is declined.
+                let _ = self.set("mode", &value);
+            } else if let Some((mode, _)) = self
+                .options
+                .modes
+                .iter()
+                .find(|(id, name)| plain(id) == "plan" || plain(name) == "plan")
+            {
+                let _ = self.agent.connection.request(
+                    "session/set_mode",
+                    json!({"sessionId": self.shared.session, "modeId": mode}),
+                    REQUEST_TIMEOUT,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn set_effort(&mut self, effort: &str) {
+        let value = self
+            .options
+            .select("thought_level")
+            .and_then(|select| Options::value_of(select, effort_names(effort)));
+        if let Some(value) = value {
+            // A level the agent will not take leaves the one it has.
+            let _ = self.set("thought_level", &value);
+        }
+    }
+}
+
+impl Session for AcpSession {
+    fn id(&self) -> String {
+        self.shared.session.clone()
+    }
+
+    fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
+        let mut words = message.to_owned();
+        let instructions = std::mem::take(&mut self.instructions);
+        if !instructions.is_empty() {
+            words = format!("{instructions}\n\n---\n\n{words}");
+        }
+        self.set_effort(effort);
+        let (events, receiver) = mpsc::channel();
+        *lock(&self.shared.fold) = Fold {
+            events: Some(events),
+            ..Fold::default()
+        };
+        if let Err(failure) = prompt(&self.agent.connection, &self.shared, &words, false) {
+            lock(&self.shared.fold).events = None;
+            return Err(failure);
+        }
+        Ok(Running {
+            events: receiver,
+            control: Arc::new(AcpControl {
+                connection: Arc::clone(&self.agent.connection),
+                shared: Arc::clone(&self.shared),
+            }),
+        })
+    }
+
+    fn close(&mut self) {
+        lock(&self.agent.hub.sessions).remove(&self.shared.session);
+        let connection = &self.agent.connection;
+        if connection.alive() {
+            if lock(&self.shared.fold).open > 0 {
+                let _ =
+                    connection.notify("session/cancel", json!({"sessionId": self.shared.session}));
+                self.shared.abandon_requests(connection);
+            }
+            if self.agent.capabilities.close {
+                // Nothing depends on the answer.
+                let connection = Arc::clone(connection);
+                let session = self.shared.session.clone();
+                thread::spawn(move || {
+                    let _ = connection.call(
+                        "session/close",
+                        json!({"sessionId": session}),
+                        Duration::from_secs(10),
+                    );
+                });
+            }
+        }
+        self.shared
+            .emit(Event::Finished(Finish::failed(Failure::other(
+                "The session was closed.",
+            ))));
+    }
+}
+
+struct AcpControl {
+    connection: Arc<Connection>,
+    shared: Arc<Shared>,
+}
+
+impl Control for AcpControl {
+    fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure> {
+        // Already answered: the turn was stopped meanwhile.
+        let Some(request) = lock(&self.shared.fold).pending.remove(&ask.id) else {
+            return Ok(());
+        };
+        match reply {
+            Reply::Choice { id, .. } => self.connection.respond(
+                &request,
+                json!({"outcome": {"outcome": "selected", "optionId": id}}),
+            ),
+            // A request that offers no way to say no is left by stopping
+            // the turn, which is what the protocol's `cancelled` means.
+            _ => {
+                self.connection
+                    .respond(&request, json!({"outcome": {"outcome": "cancelled"}}))?;
+                self.interrupt()
+            }
+        }
+    }
+
+    fn interrupt(&self) -> Result<(), Failure> {
+        lock(&self.shared.fold).interrupted = true;
+        let sent = self
+            .connection
+            .notify("session/cancel", json!({"sessionId": self.shared.session}));
+        self.shared.abandon_requests(&self.connection);
+        sent
+    }
+
+    fn steer(&self, message: &str) -> Result<(), Failure> {
+        if !self.shared.profile.steers {
+            return Err(Failure::other(format!(
+                "{} takes a new message when its turn is over.",
+                self.shared.profile.name
+            )));
+        }
+        prompt(&self.connection, &self.shared, message, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents_rpc::test_support::{FakeAgent, Respond, Send, agent};
+    use std::sync::mpsc::Receiver;
+
+    fn options() -> Value {
+        json!([
+            {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+             "options": [{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}]},
+            {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-flash",
+             "options": [{"group": "g", "name": "Gemini", "options": [
+                 {"value": "gemini-flash", "name": "Gemini Flash"},
+                 {"value": "gemini-pro", "name": "Gemini Pro"}]}]},
+            {"id": "thinking", "name": "Thinking level", "category": "thought_level", "type": "select", "currentValue": "medium",
+             "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
+                         {"value": "high", "name": "High"}, {"value": "extra", "name": "Extra"}, {"value": "max", "name": "Max"}]},
+        ])
+    }
+
+    /// An agent that greets with `capabilities`, opens sessions, takes
+    /// settings, and plays `turn` for each prompt.
+    fn playing(
+        capabilities: Value,
+        turn: impl Fn(&Value, &Send) + std::marker::Send + Sync + 'static,
+    ) -> Respond {
+        Arc::new(move |frame, send| {
+            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+            match frame.get("method").and_then(Value::as_str) {
+                Some("initialize") => send(json!({"id": id, "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": capabilities,
+                    "agentInfo": {"name": "agent", "version": "0"},
+                    "authMethods": [],
+                }})),
+                Some("session/new") => {
+                    send(
+                        json!({"id": id, "result": {"sessionId": "s1", "configOptions": options()}}),
+                    );
+                }
+                Some("session/resume" | "session/load") => {
+                    if frame["method"] == "session/load" {
+                        send(
+                            json!({"method": "session/update", "params": {"sessionId": "old", "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "something said long ago"}}}}),
+                        );
+                    }
+                    send(json!({"id": id, "result": {"configOptions": options()}}));
+                }
+                Some("session/set_config_option" | "session/set_mode" | "session/close") => {
+                    send(json!({"id": id, "result": {}}));
+                }
+                Some("session/prompt") => turn(frame, send),
+                _ => {}
+            }
+        })
+    }
+
+    fn update(send: &Send, update: Value) {
+        send(json!({"method": "session/update", "params": {"sessionId": "s1", "update": update}}));
+    }
+
+    fn said(send: &Send, message: &str, words: &str) {
+        update(
+            send,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": message,
+                   "content": {"type": "text", "text": words}}),
+        );
+    }
+
+    fn ended(send: &Send, frame: &Value, reason: &str) {
+        send(json!({"id": frame["id"], "result": {"stopReason": reason}}));
+    }
+
+    fn driver(fake: &FakeAgent) -> AcpDriver {
+        AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&fake.launcher))
+    }
+
+    fn spec(role: Role) -> Spec {
+        Spec {
+            cwd: std::env::temp_dir(),
+            model: agents::DEFAULT_MODEL.to_owned(),
+            role,
+            resume: None,
+            instructions: String::new(),
+        }
+    }
+
+    fn collect(events: &Receiver<Event>) -> Vec<Event> {
+        let mut collected = Vec::new();
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the turn ends");
+            let last = matches!(event, Event::Finished(_));
+            collected.push(event);
+            if last {
+                return collected;
+            }
+        }
+    }
+
+    fn next(events: &Receiver<Event>, wanted: impl Fn(&Event) -> bool) -> Event {
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an event");
+            if wanted(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_is_text_thought_and_tool_calls_until_the_prompt_is_answered() {
+        let fake = agent(
+            true,
+            playing(json!({}), |frame, send| {
+                update(
+                    send,
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Tests first."}}),
+                );
+                said(send, "m1", "Running ");
+                said(send, "m1", "the tests.");
+                update(
+                    send,
+                    json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "cargo test",
+                           "kind": "execute", "status": "pending", "rawInput": {"command": "cargo test"}}),
+                );
+                update(
+                    send,
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress",
+                           "content": [{"type": "content", "content": {"type": "text", "text": "running 3 tests"}}]}),
+                );
+                update(
+                    send,
+                    json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                           "content": [{"type": "content", "content": {"type": "text", "text": "running 3 tests\nok"}}]}),
+                );
+                said(send, "m2", "All pass.");
+                update(
+                    send,
+                    json!({"sessionUpdate": "usage_update", "used": 5300, "size": 200_000}),
+                );
+                ended(send, frame, "end_turn");
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        assert_eq!(session.id(), "s1");
+        let running = session.send("run the tests", "").expect("a turn");
+        let events = collect(&running.events);
+
+        let greeting = &fake.frames("initialize")[0]["params"];
+        assert_eq!(greeting["protocolVersion"], 1);
+        assert_eq!(greeting["clientInfo"]["name"], "goshcoder");
+        // Nothing of the client's is offered: the agent uses its own tools.
+        assert_eq!(greeting["clientCapabilities"]["terminal"], false);
+        assert_eq!(greeting["clientCapabilities"]["fs"]["writeTextFile"], false);
+        let opened = &fake.frames("session/new")[0]["params"];
+        assert!(std::path::Path::new(opened["cwd"].as_str().expect("a path")).is_absolute());
+        assert_eq!(opened["mcpServers"], json!([]));
+        assert_eq!(
+            fake.frames("session/prompt")[0]["params"]["prompt"],
+            json!([{"type": "text", "text": "run the tests"}])
+        );
+
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolStarted(start) => Some(start.clone()),
+                _ => None,
+            })
+            .expect("a tool call");
+        assert_eq!(
+            start.activity,
+            Activity::Shell {
+                command: "cargo test".to_owned()
+            }
+        );
+        assert_eq!(start.name, "execute");
+        let texts = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(texts, "Running the tests.\n\nAll pass.");
+        assert!(events.contains(&Event::Thinking("Tests first.".to_owned())));
+        // Output streams as the content grows, then the whole is the result.
+        assert!(events.contains(&Event::ToolOutput {
+            id: "t1".to_owned(),
+            delta: "running 3 tests".to_owned()
+        }));
+        assert!(events.contains(&Event::ToolOutput {
+            id: "t1".to_owned(),
+            delta: "\nok".to_owned()
+        }));
+        assert!(events.contains(&Event::ToolFinished(ToolEnd {
+            id: "t1".to_owned(),
+            output: "running 3 tests\nok".to_owned(),
+            is_error: false,
+            diff: String::new(),
+        })));
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed);
+        assert_eq!(finish.usage.input, 5300);
+    }
+
+    #[test]
+    fn a_request_for_permission_is_put_to_the_user_and_their_choice_sent_back() {
+        let prompt = Arc::new(Mutex::new(Value::Null));
+        let asked = Arc::clone(&prompt);
+        let fake = agent(
+            true,
+            Arc::new(move |frame, send| {
+                let asked = Arc::clone(&asked);
+                playing(json!({}), move |frame, send| {
+                    *lock(&asked) = frame["id"].clone();
+                    update(
+                        send,
+                        json!({"sessionUpdate": "tool_call", "toolCallId": "e1", "title": "Edit notes.txt",
+                               "kind": "edit", "status": "pending",
+                               "locations": [{"path": "/work/notes.txt"}],
+                               "content": [{"type": "diff", "path": "/work/notes.txt",
+                                            "oldText": "one\ntwo\n", "newText": "one\nthree\n"}]}),
+                    );
+                    send(
+                        json!({"id": 77, "method": "session/request_permission", "params": {
+                        "sessionId": "s1", "toolCall": {"toolCallId": "e1"},
+                        "options": [
+                            {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                            {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}}),
+                    );
+                })(frame, send);
+                // The choice arrives: the edit is made and the turn ends.
+                if frame.get("method").is_none() && frame["id"] == 77 {
+                    update(
+                        send,
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": "e1", "status": "completed"}),
+                    );
+                    send(json!({"id": *lock(&prompt), "result": {"stopReason": "end_turn"}}));
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("change the notes", "").expect("a turn");
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Change this file?");
+        assert!(ask.detail.starts_with("/work/notes.txt"), "{}", ask.detail);
+        assert!(ask.detail.contains("-two") && ask.detail.contains("+three"));
+        assert_eq!(ask.tool.as_deref(), Some("e1"));
+        let AskKind::Approval(choices) = &ask.kind else {
+            panic!("not an approval");
+        };
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| (choice.id.as_str(), choice.allows))
+                .collect::<Vec<_>>(),
+            [("yes", true), ("always", true), ("no", false)]
+        );
+        running
+            .control
+            .reply(
+                &ask,
+                &Reply::Choice {
+                    id: "yes".to_owned(),
+                    feedback: String::new(),
+                },
+            )
+            .expect("answered");
+        let events = collect(&running.events);
+        assert_eq!(
+            fake.await_answers(1)[0],
+            json!({"jsonrpc": "2.0", "id": 77,
+                   "result": {"outcome": {"outcome": "selected", "optionId": "yes"}}})
+        );
+        let end = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolFinished(end) => Some(end.clone()),
+                _ => None,
+            })
+            .expect("the edit ends");
+        assert_eq!(end.output, "Changed /work/notes.txt.");
+        assert!(end.diff.contains("-two\n+three"), "{}", end.diff);
+    }
+
+    #[test]
+    fn stopping_a_turn_cancels_it_and_every_request_it_left_open() {
+        let prompt = Arc::new(Mutex::new(Value::Null));
+        let asked = Arc::clone(&prompt);
+        let fake = agent(
+            true,
+            Arc::new(move |frame, send| {
+                let asked = Arc::clone(&asked);
+                playing(json!({}), move |frame, send| {
+                    *lock(&asked) = frame["id"].clone();
+                    send(
+                        json!({"id": 9, "method": "session/request_permission", "params": {
+                        "sessionId": "s1",
+                        "toolCall": {"toolCallId": "c1", "title": "rm -rf build", "kind": "execute"},
+                        "options": [{"optionId": "yes", "name": "Allow", "kind": "allow_once"}]}}),
+                    );
+                })(frame, send);
+                if frame.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                    send(json!({"id": *lock(&prompt), "result": {"stopReason": "cancelled"}}));
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("clean up", "").expect("a turn");
+        let Event::Asked(ask) = next(&running.events, |event| matches!(event, Event::Asked(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(ask.title, "Run this command?");
+        assert_eq!(ask.detail, "rm -rf build");
+        running.control.interrupt().expect("interrupted");
+        let events = collect(&running.events);
+        assert!(events.contains(&Event::Settled { id: ask.id.clone() }));
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert_eq!(finish.outcome, Outcome::Cancelled);
+        assert_eq!(
+            fake.await_answers(1)[0]["result"],
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+        // An answer that comes after all is not sent twice.
+        running
+            .control
+            .reply(&ask, &Reply::Dismissed)
+            .expect("nothing to do");
+        assert_eq!(fake.answers().len(), 1);
+    }
+
+    #[test]
+    fn a_consultation_plans_and_the_model_is_one_the_agent_offers() {
+        let fake = agent(
+            true,
+            playing(
+                json!({"sessionCapabilities": {"systemPrompt": {}}}),
+                |frame, send| ended(send, frame, "end_turn"),
+            ),
+        );
+        let driver = driver(&fake);
+        let mut consult = spec(Role::Consult);
+        consult.model = "Gemini Pro".to_owned();
+        consult.instructions = "You review plans.".to_owned();
+        let mut session = driver.open(&consult).expect("a session");
+        let settings = fake
+            .frames("session/set_config_option")
+            .iter()
+            .map(|frame| {
+                (
+                    frame["params"]["configId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    frame["params"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settings,
+            [
+                ("model".to_owned(), "gemini-pro".to_owned()),
+                ("mode".to_owned(), "plan".to_owned())
+            ]
+        );
+        // The agent takes standing instructions, so they are not repeated
+        // in the message.
+        let prompt = &fake.frames("session/new")[0]["params"]["systemPrompt"];
+        assert_eq!(prompt["mode"], "append");
+        let standing = prompt["content"][0]["text"].as_str().expect("text");
+        assert!(standing.starts_with("You review plans."));
+        assert!(standing.contains("only read and answer"));
+        let running = session
+            .send("is this plan sound?", "xhigh")
+            .expect("a turn");
+        collect(&running.events);
+        assert_eq!(
+            fake.frames("session/prompt")[0]["params"]["prompt"][0]["text"],
+            "is this plan sound?"
+        );
+        // GoshCoder's level, under the agent's name for it.
+        let level = fake
+            .frames("session/set_config_option")
+            .pop()
+            .expect("a setting");
+        assert_eq!(level["params"]["configId"], "thinking");
+        assert_eq!(level["params"]["value"], "extra");
+
+        let mut unknown = spec(Role::Coding);
+        unknown.model = "gemini-ultra".to_owned();
+        let failure = driver.open(&unknown).err().expect("no such model");
+        assert_eq!(
+            failure.message,
+            "Antigravity does not offer a model called gemini-ultra. It offers: gemini-flash, gemini-pro."
+        );
+    }
+
+    #[test]
+    fn instructions_an_agent_has_no_place_for_go_with_the_first_message() {
+        let fake = agent(
+            true,
+            playing(json!({}), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let driver = driver(&fake);
+        let mut consult = spec(Role::Consult);
+        consult.instructions = "You review plans.".to_owned();
+        let mut session = driver.open(&consult).expect("a session");
+        assert!(
+            fake.frames("session/new")[0]["params"]
+                .get("systemPrompt")
+                .is_none()
+        );
+        collect(&session.send("first", "").expect("a turn").events);
+        collect(&session.send("second", "").expect("a turn").events);
+        let prompts = fake.frames("session/prompt");
+        let first = prompts[0]["params"]["prompt"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert!(first.starts_with("You review plans."), "{first}");
+        assert!(first.contains("only read and answer") && first.ends_with("first"));
+        assert_eq!(prompts[1]["params"]["prompt"][0]["text"], "second");
+    }
+
+    #[test]
+    fn an_earlier_session_is_resumed_or_loaded_as_the_agent_can() {
+        let resumes = agent(
+            true,
+            playing(
+                json!({"sessionCapabilities": {"resume": {}, "close": {}}}),
+                |frame, send| ended(send, frame, "end_turn"),
+            ),
+        );
+        let mut earlier = spec(Role::Coding);
+        earlier.resume = Some("old".to_owned());
+        let mut session = driver(&resumes).open(&earlier).expect("resumed");
+        assert_eq!(session.id(), "old");
+        assert_eq!(
+            resumes.frames("session/resume")[0]["params"]["sessionId"],
+            "old"
+        );
+        session.close();
+        assert_eq!(
+            resumes.await_frame("session/close")["params"]["sessionId"],
+            "old"
+        );
+
+        let loads = agent(
+            true,
+            playing(json!({"loadSession": true}), |frame, send| {
+                said(send, "m", "now");
+                ended(send, frame, "end_turn");
+            }),
+        );
+        let mut session = driver(&loads).open(&earlier).expect("loaded");
+        assert_eq!(loads.frames("session/load").len(), 1);
+        // What was replayed while loading is not part of the next turn.
+        let events = collect(&session.send("go on", "").expect("a turn").events);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Text(text) if text.contains("long ago")))
+        );
+
+        let neither = agent(true, playing(json!({}), |_, _| {}));
+        let failure = driver(&neither).open(&earlier).err().expect("cannot");
+        assert_eq!(
+            failure.message,
+            "Antigravity cannot continue an earlier session."
+        );
+    }
+
+    #[test]
+    fn not_signed_in_and_out_of_allowance_are_said_as_what_they_are() {
+        let signed_out = agent(
+            true,
+            Arc::new(
+                |frame, send| match frame.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        send(json!({"id": frame["id"], "result": {"protocolVersion": 1}}));
+                    }
+                    Some("session/new") => send(json!({"id": frame["id"], "error": {
+                    "code": -32000, "message": "Authentication required"}})),
+                    _ => {}
+                },
+            ),
+        );
+        let failure = driver(&signed_out)
+            .open(&spec(Role::Coding))
+            .err()
+            .expect("signed out");
+        assert_eq!(failure.kind, FailureKind::SignedOut);
+        assert!(failure.message.contains("Run `agy`"), "{}", failure.message);
+
+        let spent = agent(
+            true,
+            playing(json!({}), |frame, send| {
+                send(json!({"id": frame["id"], "error": {
+                    "code": -32603, "message": "RESOURCE_EXHAUSTED: quota exceeded for this plan"}}));
+            }),
+        );
+        let driver = driver(&spent);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let events = collect(&session.send("hello", "").expect("a turn").events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        let Outcome::Failed(failure) = &finish.outcome else {
+            panic!("not a failure");
+        };
+        assert_eq!(failure.kind, FailureKind::Quota);
+        assert!(
+            failure
+                .message
+                .contains("does not switch to another account")
+        );
+
+        let newer = agent(
+            true,
+            Arc::new(|frame, send| {
+                if frame.get("method").and_then(Value::as_str) == Some("initialize") {
+                    send(json!({"id": frame["id"], "result": {"protocolVersion": 2}}));
+                }
+            }),
+        );
+        let failure = AcpDriver::with_launcher(ANTIGRAVITY, Arc::clone(&newer.launcher))
+            .open(&spec(Role::Coding))
+            .err()
+            .expect("another version");
+        assert_eq!(failure.kind, FailureKind::Protocol);
+    }
+
+    #[test]
+    fn a_message_added_to_a_running_turn_is_another_prompt_and_the_turn_ends_once() {
+        let first = Arc::new(Mutex::new(Value::Null));
+        let fake = agent(
+            true,
+            playing(json!({}), move |frame, send| {
+                let words = frame["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                if words == "start" {
+                    *lock(&first) = frame["id"].clone();
+                    said(send, "m1", "Working.");
+                } else {
+                    // The agent sets the first prompt aside and answers
+                    // the one that joined it.
+                    send(json!({"id": *lock(&first), "result": {"stopReason": "cancelled"}}));
+                    said(send, "m2", "Tests too.");
+                    ended(send, frame, "end_turn");
+                }
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("start", "").expect("a turn");
+        next(&running.events, |event| matches!(event, Event::Text(_)));
+        running.control.steer("also run the tests").expect("added");
+        let events = collect(&running.events);
+        assert_eq!(fake.frames("session/prompt").len(), 2);
+        let ends = events
+            .iter()
+            .filter(|event| matches!(event, Event::Finished(_)))
+            .count();
+        assert_eq!(ends, 1);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        // Nobody stopped the turn: the prompt that was set aside does not
+        // make it a cancelled one.
+        assert_eq!(finish.outcome, Outcome::Completed);
+        assert!(events.contains(&Event::Text("\n\nTests too.".to_owned())));
+    }
+
+    #[test]
+    fn an_agent_that_exits_ends_the_turn_with_what_it_last_wrote() {
+        let fake = agent(true, playing(json!({}), |_, _| {}));
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("a session");
+        let running = session.send("hello", "").expect("a turn");
+        fake.await_frame("session/prompt");
+        // Closing the agent's side of the pipes is the agent exiting.
+        driver
+            .agent
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .expect("an agent")
+            .connection
+            .stop();
+        drop(fake);
+        let events = collect(&running.events);
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("no end");
+        };
+        assert!(matches!(finish.outcome, Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn the_program_is_found_where_it_is_said_to_be_on_the_path_or_where_it_installs() {
+        let home = std::env::temp_dir().join(format!(
+            "goshcoder-agy-{}-{}",
+            std::process::id(),
+            agents_rpc::now_millis()
+        ));
+        let bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).expect("directory");
+        let program = bin.join("agy");
+        std::fs::write(&program, "#!/bin/sh\n").expect("program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+        }
+        // Not on PATH, but where the installer puts it.
+        let home_text = home.to_string_lossy().into_owned();
+        let installed = |name: &str| match name {
+            "PATH" => Some("/nonexistent".to_owned()),
+            "HOME" => Some(home_text.clone()),
+            _ => None,
+        };
+        assert_eq!(find_binary(installed), Some(program));
+        assert!(agents::installed(PROVIDER_ID, &installed));
+        let nowhere = |name: &str| (name == "PATH").then(|| "/nonexistent".to_owned());
+        assert_eq!(find_binary(nowhere), None);
+        assert!(!agents::installed(PROVIDER_ID, &nowhere));
+        let said = |name: &str| (name == BINARY_ENVIRONMENT).then(|| "/opt/agy/agy".to_owned());
+        assert_eq!(find_binary(said), Some(PathBuf::from("/opt/agy/agy")));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_models_the_agent_lists_are_noted_when_a_session_opens() {
+        let fake = agent(
+            true,
+            playing(json!({}), |frame, send| ended(send, frame, "end_turn")),
+        );
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let notes: agents::ModelNotes = {
+            let noted = Arc::clone(&noted);
+            Arc::new(move |provider, models| {
+                lock(&noted).push((provider.to_owned(), models.to_vec()));
+            })
+        };
+        let driver = driver(&fake).noting(notes);
+        driver.open(&spec(Role::Coding)).expect("a session");
+        assert_eq!(
+            *lock(&noted),
+            [(
+                PROVIDER_ID.to_owned(),
+                vec![
+                    ("gemini-flash".to_owned(), "Gemini Flash".to_owned()),
+                    ("gemini-pro".to_owned(), "Gemini Pro".to_owned())
+                ]
+            )]
+        );
+    }
+}

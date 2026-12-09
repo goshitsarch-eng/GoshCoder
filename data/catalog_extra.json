@@ -2870,5 +2870,35 @@
         "supportsLongCacheRetention": false
       }
     }
+  },
+  "antigravity": {
+    "default": {
+      "id": "default",
+      "name": "Antigravity (its own default model)",
+      "api": "agent-session",
+      "provider": "antigravity",
+      "baseUrl": "agent:agy",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "input": [
+        "text"
+      ],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0
+      },
+      "contextWindow": 1048576,
+      "maxTokens": 65536
+    }
   }
 }

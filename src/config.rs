@@ -156,6 +156,17 @@ pub fn agent_sessions_path() -> PathBuf {
     agent_dir().join("extensions").join("agent-sessions.json")
 }
 
+/// The models each driven coding agent last said it offers, which the
+/// catalog adds to that provider's bundled ones.
+pub fn agent_models_path() -> PathBuf {
+    agent_models_path_in(&agent_dir())
+}
+
+/// [`agent_models_path`] inside an explicit agent directory.
+pub fn agent_models_path_in(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("extensions").join("agent-models.json")
+}
+
 pub fn sessions_dir() -> PathBuf {
     agent_dir().join("sessions")
 }

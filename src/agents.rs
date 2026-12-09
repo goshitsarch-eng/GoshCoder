@@ -722,6 +722,8 @@ struct Turn {
     prefix: &'static str,
     role: Role,
     agent: &'static str,
+    /// Where the agent works: files in it are named from there.
+    workspace: PathBuf,
     /// Set when the session under the turn was closed.
     abandoned: AtomicBool,
 }
@@ -732,7 +734,13 @@ impl Turn {
         match event {
             Event::Text(delta) => state.say(&delta),
             Event::Thinking(delta) => state.think(&delta),
-            Event::ToolStarted(start) => {
+            Event::ToolStarted(mut start) => {
+                if let Activity::Edit { path }
+                | Activity::Write { path }
+                | Activity::Read { path } = &mut start.activity
+                {
+                    *path = workspace_path(path, &self.workspace);
+                }
                 let known = state
                     .tools
                     .iter_mut()
@@ -1049,6 +1057,10 @@ impl Bridge {
         if options.cancellation.is_cancelled() {
             return Err(Stop::Cancelled);
         }
+        let workspace = lock(&self.workspace)
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
         // Is this still the conversation the agent session has been in?
         let same = live.session.is_some()
             && live.model == model.id
@@ -1079,12 +1091,8 @@ impl Bridge {
                         .then_some((memory.id, memory.users))
                 });
             }
-            let cwd = lock(&self.workspace)
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
             let mut spec = Spec {
-                cwd,
+                cwd: workspace.clone(),
                 model: model.id.clone(),
                 role,
                 resume: resume.as_ref().map(|(id, _)| id.clone()),
@@ -1159,6 +1167,7 @@ impl Bridge {
             prefix: driver.prefix(),
             role,
             agent: driver.name(),
+            workspace,
             abandoned: AtomicBool::new(false),
         });
         let pump = Arc::clone(&turn);
@@ -1191,6 +1200,9 @@ impl Bridge {
         sink: &mut dyn Sink,
     ) -> Result<Step, Stop> {
         let mut state = lock(&turn.state);
+        // Whether this message has text yet: what an agent puts between two
+        // of its messages is not put before the first line of one of ours.
+        let mut began = false;
         loop {
             // Hand on what there is, in order, up to and including the next
             // run of tool calls.
@@ -1229,7 +1241,15 @@ impl Bridge {
                     if thinking {
                         sink.thinking(&delta).map_err(Stop::Failed)?;
                     } else {
-                        sink.text(&delta).map_err(Stop::Failed)?;
+                        let words = if began {
+                            delta.as_str()
+                        } else {
+                            delta.trim_start_matches('\n')
+                        };
+                        if !words.is_empty() {
+                            began = true;
+                            sink.text(words).map_err(Stop::Failed)?;
+                        }
                     }
                 }
                 // The last piece may still be growing.
@@ -1486,9 +1506,109 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
     if let Some(bridge) = bridge() {
         return bridge;
     }
-    let bridge = Bridge::new(vec![Arc::new(crate::agents_muse::MuseDriver::new(lookup))]);
+    let notes = model_notes(crate::config::agent_models_path());
+    let bridge = Bridge::new(vec![
+        Arc::new(
+            crate::agents_muse::MuseDriver::new(Arc::clone(&lookup)).noting(Arc::clone(&notes)),
+        ),
+        Arc::new(
+            crate::agents_acp::AcpDriver::antigravity(Arc::clone(&lookup))
+                .noting(Arc::clone(&notes)),
+        ),
+    ]);
     bridge.set_memory(Some(crate::config::agent_sessions_path()));
     install(bridge)
+}
+
+// ---------------------------------------------------------------------------
+// The models agents say they offer
+
+/// Told the models an agent lists, `(id, name)`, whenever it lists them.
+pub type ModelNotes = Arc<dyn Fn(&str, &[(String, String)]) + Send + Sync>;
+
+/// Models kept per provider, and how long an id or a name may be.
+const NOTED_MODELS: usize = 100;
+const NOTED_NAME: usize = 200;
+
+/// [`ModelNotes`] that keeps what agents list in `path`, where the catalog
+/// reads it ([`noted_models`]).
+pub fn model_notes(path: PathBuf) -> ModelNotes {
+    Arc::new(move |provider, models| note_models(&path, provider, models))
+}
+
+/// Records the models `provider`'s agent offers, replacing what it listed
+/// before. An empty list is not a list.
+pub fn note_models(path: &Path, provider: &str, models: &[(String, String)]) {
+    let usable = |text: &str| {
+        !text.trim().is_empty()
+            && text.chars().count() <= NOTED_NAME
+            && !text.chars().any(char::is_control)
+    };
+    let listed = models
+        .iter()
+        .filter(|(id, _)| usable(id) && id != DEFAULT_MODEL)
+        .take(NOTED_MODELS)
+        .map(|(id, name)| {
+            let name = if usable(name) {
+                name.as_str()
+            } else {
+                id.as_str()
+            };
+            json!({"id": id, "name": name})
+        })
+        .collect::<Vec<_>>();
+    if listed.is_empty() {
+        return;
+    }
+    let mut providers = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("providers").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    let listed = Value::Array(listed);
+    // Most sessions list what the last one did.
+    if providers.get(provider) == Some(&listed) {
+        return;
+    }
+    providers.insert(provider.to_owned(), listed);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&json!({"version": 1, "providers": providers})) {
+        let _ = write_private(path, &text);
+    }
+}
+
+/// What [`note_models`] kept: for each provider, `(id, name)` in the order
+/// its agent listed them.
+pub fn noted_models(path: &Path) -> BTreeMap<String, Vec<(String, String)>> {
+    let Some(providers) = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("providers").and_then(Value::as_object).cloned())
+    else {
+        return BTreeMap::new();
+    };
+    providers
+        .into_iter()
+        .map(|(provider, models)| {
+            let models = models
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|model| {
+                    let id = model.get("id")?.as_str()?.to_owned();
+                    let name = model
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_owned();
+                    Some((id, name))
+                })
+                .collect();
+            (provider, models)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1496,7 +1616,11 @@ pub fn install_default(lookup: Lookup) -> Arc<Bridge> {
 
 /// Prefixes mirrored tool calls are recorded under, for reading a log
 /// without a bridge.
-pub const PREFIXES: [&str; 2] = [crate::agents_muse::PREFIX, crate::agents_claude::PREFIX];
+pub const PREFIXES: [&str; 3] = [
+    crate::agents_muse::PREFIX,
+    crate::agents_claude::PREFIX,
+    crate::agents_acp::PREFIX,
+];
 
 /// Whether `name` is a tool call a driven agent made.
 pub fn is_mirrored(name: &str) -> bool {
@@ -1619,6 +1743,44 @@ pub type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub fn program(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => "muse",
+        crate::agents_acp::PROVIDER_ID => "agy",
+        _ => "",
+    }
+}
+
+/// Where a program is: what the override variable names, else the first on
+/// `PATH`, else the first of the `usual` places that holds it.
+pub fn find_program(
+    program: &str,
+    override_name: &str,
+    usual: &[PathBuf],
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = lookup(override_name).filter(|value| !value.trim().is_empty()) {
+        return Some(PathBuf::from(explicit.trim()));
+    }
+    find_on_path(program, lookup).or_else(|| {
+        usual
+            .iter()
+            .find(|candidate| is_program(candidate))
+            .cloned()
+    })
+}
+
+/// Where the agent behind `provider` is looked for and found.
+fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    match provider {
+        crate::agents_muse::PROVIDER_ID => crate::agents_muse::find_binary(lookup),
+        crate::agents_acp::PROVIDER_ID => crate::agents_acp::find_binary(lookup),
+        _ => None,
+    }
+}
+
+/// The variable that says where the agent behind `provider` is.
+fn override_variable(provider: &str) -> &'static str {
+    match provider {
+        crate::agents_muse::PROVIDER_ID => crate::agents_muse::BINARY_ENVIRONMENT,
+        crate::agents_acp::PROVIDER_ID => crate::agents_acp::BINARY_ENVIRONMENT,
         _ => "",
     }
 }
@@ -1627,25 +1789,30 @@ pub fn program(provider: &str) -> &'static str {
 /// Asked often (every model list), so the answer is kept for a moment.
 pub fn installed(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> bool {
     static KNOWN: OnceLock<Mutex<BTreeMap<String, (Instant, bool)>>> = OnceLock::new();
-    let (program, override_name) = match provider {
-        crate::agents_muse::PROVIDER_ID => ("muse", crate::agents_muse::BINARY_ENVIRONMENT),
-        _ => return false,
-    };
-    let key = format!(
-        "{provider}\n{}\n{}",
-        lookup(override_name).unwrap_or_default(),
-        lookup("PATH").unwrap_or_default()
-    );
+    let override_name = override_variable(provider);
+    if override_name.is_empty() {
+        return false;
+    }
+    // Everything the search reads.
+    let key = [
+        override_name,
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ]
+    .iter()
+    .fold(provider.to_owned(), |key, name| {
+        format!("{key}\n{}", lookup(name).unwrap_or_default())
+    });
     let known = KNOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some((at, found)) = lock(known).get(&key)
         && at.elapsed() < Duration::from_secs(3)
     {
         return *found;
     }
-    let found = match lookup(override_name).filter(|value| !value.trim().is_empty()) {
-        Some(explicit) => is_program(Path::new(explicit.trim())),
-        None => find_on_path(program, lookup).is_some(),
-    };
+    let found = locate(provider, lookup).is_some_and(|path| is_program(&path));
     let mut known = lock(known);
     // Tests look in many places; a real process in one.
     if known.len() > 64 {
@@ -1704,6 +1871,72 @@ pub fn classify(tool: &str, arguments: &BTreeMap<String, Value>) -> Activity {
         return Activity::Shell { command };
     }
     Activity::Other
+}
+
+/// Appended to a consultation's standing instructions.
+pub const READ_ONLY_RULE: &str = "\n\nIn this session you only read and answer. Do not change files, and do not run commands that change anything.";
+
+/// What changed between two texts, as one hunk of a unified diff: the lines
+/// both begin with and both end with are left out.
+pub fn line_diff(old: &str, new: &str) -> String {
+    let old_lines = old.lines().collect::<Vec<_>>();
+    let new_lines = new.lines().collect::<Vec<_>>();
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let removed = &old_lines[prefix..old_lines.len() - suffix];
+    let added = &new_lines[prefix..new_lines.len() - suffix];
+    if removed.is_empty() && added.is_empty() {
+        return String::new();
+    }
+    let mut hunk = vec![format!(
+        "@@ -{},{} +{},{} @@",
+        prefix + 1,
+        removed.len(),
+        prefix + 1,
+        added.len()
+    )];
+    hunk.extend(removed.iter().map(|line| format!("-{line}")));
+    hunk.extend(added.iter().map(|line| format!("+{line}")));
+    hunk.join("\n")
+}
+
+/// A file as the user would name it: from the workspace when it is in it.
+pub fn workspace_path(path: &str, workspace: &Path) -> String {
+    let given = Path::new(path);
+    if !given.is_absolute() {
+        return path.to_owned();
+    }
+    // The agent may name the directory by another of its names.
+    let resolved = fs::canonicalize(workspace).ok();
+    [Some(workspace), resolved.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|root| given.strip_prefix(root).ok())
+        .filter(|inside| !inside.as_os_str().is_empty())
+        .map_or_else(
+            || path.to_owned(),
+            |inside| inside.to_string_lossy().into_owned(),
+        )
+}
+
+/// The first `limit` lines of `text`, and how many more there are.
+pub fn clip_lines(text: &str, limit: usize) -> String {
+    let total = text.lines().count();
+    if total <= limit {
+        return text.to_owned();
+    }
+    let mut clipped = text.lines().take(limit).collect::<Vec<_>>().join("\n");
+    clipped.push_str(&format!("\n… {} more lines", total - limit));
+    clipped
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -2294,6 +2527,73 @@ mod tests {
     }
 
     #[test]
+    fn files_are_named_from_the_workspace_and_a_message_begins_with_its_first_line() {
+        let workspace = std::env::temp_dir().join("goshcoder-agents-workspace");
+        let inside = workspace.join("src").join("a.rs");
+        let play_path = inside.to_string_lossy().into_owned();
+        let (bridge, _) = bridge(ScriptedDriver::new(Arc::new(move |_, events, _| {
+            let _ = events.send(Event::Text("Fixing it.".to_owned()));
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "t1".to_owned(),
+                name: "Edit".to_owned(),
+                arguments: BTreeMap::from([("file_path".to_owned(), json!(play_path))]),
+                activity: Activity::Edit {
+                    path: play_path.clone(),
+                },
+                label: String::new(),
+            }));
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "t2".to_owned(),
+                name: "Read".to_owned(),
+                activity: Activity::Read {
+                    path: "/etc/hosts".to_owned(),
+                },
+                ..ToolStart::default()
+            }));
+            for id in ["t1", "t2"] {
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: id.to_owned(),
+                    ..ToolEnd::default()
+                }));
+            }
+            // The agent's own messages are apart by a blank line.
+            let _ = events.send(Event::Text("\n\nFixed.".to_owned()));
+            let _ = events.send(Event::Text("\n\nAnything else?".to_owned()));
+            let _ = events.send(done());
+        })));
+        bridge.set_workspace(Some(workspace));
+        let context = coding(vec![user("fix it")]);
+        let options = options("s1");
+
+        let (step, first) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Tools));
+        let paths = first
+            .wrote
+            .iter()
+            .filter_map(|wrote| match wrote {
+                Wrote::Tool { arguments, .. } => arguments.get("path").cloned(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // In the workspace: named from it. Elsewhere: as the agent named it.
+        let relative = Path::new("src").join("a.rs").to_string_lossy().into_owned();
+        assert_eq!(paths, [json!(relative), json!("/etc/hosts")]);
+        for id in ["ag_t1", "ag_t2"] {
+            bridge
+                .await_call(id, &options.cancellation, &no_update())
+                .expect("the agent's result");
+        }
+        let (step, second) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        // What follows a tool call is a message of its own here, and starts
+        // with its text; what is between its paragraphs stays.
+        assert_eq!(
+            second.wrote,
+            [Wrote::Text("Fixed.\n\nAnything else?".to_owned())]
+        );
+    }
+
+    #[test]
     fn what_the_agent_asks_is_put_to_the_user_and_their_answer_given() {
         let (bridge, board) = bridge(ScriptedDriver::new(asking_play()));
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2814,5 +3114,80 @@ mod tests {
         assert_eq!(recorded_arguments.get("file_path"), Some(&json!("a.rs")));
         // Ids are made safe for any provider a log is later replayed to.
         assert_eq!(call_id("call:1/x"), "ag_call_1_x");
+    }
+
+    #[test]
+    fn the_models_an_agent_lists_are_kept_for_the_catalog() {
+        let directory = std::env::temp_dir().join(format!(
+            "goshcoder-agent-models-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let path = directory.join("extensions").join("agent-models.json");
+        // Nothing kept, and nothing listed, read as nothing.
+        assert!(noted_models(&path).is_empty());
+        note_models(&path, "antigravity", &[]);
+        assert!(!path.exists());
+
+        let pair = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+        note_models(
+            &path,
+            "antigravity",
+            &[
+                pair("gemini-pro", "Gemini Pro"),
+                // "Whatever the agent uses" is GoshCoder's own entry.
+                pair(DEFAULT_MODEL, "Default"),
+                pair("gemini-flash", ""),
+                pair("bad\u{7}id", "Bell"),
+                pair("", "Nameless"),
+            ],
+        );
+        note_models(
+            &path,
+            "muse-code",
+            &[pair("muse-spark-1.3", "Muse Spark 1.3")],
+        );
+        let kept = noted_models(&path);
+        assert_eq!(
+            kept.get("antigravity"),
+            Some(&vec![
+                pair("gemini-pro", "Gemini Pro"),
+                pair("gemini-flash", "gemini-flash")
+            ])
+        );
+        assert_eq!(kept.get("muse-code").map(Vec::len), Some(1));
+        // A later list replaces the provider's, and only that provider's.
+        note_models(
+            &path,
+            "antigravity",
+            &[pair("gemini-ultra", "Gemini Ultra")],
+        );
+        let kept = noted_models(&path);
+        assert_eq!(
+            kept.get("antigravity"),
+            Some(&vec![pair("gemini-ultra", "Gemini Ultra")])
+        );
+        assert_eq!(kept.get("muse-code").map(Vec::len), Some(1));
+        // The file names models and nothing else.
+        let text = fs::read_to_string(&path).expect("the file");
+        let document = serde_json::from_str::<Value>(&text).expect("JSON");
+        assert_eq!(
+            document["providers"]["antigravity"],
+            json!([{"id": "gemini-ultra", "name": "Gemini Ultra"}])
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_change_is_shown_as_the_lines_that_differ() {
+        assert_eq!(
+            line_diff("one\ntwo\nthree\n", "one\n2\ntwo and a half\nthree\n"),
+            "@@ -2,1 +2,2 @@\n-two\n+2\n+two and a half"
+        );
+        // A new file is all additions; the same text is no change.
+        assert_eq!(line_diff("", "a\nb"), "@@ -1,0 +1,2 @@\n+a\n+b");
+        assert_eq!(line_diff("same\n", "same\n"), "");
+        assert_eq!(clip_lines("a\nb\nc\nd", 2), "a\nb\n… 2 more lines");
+        assert_eq!(clip_lines("a\nb", 2), "a\nb");
     }
 }

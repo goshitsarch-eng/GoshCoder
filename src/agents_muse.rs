@@ -915,6 +915,7 @@ fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd
 pub struct MuseDriver {
     launcher: Launcher,
     host: Mutex<Option<Arc<Host>>>,
+    notes: Option<agents::ModelNotes>,
 }
 
 impl MuseDriver {
@@ -931,7 +932,15 @@ impl MuseDriver {
         Self {
             launcher,
             host: Mutex::new(None),
+            notes: None,
         }
+    }
+
+    /// Tells `notes` the models Muse Code lists, each time it is started.
+    #[must_use]
+    pub fn noting(mut self, notes: agents::ModelNotes) -> Self {
+        self.notes = Some(notes);
+        self
     }
 
     /// The running host, started and greeted if there is none.
@@ -963,6 +972,15 @@ impl MuseDriver {
             return Err(failure);
         }
         *slot = Some(Arc::clone(&host));
+        // What it offers is asked once, beside whatever was asked for.
+        if let Some(notes) = self.notes.clone() {
+            let listing = Arc::clone(&host);
+            thread::spawn(move || {
+                if let Ok(listed) = listing.request("model/list", json!({}), REQUEST_TIMEOUT) {
+                    notes(PROVIDER_ID, &listed_models(&listed));
+                }
+            });
+        }
         Ok(host)
     }
 
@@ -971,22 +989,7 @@ impl MuseDriver {
         let listed = self
             .host()?
             .request("model/list", json!({}), REQUEST_TIMEOUT)?;
-        Ok(listed
-            .get("models")
-            .and_then(Value::as_array)
-            .map(|models| {
-                models
-                    .iter()
-                    .map(|model| {
-                        (
-                            text(Some(model), "modelId"),
-                            text(Some(model), "displayLabel"),
-                        )
-                    })
-                    .filter(|(id, _)| !id.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default())
+        Ok(listed_models(&listed))
     }
 
     /// The plan's allowance as Muse Code last saw it, in words; `None` when
@@ -1250,6 +1253,26 @@ impl Control for MuseControl {
             )
             .map(|_| ())
     }
+}
+
+/// `model/list`'s answer as `(id, label)`.
+fn listed_models(listed: &Value) -> Vec<(String, String)> {
+    listed
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| {
+                    (
+                        text(Some(model), "modelId"),
+                        text(Some(model), "displayLabel"),
+                    )
+                })
+                .filter(|(id, _)| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn answer_value(answer: &Answer) -> Value {

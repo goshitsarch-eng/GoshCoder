@@ -600,6 +600,18 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         auth_kind: AuthKind::Agent,
         supports_oauth: false,
     },
+    // Antigravity bills an API key only when its own settings say so
+    // (`modelProvider`), never because a variable is set, so there is no
+    // variable here to show.
+    ProviderDefinition {
+        id: crate::agents_acp::PROVIDER_ID,
+        name: "Antigravity",
+        base_url: "agent:agy",
+        key_name: "",
+        env_keys: &[],
+        auth_kind: AuthKind::Agent,
+        supports_oauth: false,
+    },
     ProviderDefinition {
         id: "minimax",
         name: "MiniMax",
@@ -3790,6 +3802,9 @@ pub struct DynamicPaths {
     /// Meta Muse Code's last fetched model list, which replaces the bundled
     /// `meta-muse` models while it parses.
     pub meta_muse_models: Option<PathBuf>,
+    /// The models each driven coding agent last said it offers
+    /// ([`crate::agents::note_models`]).
+    pub agent_models: Option<PathBuf>,
 }
 
 impl DynamicPaths {
@@ -3808,6 +3823,7 @@ impl DynamicPaths {
             aperture: Some(config::aperture_path_in(agent_dir)),
             aperture_cache: Some(config::aperture_cache_path_in(agent_dir)),
             meta_muse_models: Some(config::meta_muse_models_path_in(agent_dir)),
+            agent_models: Some(config::agent_models_path_in(agent_dir)),
         }
     }
 
@@ -3846,6 +3862,7 @@ impl DynamicPaths {
                 &self.aperture,
                 &self.aperture_cache,
                 &self.meta_muse_models,
+                &self.agent_models,
             ]
             .into_iter()
             .map(|path| file_fingerprint(path.as_deref()))
@@ -3880,16 +3897,53 @@ struct DynamicLayer {
     dedicated: Option<GatewayModels>,
     aperture: aperture::ApertureState,
     meta_muse: Option<Vec<llm::Model>>,
+    /// Driven coding agents' models, for the providers whose agent has
+    /// listed some.
+    agents: BTreeMap<String, Vec<llm::Model>>,
 }
 
 impl DynamicLayer {
     /// The live model list for a provider whose catalog is fetched rather
     /// than bundled, when one has been fetched.
     fn live_models(&self, provider_id: &str) -> Option<&Vec<llm::Model>> {
-        (provider_id == meta_muse::PROVIDER_ID)
-            .then_some(self.meta_muse.as_ref())
-            .flatten()
+        if provider_id == meta_muse::PROVIDER_ID {
+            return self.meta_muse.as_ref();
+        }
+        self.agents.get(provider_id)
     }
+}
+
+/// A driven agent's models once it has listed them: its `default` entry,
+/// then what it listed, in its order. A listed model the bundled catalog
+/// knows keeps what the catalog says of it; any other is the default entry
+/// under the agent's id and name for it, since that is all the agent says.
+fn agent_models(data: &BuiltinData, paths: &DynamicPaths) -> BTreeMap<String, Vec<llm::Model>> {
+    let Some(path) = paths.agent_models.as_deref() else {
+        return BTreeMap::new();
+    };
+    crate::agents::noted_models(path)
+        .into_iter()
+        .filter_map(|(provider_id, listed)| {
+            let definition = provider_definition(&provider_id)?;
+            if definition.auth_kind != AuthKind::Agent || listed.is_empty() {
+                return None;
+            }
+            let bundled = data.models.get(&provider_id)?;
+            let default = bundled.get(crate::agents::DEFAULT_MODEL)?;
+            let mut models = vec![default.clone()];
+            for (id, name) in listed {
+                if models.iter().any(|model| model.id == id) {
+                    continue;
+                }
+                models.push(bundled.get(&id).cloned().unwrap_or_else(|| llm::Model {
+                    id,
+                    name,
+                    ..default.clone()
+                }));
+            }
+            Some((provider_id, models))
+        })
+        .collect()
 }
 
 fn build_dynamic_layer(
@@ -3940,12 +3994,14 @@ fn build_dynamic_layer(
         .meta_muse_models
         .as_deref()
         .and_then(meta_muse::load_cache);
+    let agents = agent_models(data, paths);
     DynamicLayer {
         fingerprint,
         omni,
         dedicated,
         aperture,
         meta_muse,
+        agents,
     }
 }
 
@@ -5562,6 +5618,71 @@ mod tests {
             .into_iter()
             .map(|model| model.id)
             .collect()
+    }
+
+    #[test]
+    fn a_driven_agents_models_are_its_default_and_what_it_last_listed() {
+        let agent_dir = test_directory("agent-models");
+        let catalog = muse_catalog(Arc::new(CredentialStore::in_memory()), &agent_dir);
+        let ids = |provider: &str| {
+            catalog
+                .provider(provider)
+                .expect("the provider")
+                .models()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>()
+        };
+        // Nothing listed yet: what is bundled.
+        assert_eq!(ids("antigravity"), ["default"]);
+        let bundled = ids("muse-code");
+        assert!(bundled.contains(&"default".to_owned()) && bundled.len() > 1);
+
+        let path = config::agent_models_path_in(&agent_dir);
+        let pair = |id: &str, name: &str| (id.to_owned(), name.to_owned());
+        crate::agents::note_models(
+            &path,
+            "antigravity",
+            &[
+                pair("gemini-pro", "Gemini Pro"),
+                pair("gemini-flash", "Gemini Flash"),
+            ],
+        );
+        crate::agents::note_models(
+            &path,
+            "muse-code",
+            &[
+                pair("muse-spark-1.3", "Spark"),
+                pair("muse-nova-9", "Muse Nova 9"),
+            ],
+        );
+        // A provider that is not a driven agent takes nothing from the file.
+        crate::agents::note_models(&path, "openai", &[pair("gpt-imaginary", "Imaginary")]);
+        catalog.refresh_dynamic();
+
+        assert_eq!(
+            ids("antigravity"),
+            ["default", "gemini-pro", "gemini-flash"]
+        );
+        let listed = catalog.model("antigravity", "gemini-pro").expect("listed");
+        assert_eq!(listed.name, "Gemini Pro");
+        assert_eq!(listed.api, crate::agents::API);
+        assert_eq!(listed.provider, "antigravity");
+        // What the agent lists replaces the bundled guesses; a model the
+        // catalog knows keeps its own entry.
+        assert_eq!(
+            ids("muse-code"),
+            ["default", "muse-spark-1.3", "muse-nova-9"]
+        );
+        assert_eq!(
+            catalog
+                .model("muse-code", "muse-spark-1.3")
+                .expect("known")
+                .name,
+            "Muse Spark 1.3"
+        );
+        assert!(catalog.model("openai", "gpt-imaginary").is_none());
+        let _ = fs::remove_dir_all(agent_dir);
     }
 
     #[test]
