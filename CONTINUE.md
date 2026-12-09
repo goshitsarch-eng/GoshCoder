@@ -605,14 +605,19 @@ are 55 providers and 1,694 models.
   for `Role::Coding` at `Ask` or `Full` (`Driver::takes_mcp_servers`,
   `Session::set_permissions_with`). The protocol driver sends them with
   `session/new`, `session/load` and `session/resume`; Claude Code gets them
-  in its `--mcp-config` file. **Codex and Muse Code are not wired**, and
-  the user is told. Muse Code documents it (`initialize` with
-  `requestedCapabilities: ["sessionMcp"]`, then `config.mcpServers` on
-  `session/start` and `session/resume`); Codex has `config` on
-  `thread/start` and `thread/resume` in its published schema, with
-  `mcp_servers` inside it shown only by its own tests. What stopped it
-  here: a Codex thread keeps the servers it started with, so a plan made in
-  that thread would have them, and neither could be tried.
+  in its `--mcp-config` file. Muse Code and Codex were wired right after
+  1.3.0: Muse Code as its documentation says (`initialize` with
+  `requestedCapabilities: ["sessionMcp"]`, always asked for, and begun
+  again without it if the host refuses; then `config.mcpServers` on
+  `session/start` and `session/resume`, each server `"mode": "optional"`;
+  `agents_muse::session_servers`), Codex through `config` on `thread/start`
+  and `thread/resume`, which is in its published schema with `mcp_servers`
+  inside it shown only by its own tests (`agents_codex::thread_servers`).
+  **A Codex thread and a Muse Code session keep the servers they began
+  with**, so a change of servers (planning begins or ends) is answered
+  `Ok(false)` from `set_permissions_with` and the bridge begins another
+  session: a plan is never made in one that has servers. Keep it so unless
+  either vendor documents a way to take servers from a session.
 - **The advisor, for an agent.** An agent cannot call GoshCoder's tools, so
   the helper (`goshcoder agent-relay`, `agents_relay.rs`) has a second
   tool, `consult_advisor`, answered by `AdvisorRuntime::agent_advisor`,
@@ -624,9 +629,10 @@ are 55 providers and 1,694 models.
   take that name) and puts `agents::ADVISOR_NOTE` in the first message that
   goes with it. Claude Code has the helper already: its one helper is told
   to offer both tools (`GOSHCODER_RELAY_TOOLS`) and the tool is allowed
-  without asking. Since the helper goes as a server, Codex and Muse Code do
-  not have it; wire their servers and they get it. The end-of-turn review
-  (`review_for_agent`) is unchanged and is what they still have.
+  without asking. Since the helper goes as a server, every agent that
+  takes servers has it, which is all eleven. The end-of-turn review
+  (`review_for_agent`) is unchanged. `tests/driven_agents.rs` runs the
+  whole round trip for each agent, with another stand-in as the advisor.
 - **Docs to redo when someone can:** `docs/screenshots/first-launch.png` and
   the handbook's `first-launch-login-picker.png` still show the three
   removed login rows (the captions say so); the handbook no longer shows

@@ -94,11 +94,15 @@ Variables that change how a stand-in behaves:
 | `FAKE_ACP_MCP_HTTP=1` | a protocol stand-in says it takes MCP servers reached over HTTP (`mcpCapabilities.http`); otherwise only ones that are programs |
 
 MCP servers and the advisor. Each stand-in records the MCP servers a session
-was given: the protocol ones in the `session/new` frame they log, `claude`
-as a line of kind `mcp` holding what its `--mcp-config` file named. A prompt
-with the word `consult` makes a protocol stand-in start the server called
-`goshcoder` among them, call its `consult_advisor` tool as an agent with an
-advisor would, and say what it was told; with no such server it says so.
+was given: the protocol ones in the `session/new` frame they log, `muse` in
+`session/start` (`config.mcpServers`), `codex` in `thread/start`
+(`config.mcp_servers`), and `claude` as a line of kind `mcp` holding what
+its `--mcp-config` file named. A prompt with the word `consult` makes any
+stand-in start the server called `goshcoder` among them, call its
+`consult_advisor` tool as an agent with an advisor would, and say what it
+was told; with no such server it says so (`advisor_call.py` is the shared
+code). `FAKE_MUSE_NO_CAPABILITIES=1` makes `muse` an older host that knows
+no capabilities to ask for.
 The stand-in MCP server itself is `tests/mcp/server.py` (its switches are in
 its docstring), used by `tests/mcp_servers.rs` and the unit tests.
 

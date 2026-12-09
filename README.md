@@ -174,10 +174,9 @@ permission or has a question. It never sees the agent's login, and it can be
 your advisor too, read-only.
 
 With `/advisor` on, the agent doing the work can consult the advisor itself:
-it is given a `consult_advisor` tool and told so. GoshCoder also asks the
-advisor to review when a turn that changed several files ends. (Codex and
-Muse Code are not given the tool yet; their work is reviewed at the end of a
-turn.)
+it is given a `consult_advisor` tool and told so. That goes for all eleven
+agents. GoshCoder also asks the advisor to review when a turn that changed
+several files ends.
 
 ![A session where the agent asked a question, was answered, and now asks before changing a file](docs/screenshots/agents.png)
 
@@ -198,9 +197,8 @@ Worth knowing:
   agent's equivalent). Nothing but you turns it on, and nothing in a project
   can. Use it in a container or a checkout you can throw away.
 - Your MCP servers (`goshcoder mcp add`, or `mcp.json`) go to the agent with
-  its work, and it runs them itself. Not while it plans, not when it is only
-  consulted, and not yet for Codex or Muse Code, which use the servers set up
-  in themselves.
+  its work, and it runs them itself: all eleven agents take them. Not while
+  it plans, and not when it is only consulted.
 - Pictures go to the agent too. Write `@` before a picture's path
   (`look at @shot.png`), or drag the file onto the terminal. This works with
   any model that takes pictures, not only the agents.

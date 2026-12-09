@@ -1281,11 +1281,11 @@ reached two ways:
   the first message that goes with it, that the tool is there and what it
   is for. A consultation made this way is the same one any primary model
   makes, under the same limits per task and per session, and shows in the
-  sidebar while it runs. This reaches the eight agents that speak the Agent
-  Client Protocol and Claude Code, whose helper for permission questions
-  offers the advisor too and may be called without asking. **Codex and Muse
-  Code are not given the tool yet**: see [MCP servers](#mcp-servers).
-  Whether an agent uses a tool it has is the agent's choice.
+  sidebar while it runs. Every agent is given it: the helper goes with the
+  agent's work as one of its [MCP servers](#mcp-servers), and Claude Code's
+  helper for permission questions offers the advisor too and may be called
+  without asking. Whether an agent uses a tool it has is the agent's
+  choice, and whether it asks you before calling it is the agent's rule.
 - **GoshCoder asks for it.** When the agent's turn ends and the policy
   calls for a review (under Balanced, a turn that changed four or more
   files with no final review), GoshCoder consults the advisor on what the
@@ -2044,10 +2044,15 @@ tool's, and up to four pictures.
 ### With a coding agent
 
 A session on a coding agent starts none of these servers itself. The agent
-is given them for its work and runs its own copies, in the way its vendor
-documents: in the list of servers a session is opened with for the eight
-agents that speak the Agent Client Protocol, and in the file Claude Code's
-`--mcp-config` names.
+is given them for its work and runs its own copies. Each of the eleven
+takes them its own way:
+
+| Agent | How it is given servers |
+| --- | --- |
+| The eight that speak the Agent Client Protocol | the `mcpServers` list a session is opened, loaded or resumed with |
+| Claude Code | the file its `--mcp-config` names |
+| Muse Code | `config.mcpServers` on `session/start` and `session/resume`, on a connection that asked for the `sessionMcp` capability when it began, as Muse Code's documentation requires; each server is marked optional, so one that fails to start costs its tools and not the session |
+| Codex | `config.mcp_servers` on `thread/start` and `thread/resume`, with your time limits. Per-thread `config` is in Codex's published schema and not described in its prose documentation; `mcp_servers` is its documented configuration key |
 
 - Only for the work itself, and only where it may act. A consultation gets
   none, and while a plan is being made the agent's session is given none;
@@ -2060,10 +2065,15 @@ agents that speak the Agent Client Protocol, and in the file Claude Code's
 - Whatever is in `env` and `headers` goes to the agent's process, which
   needs it to start the server, and nowhere else: not to a model provider,
   the advisor, a log or the transcript.
-- **Codex and Muse Code are not given servers yet.** They use the ones set
-  up in themselves, and the reply says so once when you have servers set
-  up here. Muse Code documents a way to be given them and Codex's is in its
-  published schema; neither is wired in this version.
+- Muse Code and Codex take servers when a session begins and keep them.
+  So with servers set up (or the advisor on, whose helper is one), a plan
+  with either is made in a session of its own that was begun with none,
+  and is told what was said so far; the work is then done in one begun
+  with them. The other agents drop and regain servers in the same session.
+- A Muse Code that will not begin a connection with the capability, or
+  refuses a session over its servers (one of yours has the name of a
+  server set up in Muse Code itself), is used without them, and the reply
+  says which did not go.
 - Whether an agent asks before calling one of these tools is the agent's
   own rule, as for any of its tools.
 
