@@ -296,6 +296,40 @@ def run_prompt(request, session, text):
                 + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
             return end()
 
+        # Work whose tests are run before its last file is written: the
+        # first turn of it, being sent back to run them again, and the
+        # second iteration of a loop on it.
+        if "run it again" in lower or "guest tests" in lower:
+            def write(name, content):
+                target = os.path.join(info["cwd"], name)
+                call = "call_" + uuid.uuid4().hex[:8]
+                diff = [{"type": "diff", "path": target, "oldText": "", "newText": content}]
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="Write " + name, kind="edit",
+                       status="pending", locations=[{"path": target}], content=diff,
+                       rawInput={"file_path": target, "content": content})
+                with open(target, "w") as handle:
+                    handle.write(content)
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed", content=diff)
+
+            def tests():
+                call = "call_" + uuid.uuid4().hex[:8]
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="sh guest-tests.sh", kind="execute",
+                       status="pending", rawInput={"command": "sh guest-tests.sh"})
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed",
+                       content=text_content("guest tests: 3 passed"))
+
+            if "run it again" in lower:
+                tests()
+                say(session, "Ran the guest tests again on the final code: they pass.")
+            elif "iteration 2" in lower:
+                say(session, "Nothing is left to do. <promise>COMPLETE</promise>")
+            else:
+                write("hello.txt", "hello\n")
+                tests()
+                write("greeting.txt", "good morning\n")
+                say(session, "The guest tests passed, and I added a greeting.")
+            return end()
+
         update(session, sessionUpdate="agent_thought_chunk", messageId="thought_1",
                content={"type": "text", "text": "Looking at the workspace first."})
         if wants("consult", lower):

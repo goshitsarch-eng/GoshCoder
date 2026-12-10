@@ -29,10 +29,18 @@ Words a prompt can contain, and what the stand-in then does:
 | `signed out` | fails as not signed in (for `codex` set `FAKE_CODEX_ACCOUNT=none` instead) |
 | `quota` | fails with the plan's allowance used up |
 | `vanish` | the program exits in the middle of the turn |
-| `guest tests` | (`muse` only) a piece of work in several turns that leaves its tests running; see below |
+| `guest tests` | a piece of work in several turns whose tests run before its last file is written; `muse` also leaves them running first; see below |
 
-`guest tests` makes `muse` play the sequence GoshCoder 2.1.0 was fixed for.
-Once begun, every later message of the session belongs to it:
+`guest tests` makes every stand-in play the sequence GoshCoder 2.1.0 was
+fixed for. The ten other than `muse` do it in three turns: they write
+`hello.txt`, run `sh guest-tests.sh` to its end, write `greeting.txt` and
+say so, which leaves the tests older than the last change; sent back (a
+message containing "Run it again"), they run the tests again; asked for
+"Iteration 2" of a Ralph loop, they answer that the task is complete, with
+`<promise>COMPLETE</promise>`.
+
+`muse` plays the longer form, with the tests left running. Once begun,
+every later message of the session belongs to it:
 
 1. It writes `hello.txt`, starts `sh guest-tests.sh` as a call it marks as
    running in the background (`background: true`), says the tests are
@@ -127,9 +135,16 @@ no capabilities to ask for.
 The stand-in MCP server itself is `tests/mcp/server.py` (its switches are in
 its docstring), used by `tests/mcp_servers.rs` and the unit tests.
 
-A loop left to run. `tests/driven_agents.rs` has one test that runs the
-`guest tests` sequence through the real binary with nobody at the keyboard:
-`a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended`.
+A loop left to run. `tests/driven_agents.rs` runs the `guest tests`
+sequence through the real binary with nobody at the keyboard, twice.
+`every_agent_is_sent_back_for_fresh_evidence_reviewed_and_its_loop_moved_on`
+does it for each of the eleven agents in turn, with another agent as
+advisor: the review refused on stale evidence, the agent sent back, the
+tests run again, the review made, the loop moved on and closed. What the
+end of a turn does is decided above the bridges, so this is the same for
+every agent; the test is what shows it.
+`a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended`
+looks at Muse Code's longer form closely.
 `muse` does the work in a Ralph loop (`/ralph start`, typed on standard
 input), `claude` advises, and the policy is Strict. It checks, from what
 `muse` was sent turn by turn and from the output, that the loop's prompt

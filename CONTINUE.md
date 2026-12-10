@@ -597,7 +597,15 @@ the advisor, and with the advisor**), the **Ralph** entry under
   external family's calls in order. `tests/driven_agents.rs`:
   `a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended`
   through the binary, with the `muse` stand-in (its new words "guest
-  tests", and `FAKE_MUSE_BACKGROUND`) and the `claude` stand-in. Eight of
+  tests", and `FAKE_MUSE_BACKGROUND`) and the `claude` stand-in, and
+  `every_agent_is_sent_back_for_fresh_evidence_reviewed_and_its_loop_moved_on`,
+  which runs the review refused on stale evidence, the agent sent back, the
+  review made and the loop moved on and closed through each of the eleven
+  stand-ins in turn (every stand-in has the words "guest tests" for it).
+  What a turn's end does is decided above the bridges and so is the same
+  for every agent; that test is what shows it, and it needed no change to
+  any driver. Only the wait for a command left running is one driver's
+  (Muse Code's). Eight of
   the new tests were written first and failed on 2.0.0. After the two
   bridge fixes above, six test suites were run at once, thirty times, with
   no failure.

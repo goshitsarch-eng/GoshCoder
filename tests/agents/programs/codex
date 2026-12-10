@@ -129,6 +129,31 @@ def run_turn(thread, turn, text):
                 + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
             return finish(thread, turn)
 
+        # Work whose tests are run before its last file is written: the
+        # first turn of it, being sent back to run them again, and the
+        # second iteration of a loop on it.
+        if "run it again" in lower or "guest tests" in lower:
+            def write(name, content):
+                target = os.path.join(info["cwd"], name)
+                item = "patch_" + uuid.uuid4().hex[:8]
+                changes = [{"path": target, "kind": {"type": "add"}, "diff": "@@ -0,0 +1,1 @@\n+" + content.rstrip("\n")}]
+                notify(thread, turn, "item/started", item={"type": "fileChange", "id": item, "status": "inProgress", "changes": changes})
+                with open(target, "w") as handle:
+                    handle.write(content)
+                notify(thread, turn, "item/completed", item={"type": "fileChange", "id": item, "status": "completed", "changes": changes})
+
+            if "run it again" in lower:
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                say(thread, turn, "Ran the guest tests again on the final code: they pass.")
+            elif "iteration 2" in lower:
+                say(thread, turn, "Nothing is left to do. <promise>COMPLETE</promise>")
+            else:
+                write("hello.txt", "hello\n")
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                write("greeting.txt", "good morning\n")
+                say(thread, turn, "The guest tests passed, and I added a greeting.")
+            return finish(thread, turn)
+
         reasoning = "rs_" + uuid.uuid4().hex[:8]
         notify(thread, turn, "item/started", item={"type": "reasoning", "id": reasoning, "summary": [], "content": []})
         notify(thread, turn, "item/reasoning/summaryTextDelta", itemId=reasoning, delta="Looking at the workspace first.", summaryIndex=0)

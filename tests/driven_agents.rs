@@ -1300,6 +1300,108 @@ fn a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattend
     assert_eq!(state["iteration"], 2, "{state}");
 }
 
+/// What the end of a turn does is the same for every agent, since it is
+/// decided above the bridges: each of the eleven in turn does the work in a
+/// Ralph loop under the Strict policy, with another agent as advisor. Its
+/// tests run before its last file is written, so the review its turn's end
+/// requires is refused; it is sent back, runs them again, is reviewed, and
+/// its loop moves on to the next iteration and is closed, with nobody at the
+/// keyboard. (Muse Code also leaves its tests running in the background
+/// first, which the test above this one looks at closely.)
+#[test]
+fn every_agent_is_sent_back_for_fresh_evidence_reviewed_and_its_loop_moved_on() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    for (provider, variable) in LOGGED {
+        // The advisor is an agent other than the one doing the work.
+        let advisor = if provider == "claude-code" {
+            "antigravity"
+        } else {
+            "claude-code"
+        };
+        let settings = format!(
+            r#"{{"enabled": true, "provider": "{advisor}", "model": "default",
+                "auth": "agent-login", "nonInteractive": true, "policy": "strict"}}"#
+        );
+        let log = log_file();
+        let model = format!("{provider}/default");
+        let run = goshcoder(
+            &["-m", &model, "-tools"],
+            &[
+                (variable, log.to_str().expect("a path")),
+                ("@agent:advisor.json", &settings),
+                (
+                    "@typed",
+                    "/ralph start greeting Write the greeting and get the guest tests passing\n/quit\n",
+                ),
+            ],
+        );
+        let sent = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+
+        // What the agent was told, in this order: the first iteration, to
+        // run its tests again and why, and the second iteration.
+        let mut from = 0;
+        for expected in [
+            "Iteration 1",
+            "Advisor gate",
+            "ran before the latest change",
+            "Run it again",
+            "Iteration 2",
+        ] {
+            match sent[from..].find(expected) {
+                Some(at) => from += at,
+                None => panic!(
+                    "{provider}: `{expected}` was not sent, or not in order.\n{}",
+                    run.output
+                ),
+            }
+        }
+        assert!(
+            !sent.contains("call the ralph_done tool"),
+            "{provider}: an agent is not told to call a tool it does not have"
+        );
+        // Shown to the user as it happened, with nothing left for them.
+        for expected in [
+            "The review was not made yet",
+            "`sh guest-tests.sh`, ran before the latest change",
+            "→ proceed",
+            "completed at iteration 2",
+        ] {
+            assert!(
+                run.output.contains(expected),
+                "{provider}: {expected}: {}",
+                run.output
+            );
+        }
+        for unexpected in ["/advisor consult", "finished without", "is held", "paused"] {
+            assert!(
+                !run.output.contains(unexpected),
+                "{provider}: {unexpected}: {}",
+                run.output
+            );
+        }
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{provider}"
+        );
+        assert_eq!(
+            run.file("greeting.txt").as_deref(),
+            Some("good morning\n"),
+            "{provider}"
+        );
+        let state = run
+            .file(".ralph/greeting.state.json")
+            .unwrap_or_else(|| panic!("{provider}: the loop's state"));
+        let state: serde_json::Value = serde_json::from_str(&state).expect("json");
+        assert_eq!(state["status"], "completed", "{provider}: {state}");
+        assert_eq!(state["iteration"], 2, "{provider}: {state}");
+    }
+}
+
 /// Claude Code already has a helper of GoshCoder's, for its permission
 /// questions. With the advisor on that one helper is told to offer the
 /// advisor too, and Claude Code is told it may call it without asking.
