@@ -1425,10 +1425,18 @@ when a background command ends (a "wake turn"). Its items would arrive
 with no turn of GoshCoder's open, and only the command's end is read from
 them.
 
-How the real Muse Code reports the end of a background command is taken
-from the type declarations in the SDK Meta publishes (`background`,
-`backgroundTerminalCompletion`), not observed: like everything else about
-the agents, this is tested against a stand-in.
+How Muse Code reports the end of a background command is taken from the
+type declarations in the SDK Meta publishes (`background`,
+`backgroundTerminalCompletion`); the tests for it drive a stand-in written
+from those.
+
+A command started so that nothing can follow it is another matter:
+`Start-Process` without `-Wait`, `Start-Job`, `cmd`'s `start`, or a trailing
+`&`. The line that started it comes back at once, and nothing GoshCoder is
+told says how it ended. Since 2.1.1 it is recorded as started, "neither a
+pass nor a failure", and is never counted as a pass (until then
+`Start-Process` was recorded as a check that had passed). See
+[Evidence that goes stale](#evidence-that-goes-stale).
 
 ### Ralph loops on an agent
 
@@ -1614,11 +1622,80 @@ Of those eight, Muse Code, Codex, Claude Code and Copilot CLI are held by a
 switch of their own that GoshCoder sets. Kimi Code CLI, Mistral Vibe, Grok
 Build and Devin are held by their own asking, which GoshCoder answers no
 (for Mistral Vibe: yes once to a read or a search, no to everything else).
-That holds as far as those agents ask as their vendors document, which has
-not been tried against the real programs; Grok Build's documented plan mode
-"gates edit tools, not the shell—bash can still write via redirection", and
-its ask mode, in which "File edits, deletes, and shell commands are
-refused", is not documented as something a client can choose.
+That holds as far as those agents ask as their vendors document; Grok
+Build's documented plan mode "gates edit tools, not the shell—bash can still
+write via redirection", and its ask mode, in which "File edits, deletes, and
+shell commands are refused", is not documented as something a client can
+choose.
+
+**Reading is what a consultation may do, and an agent that reads is heard.**
+A consulting agent reads with tools of its own: Claude Code is started with
+`Read`, `Glob` and `Grep` for exactly that. The bridge reports each call an
+agent makes as a call already made, and until 2.1.1 the advisor took any
+reply that carried one for "the advisor tried to call a tool": the advice
+was discarded as `invalid-response`, and where the consultation was required
+the session paused and a Ralph loop was held:
+
+```text
+Advisor: unavailable (invalid-response): The advisor tried to call a tool instead of giving advice; its reply was discarded. Gated work is paused until you decide.
+```
+
+That was GoshCoder refusing what the consultation permits. It was found with
+Claude Code (Opus) advising Muse Code; the reply was thrown away unrecorded,
+so which of the three tools it had used cannot be said afterwards. Mistral
+Vibe as the advisor, which reads by asking, would have failed this way every
+time.
+
+Now the advisor follows the agent's turn through its reading to its answer,
+and what the agent wrote is the advice. What counts as reading is decided
+from each call as the bridge recorded it:
+
+| The agent | Reading? |
+| --- | --- |
+| reads a file of the project | yes, unless the file holds credentials (`.env`, a key, anything under `.ssh`, `.aws` or `.gnupg`) or lies outside the project |
+| searches (`Glob`, `Grep` and their like) | yes |
+| runs a shell command | only when every command on its line is one known to only read (`cat`, `ls`, `head`, `grep`, `rg`, `wc`, `git diff`, `git log`, `git status`, `git show`, `find` without an action, `Get-Content`, `Get-ChildItem`, `Select-String`, `Get-FileHash` and their like), nothing is written and nothing is started |
+| writes or edits a file, runs a build, a test, a script, the project's own code, anything that reaches another machine (`curl`), a `git` command that changes the repository or sends it somewhere, or a program GoshCoder does not know | no |
+| uses a tool with no counterpart here | no |
+
+When a reply comes with something that is not reading, the agent's turn is
+stopped and the reply is not taken. The advisor is asked **once** more, and
+told why:
+
+```text
+Advisor correction: your last reply was discarded, because you used a tool for more than reading the project (`edit` of src/lib.rs). In this consultation you may read the project's files and nothing else: nothing is to be changed or run, and files that hold credentials or lie outside the project are not yours to open. Do not use any tool now. Give your advice from the evidence already supplied to you above, and nothing else, in the format asked for.
+```
+
+If it then answers, the advice is passed on. If it does the same kind of
+thing again, the consultation fails as `invalid-response`, as it did before
+("…Both replies were discarded and no advice was taken."), and a required
+consultation pauses the session, as it did before. The correction is made
+once and is not one of the `retries` for transient failures. Nothing is
+approved by a reply that was discarded. An agent that goes on reading
+without answering is stopped after 40 calls and asked, once, to answer from
+the evidence. A model that is the advisor is offered no tools at all;
+if it writes a tool call it is corrected once in the same way.
+
+You are told what happened, with the advice, and it is kept with the
+consultation's record:
+
+| Notice | When |
+| --- | --- |
+| `The advisor looked at the project itself while it answered, with its own reading tools: read notes.txt.` | the agent read before it answered |
+| `The advisor's first reply was discarded: it used a tool of its own for more than reading the project (<what>). It was asked again and answered without tools.` | it did more than read, was corrected, and answered |
+| `… That call was carried out before it could be refused (<what>): a consultation is not to change or run anything, so look at what it did.` | the same, where the agent could not be held to reading from outside and had already done it |
+
+The last is the case of Antigravity, Kiro and OpenCode above, and it is why
+it is said in so many words: GoshCoder can discard the advice and say what
+was done; it cannot undo it. Nothing about how a consultation is started
+changed in 2.1.1: the same switches, every request for permission declined,
+no MCP servers.
+
+The advice handed to the working model used to end "it was given without
+access to the files or the ability to run anything". From an agent it now
+ends "it was given by a coding agent in a session that is only for reading:
+it may have read files in the project itself, and it was not to change or
+run anything."
 
 An agent that does the work can have any advisor, and the advisor is
 reached two ways:
@@ -1851,7 +1928,7 @@ are theirs.
   session GoshCoder opens may be refused as not signed in although `devin
   auth login` succeeded. Which of the two holds has not been tried.
 
-### Tested, simulated, not verified
+### How the agents are tested
 
 | | How |
 | --- | --- |
@@ -1867,8 +1944,10 @@ are theirs.
 | A command left running: the wait for its end (the result handed on to the agent, also when the wait ends while the next request is already asking; the wait stopped; the wait given up; an agent that reports no ends); Muse Code's call followed to its end, reported either way; an agent's calls recorded in the order it made them | unit tests of the bridge with a scripted driver (`src/agents.rs`), of the Muse Code driver against its in-memory agent (`src/agents_muse.rs`) and of the agent loop (`src/agent.rs`) |
 | A Ralph loop under Strict on a coding agent, unattended: tests left running, the wait, the review refused on stale evidence, the agent sent back, the review made, the next iteration started, the loop closed | `a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended` in `tests/driven_agents.rs`, with the `muse` stand-in doing the work and the `claude` stand-in advising. The other end-of-turn and loop tests are listed under the [advisor](#tested-simulated-not-verified-1) |
 | The same for every agent: under Strict in a Ralph loop, the review refused on stale evidence, the agent sent back, the tests run again, the review made, the loop moved on and closed, unattended | `every_agent_is_sent_back_for_fresh_evidence_reviewed_and_its_loop_moved_on` in `tests/driven_agents.rs`, through each of the eleven stand-ins in turn with another agent advising. What a turn's end does is decided above the bridges; only the wait for a command left running is Muse Code's |
-| **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex, Claude Code, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build or Devin themselves, or with a real account of any of them. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
-| Windows | compiled for, not run |
+| A consulting agent that reads the project with its own tools before it answers, each of the eleven in turn as the advisor; and one that changes a file in a consultation, corrected once, its first reply discarded and the user told | `every_agent_as_the_advisor_may_read_the_project_before_it_answers` and `an_advisor_that_changes_a_file_is_corrected_and_the_user_is_told` in `tests/driven_agents.rs`; the rule for what is reading, the single correction and its bound in unit tests (`src/advisor.rs`) |
+| A Ralph loop under Strict on Windows-style commands while a test goes on writing build output: PowerShell lines with `\` paths, the real tests logged under ignored `build\`, the evidence copied into `docs\` and hashed, the agent's own four requests for the review refused at no cost, one send-back, the review, the loop closed | `a_loop_goes_on_while_a_running_test_keeps_writing_ignored_build_output` in `tests/driven_agents.rs`: the `muse` stand-in does the work in a git repository that ignores `build/`, the `claude` stand-in advises, and a real process writes under `build/` every 20 ms until after the run has ended |
+| **In real use** | Muse Code doing the work with Claude Code (Opus) advising through its own sign-in, on Windows in PowerShell, with full permissions, under the Strict policy in a Ralph loop, on a real project. The two defects fixed in 2.1.1 were found there and nowhere else. The automated rows above drive stand-ins written from each vendor's documentation, through the shipped binary |
+| Windows | built and its tests run in CI; in real use as above |
 
 Where the documentation leaves something open, the code says what it does
 about it. For Copilot CLI and Kiro in particular, the vendors do not state
@@ -2161,6 +2240,61 @@ stale, because GoshCoder does not know which test covers which file. It is
 not complete: a command that changes files in a way the patterns do not
 recognise is seen only through git, and outside a repository not at all.
 
+**What a check is.** GoshCoder reads each command line by pattern, without
+running anything and without being told which shell it is for: a POSIX
+shell's, PowerShell's and `cmd`'s are all read. A command it does not know
+is followed as a check, which is what lets `./run-guest-tests.sh` or
+`.\run-guest-tests.ps1` count. Some things are never checks, however they
+end (2.1.1; until then all of these were recorded as checks, and a zero
+exit as a pass):
+
+- managing files: `cp`, `mv`, `rm`, `mkdir`, `chmod`, `copy`, `move`, `del`,
+  `Copy-Item`, `Move-Item`, `Remove-Item`, `New-Item` and their like;
+- hashing them: `sha256sum`, `md5sum`, `shasum`, `certutil`, `Get-FileHash`.
+  A hash says a file is what it is, and nothing about whether the code
+  works;
+- looking things up and saying them: `cat`, `ls`, `grep`, `dir`, `type`,
+  `where`, and PowerShell's `Get-`, `Select-`, `Where-`, `Sort-`,
+  `Measure-`, `Format-`, `Write-`, `Out-`, `ConvertTo-` commands and
+  `Test-Path`;
+- version control: `git`, whatever it is asked to do.
+
+PowerShell statements are read as what they are: `$out = python -m unittest`
+runs the tests; a value on its own (`"python exit=$LASTEXITCODE"`,
+`$LASTEXITCODE`), the head of a loop and a brace run nothing. `wsl …`,
+`cmd /c …`, `powershell -Command …` and `bash -c …` are read as the command
+they run.
+
+**Whose exit status it is.** A line's exit status is its last command's.
+A check followed by other commands that run whatever it did (`;`, a new
+line, `||`, a pipe) has not reported its own, unless the line hands it on:
+`&&` to the end of the line, `set -e` at its head, `; exit $?`,
+`|| exit 1`, or PowerShell's `if ($LASTEXITCODE -ne 0) { exit … }`. Until
+2.1.1 only a pipe was treated so, and `cargo test; echo done` passed on the
+strength of `echo`. Where the status is not the check's own, its result is
+read from its output: the failure lines of the common tools, and a status
+the line printed for itself (`exit=1`, `python exit=1`, `rc=2`,
+`exit code: 1`). When nothing there says it failed, the advisor is told
+exactly that and no more:
+
+```text
+`python -m unittest`: no failure seen in its output (its own exit status was not reported: it was piped on, or other commands ran after it) on its last run; current: no file has changed since
+```
+
+**Started and not waited for.** `Start-Process` without `-Wait`,
+`Start-Job`, `cmd`'s `start` and a trailing `&` come back at once. What they
+started is recorded as "started and left running; how it ended was never
+reported, so it is neither a pass nor a failure".
+
+**The state of the files.** The comparison through git is of a fingerprint:
+the commit, the whole of the tracked changes, and the name, size and
+modification time of each new file git does not track. Files git ignores
+are in none of it. Since 2.1.1 a new file that is output and not the
+project's (the next section says which) is left out too: a test still
+running goes on writing its log and its results, and until then each look
+at the files found them "changed" and made the checks stale again, for as
+long as the test ran.
+
 ### What counts as a change to the code
 
 Until 2.1.0 every write counted. A script written to `/tmp`, a Ralph loop's
@@ -2177,27 +2311,64 @@ project's code does either. Not counted:
   `.kimi`, `.vibe`, `.opencode`, `.grok`, `.devin`, `.copilot`). `.github`
   is not bookkeeping. The same paths are left out of the git comparison
   that catches changes nobody recorded.
-- **Generated output the project ignores**: a path that reads as build or
-  test output (under `target`, `node_modules`, `dist`, `build`, `out`,
+- **Build and test output that is not the project's to keep**: a path that
+  reads as output (under `target`, `node_modules`, `dist`, `build`, `out`,
   `obj`, `coverage`, `__pycache__`, `.pytest_cache`, `logs` and the like,
-  or ending `.log`, `.pyc`, `.o`, `.class` and a few more) **and** that git
-  says the project ignores (`git check-ignore`). Both are required: `.env`
-  is ignored and is still code, and `target/x` in a project that does not
-  ignore `target` is still code. This is asked for a `write` or an `edit`
-  that names the path, not for a shell command.
-- **A shell command whose targets are all temporary or bookkeeping**: a
-  redirect, `mkdir`, `touch`, `tee`, `rm`, `rmdir`, `mv`, `chmod`, `chown`,
-  `truncate`, and `cp`, `ln` or `install` by their destination (the `-t`
-  forms stay a change). For a command, temporary means `/tmp`, `/var/tmp`,
-  `/private/tmp`, a path under `/dev` or `/proc`, or one written with
-  `$TMPDIR`.
+  or ending `.log`, `.pyc`, `.o`, `.class` and a few more) **and** of which
+  git says one of three things:
+
+  | Git says | Example |
+  | --- | --- |
+  | the project ignores it (`git check-ignore`) | `build/out/run.log` with `build/` in `.gitignore` |
+  | it lies in a directory of that kind in which the project tracks no file at all (`git ls-files`) | `build/out/result.json` where nothing under `build/` was ever committed |
+  | it is a file of that kind which the project does not track | `asan.4242.log` at the top of the workspace |
+
+  2.1.0 had the first only. Both halves are required: `.env` is ignored and
+  is still code; a file the project tracks is the project's wherever it
+  lies; and a new file in a directory called `build` where the project
+  keeps other files is one of the project's. Outside a git repository
+  nothing can be asked, and everything is the project's.
+- **A shell command that writes only such files.** The files a command
+  writes are read off its line: where its output is redirected, and what
+  it copies to, creates, moves or removes (`tee`, `mkdir`, `touch`, `rm`,
+  `mv`, `cp`, `ln`, `install`, `chmod`; `Copy-Item`, `Move-Item`,
+  `Remove-Item`, `New-Item`, `Set-Content`, `Add-Content`, `Out-File`,
+  `Tee-Object`, `copy`, `move`, `del`, and what `Start-Process` redirects
+  to). Each is then judged as a `write` of that file would be: temporary,
+  bookkeeping, output, or the project's. Until 2.1.1 the rule for output
+  was not applied to commands at all, so a test run with its output sent
+  to a log (`cargo test > build/test.log`) was a change to the files, and
+  was reported as "rewrites files; not a verification". Output sent
+  nowhere (`/dev/null`, `$null`, `NUL`) writes nothing. For a command,
+  temporary also means a path written with `$TMPDIR`, `$env:TEMP`,
+  `$env:TMP` or `%TEMP%`. A command that changes files it does not name
+  (a formatter, `sed -i`, `git checkout`, an archive unpacked, `cp -t`) is
+  a change, as before.
+
+**A path by any of its names.** A file is the same file however a command
+names it. For a project on a Windows drive these are one file:
+`build\out\run.log`, `C:\Users\me\proj\build\out\run.log`,
+`c:\users\me\PROJ\build\out\run.log` (Windows does not tell the cases
+apart), `/mnt/c/Users/me/proj/build/out/run.log` (as WSL names it),
+`/c/Users/me/proj/…` (Git Bash) and `/cygdrive/c/Users/me/proj/…`. A project
+kept inside WSL is the same under `\\wsl.localhost\<name>\…`, `\\wsl$\<name>\…`
+and its own Linux path. Until 2.1.1 a backslash in a command was read as a
+POSIX shell reads it, as an escape, and dropped: `build\out\run.log` became
+`buildoutrun.log`, which was nothing GoshCoder knew. Temporary directories
+are recognised under their Windows and WSL names as well
+(`…\AppData\Local\Temp\…`, `C:\Windows\Temp\…`,
+`\\wsl.localhost\<name>\tmp\…`).
 
 The rule is conservative: whatever cannot be told apart from code is code.
 A risk a path carries is a risk whatever kind of file it is, so a protected
 path or a dependency manifest is high-risk even where writing it is not
 counted as a change. `git commit` still counts as a change, on purpose: a
 hook may rewrite files, and the git comparison moves with `HEAD`. Tests run
-before a commit are therefore stale after it.
+before a commit are therefore stale after it. So does copying a result into
+the project's documentation after the tests ran (`Copy-Item build\out.json
+docs\evidence\out.json`): `docs` is the project's, the copy is a change,
+and the tests are asked for again. That is the rule, and 2.1.1 did not
+change it.
 
 This holds for every primary, a model that uses GoshCoder's own tools
 included: under Strict a `write` to `.ralph/task.md` or `/tmp/x.sh` is no
@@ -2243,11 +2414,26 @@ advisor), the run is kept going for it.
   turn ends.
 
 **Bounds.** A refusal on the evidence sends nothing to the advisor and
-counts against no limit. The primary is sent back at most three times for
+counts against no limit, however often the primary asks. What is bounded is
+how often GoshCoder sends the primary back for it: at most three times for
 one review, and only while the evidence changes in between: a primary that
-comes back with no file changed, no check run and nothing new from you is
-not asked the same thing a second time. The count starts again when a
-review is made or when you say something.
+was sent back and comes back with no file changed, no check run and nothing
+new from you is not asked the same thing a second time. The count starts
+again when a review is made or when you say something.
+
+Until 2.1.1 the three were counted at each refusal, whoever had asked. An
+agent that asked for the review itself three times in the middle of its
+turn, on evidence that was not ready, had used them up without being sent
+back once; so had one refused only because a check was still running. Now:
+
+| What happened | Counted against the three |
+| --- | --- |
+| the primary asked for the review and was refused | no |
+| its turn ended with the review owed and the evidence stale, and GoshCoder sent it back | yes |
+| it was told to wait for a check that is still running | no: that is counted apart, three times at most, after which a running check no longer stands in the way and is reported as having no result |
+
+A primary refused when it asked, whose turn then ends with the evidence as
+it was, has not been sent back yet, and is, then.
 
 **When it stops** with the review still owed, you are told what is owed and
 why. For example, after an agent came back without rerunning its check:
@@ -2255,6 +2441,12 @@ why. For example, after an agent came back without rerunning its check:
 ```text
 A final review is still required for this task, and it was not made: the last check, `cargo test`, ran before the latest change to the files, so its result (pass) says nothing about the code as it is. Run it again. The primary model was sent back once to bring the evidence up to date. Your next message goes on with this task; once the evidence is current, the review is asked for again, or run /advisor consult to ask for it yourself.
 ```
+
+Where it was refused when it asked and never sent back, the middle sentence
+reads `The primary model was told so when the review was asked for, and
+ended its turn with the evidence as it was.` instead. In place of `(pass)`
+the result may read `(failure)` or `(no failure seen)`: see
+[Evidence that goes stale](#evidence-that-goes-stale).
 
 A task that owes a review asked for on an agent's behalf, or one refused on
 the evidence, goes on with your next message. It is the same task, with the
@@ -2347,6 +2539,16 @@ named for what you can do about them: `not-configured`, `unknown-model`,
 `not-authenticated`, `auth-mismatch`, `auth-expired`, `rate-limited`,
 `network`, `timeout`, `context-too-large`, `invalid-response`, `unsupported`,
 `cancelled`, `limit-reached`, `not-ready`, `provider-error`.
+
+`invalid-response` is a reply that is not advice. One kind of it is given a
+second chance (2.1.1): an advisor that used a tool for something a
+consultation may not do, or wrote a tool call where it has no tools, is
+told why its reply was discarded and asked once more to answer from the
+evidence without tools. A second such reply fails the consultation. This is
+one corrective request, not one of the `retries`, and it is not repeated.
+A coding agent that is the advisor and reads the project with its own
+reading tools has done nothing wrong and is not corrected: see
+[As the advisor, and with the advisor](#as-the-advisor-and-with-the-advisor).
 
 `onUnavailable` decides what follows a consultation that could not happen:
 `continue` (carry on, with a warning in the transcript), `pause` (stop and ask
@@ -2479,7 +2681,7 @@ real advisor improves a real model's work, and at what cost in time and
 quota, is what the second command measures on your own accounts; nothing here
 assumes the answer.
 
-### Tested, simulated, not verified
+### How the advisor is tested
 
 | | How |
 | --- | --- |
@@ -2492,7 +2694,11 @@ assumes the answer.
 | The sequence in which the defect was seen: tests started in the background, the turn ending while they run, the wait, the review refused, the agent sent back, the tests rerun, the review made, the loop moved on; and the run stopped by the user while the tests are waited for, while the agent reruns them, and while the advisor reviews | two tests through the real bridge, agent loop, advisor and loop with a scripted driver (`src/advisor_runtime.rs`), and one through the shipped binary with the `muse` and `claude` stand-ins (`tests/driven_agents.rs`) |
 | The same flow through the shipped binary, HTTP transport, fullscreen and line interfaces | run by hand and by `advisor-eval.py --mock` against a local scripted gateway; the first step of each two-step review was checked on the wire to carry nothing of the proposal |
 | Expired logins, rate limits, outages, timeouts, malformed replies | simulated provider responses |
-| **Real providers** | **not verified.** No run has been made with a real subscription or API account on either side. The advisor sends requests through the same code path as the primary model, so a provider that works as one should work as the other, but that is an expectation, not a result |
+| What a command line is (2.1.1): Windows path separators, the files a command writes, what is never a check, PowerShell statements, whose exit status a line's is, things started and not waited for, a path by its Windows and WSL names, what is called reading | deterministic unit tests of the tracker and its reader (`src/advisor_policy.rs`), on the PowerShell lines of the session in which the defect was seen |
+| What is counted (2.1.1): a refusal is not being sent back; waiting for a check still running uses none of the three | the same |
+| What is the project's (2.1.1): a test run logged under ignored output, under output where nothing is tracked, to an untracked log; under a directory where the project keeps files; to a tracked log; the fingerprint while output keeps changing | tests in a real git repository (`git_says_whether_what_a_command_wrote_is_the_projects`, `output_a_running_test_keeps_writing_does_not_move_the_fingerprint`, `a_review_rests_on_the_tests_not_on_a_listing_of_hashes` in `src/advisor_runtime.rs`) |
+| An advisor that uses a tool (2.1.1): an agent that reads and is heard, one that does more and is corrected once, one that does it twice, a model that writes a tool call | unit tests with a scripted agent through the real bridge (`src/advisor.rs`), and through a session (`src/advisor_runtime.rs`) |
+| **In real use** | Claude Code (Opus) as the advisor through its own sign-in, to Muse Code, under Strict in a Ralph loop on Windows: see the table under [How the agents are tested](#how-the-agents-are-tested). The rows above use scripted responses and stand-ins |
 
 ### Limits worth knowing
 
@@ -2502,10 +2708,17 @@ assumes the answer.
 - "Subsystem" is a path heuristic, and architectural significance is not
   detected at all.
 - What is a change to the code is told from the path and, for build output,
-  from git's ignore rules. Code that a project keeps under an ignored
-  directory with a build-output name (`build/`, `out/`) is not counted as
-  code. Not every stale situation is detected: see
-  [Evidence that goes stale](#evidence-that-goes-stale).
+  from what git ignores and tracks. Code that a project keeps under an
+  ignored directory with a build-output name (`build/`, `out/`) is not
+  counted as code, and neither is a new file under such a directory in
+  which the project has committed nothing yet. Not every stale situation is
+  detected: see [Evidence that goes stale](#evidence-that-goes-stale).
+- A program GoshCoder does not know is followed as a check, so a command
+  that is not a test can still be the newest "check". The advisor is shown
+  every check by name with whether it is current, and judges. The list of
+  what is never a check is a list.
+- The gate for risky commands knows `rm -rf` and its like; it does not know
+  PowerShell's `Remove-Item -Recurse`.
 - A check an agent left running counts only once its end is confirmed, and
   only Muse Code's are followed to their end. For the other agents the
   advisor is shown such a check as started, with no result, and is left
@@ -2649,9 +2862,10 @@ output schemas and annotations are ignored. A server lists at most 256
 tools here, and a tool whose input schema is over 64 KiB is left out and
 said to be.
 
-Nothing here has been run against a real MCP server: it is tested against a
-stand-in (`tests/mcp/server.py`) and an HTTP server inside the tests, so
-what passes shows that GoshCoder does what the protocol asks of a client.
+The tests for this run against a stand-in server (`tests/mcp/server.py`)
+and an HTTP server inside the tests. GoshCoder's own helper, which is an MCP
+server it hands to a coding agent, has carried the advisor's consultations
+for Muse Code in real use.
 
 ## Local resources
 
@@ -2870,16 +3084,12 @@ the reason. What remains worth knowing:
   parts were not tried by hand; `install.ps1` is only parse-checked.
 - `/tree` still records a synthetic branch summary where pi writes one only
   on request.
-- The model advisor has not been run against a real provider account on
-  either side. It is tested with scripted model responses and against a
-  scripted local gateway through the shipped binary; see
-  [Tested, simulated, not verified](#tested-simulated-not-verified).
-- The eleven coding agents GoshCoder runs (Muse Code, Antigravity, Codex,
-  Claude Code, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe,
-  OpenCode, Grok Build, Devin) have not been run for real either: each is
-  tested against a stand-in written from its vendor's documentation. Expect
-  the first real run of each to turn something up. Known limits besides
-  that: Antigravity, Kiro and OpenCode cannot be held to reading from
+- The coding agents GoshCoder runs, and the advisor with them: Muse Code
+  doing the work with Claude Code (Opus) advising has been run on a real
+  project, on Windows, under Strict in a Ralph loop, and the two defects
+  fixed in 2.1.1 came out of it. The automated suite drives a stand-in for
+  each of the eleven agents, written from its vendor's documentation. Known
+  limits: Antigravity, Kiro and OpenCode cannot be held to reading from
   outside them, so a consultation or a plan with one of them rests on what
   it is told (see **As the advisor, and with the advisor**); OpenCode asks
   about almost nothing unless your own OpenCode permissions make it, so the
@@ -2888,8 +3098,8 @@ the reason. What remains worth knowing:
   that relies on its stored sign-in, and xAI's terms could not be read (both
   under **The vendors' terms**); the advisor's holds before a step do not
   apply inside an agent's turn; an agent's models appear in `/model` only
-  after its first session; on Windows the code is compiled and not run, and
-  stopping a Claude Code turn there ends its run and resumes the session.
+  after its first session; on Windows, stopping a Claude Code turn ends its
+  run and resumes the session.
 - Commands a coding agent leaves running in the background (2.1.0): only
   Muse Code's are followed to their end. The other ten agents do not report
   such ends in a form GoshCoder reads, so a command one of them leaves
@@ -2899,15 +3109,16 @@ the reason. What remains worth knowing:
   ends (a "wake turn") is not handled: only the command's end is read. A
   command still running after 30 minutes is given up on and recorded as
   neither a pass nor a failure, and stays so if its end is reported later.
-  None of this was run against a real agent:
-  how the real Muse Code reports such an end is taken from the type
-  declarations in Meta's published SDK, not observed. See
+  How Muse Code reports such an end is taken from the type declarations in
+  Meta's published SDK. A command started so that nothing can follow it
+  (`Start-Process`, `Start-Job`, `start`, a trailing `&`) is never followed,
+  for any agent: it is recorded as started, with no result. See
   [Commands an agent leaves running](#commands-an-agent-leaves-running).
-- A Ralph loop on a coding agent, the end-of-turn review being asked for
-  again, and the rule for what counts as a change to the code (all 2.1.0)
-  are tested against scripted stand-ins only, like the rest. Not every
-  stale or risky situation is detected: shell commands are read by pattern,
-  and a change nobody recorded is seen only through git.
+- Not every stale or risky situation is detected: shell commands are read
+  by pattern, a program GoshCoder does not know is followed as a check, and
+  a change nobody recorded is seen only through git. The reading of
+  PowerShell and `cmd` lines is new in 2.1.1 and covers the common commands,
+  not the languages.
 - The three logins removed in 1.3.0 (`grok-cli`, the Claude Pro/Max login of
   `anthropic`, the device login of `meta`) took with them the Grok CLI
   extras that had no counterpart elsewhere: several accounts with rotation,
@@ -2916,8 +3127,7 @@ the reason. What remains worth knowing:
 - The sign-ins removed in 2.0.0 (`openai-codex`, `github-copilot`, and those
   of `xai` and `kimi-coding`) leave no way to use a ChatGPT, Copilot, Grok
   or Kimi Code plan except through its agent (`codex-cli`, `copilot-cli`,
-  `grok-build`, `kimi-cli`), and those agents are among the eleven that have
-  not been run for real. What a model reached that way can do is the
+  `grok-build`, `kimi-cli`). What a model reached that way can do is the
   agent's to say: GoshCoder's own tools, its workspace confinement and the
   advisor's holds before a step do not apply inside an agent's turn. A
   Copilot plan's models are no longer bundled or listed by GoshCoder: they

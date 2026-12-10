@@ -978,7 +978,9 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
         // A quoted word alone is a program only where it names a file
         // (`"$PWD/run-tests.sh"`); a sentence in quotes is said, not run.
         let said = literal && (first.contains(char::is_whitespace) || !first.contains(['/', '\\']));
-        if operator_next || (words.len() == 1 && (said || (!literal && is_powershell_value(first))))
+        let value = literal || is_powershell_value(first);
+        if (value && operator_next)
+            || (words.len() == 1 && (said || (!literal && is_powershell_value(first))))
         {
             return None;
         }
@@ -7102,6 +7104,10 @@ mod tests {
             ("if ($LASTEXITCODE -ne 0) { exit 1 }", None),
             ("foreach ($f in $files) {\n    Get-FileHash $f\n}", None),
             ("for f in a b; do cat $f; done", None),
+            // A program given `-` to read from is still a program.
+            ("python - <<'EOF'\nprint(1)\nEOF", Some("python")),
+            (r#""{0} of {1}" -f $done, $all"#, None),
+            ("$total = $a + $b", None),
             ("Invoke-Pester -Path tests", Some("invoke-pester")),
             (
                 r".\scripts\run-tests.ps1 -Suite unit",

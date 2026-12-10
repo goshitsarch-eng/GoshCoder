@@ -29,18 +29,24 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.1.0 (2026-12-10): see **2.1.0**, **2.0.0**, **1.3.0**,
-**1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0 overhaul**
-below. 2.1.0 is a fix to the advisor's end-of-turn review, to Ralph loops and
-to the coding agents GoshCoder runs; it adds nothing to the two ways 2.0.0
-leaves of reaching a model. The
+State for 2.1.1 (2026-12-10): see **2.1.1**, **2.1.0**, **2.0.0**,
+**1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
+overhaul** below. 2.1.1 is two fixes found in real use (Muse Code at work
+on Windows with Claude Code advising, under Strict, in a Ralph loop): an
+agent that is the advisor may read, and what a command line is taken to be.
+2.1.0 is a fix to the advisor's end-of-turn review, to Ralph loops and
+to the coding agents GoshCoder runs; neither adds anything to the two ways
+2.0.0 leaves of reaching a model. The entries below are a record of each
+release as it stood: where an older one says no real agent had been run,
+that was so then. The
 handbook is still the 0.7.0 edition, plus the two Advisor units and their
 screenshots, which describe the advisor as 1.0.0 ships it, the agents unit,
 which describes 1.3.0, and its units on logins, providers and web search,
 which were brought to 2.0.0; what the Ralph, Advisor and agents units say
 of a turn's end, of loops on an agent and of commands left running, and
-the troubleshooting entries for the new notices, were brought to 2.1.0. Its
-**Audit findings** chapter ends every finding with its resolution.
+the troubleshooting entries for the new notices, were brought to 2.1.0, and
+to 2.1.1 for the two fixes. Its **Audit findings** chapter ends every
+finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -423,6 +429,173 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.1.1, 2026-12: an advisor that reads is heard, and a hash is not a test
+
+Two fixes to what was already there: no new feature, setting or command,
+and nothing about Strict or about freshness relaxed. Both were found by
+running it for real, which the test suite had not done: Muse Code doing the
+work on Windows in PowerShell with full permissions, Claude Code (Opus)
+advising through its own sign-in, the Strict policy, a Ralph loop, on a
+real project. Documented in the reference under **As the advisor, and with
+the advisor**, **Evidence that goes stale**, **What counts as a change to
+the code**, **At the end of a turn**, **Limits and failures** and **Known
+gaps**.
+
+**1. An agent that is the advisor may read.**
+
+- **As it was seen.** `Advisor: unavailable (invalid-response): The advisor
+  tried to call a tool instead of giving advice; its reply was discarded.`
+  The consultation was one the policy required, so the session paused and
+  the loop was held.
+- **What was behind it.** `advisor::Service::attempt` refused any reply
+  with a `ToolCall` block in it. That is right for a model, which is
+  offered no tools. A coding agent consulted as the advisor answers through
+  the bridge, in a session of its own that may only read, and the bridge
+  reports each call the agent makes with its own tools as a call already
+  made and returns at that step (`Step::Tools`). Claude Code is started for
+  a consultation with exactly `Read`, `Glob` and `Grep`
+  (`READING_TOOLS` in `src/agents_claude.rs`): the first time it used one,
+  its advice was thrown away. So the answer to "did the bridge reject
+  permitted reading" is that the bridge reported it correctly and the
+  advisor service misread the report. Which of the three tools it was
+  cannot be said afterwards, since the reply was discarded unrecorded.
+- **What it does now, which is the part to keep.** `Service::follow` in
+  `src/advisor.rs` follows such a turn to its end: for each mirrored call
+  it waits for the call's result (`Bridge::made_call`) and asks the next
+  step, and what the agent wrote is the advice. `reading(call)` decides
+  what a call was, from the call as the bridge recorded it
+  (`agents::localized`): a `read` of a project file that is not a secret
+  (`is_secret_path`) and not outside the project; a `grep`; a `bash` only
+  when `advisor_policy::looks_up_only` says every command on the line is
+  one known to only read. That last is an allow-list (`READERS`,
+  `GIT_READERS`), on purpose: the first version asked only that the line
+  not be a known check or a known change, which let `git push` and `curl`
+  through as "reading". Everything else is not reading, including whatever
+  is not recognised.
+- **The correction is one, and it approves nothing.** A reply that comes
+  with something other than reading is `Stopped::Misused`: the agent's turn
+  is stopped (`Bridge::stop_consultation`: interrupt, wait
+  `interrupt_grace`, close the session if it will not stop), the reply is
+  discarded, and `Service::send` asks once more with a message that begins
+  `CORRECTION_PREFIX` ("Advisor correction"). `MAX_TOOL_CORRECTIONS` is 1.
+  It is counted apart from the `retries` for transient failures, and a
+  second misuse is the old `invalid-response` failure with both replies
+  discarded, so a required consultation still pauses. A model that writes a
+  tool call gets the same single correction. An agent that keeps reading
+  without answering is stopped at `MAX_ADVISOR_READS` (40).
+- **Said to the user.** `Outcome::notes`, kept as `Record::notes` and shown
+  as notices after the record is written: what the advisor read; that a
+  first reply was discarded; and, where an agent that cannot be held to
+  reading had already done what it should not, that the call "was carried
+  out before it could be refused". That last matters: for Antigravity, Kiro
+  and OpenCode nothing here can prevent it, and saying so is all there is.
+  The footer on the advice no longer tells the working model that an agent
+  advisor had no access to the files.
+- **Not changed.** How a consultation is started: the same switches, every
+  request for permission declined, no MCP servers. `is_secret_path` now
+  reads `\` as well as `/` (`C:\Users\x\.ssh\config` was not a secret
+  before), and `agents::path_under` ignores case on Windows.
+
+**2. Evidence freshness.**
+
+- **As it was seen.** On every request for the final review, while a
+  sanitizer test was still running and writing under `build\`, a refusal
+  naming as "the last check" the signature
+  `copy-item && get-filehash && select-object`, which "ran before the
+  latest 4 changes to the files, so its result (pass) says nothing about
+  the code as it is"; then "The primary model was sent back 3 times",
+  Ready, and the loop held.
+- **What was behind it, six things**, each reproduced by a failing test
+  before anything was changed (`scratchpad` notes are gone; the tests are
+  the record):
+  1. `analyze_shell` followed every program it did not know as a check.
+     `Copy-Item`, `Get-FileHash`, `Select-Object` were not known. Nor were
+     `sha256sum`, `cp`, or `git add`.
+  2. `segments` read `\` as a POSIX escape and dropped it, so no Windows
+     path survived the lexer.
+  3. `written_kind` and the question to git were applied to `write` and
+     `edit` only. A redirect into the tree made the whole line `mutating`,
+     which bumped the epoch and set `verifies: false`. The real test run
+     was therefore never the evidence, and each rerun added a "change".
+  4. `exit_reliable` was false only for a pipe. `a; b` took `b`'s status
+     for `a`'s.
+  5. `evidence_not_ready` counted every refusal, whoever asked and for
+     whatever reason. Muse Code asking for the review itself three times in
+     one turn used the allowance up.
+  6. `read_workspace`'s fingerprint took the size and mtime of every
+     untracked file that was not ignored. A log being appended to moved it
+     on every look, and `observe_workspace` called that a change.
+  Run the other way round the same defects are worse: with the hash
+  listing as the newest "check" and current, the final review was made and
+  passed on it, with the tests stale. The end-to-end reproduction showed
+  that on 2.1.0.
+- **The reader, `src/advisor_policy.rs`.** `segments` now keeps how each
+  simple command is joined to the next (`Join`), which words were quoted,
+  and reads `\` as a path separator inside a word before what a file name
+  is made of (`begins_path_part`); `written_for_windows` settles only the
+  ambiguous case of `\` before a space. `simple` reads a statement as a
+  command or as nothing (an assignment's right side, a value, a loop head,
+  a brace), and unwraps `wsl`; `nested_script` unwraps `bash -c`,
+  `cmd /c`, `powershell -Command`, `eval`. `is_routine` is `ROUTINE` plus
+  `NOT_CHECKS` plus `powershell_routine` (by verb, with `Test-` and
+  `Invoke-` decided by name), and `git` always. `changes` returns
+  `Change::{Nothing, Unnamed, Files}`, and `Shell` carries `writes` and
+  `opaque`: `mutating` is still the lexical answer, and it is
+  `Tracker::classify` that clears it when every write is named and none is
+  the project's code. `reports_exit` is the rule for whose status a line's
+  is. `started` is `Start-Process`, `Start-Job`, `start`.
+- **Keep `mutating` lexical in `analyze_shell`.** The advisor's rule for a
+  consulting agent's shell (`looks_up_only`) and the risk gate read it
+  without a tracker, and for them a log under `build/` is still a write.
+- **What is the project's.** `normalize_path` knows a root by all its
+  names (`root_names`: `C:/…`, `/mnt/c/…`, `/c/…`, `/cygdrive/c/…`,
+  `//wsl.localhost/<name>/…`, `//wsl$/…`) and ignores case where the root
+  is on a Windows drive. In `src/advisor_runtime.rs`, `generated_candidates`
+  takes the paths a call writes that read as output, and
+  `not_the_projects` asks git: ignored (`check-ignore`), or in a directory
+  of output where nothing is tracked, or an untracked file with an output
+  extension (`GitAnswers::tracks`, `git ls-files`, cached per look and
+  capped). Git is asked outside the session's lock. The same
+  `untracked_output` leaves such files out of the fingerprint. Where git
+  cannot answer, the file is the project's.
+- **What is counted.** `Reverify` has `attempts` (send-backs for stale
+  evidence), `waits` (send-backs to wait for a running check, bounded
+  apart) and `sent` (the evidence stamp at the last send-back).
+  `evidence_not_ready` records a refusal and re-arms the end-of-turn
+  flags; it counts nothing. `sent_back_for_evidence` counts, and is called
+  where the sending is done: `consult_for_agent` for an agent, and
+  `end_of_turn_need` for a model when it nudges after a refusal. The
+  progress rule compares against `sent`, not against the last refusal, so
+  a primary refused when it asked and then idle is sent back once, and one
+  already sent back and idle is not asked again. `MAX_EVIDENCE_RETRIES` is
+  still 3.
+- **`Check::reliable`.** A check whose exit status was not its own and
+  whose output showed no failure is reported as "no failure seen in its
+  output", not "passed". `output_reports_failure` also reads a status the
+  line printed (`echoes_failed_exit`).
+- **Tests.** Fix 1: eight in `src/advisor.rs`, two in
+  `src/advisor_runtime.rs`, and through the binary
+  `every_agent_as_the_advisor_may_read_the_project_before_it_answers` and
+  `an_advisor_that_changes_a_file_is_corrected_and_the_user_is_told`
+  (stand-in switches `FAKE_ADVISOR_READS`, `FAKE_ADVISOR_WRITES`). Fix 2:
+  eleven in `src/advisor_policy.rs` on the session's own PowerShell lines;
+  four in `src/advisor_runtime.rs` in real git repositories; and
+  `a_loop_goes_on_while_a_running_test_keeps_writing_ignored_build_output`
+  through the binary, where the `muse` stand-in plays the session (the
+  words "sanitizer suite") and `tests/agents/programs/output_writer.py`
+  really writes under `build/` every 20 ms from the first turn until after
+  the run. The harness plants a repository with `@git`. 1,054 unit tests
+  and one ignored timing report, 30, 23 through the binary, 2 for MCP.
+- **Run for real, and not.** The pairing above is the only one this file
+  can speak for. The stand-ins are written from the vendors'
+  documentation, and both of these defects sat exactly where a stand-in
+  and the real program differ: the stand-in advisor did not read before it
+  answered, and no stand-in spoke PowerShell. Each now does.
+- **Left alone, on purpose.** A program the reader does not know is still
+  a check; that is what lets a project's own test script count. The risk
+  gate does not know `Remove-Item -Recurse`. A pending check still stops
+  standing in the way once the primary has been told to wait for it.
 
 ### 2.1.0, 2026-12: a refused review sends the work back, a loop on an agent goes on, and a command left running is waited for
 

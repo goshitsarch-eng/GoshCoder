@@ -150,10 +150,10 @@ Worth knowing before you turn it on:
 - It costs requests and time on both accounts. `scripts/advisor-eval.py`
   measures how much on your own tasks, with the advisor off, on, and with
   independent review.
-- The screenshot and the tests use scripted models on a local gateway. The
-  feature has not yet been run against real provider accounts; the
-  [reference](docs/reference.md#model-advisor) says exactly what was tested
-  and how.
+- The screenshot and the tests use scripted models on a local gateway. In
+  real use it has run with Claude Code advising Muse Code, under Strict; the
+  [reference](docs/reference.md#how-the-advisor-is-tested) says what is
+  tested and how.
 
 ## The coding agent you already have
 
@@ -208,7 +208,9 @@ it is given a `consult_advisor` tool and told so. That goes for all eleven
 agents. GoshCoder also asks the advisor to review when a turn that changed
 several files ends. If the agent's tests ran before its last change, that
 review is not made on stale results: the agent is sent back to run them
-again, and the review is asked for when it has.
+again, and the review is asked for when it has. A test's log under `build/`
+is not a change, a listing of file hashes is not a test, and an agent that
+is the advisor may read your project to answer, and nothing more.
 
 ![A session where the agent asked a question, was answered, and now asks before changing a file](docs/screenshots/agents.png)
 
@@ -253,10 +255,12 @@ Worth knowing:
   Kimi's (its subscription is "for interactive use only") and Mistral's
   (use through another program may be counted as API usage). xAI's legal
   pages could not be read when this was written.
-- It is tested against stand-ins written from each vendor's documentation
-  (the screenshot is one of them), not yet against any of the real agents.
-  ZCode and Cursor's command-line agent were looked at and not added; the
-  reference says why.
+- Muse Code doing the work with Claude Code advising has been run on a
+  real project, on Windows, under the Strict policy in a Ralph loop; 2.1.1
+  fixes the two defects that turned up there. The automated suite drives a
+  stand-in for each agent, written from its vendor's documentation (the
+  screenshot is one of them). ZCode and Cursor's command-line agent were
+  looked at and not added; the reference says why.
 
 ## Good to know
 

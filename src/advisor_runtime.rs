@@ -4552,6 +4552,104 @@ mod tests {
         );
     }
 
+    /// What a command writes is the project's or it is not, and git says
+    /// which. A test run whose output goes to a log is the evidence when
+    /// that log is build output: ignored, or in a directory build tools
+    /// write to where the project tracks nothing. Where the project keeps
+    /// files in a directory of that name, or the file is one it tracks, a
+    /// write there is a change to the project, as it always was.
+    #[test]
+    fn git_says_whether_what_a_command_wrote_is_the_projects() {
+        /// The files committed, the command, whether it changed the project.
+        type Case = (&'static [(&'static str, &'static str)], &'static str, bool);
+        let cases: [Case; 7] = [
+            // Ignored build output.
+            (
+                &[(".gitignore", "build/\n"), ("src/lib.rs", "fn a() {}\n")],
+                "cargo test > build/test.log 2>&1",
+                false,
+            ),
+            // Not ignored, and nothing of the project's is kept there.
+            (
+                &[("src/lib.rs", "fn a() {}\n")],
+                "cargo test > build/test.log 2>&1",
+                false,
+            ),
+            (
+                &[("src/lib.rs", "fn a() {}\n")],
+                r"cargo test 2>&1 | Tee-Object -FilePath build\out\unit.log",
+                false,
+            ),
+            // A log the project does not track, wherever it is written.
+            (
+                &[("src/lib.rs", "fn a() {}\n")],
+                "cargo test > test-run.log 2>&1",
+                false,
+            ),
+            // A directory with a build tool's name in which the project
+            // keeps files: what is written there is the project's.
+            (
+                &[("src/lib.rs", "fn a() {}\n"), ("build/ci.sh", "echo ci\n")],
+                "cargo test > build/results.txt 2>&1",
+                true,
+            ),
+            // A log the project tracks is one of its files.
+            (
+                &[
+                    ("src/lib.rs", "fn a() {}\n"),
+                    ("tests/expected.log", "ok\n"),
+                ],
+                "cargo test > tests/expected.log 2>&1",
+                true,
+            ),
+            // Nothing says this is output at all.
+            (
+                &[("src/lib.rs", "fn a() {}\n")],
+                "cargo test > docs/results.txt 2>&1",
+                true,
+            ),
+        ];
+        for (index, (files, command, changes)) in cases.into_iter().enumerate() {
+            let harness = driven_harness(
+                &format!("written-{index}"),
+                &[("policy", json!("strict"))],
+                |_| {},
+            );
+            if !repository(&harness.directory, files) {
+                return;
+            }
+            harness.script.primary([
+                call("muse_write", json!({ "path": "src/lib.rs" })),
+                call("muse_bash", json!({ "command": command })),
+                test_support::reply("Done, and the tests pass."),
+                // Sent back, where the command changed the project.
+                call("muse_bash", json!({ "command": "cargo test" })),
+                test_support::reply("Ran them again."),
+            ]);
+            harness.script.advisor([
+                Reply::Advice(test_support::SOUND),
+                Reply::Advice(test_support::SOUND),
+            ]);
+            harness.prompt("Tidy the library");
+
+            let requests = lock(&harness.script.advisor_requests);
+            assert!(!requests.is_empty(), "{command}: the review was made");
+            let brief = &requests[0].prompt;
+            assert!(brief.contains("`cargo test`"), "{command}: {brief}");
+            assert_eq!(
+                brief.contains("rewrites files; not a verification"),
+                changes,
+                "{command}: {brief}"
+            );
+            drop(requests);
+            // Either way the review was made on a check that describes the
+            // files as they are, and nothing is left owing.
+            let snapshot = harness.prepared.advisor.overview().snapshot;
+            assert!(!snapshot.final_review_due, "{command}");
+            assert!(!snapshot.checks_stale, "{command}");
+        }
+    }
+
     /// An agent that asks for the review itself, several times over, on
     /// evidence from before its last change is refused each time, and each
     /// refusal costs nothing. Those are not the application sending it

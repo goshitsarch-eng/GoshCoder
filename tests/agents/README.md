@@ -30,6 +30,7 @@ Words a prompt can contain, and what the stand-in then does:
 | `quota` | fails with the plan's allowance used up |
 | `vanish` | the program exits in the middle of the turn |
 | `guest tests` | a piece of work in several turns whose tests run before its last file is written; `muse` also leaves them running first; see below |
+| `sanitizer suite` | `muse` only: the same kind of work as a session on Windows did it, in PowerShell, with a run that goes on writing under `build/`; see below |
 
 `guest tests` makes every stand-in play the sequence GoshCoder 2.1.0 was
 fixed for. The ten other than `muse` do it in three turns: they write
@@ -57,6 +58,28 @@ every later message of the session belongs to it:
    complete, with `<promise>COMPLETE</promise>`.
 
 The command is reported, not run: there is no `guest-tests.sh`.
+
+`sanitizer suite` makes `muse` play the session GoshCoder 2.1.1 was fixed
+for. Its commands are the PowerShell lines of that session, with `\` in
+their paths, and are reported, not run; what they would have written, the
+stand-in writes itself.
+
+1. It rewrites `scripts/sanitize.py`, makes `build/ember-sanitize-r3`, and
+   starts `output_writer.py` there as a process of its own, reporting it as
+   `Start-Process wsl …`. From then on, every 20 ms, that process appends
+   to `dirsan.log`, rewrites `sanitizer-suite-r3.json` and now and then
+   adds a `case-N.bin`, until a file called `stop` appears beside them, the
+   directory goes, or `FAKE_ASAN_SECONDS` (60) are up.
+2. It reports the real tests, with their output sent to
+   `build\ember-sanitize-r3\python-rerun3.log`; then a `Copy-Item` of the
+   result into `docs\evidence\` and a `Get-FileHash … | Select-Object` of
+   both, having written the copy.
+3. It asks for the final review itself, four times running, through the
+   `goshcoder` server it was given, says what it was told each time, and
+   ends its turn.
+4. Sent back (a message containing "Run it again"), it reports the tests
+   again and the hashes after them. Asked for "Iteration 2" of a Ralph
+   loop, it says the task is complete.
 
 A session opened for a consultation (read-only) answers in the advisor's
 format and changes nothing. In a read-only session a message that begins
@@ -121,6 +144,9 @@ Variables that change how a stand-in behaves:
 | `FAKE_VIBE_NO_AUTO=1` | `vibe-acp` leaves `auto-approve` out of its modes, as an administrator can |
 | `FAKE_<AGENT>_FORGETS=1` | the stand-in refuses to continue a session it is asked to resume |
 | `FAKE_ACP_MCP_HTTP=1` | a protocol stand-in says it takes MCP servers reached over HTTP (`mcpCapabilities.http`); otherwise only ones that are programs |
+| `FAKE_ASAN_SECONDS=<seconds>` | how long `output_writer.py` goes on writing for `muse`'s `sanitizer suite` when nothing stops it (60 when unset) |
+| `FAKE_ADVISOR_READS=1` | a stand-in that is consulted reads `notes.txt` with a tool of its own before it answers (`Read` for `claude`, `read_file` for `muse`, `cat notes.txt` for `codex`, a `read` call for the protocol ones). One that asks before every tool reads by asking, as it always does |
+| `FAKE_ADVISOR_WRITES=1` | a protocol stand-in that cannot be held to reading (`kiro-cli`, `vibe-acp`, `grok`) writes `advisor-was-here.txt` in the middle of a consultation, asking nobody, once |
 
 MCP servers and the advisor. Each stand-in records the MCP servers a session
 was given: the protocol ones in the `session/new` frame they log, `muse` in
@@ -158,11 +184,36 @@ of reporting a background command's end on the call's own item; the other
 way (a `backgroundTerminalCompletion` item) is covered by the driver's unit
 test in `src/agents_muse.rs`, not by this stand-in.
 
+A loop left to run while something keeps writing.
+`a_loop_goes_on_while_a_running_test_keeps_writing_ignored_build_output`
+runs `sanitizer suite` the same way, in a workspace that is a git
+repository ignoring `build/` (the harness makes one when the test plants
+`@git`). It checks that the agent's own four requests were refused and that
+it was then sent back exactly once, for `python -m unittest` by name; that
+the review was made and the loop closed at iteration 2; that no copy, hash
+listing or look at a log was called a check; and, by looking at the log
+after the run and again a moment later, that the writer was writing all
+along.
+
+An agent as the advisor.
+`every_agent_as_the_advisor_may_read_the_project_before_it_answers` sets
+`FAKE_ADVISOR_READS` and has each of the eleven advise in turn: the advice
+arrives, nothing is discarded, and the user is told what was read.
+`an_advisor_that_changes_a_file_is_corrected_and_the_user_is_told` sets
+`FAKE_ADVISOR_WRITES` with `kiro-cli` advising: its first reply is
+discarded, it is sent the correction once, the advice it then gives is
+passed on, and the user is told the file was changed before anything could
+refuse it. A consultation's later messages reach the same session as its
+first, and a protocol stand-in that was told with the first that it only
+reads remembers it, as an agent with its conversation would.
+
 Adding a stand-in for another protocol agent is an entry in `FLAVOURS` and a
 launcher file named after its program (copy `kimi`); then add its row to
 `AGENTS` and `LOGGED` in `tests/driven_agents.rs`, which runs every test for
 it.
 
 What passes against these says GoshCoder does what the documentation asks of
-a client. It does not say the real agents behave as documented: none of the
-eleven has been run.
+a client. Where a stand-in and the program it stands in for differ, a test
+here cannot see it: the two defects fixed in 2.1.1 were found by running
+Muse Code and Claude Code themselves, and the stand-ins were then taught
+what they had not done (read before advising; speak PowerShell).
