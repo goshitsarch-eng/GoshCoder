@@ -434,8 +434,11 @@ fn turn_end_step(
     if progress.loop_name.as_deref() != Some(state.name.as_str()) {
         *progress = Progress {
             loop_name: Some(state.name.clone()),
+            claimed: state.claimed_iteration,
             ..Progress::default()
         };
+    } else if progress.claimed.is_none() && state.claimed_iteration == Some(state.iteration) {
+        progress.claimed = state.claimed_iteration;
     }
     let called_tool = assistant
         .content
@@ -451,6 +454,7 @@ fn turn_end_step(
         .is_some_and(|iteration| iteration != state.iteration)
     {
         progress.claimed = None;
+        let _ = store.set_claimed_iteration(&mut state, None);
     }
     let keep = |state: ralph::LoopState, notice: Option<String>| {
         Some(Ok(Step {
@@ -463,13 +467,15 @@ fn turn_end_step(
         // a completion claim onto future turns.
         return None;
     }
+    let iteration = state.iteration;
     // A claim made earlier in this iteration and held still stands.
-    let claimed = marker || progress.claimed == Some(state.iteration);
+    let claimed = marker || progress.claimed == Some(iteration);
     if called_tool {
         // Not the end of the primary's turn. A marker beside a tool call is
         // a claim to weigh when the turn is over.
         if marker {
-            progress.claimed = Some(state.iteration);
+            progress.claimed = Some(iteration);
+            let _ = store.set_claimed_iteration(&mut state, Some(iteration));
             return keep(state, None);
         }
         return None;
@@ -481,6 +487,7 @@ fn turn_end_step(
     // earlier held completion claim), pause rather than completing the loop.
     if driven && ralph::has_blocked_marker(assistant) {
         *progress = Progress::default();
+        state.claimed_iteration = None;
         return Some(store.pause(&mut state).map(|()| Step {
             notice: Some(format!(
                 "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
@@ -499,6 +506,7 @@ fn turn_end_step(
         return match ask(true) {
             Clearance::Go => {
                 *progress = Progress::default();
+                let _ = store.set_claimed_iteration(&mut state, None);
                 if marker {
                     // The ordinary path closes it.
                     return None;
@@ -512,7 +520,8 @@ fn turn_end_step(
                 }))
             }
             clearance => {
-                progress.claimed = Some(state.iteration);
+                progress.claimed = Some(iteration);
+                let _ = store.set_claimed_iteration(&mut state, Some(iteration));
                 // A run the user stopped is not held by anything.
                 let stopped = queue.run_cancellation().is_cancelled();
                 let notice = (clearance == Clearance::Stop && !progress.held_said && !stopped).then(|| {

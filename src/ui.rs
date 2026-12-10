@@ -426,11 +426,24 @@ fn render_advisor_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
         } else {
             selected
         };
-        if anchor < first {
-            first = anchor;
-        }
-        if selected >= first + list_height {
-            first = selected + 1 - list_height;
+        if list_height >= 3 {
+            if anchor <= first && anchor > 0 {
+                first = anchor.saturating_sub(1);
+            } else if anchor < first {
+                first = anchor;
+            }
+            if selected + 1 >= first + list_height && selected + 1 < lines.len() {
+                first = selected + 2 - list_height;
+            } else if selected >= first + list_height {
+                first = selected + 1 - list_height;
+            }
+        } else {
+            if anchor < first {
+                first = anchor;
+            }
+            if selected >= first + list_height {
+                first = selected + 1 - list_height;
+            }
         }
     }
     first = first.min(lines.len().saturating_sub(list_height.min(lines.len())));
@@ -858,7 +871,7 @@ fn sidebar_line(line: &SidebarLine, width: usize) -> Line<'static> {
             Style::default().fg(GREEN),
         )),
         SidebarKind::Progress(percent) => {
-            let cells = 24usize;
+            let cells = 24usize.min(room.max(8));
             // Any use at all shows one cell, as the mockup's 1% bar does.
             let filled = if percent == 0 {
                 0

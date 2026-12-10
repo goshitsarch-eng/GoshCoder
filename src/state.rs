@@ -1053,6 +1053,7 @@ pub fn dynamic_palette_argument(input: &str) -> Option<&str> {
         "/thinking ",
         "/login ",
         "/resume ",
+        "/advisor arbitrator model ",
         "/advisor model ",
         "/advisor policy ",
         "/permissions ",

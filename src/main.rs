@@ -1602,6 +1602,8 @@ struct InteractiveView {
     resume_choices: Option<Vec<state::Suggestion>>,
     /// Models the advisor could be, cached while `/advisor model ` is typed.
     advisor_model_choices: Option<Vec<state::Suggestion>>,
+    /// Models the arbitrator could be, cached while `/advisor arbitrator model ` is typed.
+    arbitrator_model_choices: Option<Vec<state::Suggestion>>,
     /// A `/login` running inside the interface.
     login: Option<tui_login::LoginFlow>,
     /// A consultation or connection test the user started.
@@ -1615,15 +1617,22 @@ struct InteractiveView {
     advisor_pause_seen: bool,
 }
 
-/// The user's own request to the advisor, running on a worker thread.
+/// The user's own request to the advisor or arbitrator, running on a worker thread.
 struct AdvisorJob {
     receiver: Receiver<AdvisorJobResult>,
     cancellation: agent::CancellationToken,
 }
 
+enum AdvisorJobKind {
+    Consult(String),
+    TestAdvisor,
+    TestArbitrator,
+}
+
 enum AdvisorJobResult {
     Consulted(Box<Result<advisor_runtime::Consulted, advisor_runtime::Refused>>),
     Tested(Box<Result<advisor::TestReport, advisor::Failure>>),
+    TestedArbitrator(Box<Result<advisor::TestReport, advisor::Failure>>),
 }
 
 /// Reports a worker's outcome exactly once, including when the worker
@@ -1695,6 +1704,7 @@ impl Default for InteractiveView {
             login_choices: None,
             resume_choices: None,
             advisor_model_choices: None,
+            arbitrator_model_choices: None,
             login: None,
             advisor_job: None,
             advisor_question: false,
@@ -1793,18 +1803,38 @@ fn event_loop(
         {
             dirty = true;
         }
-        // A coding agent nothing has used for a while is stopped, off this
-        // thread: closing one can wait on the agent.
-        if last_rest.elapsed() >= AGENT_REST_CHECK {
-            last_rest = Instant::now();
-            if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
-                thread::spawn(move || bridge.rest_idle(agents::IDLE_LIMIT));
-            }
-        }
         let animating = app.streaming
             || view.turn_pending
             || view.background.is_some()
             || view.advisor_job.is_some();
+        // A coding agent nothing has used for a while is stopped, off this
+        // thread: closing one can wait on the agent. While idle, also refresh
+        // cached allowance snapshots for any already-running agents that
+        // officially support it (never spawns processes, rate-limited to 60s).
+        if last_rest.elapsed() >= AGENT_REST_CHECK {
+            last_rest = Instant::now();
+            if let Some(bridge) = agents::bridge().filter(|bridge| bridge.has_sessions()) {
+                if !animating {
+                    let state = prepared.runtime.agent().state();
+                    if agents::is_agent_api(&state.model.api) {
+                        bridge.maybe_refresh_allowance(&state.model.provider);
+                    }
+                    let overview = prepared.advisor.overview();
+                    if overview.settings.enabled {
+                        let adv = overview.settings.target();
+                        if !adv.provider.is_empty() {
+                            bridge.maybe_refresh_allowance(&adv.provider);
+                        }
+                        if overview.settings.arbitrator.enabled
+                            && !overview.settings.arbitrator.provider.is_empty()
+                        {
+                            bridge.maybe_refresh_allowance(&overview.settings.arbitrator.provider);
+                        }
+                    }
+                }
+                thread::spawn(move || bridge.rest_idle(agents::IDLE_LIMIT));
+            }
+        }
         if dirty || (animating && last_draw.elapsed() >= SPINNER_FRAME) {
             refresh_runtime_app(&mut app, prepared, catalog, &mut view);
             draw_frame(terminal, &app)?;
@@ -2134,6 +2164,10 @@ fn leave_chat(
     if let Some(thread) = view.pending_btw_thread.as_deref() {
         let _ = prepared.btw.cancel(thread);
     }
+    if let Some(job) = view.advisor_job.as_ref() {
+        job.cancellation.cancel();
+    }
+    prepared.advisor.cancel();
     prepared.runtime.agent().abort();
     if let Some(planner) = prepared.planner.as_ref() {
         planner.abort_review();
@@ -2536,6 +2570,10 @@ fn finish_login(
     view.activity_since = None;
     match result {
         Ok(()) => {
+            providers::clear_rate_limits(provider);
+            if let Some(bridge) = agents::bridge() {
+                bridge.on_auth_changed(provider);
+            }
             prepared.sync_advisor();
             let saved = home_relative(&config::auth_path().display().to_string());
             let first = if oauth {
@@ -3180,9 +3218,14 @@ fn finish_advisor_outcome<'a>(
         }
         advisor_ui::Outcome::Palette(input) => app.set_input(input),
         advisor_ui::Outcome::Consult(question) => {
-            start_advisor_job(view, prepared, Some(question));
+            start_advisor_job(view, prepared, AdvisorJobKind::Consult(question));
         }
-        advisor_ui::Outcome::Test => start_advisor_job(view, prepared, None),
+        advisor_ui::Outcome::Test => {
+            start_advisor_job(view, prepared, AdvisorJobKind::TestAdvisor);
+        }
+        advisor_ui::Outcome::TestArbitrator => {
+            start_advisor_job(view, prepared, AdvisorJobKind::TestArbitrator);
+        }
         advisor_ui::Outcome::Resume { notice, prompt } => {
             append_view_message(view, MessageRole::Notice, notice);
             view.advisor_pause_seen = false;
@@ -3214,13 +3257,12 @@ fn finish_advisor_outcome<'a>(
     CommandDispatch::Handled
 }
 
-/// Puts the user's question (or, with none, a connection test) to the
-/// advisor on a worker thread, so the interface keeps drawing and Esc can
-/// stop it.
+/// Puts the user's question or connection test to the advisor or arbitrator
+/// on a worker thread, so the interface keeps drawing and Esc can stop it.
 fn start_advisor_job(
     view: &mut InteractiveView,
     prepared: &runtime::PreparedSession,
-    question: Option<String>,
+    kind: AdvisorJobKind,
 ) {
     if view.advisor_job.is_some() || prepared.advisor.is_consulting() {
         append_view_message(
@@ -3233,15 +3275,24 @@ fn start_advisor_job(
     let worker = prepared.advisor.worker();
     let cancellation = agent::CancellationToken::default();
     let (sender, receiver) = mpsc::channel();
-    let testing = question.is_none();
+    let activity = match &kind {
+        AdvisorJobKind::Consult(_) => "Consulting the advisor",
+        AdvisorJobKind::TestAdvisor => "Testing the advisor connection",
+        AdvisorJobKind::TestArbitrator => "Testing the arbitrator connection",
+    };
     thread::spawn({
         let cancellation = cancellation.clone();
         move || {
-            let result = match question {
-                Some(question) => {
+            let result = match kind {
+                AdvisorJobKind::Consult(question) => {
                     AdvisorJobResult::Consulted(Box::new(worker.consult(&question, &cancellation)))
                 }
-                None => AdvisorJobResult::Tested(Box::new(worker.test(None, &cancellation))),
+                AdvisorJobKind::TestAdvisor => {
+                    AdvisorJobResult::Tested(Box::new(worker.test(None, &cancellation)))
+                }
+                AdvisorJobKind::TestArbitrator => AdvisorJobResult::TestedArbitrator(Box::new(
+                    worker.test_arbitrator(None, &cancellation),
+                )),
             };
             let _ = sender.send(result);
         }
@@ -3250,11 +3301,7 @@ fn start_advisor_job(
         receiver,
         cancellation,
     });
-    view.activity = if testing {
-        "Testing the advisor connection".to_owned()
-    } else {
-        "Consulting the advisor".to_owned()
-    };
+    view.activity = activity.to_owned();
     view.activity_since = Some(Instant::now());
 }
 
@@ -3283,9 +3330,18 @@ fn run_advisor_panel_command(
             if view.advisor_job.is_some() || prepared.advisor.is_consulting() {
                 return;
             }
-            start_advisor_job(view, prepared, None);
+            start_advisor_job(view, prepared, AdvisorJobKind::TestAdvisor);
             if let Some(panel) = app.advisor_panel.as_mut() {
                 panel.testing();
+            }
+        }
+        advisor_ui::Command::TestArbitrator => {
+            if view.advisor_job.is_some() || prepared.advisor.is_consulting() {
+                return;
+            }
+            start_advisor_job(view, prepared, AdvisorJobKind::TestArbitrator);
+            if let Some(panel) = app.advisor_panel.as_mut() {
+                panel.testing_arbitrator();
             }
         }
     }
@@ -3389,6 +3445,21 @@ fn finish_advisor_job(
             };
             if !shown_in_panel {
                 match advisor_ui::test_report(&result) {
+                    Ok(report) => append_view_message(view, MessageRole::Command, report),
+                    Err(report) => append_view_message(view, MessageRole::Error, report),
+                }
+            }
+        }
+        AdvisorJobResult::TestedArbitrator(result) => {
+            let shown_in_panel = match app.advisor_panel.as_mut() {
+                Some(panel) => {
+                    panel.tested_arbitrator(&result);
+                    true
+                }
+                None => false,
+            };
+            if !shown_in_panel {
+                match advisor_ui::test_arbitrator_report(&result) {
                     Ok(report) => append_view_message(view, MessageRole::Command, report),
                     Err(report) => append_view_message(view, MessageRole::Error, report),
                 }
@@ -3857,6 +3928,10 @@ fn dispatch_login_command<'a>(
     let subcommand = if oauth { "login" } else { "set" };
     CommandDispatch::Suspended(Box::new(move || {
         run_self_subprocess(&["auth", subcommand, &provider_id])?;
+        providers::clear_rate_limits(&provider_id);
+        if let Some(bridge) = agents::bridge() {
+            bridge.on_auth_changed(&provider_id);
+        }
         prepared.sync_advisor();
         Ok(after_login_message(prepared, catalog, &provider_id))
     }))
@@ -4129,7 +4204,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                session_status(prepared, &view.activity),
+                session_status(prepared, catalog, &view.activity),
             );
             CommandDispatch::Handled
         }
@@ -5722,7 +5797,15 @@ fn refresh_runtime_app(
         &memo.activity.as_ref().expect("just filled in").1,
         state.streaming_message.as_ref(),
     );
-    app.sidebar = runtime_sidebar(prepared, state, view, &context, title.as_deref(), &summary);
+    app.sidebar = runtime_sidebar(
+        prepared,
+        catalog,
+        state,
+        view,
+        &context,
+        title.as_deref(),
+        &summary,
+    );
     view.transcript = memo;
 }
 
@@ -5814,8 +5897,17 @@ fn palette_suggestions(
     if !input.starts_with("/advisor model ") {
         view.advisor_model_choices = None;
     }
+    if !input.starts_with("/advisor arbitrator model ") {
+        view.arbitrator_model_choices = None;
+    }
     if state::dynamic_palette_argument(input).is_none() {
         return Vec::new();
+    }
+    if input.starts_with("/advisor arbitrator model ") {
+        return view
+            .arbitrator_model_choices
+            .get_or_insert_with(|| advisor_ui::arbitrator_model_suggestions(&prepared.advisor))
+            .clone();
     }
     if input.starts_with("/advisor model ") {
         return view
@@ -6640,6 +6732,9 @@ struct ActivitySummary {
     failed: usize,
     last_tool: Option<String>,
     files: Vec<(String, state::FileStatus)>,
+    /// Cumulative tokens reported across assistant completions in this session
+    /// (for native models; coding agents report authoritative totals via Bridge).
+    session_tokens: u64,
 }
 
 #[cfg(test)]
@@ -6666,6 +6761,16 @@ fn activity_of(messages: &[llm::Message]) -> (ActivitySummary, BTreeSet<String>)
                 }
             }
             llm::Message::Assistant(assistant) => {
+                let u = &assistant.usage;
+                let turn_tokens = if u.total_tokens > 0 {
+                    u.total_tokens
+                } else {
+                    u.input
+                        .saturating_add(u.output)
+                        .saturating_add(u.cache_read)
+                        .saturating_add(u.cache_write)
+                };
+                summary.session_tokens = summary.session_tokens.saturating_add(turn_tokens);
                 for (block, content) in assistant.content.iter().enumerate() {
                     let llm::ContentBlock::ToolCall(call) = content else {
                         continue;
@@ -6862,14 +6967,67 @@ fn agent_permissions_message(
     }
 }
 
+fn primary_billing(catalog: &catalog::Catalog, model: &llm::Model) -> Option<advisor::Billing> {
+    if !runtime::model_is_selected(model) {
+        return None;
+    }
+    let reference = format!("{}/{}", model.provider, model.id);
+    let resolved = catalog.resolve_model(&reference).ok()?;
+    let env_names: Vec<String> = resolved.auth().environment().keys().cloned().collect();
+    Some(advisor::billing(
+        &model.provider,
+        resolved.auth().mechanism(),
+        &env_names,
+    ))
+}
+
+fn allowance_for_target(
+    catalog: &catalog::Catalog,
+    provider: &str,
+    model_id: &str,
+    required_auth: Option<catalog::AuthMechanism>,
+) -> Option<agents::AllowanceSnapshot> {
+    if provider.is_empty() || model_id.is_empty() {
+        return None;
+    }
+    if let Some(bridge) = agents::bridge()
+        && bridge.handles_provider(provider)
+    {
+        return Some(bridge.allowance(provider));
+    }
+    let reference = format!("{provider}/{model_id}");
+    let resolved = match required_auth {
+        Some(auth) => catalog.resolve_model_requiring(&reference, auth).ok(),
+        None => catalog.resolve_model(&reference).ok(),
+    }?;
+    let scope = providers::auth_scope_for_resolved(&resolved);
+    providers::rate_limits(provider, &scope)
+}
+
+fn effective_session_tokens(state: &agent::State, session_id: &str, summary_tokens: u64) -> u64 {
+    if agents::is_agent_api(&state.model.api) {
+        agents::bridge()
+            .map(|bridge| {
+                bridge
+                    .session_tokens(&state.model.provider, &state.model.id, session_id)
+                    .effective_total()
+            })
+            .unwrap_or(0)
+    } else {
+        summary_tokens
+    }
+}
+
 fn runtime_sidebar(
     prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
     state: &agent::State,
     view: &InteractiveView,
     context: &ContextUsage,
     title: Option<&str>,
     summary: &ActivitySummary,
 ) -> Vec<state::SidebarLine> {
+    let now_ms = agents::now_epoch_ms();
     let name = title.unwrap_or("New Session").to_owned();
     let storage = if prepared.runtime.recording() {
         prepared.runtime.id().map_or_else(
@@ -6899,15 +7057,32 @@ fn runtime_sidebar(
     } else {
         "no model".to_owned()
     };
+    let billing = primary_billing(catalog, &state.model);
+    let is_metered = billing.as_ref().is_some_and(|b| {
+        matches!(
+            b.kind,
+            advisor::BillingKind::ApiUsage
+                | advisor::BillingKind::CloudAccount
+                | advisor::BillingKind::Gateway
+        )
+    });
     let mut lines = vec![
         state::SidebarLine::title(name),
         state::SidebarLine::accent(model),
-        state::SidebarLine::meta(format!(
+    ];
+    if let Some(b) = billing.as_ref() {
+        lines.push(state::SidebarLine::meta(format!(
+            "{} · {} thinking · {mode}",
+            b.kind.short(),
+            effective_thinking_level(state)
+        )));
+    } else {
+        lines.push(state::SidebarLine::meta(format!(
             "{} thinking · {mode}",
             effective_thinking_level(state)
-        )),
-        state::SidebarLine::meta(storage),
-    ];
+        )));
+    }
+    lines.push(state::SidebarLine::meta(storage));
     // Said for as long as it holds: the agent is allowed everything.
     if agents::is_agent_api(&state.model.api)
         && agents::bridge().is_some_and(|bridge| bridge.permissions() == agents::Permissions::Full)
@@ -6922,9 +7097,17 @@ fn runtime_sidebar(
         ),
         None => format!("— / {} tokens", grouped_number(context.limit)),
     };
+    // Never show `$0.0000 spent` on subscription or coding-agent sessions:
+    // zero metered API spend does not mean zero subscription usage.
     let percent_line = match context.percent {
-        Some(percent) => format!("{percent}% used · ${:.4} spent", context.cost),
-        None => format!("compacted · ${:.4} spent", context.cost),
+        Some(percent) if is_metered && context.cost > 0.0 => {
+            format!("{percent}% context · ${:.4} spent", context.cost)
+        }
+        Some(percent) => format!("{percent}% context"),
+        None if is_metered && context.cost > 0.0 => {
+            format!("compacted · ${:.4} spent", context.cost)
+        }
+        None => "compacted · awaiting update".to_owned(),
     };
     lines.extend([
         state::SidebarLine::blank(),
@@ -6933,6 +7116,27 @@ fn runtime_sidebar(
         state::SidebarLine::meta(token_line),
         state::SidebarLine::meta(percent_line),
     ]);
+    let session_id = prepared.request_session_id();
+    let sess_tokens = effective_session_tokens(state, &session_id, summary.session_tokens);
+    if sess_tokens > 0 {
+        lines.push(state::SidebarLine::meta(format!(
+            "session: {} tokens",
+            compact_number(sess_tokens)
+        )));
+    }
+    if runtime::model_is_selected(&state.model) {
+        let primary_allowance =
+            allowance_for_target(catalog, &state.model.provider, &state.model.id, None);
+        let show_unavailable = agents::is_agent_api(&state.model.api)
+            || billing
+                .as_ref()
+                .is_some_and(|b| b.kind == advisor::BillingKind::Subscription);
+        lines.extend(advisor_ui::allowance_lines(
+            primary_allowance.as_ref(),
+            show_unavailable,
+            now_ms,
+        ));
+    }
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
     if busy || summary.tools > 0 {
@@ -6990,7 +7194,15 @@ fn runtime_sidebar(
             )));
         }
     }
-    let advisor_lines = advisor_ui::sidebar(&prepared.advisor.overview());
+    let advisor_overview = prepared.advisor.overview();
+    let advisor_allowance = if advisor_overview.settings.enabled {
+        let target = advisor_overview.settings.target();
+        allowance_for_target(catalog, &target.provider, &target.model, target.auth)
+    } else {
+        None
+    };
+    let advisor_lines =
+        advisor_ui::sidebar_with_allowance(&advisor_overview, advisor_allowance.as_ref(), now_ms);
     if !advisor_lines.is_empty() {
         lines.push(state::SidebarLine::blank());
         lines.extend(advisor_lines);
@@ -7002,6 +7214,22 @@ fn runtime_sidebar(
             lines.push(state::SidebarLine::meta("the agent can consult it"));
             lines.push(state::SidebarLine::meta("reviewed when a turn ends"));
         }
+    }
+    let arbitrator_allowance =
+        if advisor_overview.settings.enabled && advisor_overview.settings.arbitrator.enabled {
+            let target = advisor_overview.settings.arbitrator.target();
+            allowance_for_target(catalog, &target.provider, &target.model, target.auth)
+        } else {
+            None
+        };
+    let arbitrator_lines = advisor_ui::arbitrator_sidebar_with_allowance(
+        &advisor_overview,
+        arbitrator_allowance.as_ref(),
+        now_ms,
+    );
+    if !arbitrator_lines.is_empty() {
+        lines.push(state::SidebarLine::blank());
+        lines.extend(arbitrator_lines);
     }
     if let Some(planner_state) = planner_state
         && !planner_state.items.is_empty()
@@ -7043,13 +7271,20 @@ fn format_status_context(usage: &ContextUsage) -> String {
     }
 }
 
-fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String {
+fn session_status(
+    prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
+    activity: &str,
+) -> String {
+    let now_ms = agents::now_epoch_ms();
     let state = prepared.runtime.agent().state();
-    let usage = context_usage_of(
-        &state,
-        &prepared.request_session_id(),
-        context_weight(&state),
-    );
+    let session_id = prepared.request_session_id();
+    let usage = context_usage_of(&state, &session_id, context_weight(&state));
+    let (summary, _) = activity_of(&state.messages);
+    let sess_tokens = effective_session_tokens(&state, &session_id, summary.session_tokens);
+    let billing = primary_billing(catalog, &state.model);
+    let primary_allowance =
+        allowance_for_target(catalog, &state.model.provider, &state.model.id, None);
     let storage = if prepared.runtime.recording() {
         prepared.runtime.id().map_or_else(
             || "recording".to_owned(),
@@ -7073,24 +7308,50 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
         },
         None => "Ralph: disabled".to_owned(),
     };
-    let advisor = {
-        let overview = prepared.advisor.overview();
-        if !overview.settings.enabled {
-            "Advisor: off".to_owned()
-        } else if overview.settings.target().is_configured() {
+    let overview = prepared.advisor.overview();
+    let advisor = if !overview.settings.enabled {
+        "Advisor: off".to_owned()
+    } else if overview.settings.target().is_configured() {
+        let target = overview.settings.target();
+        let adv_allow = allowance_for_target(catalog, &target.provider, &target.model, target.auth);
+        let allow_note = if adv_allow.is_some() {
             format!(
-                "Advisor: {} · policy {} · {} this session (/advisor status)",
-                overview.settings.target().reference(),
-                overview.settings.policy.title(),
-                plural(
-                    overview.totals.consultations as usize,
-                    "consultation",
-                    "consultations"
-                )
+                " · allowance: {}",
+                advisor_ui::format_allowance_summary(adv_allow.as_ref(), now_ms)
             )
         } else {
-            "Advisor: on, no model chosen (/advisor)".to_owned()
-        }
+            String::new()
+        };
+        format!(
+            "Advisor: {} · policy {} · {} this session{allow_note} (/advisor status)",
+            target.reference(),
+            overview.settings.policy.title(),
+            plural(
+                overview.totals.consultations as usize,
+                "consultation",
+                "consultations"
+            )
+        )
+    } else {
+        "Advisor: on, no model chosen (/advisor)".to_owned()
+    };
+    let arbitrator = if !overview.settings.enabled || !overview.settings.arbitrator.enabled {
+        "Arbitrator: off".to_owned()
+    } else if overview.settings.arbitrator.target().is_configured() {
+        let target = overview.settings.arbitrator.target();
+        let arb_allow = allowance_for_target(catalog, &target.provider, &target.model, target.auth);
+        let allow_note = advisor_ui::format_allowance_summary(arb_allow.as_ref(), now_ms);
+        format!(
+            "Arbitrator: {} · {}/{} task · {}/{} session · allowance: {} (/advisor arbitrator status)",
+            target.reference(),
+            overview.snapshot.arbitrations_task,
+            overview.snapshot.arbitration_limits.per_task,
+            overview.snapshot.arbitrations_session,
+            overview.snapshot.arbitration_limits.per_session,
+            allow_note,
+        )
+    } else {
+        "Arbitrator: on, no model chosen (/advisor)".to_owned()
     };
     let agents = {
         let current =
@@ -7110,8 +7371,21 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
             }
         )
     };
+    let billing_line = billing
+        .as_ref()
+        .map(|b| format!("\nBilling: {}", b.label))
+        .unwrap_or_default();
+    let session_tokens_line = if sess_tokens > 0 {
+        format!("\nSession tokens: {} tokens", compact_number(sess_tokens))
+    } else {
+        String::new()
+    };
+    let allowance_line = format!(
+        "\nAllowance: {}",
+        advisor_ui::format_allowance_summary(primary_allowance.as_ref(), now_ms)
+    );
     format!(
-        "Session: {}\nModel: {}\nThinking: {}\n{planner}\n{ralph}\n{advisor}\n{agents}\nContext: {context}\nActivity: {activity}\nStorage: {storage}",
+        "Session: {}\nModel: {}{billing_line}\nThinking: {}\n{planner}\n{ralph}\n{advisor}\n{arbitrator}\n{agents}\nContext: {context}{session_tokens_line}{allowance_line}\nActivity: {activity}\nStorage: {storage}",
         prepared
             .runtime
             .id()

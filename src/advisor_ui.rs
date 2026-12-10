@@ -19,13 +19,16 @@ use serde_json::{Value, json};
 
 use crate::{
     advisor::{
-        self, Billing, Category, Display, Failure, Independence, LIMITS, Policy, Scope, Stance,
-        Status, THRESHOLDS, TRIGGERS, TestReport, Unavailable,
+        self, ARBITRATOR_LIMITS, ArbitrationOutcome, ArbitratorUnavailable, Billing, Category,
+        Display, Failure, Independence, LIMITS, Policy, Scope, Stance, Status, THRESHOLDS,
+        TRIGGERS, TestReport, Unavailable,
     },
     advisor_policy::Objection,
     advisor_runtime::{
-        AdvisorRuntime, AdvisorUse, Consulted, Origin, Overview, Record, Refused, ResponseRecord,
+        ActiveKind, AdvisorRuntime, AdvisorUse, ArbitrationRecord, Consulted, Origin, Overview,
+        Record, Refused, ResponseRecord,
     },
+    agents,
     catalog::{AuthMechanism, Catalog},
     llm, providers,
     runtime::{self, PreparedSession},
@@ -93,9 +96,24 @@ pub fn apply(session: &PreparedSession, scope: Scope, edits: &[Edit]) -> Result<
             && overview.settings.target().is_configured()
             && provider_of(&overview.primary_model) != overview.settings.provider
     };
-    let privacy = (sends_elsewhere(&after)
-        && (!sends_elsewhere(&before) || before.settings.provider != after.settings.provider))
-        .then(|| privacy_notice(session.advisor.catalog(), &after));
+    let arb_sends_elsewhere = |overview: &Overview| {
+        overview.settings.enabled
+            && overview.settings.arbitrator.is_active()
+            && provider_of(&overview.primary_model) != overview.settings.arbitrator.provider
+    };
+    let mut notices = Vec::new();
+    if sends_elsewhere(&after)
+        && (!sends_elsewhere(&before) || before.settings.provider != after.settings.provider)
+    {
+        notices.push(privacy_notice(session.advisor.catalog(), &after));
+    }
+    if arb_sends_elsewhere(&after)
+        && (!arb_sends_elsewhere(&before)
+            || before.settings.arbitrator.provider != after.settings.arbitrator.provider)
+    {
+        notices.push(arbitrator_privacy_notice(session.advisor.catalog(), &after));
+    }
+    let privacy = (!notices.is_empty()).then(|| notices.join("\n"));
     Ok(Applied { privacy })
 }
 
@@ -125,6 +143,21 @@ pub fn privacy_notice(catalog: &Catalog, overview: &Overview) -> String {
     };
     format!(
         "Privacy: the advisor is on {advisor}, a different provider from the primary model ({primary}). Each consultation sends {advisor} the consultation request and excerpts of this session: your requests, project instructions, recent command output, the working-tree diff and the files the primary model names. Credentials, tokens and files that hold secrets are left out."
+    )
+}
+
+/// What an arbitration sends, and to whom, when the arbitrator is not on the
+/// primary model's provider.
+pub fn arbitrator_privacy_notice(catalog: &Catalog, overview: &Overview) -> String {
+    let arbitrator = provider_name(catalog, &overview.settings.arbitrator.provider);
+    let primary = provider_of(&overview.primary_model);
+    let primary = if primary.is_empty() {
+        "the primary model's provider".to_owned()
+    } else {
+        provider_name(catalog, primary)
+    };
+    format!(
+        "Privacy: the arbitrator is on {arbitrator}, a different provider from the primary model ({primary}). It remains dormant during normal work; only when a technical disagreement would otherwise pause for you does GoshCoder send {arbitrator} a bounded, redacted evidence package (requirements, both positions, diffs, test results and relevant excerpts). Credentials, tokens and secret files are left out."
     )
 }
 
@@ -163,6 +196,49 @@ pub fn target_edits(
         set("model", model),
         set("auth", mechanism.as_str()),
         set("thinking", stream::clamp_thinking_level(&found, thinking)),
+    ])
+}
+
+/// The edits that make `provider/model` the independent arbitrator, enforcing
+/// read-only safety and pinning the credential that is active right now.
+pub fn arbitrator_target_edits(
+    catalog: &Catalog,
+    provider: &str,
+    model: &str,
+    thinking: &str,
+) -> Result<Vec<Edit>, String> {
+    if let Some(limitation) = advisor::arbitrator_read_only_limitation(provider) {
+        return Err(limitation.to_owned());
+    }
+    let found = catalog
+        .model(provider, model)
+        .ok_or_else(|| format!("{provider}/{model} is not in the model catalog."))?;
+    if !providers::supports_api(&found.api) {
+        return Err(format!(
+            "GoshCoder cannot talk to {provider}/{model}: its protocol ({}) is not supported.",
+            found.api
+        ));
+    }
+    let Some(mechanism) = catalog.auth_overview(provider).active else {
+        return Err(match catalog.retired_login(provider) {
+            Some(retired) => format!(
+                "{} has no credentials GoshCoder can use. {retired}",
+                provider_name(catalog, provider)
+            ),
+            None => format!(
+                "{} has no credentials yet. Add them with /login {provider} first; the arbitrator uses the same ones.",
+                provider_name(catalog, provider)
+            ),
+        });
+    };
+    Ok(vec![
+        set("arbitrator.provider", provider),
+        set("arbitrator.model", model),
+        set("arbitrator.auth", mechanism.as_str()),
+        set(
+            "arbitrator.thinking",
+            stream::clamp_thinking_level(&found, thinking),
+        ),
     ])
 }
 
@@ -295,6 +371,53 @@ pub fn model_suggestions(advisor: &AdvisorRuntime) -> Vec<Suggestion> {
     suggestions
 }
 
+/// `/advisor arbitrator model `'s palette: every authenticated model whose
+/// provider satisfies read-only arbitration requirements.
+pub fn arbitrator_model_suggestions(advisor: &AdvisorRuntime) -> Vec<Suggestion> {
+    let catalog = advisor.catalog();
+    let current = advisor.overview().settings.arbitrator.target();
+    let mut billing = BTreeMap::new();
+    let mut suggestions = usable_models(catalog)
+        .into_iter()
+        .filter(|model| advisor::arbitrator_read_only_limitation(&model.provider).is_none())
+        .map(|model| {
+            let paid_by = billing
+                .entry(model.provider.clone())
+                .or_insert_with(|| {
+                    billing_for(catalog, &model.provider)
+                        .map(|(_, billing)| billing.kind.short().to_owned())
+                        .unwrap_or_default()
+                })
+                .clone();
+            let mut description = model_description(&model);
+            if !paid_by.is_empty() {
+                if !description.is_empty() {
+                    description.push_str(" · ");
+                }
+                description.push_str(&paid_by);
+            }
+            if model.provider == current.provider && model.id == current.model {
+                description.push_str(" · current arbitrator");
+            }
+            Suggestion {
+                label: format!("{}/{}", model.provider, model.id),
+                description,
+                value: format!("/advisor arbitrator model {}/{}", model.provider, model.id),
+                execute: true,
+            }
+        })
+        .collect::<Vec<_>>();
+    if suggestions.is_empty() {
+        suggestions.push(Suggestion {
+            label: "/login".to_owned(),
+            description: "No authenticated read-only-safe models yet; add a provider".to_owned(),
+            value: "/login ".to_owned(),
+            execute: false,
+        });
+    }
+    suggestions
+}
+
 /// `/advisor policy `'s palette.
 pub fn policy_suggestions(advisor: &AdvisorRuntime) -> Vec<Suggestion> {
     let current = advisor.overview().settings.policy;
@@ -345,11 +468,15 @@ enum Pick {
     Model,
     Auth,
     Fallback,
+    ArbitratorProvider,
+    ArbitratorModel,
+    ArbitratorAuth,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Act {
     Test,
+    TestArbitrator,
     Scope,
     Reset,
 }
@@ -474,8 +601,10 @@ pub enum Command {
         scope: Scope,
         edits: Vec<Edit>,
     },
-    /// Run a connection test, then call [`Panel::tested`].
+    /// Run an advisor connection test, then call [`Panel::tested`].
     Test,
+    /// Run an arbitrator connection test, then call [`Panel::tested_arbitrator`].
+    TestArbitrator,
 }
 
 /// A row as the renderer draws it.
@@ -514,6 +643,7 @@ pub struct Panel {
     mode: Mode,
     notice: Option<(Tone, String)>,
     test: TestState,
+    arb_test: TestState,
     /// Where the global layer is saved, for the help text.
     global_file: String,
     /// The first row on screen; the renderer keeps the selection in view.
@@ -575,6 +705,7 @@ impl Panel {
             mode: Mode::Browse,
             notice: None,
             test: TestState::Idle,
+            arb_test: TestState::Idle,
             global_file: String::new(),
             first_visible: Cell::new(0),
         };
@@ -610,12 +741,18 @@ impl Panel {
 
     /// The outcome of the [`Command::Apply`] the panel asked for.
     pub fn applied(&mut self, advisor: &AdvisorRuntime, result: Result<(), String>) {
-        // A changed advisor makes an earlier test result about something
+        // A changed advisor or arbitrator makes an earlier test result about something
         // else.
         let target = self.overview.settings.target();
+        let arb_target = self.overview.settings.arbitrator.target();
         self.refresh(advisor);
         if target != self.overview.settings.target() && self.test != TestState::Idle {
             self.test = TestState::Idle;
+        }
+        if arb_target != self.overview.settings.arbitrator.target()
+            && self.arb_test != TestState::Idle
+        {
+            self.arb_test = TestState::Idle;
         }
         self.notice = Some(match result {
             Ok(()) => (
@@ -626,7 +763,7 @@ impl Panel {
         });
     }
 
-    /// A connection test started.
+    /// An advisor connection test started.
     pub fn testing(&mut self) {
         self.test = TestState::Running(Instant::now());
         self.notice = None;
@@ -649,8 +786,29 @@ impl Panel {
         };
     }
 
+    /// An arbitrator connection test started.
+    pub fn testing_arbitrator(&mut self) {
+        self.arb_test = TestState::Running(Instant::now());
+        self.notice = None;
+    }
+
+    /// The outcome of the [`Command::TestArbitrator`] the panel asked for.
+    pub fn tested_arbitrator(&mut self, result: &Result<TestReport, Failure>) {
+        self.arb_test = match result {
+            Ok(report) => TestState::Passed(test_summary(report)),
+            Err(failure) => {
+                TestState::Failed(format!("{}: {}", failure.kind.as_str(), failure.message))
+            }
+        };
+        self.notice = match &self.arb_test {
+            TestState::Passed(text) => Some((Tone::Good, text.clone())),
+            TestState::Failed(text) => Some((Tone::Bad, text.clone())),
+            _ => None,
+        };
+    }
+
     pub fn is_testing(&self) -> bool {
-        matches!(self.test, TestState::Running(_))
+        matches!(self.test, TestState::Running(_)) || matches!(self.arb_test, TestState::Running(_))
     }
 
     fn scope_name(&self) -> &'static str {
@@ -677,9 +835,16 @@ impl Panel {
         let target = settings.target();
         let model = self.catalog.model(&target.provider, &target.model);
         let tag = |row: Row| {
-            let top = row.key.split('.').next().unwrap_or_default().to_owned();
-            let tagged = match origins.get(top.as_str()) {
-                Some(Some(Scope::Project)) => "project",
+            let origin = origins
+                .get(row.key.as_str())
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    let top = row.key.split('.').next().unwrap_or_default();
+                    origins.get(top).copied().flatten()
+                });
+            let tagged = match origin {
+                Some(Scope::Project) => "project",
                 _ => "",
             };
             Row {
@@ -1008,6 +1173,175 @@ impl Panel {
         )
         .help("A second advisor to ask when the first cannot answer. It is used only when \"Then\" above is set to the fallback, only for this, and every use is announced. GoshCoder never picks another provider on its own.")));
 
+        let arb = &settings.arbitrator;
+        let arb_target = arb.target();
+        let arb_model = self.catalog.model(&arb_target.provider, &arb_target.model);
+        rows.push(Row::section("Independent arbitrator"));
+        rows.push(tag(Row::new(
+            "arbitrator.enabled",
+            "Arbitrator",
+            on_off(arb.enabled),
+            Control::Toggle(arb.enabled),
+        )
+        .tone(if arb.enabled {
+            Tone::Good
+        } else {
+            Tone::Muted
+        })
+        .help("An optional read-only third model that stays dormant during normal work and steps in only when a genuine technical disagreement between the primary model and advisor would otherwise pause the session for you. Off preserves existing Advisor and Ralph behavior. Separate from advisor fallback.")));
+        rows.push(tag(Row::new(
+            "arbitrator.provider",
+            "Arbitrator provider",
+            if arb_target.provider.is_empty() {
+                "Choose…".to_owned()
+            } else {
+                provider_name(&self.catalog, &arb_target.provider)
+            },
+            Control::Pick(Pick::ArbitratorProvider),
+        )
+        .help("Any authenticated native API, gateway, or read-only-capable coding agent can arbitrate. External agents that cannot enforce read-only behavior through supported interfaces are refused.")));
+        let arb_model_row = Row::new(
+            "arbitrator.model",
+            "Arbitrator model",
+            if arb_target.model.is_empty() {
+                "Choose…".to_owned()
+            } else {
+                arb_target.model.clone()
+            },
+            Control::Pick(Pick::ArbitratorModel),
+        )
+        .help(arb_model.as_ref().map_or_else(
+            || "The model that resolves technical deadlocks. Listed from the provider's current catalog.".to_owned(),
+            |model| {
+                let description = model_description(model);
+                if description.is_empty() {
+                    "The model that resolves technical deadlocks.".to_owned()
+                } else {
+                    format!("The model that resolves technical deadlocks. {description}.")
+                }
+            },
+        ));
+        rows.push(tag(if arb_target.provider.is_empty() {
+            arb_model_row.locked("Choose an arbitrator provider first.")
+        } else {
+            arb_model_row
+        }));
+        let arb_status = self.overview.arbitrator_target.as_ref();
+        let arb_auth_value = match arb_status {
+            Some(status) => match (&status.billing, &status.problem) {
+                (Some(billing), None) => capitalized(&billing.label),
+                (Some(billing), Some(problem)) => {
+                    format!(
+                        "{} ({})",
+                        capitalized(&billing.label),
+                        problem.kind.as_str()
+                    )
+                }
+                (None, Some(problem)) => format!("Unavailable ({})", problem.kind.as_str()),
+                (None, None) => "Unknown".to_owned(),
+            },
+            None => "—".to_owned(),
+        };
+        let arb_auth_row = Row::new(
+            "arbitrator.auth",
+            "Arbitrator sign-in",
+            arb_auth_value,
+            Control::Pick(Pick::ArbitratorAuth),
+        )
+        .tone(match arb_status {
+            Some(status) if status.problem.is_some() => Tone::Bad,
+            _ => Tone::Normal,
+        })
+        .help(match arb_status.and_then(|status| status.problem.as_ref()) {
+            Some(problem) => problem.message.clone(),
+            None => "Which credential the arbitrator is pinned to. Arbitration fails loudly instead of silently switching to another credential or metered billing.".to_owned(),
+        });
+        rows.push(tag(if arb_target.provider.is_empty() {
+            arb_auth_row.locked("Choose an arbitrator provider first.")
+        } else {
+            arb_auth_row
+        }));
+        let arb_levels = arb_model
+            .as_ref()
+            .map(stream::supported_thinking_levels)
+            .unwrap_or_default();
+        let arb_thinking = arb_model.as_ref().map_or_else(
+            || arb.thinking.clone(),
+            |model| stream::clamp_thinking_level(model, &arb.thinking),
+        );
+        let arb_thinking_row = Row::new(
+            "arbitrator.thinking",
+            "Arbitrator reasoning",
+            arb_thinking.clone(),
+            Control::Cycle(
+                arb_levels
+                    .iter()
+                    .map(|level| Choice {
+                        label: level.clone(),
+                        description: thinking_description(level).to_owned(),
+                        edits: vec![set("arbitrator.thinking", level.as_str())],
+                        current: *level == arb_thinking,
+                        unavailable: None,
+                    })
+                    .collect(),
+            ),
+        )
+        .help("Reasoning effort for the arbitrator, where supported by the chosen model.");
+        rows.push(tag(if arb_levels.len() < 2 {
+            arb_thinking_row.locked(if arb_model.is_none() {
+                "Choose an arbitrator model first."
+            } else {
+                "This arbitrator model has no adjustable reasoning."
+            })
+        } else {
+            arb_thinking_row
+        }));
+        rows.push(
+            Row::new(
+                "arbitrator.test",
+                "Test arbitrator",
+                "",
+                Control::Action(Act::TestArbitrator),
+            )
+            .help("Sends one tiny read-only test request to the arbitrator and verifies its pinned sign-in and billing source."),
+        );
+        for (key, title, min, max, step) in ARBITRATOR_LIMITS {
+            let value = arb.limit(key).unwrap_or(*min);
+            rows.push(tag(Row::new(
+                &format!("arbitrator.{key}"),
+                title,
+                value.to_string(),
+                Control::Number {
+                    value,
+                    min: *min,
+                    max: *max,
+                    step: *step,
+                },
+            )
+            .help(limit_help(&format!("arbitrator.{key}"), *min, *max))));
+        }
+        rows.push(tag(Row::new(
+            "arbitrator.onUnavailable",
+            "When arbitrator unavailable",
+            arb.on_unavailable.title(),
+            Control::Cycle(
+                ArbitratorUnavailable::ALL
+                    .into_iter()
+                    .map(|choice| Choice {
+                        label: choice.title().to_owned(),
+                        description: arbitrator_unavailable_description(choice).to_owned(),
+                        edits: vec![set("arbitrator.onUnavailable", choice.as_str())],
+                        current: choice == arb.on_unavailable,
+                        unavailable: None,
+                    })
+                    .collect(),
+            ),
+        )
+        .help(format!(
+            "{} The arbitrator never overrides user approvals, confinement, billing pinning or failed verification.",
+            arbitrator_unavailable_description(arb.on_unavailable)
+        ))));
+
         rows.push(Row::section("Display"));
         rows.push(tag(Row::new(
             "display",
@@ -1226,14 +1560,131 @@ impl Panel {
                 }
                 choices
             }
+            Pick::ArbitratorProvider => {
+                let arb = &settings.arbitrator;
+                let mut choices = self
+                    .catalog
+                    .providers()
+                    .into_iter()
+                    .filter_map(|provider| {
+                        let models = provider
+                            .models()
+                            .into_iter()
+                            .filter(|model| providers::supports_api(&model.api))
+                            .collect::<Vec<_>>();
+                        if models.is_empty() {
+                            return None;
+                        }
+                        let current = provider.id == arb.provider;
+                        if let Some(limitation) = advisor::arbitrator_read_only_limitation(&provider.id) {
+                            return Some(Choice {
+                                label: provider.name.clone(),
+                                description: "read-only not guaranteed · unavailable for arbitration".to_owned(),
+                                edits: Vec::new(),
+                                current,
+                                unavailable: Some(limitation.to_owned()),
+                            });
+                        }
+                        let Some((_, billing)) = billing_for(&self.catalog, &provider.id) else {
+                            let (description, unavailable) =
+                                match self.catalog.retired_login(&provider.id) {
+                                    Some(retired) => (
+                                        "a sign-in GoshCoder no longer uses".to_owned(),
+                                        format!(
+                                            "{} has no credentials GoshCoder can use. {retired}",
+                                            provider.name
+                                        ),
+                                    ),
+                                    None => (
+                                        format!("not signed in · /login {}", provider.id),
+                                        format!(
+                                            "{} has no credentials. Close this panel and run /login {}; the arbitrator then uses what it stores.",
+                                            provider.name, provider.id
+                                        ),
+                                    ),
+                                };
+                            return Some(Choice {
+                                label: provider.name.clone(),
+                                description,
+                                edits: Vec::new(),
+                                current,
+                                unavailable: Some(unavailable),
+                            });
+                        };
+                        let model = if current && models.iter().any(|model| model.id == arb.model) {
+                            arb.model.clone()
+                        } else {
+                            runtime::preferred_model_reference(
+                                &self.catalog,
+                                std::slice::from_ref(&provider.id),
+                            )
+                            .and_then(|reference| {
+                                reference
+                                    .split_once('/')
+                                    .map(|(_, model)| model.to_owned())
+                            })
+                            .filter(|model| models.iter().any(|listed| listed.id == *model))
+                            .or_else(|| models.last().map(|model| model.id.clone()))?
+                        };
+                        let edits = arbitrator_target_edits(
+                            &self.catalog,
+                            &provider.id,
+                            &model,
+                            &arb.thinking,
+                        );
+                        Some(Choice {
+                            label: provider.name.clone(),
+                            description: format!("{} · {} models", billing.label, models.len()),
+                            unavailable: edits.as_ref().err().cloned(),
+                            edits: edits.unwrap_or_default(),
+                            current,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                choices.sort_by_key(|choice| choice.unavailable.is_some());
+                choices
+            }
+            Pick::ArbitratorModel => self
+                .catalog
+                .provider(&settings.arbitrator.provider)
+                .map(|provider| provider.models())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|model| providers::supports_api(&model.api))
+                .map(|model| Choice {
+                    label: model.id.clone(),
+                    description: model_description(&model),
+                    edits: vec![
+                        set("arbitrator.model", model.id.as_str()),
+                        set(
+                            "arbitrator.thinking",
+                            stream::clamp_thinking_level(&model, &settings.arbitrator.thinking),
+                        ),
+                    ],
+                    current: model.id == settings.arbitrator.model,
+                    unavailable: None,
+                })
+                .collect(),
+            Pick::ArbitratorAuth => self.auth_choices_for(
+                settings.arbitrator.provider.as_str(),
+                settings.arbitrator.auth,
+                "arbitrator.auth",
+            ),
         }
     }
 
     fn auth_choices(&self) -> Vec<Choice> {
         let settings = &self.overview.settings;
-        let provider = settings.provider.as_str();
+        self.auth_choices_for(settings.provider.as_str(), settings.auth, "auth")
+    }
+
+    fn auth_choices_for(
+        &self,
+        provider: &str,
+        pinned: Option<AuthMechanism>,
+        setting_key: &str,
+    ) -> Vec<Choice> {
         let overview = self.catalog.auth_overview(provider);
-        let pinned = settings.auth;
         let mut choices = Vec::new();
         let mut mechanisms = Vec::new();
         if let Some(active) = overview.active {
@@ -1247,7 +1698,7 @@ impl Panel {
             choices.push(Choice {
                 label: capitalized(billing.kind.short()),
                 description: billing.label.clone(),
-                edits: vec![set("auth", mechanism.as_str())],
+                edits: vec![set(setting_key, mechanism.as_str())],
                 current: pinned == Some(mechanism),
                 unavailable: None,
             });
@@ -1302,7 +1753,16 @@ impl Panel {
                     KeyCode::Char('r') | KeyCode::Delete | KeyCode::Backspace => {
                         return self.reset_row();
                     }
-                    KeyCode::Char('t') => return self.start_test(),
+                    KeyCode::Char('t') => {
+                        return if self
+                            .row()
+                            .is_some_and(|row| row.key.starts_with("arbitrator."))
+                        {
+                            self.start_arbitrator_test()
+                        } else {
+                            self.start_test()
+                        };
+                    }
                     KeyCode::Char('s') => self.switch_scope(),
                     _ => {}
                 }
@@ -1593,6 +2053,7 @@ impl Panel {
                 None
             }
             Control::Action(Act::Test) => self.start_test(),
+            Control::Action(Act::TestArbitrator) => self.start_arbitrator_test(),
             Control::Action(Act::Scope) => {
                 self.switch_scope();
                 None
@@ -1624,6 +2085,22 @@ impl Panel {
             return None;
         }
         Some(Command::Test)
+    }
+
+    fn start_arbitrator_test(&mut self) -> Option<Command> {
+        if self.is_testing() {
+            self.notice = Some((Tone::Muted, "A test is already running.".to_owned()));
+            return None;
+        }
+        if !self.overview.settings.arbitrator.target().is_configured() {
+            self.notice = Some((
+                Tone::Warn,
+                "Choose an arbitrator provider and model first; there is nothing to test yet."
+                    .to_owned(),
+            ));
+            return None;
+        }
+        Some(Command::TestArbitrator)
     }
 
     fn switch_scope(&mut self) {
@@ -1678,9 +2155,13 @@ impl Panel {
         self.notice = None;
         let row = self.row()?.clone();
         let keys: &[&str] = match row.key.as_str() {
-            "" | "test" | "scope" | "reset" => return None,
+            "" | "test" | "arbitrator.test" | "scope" | "reset" => return None,
             // The advisor is one choice made of three values.
             "provider" | "model" | "auth" => &["provider", "model", "auth"],
+            // The arbitrator target is likewise pinned together.
+            "arbitrator.provider" | "arbitrator.model" | "arbitrator.auth" => {
+                &["arbitrator.provider", "arbitrator.model", "arbitrator.auth"]
+            }
             _ => &[],
         };
         let edits = if keys.is_empty() {
@@ -1707,22 +2188,22 @@ impl Panel {
                     .rows
                     .iter()
                     .map(|row| {
-                        let (value, tone) = match (&row.control, &self.test) {
-                            (Control::Action(Act::Test), TestState::Idle) => (
+                        let test_row = |state: &TestState| match state {
+                            TestState::Idle => (
                                 "Press enter to send a one-word request".to_owned(),
                                 Tone::Muted,
                             ),
-                            (Control::Action(Act::Test), TestState::Running(since)) => (
+                            TestState::Running(since) => (
                                 format!("Testing… {}s", since.elapsed().as_secs()),
                                 Tone::Accent,
                             ),
-                            (Control::Action(Act::Test), TestState::Passed(text)) => {
-                                (format!("✓ {text}"), Tone::Good)
-                            }
-                            (Control::Action(Act::Test), TestState::Failed(text)) => {
-                                (format!("× {text}"), Tone::Bad)
-                            }
-                            (Control::Toggle(on), _) => (
+                            TestState::Passed(text) => (format!("✓ {text}"), Tone::Good),
+                            TestState::Failed(text) => (format!("× {text}"), Tone::Bad),
+                        };
+                        let (value, tone) = match &row.control {
+                            Control::Action(Act::Test) => test_row(&self.test),
+                            Control::Action(Act::TestArbitrator) => test_row(&self.arb_test),
+                            Control::Toggle(on) => (
                                 format!("{} {}", if *on { "●" } else { "○" }, row.value),
                                 row.tone,
                             ),
@@ -1750,14 +2231,17 @@ impl Panel {
                     if !row.help.is_empty() {
                         view.detail.push((Tone::Muted, row.help.clone()));
                     }
-                    if let (
-                        Control::Action(Act::Test),
-                        TestState::Passed(text) | TestState::Failed(text),
-                    ) = (&row.control, &self.test)
+                    let selected_test = match &row.control {
+                        Control::Action(Act::Test) => Some(&self.test),
+                        Control::Action(Act::TestArbitrator) => Some(&self.arb_test),
+                        _ => None,
+                    };
+                    if let Some(state @ (TestState::Passed(text) | TestState::Failed(text))) =
+                        selected_test
                         && self.notice.as_ref().is_none_or(|(_, shown)| shown != text)
                     {
                         view.detail.push((
-                            if matches!(self.test, TestState::Passed(_)) {
+                            if matches!(state, TestState::Passed(_)) {
                                 Tone::Good
                             } else {
                                 Tone::Bad
@@ -1896,6 +2380,38 @@ impl Panel {
                 }
             }
         }
+        let arb = &settings.arbitrator;
+        if arb.enabled || arb.target().is_configured() {
+            match overview.arbitrator_target.as_ref() {
+                None => lines.push((
+                    Tone::Muted,
+                    "Arbitrator  enabled, no model chosen yet".to_owned(),
+                )),
+                Some(status) => {
+                    let billing = status
+                        .billing
+                        .as_ref()
+                        .map(|billing| format!(" · {}", billing.label))
+                        .unwrap_or_default();
+                    let state = if arb.enabled {
+                        " · standby"
+                    } else {
+                        " · off"
+                    };
+                    lines.push((
+                        if arb.enabled {
+                            Tone::Normal
+                        } else {
+                            Tone::Muted
+                        },
+                        format!("Arbitrator  {}{billing}{state}", status.reference),
+                    ));
+                    if let Some(problem) = status.problem.as_ref() {
+                        lines.push((Tone::Bad, format!("× {}", problem.message)));
+                    }
+                }
+            }
+        }
         if settings.target().is_configured()
             && !primary_provider.is_empty()
             && primary_provider != settings.provider
@@ -1905,6 +2421,19 @@ impl Panel {
                 format!(
                     "! Different providers: a consultation sends {} your requests, project instructions, diffs and file excerpts. Secrets are left out.",
                     provider_name(&self.catalog, &settings.provider)
+                ),
+            ));
+        }
+        if arb.is_active()
+            && !primary_provider.is_empty()
+            && primary_provider != arb.provider
+            && arb.provider != settings.provider
+        {
+            lines.push((
+                Tone::Warn,
+                format!(
+                    "! Arbitrator provider: on an unresolved technical disagreement, GoshCoder sends {} a redacted evidence package. Secrets are left out.",
+                    provider_name(&self.catalog, &arb.provider)
                 ),
             ));
         }
@@ -1919,7 +2448,7 @@ impl Panel {
     }
 }
 
-/// Top-level keys whose layer the panel shows.
+/// Top-level and nested keys whose layer the panel shows.
 const ORIGIN_KEYS: &[&str] = &[
     "enabled",
     "provider",
@@ -1942,6 +2471,17 @@ const ORIGIN_KEYS: &[&str] = &[
     "retries",
     "onUnavailable",
     "fallback",
+    "arbitrator",
+    "arbitrator.enabled",
+    "arbitrator.provider",
+    "arbitrator.model",
+    "arbitrator.auth",
+    "arbitrator.thinking",
+    "arbitrator.maxPerTask",
+    "arbitrator.maxPerSession",
+    "arbitrator.maxAttemptsPerDispute",
+    "arbitrator.timeoutSeconds",
+    "arbitrator.onUnavailable",
     "display",
 ];
 
@@ -1979,7 +2519,7 @@ fn limit_help(key: &str, min: u32, max: u32) -> String {
         }
         "maxPerSession" => "The most consultations in one session",
         "maxRevisionRounds" => {
-            "How many times in a row the advisor may answer \"revise\" before the exchange stops. Both models' positions are then put to you, nothing more is sent to the advisor, and gated work waits for your decision: neither model gets the last word"
+            "How many times in a row the advisor may answer \"revise\" before the exchange stops. Both models' positions are then put to you (or to the optional arbitrator when enabled), nothing more is sent to the advisor, and gated work waits for a decision: neither model gets the last word"
         }
         "maxContextTokens" => {
             "The most session context attached to a consultation, estimated in tokens. Sections are shortened to fit, oldest first, and the record says which"
@@ -1988,6 +2528,18 @@ fn limit_help(key: &str, min: u32, max: u32) -> String {
         "timeoutSeconds" => "How long one request may take before it is abandoned",
         "retries" => {
             "Extra attempts after a failure that can be temporary (network, overload), with a doubling wait. An expired login or a rate limit is not retried"
+        }
+        "arbitrator.maxPerTask" => {
+            "The most automatic arbitrations allowed within one task. When used up, further disagreements pause for you"
+        }
+        "arbitrator.maxPerSession" => {
+            "The most automatic arbitrations allowed in one session. Reopening the session does not reset this count"
+        }
+        "arbitrator.maxAttemptsPerDispute" => {
+            "How many requests GoshCoder may make to the arbitrator for a single dispute before pausing for you"
+        }
+        "arbitrator.timeoutSeconds" => {
+            "How long one arbitration request may take before it is abandoned"
         }
         _ => "A limit GoshCoder enforces",
     };
@@ -2002,6 +2554,17 @@ fn unavailable_description(choice: Unavailable) -> &'static str {
         Unavailable::Pause => "Any consultation that fails pauses the work and asks you.",
         Unavailable::Fallback => {
             "The fallback advisor is asked instead, and the transcript says so."
+        }
+    }
+}
+
+fn arbitrator_unavailable_description(choice: ArbitratorUnavailable) -> &'static str {
+    match choice {
+        ArbitratorUnavailable::Pause => {
+            "Pause the task and present both positions to you (recommended)."
+        }
+        ArbitratorUnavailable::Escalate => {
+            "Escalate immediately to you with both positions and the arbitration failure."
         }
     }
 }
@@ -2070,6 +2633,8 @@ pub enum Outcome {
     Consult(String),
     /// Run a connection test, off the interface's thread.
     Test,
+    /// Run an arbitrator connection test, off the interface's thread.
+    TestArbitrator,
     /// The user decided what happens to paused work: show `notice` and, when
     /// the agent is idle, send `prompt` as their next message.
     Resume {
@@ -2079,21 +2644,23 @@ pub enum Outcome {
 }
 
 pub const HELP: &str = "Advisor commands:
-  /advisor                    Open the advisor settings
-  /advisor on | off           Turn the advisor on or off
-  /advisor model [ref]        Choose the advisor model (provider/model)
-  /advisor policy [name]      disabled, on-demand, balanced, strict, custom
-  /advisor consult [question] Ask the advisor yourself
-  /advisor status             Models, sign-in, what is waiting, usage
-  /advisor history [n]        List consultations, or show number n in full
-  /advisor test               Check the connection and how it is billed
-  /advisor retry              Try a paused consultation again
-  /advisor override           Let the waiting step proceed without advice, once
-  /advisor cancel             Stop a consultation in progress
-  /advisor reset [settings]   Forget this session's advisory history, or the saved settings
-  /advisor settings           List every setting and its key
+  /advisor                          Open the advisor settings
+  /advisor on | off                 Turn the advisor on or off
+  /advisor model [ref]              Choose the advisor model (provider/model)
+  /advisor policy [name]            disabled, on-demand, balanced, strict, custom
+  /advisor consult [question]       Ask the advisor yourself
+  /advisor status                   Models, sign-in, what is waiting, usage
+  /advisor history [n]              List consultations, or show number n in full
+  /advisor test [arbitrator]        Check the connection and how it is billed
+  /advisor arbitrator [cmd]         Configure or inspect the optional arbitrator
+                                    (on | off | model [ref] | test | status | history [n])
+  /advisor retry                    Try a paused consultation again
+  /advisor override                 Let the waiting step proceed without advice, once
+  /advisor cancel                   Stop a consultation or arbitration in progress
+  /advisor reset [settings]         Forget this session's advisory history, or the saved settings
+  /advisor settings                 List every setting and its key
   /advisor set [--project] <key> <value>, /advisor unset [--project] <key>
-                              Change one setting without the panel";
+                                    Change one setting without the panel";
 
 fn take_scope(argument: &str) -> (Scope, &str) {
     let argument = argument.trim();
@@ -2283,10 +2850,18 @@ pub fn command(session: &PreparedSession, rest: &str, fullscreen: bool) -> Outco
             }
         }
         "consult" | "ask" => Outcome::Consult(argument.to_owned()),
-        "test" => Outcome::Test,
+        "test" => {
+            if matches!(argument.to_ascii_lowercase().as_str(), "arbitrator" | "arb") {
+                Outcome::TestArbitrator
+            } else {
+                Outcome::Test
+            }
+        }
+        "arbitrator" | "arb" => arbitrator_command(session, argument, fullscreen),
         "status" => Outcome::Report(status_report(&advisor.overview())),
         "history" | "show" => {
             let history = advisor.history();
+            let arbitrations = advisor.arbitrations();
             match argument.trim_start_matches('#').parse::<u64>() {
                 Ok(id) => match history.iter().find(|record| record.id == id) {
                     Some(record) => Outcome::Report(record_report(record, &advisor.responses())),
@@ -2294,9 +2869,15 @@ pub fn command(session: &PreparedSession, rest: &str, fullscreen: bool) -> Outco
                         "This session has no consultation #{id}. /advisor history lists them."
                     )),
                 },
-                Err(_) if argument.is_empty() || argument == "all" => Outcome::Report(
-                    history_report(&history, &advisor.responses(), argument == "all"),
-                ),
+                Err(_) if argument.is_empty() || argument == "all" => {
+                    let mut report =
+                        history_report(&history, &advisor.responses(), argument == "all");
+                    if !arbitrations.is_empty() {
+                        report.push_str("\n\n");
+                        report.push_str(&arbitrations_report(&arbitrations, argument == "all"));
+                    }
+                    Outcome::Report(report)
+                }
                 Err(_) => Outcome::Error(
                     "Usage: /advisor history, or /advisor history <number> to read one in full."
                         .to_owned(),
@@ -2439,6 +3020,135 @@ pub fn command(session: &PreparedSession, rest: &str, fullscreen: bool) -> Outco
     }
 }
 
+fn arbitrator_command(session: &PreparedSession, rest: &str, fullscreen: bool) -> Outcome {
+    let rest = rest.trim();
+    let (word, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let argument = argument.trim();
+    let advisor = &session.advisor;
+    match word.to_ascii_lowercase().as_str() {
+        "" | "status" => Outcome::Report(arbitrator_status_report(&advisor.overview())),
+        "on" | "enable" | "off" | "disable" => {
+            let on = matches!(word.to_ascii_lowercase().as_str(), "on" | "enable");
+            let (scope, _) = take_scope(argument);
+            match apply(session, scope, &[set("arbitrator.enabled", on)]) {
+                Ok(applied) => {
+                    let overview = advisor.overview();
+                    let arb = &overview.settings.arbitrator;
+                    let mut report = if !on {
+                        "Arbitrator off. Existing Advisor and Ralph disagreement handling applies."
+                            .to_owned()
+                    } else if !arb.target().is_configured() {
+                        "Arbitrator on, but no arbitrator model is chosen yet: /advisor arbitrator model <provider/model>."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Arbitrator on (standby): {} · max {}/task, {}/session.",
+                            arb.target().reference(),
+                            arb.max_per_task,
+                            arb.max_per_session
+                        )
+                    };
+                    if on && let Some(status) = overview.arbitrator_target.as_ref() {
+                        match (&status.problem, &status.billing) {
+                            (Some(problem), _) => {
+                                report.push_str(&format!("\nProblem: {}", problem.message));
+                            }
+                            (None, Some(billing)) => {
+                                report.push_str(&format!("\nSign-in: {}.", billing.label));
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    report.push_str(&shadowed(session, scope, "arbitrator.enabled"));
+                    if let Some(privacy) = applied.privacy {
+                        report.push_str(&format!("\n{privacy}"));
+                    }
+                    Outcome::Report(report)
+                }
+                Err(error) => Outcome::Error(error),
+            }
+        }
+        "model" if argument.is_empty() => {
+            if fullscreen {
+                Outcome::Palette("/advisor arbitrator model ")
+            } else {
+                let current = advisor.overview().settings.arbitrator.target();
+                let mut report = format!(
+                    "Arbitrator model: {}\nChoose one with /advisor arbitrator model <provider/model>:",
+                    if current.is_configured() {
+                        current.reference()
+                    } else {
+                        "none chosen".to_owned()
+                    }
+                );
+                for suggestion in arbitrator_model_suggestions(advisor) {
+                    report.push_str(&format!(
+                        "\n  {}  {}",
+                        suggestion.label, suggestion.description
+                    ));
+                }
+                Outcome::Report(report)
+            }
+        }
+        "model" => {
+            let (scope, reference) = take_scope(argument);
+            let catalog = advisor.catalog();
+            let thinking = advisor.overview().settings.arbitrator.thinking;
+            let edits = resolve_reference(catalog, reference).and_then(|(provider, model)| {
+                arbitrator_target_edits(catalog, &provider, &model, &thinking)
+            });
+            match edits.and_then(|edits| apply(session, scope, &edits)) {
+                Ok(applied) => {
+                    let overview = advisor.overview();
+                    let arb = &overview.settings.arbitrator;
+                    let mut report = format!("Arbitrator model: {}.", arb.target().reference());
+                    if let Some(billing) = overview
+                        .arbitrator_target
+                        .as_ref()
+                        .and_then(|status| status.billing.as_ref())
+                    {
+                        report.push_str(&format!(
+                            " Sign-in: {}, pinned, so nothing else is ever billed for it.",
+                            billing.label
+                        ));
+                    }
+                    if !arb.enabled {
+                        report.push_str(" The arbitrator is off: /advisor arbitrator on.");
+                    }
+                    report.push_str(&shadowed(session, scope, "arbitrator.provider"));
+                    if let Some(privacy) = applied.privacy {
+                        report.push_str(&format!("\n{privacy}"));
+                    }
+                    Outcome::Report(report)
+                }
+                Err(error) => Outcome::Error(error),
+            }
+        }
+        "test" => Outcome::TestArbitrator,
+        "history" | "show" => {
+            let arbitrations = advisor.arbitrations();
+            match argument.trim_start_matches('#').parse::<u64>() {
+                Ok(id) => match arbitrations.iter().find(|record| record.id == id) {
+                    Some(record) => Outcome::Report(arbitration_report(record)),
+                    None => Outcome::Error(format!(
+                        "This session has no arbitration #{id}. /advisor arbitrator history lists them."
+                    )),
+                },
+                Err(_) if argument.is_empty() || argument == "all" => {
+                    Outcome::Report(arbitrations_report(&arbitrations, argument == "all"))
+                }
+                Err(_) => Outcome::Error(
+                    "Usage: /advisor arbitrator history, or /advisor arbitrator history <number>."
+                        .to_owned(),
+                ),
+            }
+        }
+        other => Outcome::Error(format!(
+            "Unknown arbitrator command {other:?}. Use: on, off, model [ref], test, status, history [n]."
+        )),
+    }
+}
+
 /// The user's answer to the pause question ([`pause_prompt`]).
 pub fn pause_answer(session: &PreparedSession, answer: &str) -> Outcome {
     match answer {
@@ -2538,6 +3248,7 @@ enum Kind {
     Number(u32, u32),
     Policy,
     Unavailable,
+    ArbitratorUnavailable,
     Display,
     Independence,
     Auth,
@@ -2546,6 +3257,8 @@ enum Kind {
     Fallback,
     /// Set through `/advisor model`, which also pins the sign-in.
     Target,
+    /// Set through `/advisor arbitrator model`, which checks read-only safety and pins the sign-in.
+    ArbitratorTarget,
 }
 
 fn setting_kinds() -> Vec<(String, Kind)> {
@@ -2572,6 +3285,20 @@ fn setting_kinds() -> Vec<(String, Kind)> {
     }
     for (key, _, min, max) in THRESHOLDS {
         kinds.push((format!("thresholds.{key}"), Kind::Number(*min, *max)));
+    }
+    kinds.extend([
+        ("arbitrator.enabled".to_owned(), Kind::Bool),
+        ("arbitrator.provider".to_owned(), Kind::ArbitratorTarget),
+        ("arbitrator.model".to_owned(), Kind::ArbitratorTarget),
+        ("arbitrator.auth".to_owned(), Kind::Auth),
+        ("arbitrator.thinking".to_owned(), Kind::Thinking),
+        (
+            "arbitrator.onUnavailable".to_owned(),
+            Kind::ArbitratorUnavailable,
+        ),
+    ]);
+    for (key, _, min, max, _) in ARBITRATOR_LIMITS {
+        kinds.push((format!("arbitrator.{key}"), Kind::Number(*min, *max)));
     }
     kinds
 }
@@ -2627,6 +3354,9 @@ fn parse_setting(catalog: &Catalog, key: &str, value: &str) -> Result<(String, V
         Kind::Unavailable => Unavailable::parse(value)
             .map(|choice| json!(choice.as_str()))
             .ok_or_else(|| format!("{key} is one of continue, pause, fallback."))?,
+        Kind::ArbitratorUnavailable => ArbitratorUnavailable::parse(value)
+            .map(|choice| json!(choice.as_str()))
+            .ok_or_else(|| format!("{key} is pause or escalate."))?,
         Kind::Display => Display::parse(value)
             .map(|display| json!(display.as_str()))
             .ok_or_else(|| format!("{key} is summary or full."))?,
@@ -2679,6 +3409,11 @@ fn parse_setting(catalog: &Catalog, key: &str, value: &str) -> Result<(String, V
                 "Choose the advisor with /advisor model <provider/model>: it sets {key} together with the sign-in the advisor is pinned to."
             ));
         }
+        Kind::ArbitratorTarget => {
+            return Err(format!(
+                "Choose the arbitrator with /advisor arbitrator model <provider/model>: it checks read-only safety and sets {key} together with the sign-in it is pinned to."
+            ));
+        }
     };
     Ok((key, parsed))
 }
@@ -2725,10 +3460,11 @@ pub fn settings_report(session: &PreparedSession) -> String {
         };
         let note = match kind {
             Kind::Target => "  (set with /advisor model)",
+            Kind::ArbitratorTarget => "  (set with /advisor arbitrator model)",
             _ => "",
         };
         report.push_str(&format!(
-            "\n  {key:<28} {:<32} [{origin}]{note}",
+            "\n  {key:<34} {:<30} [{origin}]{note}",
             display_value(&value)
         ));
     }
@@ -2838,12 +3574,19 @@ pub fn status_report(overview: &Overview) -> String {
     }
     let snapshot = &overview.snapshot;
     let now = if let Some(active) = overview.active.as_ref() {
-        format!(
-            "consulting {} ({}, {})",
-            active.target,
-            active.category.title(),
-            duration_text(active.elapsed)
-        )
+        match active.kind {
+            ActiveKind::Consultation => format!(
+                "consulting {} ({}, {})",
+                active.target,
+                active.category.title(),
+                duration_text(active.elapsed)
+            ),
+            ActiveKind::Arbitration => format!(
+                "arbitrating {} ({})",
+                active.target,
+                duration_text(active.elapsed)
+            ),
+        }
     } else if snapshot.standoff {
         format!(
             "stopped for your decision: the two models have not agreed after {}",
@@ -2966,6 +3709,55 @@ pub fn status_report(overview: &Overview) -> String {
             first_line(&failure.message, 160)
         ));
     }
+    let arb = &settings.arbitrator;
+    if arb.enabled || arb.target().is_configured() || overview.arbitration_totals.arbitrations > 0 {
+        let state = if arb.is_active() {
+            format!(
+                "on (standby) · {} · {}/{} task · {}/{} session",
+                arb.target().reference(),
+                snapshot.arbitrations_task,
+                snapshot.arbitration_limits.per_task,
+                snapshot.arbitrations_session,
+                snapshot.arbitration_limits.per_session,
+            )
+        } else if arb.enabled {
+            "on, no model chosen (/advisor arbitrator model)".to_owned()
+        } else if arb.target().is_configured() {
+            format!("off · {} (configured)", arb.target().reference())
+        } else {
+            "off".to_owned()
+        };
+        lines.push(format!("  Arbitrator      {state}"));
+        if let Some(status) = overview.arbitrator_target.as_ref()
+            && let Some(problem) = status.problem.as_ref()
+        {
+            lines.push(format!(
+                "  Arbitrator err  unavailable ({}): {}",
+                problem.kind.as_str(),
+                problem.message
+            ));
+        }
+        if let Some(record) = overview.last_arbitration.as_ref() {
+            lines.push(format!(
+                "  Last verdict    #{} {} ({}){}",
+                record.id,
+                record.outcome().title(),
+                record.target,
+                if record.summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", first_line(&record.summary, 120))
+                }
+            ));
+        }
+        if let Some(failure) = overview.last_arbitration_failure.as_ref() {
+            lines.push(format!(
+                "  Arb failure     {}: {}",
+                failure.failure,
+                first_line(&failure.message, 160)
+            ));
+        }
+    }
     if let Some(brief) = overview.standoff.as_ref() {
         lines.push(String::new());
         lines.push(brief.clone());
@@ -2980,6 +3772,99 @@ pub fn status_report(overview: &Overview) -> String {
     }
     for warning in &overview.warnings {
         lines.push(format!("  Warning         {warning}"));
+    }
+    lines.join("\n")
+}
+
+/// `/advisor arbitrator status`.
+pub fn arbitrator_status_report(overview: &Overview) -> String {
+    let arb = &overview.settings.arbitrator;
+    let snapshot = &overview.snapshot;
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Arbitrator: {}",
+        if arb.is_active() {
+            "on (standby)"
+        } else if arb.enabled {
+            "on (no model chosen)"
+        } else {
+            "off"
+        }
+    ));
+    match overview.arbitrator_target.as_ref() {
+        None => lines.push("  Model           none chosen: /advisor arbitrator model".to_owned()),
+        Some(status) => {
+            let effort = if arb.thinking.trim().is_empty() {
+                "default"
+            } else {
+                arb.thinking.as_str()
+            };
+            lines.push(format!(
+                "  Model           {} · reasoning {effort}",
+                status.reference
+            ));
+            match (&status.billing, &status.problem) {
+                (_, Some(problem)) => lines.push(format!(
+                    "  Sign-in/safety  unavailable ({}): {}",
+                    problem.kind.as_str(),
+                    problem.message
+                )),
+                (Some(billing), None) => lines.push(format!(
+                    "  Sign-in         {}{}",
+                    billing.label,
+                    if arb.auth.is_some() { " · pinned" } else { "" }
+                )),
+                (None, None) => {}
+            }
+        }
+    }
+    lines.push(format!(
+        "  Budgets         {}/{} this task · {}/{} this session · {} attempt(s)/dispute · {}s timeout",
+        snapshot.arbitrations_task,
+        arb.max_per_task,
+        snapshot.arbitrations_session,
+        arb.max_per_session,
+        arb.max_attempts_per_dispute,
+        arb.timeout_seconds,
+    ));
+    lines.push(format!("  On unavailable  {}", arb.on_unavailable.title()));
+    let totals = &overview.arbitration_totals;
+    if totals.arbitrations > 0 || totals.failures > 0 {
+        let mut usage = format!(
+            "  This session    {}",
+            plural(
+                u64::from(totals.arbitrations),
+                "arbitration",
+                "arbitrations"
+            )
+        );
+        if totals.failures > 0 {
+            usage.push_str(&format!(" · {} failed", totals.failures));
+        }
+        if totals.arbitrations > 0 {
+            usage.push_str(&format!(
+                " · {} · {}",
+                tokens_text(totals.input_tokens, totals.output_tokens),
+                duration_text(Duration::from_millis(totals.duration_ms))
+            ));
+        }
+        lines.push(usage);
+    }
+    if let Some(record) = overview.last_arbitration.as_ref() {
+        lines.push(format!(
+            "  Last verdict    #{} {} → {}: {}",
+            record.id,
+            record.outcome().title(),
+            record.effect,
+            first_line(&record.summary, 140)
+        ));
+    }
+    if let Some(failure) = overview.last_arbitration_failure.as_ref() {
+        lines.push(format!(
+            "  Last failure    {}: {}",
+            failure.failure,
+            first_line(&failure.message, 160)
+        ));
     }
     lines.join("\n")
 }
@@ -3206,11 +4091,272 @@ pub fn test_report(result: &Result<TestReport, Failure>) -> Result<String, Strin
     }
 }
 
+/// `/advisor test arbitrator` / `/advisor arbitrator test`'s result.
+pub fn test_arbitrator_report(result: &Result<TestReport, Failure>) -> Result<String, String> {
+    match result {
+        Ok(report) => Ok(format!(
+            "Arbitrator connection works: {}.\nIt replied {:?}; {}.",
+            test_summary(report),
+            report.reply,
+            tokens_text(report.usage.input, report.usage.output)
+        )),
+        Err(failure) => Err(format!(
+            "Arbitrator connection failed ({}): {}",
+            failure.kind.as_str(),
+            failure.message
+        )),
+    }
+}
+
+/// `/advisor arbitrator history`: the session's arbitrations, newest last.
+pub fn arbitrations_report(arbitrations: &[ArbitrationRecord], all: bool) -> String {
+    if arbitrations.is_empty() {
+        return "No arbitrations in this session yet.".to_owned();
+    }
+    const SHOWN: usize = 15;
+    let skipped = if all {
+        0
+    } else {
+        arbitrations.len().saturating_sub(SHOWN)
+    };
+    let mut report = format!(
+        "{} in this session{}:",
+        plural(arbitrations.len() as u64, "arbitration", "arbitrations"),
+        if skipped > 0 {
+            format!(" (the last {SHOWN}; /advisor arbitrator history all for every one)")
+        } else {
+            String::new()
+        }
+    );
+    for record in &arbitrations[skipped..] {
+        report.push_str(&format!(
+            "\n#{} {} → {} · {} · {} · {}",
+            record.id,
+            record.outcome().title(),
+            record.effect,
+            record.target,
+            duration_text(Duration::from_millis(record.duration_ms)),
+            tokens_text(record.input_tokens, record.output_tokens),
+        ));
+        let summary = first_line(&record.summary, 200);
+        if !summary.is_empty() {
+            report.push_str(&format!("\n    {summary}"));
+        }
+    }
+    report.push_str("\n/advisor arbitrator history <number> shows one in full.");
+    report
+}
+
+/// One arbitration record in full.
+pub fn arbitration_report(record: &ArbitrationRecord) -> String {
+    let mut report = format!(
+        "Arbitration #{} · {} ({}) → {} · {} · {} · {}",
+        record.id,
+        record.outcome().title(),
+        record.dispute_kind,
+        record.effect,
+        record.target,
+        duration_text(Duration::from_millis(record.duration_ms)),
+        tokens_text(record.input_tokens, record.output_tokens),
+    );
+    report.push_str(&format!("\nBilled through: {}", record.billing));
+    report.push_str(&format!(
+        "\nValid verdict: {} · May continue: {} · Needs human authorization: {}",
+        record.valid, record.may_continue, record.needs_human_authorization
+    ));
+    if !record.summary.is_empty() {
+        report.push_str(&format!("\n\nSummary\n{}", record.summary.trim()));
+    }
+    if !record.reasoning.is_empty() {
+        report.push_str(&format!("\n\nReasoning\n{}", record.reasoning.trim()));
+    }
+    if !record.evidence.is_empty() {
+        report.push_str(&format!("\n\nEvidence\n{}", record.evidence.trim()));
+    }
+    if !record.risks.is_empty() {
+        report.push_str("\n\nOutstanding risks");
+        for risk in &record.risks {
+            report.push_str(&format!("\n- {risk}"));
+        }
+    }
+    if !record.corrective_actions.is_empty() {
+        report.push_str("\n\nRequired corrective actions");
+        for action in &record.corrective_actions {
+            report.push_str(&format!("\n- {action}"));
+        }
+    }
+    if !record.required_verification.is_empty() {
+        report.push_str("\n\nRequired verification");
+        for check in &record.required_verification {
+            report.push_str(&format!("\n- {check}"));
+        }
+    }
+    if !record.independent.is_empty() {
+        report.push_str(&format!(
+            "\n\nIndependent assessment (before seeing model positions)\n{}",
+            record.independent.trim()
+        ));
+    }
+    report
+}
+
 // ---------------------------------------------------------------------------
 // The sidebar and the transcript
 
+/// Formats one officially reported allowance or rate-limit window without
+/// fabricating missing percentages or reset times.
+fn format_allowance_window(
+    window: &agents::AllowanceWindow,
+    prefix: Option<&str>,
+    include_label: bool,
+    stale: bool,
+) -> String {
+    let mut parts = Vec::new();
+    let head = if include_label && !window.label.is_empty() {
+        format!("{}:", window.label)
+    } else if let Some(prefix) = prefix {
+        format!("{prefix}:")
+    } else {
+        String::new()
+    };
+    let metric = if window.rate_limited {
+        match window.remaining_percent {
+            Some(rem) if rem > 0.5 => format!("rate limited ({rem:.0}% left)"),
+            _ => "rate limited".to_owned(),
+        }
+    } else if let Some(rem) = window.remaining_percent {
+        format!("{rem:.0}% left")
+    } else if let Some(used) = window.used_percent {
+        format!("{used:.0}% used")
+    } else {
+        "active".to_owned()
+    };
+    if head.is_empty() {
+        parts.push(metric);
+    } else {
+        parts.push(format!("{head} {metric}"));
+    }
+    if let Some(reset) = window.resets_at.as_deref().filter(|s| !s.is_empty()) {
+        if window.rate_limited || window.remaining_percent.is_none() {
+            parts.push(format!("resets {reset}"));
+        } else {
+            parts.push(reset.to_owned());
+        }
+    }
+    if stale {
+        parts.push("stale".to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Renders compact sidebar lines for an officially reported allowance or
+/// rate-limit snapshot. Never conflates context occupancy or session tokens
+/// with subscription allowance, and never fabricates missing metrics.
+pub fn allowance_lines(
+    snapshot: Option<&agents::AllowanceSnapshot>,
+    show_unavailable: bool,
+    now_ms: i64,
+) -> Vec<SidebarLine> {
+    let Some(snapshot) = snapshot else {
+        return if show_unavailable {
+            vec![SidebarLine::meta("allowance: unavailable")]
+        } else {
+            Vec::new()
+        };
+    };
+    if snapshot.kind == agents::AllowanceKind::Unavailable || snapshot.windows.is_empty() {
+        return if show_unavailable {
+            vec![SidebarLine::meta("allowance: unavailable")]
+        } else {
+            Vec::new()
+        };
+    }
+    let stale = snapshot.is_stale(now_ms);
+    let prefix = match snapshot.kind {
+        agents::AllowanceKind::Reported => "allowance",
+        agents::AllowanceKind::RateLimits => "rate limit",
+        agents::AllowanceKind::Unavailable => "allowance",
+    };
+    let mut lines = Vec::new();
+    if snapshot.windows.len() == 1 {
+        let w = &snapshot.windows[0];
+        let text = format_allowance_window(w, Some(prefix), false, stale);
+        if w.rate_limited {
+            lines.push(SidebarLine {
+                kind: SidebarKind::Active,
+                value: text,
+            });
+        } else {
+            lines.push(SidebarLine::meta(text));
+        }
+    } else {
+        let shown = snapshot.windows.len().min(3);
+        for (idx, w) in snapshot.windows.iter().take(shown).enumerate() {
+            let mark_stale = stale && idx + 1 == shown;
+            let text = format_allowance_window(w, Some(prefix), true, mark_stale);
+            if w.rate_limited {
+                lines.push(SidebarLine {
+                    kind: SidebarKind::Active,
+                    value: text,
+                });
+            } else {
+                lines.push(SidebarLine::meta(text));
+            }
+        }
+    }
+    lines
+}
+
+/// Concise single-line allowance summary for `/status` and `/advisor status`.
+pub fn format_allowance_summary(
+    snapshot: Option<&agents::AllowanceSnapshot>,
+    now_ms: i64,
+) -> String {
+    let Some(snapshot) = snapshot else {
+        return "unavailable".to_owned();
+    };
+    if snapshot.kind == agents::AllowanceKind::Unavailable || snapshot.windows.is_empty() {
+        return snapshot
+            .note
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "unavailable".to_owned());
+    }
+    let stale = snapshot.is_stale(now_ms);
+    let kind_tag = match snapshot.kind {
+        agents::AllowanceKind::Reported => "reported",
+        agents::AllowanceKind::RateLimits => "rate limits",
+        agents::AllowanceKind::Unavailable => "unavailable",
+    };
+    let windows = snapshot
+        .windows
+        .iter()
+        .map(|w| format_allowance_window(w, None, !w.label.is_empty(), false))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut out = format!("{windows} ({kind_tag}");
+    if let Some(plan) = snapshot.plan_label.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!(", {plan}"));
+    }
+    if stale {
+        out.push_str(", stale");
+    }
+    out.push(')');
+    out
+}
+
 /// The sidebar's "Advisor" section; empty while the advisor is off.
+#[cfg(test)]
 pub fn sidebar(overview: &Overview) -> Vec<SidebarLine> {
+    sidebar_with_allowance(overview, None, 0)
+}
+
+/// The sidebar's "Advisor" section with optional official allowance/rate-limit info.
+pub fn sidebar_with_allowance(
+    overview: &Overview,
+    allowance: Option<&agents::AllowanceSnapshot>,
+    now_ms: i64,
+) -> Vec<SidebarLine> {
     let settings = &overview.settings;
     if !settings.enabled {
         return Vec::new();
@@ -3237,14 +4383,24 @@ pub fn sidebar(overview: &Overview) -> Vec<SidebarLine> {
     }
     let snapshot = &overview.snapshot;
     if let Some(consulting) = overview.active.as_ref() {
-        lines.push(active(format!(
-            "consulting · {} · {}",
-            consulting.category.title(),
-            duration_text(consulting.elapsed)
-        )));
-        let reason = first_line(&consulting.reason, 60);
-        if !reason.is_empty() {
-            lines.push(SidebarLine::meta(reason));
+        match consulting.kind {
+            ActiveKind::Consultation => {
+                lines.push(active(format!(
+                    "consulting · {} · {}",
+                    consulting.category.title(),
+                    duration_text(consulting.elapsed)
+                )));
+                let reason = first_line(&consulting.reason, 60);
+                if !reason.is_empty() {
+                    lines.push(SidebarLine::meta(reason));
+                }
+            }
+            ActiveKind::Arbitration => {
+                lines.push(active(format!(
+                    "arbitrating · {}",
+                    duration_text(consulting.elapsed)
+                )));
+            }
         }
     } else if snapshot.standoff {
         lines.push(active("models disagree · your decision".to_owned()));
@@ -3286,7 +4442,21 @@ pub fn sidebar(overview: &Overview) -> Vec<SidebarLine> {
                 short_tokens(totals.output_tokens),
                 duration_text(Duration::from_millis(totals.duration_ms))
             )));
+        } else if totals.duration_ms > 0 {
+            lines.push(SidebarLine::meta(format!(
+                "advisory time: {}",
+                duration_text(Duration::from_millis(totals.duration_ms))
+            )));
         }
+    }
+    let show_unavailable = overview.target.as_ref().is_some_and(|status| {
+        matches!(
+            status.billing.as_ref().map(|b| b.kind),
+            Some(advisor::BillingKind::Subscription | advisor::BillingKind::AgentSignIn)
+        )
+    });
+    if allowance.is_some() {
+        lines.extend(allowance_lines(allowance, show_unavailable, now_ms));
     }
     if let Some(record) = overview.last.as_ref() {
         lines.push(SidebarLine::meta(format!(
@@ -3306,6 +4476,84 @@ pub fn sidebar(overview: &Overview) -> Vec<SidebarLine> {
         lines.push(SidebarLine::meta("checks stale · rerun"));
     }
     if let Some(failure) = overview.last_failure.as_ref() {
+        lines.push(SidebarLine::meta(format!("× {}", failure.failure)));
+    }
+    lines
+}
+
+/// The sidebar's compact "Arbitrator" section; empty while the advisor or
+/// arbitrator is disabled so it takes zero space when unused.
+#[cfg(test)]
+pub fn arbitrator_sidebar(overview: &Overview) -> Vec<SidebarLine> {
+    arbitrator_sidebar_with_allowance(overview, None, 0)
+}
+
+/// The sidebar's compact "Arbitrator" section with optional official allowance/rate-limit info.
+pub fn arbitrator_sidebar_with_allowance(
+    overview: &Overview,
+    allowance: Option<&agents::AllowanceSnapshot>,
+    now_ms: i64,
+) -> Vec<SidebarLine> {
+    let settings = &overview.settings;
+    let arb = &settings.arbitrator;
+    if !settings.enabled || !arb.enabled {
+        return Vec::new();
+    }
+    let mut lines = vec![SidebarLine::section("Arbitrator")];
+    match overview.arbitrator_target.as_ref() {
+        None => {
+            lines.push(SidebarLine::meta("no model chosen · /advisor"));
+            return lines;
+        }
+        Some(status) => {
+            lines.push(SidebarLine::accent(status.reference.clone()));
+            let paid_by = match (&status.billing, &status.problem) {
+                (_, Some(problem)) => format!("× {}", problem.kind.as_str()),
+                (Some(billing), None) => billing.kind.short().to_owned(),
+                (None, None) => "sign-in unknown".to_owned(),
+            };
+            let is_active = overview
+                .active
+                .as_ref()
+                .is_some_and(|a| a.kind == ActiveKind::Arbitration);
+            if is_active {
+                let elapsed = overview
+                    .active
+                    .as_ref()
+                    .map_or(Duration::ZERO, |a| a.elapsed);
+                lines.push(SidebarLine {
+                    kind: SidebarKind::Active,
+                    value: format!("arbitrating · {}", duration_text(elapsed)),
+                });
+            } else {
+                lines.push(SidebarLine::meta(format!("{paid_by} · standby")));
+            }
+        }
+    }
+    let snapshot = &overview.snapshot;
+    let totals = &overview.arbitration_totals;
+    let mut counts = format!(
+        "arbitrations: {}/{} task · {}/{} sess",
+        snapshot.arbitrations_task,
+        snapshot.arbitration_limits.per_task,
+        snapshot.arbitrations_session,
+        snapshot.arbitration_limits.per_session,
+    );
+    if totals.failures > 0 {
+        counts.push_str(&format!(" · {} failed", totals.failures));
+    }
+    lines.push(SidebarLine::meta(counts));
+    if allowance.is_some() {
+        lines.extend(allowance_lines(allowance, true, now_ms));
+    }
+    if let Some(record) = overview.last_arbitration.as_ref() {
+        lines.push(SidebarLine::meta(format!(
+            "last: #{} {}",
+            record.id,
+            record.outcome().title().to_lowercase()
+        )));
+    }
+    if let Some(failure) = overview.last_arbitration_failure.as_ref() {
         lines.push(SidebarLine::meta(format!("× {}", failure.failure)));
     }
     lines
@@ -3508,6 +4756,105 @@ pub fn card(call: &llm::ToolCall, result: Option<&llm::ToolResultMessage>) -> Me
     };
     let detail = format!("{body}\n\n{footer}");
     let full = field("display") == Display::Full.as_str();
+    let arbitration = details
+        .and_then(|details| details.get("arbitration"))
+        .filter(|value| value.is_object());
+    if let Some(arb) = arbitration {
+        let arb_str = |name: &str| {
+            arb.get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let arb_num = |name: &str| arb.get(name).and_then(Value::as_u64).unwrap_or_default();
+        let arb_list = |name: &str| {
+            arb.get(name)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let outcome = ArbitrationOutcome::parse(&arb_str("outcome"))
+            .map(ArbitrationOutcome::title)
+            .unwrap_or("Escalate to user");
+        let arb_target = arb_str("target");
+        let arb_summary = arb_str("summary");
+        let arb_reasoning = arb_str("reasoning");
+        let arb_evidence = arb_str("evidence");
+        let arb_actions = arb_list("correctiveActions");
+        let arb_checks = arb_list("requiredVerification");
+        let arb_risks = arb_list("risks");
+        let arb_footer = advice_footer(
+            &arb_str("billing"),
+            arb_num("inputTokens"),
+            arb_num("outputTokens"),
+            arb_num("attempts").saturating_sub(arb_num("requests").max(1)),
+            &[],
+        );
+
+        let mut arb_block = vec![format!(
+            "Arbitration ({arb_target}, {}) → {outcome}",
+            duration_text(Duration::from_millis(arb_num("durationMs")))
+        )];
+        if !arb_summary.is_empty() {
+            arb_block.push(arb_summary.clone());
+        }
+        if !arb_reasoning.is_empty() {
+            arb_block.push(format!("Reasoning: {arb_reasoning}"));
+        }
+        if !arb_evidence.is_empty() {
+            arb_block.push(format!("Evidence: {arb_evidence}"));
+        }
+        if !arb_actions.is_empty() {
+            arb_block.push(format!(
+                "Required corrective actions:\n- {}",
+                arb_actions.join("\n- ")
+            ));
+        }
+        if !arb_checks.is_empty() {
+            arb_block.push(format!(
+                "Required verification:\n- {}",
+                arb_checks.join("\n- ")
+            ));
+        }
+        if !arb_risks.is_empty() {
+            arb_block.push(format!("Risks:\n- {}", arb_risks.join("\n- ")));
+        }
+        arb_block.push(arb_footer);
+        let arb_text = arb_block.join("\n");
+
+        if !standoff.is_empty() {
+            return Message {
+                role: MessageRole::Tool,
+                title: format!(
+                    "advisor · {category} → arbitrated ({outcome}) · stopped for your decision"
+                ),
+                text: format!("{arb_text}\n\n{standoff}"),
+                detail: format!("{arb_text}\n\n{standoff}\n\n{detail}"),
+                open: true,
+                ..Message::default()
+            };
+        }
+        return Message {
+            role: MessageRole::Tool,
+            title: format!(
+                "advisor · {category} → arbitrated ({outcome}) · {arb_target} · {}",
+                duration_text(Duration::from_millis(arb_num("durationMs")))
+            ),
+            text: arb_text.clone(),
+            detail: format!("{arb_text}\n\nAdvisor position\n{detail}"),
+            open: true,
+            ..Message::default()
+        };
+    }
     if !standoff.is_empty() {
         // The decision is the user's, so both positions are never folded
         // away.
@@ -3779,6 +5126,7 @@ mod tests {
             }
             Command::Close => Some("closed".to_owned()),
             Command::Test => Some("test".to_owned()),
+            Command::TestArbitrator => Some("test-arbitrator".to_owned()),
         }
     }
 
@@ -4377,9 +5725,17 @@ mod tests {
         // A long list says there is more below.
         assert!(wide.contains("more"), "{wide}");
 
-        // Scrolling keeps the selected row on screen.
+        // Scrolling keeps the selected row on screen (both mid-list and at the bottom).
         let mut panel = Panel::open(&fixture.session.advisor);
         for _ in 0..40 {
+            panel.handle_key(key(KeyCode::Down));
+        }
+        let mid = screen(panel, 120, 24);
+        assert!(mid.contains("INDEPENDENT ARBITRATOR"), "{mid}");
+        assert!(mid.contains("▌ Arbitrator"), "{mid}");
+
+        let mut panel = Panel::open(&fixture.session.advisor);
+        for _ in 0..80 {
             panel.handle_key(key(KeyCode::Down));
         }
         let scrolled = screen(panel, 120, 24);
@@ -5372,6 +6728,138 @@ mod tests {
             ] {
                 assert!(!text.contains(secret), "{secret} shown in:\n{text}");
             }
+        }
+    }
+
+    #[test]
+    fn arbitrator_settings_commands_sidebar_allowance_and_terminal_widths() {
+        let fixture = fixture("arb-ui");
+        let session = &fixture.session;
+        report(command(
+            session,
+            &format!("model openrouter/{}", fixture.model),
+            true,
+        ));
+        report(command(session, "on", true));
+
+        // Disabled arbitrator occupies zero sidebar lines.
+        assert!(arbitrator_sidebar(&session.advisor.overview()).is_empty());
+
+        // Unsafe read-only agents MUST be refused as arbitrators.
+        for unsafe_agent in ["antigravity", "kiro-cli", "opencode-cli"] {
+            let outcome = command(
+                session,
+                &format!("arbitrator model {unsafe_agent}/default"),
+                true,
+            );
+            let Outcome::Error(reply) = outcome else {
+                panic!("{unsafe_agent} should return Outcome::Error, got {outcome:?}");
+            };
+            assert!(
+                reply.to_lowercase().contains("read-only")
+                    || reply.to_lowercase().contains("refuses"),
+                "{unsafe_agent} should explain read-only refusal: {reply}"
+            );
+        }
+
+        // Enable arbitrator and configure a valid model.
+        report(command(
+            session,
+            &format!("arbitrator model openrouter/{}", fixture.model),
+            true,
+        ));
+        report(command(session, "arbitrator on", true));
+        let status = report(command(session, "arbitrator status", true));
+        assert!(status.contains("Arbitrator: on"), "{status}");
+
+        // Sidebar with multi-window reported allowance, rate-limited window, stale tag, and unavailable.
+        let now_ms = 1_700_000_000_000i64;
+        let multi = agents::AllowanceSnapshot {
+            provider: "codex-cli".to_owned(),
+            auth_scope: "codex-cli".to_owned(),
+            kind: agents::AllowanceKind::Reported,
+            plan_label: Some("pro".to_owned()),
+            windows: vec![
+                agents::AllowanceWindow::from_used_percent(
+                    "5h",
+                    38.0,
+                    Some("in 2h 15m".to_owned()),
+                    false,
+                ),
+                agents::AllowanceWindow::from_used_percent(
+                    "7d",
+                    16.0,
+                    Some("in 4d".to_owned()),
+                    false,
+                ),
+            ],
+            note: None,
+            fetched_at_ms: now_ms - 10_000,
+            stale_after_ms: agents::DEFAULT_ALLOWANCE_STALE_MS,
+        };
+        let fresh_lines = allowance_lines(Some(&multi), true, now_ms);
+        assert_eq!(fresh_lines.len(), 2);
+        assert!(fresh_lines[0].value.contains("5h: 62% left"));
+        assert!(fresh_lines[1].value.contains("7d: 84% left"));
+        assert!(!fresh_lines[1].value.contains("stale"));
+
+        // Stale snapshot marks itself stale explicitly.
+        let stale_lines = allowance_lines(
+            Some(&multi),
+            true,
+            now_ms + agents::DEFAULT_ALLOWANCE_STALE_MS + 60_000,
+        );
+        assert!(
+            stale_lines.last().unwrap().value.contains("stale"),
+            "{stale_lines:?}"
+        );
+
+        // Unavailable snapshot never fabricates percentages.
+        let unavail = agents::AllowanceSnapshot::unavailable("copilot-cli", "unavailable via ACP");
+        let unavail_lines = allowance_lines(Some(&unavail), true, now_ms);
+        assert_eq!(unavail_lines.len(), 1);
+        assert_eq!(unavail_lines[0].value, "allowance: unavailable");
+        assert!(!unavail_lines[0].value.contains('%'));
+
+        // Verify sidebar sections for Advisor & Arbitrator render cleanly across widths.
+        let overview = session.advisor.overview();
+        let adv_lines = sidebar_with_allowance(&overview, Some(&multi), now_ms);
+        let arb_lines = arbitrator_sidebar_with_allowance(&overview, Some(&unavail), now_ms);
+        assert!(!adv_lines.is_empty());
+        assert!(!arb_lines.is_empty());
+        assert!(arb_lines.iter().any(|l| l.value.contains("standby")));
+        assert!(
+            arb_lines
+                .iter()
+                .any(|l| l.value == "allowance: unavailable")
+        );
+
+        // Render full chat UI with Advisor + Arbitrator sidebar at 80, 100, 120, and 160 cols.
+        let mut combined_sidebar = vec![
+            SidebarLine::title("GoshDOS overnight".to_owned()),
+            SidebarLine::accent("muse-code/ember-1.1".to_owned()),
+            SidebarLine::meta("agent sign-in · max thinking · normal".to_owned()),
+            SidebarLine::blank(),
+            SidebarLine::section("Context"),
+            SidebarLine::progress(33),
+            SidebarLine::meta("348,215 / 1,048,576 tokens"),
+            SidebarLine::meta("33% context"),
+            SidebarLine::meta("session: 1.8M tokens"),
+        ];
+        combined_sidebar.extend(fresh_lines);
+        combined_sidebar.push(SidebarLine::blank());
+        combined_sidebar.extend(adv_lines);
+        combined_sidebar.push(SidebarLine::blank());
+        combined_sidebar.extend(arb_lines);
+
+        for (w, h) in [(80, 24), (100, 30), (120, 36), (160, 45)] {
+            let mut app = crate::state::App::new();
+            app.sidebar = combined_sidebar.clone();
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &app))
+                .expect("draw chat + sidebar");
         }
     }
 }

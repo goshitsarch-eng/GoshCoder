@@ -41,9 +41,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::advisor::{Category, GATE_PREFIX, RESPONSE_TOOL_NAME, Rules, Stance, Status, TOOL_NAME};
+use crate::advisor::{
+    ArbitrationOutcome, ArbitrationVerdict, Category, GATE_PREFIX, RESPONSE_TOOL_NAME, Rules,
+    Stance, Status, TOOL_NAME,
+};
 
 /// Blocked calls in a row, with no consultation between them, before the run
 /// is paused for the user. A model that keeps retrying a gated call is not
@@ -54,6 +58,10 @@ pub const MAX_BLOCKS_IN_A_ROW: u32 = 6;
 /// (rerun a check that ran before the last change, wait for one still
 /// running) before the review it was sent back for is left to the user.
 pub const MAX_EVIDENCE_RETRIES: u32 = 3;
+
+/// Upper bound on per-task maps/sets so extended 100+ iteration sessions keep
+/// bounded memory.
+pub(crate) const MAX_TRACKED_KEYS: usize = 256;
 
 const WRITE_TOOL: &str = "write";
 const EDIT_TOOL: &str = "edit";
@@ -174,6 +182,155 @@ impl Default for Limits {
     }
 }
 
+/// How many independent arbitrations a task or session may consume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArbitrationLimits {
+    pub per_task: u32,
+    pub per_session: u32,
+    pub max_attempts_per_dispute: u32,
+}
+
+impl Default for ArbitrationLimits {
+    fn default() -> Self {
+        Self {
+            per_task: 5,
+            per_session: 10,
+            max_attempts_per_dispute: 1,
+        }
+    }
+}
+
+/// Classification of a genuine disagreement eligible for independent
+/// arbitration (as distinct from productive corrective work).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisputeKind {
+    /// Repeated revisions occurred without meaningful workspace or check progress.
+    StalledRevisions,
+    /// The advisor repeated substantially the same objection despite edits.
+    RepeatedObjection,
+    /// The executor explicitly rejected or partially set aside advisory guidance
+    /// and the advisor continued to object.
+    ExplicitRejection,
+    /// Unresolved engineering decision or bounded revision ceiling reached.
+    TechnicalDeadlock,
+}
+
+impl DisputeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StalledRevisions => "stalled-revisions",
+            Self::RepeatedObjection => "repeated-objection",
+            Self::ExplicitRejection => "explicit-rejection",
+            Self::TechnicalDeadlock => "technical-deadlock",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::StalledRevisions => "repeated revisions without meaningful progress",
+            Self::RepeatedObjection => "repeated advisor objection on the same defect",
+            Self::ExplicitRejection => "executor rejected advisor guidance",
+            Self::TechnicalDeadlock => "unresolved engineering deadlock",
+        }
+    }
+}
+
+/// Why a standoff or objection cannot be submitted to the arbitrator.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NonArbitrableReason {
+    Disabled,
+    BackgroundPending(String),
+    EscalatedToUser,
+    HighRiskApprovalRequired,
+    BudgetPerTask(u32),
+    BudgetPerSession(u32),
+    DuplicateDispute(u64),
+}
+
+impl NonArbitrableReason {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Disabled => "independent arbitration is disabled".to_owned(),
+            Self::BackgroundPending(sig) => format!(
+                "background check `{sig}` is still running; wait for confirmed test results before arbitrating"
+            ),
+            Self::EscalatedToUser => {
+                "the advisor escalated this decision directly to the user; an arbitrator cannot override human escalation"
+                    .to_owned()
+            }
+            Self::HighRiskApprovalRequired => {
+                "a high-risk operation requires explicit approval; an arbitrator cannot waive high-risk approval requirements"
+                    .to_owned()
+            }
+            Self::BudgetPerTask(limit) => {
+                format!("the limit of {limit} arbitrations for one task has been reached")
+            }
+            Self::BudgetPerSession(limit) => {
+                format!("the limit of {limit} arbitrations for this session has been reached")
+            }
+            Self::DuplicateDispute(prior) => format!(
+                "this identical dispute on unchanged evidence was already arbitrated in #{prior}"
+            ),
+        }
+    }
+}
+
+/// Persisted record of a resolved/attempted dispute bound to its requirements,
+/// workspace state, objections and evidence stamp.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisputeRecord {
+    pub arbitration: u64,
+    pub dispute_key: String,
+    pub evidence_stamp: String,
+    pub outcome: ArbitrationOutcome,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrective_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_verification: Vec<String>,
+}
+
+/// How an arbitration verdict updates the advisory state machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArbitrationEffect {
+    /// Dispute resolved and no failed/stale/pending checks block proceeding.
+    ResolvedProceed {
+        summary: String,
+        required_verification: Vec<String>,
+    },
+    /// Dispute resolved within authorized scope; standoff lifted so executor
+    /// can implement corrective actions or run required verification, and
+    /// Ralph continues automatically.
+    ContinueWork {
+        summary: String,
+        corrective_actions: Vec<String>,
+        required_verification: Vec<String>,
+        requires_fresh_review: bool,
+    },
+    /// Arbitrator escalated, returned an invalid verdict, requested human
+    /// authorization, or a safety boundary refused to waive verification/approval.
+    PauseForUser { reason: String },
+}
+
+/// Durable policy state reconstructed when reopening a saved session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RestoredState {
+    pub session_requests: u32,
+    pub task_requests: u32,
+    pub consultations: u32,
+    pub rounds: u32,
+    pub revise_total: u32,
+    pub standoff: bool,
+    pub paused: Option<String>,
+    pub objection: Option<Objection>,
+    pub overrides: u32,
+    pub session_arbitrations: u32,
+    pub task_arbitrations: u32,
+    pub disputes: Vec<DisputeRecord>,
+}
+
 /// Which request limit was reached.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LimitHit {
@@ -257,6 +414,14 @@ pub struct Snapshot {
     pub review: Option<Review>,
     /// Whether every check GoshCoder watched ran before the latest change.
     pub checks_stale: bool,
+    /// Independent arbitrations used in this task.
+    pub arbitrations_task: u32,
+    /// Independent arbitrations used in this session.
+    pub arbitrations_session: u32,
+    /// Configured arbitration budgets.
+    pub arbitration_limits: ArbitrationLimits,
+    /// Classification of the most recent dispute, if any.
+    pub last_dispute: Option<DisputeKind>,
 }
 
 /// What a consultation is needed for when a run is about to end.
@@ -361,6 +526,8 @@ pub struct Resolution {
     /// Set when this verdict was the one that reached the revision limit:
     /// how many rounds it took.
     pub standoff: Option<u32>,
+    /// Why the standoff occurred, when `standoff` is `Some`.
+    pub dispute_kind: Option<DisputeKind>,
 }
 
 /// The fewest words that count as saying what is being changed.
@@ -3391,6 +3558,9 @@ struct Task {
     since_consult: u32,
     since_review: u32,
     reviewed: bool,
+    /// Set when arbitration requires corrective work or additional verification;
+    /// cleared only once fresh verification & review pass (or user overrides).
+    arbitration_review_owed: bool,
     consultations: u32,
     requests: u32,
     planning_done: bool,
@@ -3432,7 +3602,15 @@ struct Task {
     requirements: u32,
     objection: Option<Objection>,
     rounds: u32,
+    revise_total: u32,
+    last_revise_epoch: Option<u64>,
+    last_revise_checks: Option<u32>,
+    last_revise_summary: Option<String>,
+    last_response_stance: Option<Stance>,
+    last_dispute_kind: Option<DisputeKind>,
     standoff: bool,
+    arbitrations: u32,
+    disputes: BTreeMap<String, DisputeRecord>,
     reviewed_by: Option<u64>,
     /// The review a turn's end required could not rest on the evidence as
     /// it was, and the primary was sent back to bring it up to date.
@@ -3498,11 +3676,13 @@ struct Pending {
 pub struct Tracker {
     rules: Rules,
     limits: Limits,
+    arbitration_limits: ArbitrationLimits,
     roots: Vec<String>,
     planning: bool,
     running: bool,
     paused: Option<String>,
     session_requests: u32,
+    session_arbitrations: u32,
     overrides: u32,
     /// Whether the primary is a coding agent GoshCoder drives: it cannot
     /// consult the advisor, so what is required is asked for it.
@@ -3519,11 +3699,13 @@ impl Tracker {
         Self {
             rules,
             limits,
+            arbitration_limits: ArbitrationLimits::default(),
             roots: Vec::new(),
             planning: false,
             running: false,
             paused: None,
             session_requests: 0,
+            session_arbitrations: 0,
             overrides: 0,
             driven: false,
             pause_said: None,
@@ -3533,6 +3715,11 @@ impl Tracker {
                 ..Task::default()
             },
         }
+    }
+
+    /// Configures arbitration budgets for this tracker.
+    pub fn set_arbitration_limits(&mut self, limits: ArbitrationLimits) {
+        self.arbitration_limits = limits;
     }
 
     /// Says whether the primary is a coding agent GoshCoder drives. What
@@ -3563,6 +3750,12 @@ impl Tracker {
     /// output ([`looks_generated`]).
     pub fn mark_generated(&mut self, path: &str) {
         let path = normalize_path(path, &self.roots);
+        if self.task.ignored.len() >= MAX_TRACKED_KEYS
+            && !self.task.ignored.contains(&path)
+            && let Some(first) = self.task.ignored.first().cloned()
+        {
+            self.task.ignored.remove(&first);
+        }
         self.task.ignored.insert(path);
     }
 
@@ -3624,6 +3817,7 @@ impl Tracker {
             ..Task::default()
         };
         self.session_requests = 0;
+        self.session_arbitrations = 0;
         self.overrides = 0;
         self.paused = None;
     }
@@ -3660,6 +3854,11 @@ impl Tracker {
     fn user_spoke(&mut self) {
         self.task.requirements += 1;
         self.task.rounds = 0;
+        self.task.revise_total = 0;
+        self.task.last_revise_epoch = None;
+        self.task.last_revise_checks = None;
+        self.task.last_revise_summary = None;
+        self.task.last_response_stance = None;
         // What the user says can change what is required, so what a turn's
         // end asks for is asked afresh.
         self.task.reverify = None;
@@ -4334,6 +4533,17 @@ impl Tracker {
         } else {
             0
         };
+        if self.task.checks.len() >= MAX_TRACKED_KEYS
+            && !self.task.checks.contains_key(&signature)
+            && let Some(oldest) = self
+                .task
+                .checks
+                .iter()
+                .min_by_key(|(_, check)| check.order)
+                .map(|(name, _)| name.clone())
+        {
+            self.task.checks.remove(&oldest);
+        }
         self.task.checks.insert(
             signature.clone(),
             Check {
@@ -4346,11 +4556,22 @@ impl Tracker {
             },
         );
         if failed {
+            if self.task.failures.len() >= MAX_TRACKED_KEYS
+                && !self.task.failures.contains_key(&signature)
+                && let Some(first) = self.task.failures.keys().next().cloned()
+            {
+                self.task.failures.remove(&first);
+            }
             *self.task.failures.entry(signature.clone()).or_default() += 1;
             self.task.last_check_failed = true;
             if self.task.passed.contains(&signature)
                 && self.task.regressed.insert(signature.clone())
             {
+                if self.task.regressed.len() > MAX_TRACKED_KEYS
+                    && let Some(first) = self.task.regressed.first().cloned()
+                {
+                    self.task.regressed.remove(&first);
+                }
                 self.task.regression = Some(signature);
             }
         } else {
@@ -4362,6 +4583,12 @@ impl Tracker {
             // A zero exit from a pipeline is `tail`'s, not the build's:
             // enough to end a streak, not to call it a pass.
             if exit_reliable {
+                if self.task.passed.len() >= MAX_TRACKED_KEYS
+                    && !self.task.passed.contains(&signature)
+                    && let Some(first) = self.task.passed.first().cloned()
+                {
+                    self.task.passed.remove(&first);
+                }
                 self.task.passed.insert(signature);
             }
         }
@@ -4469,8 +4696,8 @@ impl Tracker {
         let substantial = self.rules.thresholds.substantial_edits;
         // A review covers the workspace as it was. One changed file later
         // it no longer describes the work.
-        self.rules.triggers.final_review
-            && self.task.changes >= substantial
+        ((self.rules.triggers.final_review && self.task.changes >= substantial)
+            || self.task.arbitration_review_owed)
             && (!self.task.reviewed || self.task.since_review > 0)
     }
 
@@ -4770,7 +4997,116 @@ impl Tracker {
     }
 
     pub fn remember(&mut self, decision: String, evidence: String, consultation: u64) {
+        if self.task.asked.len() >= MAX_TRACKED_KEYS
+            && !self.task.asked.contains_key(&decision)
+            && let Some(oldest) = self
+                .task
+                .asked
+                .iter()
+                .min_by_key(|(_, (_, id))| *id)
+                .map(|(k, _)| k.clone())
+        {
+            self.task.asked.remove(&oldest);
+        }
         self.task.asked.insert(decision, (evidence, consultation));
+    }
+
+    /// Splits recorded checks into fresh confirmed passes vs failed, stale,
+    /// pending or unconfirmed checks for independent arbitration briefs.
+    pub fn check_split(&self) -> (Vec<String>, Vec<String>) {
+        let mut checks = self.task.checks.iter().collect::<Vec<_>>();
+        checks.sort_by_key(|(_, check)| std::cmp::Reverse(check.order));
+        let mut confirmed = Vec::new();
+        let mut failed_or_pending = Vec::new();
+        for (command, check) in checks.into_iter().take(16) {
+            let behind = self.task.epoch.saturating_sub(check.epoch);
+            if check.verifies && check.passed && check.reliable && behind == 0 {
+                confirmed.push(format!("`{command}`: passed on its last run; current"));
+            } else {
+                let status = if !check.passed {
+                    if check.streak > 1 {
+                        format!("FAILED ({} times in a row)", check.streak)
+                    } else {
+                        "FAILED".to_owned()
+                    }
+                } else if !check.reliable {
+                    "no failure seen (exit status unreliable — piped or chained)".to_owned()
+                } else {
+                    "passed earlier".to_owned()
+                };
+                let freshness = if behind == 0 {
+                    "current".to_owned()
+                } else {
+                    format!(
+                        "STALE ({behind} file change{} since)",
+                        if behind == 1 { "" } else { "s" }
+                    )
+                };
+                failed_or_pending.push(format!("`{command}`: {status}; {freshness}"));
+            }
+        }
+        for pending in self.task.pending.values() {
+            failed_or_pending.push(format!(
+                "`{}`: started and still running (no result yet)",
+                pending.signature
+            ));
+        }
+        for signature in &self.task.unconfirmed {
+            failed_or_pending.push(format!(
+                "`{signature}`: started and left running (unconfirmed outcome)"
+            ));
+        }
+        (confirmed, failed_or_pending)
+    }
+
+    /// Summarizes evidence freshness for an arbitration brief.
+    pub fn evidence_freshness_summary(&self) -> String {
+        let mut parts = vec![format!(
+            "Workspace epoch: {} ({} file-changing call{}, {} observed check run{})",
+            self.task.epoch,
+            self.task.changes,
+            if self.task.changes == 1 { "" } else { "s" },
+            self.task.check_runs,
+            if self.task.check_runs == 1 { "" } else { "s" },
+        )];
+        if !self.task.pending.is_empty() {
+            let names = self
+                .task
+                .pending
+                .values()
+                .map(|p| p.signature.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("Background checks still running: {names}"));
+        }
+        if let Some(problem) = self.stale_verification() {
+            parts.push(format!("Verification freshness warning: {problem}"));
+        } else if self.task.checks.values().any(|c| c.verifies) {
+            parts.push("Latest verifying check ran at the current workspace epoch.".to_owned());
+        } else if self.task.changes > 0 {
+            parts.push("No verifying test or build command has been observed yet.".to_owned());
+        }
+        parts.join("\n")
+    }
+
+    /// Whether any observed verifying check is currently failing.
+    pub fn has_failed_checks(&self) -> bool {
+        self.task.last_check_failed
+            || self
+                .task
+                .checks
+                .values()
+                .any(|check| check.verifies && !check.passed)
+    }
+
+    /// Classification of the most recent dispute in this task, if any.
+    pub fn last_dispute_kind(&self) -> Option<DisputeKind> {
+        self.task.last_dispute_kind
+    }
+
+    /// Most recent dispute record for a given `dispute_key`, if any.
+    pub fn dispute_record(&self, dispute_key: &str) -> Option<&DisputeRecord> {
+        self.task.disputes.get(dispute_key)
     }
 
     /// What the policy still requires before this task's work can be called
@@ -4860,6 +5196,9 @@ impl Tracker {
             // A review that asked for changes has not passed: once they are
             // made, the work is reviewed again.
             self.task.reviewed = !objects;
+            if !objects {
+                self.task.arbitration_review_owed = false;
+            }
             self.task.since_review = 0;
             self.task.reviewed_by = Some(verdict.consultation);
             self.task.final_nudged = false;
@@ -4869,6 +5208,12 @@ impl Tracker {
         let approved = !self.rules.require_approval || status == Status::Proceed;
         if approved {
             for (signature, pending) in std::mem::take(&mut self.task.risks) {
+                if self.task.risks_cleared.len() >= MAX_TRACKED_KEYS
+                    && !self.task.risks_cleared.contains(&signature)
+                    && let Some(first) = self.task.risks_cleared.first().cloned()
+                {
+                    self.task.risks_cleared.remove(&first);
+                }
                 self.task.risks_cleared.insert(signature);
                 self.task.risk_allowance.insert(pending.risk.kind);
             }
@@ -4909,10 +5254,63 @@ impl Tracker {
         // model's.
         if !verdict.by_user {
             match status {
-                Status::Revise => self.task.rounds += 1,
+                Status::Revise => {
+                    self.task.revise_total += 1;
+                    let workspace_progressed = self
+                        .task
+                        .last_revise_epoch
+                        .is_some_and(|prev| self.task.epoch > prev);
+                    let checks_unchanged = self
+                        .task
+                        .last_revise_checks
+                        .is_some_and(|prev| self.task.check_runs == prev);
+                    let rejected = matches!(
+                        self.task.last_response_stance,
+                        Some(Stance::Reject | Stance::AdoptPartly)
+                    );
+                    let new_defect = self
+                        .task
+                        .last_revise_summary
+                        .as_deref()
+                        .is_some_and(|prev| {
+                            !verdict.summary.trim().is_empty()
+                                && !prev.trim().is_empty()
+                                && token_similarity(prev, &verdict.summary) < 0.45
+                        });
+                    if workspace_progressed && new_defect && !rejected {
+                        // Productive corrective work: the executor edited the
+                        // workspace without rejecting advice and the advisor
+                        // identified a materially distinct new defect. Reset
+                        // consecutive disagreement rounds to 1 while keeping
+                        // `revise_total` as a hard loop ceiling.
+                        self.task.rounds = 1;
+                    } else {
+                        self.task.rounds += 1;
+                    }
+                    let dispute_kind = if rejected {
+                        DisputeKind::ExplicitRejection
+                    } else if !workspace_progressed && checks_unchanged {
+                        DisputeKind::StalledRevisions
+                    } else if !new_defect && self.task.last_revise_summary.is_some() {
+                        DisputeKind::RepeatedObjection
+                    } else {
+                        DisputeKind::TechnicalDeadlock
+                    };
+                    self.task.last_dispute_kind = Some(dispute_kind);
+                    self.task.last_revise_epoch = Some(self.task.epoch);
+                    self.task.last_revise_checks = Some(self.task.check_runs);
+                    self.task.last_revise_summary = Some(verdict.summary.clone());
+                    self.task.last_response_stance = None;
+                }
                 Status::Proceed => {
                     self.task.rounds = 0;
+                    self.task.revise_total = 0;
                     self.task.standoff = false;
+                    self.task.last_revise_epoch = None;
+                    self.task.last_revise_checks = None;
+                    self.task.last_revise_summary = None;
+                    self.task.last_response_stance = None;
+                    self.task.last_dispute_kind = None;
                 }
                 Status::Escalate | Status::Unclear => {}
             }
@@ -4935,15 +5333,264 @@ impl Tracker {
             } else if status == Status::Proceed {
                 self.task.objection = None;
             }
-            if status == Status::Revise && self.task.rounds >= self.limits.revision_rounds {
+            let max_total_revises = self.limits.revision_rounds.saturating_mul(3).max(6);
+            let ceiling_hit = self.task.revise_total >= max_total_revises;
+            if status == Status::Revise
+                && (self.task.rounds >= self.limits.revision_rounds || ceiling_hit)
+            {
                 // Neither model gets the last word, and no further request
-                // is spent on the argument: the user decides.
+                // is spent on the argument: either an eligible technical
+                // deadlock goes to the configured arbitrator, or the user
+                // decides.
+                let reported_rounds = if self.task.rounds >= self.limits.revision_rounds {
+                    self.task.rounds
+                } else {
+                    self.task.revise_total
+                };
                 self.task.standoff = true;
-                self.paused = Some(standoff_reason(self.task.rounds));
-                resolution.standoff = Some(self.task.rounds);
+                self.paused = Some(standoff_reason(reported_rounds));
+                resolution.standoff = Some(reported_rounds);
+                resolution.dispute_kind = self
+                    .task
+                    .last_dispute_kind
+                    .or(Some(DisputeKind::TechnicalDeadlock));
             }
         }
         resolution
+    }
+
+    /// Evaluates whether the current standoff is eligible for independent
+    /// technical arbitration, enforcing all safety boundaries, budget caps,
+    /// background-check waits and duplicate-dispute deduplication.
+    pub fn evaluate_arbitration(
+        &self,
+        enabled: bool,
+        dispute_key: &str,
+    ) -> Result<DisputeKind, NonArbitrableReason> {
+        if !enabled {
+            return Err(NonArbitrableReason::Disabled);
+        }
+        if let Some(pending) = self.task.pending.values().next() {
+            return Err(NonArbitrableReason::BackgroundPending(
+                pending.signature.clone(),
+            ));
+        }
+        if self
+            .task
+            .objection
+            .as_ref()
+            .is_some_and(|open| open.status == Status::Escalate)
+        {
+            return Err(NonArbitrableReason::EscalatedToUser);
+        }
+        if self.rules.require_approval && !self.task.risks.is_empty() {
+            return Err(NonArbitrableReason::HighRiskApprovalRequired);
+        }
+        let stamp = self.evidence_stamp();
+        if let Some(existing) = self.task.disputes.get(dispute_key)
+            && existing.evidence_stamp == stamp
+        {
+            return Err(NonArbitrableReason::DuplicateDispute(existing.arbitration));
+        }
+        if self.task.arbitrations >= self.arbitration_limits.per_task {
+            return Err(NonArbitrableReason::BudgetPerTask(
+                self.arbitration_limits.per_task,
+            ));
+        }
+        if self.session_arbitrations >= self.arbitration_limits.per_session {
+            return Err(NonArbitrableReason::BudgetPerSession(
+                self.arbitration_limits.per_session,
+            ));
+        }
+        Ok(self
+            .task
+            .last_dispute_kind
+            .unwrap_or(DisputeKind::TechnicalDeadlock))
+    }
+
+    /// Applies an arbitration verdict to the advisory state machine while
+    /// enforcing every safety boundary:
+    /// - Malformed/invalid verdicts, `escalate_to_user`, `needs_human_authorization`,
+    ///   or `!may_continue` ALWAYS pause for the user.
+    /// - High-risk approvals and advisor `Status::Escalate` are NEVER waived.
+    /// - Failed or stale tests are NEVER converted into passed/verified work.
+    pub fn apply_arbitration(
+        &mut self,
+        arbitration: u64,
+        dispute_key: String,
+        verdict: &ArbitrationVerdict,
+    ) -> ArbitrationEffect {
+        self.task.arbitrations += 1;
+        self.session_arbitrations += 1;
+        let stamp = self.evidence_stamp();
+        if self.task.disputes.len() >= MAX_TRACKED_KEYS
+            && !self.task.disputes.contains_key(&dispute_key)
+            && let Some(oldest) = self
+                .task
+                .disputes
+                .iter()
+                .min_by_key(|(_, record)| record.arbitration)
+                .map(|(k, _)| k.clone())
+        {
+            self.task.disputes.remove(&oldest);
+        }
+        self.task.disputes.insert(
+            dispute_key.clone(),
+            DisputeRecord {
+                arbitration,
+                dispute_key,
+                evidence_stamp: stamp,
+                outcome: verdict.outcome,
+                summary: verdict.summary.clone(),
+                corrective_actions: verdict.corrective_actions.clone(),
+                required_verification: verdict.required_verification.clone(),
+            },
+        );
+
+        // Hard fail-closed safety invariants: never waive human authorization,
+        // high-risk approval, advisor escalation, or invalid/contradictory verdicts.
+        if !verdict.valid {
+            let reason = format!(
+                "Arbitration #{arbitration} returned an invalid response ({}); pausing for your decision.",
+                verdict
+                    .validation_error
+                    .as_deref()
+                    .unwrap_or("unstructured output")
+            );
+            self.task.standoff = true;
+            self.paused = Some(reason.clone());
+            return ArbitrationEffect::PauseForUser { reason };
+        }
+        if self.rules.require_approval && !self.task.risks.is_empty() {
+            let reason = format!(
+                "Arbitration #{arbitration} cannot waive explicit approval for a high-risk operation; pausing for your decision."
+            );
+            self.task.standoff = true;
+            self.paused = Some(reason.clone());
+            return ArbitrationEffect::PauseForUser { reason };
+        }
+        if self
+            .task
+            .objection
+            .as_ref()
+            .is_some_and(|open| open.status == Status::Escalate)
+        {
+            let reason = format!(
+                "Arbitration #{arbitration} cannot override an advisor escalation to the user; pausing for your decision."
+            );
+            self.task.standoff = true;
+            self.paused = Some(reason.clone());
+            return ArbitrationEffect::PauseForUser { reason };
+        }
+        if verdict.outcome == ArbitrationOutcome::EscalateToUser
+            || verdict.needs_human_authorization
+            || !verdict.may_continue
+        {
+            let reason = format!(
+                "Arbitration #{arbitration} ({}) requires your decision: {}",
+                verdict.outcome.as_str(),
+                clip(&verdict.summary, 280)
+            );
+            self.task.standoff = true;
+            self.paused = Some(reason.clone());
+            return ArbitrationEffect::PauseForUser { reason };
+        }
+
+        // Routine technical dispute resolved within authorized scope: lift the
+        // standoff pause so the executor can continue, while strictly preserving
+        // verification and review invariants.
+        let has_failed_checks = self.has_failed_checks();
+        let has_stale_checks = self.stale_verification().is_some();
+        let has_unverified_changes = self.rules.triggers.final_review
+            && self.task.changes > 0
+            && self.task.checks.is_empty();
+        let verification_pending = has_failed_checks
+            || has_stale_checks
+            || has_unverified_changes
+            || !verdict.required_verification.is_empty();
+
+        self.task.standoff = false;
+        self.paused = None;
+        self.task.rounds = 0;
+        self.task.revise_total = 0;
+        self.task.blocks_in_a_row = 0;
+        self.task.last_revise_epoch = None;
+        self.task.last_revise_checks = None;
+        self.task.last_revise_summary = None;
+        self.task.last_response_stance = None;
+        self.task.objection = None;
+
+        match verdict.outcome {
+            ArbitrationOutcome::UpholdExecutor => {
+                if verification_pending {
+                    // An arbitrator can NEVER turn a failed or stale check into
+                    // a passed check or waive required verification.
+                    self.task.reviewed = false;
+                    self.task.arbitration_review_owed = true;
+                    self.task.final_nudged = false;
+                    self.task.waiting.insert(
+                        Gate::FinalReview,
+                        format!(
+                            "arbitration #{arbitration} preserved mandatory verification before completion"
+                        ),
+                    );
+                    let mut reqs = verdict.required_verification.clone();
+                    if has_failed_checks {
+                        reqs.push(
+                            "Re-run and fix failing checks (arbitration cannot waive failed tests)."
+                                .to_owned(),
+                        );
+                    }
+                    if let Some(stale) = self.stale_verification() {
+                        reqs.push(format!("Bring stale verification current: {stale}"));
+                    }
+                    if has_unverified_changes {
+                        reqs.push(
+                            "Run verification checks on modified files (arbitration cannot declare unverified changes verified)."
+                                .to_owned(),
+                        );
+                    }
+                    ArbitrationEffect::ContinueWork {
+                        summary: verdict.summary.clone(),
+                        corrective_actions: verdict.corrective_actions.clone(),
+                        required_verification: reqs,
+                        requires_fresh_review: true,
+                    }
+                } else {
+                    self.task.reviewed = true;
+                    self.task.arbitration_review_owed = false;
+                    self.task.since_review = 0;
+                    self.task.waiting.remove(&Gate::FinalReview);
+                    ArbitrationEffect::ResolvedProceed {
+                        summary: verdict.summary.clone(),
+                        required_verification: Vec::new(),
+                    }
+                }
+            }
+            ArbitrationOutcome::UpholdAdvisor
+            | ArbitrationOutcome::RequireCorrectiveWork
+            | ArbitrationOutcome::RecommendAlternative
+            | ArbitrationOutcome::RequireAdditionalEvidence => {
+                // Keep final review pending so fresh evidence and review must
+                // still succeed after corrective changes / additional tests.
+                self.task.reviewed = false;
+                self.task.arbitration_review_owed = true;
+                self.task.final_nudged = false;
+                self.task.waiting.insert(
+                    Gate::FinalReview,
+                    format!(
+                        "arbitration #{arbitration} requires corrective work and/or fresh verification before completion"
+                    ),
+                );
+                ArbitrationEffect::ContinueWork {
+                    summary: verdict.summary.clone(),
+                    corrective_actions: verdict.corrective_actions.clone(),
+                    required_verification: verdict.required_verification.clone(),
+                    requires_fresh_review: true,
+                }
+            }
+            ArbitrationOutcome::EscalateToUser => unreachable!("handled above"),
+        }
     }
 
     /// The primary model's recorded answer to an objection: what it is
@@ -4981,6 +5628,7 @@ impl Tracker {
             );
         }
         self.task.blocks_in_a_row = 0;
+        self.task.last_response_stance = Some(stance);
         if stance == Stance::Adopt && objection.checkpoint {
             if let Some(open) = self.task.objection.as_mut() {
                 open.adopted = true;
@@ -4995,6 +5643,7 @@ impl Tracker {
         if stance == Stance::Adopt && !self.task.standoff {
             // Agreement, not another round of an argument.
             self.task.rounds = 0;
+            self.task.revise_total = 0;
         }
         if stance == Stance::Reject && self.task.reviewed_by == Some(objection.consultation) {
             // The review happened and the disagreement is on the record:
@@ -5017,6 +5666,32 @@ impl Tracker {
         self.task.continues = true;
     }
 
+    /// Restores durable consultation budgets, arbitration budgets, rounds,
+    /// unresolved standoff/pause state, open objection and dispute history
+    /// when reopening a saved session.
+    pub fn restore_state(&mut self, state: RestoredState) {
+        self.session_requests = state.session_requests;
+        self.session_arbitrations = state.session_arbitrations;
+        self.overrides = state.overrides;
+        self.task.requests = state.task_requests;
+        self.task.consultations = state.consultations;
+        self.task.rounds = state.rounds;
+        self.task.revise_total = state.revise_total;
+        self.task.standoff = state.standoff;
+        self.task.arbitrations = state.task_arbitrations;
+        self.task.objection = state.objection;
+        self.paused = state.paused;
+        self.task.disputes.clear();
+        for record in state.disputes.into_iter().take(MAX_TRACKED_KEYS) {
+            self.task
+                .disputes
+                .insert(record.dispute_key.clone(), record);
+        }
+        if self.task.standoff || self.paused.is_some() || self.task.objection.is_some() {
+            self.task.continues = true;
+        }
+    }
+
     /// Stops gated work until the user decides. Called when a required
     /// consultation failed.
     pub fn pause(&mut self, reason: impl Into<String>) {
@@ -5036,6 +5711,11 @@ impl Tracker {
             // rounds, and no more.
             self.task.standoff = false;
             self.task.rounds = 0;
+            self.task.revise_total = 0;
+            self.task.last_revise_epoch = None;
+            self.task.last_revise_checks = None;
+            self.task.last_revise_summary = None;
+            self.task.last_response_stance = None;
         }
     }
 
@@ -5053,6 +5733,11 @@ impl Tracker {
         self.task.objection = None;
         self.task.standoff = false;
         self.task.rounds = 0;
+        self.task.revise_total = 0;
+        self.task.last_revise_epoch = None;
+        self.task.last_revise_checks = None;
+        self.task.last_revise_summary = None;
+        self.task.last_response_stance = None;
         self.overrides += 1;
         self.task.blocks_in_a_row = 0;
         self.task.since_consult = 0;
@@ -5063,6 +5748,7 @@ impl Tracker {
         self.task.ralph_stalled = 0;
         self.task.plan_reviewed = true;
         self.task.reviewed = true;
+        self.task.arbitration_review_owed = false;
         self.task.since_review = 0;
         self.task.final_nudged = true;
         self.task.user_nudged = true;
@@ -5120,8 +5806,40 @@ impl Tracker {
                 current: self.task.since_review == 0,
             }),
             checks_stale: self.stale_verification().is_some(),
+            arbitrations_task: self.task.arbitrations,
+            arbitrations_session: self.session_arbitrations,
+            arbitration_limits: self.arbitration_limits,
+            last_dispute: self.task.last_dispute_kind,
         }
     }
+}
+
+/// Token Jaccard similarity over significant words, used to distinguish an
+/// advisor raising a materially new defect from repeating the same objection.
+fn token_similarity(left: &str, right: &str) -> f64 {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "before", "after", "must",
+        "should", "needs", "need", "still", "when", "then", "than", "have", "has", "not", "are",
+        "was", "were", "add", "fix", "use", "check", "update", "code", "file",
+    ];
+    let tokenize = |text: &str| -> BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(|word| word.to_ascii_lowercase())
+            .filter(|word| word.len() >= 3 && !STOP.contains(&word.as_str()))
+            .collect()
+    };
+    let a = tokenize(left);
+    let b = tokenize(right);
+    if a.is_empty() || b.is_empty() {
+        return if left.trim().eq_ignore_ascii_case(right.trim()) {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let inter = a.intersection(&b).count() as f64;
+    let union = a.union(&b).count() as f64;
+    if union == 0.0 { 0.0 } else { inter / union }
 }
 
 fn enabled(rules: &Rules, gate: Gate) -> bool {
@@ -7891,5 +8609,92 @@ mod tests {
             tracker.epoch() > epoch_before && tracker.snapshot().changes > changes_before,
             "multi-file write including src/main.rs must bump epoch and changes"
         );
+    }
+
+    #[test]
+    fn productive_corrective_revisions_with_new_defects_do_not_trigger_false_standoff() {
+        let mut tracker = Tracker::new(
+            rules(Triggers::STRICT, Thresholds::STRICT),
+            Limits {
+                per_task: 40,
+                per_session: 80,
+                revision_rounds: 3,
+            },
+        );
+        tracker.set_driven(true);
+        tracker.begin_run("implement kernel page allocator and interrupt handler");
+
+        // Round 1: initial edit + test, advisor finds defect A in page_alloc.c
+        tracker.observe_call(
+            "write",
+            &BTreeMap::from([("path".to_owned(), json!("src/page_alloc.c"))]),
+            false,
+            "ok",
+        );
+        tracker.observe_call(
+            "bash",
+            &BTreeMap::from([("command".to_owned(), json!("cargo test"))]),
+            false,
+            "ok",
+        );
+        let r1 = tracker.consulted(&Verdict {
+            consultation: 1,
+            category: Category::FinalVerification,
+            status: Status::Revise,
+            summary: "Add NULL guard in page_alloc.c before dereferencing page descriptor."
+                .to_owned(),
+            by_user: false,
+        });
+        assert_eq!(r1.standoff, None);
+
+        // Executor fixes page_alloc.c and re-runs tests; advisor finds genuinely new defect B in irq_handler.c
+        tracker.observe_call(
+            "edit",
+            &BTreeMap::from([("path".to_owned(), json!("src/page_alloc.c"))]),
+            false,
+            "ok",
+        );
+        tracker.observe_call(
+            "bash",
+            &BTreeMap::from([("command".to_owned(), json!("cargo test"))]),
+            false,
+            "ok",
+        );
+        let r2 = tracker.consulted(&Verdict {
+            consultation: 2,
+            category: Category::FinalVerification,
+            status: Status::Revise,
+            summary: "Fix spinlock ordering inversion in irq_handler.c interrupt dispatch."
+                .to_owned(),
+            by_user: false,
+        });
+        assert_eq!(r2.standoff, None);
+
+        // Executor fixes irq_handler.c and re-runs tests; advisor finds genuinely new defect C in slab_cache.c
+        tracker.observe_call(
+            "edit",
+            &BTreeMap::from([("path".to_owned(), json!("src/irq_handler.c"))]),
+            false,
+            "ok",
+        );
+        tracker.observe_call(
+            "bash",
+            &BTreeMap::from([("command".to_owned(), json!("cargo test"))]),
+            false,
+            "ok",
+        );
+        let r3 = tracker.consulted(&Verdict {
+            consultation: 3,
+            category: Category::FinalVerification,
+            status: Status::Revise,
+            summary: "Add integer overflow check on slab_cache.c object allocation count."
+                .to_owned(),
+            by_user: false,
+        });
+        assert_eq!(
+            r3.standoff, None,
+            "productive corrective work addressing distinct new defects must not trigger false standoff"
+        );
+        assert!(!tracker.snapshot().standoff);
     }
 }

@@ -258,6 +258,10 @@ pub struct LoopState {
     pub last_reflection_at: u64,
     #[serde(rename = "ownerSessionId", skip_serializing_if = "String::is_empty")]
     pub owner_session_id: String,
+    /// Iteration on which completion was claimed while an advisory/verification
+    /// gate still held the loop open; persisted so a restart does not lose it.
+    #[serde(rename = "claimedIteration", skip_serializing_if = "Option::is_none")]
+    pub claimed_iteration: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +292,8 @@ struct StoredLoopState {
     last_reflection_at: u64,
     #[serde(rename = "ownerSessionId", default)]
     owner_session_id: String,
+    #[serde(rename = "claimedIteration", default)]
+    claimed_iteration: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for LoopState {
@@ -315,6 +321,7 @@ impl<'de> Deserialize<'de> for LoopState {
             completed_at: stored.completed_at,
             last_reflection_at: stored.last_reflection_at,
             owner_session_id: stored.owner_session_id,
+            claimed_iteration: stored.claimed_iteration,
         };
         state.normalize();
         Ok(state)
@@ -808,6 +815,7 @@ impl Store {
             completed_at: String::new(),
             last_reflection_at: 0,
             owner_session_id: self.session_id().unwrap_or_default(),
+            claimed_iteration: None,
         };
         let task_content = if task_content.is_empty() {
             DEFAULT_TEMPLATE
@@ -832,6 +840,7 @@ impl Store {
             )));
         }
 
+        state.claimed_iteration = None;
         state.iteration = state
             .iteration
             .checked_add(1)
@@ -879,10 +888,27 @@ impl Store {
     pub fn complete(&self, state: &mut LoopState) -> Result<()> {
         self.validate_state_location(state, false)?;
         state.status = LoopStatus::Completed;
+        state.claimed_iteration = None;
         state.completed_at = now_timestamp();
         self.save(state, false)?;
         self.clear_current_if(&state.name);
         Ok(())
+    }
+
+    /// Persists whether completion has been claimed on the current iteration
+    /// while an advisory/verification gate holds closure open. No-op when
+    /// unchanged.
+    pub fn set_claimed_iteration(
+        &self,
+        state: &mut LoopState,
+        claimed_iteration: Option<u64>,
+    ) -> Result<()> {
+        if state.claimed_iteration == claimed_iteration {
+            return Ok(());
+        }
+        self.validate_state_location(state, false)?;
+        state.claimed_iteration = claimed_iteration;
+        self.save(state, false)
     }
 
     /// Pauses a loop while preserving its task and iteration count.
@@ -913,6 +939,7 @@ impl Store {
                 state.task_file
             )));
         }
+        state.claimed_iteration = None;
         let next = state
             .iteration
             .checked_add(1)
