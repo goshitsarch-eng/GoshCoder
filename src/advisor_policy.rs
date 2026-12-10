@@ -4803,6 +4803,338 @@ mod tests {
         assert_eq!(edit(&mut tracker, "src/a.rs"), Decision::Allow);
     }
 
+    /// A final review refused on the evidence is asked for again once the
+    /// evidence has changed, a bounded number of times, and not at all when
+    /// the primary comes back with the evidence as it was.
+    #[test]
+    fn a_review_refused_on_the_evidence_is_asked_for_again_within_bounds() {
+        let mut tracker = balanced();
+        tracker.answered(Category::Planning, Status::Proceed);
+        for index in 0..5 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        run(&mut tracker, "cargo test", false);
+        edit(&mut tracker, "src/f0.rs");
+        assert!(matches!(
+            tracker.end_of_turn_need(),
+            Some((Need::FinalReview, _))
+        ));
+        let problem = tracker.stale_verification().expect("stale");
+
+        // Refused: the primary may be sent back. With nothing changed when
+        // its next turn ends, nothing is asked: it would be the same thing.
+        assert!(tracker.evidence_not_ready(&problem));
+        assert_eq!(tracker.evidence_retries(), 1);
+        assert_eq!(tracker.end_of_turn_need(), None);
+        assert_eq!(tracker.end_of_turn_need(), None);
+        // What is owed is said, with why, and the task goes on.
+        let notices = tracker.end_run(true);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        for expected in [
+            "A final review is still required",
+            "`cargo test`, ran before the latest change",
+            "sent back once",
+        ] {
+            assert!(notices[0].contains(expected), "{expected}: {}", notices[0]);
+        }
+        assert!(
+            !notices[0].contains("finished without one"),
+            "{}",
+            notices[0]
+        );
+        tracker.begin_run("then run them");
+        assert_eq!(tracker.snapshot().task, 1, "the same task");
+        assert!(tracker.snapshot().final_review_due);
+
+        // It runs the check again: the review is asked for again. Each
+        // time it then changes a file, it is sent back, up to the limit.
+        for attempt in 1..=MAX_EVIDENCE_RETRIES {
+            run(&mut tracker, "cargo test", false);
+            edit(&mut tracker, "src/f0.rs");
+            assert!(
+                matches!(tracker.end_of_turn_need(), Some((Need::FinalReview, _))),
+                "attempt {attempt}"
+            );
+            let problem = tracker.stale_verification().expect("stale");
+            assert!(tracker.evidence_not_ready(&problem), "attempt {attempt}");
+            assert_eq!(tracker.evidence_retries(), attempt);
+        }
+        // Past the limit it is not sent back again, whatever it does.
+        run(&mut tracker, "cargo test", false);
+        edit(&mut tracker, "src/f0.rs");
+        let problem = tracker.stale_verification().expect("stale");
+        assert!(!tracker.evidence_not_ready(&problem));
+        let notices = tracker.end_run(true);
+        assert!(
+            notices[0].contains(&format!("sent back {MAX_EVIDENCE_RETRIES} times")),
+            "{}",
+            notices[0]
+        );
+
+        // The review being made ends the count.
+        tracker.begin_run("run them once more");
+        run(&mut tracker, "cargo test", false);
+        assert_eq!(tracker.stale_verification(), None);
+        tracker.consulted(&Verdict {
+            consultation: 9,
+            category: Category::FinalVerification,
+            status: Status::Proceed,
+            summary: String::new(),
+            by_user: false,
+        });
+        assert_eq!(tracker.evidence_retries(), 0);
+        assert_eq!(tracker.outstanding(), None);
+        assert_eq!(tracker.end_run(true), Vec::<String>::new());
+    }
+
+    /// What is said of a consultation that was not had depends on who was
+    /// to ask for it. A coding agent has no way to: it is not blamed.
+    #[test]
+    fn a_review_that_was_not_made_is_reported_as_what_happened() {
+        let due = |driven: bool| {
+            let mut tracker = balanced();
+            tracker.set_driven(driven);
+            tracker.answered(Category::Planning, Status::Proceed);
+            for index in 0..5 {
+                edit(&mut tracker, &format!("src/f{index}.rs"));
+            }
+            assert!(tracker.end_of_turn_need().is_some());
+            tracker
+        };
+        // A model that was to ask and did not: as it always was, and its
+        // next request is a new task.
+        let mut tracker = due(false);
+        let notices = tracker.end_run(true);
+        assert!(notices[0].contains("the primary model finished without one"));
+        tracker.begin_run("something else");
+        assert_eq!(tracker.snapshot().task, 2);
+
+        // A coding agent, for which the review is asked: it was not made
+        // (the run was stopped, say), and the task still owes it.
+        let mut tracker = due(true);
+        let notices = tracker.end_run(true);
+        assert!(
+            notices[0].contains("it has not been made"),
+            "{}",
+            notices[0]
+        );
+        assert!(
+            !notices[0].contains("primary model finished"),
+            "{}",
+            notices[0]
+        );
+        tracker.begin_run("go on");
+        assert_eq!(tracker.snapshot().task, 1);
+        assert!(tracker.snapshot().final_review_due);
+
+        // The user asked for the advisor and an agent is at work.
+        let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+        tracker.set_driven(true);
+        tracker.begin_run("tidy the loader and ask the advisor if the API is sane");
+        assert!(matches!(
+            tracker.end_of_turn_need(),
+            Some((Need::UserRequest, _))
+        ));
+        let notices = tracker.end_run(true);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("it has not been consulted"),
+            "{}",
+            notices[0]
+        );
+        assert!(!notices[0].contains("did not consult it"), "{}", notices[0]);
+    }
+
+    /// Only a change to the project's code makes a check stale or counts as
+    /// work to review. A temporary file, a tool's own bookkeeping and build
+    /// output the project ignores do neither; anything else is code.
+    #[test]
+    fn a_write_that_is_not_to_the_code_changes_no_evidence() {
+        let scratch = ["/home/dev/.cache/tmp".to_owned()];
+        for (path, ignored, expected) in [
+            ("src/parser.rs", false, Written::Source),
+            ("README.md", false, Written::Source),
+            ("notes.md", false, Written::Source),
+            // Outside the workspace, in a temporary directory.
+            ("/tmp/try.sh", false, Written::Scratch),
+            ("/var/folders/ab/T/check.py", false, Written::Scratch),
+            ("/home/dev/.cache/tmp/run.sh", false, Written::Scratch),
+            (
+                "C:/Users/dev/AppData/Local/Temp/t.ps1",
+                false,
+                Written::Scratch,
+            ),
+            // Outside the workspace and not temporary: not told apart.
+            ("/home/dev/other/src/lib.rs", false, Written::Source),
+            ("../sibling/src/lib.rs", false, Written::Source),
+            ("/home/dev/.cache/tmpfile", false, Written::Source),
+            // The bookkeeping of the tools at work.
+            (".ralph/migrate.md", false, Written::Bookkeeping),
+            (".git/COMMIT_EDITMSG", false, Written::Bookkeeping),
+            (".muse/notes.md", false, Written::Bookkeeping),
+            (".claude/todo.json", false, Written::Bookkeeping),
+            // Not bookkeeping: the project's own configuration.
+            (".github/workflows/ci.yml", false, Written::Source),
+            ("src/.ralph/x.md", false, Written::Source),
+            // Build output, only when git says the project ignores it.
+            ("target/debug/build.log", true, Written::Generated),
+            ("target/debug/build.log", false, Written::Source),
+            ("coverage/lcov.info", true, Written::Generated),
+            ("run.log", true, Written::Generated),
+            // Ignored, and nothing says it is build output: a local setting.
+            (".env", true, Written::Source),
+            ("config/local.json", true, Written::Source),
+        ] {
+            assert_eq!(written_kind(path, &scratch, ignored), expected, "{path}");
+        }
+        assert!(looks_generated("target/debug/x"));
+        assert!(looks_generated("out.log"));
+        assert!(!looks_generated("src/main.rs"));
+        assert!(!looks_generated(".log"));
+
+        let mut tracker = balanced();
+        tracker.set_roots(vec!["/work/repo".to_owned()]);
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "src/parser.rs");
+        run(&mut tracker, "cargo test", false);
+        let before = tracker.snapshot().changes;
+        let epoch = tracker.epoch();
+        // None of these is the code the tests ran on.
+        tracker.mark_ignored("target/tmp/report.log");
+        for path in [
+            "/tmp/try.sh",
+            ".ralph/migrate.md",
+            "/work/repo/.ralph/migrate.md",
+            "target/tmp/report.log",
+        ] {
+            assert_eq!(edit(&mut tracker, path), Decision::Allow, "{path}");
+            tracker.observe_call("write", &args("path", path), false, "");
+        }
+        assert_eq!(tracker.epoch(), epoch);
+        assert_eq!(tracker.snapshot().changes, before);
+        assert_eq!(tracker.stale_verification(), None);
+        // Nor is a command that only touches such files.
+        for command in [
+            "echo done >> .ralph/migrate.md",
+            "chmod +x /tmp/try.sh",
+            "rm -f /tmp/try.sh /tmp/try.out",
+            "cp src/parser.rs /tmp/parser.bak",
+            "mkdir -p /tmp/work && touch /tmp/work/x",
+        ] {
+            assert!(!analyze_shell(command).mutating, "{command}");
+        }
+        for command in [
+            "rm src/old.rs",
+            "mv /tmp/new.rs src/new.rs",
+            "mv src/a.rs /tmp/a.rs",
+            "chmod +x scripts/run.sh",
+            "cp /tmp/x src/x.rs",
+            "cp -t src /tmp/x",
+            "echo x > notes.md",
+            "rm -rf ../.ralph",
+        ] {
+            assert!(analyze_shell(command).mutating, "{command}");
+        }
+        // The same file not known to be ignored is code, and so is any
+        // other: the tests are stale.
+        edit(&mut tracker, "target/other/report.log");
+        assert_eq!(tracker.epoch(), epoch + 1);
+        assert!(tracker.stale_verification().is_some());
+        // A risk a path carries is a risk whatever kind of file it is.
+        let mut tracker = Tracker::new(
+            Rules {
+                protected_paths: vec![".ralph/**".to_owned()],
+                ..rules(Triggers::BALANCED, Thresholds::BALANCED)
+            },
+            Limits::default(),
+        );
+        tracker.begin_run("x");
+        assert_eq!(
+            gates(&edit(&mut tracker, ".ralph/migrate.md")),
+            [Gate::HighRisk]
+        );
+    }
+
+    /// A check a coding agent started and left running has not passed. Its
+    /// result counts when its end is reported, for the files as they were
+    /// when it started; one whose end is never reported is said to be
+    /// neither a pass nor a failure.
+    #[test]
+    fn a_check_left_running_is_not_a_result_until_it_ends() {
+        let mut tracker = balanced();
+        tracker.set_driven(true);
+        tracker.answered(Category::Planning, Status::Proceed);
+        let test = args("command", "cargo test");
+        tracker.observe_call("write", &args("path", "src/a.rs"), false, "");
+        tracker.observe_background_start("ag_t1", "bash", &test);
+        assert!(tracker.background_pending());
+        // Not a pass, and not evidence a review can rest on.
+        assert!(
+            !tracker
+                .check_report()
+                .iter()
+                .any(|line| line.contains("passed"))
+        );
+        let waiting = tracker.stale_verification().expect("no result yet");
+        assert!(
+            waiting.contains("`cargo test` was started and is still running"),
+            "{waiting}"
+        );
+        assert!(tracker.check_report().iter().any(|line| line
+            == "`cargo test`: started and still running; it has no result yet"));
+
+        // It ends well, and nothing changed while it ran: current evidence.
+        tracker.observe_background_end("ag_t1", true, false, "test result: ok");
+        assert!(!tracker.background_pending());
+        assert_eq!(tracker.stale_verification(), None);
+        assert_eq!(
+            tracker.check_report(),
+            ["`cargo test`: passed on its last run; current: no file has changed since"]
+        );
+
+        // Started, then a file changes while it runs: its pass is about
+        // the code as it was, and says nothing about the code as it is.
+        tracker.observe_background_start("ag_t2", "bash", &test);
+        tracker.observe_call("write", &args("path", "src/b.rs"), false, "");
+        tracker.observe_background_end("ag_t2", true, false, "test result: ok");
+        let stale = tracker.stale_verification().expect("stale");
+        assert!(stale.contains("ran before the latest change"), "{stale}");
+
+        // A failure reported from the background is a failure.
+        tracker.observe_background_start("ag_t3", "bash", &test);
+        tracker.observe_background_end("ag_t3", true, true, "test result: FAILED");
+        assert!(tracker.check_report()[0].contains("FAILED on its last run; current"));
+
+        // Left running by an agent that never says how it ended. The
+        // primary is told to wait for it once; after that it no longer
+        // stands in the way, and is reported for what it is.
+        tracker.observe_background_start("ag_t4", "bash", &args("command", "npm test"));
+        let waiting = tracker.stale_verification().expect("no result yet");
+        assert!(waiting.contains("`npm test`"), "{waiting}");
+        let before = tracker.evidence_stamp();
+        assert!(tracker.evidence_not_ready(&waiting));
+        assert_ne!(tracker.evidence_stamp(), before, "being told is a change");
+        assert_eq!(tracker.stale_verification(), None);
+        // The wait for it is given up: recorded as neither.
+        tracker.observe_background_end("ag_t4", false, false, "");
+        let report = tracker.check_report();
+        assert!(
+            report
+                .iter()
+                .any(|line| line.contains("`npm test`")
+                    && line.contains("neither a pass nor a failure")),
+            "{report:?}"
+        );
+        // Run to its end later, it is an ordinary result again.
+        tracker.observe_call("bash", &args("command", "npm test"), false, "");
+        let report = tracker.check_report();
+        assert!(
+            !report.iter().any(|line| line.contains("neither a pass")),
+            "{report:?}"
+        );
+        assert!(report[0].starts_with("`npm test`: passed"), "{report:?}");
+    }
+
     #[test]
     fn checks_go_stale_when_the_files_change_after_them() {
         let mut tracker = balanced();

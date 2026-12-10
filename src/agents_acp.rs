@@ -799,6 +799,7 @@ impl ToolState {
             id: id.to_owned(),
             output,
             is_error: failed,
+            background: false,
             diff,
         }
     }
@@ -2581,6 +2582,7 @@ mod tests {
             output: "running 3 tests\nok".to_owned(),
             is_error: false,
             diff: String::new(),
+            background: false,
         })));
         let Some(Event::Finished(finish)) = events.last() else {
             panic!("no end");

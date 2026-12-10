@@ -728,6 +728,7 @@ fn tool_end(id: &str, kind: &str, item: &Value, status: &str, cwd: &std::path::P
         output,
         is_error,
         diff,
+        background: false,
     }
 }
 
@@ -1614,6 +1615,7 @@ mod tests {
             output: "running 3 tests\n1 failed\n(exit code 101)".to_owned(),
             is_error: true,
             diff: String::new(),
+            background: false,
         })));
         let Some(Event::Finished(finish)) = events.last() else {
             panic!("no end");

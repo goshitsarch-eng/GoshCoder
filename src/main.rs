@@ -3072,7 +3072,14 @@ fn dispatch_ralph_slash_command<'a>(
                 prepared.runtime.agent().clone(),
                 prepared.runtime.notice_sender(),
                 turn_sender,
-                ralph::build_prompt(&state, &task, false),
+                // A coding agent has no `ralph_done` to call: it is told
+                // that its turn's end is what starts the next iteration.
+                ralph::build_prompt_for(
+                    &state,
+                    &task,
+                    false,
+                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                ),
                 "Starting Ralph iteration",
             );
         }
@@ -3114,7 +3121,12 @@ fn dispatch_ralph_slash_command<'a>(
                 prepared.runtime.agent().clone(),
                 prepared.runtime.notice_sender(),
                 turn_sender,
-                ralph::build_prompt(&state, &task, ralph::is_reflection_iteration(&state)),
+                ralph::build_prompt_for(
+                    &state,
+                    &task,
+                    ralph::is_reflection_iteration(&state),
+                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                ),
                 "Resuming Ralph iteration",
             );
         }

@@ -478,6 +478,7 @@ impl Shared {
                     id: call,
                     output,
                     is_error,
+                    background: false,
                     diff: if is_error {
                         String::new()
                     } else {
@@ -1826,6 +1827,7 @@ mod tests {
             output: "3 passed".to_owned(),
             is_error: false,
             diff: String::new(),
+            background: false,
         })));
         let Some(Event::Finished(finish)) = events.last() else {
             panic!("no end");

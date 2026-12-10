@@ -73,6 +73,11 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(8);
 const PREAMBLE_BUDGET: usize = 24_000;
 /// Agent sessions remembered for resuming.
 const REMEMBERED_SESSIONS: usize = 300;
+/// How long the end of a command an agent left running in the background is
+/// waited for when the agent's turn ends first. Long enough for a test
+/// suite; a command meant to keep running (a server) is given up on after
+/// it, and said to be unconfirmed.
+pub const BACKGROUND_WAIT: Duration = Duration::from_secs(30 * 60);
 
 pub fn is_agent_api(api: &str) -> bool {
     api == API
@@ -248,6 +253,11 @@ pub struct ToolEnd {
     pub is_error: bool,
     /// A unified diff of what an edit changed, when the agent reports one.
     pub diff: String,
+    /// The agent moved the call to the background and went on: this is
+    /// where its part in the turn ends, not how the command ended. Its real
+    /// end, where the agent reports one, is an
+    /// [`Event::BackgroundFinished`].
+    pub background: bool,
 }
 
 /// One way to answer a request for approval.
@@ -399,6 +409,11 @@ pub enum Event {
         delta: String,
     },
     ToolFinished(ToolEnd),
+    /// A call that was left running ([`ToolEnd::background`]) has ended:
+    /// `id` is that call's, and the rest is how it ended. It may come in a
+    /// later turn than the call, or between turns
+    /// ([`Session::background`]).
+    BackgroundFinished(ToolEnd),
     Asked(Ask),
     /// An [`Ask`] no longer needs an answer: it was given elsewhere or
     /// lapsed.
@@ -410,6 +425,13 @@ pub enum Event {
     /// holds, where it says.
     Window(u64),
     Finished(Finish),
+}
+
+/// The ends of calls a session left running, reported while no turn was
+/// open ([`Session::background`]).
+pub trait BackgroundEnds: Send + Sync {
+    /// Takes what has been reported since this was last asked.
+    fn take(&self) -> Vec<ToolEnd>;
 }
 
 /// What can be done to a running turn.
@@ -488,6 +510,13 @@ pub trait Session: Send {
     /// agent has no request for compacting.
     fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         Ok(None)
+    }
+    /// Where the ends of calls this session left running are kept when they
+    /// are reported with no turn open to say them in. `None` for an agent
+    /// that does not report such ends at all: what it leaves running is
+    /// known to have started, and no more.
+    fn background(&self) -> Option<Arc<dyn BackgroundEnds>> {
+        None
     }
     /// Ends it, stopping whatever runs.
     fn close(&mut self);
@@ -875,10 +904,74 @@ struct Turn {
     /// context sizes agents report are kept, by that.
     model: String,
     windows: Windows,
+    /// The calls the agent's session has left running, by the agent's id
+    /// for each: shared with the session's other turns.
+    background: Book,
+    /// For a wait on what the agent left running ([`Bridge::watch`]): what
+    /// the agent is told when the wait is over and its next turn is started
+    /// for it.
+    resumes: Mutex<Option<String>>,
+}
+
+/// The controls of a wait on what an agent left running: there is no agent
+/// turn under it to answer, stop or add to.
+struct WatchControl {
+    /// The run was stopped.
+    stopped: AtomicBool,
+    /// The user said something: the wait ends so that it can be passed on.
+    released: AtomicBool,
+}
+
+impl Control for WatchControl {
+    fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn interrupt(&self) -> Result<(), Failure> {
+        self.stopped.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn steer(&self, _: &str) -> Result<(), Failure> {
+        self.released.store(true, Ordering::Release);
+        Err(Failure::new(
+            FailureKind::Later,
+            "the agent's turn is over: the message is sent now that the wait has ended",
+        ))
+    }
 }
 
 /// The context size each agent has reported for a model, by `provider/id`.
 type Windows = Arc<Mutex<BTreeMap<String, u64>>>;
+
+/// The calls an agent session has left running in the background, by the
+/// agent's id for each, as each was started.
+type Book = Arc<Mutex<BTreeMap<String, ToolStart>>>;
+
+/// The call that reports how one left running ended: it is recorded as a
+/// call of its own, like the one that started the command, and names that
+/// one ([`BACKGROUND_OF`]). `confirmed` is false when the end was never
+/// reported and the wait for it was given up.
+fn background_end(start: &ToolStart, end: ToolEnd, confirmed: bool) -> (ToolStart, ToolEnd) {
+    let id = format!("{}-end", start.id);
+    let mut arguments = start.arguments.clone();
+    arguments.insert(BACKGROUND_OF.to_owned(), json!(call_id(&start.id)));
+    if !confirmed {
+        arguments.insert(BACKGROUND_CONFIRMED.to_owned(), json!(false));
+    }
+    (
+        ToolStart {
+            id: id.clone(),
+            arguments,
+            ..start.clone()
+        },
+        ToolEnd {
+            id,
+            background: false,
+            ..end
+        },
+    )
+}
 
 impl Turn {
     fn apply(&self, event: Event) {
@@ -910,6 +1003,8 @@ impl Turn {
                 }
             }
             Event::ToolFinished(end) => {
+                let background = end.background;
+                let id = end.id.clone();
                 match state.tools.iter_mut().find(|tool| tool.start.id == end.id) {
                     Some(tool) => tool.end = Some(end),
                     // A call that was never announced: record it whole.
@@ -921,6 +1016,19 @@ impl Turn {
                         },
                         Some(end),
                     ),
+                }
+                // Left running: remembered until its end is reported.
+                if background
+                    && let Some(tool) = state.tools.iter().find(|tool| tool.start.id == id)
+                {
+                    lock(&self.background).insert(id, tool.start.clone());
+                }
+            }
+            Event::BackgroundFinished(end) => {
+                // The end of a call nobody remembers leaving is nobody's.
+                if let Some(start) = lock(&self.background).remove(&end.id) {
+                    let (start, end) = background_end(&start, end, true);
+                    state.start_tool(start, Some(end));
                 }
             }
             Event::Asked(ask) => {
@@ -1010,6 +1118,11 @@ struct Live {
     /// Whether the agent has been told, in this session of its own, that it
     /// has an advisor to consult.
     told_of_advisor: bool,
+    /// The calls `session` has left running in the background.
+    background: Book,
+    /// What the agent is told when its next turn is started for it because
+    /// what it left running has ended.
+    resumes_with: Option<String>,
 }
 
 impl Live {
@@ -1029,6 +1142,8 @@ impl Live {
             rested: false,
             servers: Vec::new(),
             told_of_advisor: false,
+            background: Book::default(),
+            resumes_with: None,
         }
     }
 
@@ -1067,6 +1182,9 @@ impl Live {
         self.resumed = false;
         self.rested = false;
         self.told_of_advisor = false;
+        // What it left running went with it.
+        lock(&self.background).clear();
+        self.resumes_with = None;
     }
 }
 
@@ -1142,6 +1260,8 @@ pub struct Bridge {
     windows: Windows,
     /// How long an interrupted agent is given to end its turn.
     interrupt_grace: Duration,
+    /// How long the end of a command an agent left running is waited for.
+    background_wait: Mutex<Duration>,
 }
 
 /// For a provider, what the user should hear before its agent works when
@@ -1166,7 +1286,14 @@ impl Bridge {
             advisor_helper: Mutex::new(None),
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
+            background_wait: Mutex::new(BACKGROUND_WAIT),
         }
+    }
+
+    /// How long the end of a command an agent left running is waited for
+    /// before the run goes on without it ([`BACKGROUND_WAIT`]).
+    pub fn set_background_wait(&self, limit: Duration) {
+        *lock(&self.background_wait) = limit;
     }
 
     pub fn driver(&self, provider: &str) -> Option<&Arc<dyn Driver>> {
@@ -1273,7 +1400,7 @@ impl Bridge {
             .iter()
             .map(|driver| {
                 let bridge = Arc::clone(self);
-                agent::Tool::new(
+                let mut tool = agent::Tool::new(
                     driver.prefix(),
                     driver.name(),
                     "A tool call the driven agent made",
@@ -1281,7 +1408,16 @@ impl Bridge {
                     move |cancellation, call_id, _, update| {
                         bridge.await_call(&call_id, &cancellation, &update)
                     },
-                )
+                );
+                // The agent made its calls in an order, and each has run or
+                // is running already: what is "executed" here is the wait
+                // for its result. They are reported in the agent's order,
+                // one after the other, so that everything that follows the
+                // record (a check counted as run before or after an edit)
+                // reads it as it happened. Waited for side by side, they
+                // were reported in whichever order their results arrived.
+                tool.execution_mode = Some(agent::ToolExecutionMode::Sequential);
+                tool
             })
             .collect()
     }
@@ -1298,7 +1434,12 @@ impl Bridge {
             let Ok(mut live) = live.try_lock() else {
                 continue;
             };
-            if live.session.is_some() && live.used.elapsed() >= limit && !live.busy() {
+            // One that left a command running is not closed under it.
+            if live.session.is_some()
+                && live.used.elapsed() >= limit
+                && !live.busy()
+                && lock(&live.background).is_empty()
+            {
                 live.rest();
                 rested += 1;
             }
@@ -1406,6 +1547,9 @@ impl Bridge {
                 // What a turn that ended well still has to say is said
                 // first; one that was stopped or failed is not carried into
                 // the next message.
+                if completed && let Some(ended) = lock(&turn.resumes).take() {
+                    live.resumes_with = Some(ended);
+                }
                 live.turn = None;
             }
         }
@@ -1497,6 +1641,38 @@ impl Bridge {
             )?;
             step = self.next_step(&turn, &options.cancellation, sink);
         }
+        // The agent's turn is over and it left a command running whose end
+        // it will report: the turn's last words are a report on the way,
+        // not the end of the work. The run waits for the result here, and
+        // the agent is then told of it in a turn started for it.
+        if matches!(step, Ok(Step::Done))
+            && role == Role::Coding
+            && let Some(watch) = self.watch(&mut live, &turn)
+        {
+            live.turn = Some(Arc::clone(&watch));
+            sink.text("\n\n").map_err(Stop::Failed)?;
+            turn = watch;
+            step = self.next_step(&turn, &options.cancellation, sink);
+            // The wait ended with nothing to hand over (the user spoke):
+            // what was said is sent now.
+            if matches!(step, Ok(Step::Done))
+                && users.len() > live.users
+                && digest(&users[..live.users]) == live.digest
+            {
+                live.turn = None;
+                turn = self.start_turn(
+                    driver,
+                    &mut live,
+                    &key,
+                    (role, permissions),
+                    model,
+                    context,
+                    options,
+                    &users,
+                )?;
+                step = self.next_step(&turn, &options.cancellation, sink);
+            }
+        }
         match &step {
             Ok(Step::Done) => live.turn = None,
             Ok(Step::Tools) => {}
@@ -1519,6 +1695,141 @@ impl Bridge {
             }
         }
         step
+    }
+
+    /// Begins waiting for the end of what the agent's session left running,
+    /// when it left something and reports such ends
+    /// ([`Session::background`]). The wait is a turn of its own, with
+    /// nothing of the agent's under it: each end that arrives is handed on
+    /// as a call ([`background_end`]), and it is over when nothing is left
+    /// running, when [`Self::set_background_wait`]'s limit has passed (what
+    /// is still running is then recorded as unconfirmed), when the run is
+    /// stopped, or when the user says something.
+    fn watch(&self, live: &mut Live, ended: &Arc<Turn>) -> Option<Arc<Turn>> {
+        let ends = live.session.as_ref()?.background()?;
+        let running = lock(&live.background)
+            .values()
+            .map(|start| match &start.activity {
+                Activity::Shell { command } => format!("`{}`", clip(command, 120)),
+                _ => format!("`{}`", start.name),
+            })
+            .collect::<Vec<_>>();
+        if running.is_empty() {
+            return None;
+        }
+        let control = Arc::new(WatchControl {
+            stopped: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        });
+        let turn = Arc::new(Turn {
+            state: Mutex::new(TurnState::default()),
+            changed: Condvar::new(),
+            control: Arc::clone(&control) as Arc<dyn Control>,
+            prefix: ended.prefix,
+            role: ended.role,
+            permissions: ended.permissions,
+            agent: ended.agent,
+            workspace: ended.workspace.clone(),
+            abandoned: AtomicBool::new(false),
+            later: AtomicBool::new(false),
+            model: ended.model.clone(),
+            windows: Arc::clone(&ended.windows),
+            background: Arc::clone(&live.background),
+            resumes: Mutex::new(None),
+        });
+        let several = running.len() > 1;
+        turn.apply(Event::Notice(format!(
+            "{} ended its turn with {} still running in the background. Waiting for {} before going on; what it said above is a report on the way, not the end of the work.",
+            ended.agent,
+            running.join(", "),
+            if several { "their results" } else { "its result" }
+        )));
+        let limit = *lock(&self.background_wait);
+        let agent = ended.agent;
+        let watching = Arc::clone(&turn);
+        thread::spawn(move || {
+            let started = Instant::now();
+            // What ended and how, for the agent's next turn.
+            let mut told = Vec::new();
+            let outcome = loop {
+                for end in ends.take() {
+                    let command = lock(&watching.background)
+                        .get(&end.id)
+                        .map(|start| match &start.activity {
+                            Activity::Shell { command } => command.clone(),
+                            _ => start.name.clone(),
+                        });
+                    if let Some(command) = command {
+                        told.push(format!(
+                            "`{}` {}.{}",
+                            clip(&command, 200),
+                            if end.is_error {
+                                "ended in failure"
+                            } else {
+                                "ended without error"
+                            },
+                            if end.output.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" Its output ended:\n{}", clip_lines(end.output.trim(), 30))
+                            }
+                        ));
+                    }
+                    watching.apply(Event::BackgroundFinished(end));
+                }
+                if lock(&watching.background).is_empty() {
+                    break Outcome::Completed;
+                }
+                if control.stopped.load(Ordering::Acquire) {
+                    break Outcome::Cancelled;
+                }
+                if control.released.load(Ordering::Acquire) {
+                    break Outcome::Completed;
+                }
+                if started.elapsed() >= limit {
+                    // Given up on: neither a pass nor a failure, and
+                    // recorded as neither.
+                    let left = std::mem::take(&mut *lock(&watching.background));
+                    let minutes = limit.as_secs().div_ceil(60).max(1);
+                    for start in left.into_values() {
+                        let command = match &start.activity {
+                            Activity::Shell { command } => command.clone(),
+                            _ => start.name.clone(),
+                        };
+                        told.push(format!(
+                            "`{}` was still running after {minutes} minute{}; nobody waited longer, and how it ends is not known here.",
+                            clip(&command, 200),
+                            if minutes == 1 { "" } else { "s" }
+                        ));
+                        let (start, end) = background_end(
+                            &start,
+                            ToolEnd {
+                                output: format!(
+                                    "Still running after {minutes} minute{}. GoshCoder stopped waiting for it: how it ended is not known.",
+                                    if minutes == 1 { "" } else { "s" }
+                                ),
+                                ..ToolEnd::default()
+                            },
+                            false,
+                        );
+                        lock(&watching.state).start_tool(start, Some(end));
+                    }
+                    break Outcome::Completed;
+                }
+                thread::sleep(TICK);
+            };
+            if outcome == Outcome::Completed && !told.is_empty() {
+                *lock(&watching.resumes) = Some(format!(
+                    "This is {agent}'s front end, not the user. What you left running in the background when your last turn ended has been waited for:\n\n{}\n\nGo on from there: deal with what it shows, then finish the work or say what is left.",
+                    told.join("\n\n")
+                ));
+            }
+            watching.apply(Event::Finished(Finish {
+                outcome,
+                usage: llm::Usage::default(),
+            }));
+        });
+        Some(turn)
     }
 
     /// How many tokens the agent has said the context of this model holds,
@@ -1796,11 +2107,15 @@ impl Bridge {
         };
         let added = &users[from..];
         let images = pictures(added);
-        let mut text = if added.is_empty() {
-            // A run continued without a new message.
-            "Continue.".to_owned()
-        } else {
-            words(added)
+        let mut text = match (live.resumes_with.take(), added.is_empty()) {
+            // A run continued without a new message: what the agent left
+            // running has ended, or the run was simply continued.
+            (Some(ended), true) => ended,
+            (None, true) => "Continue.".to_owned(),
+            (Some(ended), false) => {
+                format!("{ended}\n\nThe user has since said:\n\n{}", words(added))
+            }
+            (None, false) => words(added),
         };
         if let Some(meanwhile) = meanwhile {
             text = format!(
@@ -1932,7 +2247,20 @@ impl Bridge {
             later: AtomicBool::new(false),
             model: format!("{}/{}", model.provider, model.id),
             windows: Arc::clone(&self.windows),
+            background: Arc::clone(&live.background),
+            resumes: Mutex::new(None),
         });
+        // What the session left running and reported the end of while no
+        // turn was open comes first in this one.
+        if let Some(ends) = live
+            .session
+            .as_ref()
+            .and_then(|session| session.background())
+        {
+            for end in ends.take() {
+                turn.apply(Event::BackgroundFinished(end));
+            }
+        }
         // Work that a variable sends to a paid key instead of the agent's
         // own sign-in is said to be, before any of it is shown.
         if role == Role::Coding
@@ -2114,6 +2442,9 @@ impl Bridge {
                 details.insert("activity".to_owned(), activity.to_value());
                 if !end.diff.is_empty() {
                     details.insert("diff".to_owned(), json!(end.diff));
+                }
+                if end.background {
+                    details.insert(BACKGROUND_DETAIL.to_owned(), json!(true));
                 }
                 let output = if end.output.trim().is_empty() {
                     if end.is_error && interrupted {
@@ -3113,7 +3444,16 @@ pub mod test_support {
         pub compacted: Mutex<Vec<String>>,
         pub interrupts: Mutex<usize>,
         pub closed: Mutex<usize>,
+        /// How calls the agent left running ended, as it reports that with
+        /// no turn open: a test puts one here when the command "ends".
+        pub ended: Mutex<Vec<ToolEnd>>,
         changed: Condvar,
+    }
+
+    impl BackgroundEnds for Board {
+        fn take(&self) -> Vec<ToolEnd> {
+            std::mem::take(&mut lock(&self.ended))
+        }
     }
 
     impl Board {
@@ -3169,6 +3509,8 @@ pub mod test_support {
         pub takes: bool,
         /// Of the servers it is given, the ones it says it could not take.
         pub leaves_out: Vec<String>,
+        /// Report how a call it left running ended.
+        pub confirms: bool,
     }
 
     impl ScriptedDriver {
@@ -3185,6 +3527,7 @@ pub mod test_support {
                 unheld: false,
                 takes: false,
                 leaves_out: Vec::new(),
+                confirms: false,
             }
         }
     }
@@ -3202,6 +3545,7 @@ pub mod test_support {
         left_out: Vec<String>,
         /// The pictures to go with the message being sent.
         attached: Vec<String>,
+        confirms: bool,
     }
 
     struct ScriptedControl(Arc<Board>, bool);
@@ -3306,6 +3650,11 @@ pub mod test_support {
             }))
         }
 
+        fn background(&self) -> Option<Arc<dyn BackgroundEnds>> {
+            self.confirms
+                .then(|| Arc::clone(&self.board) as Arc<dyn BackgroundEnds>)
+        }
+
         fn close(&mut self) {
             *lock(&self.board.closed) += 1;
         }
@@ -3354,6 +3703,7 @@ pub mod test_support {
                     self.leaves_out.clone()
                 },
                 attached: Vec::new(),
+                confirms: self.confirms,
             }))
         }
     }
@@ -3600,6 +3950,7 @@ mod tests {
                 output,
                 is_error,
                 diff: String::new(),
+                background: false,
             }));
             let _ = events.send(Event::Text("Finished.".to_owned()));
             let _ = events.send(done());
@@ -4193,6 +4544,292 @@ mod tests {
         assert_eq!(lock(&board.opened)[2].resume, None);
     }
 
+    // -- What an agent leaves running in the background --------------------
+
+    /// An agent that starts its tests in the background, says so and ends
+    /// its turn. Asked again after the wait, it answers what the result is.
+    fn leaves_tests_running() -> ScriptedDriver {
+        let mut driver = ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text.contains("left running in the background") {
+                let _ = events.send(Event::Text(
+                    "The tests passed, so the work is done.".to_owned(),
+                ));
+                let _ = events.send(done());
+                return;
+            }
+            if text.contains("later") {
+                let _ = events.send(Event::Text("Noted.".to_owned()));
+                let _ = events.send(done());
+                return;
+            }
+            let _ = events.send(Event::ToolStarted(shell("t1", "cargo test")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t1".to_owned(),
+                output: "Running in the background.".to_owned(),
+                background: true,
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text(
+                "The tests are running; I will report when they are done.".to_owned(),
+            ));
+            let _ = events.send(done());
+        }));
+        driver.confirms = true;
+        driver
+    }
+
+    /// Runs the first request of [`leaves_tests_running`]: the call that
+    /// started the tests, recorded as begun and not as ended.
+    fn start_the_tests(bridge: &Bridge, context: &llm::Context, options: &agent::RequestOptions) {
+        let (step, first) = run(bridge, context, options);
+        assert_eq!(step, Ok(Step::Tools));
+        assert_eq!(
+            first.tools(),
+            [("ag_t1".to_owned(), "muse_bash".to_owned())]
+        );
+        let started = bridge
+            .await_call("ag_t1", &options.cancellation, &no_update())
+            .expect("what the agent showed for it");
+        assert_eq!(
+            background_of(&BTreeMap::new(), Some(&started)),
+            Background::Started,
+            "left running, and said to be"
+        );
+    }
+
+    fn passed() -> ToolEnd {
+        ToolEnd {
+            id: "t1".to_owned(),
+            output: "test result: ok. 12 passed".to_owned(),
+            ..ToolEnd::default()
+        }
+    }
+
+    /// The end of an agent's turn is not the end of the work while a command
+    /// it started is still running. The run waits for the command's own end,
+    /// hands that on as a result, and starts the agent's next turn with it.
+    #[test]
+    fn what_an_agent_leaves_running_is_waited_for_and_then_handed_to_it() {
+        let (bridge, board) = bridge(leaves_tests_running());
+        let context = coding(vec![user("run the tests")]);
+        let options = options("s1");
+        start_the_tests(&bridge, &context, &options);
+        // Nothing is closed under a command that is still running.
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 0);
+
+        // The tests end a moment after the agent's turn does.
+        let reporter = {
+            let board = Arc::clone(&board);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                lock(&board.ended).push(passed());
+            })
+        };
+        let waited = Instant::now();
+        let (step, second) = run(&bridge, &context, &options);
+        reporter.join().expect("reporter");
+        assert!(waited.elapsed() >= Duration::from_millis(150), "it waited");
+        // The agent's last words, marked as a report on the way, and then
+        // the command's end as a call of its own.
+        assert_eq!(step, Ok(Step::Tools));
+        let said = second.text();
+        assert!(said.contains("I will report when they are done."), "{said}");
+        assert!(said.contains("`cargo test`"), "{said}");
+        assert!(said.contains("not the end of the work"), "{said}");
+        let ended = second
+            .wrote
+            .iter()
+            .find_map(|wrote| match wrote {
+                Wrote::Tool {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id.clone(), name.clone(), arguments.clone())),
+                _ => None,
+            })
+            .expect("the end, as a call");
+        assert_eq!(ended.0, "ag_t1-end");
+        assert_eq!(ended.1, "muse_bash");
+        assert_eq!(ended.2.get("command"), Some(&json!("cargo test")));
+        assert_eq!(
+            background_of(&ended.2, None),
+            Background::Ended {
+                call: "ag_t1".to_owned(),
+                confirmed: true
+            }
+        );
+        let result = bridge
+            .await_call("ag_t1-end", &options.cancellation, &no_update())
+            .expect("how it ended");
+        assert_eq!(
+            result.content[0].plain_text(),
+            Some("test result: ok. 12 passed")
+        );
+
+        // The agent is told, in a turn started for it, and answers.
+        let (step, third) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(third.text(), "The tests passed, so the work is done.");
+        let sent = lock(&board.sent).clone();
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        for expected in [
+            "left running in the background",
+            "`cargo test` ended without error",
+            "12 passed",
+            "not the user",
+        ] {
+            assert!(sent[1].contains(expected), "{expected}: {}", sent[1]);
+        }
+        // Nothing is running now, so nothing is waited for again.
+        assert_eq!(*lock(&board.interrupts), 0);
+        assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+    }
+
+    /// Stopping the run stops the wait at once. The agent's session is kept
+    /// and the command goes on running in it; its end, reported later, is
+    /// the first thing of the next turn.
+    #[test]
+    fn stopping_the_run_stops_the_wait_for_what_was_left_running() {
+        let (bridge, board) = bridge(leaves_tests_running());
+        let context = coding(vec![user("run the tests")]);
+        let mut request = options("s1");
+        start_the_tests(&bridge, &context, &request);
+
+        request.cancellation = agent::CancellationToken::default();
+        let stopper = {
+            let cancellation = request.cancellation.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                cancellation.cancel();
+            })
+        };
+        let waited = Instant::now();
+        let (step, _) = run(&bridge, &context, &request);
+        stopper.join().expect("stopper");
+        assert_eq!(step, Err(Stop::Cancelled));
+        assert!(
+            waited.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            waited.elapsed()
+        );
+        // Its own turn was over: there was nothing of the agent's to stop,
+        // and its session is still there.
+        assert_eq!(*lock(&board.interrupts), 0);
+        assert_eq!(*lock(&board.closed), 0);
+
+        // The tests end while nobody is waiting. The next message's turn
+        // begins with their result.
+        lock(&board.ended).push(passed());
+        let next = coding(vec![
+            user("run the tests"),
+            reply("The tests are running; I will report when they are done."),
+            user("later: anything to add?"),
+        ]);
+        let (step, said) = run(&bridge, &next, &options("s1"));
+        assert_eq!(step, Ok(Step::Tools));
+        assert_eq!(
+            said.tools(),
+            [("ag_t1-end".to_owned(), "muse_bash".to_owned())]
+        );
+        let request = options("s1");
+        bridge
+            .await_call("ag_t1-end", &request.cancellation, &no_update())
+            .expect("how it ended");
+        let (step, rest) = run(&bridge, &next, &request);
+        assert_eq!(step, Ok(Step::Done));
+        assert_eq!(rest.text(), "Noted.");
+    }
+
+    /// A command that never ends (a server) is not waited for without end:
+    /// past the limit it is recorded as unconfirmed, neither passed nor
+    /// failed, and the agent is told nobody waited longer.
+    #[test]
+    fn a_command_that_does_not_end_is_given_up_on_and_said_to_be_unconfirmed() {
+        let (bridge, board) = bridge(leaves_tests_running());
+        bridge.set_background_wait(Duration::from_millis(120));
+        let context = coding(vec![user("run the tests")]);
+        let options = options("s1");
+        start_the_tests(&bridge, &context, &options);
+
+        let (step, second) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Tools));
+        let arguments = second
+            .wrote
+            .iter()
+            .find_map(|wrote| match wrote {
+                Wrote::Tool { arguments, .. } => Some(arguments.clone()),
+                _ => None,
+            })
+            .expect("the call that stands for its end");
+        assert_eq!(
+            background_of(&arguments, None),
+            Background::Ended {
+                call: "ag_t1".to_owned(),
+                confirmed: false
+            }
+        );
+        let result = bridge
+            .await_call("ag_t1-end", &options.cancellation, &no_update())
+            .expect("what is known");
+        let text = result.content[0].plain_text().unwrap_or_default();
+        assert!(text.contains("how it ended is not known"), "{text}");
+
+        let (step, _) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        let sent = lock(&board.sent).clone();
+        assert!(
+            sent[1].contains("was still running") && sent[1].contains("is not known here"),
+            "{}",
+            sent[1]
+        );
+        // It is not waited for a second time.
+        let next = coding(vec![
+            user("run the tests"),
+            reply("The tests passed, so the work is done."),
+            user("later: anything to add?"),
+        ]);
+        let started = Instant::now();
+        assert_eq!(run(&bridge, &next, &options).0, Ok(Step::Done));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    /// An agent that does not report how what it leaves running ends is not
+    /// waited on: there would be nothing to wait for. The call is still
+    /// recorded as begun, not as ended.
+    #[test]
+    fn an_agent_that_reports_no_ends_is_not_waited_on() {
+        let mut driver = leaves_tests_running();
+        driver.confirms = false;
+        let (bridge, board) = bridge(driver);
+        let context = coding(vec![user("run the tests")]);
+        let options = options("s1");
+        start_the_tests(&bridge, &context, &options);
+        let started = Instant::now();
+        let (step, second) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            second.text(),
+            "The tests are running; I will report when they are done."
+        );
+        assert_eq!(lock(&board.sent).len(), 1);
+    }
+
+    /// What says a recorded call left a command running, and what says one
+    /// reports its end.
+    #[test]
+    fn a_recorded_call_says_whether_it_left_something_running() {
+        let none = BTreeMap::new();
+        assert_eq!(background_of(&none, None), Background::No);
+        let ordinary = agent::ToolResult::text("ok");
+        assert_eq!(background_of(&none, Some(&ordinary)), Background::No);
+        // An agent's own argument for it, as Claude Code's shell tool has.
+        let asked = BTreeMap::from([("run_in_background".to_owned(), json!(true))]);
+        assert_eq!(background_of(&asked, Some(&ordinary)), Background::Started);
+        let not_asked = BTreeMap::from([("run_in_background".to_owned(), json!(false))]);
+        assert_eq!(background_of(&not_asked, Some(&ordinary)), Background::No);
+    }
+
     #[test]
     fn an_agent_is_told_what_another_model_answered_while_it_was_away() {
         let (bridge, board) = bridge(ScriptedDriver::new(Arc::new(|text, events, _| {
@@ -4314,6 +4951,7 @@ mod tests {
                     output: "interrupted".to_owned(),
                     is_error: true,
                     diff: String::new(),
+                    background: false,
                 }));
                 let _ = events.send(Event::Finished(Finish {
                     outcome: Outcome::Cancelled,

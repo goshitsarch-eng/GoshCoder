@@ -418,9 +418,76 @@ struct Shared {
     /// How many tokens the session's context holds, once Muse Code has
     /// said; zero until then.
     window: AtomicU64,
+    /// What the session left running in the background. It outlives a
+    /// turn: such a call usually ends after the turn that started it.
+    left: Mutex<Left>,
+}
+
+/// Calls the agent moved to the background, and how they ended.
+#[derive(Default)]
+struct Left {
+    /// The item of each call still running, by the item's id and, where
+    /// Muse Code gave one, by the provider's call id: its end is reported
+    /// under either.
+    running: BTreeMap<String, String>,
+    /// Ends reported while no turn was open to say them in.
+    ended: Vec<ToolEnd>,
+    /// The items of calls whose end has been passed on, most recent last:
+    /// Muse Code may report an end twice (as an item of its own and on the
+    /// call's), and a later turn knows nothing of an earlier turn's calls.
+    done: Vec<String>,
+}
+
+impl agents::BackgroundEnds for Shared {
+    fn take(&self) -> Vec<ToolEnd> {
+        std::mem::take(&mut lock(&self.left).ended)
+    }
 }
 
 impl Shared {
+    /// Remembers a call the agent moved to the background.
+    fn leave_running(&self, item: &Value) {
+        let id = text(Some(item), "itemId");
+        let mut left = lock(&self.left);
+        let call = text(Some(item), "callId");
+        if !call.is_empty() {
+            left.running.insert(call, id.clone());
+        }
+        left.running.insert(id.clone(), id);
+    }
+
+    /// The item of a call left running that `key` (an item id or a
+    /// provider call id) names, forgetting it: its end is being reported.
+    fn left_running(&self, key: &str) -> Option<String> {
+        let mut left = lock(&self.left);
+        let item = left.running.get(key).cloned()?;
+        left.running.retain(|_, running| *running != item);
+        left.done.push(item.clone());
+        let excess = left.done.len().saturating_sub(256);
+        left.done.drain(..excess);
+        Some(item)
+    }
+
+    /// Whether an item is a call that was moved to the background in some
+    /// turn of this session: one still running, or one whose end has been
+    /// passed on. Nothing more is said of it as a call of the turn at hand.
+    fn was_left_running(&self, item: &str) -> bool {
+        let left = lock(&self.left);
+        left.running.contains_key(item) || left.done.iter().any(|done| done == item)
+    }
+
+    /// Passes on how a call left running ended: in the turn that is open,
+    /// or, with none open, kept for whoever asks
+    /// ([`agents::BackgroundEnds`]).
+    fn ended_in_background(&self, end: ToolEnd) {
+        let open = lock(&self.fold).events.is_some();
+        if open {
+            self.emit(Event::BackgroundFinished(end));
+        } else {
+            lock(&self.left).ended.push(end);
+        }
+    }
+
     fn emit(&self, event: Event) {
         let mut fold = lock(&self.fold);
         let last = matches!(event, Event::Finished(_));
@@ -463,7 +530,45 @@ impl Shared {
         let kind = text(Some(item), "kind");
         let status = text(Some(item), "status");
         let terminal = completed || (!status.is_empty() && status != "inProgress");
+        // The end of a call that was moved to the background, whenever it
+        // comes: as the call's own item reaching its end, or as the item
+        // Muse Code adds for a background command that finished.
+        if kind == "toolCall"
+            && terminal
+            && let Some(left) = self.left_running(&id)
+        {
+            return self.ended_in_background(tool_end(&left, item, &status, false));
+        }
+        if kind == "toolCall" && self.was_left_running(&id) {
+            return;
+        }
+        if kind == "backgroundTerminalCompletion" {
+            let facts = item.get("backgroundTerminalCompletion");
+            if let Some(left) = self.left_running(&text(facts, "toolCallId")) {
+                let ended = text(facts, "terminalStatus");
+                let code = facts
+                    .and_then(|facts| facts.get("exitCode"))
+                    .and_then(Value::as_i64);
+                let failed = (!ended.is_empty() && ended != "completed")
+                    || code.is_some_and(|code| code != 0);
+                let mut output = text(facts, "output");
+                if let Some(code) = code.filter(|code| *code != 0) {
+                    output = format!("{output}\nexit code {code}").trim().to_owned();
+                }
+                if failed && output.is_empty() {
+                    output = format!("The command ended as {ended}.");
+                }
+                self.ended_in_background(ToolEnd {
+                    id: left,
+                    output,
+                    is_error: failed,
+                    ..ToolEnd::default()
+                });
+            }
+            return;
+        }
         let mut events = Vec::new();
+        let mut left_running = false;
         {
             let mut fold = lock(&self.fold);
             let spoke = fold.spoke;
@@ -515,11 +620,13 @@ impl Shared {
                         events.push(Event::ToolStarted(tool_start(&id, &kind, item)));
                     }
                     // A call the agent moved to the background keeps
-                    // running on its own; nothing here waits for it.
+                    // running on its own. Its part in the turn ends here;
+                    // how the command ended is reported when it does.
                     let backgrounded =
-                        item.get("background").and_then(Value::as_bool) == Some(true);
+                        !terminal && item.get("background").and_then(Value::as_bool) == Some(true);
                     if (terminal || backgrounded) && !state.finished {
                         state.finished = true;
+                        left_running = backgrounded;
                         events.push(Event::ToolFinished(tool_end(
                             &id,
                             item,
@@ -581,6 +688,9 @@ impl Shared {
                 _ => {}
             }
             fold.spoke |= spoke_now;
+        }
+        if left_running {
+            self.leave_running(item);
         }
         for event in events {
             self.emit(event);
@@ -980,6 +1090,7 @@ fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd
         output,
         is_error,
         diff: String::new(),
+        background: backgrounded && !is_error,
     }
 }
 
@@ -1257,6 +1368,7 @@ impl Driver for MuseDriver {
             session: session.clone(),
             fold: Mutex::new(Fold::default()),
             window: AtomicU64::new(0),
+            left: Mutex::new(Left::default()),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
         // A session resumed to run without asking, on a host that would
@@ -1466,6 +1578,12 @@ impl Session for MuseSession {
         }))
     }
 
+    /// Muse Code reports the end of a command it was told to run in the
+    /// background: on the call's own item, and as an item of its own.
+    fn background(&self) -> Option<Arc<dyn agents::BackgroundEnds>> {
+        Some(Arc::clone(&self.shared) as Arc<dyn agents::BackgroundEnds>)
+    }
+
     fn close(&mut self) {
         lock(&self.host.sessions).remove(&self.shared.session);
         if self.host.alive.load(Ordering::Acquire) {
@@ -1638,6 +1756,151 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use std::sync::mpsc::Receiver;
+
+    /// A call Muse Code moved to the background ends its part in the turn
+    /// there, marked as still running. How the command itself ended is
+    /// passed on whenever it comes: in the turn that is open, or, when none
+    /// is, kept until it is asked for. Before this, such an end was thrown
+    /// away: the call had already been marked finished, and between turns
+    /// nobody was listening at all.
+    #[test]
+    fn a_call_moved_to_the_background_is_followed_to_its_end() {
+        let shared = Shared {
+            session: "sess".to_owned(),
+            fold: Mutex::new(Fold::default()),
+            window: AtomicU64::new(0),
+            left: Mutex::new(Left::default()),
+        };
+        let listen = || {
+            let (sender, receiver) = mpsc::channel();
+            *lock(&shared.fold) = Fold {
+                events: Some(sender),
+                ..Fold::default()
+            };
+            receiver
+        };
+        let call = |item: &str, provider: &str, status: &str, more: Value| {
+            let mut fields = json!({
+                "itemId": item, "kind": "toolCall", "status": status, "tool": "shell",
+                "args": "{\"command\":\"cargo test\"}", "callId": provider,
+            });
+            for (name, value) in more.as_object().expect("fields") {
+                fields[name] = value.clone();
+            }
+            json!({ "item": fields })
+        };
+
+        let events = listen();
+        shared.notified(
+            "item/started",
+            &call("i1", "call_1", "inProgress", json!({})),
+        );
+        shared.notified(
+            "item/updated",
+            &call(
+                "i1",
+                "call_1",
+                "inProgress",
+                json!({"background": true, "visibleOutput": "Compiling"}),
+            ),
+        );
+        shared.notified("turn/completed", &json!({"terminal": "completed"}));
+        let seen = events.try_iter().collect::<Vec<_>>();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Event::ToolFinished(ToolEnd {
+                id: "i1".to_owned(),
+                output: "Compiling\n(still running in the background)".to_owned(),
+                background: true,
+                ..ToolEnd::default()
+            })
+        );
+        assert!(matches!(seen[2], Event::Finished(_)));
+
+        // The turn is over and nobody listens. The command ends: kept.
+        shared.notified(
+            "item/completed",
+            &call(
+                "i1",
+                "call_1",
+                "completed",
+                json!({"background": true, "visibleOutput": "test result: ok. 12 passed"}),
+            ),
+        );
+        let kept = agents::BackgroundEnds::take(&shared);
+        assert_eq!(
+            kept,
+            [ToolEnd {
+                id: "i1".to_owned(),
+                output: "test result: ok. 12 passed".to_owned(),
+                ..ToolEnd::default()
+            }]
+        );
+        assert!(
+            agents::BackgroundEnds::take(&shared).is_empty(),
+            "said once"
+        );
+
+        // Another, which ends while a later turn is open. Muse Code reports
+        // it as an item of its own that names the provider's call id.
+        let events = listen();
+        shared.notified(
+            "item/started",
+            &call("i2", "call_2", "inProgress", json!({})),
+        );
+        shared.notified(
+            "item/updated",
+            &call("i2", "call_2", "inProgress", json!({"background": true})),
+        );
+        shared.notified("turn/completed", &json!({"terminal": "completed"}));
+        drop(events);
+        let events = listen();
+        shared.notified(
+            "item/completed",
+            &json!({"item": {
+                "itemId": "c9", "kind": "backgroundTerminalCompletion", "status": "completed",
+                "backgroundTerminalCompletion": {
+                    "toolCallId": "call_2", "command": "cargo test", "terminalStatus": "failed",
+                    "exitCode": 101, "output": "test result: FAILED. 1 failed", "outputTruncated": false,
+                },
+            }}),
+        );
+        // The call's own item ending as well says nothing a second time.
+        shared.notified(
+            "item/completed",
+            &call("i2", "call_2", "failed", json!({"background": true})),
+        );
+        let seen = events.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            [Event::BackgroundFinished(ToolEnd {
+                id: "i2".to_owned(),
+                output: "test result: FAILED. 1 failed\nexit code 101".to_owned(),
+                is_error: true,
+                ..ToolEnd::default()
+            })]
+        );
+        assert!(agents::BackgroundEnds::take(&shared).is_empty());
+
+        // A call that is already over when it is first said to have been
+        // in the background simply ended.
+        let events = listen();
+        shared.notified(
+            "item/completed",
+            &call(
+                "i3",
+                "call_3",
+                "completed",
+                json!({"background": true, "visibleOutput": "done"}),
+            ),
+        );
+        let seen = events.try_iter().collect::<Vec<_>>();
+        assert!(
+            matches!(&seen[1], Event::ToolFinished(end) if !end.background && end.output == "done"),
+            "{seen:?}"
+        );
+    }
 
     /// A host in memory: it records every frame the client sends and
     /// answers through `respond`, which may send any number of frames.
@@ -1910,7 +2173,8 @@ mod tests {
                     id: "t1".to_owned(),
                     output: "a.txt\nb.txt".to_owned(),
                     is_error: false,
-                    diff: String::new()
+                    diff: String::new(),
+                    background: false,
                 }),
                 // A call first heard of when it ended is still a whole call.
                 Event::ToolStarted(ToolStart {
@@ -1930,7 +2194,8 @@ mod tests {
                 id: "t2".to_owned(),
                 output: "disk full".to_owned(),
                 is_error: true,
-                diff: String::new()
+                diff: String::new(),
+                background: false,
             })
         );
         // A second message starts a new paragraph.

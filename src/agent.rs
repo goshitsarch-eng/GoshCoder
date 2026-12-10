@@ -1575,9 +1575,12 @@ impl Agent {
         let mut outcomes = Vec::new();
         let sequential = self.inner.tool_execution == ToolExecutionMode::Sequential
             || calls.iter().any(|call| {
-                tools
+                // A call an outside agent made is its family's, whatever
+                // tool of this session shares its name.
+                external
                     .iter()
-                    .find(|tool| tool.name == call.name)
+                    .find(|family| !family.name.is_empty() && call.name.starts_with(&family.name))
+                    .or_else(|| tools.iter().find(|tool| tool.name == call.name))
                     .is_some_and(|tool| tool.execution_mode == Some(ToolExecutionMode::Sequential))
             });
         for (index, call) in calls.into_iter().enumerate() {
@@ -2417,6 +2420,59 @@ mod tests {
             [("x-1".to_owned(), json!({"text": 7, "extra": true}))]
         );
         assert_eq!(local_runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Calls an outside agent made are reported in the order it made them
+    /// when their family says so, however long each takes to report: a
+    /// listener that reads the record (was the check run before the edit or
+    /// after it?) must read it as it happened.
+    #[test]
+    fn an_external_family_can_have_its_calls_reported_in_the_order_they_were_made() {
+        let responses = Arc::new(Mutex::new(vec![
+            assistant_text("done"),
+            assistant_calls(
+                vec![
+                    tool_call("x-1", "ext_slow", json!({})),
+                    tool_call("x-2", "ext_quick", json!({})),
+                ],
+                stream::STOP_TOOL_USE,
+            ),
+        ]));
+        let scripted = responses.clone();
+        let agent = Agent::new(AgentOptions {
+            initial_state: InitialState {
+                model: model(),
+                ..InitialState::default()
+            },
+            responder: Some(Arc::new(move |_, _, _| {
+                Ok(lock(&scripted).pop().expect("scripted response"))
+            })),
+            ..AgentOptions::default()
+        });
+        let mut family = Tool::new(
+            "ext_",
+            "External",
+            "Calls an outside agent made",
+            json!({"type": "object"}),
+            move |_, call_id, _, _| {
+                // The first to be made is the last to report.
+                if call_id == "x-1" {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Ok(ToolResult::text("reported"))
+            },
+        );
+        family.execution_mode = Some(ToolExecutionMode::Sequential);
+        agent.set_external_tools(vec![family]);
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ended);
+        let _subscription = agent.subscribe(move |event| {
+            if event.kind == EventKind::ToolExecutionEnd {
+                lock(&seen).push(event.tool_call_id.clone());
+            }
+        });
+        bounded(move || agent.prompt("go").expect("prompt"));
+        assert_eq!(*lock(&ended), ["x-1", "x-2"]);
     }
 
     #[test]

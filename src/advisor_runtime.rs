@@ -1774,10 +1774,10 @@ impl Core {
         }
     }
 
-    /// What a Ralph loop on a coding agent asks before it moves on or is
-    /// closed. The agent has no `ralph_done` to call and no advisor tool, so
-    /// both the gate that tool passes through and the review a finished task
-    /// requires are applied here, on its behalf.
+    /// What a Ralph loop asks before it moves on or is closed. A coding
+    /// agent has no `ralph_done` to call and no advisor tool, so the review
+    /// its turn's end requires and the gate that tool passes through are
+    /// both applied here, on its behalf, in that order.
     fn clear_loop(&self, assistant: &llm::AssistantMessage, completing: bool) -> Settled {
         let Some(links) = lock(&self.links).clone() else {
             return Settled::Clear;
@@ -1796,11 +1796,16 @@ impl Core {
                 Settled::Clear
             };
         }
+        // An agent's turn has ended: what it reports is reviewed where the
+        // policy requires that of work about to be reported, as at the end
+        // of any turn of an agent. Only then is the loop closed, or moved
+        // on: an iteration is not over while its review is owed.
+        match self.settle(assistant, &links) {
+            Settled::Clear => {}
+            other => return other,
+        }
         if completing {
-            return match self.settle(assistant, &links) {
-                Settled::Clear => self.standing(),
-                other => other,
-            };
+            return self.standing();
         }
         // The question the `ralph_done` tool's gate asks of a model that
         // calls it.
@@ -3417,6 +3422,10 @@ mod tests {
         /// For each second step: whether the advisor's first answer was
         /// already in the session log when the proposal went out.
         first_step_on_disk: Mutex<Vec<bool>>,
+        /// When set, the primary's requests are served by this bridge to a
+        /// coding agent, as the provider layer serves them, instead of from
+        /// `primary`.
+        bridge: Mutex<Option<Arc<crate::agents::Bridge>>>,
     }
 
     impl Script {
@@ -3497,10 +3506,60 @@ mod tests {
             lock(&script.primary_system_prompts).push(context.system_prompt.clone());
             lock(&script.primary_tools)
                 .push(context.tools.iter().map(|tool| tool.name.clone()).collect());
+            if let Some(bridge) = lock(&script.bridge).clone() {
+                return Ok(through_bridge(&bridge, model, context, &options));
+            }
             Ok(lock(&script.primary)
                 .pop_front()
                 .unwrap_or_else(|| test_support::reply("Done.")))
         })
+    }
+
+    /// One request of a coding agent's model, served by the bridge and
+    /// turned into the assistant message the provider layer would make of
+    /// it: the reply so far, up to the agent's next call or its turn's end.
+    fn through_bridge(
+        bridge: &crate::agents::Bridge,
+        model: &llm::Model,
+        context: &llm::Context,
+        options: &agent::RequestOptions,
+    ) -> llm::AssistantMessage {
+        use crate::agents::{
+            Step, Stop,
+            test_support::{Collected, Wrote},
+        };
+        let mut collected = Collected::default();
+        let step = bridge.run(model, context, options, &mut collected);
+        let mut message = test_support::reply("");
+        message.content = collected
+            .wrote
+            .iter()
+            .filter_map(|wrote| match wrote {
+                Wrote::Text(text) => Some(llm::ContentBlock::text(text.clone())),
+                Wrote::Thinking(_) => None,
+                Wrote::Tool {
+                    id,
+                    name,
+                    arguments,
+                } => Some(llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: arguments.clone(),
+                    thought_signature: String::new(),
+                    namespace: String::new(),
+                })),
+            })
+            .collect();
+        match step {
+            Ok(Step::Tools) => message.stop_reason = stream::STOP_TOOL_USE.to_owned(),
+            Ok(Step::Done) => {}
+            Err(Stop::Cancelled) => {
+                message = test_support::error("Request was aborted");
+                message.stop_reason = stream::STOP_ABORTED.to_owned();
+            }
+            Err(Stop::Failed(problem)) => message = test_support::error(&problem),
+        }
+        message
     }
 
     /// Whether any file under `directory` holds `text`.
@@ -4305,8 +4364,9 @@ mod tests {
 
     /// A Ralph loop on a coding agent goes on when the agent's turn ends:
     /// the agent has no `ralph_done` to call, so the next iteration is
-    /// started for it. The loop ends at the completion marker, and not
-    /// before the review the policy requires has been made.
+    /// started for it, once the review the policy requires of the
+    /// iteration's work has been made. The loop ends at the completion
+    /// marker, and not before the review of that work has passed.
     #[test]
     fn a_ralph_loop_goes_on_across_a_driven_agents_turns() {
         let harness = driven_harness("ralph-driven", &[("policy", json!("strict"))], |config| {
@@ -4373,11 +4433,15 @@ mod tests {
         );
         assert!(advisor::gate_message(&users[2]).is_some(), "{}", users[2]);
 
-        // The loop was not closed on the agent's word while the review was
-        // owed; it is closed now that the review has passed.
+        // Each iteration's work was reviewed before the loop moved on or
+        // was closed: the first on the spot, the second once the check it
+        // rested on had been run again.
         let history = harness.prepared.advisor.history();
-        assert_eq!(history.len(), 1, "{history:#?}");
-        assert_eq!(history[0].status, "proceed");
+        assert_eq!(history.len(), 2, "{history:#?}");
+        for record in &history {
+            assert_eq!(record.category, "final_verification");
+            assert_eq!(record.status, "proceed");
+        }
         let ended = ralph
             .store()
             .load("greeting", false)
@@ -4430,6 +4494,381 @@ mod tests {
             .map(|notice| notice.text)
             .collect::<Vec<_>>();
         assert!(said.iter().any(|text| text.contains("paused")), "{said:#?}");
+    }
+
+    // -- The whole sequence, through the bridge ----------------------------
+
+    /// Where a run of [`the_campaign`] is stopped by the user.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum StopAt {
+        Never,
+        /// While GoshCoder waits for the tests the agent left running.
+        TheWait,
+        /// While the agent, sent back, runs its checks again.
+        TheRerun,
+        /// While the advisor reviews the fresh evidence.
+        TheReview,
+    }
+
+    struct Campaign {
+        harness: Harness,
+        board: Arc<crate::agents::test_support::Board>,
+        /// What stopping it took, when it was stopped.
+        took: Duration,
+    }
+
+    /// A Ralph loop under the Strict policy on a coding agent reached
+    /// through the bridge, with a second model as advisor: the sequence in
+    /// which the defect was seen, from the agent starting its tests in the
+    /// background to the loop moving on.
+    ///
+    /// 1. The agent writes a file and starts its tests in the background.
+    /// 2. Its turn ends while they run.
+    /// 3. GoshCoder waits for their result, and hands it to the agent.
+    /// 4. The agent adds a file. Its turn's end asks for the review, which
+    ///    is refused: the tests ran before that file existed. The agent is
+    ///    sent back.
+    /// 5. It runs the tests again.
+    /// 6. The advisor reviews the work on that evidence.
+    /// 7. The loop moves on to its second iteration, where the agent says
+    ///    the task is complete.
+    fn the_campaign(name: &str, stop: StopAt) -> Campaign {
+        use crate::agents::{
+            Activity, Event, ToolEnd, ToolStart,
+            test_support::{ScriptedDriver, done, shell},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut driver = ScriptedDriver::new(Arc::new(move |text, events, board| {
+            let next = || format!("c{}", calls.fetch_add(1, Ordering::Relaxed));
+            let say = |words: &str| {
+                let _ = events.send(Event::Text(words.to_owned()));
+            };
+            let write = |path: &str| {
+                let id = next();
+                let _ = events.send(Event::ToolStarted(ToolStart {
+                    id: id.clone(),
+                    name: "write_file".to_owned(),
+                    arguments: BTreeMap::from([("path".to_owned(), json!(path))]),
+                    activity: Activity::Write {
+                        path: path.to_owned(),
+                    },
+                    label: String::new(),
+                }));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id,
+                    output: format!("Wrote {path}"),
+                    ..ToolEnd::default()
+                }));
+            };
+            if text.contains("Iteration 1") {
+                write("src/greeting.rs");
+                // The id the test reports the end under.
+                let _ = events.send(Event::ToolStarted(shell("tests", "sh guest-tests.sh")));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "tests".to_owned(),
+                    output: "Running in the background.".to_owned(),
+                    background: true,
+                    ..ToolEnd::default()
+                }));
+                say("The guest tests are running in the background; I will report when they end.");
+            } else if text.contains("left running in the background") {
+                write("src/extra.rs");
+                say("The guest tests passed, and I added one more file.");
+            } else if text.contains("Run it again") {
+                let id = next();
+                let _ = events.send(Event::ToolStarted(shell(&id, "sh guest-tests.sh")));
+                if stop == StopAt::TheRerun {
+                    // They run until the user stops the run.
+                    board.interrupted();
+                    let _ = events.send(Event::ToolFinished(ToolEnd {
+                        id,
+                        output: "interrupted".to_owned(),
+                        is_error: true,
+                        ..ToolEnd::default()
+                    }));
+                    let _ = events.send(Event::Finished(crate::agents::Finish {
+                        outcome: crate::agents::Outcome::Cancelled,
+                        usage: llm::Usage::default(),
+                    }));
+                    return;
+                }
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id,
+                    output: "guest tests: 3 passed".to_owned(),
+                    ..ToolEnd::default()
+                }));
+                say("Ran the guest tests again on the final code: they pass.");
+            } else if text.contains("Iteration 2") {
+                say(&format!(
+                    "Nothing is left to do. {}",
+                    crate::ralph::COMPLETE_MARKER
+                ));
+            } else {
+                say("I do not know what to do with that.");
+            }
+            let _ = events.send(done());
+        }));
+        driver.confirms = true;
+        let board = Arc::clone(&driver.board);
+        let bridge = Arc::new(crate::agents::Bridge::new(vec![Arc::new(driver)]));
+
+        let harness = driven_harness(name, &[("policy", json!("strict"))], |config| {
+            config.enable_ralph = true
+        });
+        *lock(&harness.script.bridge) = Some(Arc::clone(&bridge));
+        let agent = harness.prepared.runtime.agent().clone();
+        agent.set_external_tools(bridge.external_tools());
+        let ralph = harness.prepared.ralph.as_ref().expect("ralph");
+        let task = "# Task\n- [ ] the greeting, with the guest tests passing\n";
+        let state = ralph
+            .store()
+            .start(
+                "greeting",
+                task,
+                crate::ralph::LoopOptions {
+                    max_iterations: 6,
+                    ..crate::ralph::LoopOptions::default()
+                },
+            )
+            .expect("loop");
+        ralph.sync_agent_reporting();
+        if stop == StopAt::TheReview {
+            harness.script.advisor([Reply::Hang]);
+        } else {
+            harness.script.advisor([
+                Reply::Advice(INDEPENDENT),
+                Reply::Advice(test_support::SOUND),
+            ]);
+        }
+
+        // The world outside the run: the tests end a moment after the
+        // agent's turn does, and the user stops the run where asked.
+        let stopped_at = Arc::new(Mutex::new(None::<Instant>));
+        let outside = {
+            let board = Arc::clone(&board);
+            let script = Arc::clone(&harness.script);
+            let agent = agent.clone();
+            let stopped_at = Arc::clone(&stopped_at);
+            thread::spawn(move || {
+                let until = |ready: &dyn Fn() -> bool| {
+                    let waited = Instant::now();
+                    while !ready() && waited.elapsed() < Duration::from_secs(20) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                let user_stops = || {
+                    *lock(&stopped_at) = Some(Instant::now());
+                    agent.abort();
+                };
+                // The agent's first turn has been sent, and has ended with
+                // the tests left running: the run is waiting.
+                until(&|| {
+                    agent.state().messages.iter().any(|message| {
+                        matches!(message, llm::Message::ToolResult(result)
+                            if result.tool_name == "muse_bash")
+                    })
+                });
+                thread::sleep(Duration::from_millis(250));
+                if stop == StopAt::TheWait {
+                    return user_stops();
+                }
+                lock(&board.ended).push(ToolEnd {
+                    id: "tests".to_owned(),
+                    output: "guest tests: 3 passed".to_owned(),
+                    ..ToolEnd::default()
+                });
+                match stop {
+                    StopAt::TheRerun => {
+                        until(&|| lock(&board.sent).len() >= 3);
+                        thread::sleep(Duration::from_millis(100));
+                        user_stops();
+                    }
+                    StopAt::TheReview => {
+                        until(&|| script.advisor_requests() >= 1);
+                        user_stops();
+                    }
+                    StopAt::Never | StopAt::TheWait => {}
+                }
+            })
+        };
+        harness.prompt(&crate::ralph::build_prompt_for(&state, task, false, true));
+        outside.join().expect("outside");
+        let took = lock(&stopped_at).map_or(Duration::ZERO, |at| at.elapsed());
+        Campaign {
+            harness,
+            board,
+            took,
+        }
+    }
+
+    fn loop_state(harness: &Harness) -> crate::ralph::LoopState {
+        harness
+            .prepared
+            .ralph
+            .as_ref()
+            .expect("ralph")
+            .store()
+            .load("greeting", false)
+            .expect("read")
+            .expect("the loop")
+    }
+
+    /// The whole sequence runs to its end with nobody at the keyboard.
+    #[test]
+    fn background_tests_stale_evidence_a_rerun_a_review_and_the_loop_moves_on() {
+        let Campaign { harness, board, .. } = the_campaign("campaign", StopAt::Never);
+
+        // What the agent was told, turn by turn, and nothing else.
+        let sent = lock(&board.sent).clone();
+        assert_eq!(sent.len(), 4, "{sent:#?}");
+        assert!(sent[0].contains("Iteration 1"), "{}", sent[0]);
+        // 3: the result GoshCoder waited for, said by GoshCoder as itself.
+        for expected in [
+            "left running in the background",
+            "`sh guest-tests.sh` ended without error",
+            "guest tests: 3 passed",
+        ] {
+            assert!(sent[1].contains(expected), "{expected}: {}", sent[1]);
+        }
+        // 4: sent back, because the tests ran before the last file.
+        assert!(advisor::gate_message(&sent[2]).is_some(), "{}", sent[2]);
+        for expected in [
+            "`sh guest-tests.sh`",
+            "ran before the latest change",
+            "Run it again",
+        ] {
+            assert!(sent[2].contains(expected), "{expected}: {}", sent[2]);
+        }
+        // 7: the next iteration, in words for an agent.
+        assert!(sent[3].contains("Iteration 2"), "{}", sent[3]);
+        assert!(!sent[3].contains("call the ralph_done tool"), "{}", sent[3]);
+
+        // 1-3 in the record: the tests begun, then ended as a call that
+        // names the one that started them; 5: run again.
+        let results = harness.results();
+        let commands = results
+            .iter()
+            .filter(|(tool, _, _)| tool == "muse_bash")
+            .map(|(_, failed, text)| (*failed, text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            commands,
+            [
+                (false, "Running in the background."),
+                (false, "guest tests: 3 passed"),
+                (false, "guest tests: 3 passed"),
+            ],
+            "{results:#?}"
+        );
+        let transcript = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::Assistant(assistant) => Some(report_of(assistant)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 2-3: the agent's last words were shown as a report on the way.
+        assert!(
+            transcript.contains("still running in the background. Waiting for its result"),
+            "{transcript}"
+        );
+
+        // 6: one review, made once the evidence was current, which passed.
+        // The refusal before it cost nothing.
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 1, "{history:#?}");
+        assert_eq!(history[0].category, "final_verification");
+        assert_eq!(history[0].status, "proceed");
+        assert_eq!(harness.script.advisor_requests(), 2);
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[1]
+                .last
+                .contains("Ran the guest tests again on the final code"),
+            "{}",
+            requests[1].last
+        );
+        // The advisor was shown the application's record of the check.
+        assert!(
+            requests[0].prompt.contains("`sh guest-tests.sh`: passed"),
+            "{}",
+            requests[0].prompt
+        );
+        drop(requests);
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.totals.failures, 0);
+        assert!(overview.snapshot.paused.is_none());
+        assert!(!overview.snapshot.final_review_due);
+
+        // 7: the loop moved on by itself, and was closed at the marker.
+        let ended = loop_state(&harness);
+        assert_eq!(ended.status, crate::ralph::LoopStatus::Completed);
+        assert_eq!(ended.iteration, 2);
+        // Nothing was left for the user.
+        let notices = harness.prepared.runtime.drain_notices();
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.text.contains("/advisor consult")
+                    || notice.text.contains("held")
+                    || notice.text.contains("paused")),
+            "{:#?}",
+            notices
+                .iter()
+                .map(|notice| &notice.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Stopping the run stops the sequence wherever it is, at once, and
+    /// leaves nothing running on: no message is sent to the agent after
+    /// it, no review is made, and the loop neither moves on nor closes.
+    #[test]
+    fn the_user_can_stop_the_sequence_at_every_stage() {
+        for (stop, sent_by_then) in [
+            (StopAt::TheWait, 1),
+            (StopAt::TheRerun, 3),
+            (StopAt::TheReview, 3),
+        ] {
+            let Campaign {
+                harness,
+                board,
+                took,
+            } = the_campaign(&format!("campaign-{stop:?}"), stop);
+            assert!(
+                took < Duration::from_secs(5),
+                "{stop:?}: stopping took {took:?}"
+            );
+            let sent = lock(&board.sent).clone();
+            assert_eq!(sent.len(), sent_by_then, "{stop:?}: {sent:#?}");
+            // The agent's own turn is interrupted only where one was open.
+            assert_eq!(
+                *lock(&board.interrupts),
+                usize::from(stop == StopAt::TheRerun),
+                "{stop:?}"
+            );
+            assert_eq!(*lock(&board.closed), 0, "{stop:?}: its session is kept");
+            // No review was made, and none is recorded as a failure.
+            assert!(harness.prepared.advisor.history().is_empty(), "{stop:?}");
+            let overview = harness.prepared.advisor.overview();
+            assert_eq!(overview.totals.failures, 0, "{stop:?}");
+            assert!(overview.snapshot.paused.is_none(), "{stop:?}");
+            // The loop is where it was.
+            let state = loop_state(&harness);
+            assert_eq!(state.status, crate::ralph::LoopStatus::Active, "{stop:?}");
+            assert_eq!(state.iteration, 1, "{stop:?}");
+            // Nothing is queued to start by itself.
+            assert!(
+                !harness.prepared.runtime.agent().has_queued_messages(),
+                "{stop:?}"
+            );
+        }
     }
 
     #[test]
