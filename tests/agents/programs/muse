@@ -166,6 +166,12 @@ def run_turn(session, turn, text):
             say(session, turn, PLAN)
             return finish(session, turn)
         if info.get("approvalMode") == "denyUnmatched":
+            # A consultation may read, and this one does first.
+            if os.environ.get("FAKE_ADVISOR_READS") and "advisor correction" not in lower:
+                notes = os.path.join(info["cwd"], "notes.txt")
+                say(session, turn, "Let me read the notes first.")
+                tool(session, turn, "read_file", {"path": "notes.txt"},
+                     open(notes).read() if os.path.exists(notes) else "", stream=False)
             # A consultation may come in two steps; what was said in the
             # first still counts in the second.
             info["said"] = info.get("said", "") + "\n" + lower

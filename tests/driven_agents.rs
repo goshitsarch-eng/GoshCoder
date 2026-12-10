@@ -1402,6 +1402,138 @@ fn every_agent_is_sent_back_for_fresh_evidence_reviewed_and_its_loop_moved_on() 
     }
 }
 
+/// A coding agent consulted as the advisor works in a session that may
+/// only read, and may read: Claude Code is started with Read, Glob and Grep
+/// for exactly that. What it reads with its own tools the bridge reports as
+/// calls it made, and the advisor took any such reply for "the advisor tried
+/// to call a tool": the reply was discarded as `invalid-response` and, where
+/// the consultation was required, the session paused. Each of the eleven
+/// agents in turn is the advisor here and reads a file before it answers;
+/// the agent doing the work asks it through the helper, as Muse Code did
+/// when this was seen. The advice arrives, and the user is told what the
+/// advisor read.
+#[test]
+fn every_agent_as_the_advisor_may_read_the_project_before_it_answers() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    for (advisor, _) in LOGGED {
+        // The work is done by an agent other than the one advising.
+        let worker = if advisor == "muse-code" {
+            "claude-code"
+        } else {
+            "muse-code"
+        };
+        let settings = format!(
+            r#"{{"enabled": true, "provider": "{advisor}", "model": "default",
+                "auth": "agent-login", "nonInteractive": true, "policy": "strict"}}"#
+        );
+        let model = format!("{worker}/default");
+        let run = goshcoder(
+            &[
+                "-m",
+                &model,
+                "-tools",
+                "consult first, then make a hello file",
+            ],
+            &[
+                ("@agent:advisor.json", &settings),
+                ("FAKE_ADVISOR_READS", "1"),
+            ],
+        );
+        // The advice reached the agent that asked for it.
+        assert!(
+            run.output.contains("the advisor answered:")
+                && run.output.contains("Recommendation status"),
+            "{advisor}: {}",
+            run.output
+        );
+        // Nothing was discarded, and nothing paused.
+        for unexpected in [
+            "invalid-response",
+            "tried to call a tool",
+            "was discarded",
+            "paused",
+        ] {
+            assert!(
+                !run.output.contains(unexpected),
+                "{advisor}: {unexpected}: {}",
+                run.output
+            );
+        }
+        // The user is told that the advisor looked for itself, and at what.
+        assert!(
+            run.output.contains("looked at the project itself") && run.output.contains("notes.txt"),
+            "{advisor}: {}",
+            run.output
+        );
+        assert_eq!(
+            run.file("hello.txt").as_deref(),
+            Some("hello\n"),
+            "{advisor}"
+        );
+    }
+}
+
+/// Reading is all a consultation may do. Three of the agents cannot be held
+/// to it from outside: what they do without asking is done. One of them, as
+/// the advisor, changes a file in the middle of a consultation. Its reply is
+/// not taken: it is asked once more to answer from the evidence without
+/// tools, the advice it then gives is passed on, and the user is told in so
+/// many words that the file was changed before anything could refuse it.
+#[test]
+fn an_advisor_that_changes_a_file_is_corrected_and_the_user_is_told() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let settings = r#"{"enabled": true, "provider": "kiro-cli", "model": "default",
+        "auth": "agent-login", "nonInteractive": true, "policy": "strict"}"#;
+    let log = log_file();
+    let run = goshcoder(
+        &[
+            "-m",
+            "muse-code/default",
+            "-tools",
+            "consult first, then make a hello file",
+        ],
+        &[
+            ("@agent:advisor.json", settings),
+            ("FAKE_ADVISOR_WRITES", "1"),
+            ("FAKE_KIRO_LOG", log.to_str().expect("a path")),
+        ],
+    );
+    let sent = fs::read_to_string(&log).unwrap_or_default();
+    let _ = fs::remove_file(&log);
+    // Told once, and why.
+    assert_eq!(
+        sent.matches("Advisor correction: your last reply was discarded")
+            .count(),
+        1,
+        "{}",
+        run.output
+    );
+    assert!(sent.contains("Do not use any tool now"), "{sent}");
+    // The advice it gave when asked again reached the agent.
+    assert!(
+        run.output.contains("the advisor answered:")
+            && run.output.contains("Recommendation status"),
+        "{}",
+        run.output
+    );
+    for expected in [
+        "first reply was discarded",
+        "advisor-was-here.txt",
+        "carried out before it could be refused",
+    ] {
+        assert!(run.output.contains(expected), "{expected}: {}", run.output);
+    }
+    assert!(!run.output.contains("invalid-response"), "{}", run.output);
+    // It could not be prevented, which is why it is said.
+    assert_eq!(run.file("advisor-was-here.txt").as_deref(), Some("fixed\n"));
+}
+
 /// Claude Code already has a helper of GoshCoder's, for its permission
 /// questions. With the advisor on that one helper is told to offer the
 /// advisor too, and Claude Code is told it may call it without asking.

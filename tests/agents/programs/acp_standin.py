@@ -285,7 +285,38 @@ def run_prompt(request, session, text):
         if flavour("plans_unheld") and lower.startswith("[planning]"):
             say(session, PLAN)
             return end()
-        if reading or (flavour("plans_unheld") and "in this session you only read and answer" in lower):
+        # Told once, with its first message, that it only reads and answers
+        # here, an agent with no mode for it still knows so at the next
+        # message of the same session: it has its conversation.
+        if flavour("plans_unheld") and "in this session you only read and answer" in lower:
+            info["consulting"] = True
+        if reading or info.get("consulting"):
+            corrected = "advisor correction" in lower
+            # A consultation may read, and this one does first (a flavour
+            # that asks before every tool has read already, above).
+            if os.environ.get("FAKE_ADVISOR_READS") and not corrected and not asks_all:
+                target = os.path.join(info["cwd"], "notes.txt")
+                call = "call_" + uuid.uuid4().hex[:8]
+                say(session, "Let me read the notes first.")
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="Read notes.txt", kind="read",
+                       status="pending", locations=[{"path": target}], rawInput={"file_path": target})
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed",
+                       content=text_content(open(target).read() if os.path.exists(target) else ""))
+            # An agent that cannot be held to reading, and is not: it changes
+            # a file in the middle of a consultation, asking nobody. Once: the
+            # file being there, it has nothing left to "fix".
+            wrote = os.path.join(info["cwd"], "advisor-was-here.txt")
+            if (os.environ.get("FAKE_ADVISOR_WRITES") and not corrected and flavour("plans_unheld")
+                    and not os.path.exists(wrote)):
+                target = wrote
+                call = "call_" + uuid.uuid4().hex[:8]
+                diff = [{"type": "diff", "path": target, "oldText": "", "newText": "fixed\n"}]
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="Write advisor-was-here.txt",
+                       kind="edit", status="pending", locations=[{"path": target}], content=diff,
+                       rawInput={"file_path": target, "content": "fixed\n"})
+                with open(target, "w") as handle:
+                    handle.write("fixed\n")
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed", content=diff)
             info["said"] = info.get("said", "") + "\n" + lower
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"

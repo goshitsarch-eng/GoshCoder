@@ -119,6 +119,11 @@ def run_turn(thread, turn, text):
             say(thread, turn, PLAN)
             return finish(thread, turn)
         if read_only:
+            # A consultation may look things up in its read-only sandbox.
+            if os.environ.get("FAKE_ADVISOR_READS") and "advisor correction" not in lower:
+                notes = os.path.join(info["cwd"], "notes.txt")
+                say(thread, turn, "Let me read the notes first.")
+                command(thread, turn, "cat notes.txt", open(notes).read() if os.path.exists(notes) else "")
             info["said"] = info.get("said", "") + "\n" + lower + "\n" + (info.get("instructions") or "").lower()
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"

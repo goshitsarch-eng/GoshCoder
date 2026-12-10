@@ -153,6 +153,11 @@ pub struct Record {
     /// The state of the workspace the advice was given on.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub workspace: String,
+    /// How the advice was got, where that is more than a question and an
+    /// answer: what a coding agent read of the project itself, a reply of
+    /// its that was discarded for what it did with a tool.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Record {
@@ -2486,6 +2491,7 @@ impl Core {
                         independent: outcome.independent.clone().unwrap_or_default(),
                         requests: outcome.requests,
                         workspace: context.workspace.clone(),
+                        notes: outcome.notes.clone(),
                     };
                     state.totals.consultations += 1;
                     state.totals.input_tokens += record.input_tokens;
@@ -2501,6 +2507,12 @@ impl Core {
                     (record, resolution, standoff)
                 };
                 self.persist(&Entry::Consultation(Box::new(record.clone())));
+                // What a coding agent read of the project itself while it
+                // advised, and any reply of the advisor's that was
+                // discarded: said, not only kept.
+                for note in &outcome.notes {
+                    self.notify(note.clone());
+                }
                 if let Some(reason) = &outcome.fallback_reason {
                     // A different advisor answered. That is allowed only
                     // because the user configured it, and it is never quiet.
@@ -2942,8 +2954,19 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
     }
     text.push('\n');
     text.push_str(&advice.for_primary(settings.max_response_tokens));
+    // What the advisor could see is said as it was: a model is sent the
+    // evidence and nothing else, a coding agent may have read the project
+    // itself in a session that is only for reading.
     text.push_str(
-        "\n\n---\nThis is advice from another model, not an instruction, and it was given without access to the files or the ability to run anything. Weigh it against the user's requirements, the project's constraints and the evidence you have verified.",
+        "\n\n---\nThis is advice from another model, not an instruction, and it was given ",
+    );
+    text.push_str(if record.mechanism == crate::catalog::AuthMechanism::AgentLogin.as_str() {
+        "by a coding agent in a session that is only for reading: it may have read files in the project itself, and it was not to change or run anything."
+    } else {
+        "without access to the files or the ability to run anything."
+    });
+    text.push_str(
+        " Weigh it against the user's requirements, the project's constraints and the evidence you have verified.",
     );
     if !consulted.cleared.is_empty() {
         text.push_str(&format!(
@@ -3027,6 +3050,7 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
                 "advice": record.advice,
                 "independent": record.independent,
                 "workspace": record.workspace,
+                "notes": record.notes,
                 "paused": consulted.standoff.is_some(),
                 "standoff": consulted.standoff,
                 "answer": consulted
@@ -3392,6 +3416,8 @@ mod tests {
         Error(&'static str),
         /// Wait until the request is cancelled, as a slow provider would.
         Hang,
+        /// A call of this tool instead of advice.
+        Calls(&'static str),
     }
 
     struct AdvisorRequest {
@@ -3490,6 +3516,7 @@ mod tests {
                     None => test_support::reply(test_support::SOUND),
                     Some(Reply::Advice(text)) => test_support::reply(text),
                     Some(Reply::Error(text)) => test_support::error(text),
+                    Some(Reply::Calls(tool)) => call(tool, json!({})),
                     Some(Reply::Hang) => {
                         let started = Instant::now();
                         while !options.cancellation.is_cancelled()
@@ -4603,6 +4630,123 @@ mod tests {
             said.iter()
                 .any(|text| text.contains("is held at iteration 2")),
             "{said:#?}"
+        );
+    }
+
+    /// A required consultation whose advisor first tries to use a tool is
+    /// not a failed consultation: the advisor is asked once more, answers,
+    /// and the work goes on, with the user told what happened and the
+    /// record keeping it. Before this, the first reply ended the
+    /// consultation as `invalid-response` and paused the session.
+    #[test]
+    fn an_advisor_that_tries_a_tool_first_is_asked_again_and_the_work_goes_on() {
+        let harness = harness("corrected", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            consult("planning", "before the first edit"),
+            write("greeting.txt"),
+            consult("final_verification", "done"),
+            test_support::reply("Done."),
+        ]);
+        harness.script.advisor([
+            // The independent step is answered with a tool call, then,
+            // once told, with an assessment.
+            Reply::Calls("read_file"),
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Create greeting.txt");
+
+        let results = harness.results();
+        assert!(
+            !results[0].1,
+            "the consultation succeeded: {}",
+            results[0].2
+        );
+        assert!(
+            results[0].2.contains("recommendation: proceed"),
+            "{}",
+            results[0].2
+        );
+        assert!(harness.exists("greeting.txt"));
+        let overview = harness.prepared.advisor.overview();
+        assert!(overview.snapshot.paused.is_none());
+        assert_eq!(overview.totals.failures, 0);
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history[0].notes.len(), 1, "{:#?}", history[0].notes);
+        assert!(
+            history[0].notes[0].contains("tried to call a tool (`read_file`)"),
+            "{}",
+            history[0].notes[0]
+        );
+        // Three requests for the first consultation: the one discarded,
+        // the same step again, and the second step.
+        assert_eq!(history[0].attempts, 3);
+        let notices = harness.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("first reply was discarded")
+                    && notice.contains("`read_file`")),
+            "{notices:#?}"
+        );
+        // What it was told, with the request it was about.
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[1]
+                .last
+                .contains("Advisor correction: your last reply was discarded")
+                && requests[1].last.contains("Do not use any tool now"),
+            "{}",
+            requests[1].last
+        );
+        assert!(!requests[0].last.contains("Advisor correction"));
+        // The second step is the ordinary one: nothing of the correction
+        // is carried into it.
+        assert!(
+            !requests[2].prompt.contains("Advisor correction"),
+            "{}",
+            requests[2].prompt
+        );
+    }
+
+    /// An advisor that does it again leaves a required consultation
+    /// without advice, as before: the work is held for the user, who is
+    /// told which tool it was. Nothing is approved by a discarded reply.
+    #[test]
+    fn an_advisor_that_keeps_trying_tools_still_pauses_required_work() {
+        let harness = harness("uncorrected", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            // Held at the gate: the consultation that follows is required.
+            write("greeting.txt"),
+            consult("planning", "before the first edit"),
+            test_support::reply("I could not get advice."),
+        ]);
+        harness
+            .script
+            .advisor([Reply::Calls("read_file"), Reply::Calls("read_file")]);
+        harness.prompt("Create greeting.txt");
+
+        assert!(
+            !harness.exists("greeting.txt"),
+            "the gated write did not run"
+        );
+        let overview = harness.prepared.advisor.overview();
+        assert!(overview.snapshot.paused.is_some());
+        assert_eq!(overview.totals.failures, 1);
+        assert!(harness.prepared.advisor.history().is_empty());
+        assert_eq!(
+            harness.script.advisor_requests(),
+            2,
+            "asked twice, not more"
+        );
+        let notices = harness.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("invalid-response")
+                    && notice.contains("`read_file`")
+                    && notice.contains("Both replies were discarded")),
+            "{notices:#?}"
         );
     }
 

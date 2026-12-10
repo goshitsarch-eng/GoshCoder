@@ -1459,6 +1459,58 @@ impl Bridge {
             .collect()
     }
 
+    /// The result of a call an agent made with a tool of its own, once the
+    /// agent has it: what [`Self::external_tools`] gives the agent loop, for
+    /// a caller that follows an agent's turn itself (the advisor, which
+    /// offers a consulted agent no tools and still has to know what the
+    /// agent did with its own).
+    pub fn made_call(
+        &self,
+        id: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> Result<agent::ToolResult, String> {
+        self.await_call(id, cancellation, &(Arc::new(|_| {}) as agent::ToolUpdate))
+    }
+
+    /// Stops the turn a consultation of `provider`'s agent has open in the
+    /// conversation `session_id`, when it has one, and drops what the turn
+    /// had still to say. The agent is told to stop and given its time; its
+    /// session is kept for what is asked of it next, unless it would not
+    /// stop, in which case it is closed. For a caller that will not take
+    /// the reply: the agent did something a consultation may not do.
+    pub fn stop_consultation(&self, provider: &str, session_id: &str) {
+        let session_key = if session_id.is_empty() {
+            "unsaved"
+        } else {
+            session_id
+        };
+        let key = format!("{provider}|{}|{session_key}", Role::Consult.as_str());
+        let Some(live) = lock(&self.live).get(&key).cloned() else {
+            return;
+        };
+        let mut live = lock(&live);
+        let Some(turn) = live.turn.take() else {
+            return;
+        };
+        let finished = {
+            let mut state = lock(&turn.state);
+            if state.finish.is_none() {
+                drop(state);
+                turn.interrupt();
+                state = lock(&turn.state);
+            }
+            while state.finish.is_none() && !Turn::overdue(&state, self.interrupt_grace) {
+                state = turn.wait(state);
+            }
+            state.finish.is_some()
+        };
+        lock(&self.calls).retain(|_, held| !Arc::ptr_eq(held, &turn));
+        if !finished {
+            turn.abandoned.store(true, Ordering::Release);
+            live.close();
+        }
+    }
+
     /// Puts to rest every agent session nothing has used for `limit` and
     /// that has no turn in hand, then has each driver stop the programs no
     /// session is using. A session at rest is continued by the next message
@@ -3261,12 +3313,33 @@ pub fn workspace_path(path: &str, workspace: &Path) -> String {
     [Some(workspace), resolved.as_deref()]
         .into_iter()
         .flatten()
-        .find_map(|root| given.strip_prefix(root).ok())
+        .find_map(|root| path_under(given, root, cfg!(windows)))
         .filter(|inside| !inside.as_os_str().is_empty())
         .map_or_else(
             || path.to_owned(),
             |inside| inside.to_string_lossy().into_owned(),
         )
+}
+
+/// `path` as named from `root`, when it lies under it. Where the file
+/// system does not tell `Build` from `build` (`ignore_case`), neither does
+/// this: an agent that spells the project's directory in another case is
+/// still naming a file of the project.
+fn path_under<'a>(path: &'a Path, root: &Path, ignore_case: bool) -> Option<&'a Path> {
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(rest);
+    }
+    if !ignore_case {
+        return None;
+    }
+    let mut parts = path.components();
+    for expected in root.components() {
+        let part = parts.next()?;
+        if !part.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) {
+            return None;
+        }
+    }
+    Some(parts.as_path())
 }
 
 /// The first `limit` lines of `text`, and how many more there are.
@@ -3931,6 +4004,65 @@ pub mod test_support {
         }
     }
 
+    /// One request of a coding agent's model, served by `bridge` and turned
+    /// into the assistant message the provider layer makes of it: the reply
+    /// so far, up to the agent's next call or its turn's end.
+    pub fn respond(
+        bridge: &Bridge,
+        model: &llm::Model,
+        context: &llm::Context,
+        options: &agent::RequestOptions,
+    ) -> llm::AssistantMessage {
+        let mut collected = Collected::default();
+        let step = bridge.run(model, context, options, &mut collected);
+        let failed = |problem: &str| {
+            llm::AssistantMessage::error(
+                model.api.clone(),
+                model.provider.clone(),
+                model.id.clone(),
+                problem.to_owned(),
+                0,
+            )
+        };
+        let mut message = llm::AssistantMessage {
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: crate::stream::STOP_STOP.to_owned(),
+            usage: collected.usage.clone(),
+            content: collected
+                .wrote
+                .iter()
+                .filter_map(|wrote| match wrote {
+                    Wrote::Text(text) => Some(llm::ContentBlock::text(text.clone())),
+                    Wrote::Thinking(_) => None,
+                    Wrote::Tool {
+                        id,
+                        name,
+                        arguments,
+                    } => Some(llm::ContentBlock::ToolCall(llm::ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                        thought_signature: String::new(),
+                        namespace: String::new(),
+                    })),
+                })
+                .collect(),
+            ..llm::AssistantMessage::default()
+        };
+        match step {
+            Ok(Step::Tools) => message.stop_reason = crate::stream::STOP_TOOL_USE.to_owned(),
+            Ok(Step::Done) => {}
+            Err(Stop::Cancelled) => {
+                message = failed("Request was aborted");
+                message.stop_reason = crate::stream::STOP_ABORTED.to_owned();
+            }
+            Err(Stop::Failed(problem)) => message = failed(&problem),
+        }
+        message
+    }
+
     pub fn done() -> Event {
         Event::Finished(Finish {
             outcome: Outcome::Completed,
@@ -3946,6 +4078,35 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_project_file_is_named_from_the_project_whatever_the_case_of_its_directory() {
+        let root = Path::new("/Work/GoshDOS");
+        // As it is spelt, and where the file system does not tell cases
+        // apart, as the agent spelt it.
+        assert_eq!(
+            path_under(Path::new("/Work/GoshDOS/scripts/sanitize.py"), root, false),
+            Some(Path::new("scripts/sanitize.py"))
+        );
+        assert_eq!(
+            path_under(Path::new("/work/goshdos/scripts/sanitize.py"), root, false),
+            None
+        );
+        assert_eq!(
+            path_under(Path::new("/work/goshdos/scripts/sanitize.py"), root, true),
+            Some(Path::new("scripts/sanitize.py"))
+        );
+        // Another directory is another directory in any case.
+        assert_eq!(
+            path_under(
+                Path::new("/work/goshdos-old/scripts/sanitize.py"),
+                root,
+                true
+            ),
+            None
+        );
+        assert_eq!(path_under(Path::new("/work"), root, true), None);
+    }
+
     use super::test_support::*;
     use super::*;
 

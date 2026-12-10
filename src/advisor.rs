@@ -2133,9 +2133,11 @@ pub fn is_secret_path(path: &str) -> bool {
         || [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
             .iter()
             .any(|extension| name.ends_with(extension))
-        || lower.contains("/.ssh/")
-        || lower.contains("/.aws/")
-        || lower.contains("/.gnupg/")
+        // A directory of credentials anywhere on the way to the file,
+        // whichever way the path's separators lean.
+        || lower
+            .split(['/', '\\'])
+            .any(|part| matches!(part, ".ssh" | ".aws" | ".gnupg"))
 }
 
 /// Shortens `text` to at most `limit` bytes by dropping its middle, where
@@ -3151,6 +3153,10 @@ pub struct Outcome {
     pub independent: Option<String>,
     /// Requests the advisor answered: two for a two-step consultation.
     pub requests: u32,
+    /// What the user should know about how the advice was got: what a
+    /// coding agent read of the project itself while it answered, and any
+    /// reply of its that was discarded for what it did with a tool.
+    pub notes: Vec<String>,
 }
 
 /// What a connection test found.
@@ -3172,7 +3178,25 @@ pub struct Service {
     responder: agent::AssistantResponder,
     /// The first retry's delay; doubles each time.
     backoff: Duration,
+    /// The bridge an advisor that is a coding agent is reached through,
+    /// when it is not the installed one.
+    bridge: Option<Arc<crate::agents::Bridge>>,
 }
+
+/// Times an advisor is asked again because its reply was discarded for what
+/// it did with a tool: once, with the reason, and told to answer from the
+/// evidence supplied without tools. A second such reply ends the
+/// consultation as a failure.
+pub const MAX_TOOL_CORRECTIONS: u32 = 1;
+
+/// Calls a coding agent consulted as the advisor may make with its own
+/// reading tools in one reply before it is taken to be exploring instead of
+/// answering.
+pub const MAX_ADVISOR_READS: usize = 40;
+
+/// How a message of the application's to the advisor about a discarded
+/// reply begins.
+pub const CORRECTION_PREFIX: &str = "Advisor correction";
 
 /// The longest any one backoff waits.
 const MAX_BACKOFF: Duration = Duration::from_secs(20);
@@ -3183,7 +3207,20 @@ impl Service {
             catalog,
             responder,
             backoff: Duration::from_secs(2),
+            bridge: None,
         }
+    }
+
+    /// Reaches an advisor that is a coding agent through `bridge` instead
+    /// of the installed one, for tests.
+    #[must_use]
+    pub fn with_bridge(mut self, bridge: Arc<crate::agents::Bridge>) -> Self {
+        self.bridge = Some(bridge);
+        self
+    }
+
+    fn bridge(&self) -> Option<Arc<crate::agents::Bridge>> {
+        self.bridge.clone().or_else(crate::agents::bridge)
     }
 
     /// Shortens the retry delay, for tests.
@@ -3323,6 +3360,10 @@ impl Service {
         reply.attempts += first.attempts;
         reply.requests = 2;
         reply.independent = Some(first.text);
+        let mut notes = first.notes;
+        notes.append(&mut reply.notes);
+        notes.dedup();
+        reply.notes = notes;
         Ok(reply)
     }
 
@@ -3371,25 +3412,51 @@ impl Service {
         progress: &dyn Fn(String),
     ) -> Result<Reply, Failure> {
         let started = Instant::now();
+        // Requests sent, and how many of them were retries after a failure
+        // that may pass.
         let mut attempt = 0;
+        let mut retried = 0;
+        // Replies discarded for what the advisor did with a tool.
+        let mut discarded: Vec<Misuse> = Vec::new();
         loop {
             attempt += 1;
             if cancellation.is_cancelled() {
                 return Err(cancelled());
             }
-            match self.attempt(target, request, cancellation) {
+            let correction = discarded.last().map(Misuse::correction);
+            match self.attempt(target, request, correction.as_deref(), cancellation) {
                 Ok(mut reply) => {
                     reply.attempts = attempt;
                     reply.duration = started.elapsed();
+                    // Advice that came after a reply was discarded is not
+                    // passed on as though nothing had happened.
+                    let mut notes = discarded.iter().map(Misuse::note).collect::<Vec<_>>();
+                    notes.append(&mut reply.notes);
+                    reply.notes = notes;
                     return Ok(reply);
                 }
-                Err(failure) if failure.retryable && attempt <= request.retries => {
+                // The reply cannot be taken: it is not advice, or it came
+                // with something a consultation may not do. The advisor is
+                // asked again, told why, a bounded number of times. Nothing
+                // is approved by a discarded reply.
+                Err(Stopped::Misused(misuse)) => {
+                    if discarded.len() as u32 >= MAX_TOOL_CORRECTIONS {
+                        return Err(misuse.failure(!discarded.is_empty()));
+                    }
+                    progress(format!(
+                        "the advisor {}; its reply was discarded. It is asked once more for advice from the evidence supplied, without tools",
+                        misuse.did
+                    ));
+                    discarded.push(misuse);
+                }
+                Err(Stopped::Failed(failure)) if failure.retryable && retried < request.retries => {
+                    retried += 1;
                     let delay = self
                         .backoff
-                        .saturating_mul(1 << (attempt - 1).min(8))
+                        .saturating_mul(1 << (retried - 1).min(8))
                         .min(MAX_BACKOFF);
                     progress(format!(
-                        "advisor request failed ({}); retry {attempt} of {} in {}s",
+                        "advisor request failed ({}); retry {retried} of {} in {}s",
                         failure.kind.as_str(),
                         request.retries,
                         delay.as_secs_f64().ceil()
@@ -3398,19 +3465,34 @@ impl Service {
                         return Err(cancelled());
                     }
                 }
-                Err(failure) => return Err(failure),
+                Err(Stopped::Failed(failure)) => return Err(failure),
             }
         }
     }
 
-    /// One request, no tools, nothing recorded in the conversation.
+    /// One request, with no tools offered and nothing recorded in the
+    /// conversation.
+    ///
+    /// A model answers in one message, and a tool call in it is a tool it
+    /// was never offered. A coding agent consulted as the advisor answers
+    /// in a session of its own that may only read, and its reply comes in
+    /// steps: what it wrote up to each call it made with a tool of its own,
+    /// which the bridge reports as a call already made. Reading the project
+    /// is what a consultation may do, so such a turn is followed to its end
+    /// and what the agent wrote is the advice. Anything that is not
+    /// recognised as reading is not the consultation's to do: the turn is
+    /// stopped and the reply is not taken ([`Stopped::Misused`]).
+    /// `correction` is what the advisor is told when an earlier reply of
+    /// this request was discarded.
     fn attempt(
         &self,
         target: &AdvisorRef,
         request: &AdvisoryRequest<'_>,
+        correction: Option<&str>,
         cancellation: &agent::CancellationToken,
-    ) -> Result<Reply, Failure> {
+    ) -> Result<Reply, Stopped> {
         let (model, mechanism, environment) = preflight(&self.catalog, target)?;
+        let driven = crate::agents::is_agent_api(&model.api);
         let session_id = advisor_session_id(request.session_id);
         let requested_thinking = if target.thinking.is_empty() {
             DEFAULT_THINKING
@@ -3430,30 +3512,41 @@ impl Service {
         if model.max_tokens > 0 {
             max_tokens = max_tokens.min(model.max_tokens);
         }
+        let user = |text: &str| llm::Message::User(llm::UserMessage::text(text, now_millis()));
+        // A model is sent everything again, so the correction goes with the
+        // request it is about, as one message. An agent has the rest in its
+        // own session and is sent the correction alone.
+        let last = request.turns.len().saturating_sub(1);
+        let mut messages = request
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(index, turn)| match (turn, correction) {
+                (Turn::User(text), Some(correction)) if !driven && index == last => {
+                    user(&format!("{text}\n\n{correction}"))
+                }
+                (Turn::User(text), _) => user(text),
+                // The advisor's own earlier answer, replayed as plain
+                // text: no reasoning blocks, no provider state.
+                (Turn::Advisor(text), _) => {
+                    llm::Message::Assistant(Box::new(llm::AssistantMessage {
+                        content: vec![llm::ContentBlock::text(*text)],
+                        api: model.api.clone(),
+                        provider: model.provider.clone(),
+                        model: model.id.clone(),
+                        stop_reason: stream::STOP_STOP.to_owned(),
+                        timestamp: now_millis(),
+                        ..llm::AssistantMessage::default()
+                    }))
+                }
+            })
+            .collect::<Vec<_>>();
+        if let (true, Some(correction)) = (driven, correction) {
+            messages.push(user(correction));
+        }
         let context = llm::Context {
             system_prompt: request.system_prompt.to_owned(),
-            messages: request
-                .turns
-                .iter()
-                .map(|turn| match turn {
-                    Turn::User(text) => {
-                        llm::Message::User(llm::UserMessage::text(*text, now_millis()))
-                    }
-                    // The advisor's own earlier answer, replayed as plain
-                    // text: no reasoning blocks, no provider state.
-                    Turn::Advisor(text) => {
-                        llm::Message::Assistant(Box::new(llm::AssistantMessage {
-                            content: vec![llm::ContentBlock::text(*text)],
-                            api: model.api.clone(),
-                            provider: model.provider.clone(),
-                            model: model.id.clone(),
-                            stop_reason: stream::STOP_STOP.to_owned(),
-                            timestamp: now_millis(),
-                            ..llm::AssistantMessage::default()
-                        }))
-                    }
-                })
-                .collect(),
+            messages,
             // No tools: the advisor cannot act, and cannot consult anyone.
             tools: Vec::new(),
         };
@@ -3483,101 +3576,397 @@ impl Service {
             })
         };
         let started = Instant::now();
-        let responder = Arc::clone(&self.responder);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            responder(
-                &model,
-                &context,
-                agent::RequestOptions {
-                    cancellation: inner,
-                    thinking_level,
-                    thinking_budgets: None,
-                    temperature: None,
-                    max_tokens: Some(max_tokens),
-                    tool_choice: None,
-                    cache_retention: None,
-                    session_id,
-                    assistant_event_listener: None,
-                    required_auth: Some(mechanism),
-                },
-            )
-        }))
-        .unwrap_or_else(|_| Err("provider streamer panicked".to_owned()));
+        let answered = self.follow(
+            (target, &model),
+            &context,
+            (&thinking_level, max_tokens, &session_id, mechanism),
+            (cancellation, &inner, &timed_out),
+            request.timeout,
+        );
         finished.store(true, Ordering::Release);
         let _ = watchdog.join();
         let duration = started.elapsed();
+        let answered = answered?;
 
-        if cancellation.is_cancelled() {
-            return Err(cancelled());
-        }
-        if timed_out.load(Ordering::Acquire) {
-            return Err(Failure::new(
-                FailureKind::Timeout,
-                format!(
-                    "The advisor {} did not answer within {}s.",
-                    target.reference(),
-                    request.timeout.as_secs()
-                ),
-            ));
-        }
-        let message = result.unwrap_or_else(|error| {
-            llm::AssistantMessage::error(
-                model.api.clone(),
-                model.provider.clone(),
-                model.id.clone(),
-                error,
-                now_millis(),
-            )
-        });
-        if message.stop_reason == stream::STOP_ABORTED {
-            return Err(cancelled());
-        }
-        if message.stop_reason == stream::STOP_ERROR || !message.error_message.is_empty() {
-            return Err(classify(&message, &model, &target.provider));
-        }
-        if message
-            .content
-            .iter()
-            .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)))
-        {
+        if answered.text.is_empty() {
             return Err(Failure::new(
                 FailureKind::InvalidResponse,
-                "The advisor tried to call a tool instead of giving advice; its reply was discarded.",
-            )
-            .retryable());
-        }
-        let text = message
-            .content
-            .iter()
-            .filter_map(llm::ContentBlock::plain_text)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_owned();
-        if text.is_empty() {
-            return Err(Failure::new(
-                FailureKind::InvalidResponse,
-                if message.stop_reason == stream::STOP_LENGTH {
+                if answered.stop_reason == stream::STOP_LENGTH {
                     "The advisor used its whole output allowance before writing any advice. Raise \"Response budget\" or lower its reasoning effort in /advisor."
                 } else {
                     "The advisor returned an empty response."
                 },
             )
-            .retryable());
+            .retryable()
+            .into());
+        }
+        let mut notes = Vec::new();
+        if !answered.read.is_empty() {
+            const SHOWN: usize = 8;
+            let mut listed = answered
+                .read
+                .iter()
+                .take(SHOWN)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            if answered.read.len() > SHOWN {
+                listed.push_str(&format!("; and {} more", answered.read.len() - SHOWN));
+            }
+            notes.push(format!(
+                "The advisor looked at the project itself while it answered, with its own reading tools: {listed}."
+            ));
         }
         Ok(Reply {
-            text,
-            usage: message.usage,
+            text: answered.text,
+            usage: answered.usage,
             duration,
             attempts: 1,
             target: target.clone(),
             model_name: model.name.clone(),
             mechanism,
             billing: billing(&target.provider, mechanism, &environment),
-            truncated: message.stop_reason == stream::STOP_LENGTH,
+            truncated: answered.stop_reason == stream::STOP_LENGTH,
             independent: None,
             requests: 1,
+            notes,
         })
+    }
+
+    /// Asks the advisor and follows its reply to the end: one message from
+    /// a model, or a coding agent's turn through whatever it reads with its
+    /// own tools. Returns what it wrote. A reply that carries a tool call a
+    /// consultation may not have is not followed further: an agent's turn
+    /// is stopped, and the reply comes back as misuse.
+    #[allow(clippy::type_complexity)]
+    fn follow(
+        &self,
+        (target, model): (&AdvisorRef, &llm::Model),
+        context: &llm::Context,
+        (thinking_level, max_tokens, session_id, mechanism): (&str, u64, &str, AuthMechanism),
+        (cancellation, inner, timed_out): (
+            &agent::CancellationToken,
+            &agent::CancellationToken,
+            &AtomicBool,
+        ),
+        timeout: Duration,
+    ) -> Result<Answered, Stopped> {
+        let driven = crate::agents::is_agent_api(&model.api);
+        let bridge = driven.then(|| self.bridge()).flatten();
+        let stop_turn = || {
+            if let Some(bridge) = &bridge {
+                bridge.stop_consultation(&model.provider, session_id);
+            }
+        };
+        let mut answered = Answered::default();
+        loop {
+            let responder = Arc::clone(&self.responder);
+            let options = agent::RequestOptions {
+                cancellation: inner.clone(),
+                thinking_level: thinking_level.to_owned(),
+                thinking_budgets: None,
+                temperature: None,
+                max_tokens: Some(max_tokens),
+                tool_choice: None,
+                cache_retention: None,
+                session_id: session_id.to_owned(),
+                assistant_event_listener: None,
+                required_auth: Some(mechanism),
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                responder(model, context, options)
+            }))
+            .unwrap_or_else(|_| Err("provider streamer panicked".to_owned()));
+
+            if cancellation.is_cancelled() {
+                return Err(cancelled().into());
+            }
+            if timed_out.load(Ordering::Acquire) {
+                return Err(Failure::new(
+                    FailureKind::Timeout,
+                    format!(
+                        "The advisor {} did not answer within {}s.",
+                        target.reference(),
+                        timeout.as_secs()
+                    ),
+                )
+                .into());
+            }
+            let message = result.unwrap_or_else(|error| {
+                llm::AssistantMessage::error(
+                    model.api.clone(),
+                    model.provider.clone(),
+                    model.id.clone(),
+                    error,
+                    now_millis(),
+                )
+            });
+            if message.stop_reason == stream::STOP_ABORTED {
+                return Err(cancelled().into());
+            }
+            if message.stop_reason == stream::STOP_ERROR || !message.error_message.is_empty() {
+                return Err(classify(&message, model, &target.provider).into());
+            }
+            let text = message
+                .content
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = text.trim();
+            if !text.is_empty() {
+                if !answered.text.is_empty() {
+                    answered.text.push_str("\n\n");
+                }
+                answered.text.push_str(text);
+            }
+            answered.usage = sum_usage(&answered.usage, &message.usage);
+            answered.stop_reason.clone_from(&message.stop_reason);
+            let calls = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    llm::ContentBlock::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if calls.is_empty() {
+                return Ok(answered);
+            }
+            // A model was offered no tools: nothing runs what it asks for,
+            // and asking is not advice.
+            if !driven {
+                return Err(Misuse::by_a_model(&calls[0].name).into());
+            }
+            // A coding agent made these with tools of its own, in its own
+            // session. Each is looked at as the bridge recorded it.
+            for call in calls {
+                let kind = reading(call);
+                // The call is the agent's, and so is its result: waiting
+                // for it is how the turn is followed. A call the agent
+                // asked leave for was refused, as everything asked in a
+                // consultation is.
+                let ran = bridge
+                    .as_ref()
+                    .is_none_or(|bridge| bridge.made_call(&call.id, inner).is_ok());
+                if cancellation.is_cancelled() {
+                    return Err(cancelled().into());
+                }
+                match kind {
+                    Ok(what) => answered.read.push(what),
+                    Err(what) => {
+                        stop_turn();
+                        return Err(Misuse::by_an_agent(&what, ran).into());
+                    }
+                }
+            }
+            if answered.read.len() > MAX_ADVISOR_READS {
+                stop_turn();
+                return Err(Misuse::exploring().into());
+            }
+        }
+    }
+}
+
+/// What an advisor wrote in reply to one request.
+#[derive(Default)]
+struct Answered {
+    text: String,
+    usage: llm::Usage,
+    stop_reason: String,
+    /// What a coding agent read with its own tools on the way.
+    read: Vec<String>,
+}
+
+/// Why a request to the advisor produced no reply to take.
+enum Stopped {
+    Failed(Failure),
+    /// A reply came, and cannot be taken for what the advisor did with a
+    /// tool.
+    Misused(Misuse),
+}
+
+impl From<Failure> for Stopped {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl From<Misuse> for Stopped {
+    fn from(misuse: Misuse) -> Self {
+        Self::Misused(misuse)
+    }
+}
+
+/// A reply discarded for what the advisor did with a tool.
+struct Misuse {
+    /// What it did, after "the advisor": for the user.
+    did: String,
+    /// The same, after "you": for the advisor.
+    you: String,
+    /// What a consultation allows this advisor, for the correction.
+    rule: &'static str,
+    /// A coding agent's call that ran before anything could refuse it.
+    carried_out: Option<String>,
+}
+
+impl Misuse {
+    /// A model asked for a tool. It is offered none.
+    fn by_a_model(tool: &str) -> Self {
+        Self {
+            did: format!("tried to call a tool (`{tool}`), though it is offered none"),
+            you: format!("tried to call a tool (`{tool}`)"),
+            rule: "You have no tools in this consultation, and nothing runs a call you write.",
+            carried_out: None,
+        }
+    }
+
+    /// A coding agent used a tool of its own for something other than
+    /// reading the project. `ran` is whether the call was carried out.
+    fn by_an_agent(what: &str, ran: bool) -> Self {
+        Self {
+            did: format!(
+                "used a tool of its own for more than reading the project ({what}{})",
+                if ran { "" } else { ", which was refused" }
+            ),
+            you: format!("used a tool for more than reading the project ({what})"),
+            rule: "In this consultation you may read the project's files and nothing else: nothing is to be changed or run, and files that hold credentials or lie outside the project are not yours to open.",
+            carried_out: ran.then(|| what.to_owned()),
+        }
+    }
+
+    /// A coding agent went on using its reading tools without answering.
+    fn exploring() -> Self {
+        Self {
+            did: format!(
+                "made more than {MAX_ADVISOR_READS} calls with its own tools without giving its advice"
+            ),
+            you: format!(
+                "made more than {MAX_ADVISOR_READS} tool calls without giving your advice"
+            ),
+            rule: "A consultation is answered from the evidence it is given.",
+            carried_out: None,
+        }
+    }
+
+    /// What the advisor is told when it is asked again.
+    fn correction(&self) -> String {
+        format!(
+            "{CORRECTION_PREFIX}: your last reply was discarded, because you {}. {} Do not use any tool now. Give your advice from the evidence already supplied to you above, and nothing else, in the format asked for.",
+            self.you, self.rule
+        )
+    }
+
+    /// What the user is told when the advice that followed is passed on.
+    fn note(&self) -> String {
+        format!(
+            "The advisor's first reply was discarded: it {}. It was asked again and answered without tools.{}",
+            self.did,
+            self.carried()
+        )
+    }
+
+    fn carried(&self) -> String {
+        self.carried_out.as_ref().map_or_else(String::new, |what| {
+            format!(
+                " That call was carried out before it could be refused ({what}): a consultation is not to change or run anything, so look at what it did."
+            )
+        })
+    }
+
+    /// The consultation's failure once the advisor is not asked again.
+    fn failure(&self, again: bool) -> Failure {
+        Failure::new(
+            FailureKind::InvalidResponse,
+            if again {
+                format!(
+                    "The advisor {}, after it had been told that an earlier reply was discarded for the same kind of thing and asked to answer without tools. Both replies were discarded and no advice was taken.{}",
+                    self.did,
+                    self.carried()
+                )
+            } else {
+                format!(
+                    "The advisor {}; its reply was discarded.{}",
+                    self.did,
+                    self.carried()
+                )
+            },
+        )
+    }
+}
+
+/// What a call a consulted coding agent made with a tool of its own read,
+/// when reading the project is all it did; otherwise what it was, for the
+/// message that says why the reply was discarded.
+///
+/// Decided from the call as the bridge recorded it. Reading is a file of
+/// the project that holds no credentials, a search, or a command that only
+/// looks things up. Anything else is not reading, including whatever this
+/// does not recognise: a write, an edit, a command that changes or builds
+/// or tests something, a tool with no counterpart here.
+fn reading(call: &llm::ToolCall) -> Result<String, String> {
+    let Some((name, arguments)) = crate::agents::localized(&call.name, &call.arguments) else {
+        return Err(format!("`{}`", call.name));
+    };
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+    };
+    // A path the bridge left as it was given lies outside the workspace:
+    // one inside it arrives as the user would name it, from the project's
+    // directory. Windows writes its paths the other way round, and has
+    // drives and shares.
+    let outside = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.starts_with('/')
+            || path.starts_with('~')
+            || path.split('/').any(|part| part == "..")
+            || path.as_bytes().get(1) == Some(&b':')
+    };
+    match name.as_str() {
+        "read" => {
+            let path = text("path");
+            if path.is_empty() {
+                Err("`read` of a file it did not name".to_owned())
+            } else if is_secret_path(path) {
+                Err(format!("`read` of {path}, a file that holds credentials"))
+            } else if outside(path) {
+                Err(format!("`read` of {path}, outside the project"))
+            } else {
+                Ok(format!("read {path}"))
+            }
+        }
+        "grep" => {
+            let path = text("path");
+            if is_secret_path(path) {
+                Err(format!("a search of {path}, which holds credentials"))
+            } else {
+                Ok(format!("searched for {}", clip_middle(text("pattern"), 80)))
+            }
+        }
+        "bash" => {
+            let command = text("command");
+            let shell = crate::advisor_policy::analyze_shell(command);
+            let secret = command
+                .split_whitespace()
+                .any(|word| is_secret_path(word.trim_matches(['"', '\''])));
+            let looks_up = !command.is_empty()
+                && !shell.mutating
+                && !shell.detached
+                && shell.risk.is_none()
+                && shell.signature.is_none()
+                && !secret;
+            if looks_up {
+                Ok(format!("ran `{}`", clip_middle(command, 80)))
+            } else {
+                Err(format!("the command `{}`", clip_middle(command, 120)))
+            }
+        }
+        "write" | "edit" => Err(format!("`{name}` of {}", text("path"))),
+        other => Err(format!("`{other}`")),
     }
 }
 
@@ -3627,6 +4016,7 @@ struct Reply {
     truncated: bool,
     independent: Option<String>,
     requests: u32,
+    notes: Vec<String>,
 }
 
 impl Reply {
@@ -3643,6 +4033,7 @@ impl Reply {
             truncated: self.truncated,
             independent: self.independent,
             requests: self.requests,
+            notes: self.notes,
         }
     }
 }
@@ -3882,6 +4273,698 @@ mod tests {
             &|_| {},
             &|_, _| {},
         )
+    }
+
+    // -- A coding agent as the advisor --------------------------------------
+
+    use crate::agents::test_support::{Board, Play, ScriptedDriver, done};
+    use crate::agents::{Activity, Bridge, Event, ToolEnd, ToolStart};
+    use std::sync::Mutex;
+
+    /// What a scripted agent does with a tool of its own: the call, already
+    /// run, as the bridge is told of it.
+    fn own_call(
+        events: &std::sync::mpsc::Sender<Event>,
+        id: &str,
+        name: &str,
+        activity: Activity,
+        output: &str,
+    ) {
+        let _ = events.send(Event::ToolStarted(ToolStart {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: BTreeMap::new(),
+            activity,
+            label: String::new(),
+        }));
+        let _ = events.send(Event::ToolFinished(ToolEnd {
+            id: id.to_owned(),
+            output: output.to_owned(),
+            ..ToolEnd::default()
+        }));
+    }
+
+    const ADVICE: &str = "1. Assessment\nRead the script; the approach is sound.\n\n2. Identified risks\n- None of note.\n\n3. Recommended approach\nContinue.\n\n4. Required verification\nRun the suite.\n\n5. Open questions\nNone.\n\n6. Recommendation status: proceed";
+
+    /// A service whose advisor is a coding agent GoshCoder drives, reached
+    /// through a bridge of its own as the provider layer reaches one: `play`
+    /// is what the agent does with each message it is sent.
+    fn agent_advisor(play: Play) -> (Service, Settings, Arc<Board>, Arc<Bridge>) {
+        // "Installed": any program that exists stands in for the agent's.
+        let program = std::env::current_exe().expect("test binary");
+        let program = program.to_string_lossy().into_owned();
+        let catalog = catalog(
+            Arc::new(CredentialStore::in_memory()),
+            &[(crate::agents_muse::BINARY_ENVIRONMENT, program.as_str())],
+        );
+        let driver = ScriptedDriver::new(play);
+        let board = Arc::clone(&driver.board);
+        let bridge = Arc::new(Bridge::new(vec![Arc::new(driver)]));
+        let through = Arc::clone(&bridge);
+        let responder: agent::AssistantResponder = Arc::new(move |model, context, options| {
+            Ok(crate::agents::test_support::respond(
+                &through, model, context, &options,
+            ))
+        });
+        let settings = Settings {
+            retries: 0,
+            ..settings_for("muse-code", "default", AuthMechanism::AgentLogin)
+        };
+        (
+            Service::new(catalog, responder)
+                .with_backoff(Duration::from_millis(1))
+                .with_bridge(Arc::clone(&bridge)),
+            settings,
+            board,
+            bridge,
+        )
+    }
+
+    /// The failure as it was seen: Claude Code advising, started with the
+    /// three tools a consultation may use (Read, Glob, Grep), read a file
+    /// the request named before it answered. The bridge reports that as a
+    /// call the agent made, and the reply was discarded as "the advisor
+    /// tried to call a tool", which paused the session.
+    #[test]
+    fn an_agent_advisor_that_reads_before_it_answers_is_heard() {
+        let (service, settings, board, _bridge) = agent_advisor(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Text("Let me look at the script.".to_owned()));
+            own_call(
+                events,
+                "r1",
+                "Read",
+                Activity::Read {
+                    path: "scripts/sanitize.py".to_owned(),
+                },
+                "import sys",
+            );
+            own_call(
+                events,
+                "g1",
+                "Grep",
+                Activity::Search {
+                    pattern: "def main".to_owned(),
+                },
+                "scripts/sanitize.py:12:def main():",
+            );
+            let _ = events.send(Event::Text(ADVICE.to_owned()));
+            let _ = events.send(done());
+        }));
+        let outcome = consult(&service, &settings).expect("the advice");
+        assert_eq!(outcome.advice.status, Status::Proceed);
+        assert!(
+            outcome.advice.text.contains("the approach is sound"),
+            "{}",
+            outcome.advice.text
+        );
+        // One message to the agent, and no second asking.
+        assert_eq!(lock_plain(&board.sent).len(), 1);
+        assert_eq!(*lock_plain(&board.interrupts), 0);
+    }
+
+    /// [`consult`], keeping what the service said while it worked.
+    fn consult_noting(
+        service: &Service,
+        settings: &Settings,
+        cancellation: &agent::CancellationToken,
+    ) -> (Result<Outcome, Failure>, Vec<String>) {
+        let said = Mutex::new(Vec::new());
+        let outcome = service.consult(
+            settings,
+            &brief("review this"),
+            "session-1",
+            cancellation,
+            &|text| lock_plain(&said).push(text),
+            &|_, _| {},
+        );
+        let said = lock_plain(&said).clone();
+        (outcome, said)
+    }
+
+    fn write_call(events: &std::sync::mpsc::Sender<Event>) {
+        own_call(
+            events,
+            "w1",
+            "Write",
+            Activity::Write {
+                path: "src/fix.rs".to_owned(),
+            },
+            "File written.",
+        );
+    }
+
+    /// What it read is said, and kept with the advice: a consultation in
+    /// which the advisor looked at the project itself is not passed off as
+    /// one answered from the brief alone.
+    #[test]
+    fn what_an_agent_advisor_read_is_said_with_its_advice() {
+        let (service, settings, _board, _bridge) = agent_advisor(Arc::new(|_, events, _| {
+            own_call(
+                events,
+                "r1",
+                "Read",
+                Activity::Read {
+                    path: "scripts/sanitize.py".to_owned(),
+                },
+                "import sys",
+            );
+            let _ = events.send(Event::ToolStarted(crate::agents::test_support::shell(
+                "s1",
+                "git diff --stat",
+            )));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "s1".to_owned(),
+                output: "1 file changed".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text(ADVICE.to_owned()));
+            let _ = events.send(done());
+        }));
+        let outcome = consult(&service, &settings).expect("the advice");
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.notes.len(), 1, "{:#?}", outcome.notes);
+        for expected in [
+            "looked at the project itself",
+            "read scripts/sanitize.py",
+            "ran `git diff --stat`",
+        ] {
+            assert!(
+                outcome.notes[0].contains(expected),
+                "{expected}: {}",
+                outcome.notes[0]
+            );
+        }
+    }
+
+    /// Reading is all a consultation may do. An agent advisor that uses a
+    /// tool of its own for anything else has its turn stopped and its reply
+    /// discarded, whatever the reply said, and is asked once more: told
+    /// why, and told to answer from the evidence without tools. What it
+    /// then answers is passed on with a note of what happened, including
+    /// that the call was carried out when it was.
+    #[test]
+    fn an_agent_advisor_that_does_more_than_read_is_corrected_once() {
+        let (service, settings, board, _bridge) = agent_advisor(Arc::new(|text, events, _| {
+            if text.starts_with(CORRECTION_PREFIX) {
+                let _ = events.send(Event::Text(ADVICE.to_owned()));
+            } else {
+                write_call(events);
+                let _ = events.send(Event::Text(
+                    "I fixed it myself. 6. Recommendation status: proceed".to_owned(),
+                ));
+            }
+            let _ = events.send(done());
+        }));
+        let (outcome, said) =
+            consult_noting(&service, &settings, &agent::CancellationToken::default());
+        let outcome = outcome.expect("the advice it gave when asked again");
+        assert_eq!(outcome.advice.status, Status::Proceed);
+        // Its first reply is no part of the advice.
+        assert!(
+            !outcome.advice.text.contains("I fixed it myself"),
+            "{}",
+            outcome.advice.text
+        );
+        assert_eq!(outcome.attempts, 2, "two requests, and no more");
+
+        let sent = lock_plain(&board.sent).clone();
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        for expected in [
+            "Advisor correction: your last reply was discarded",
+            "`write` of src/fix.rs",
+            "you may read the project's files and nothing else",
+            "Do not use any tool now",
+            "from the evidence already supplied",
+        ] {
+            assert!(sent[1].contains(expected), "{expected}: {}", sent[1]);
+        }
+        // The user is told as it happens, and again with the advice.
+        assert!(
+            said.iter()
+                .any(|text| text.contains("`write` of src/fix.rs")
+                    && text.contains("its reply was discarded")),
+            "{said:#?}"
+        );
+        assert_eq!(outcome.notes.len(), 1, "{:#?}", outcome.notes);
+        for expected in [
+            "first reply was discarded",
+            "`write` of src/fix.rs",
+            "carried out before it could be refused",
+            "answered without tools",
+        ] {
+            assert!(
+                outcome.notes[0].contains(expected),
+                "{expected}: {}",
+                outcome.notes[0]
+            );
+        }
+    }
+
+    /// The correction is bounded: an advisor that does it again is not
+    /// asked a third time, whatever the retry setting is, and its
+    /// consultation fails in words that name the tool. A failure approves
+    /// nothing.
+    #[test]
+    fn an_advisor_that_misuses_tools_again_fails_and_is_not_asked_a_third_time() {
+        let (service, mut settings, board, _bridge) = agent_advisor(Arc::new(|_, events, _| {
+            write_call(events);
+            let _ = events.send(Event::Text(ADVICE.to_owned()));
+            let _ = events.send(done());
+        }));
+        settings.retries = 3;
+        let failure = consult(&service, &settings).expect_err("no advice is taken");
+        assert_eq!(failure.kind, FailureKind::InvalidResponse);
+        for expected in [
+            "`write` of src/fix.rs",
+            "after it had been told",
+            "Both replies were discarded and no advice was taken",
+            "carried out before it could be refused",
+        ] {
+            assert!(
+                failure.message.contains(expected),
+                "{expected}: {}",
+                failure.message
+            );
+        }
+        assert_eq!(lock_plain(&board.sent).len(), 2);
+
+        // The same for a model, which is offered no tools at all: a call it
+        // writes is not run, it is told so once, and then it fails.
+        let catalog = catalog(
+            Arc::new(CredentialStore::in_memory()),
+            &[("OPENAI_API_KEY", "k-00000000000")],
+        );
+        let model = first_model(&catalog, "openai");
+        let settings = Settings {
+            retries: 3,
+            ..settings_for("openai", &model, AuthMechanism::Environment)
+        };
+        let (tool_caller, seen) = responder(Arc::new(|_, _| {
+            let mut message = reply("Let me check.");
+            message
+                .content
+                .push(llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "1".to_owned(),
+                    name: "read_file".to_owned(),
+                    ..llm::ToolCall::default()
+                }));
+            message.stop_reason = stream::STOP_TOOL_USE.to_owned();
+            Ok(message)
+        }));
+        let service =
+            Service::new(catalog.clone(), tool_caller).with_backoff(Duration::from_millis(1));
+        let failure = consult(&service, &settings).expect_err("no advice is taken");
+        assert_eq!(failure.kind, FailureKind::InvalidResponse);
+        assert!(
+            failure
+                .message
+                .contains("tried to call a tool (`read_file`), though it is offered none"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            seen.lock().expect("seen").len(),
+            2,
+            "one correction, no retries"
+        );
+
+        // A model that answers once told is heard, and the correction went
+        // with the request it was about, as one message.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (corrected, seen) = responder(Arc::new(move |_, _| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                let mut message = reply("");
+                message.content = vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "1".to_owned(),
+                    name: "read_file".to_owned(),
+                    ..llm::ToolCall::default()
+                })];
+                message.stop_reason = stream::STOP_TOOL_USE.to_owned();
+                Ok(message)
+            } else {
+                Ok(reply(ADVICE))
+            }
+        }));
+        let service = Service::new(catalog, corrected).with_backoff(Duration::from_millis(1));
+        let outcome = consult(&service, &settings).expect("advice");
+        assert_eq!(outcome.advice.status, Status::Proceed);
+        assert_eq!(outcome.attempts, 2);
+        assert!(outcome.notes[0].contains("tried to call a tool (`read_file`)"));
+        let seen = seen.lock().expect("seen");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].turns, 1, "one message, as every provider takes");
+        assert!(seen[1].prompt.contains("review this"), "{}", seen[1].prompt);
+        assert!(
+            seen[1]
+                .prompt
+                .contains("Advisor correction: your last reply was discarded")
+                && seen[1]
+                    .prompt
+                    .contains("You have no tools in this consultation"),
+            "{}",
+            seen[1].prompt
+        );
+        assert!(!seen[0].prompt.contains(CORRECTION_PREFIX));
+    }
+
+    /// What an agent asks leave for in a consultation is refused, as it
+    /// always was. A reply that came with such a call is discarded all the
+    /// same, and the note says the call was refused, not carried out.
+    #[test]
+    fn a_call_the_agent_asked_leave_for_is_refused_and_its_reply_discarded() {
+        let (service, settings, board, _bridge) = agent_advisor(Arc::new(|text, events, board| {
+            if text.starts_with(CORRECTION_PREFIX) {
+                let _ = events.send(Event::Text(ADVICE.to_owned()));
+                let _ = events.send(done());
+                return;
+            }
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "w1".to_owned(),
+                name: "Write".to_owned(),
+                arguments: BTreeMap::new(),
+                activity: Activity::Write {
+                    path: "src/fix.rs".to_owned(),
+                },
+                label: String::new(),
+            }));
+            let ask = crate::agents::Ask {
+                id: "a1".to_owned(),
+                tool: Some("w1".to_owned()),
+                title: "Change this file?".to_owned(),
+                detail: "src/fix.rs".to_owned(),
+                kind: crate::agents::AskKind::Approval(vec![
+                    crate::agents::Choice {
+                        id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        allows: true,
+                        ..crate::agents::Choice::default()
+                    },
+                    crate::agents::Choice {
+                        id: "deny".to_owned(),
+                        label: "Deny".to_owned(),
+                        ..crate::agents::Choice::default()
+                    },
+                ]),
+                token: Value::Null,
+            };
+            let _ = events.send(Event::Asked(ask));
+            let answer = board.reply_to("a1");
+            let allowed =
+                matches!(&answer, crate::agents::Reply::Choice { id, .. } if id == "allow");
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "w1".to_owned(),
+                output: if allowed {
+                    "File written."
+                } else {
+                    "Not allowed."
+                }
+                .to_owned(),
+                is_error: !allowed,
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text(ADVICE.to_owned()));
+            let _ = events.send(done());
+        }));
+        let outcome = consult(&service, &settings).expect("the advice it gave when asked again");
+        assert_eq!(lock_plain(&board.sent).len(), 2);
+        // Nobody allowed it.
+        let replies = lock_plain(&board.replies).clone();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            !matches!(&replies[0].1, crate::agents::Reply::Choice { id, .. } if id == "allow"),
+            "{replies:?}"
+        );
+        assert!(
+            outcome.notes[0].contains("which was refused"),
+            "{}",
+            outcome.notes[0]
+        );
+        assert!(
+            !outcome.notes[0].contains("carried out"),
+            "{}",
+            outcome.notes[0]
+        );
+    }
+
+    /// Stopping the consultation stops an agent in the middle of its
+    /// reading, and nothing is asked of it again.
+    #[test]
+    fn stopping_a_consultation_stops_an_agent_advisor_that_is_reading() {
+        let (service, settings, board, _bridge) = agent_advisor(Arc::new(|_, events, board| {
+            own_call(
+                events,
+                "r1",
+                "Read",
+                Activity::Read {
+                    path: "a.rs".to_owned(),
+                },
+                "fn a() {}",
+            );
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "r2".to_owned(),
+                name: "Read".to_owned(),
+                arguments: BTreeMap::new(),
+                activity: Activity::Read {
+                    path: "b.rs".to_owned(),
+                },
+                label: String::new(),
+            }));
+            // It reads until it is told to stop.
+            board.interrupted();
+            let _ = events.send(Event::Finished(crate::agents::Finish {
+                outcome: crate::agents::Outcome::Cancelled,
+                usage: llm::Usage::default(),
+            }));
+        }));
+        let cancellation = agent::CancellationToken::default();
+        let stopper = {
+            let cancellation = cancellation.clone();
+            let board = Arc::clone(&board);
+            thread::spawn(move || {
+                let waited = Instant::now();
+                while lock_plain(&board.sent).is_empty()
+                    && waited.elapsed() < Duration::from_secs(10)
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                thread::sleep(Duration::from_millis(150));
+                cancellation.cancel();
+            })
+        };
+        let started = Instant::now();
+        let (outcome, _) = consult_noting(&service, &settings, &cancellation);
+        stopper.join().expect("stopper");
+        assert_eq!(outcome.expect_err("stopped").kind, FailureKind::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(*lock_plain(&board.interrupts), 1);
+        assert_eq!(lock_plain(&board.sent).len(), 1);
+    }
+
+    /// An agent that goes on reading without ever answering is not followed
+    /// for ever: past the bound it is stopped and asked for its advice.
+    #[test]
+    fn an_agent_advisor_that_only_explores_is_stopped_and_asked_to_answer() {
+        let (service, settings, board, _bridge) = agent_advisor(Arc::new(|text, events, _| {
+            if text.starts_with(CORRECTION_PREFIX) {
+                let _ = events.send(Event::Text(ADVICE.to_owned()));
+                let _ = events.send(done());
+                return;
+            }
+            for index in 0..MAX_ADVISOR_READS + 5 {
+                own_call(
+                    events,
+                    &format!("r{index}"),
+                    "Read",
+                    Activity::Read {
+                        path: format!("src/f{index}.rs"),
+                    },
+                    "…",
+                );
+                // Each in a step of its own, as an agent thinking between
+                // them makes them.
+                let _ = events.send(Event::Text(format!("Looking at file {index}.")));
+            }
+            let _ = events.send(done());
+        }));
+        let outcome = consult(&service, &settings).expect("the advice it gave when asked");
+        assert_eq!(lock_plain(&board.sent).len(), 2);
+        assert!(
+            outcome.notes[0].contains(&format!("more than {MAX_ADVISOR_READS} calls")),
+            "{}",
+            outcome.notes[0]
+        );
+        assert!(
+            !outcome.advice.text.contains("Looking at file"),
+            "{}",
+            outcome.advice.text
+        );
+    }
+
+    /// What counts as reading, call by call, as the bridge records them.
+    /// Anything not recognised as reading is not reading.
+    #[test]
+    fn only_reading_the_project_is_reading() {
+        let call = |name: &str, arguments: Value| llm::ToolCall {
+            id: "c".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments
+                .as_object()
+                .expect("object")
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ..llm::ToolCall::default()
+        };
+        for (name, arguments) in [
+            ("claude_read", json!({"path": "scripts/sanitize.py"})),
+            ("claude_grep", json!({"pattern": "def main"})),
+            (
+                "claude_grep",
+                json!({"pattern": "TODO", "path": "/work/repo/src"}),
+            ),
+            ("muse_read", json!({"path": "src/lib.rs"})),
+            // As Windows names a file of the project.
+            ("claude_read", json!({"path": "scripts\\sanitize.py"})),
+            ("codex_bash", json!({"command": "cat src/main.rs"})),
+            ("codex_bash", json!({"command": "ls -la && git status"})),
+            ("codex_bash", json!({"command": "git diff HEAD~1 -- src"})),
+            (
+                "codex_bash",
+                json!({"command": "rg -n 'fn main' src | head -20"}),
+            ),
+        ] {
+            assert!(
+                reading(&call(name, arguments.clone())).is_ok(),
+                "{name} {arguments}"
+            );
+        }
+        for (name, arguments, why) in [
+            // Changing something.
+            (
+                "claude_write",
+                json!({"path": "src/fix.rs"}),
+                "`write` of src/fix.rs",
+            ),
+            (
+                "muse_edit",
+                json!({"path": "src/lib.rs"}),
+                "`edit` of src/lib.rs",
+            ),
+            (
+                "codex_bash",
+                json!({"command": "rm -rf build"}),
+                "the command `rm -rf build`",
+            ),
+            (
+                "codex_bash",
+                json!({"command": "echo x > notes.md"}),
+                "the command",
+            ),
+            (
+                "codex_bash",
+                json!({"command": "git commit -am wip"}),
+                "the command",
+            ),
+            // Running the project's code is not reading it.
+            (
+                "codex_bash",
+                json!({"command": "cargo test"}),
+                "the command `cargo test`",
+            ),
+            (
+                "codex_bash",
+                json!({"command": "python scripts/sanitize.py &"}),
+                "the command",
+            ),
+            // Credentials, however they are opened.
+            (
+                "claude_read",
+                json!({"path": ".env"}),
+                "a file that holds credentials",
+            ),
+            (
+                "claude_read",
+                json!({"path": "deploy/id_rsa"}),
+                "a file that holds credentials",
+            ),
+            (
+                "codex_bash",
+                json!({"command": "cat .env"}),
+                "the command `cat .env`",
+            ),
+            (
+                "claude_grep",
+                json!({"pattern": "KEY", "path": "/home/u/.aws/credentials"}),
+                "holds credentials",
+            ),
+            // Outside the project.
+            (
+                "claude_read",
+                json!({"path": "/etc/passwd"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "../other/secret.txt"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "~/.bashrc"}),
+                "outside the project",
+            ),
+            // The same, as Windows writes them.
+            (
+                "claude_read",
+                json!({"path": "C:\\Users\\someone\\notes.txt"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "..\\other\\notes.txt"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "docs\\..\\..\\other\\notes.txt"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "\\\\server\\share\\notes.txt"}),
+                "outside the project",
+            ),
+            (
+                "claude_read",
+                json!({"path": "C:\\Users\\someone\\.ssh\\config"}),
+                "a file that holds credentials",
+            ),
+            (
+                "claude_read",
+                json!({"path": ".aws\\config"}),
+                "a file that holds credentials",
+            ),
+            ("claude_read", json!({}), "a file it did not name"),
+            // A tool with no counterpart here, and one nobody offered.
+            ("muse_webSearch", json!({"query": "x"}), "`webSearch`"),
+            ("claude_Task", json!({"prompt": "go"}), "`Task`"),
+            (TOOL_NAME, json!({}), TOOL_NAME),
+        ] {
+            let refused =
+                reading(&call(name, arguments.clone())).expect_err(&format!("{name} {arguments}"));
+            assert!(refused.contains(why), "{name} {arguments}: {refused}");
+        }
+    }
+
+    fn lock_plain<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]

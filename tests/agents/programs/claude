@@ -105,6 +105,10 @@ class PermissionTool:
         return json.loads(content[0]["text"])
 
 
+# How GoshCoder begins a message that says a reply was discarded.
+CORRECTED = "advisor correction"
+
+
 def main():
     args = sys.argv[1:]
     log("args", args)
@@ -199,6 +203,12 @@ def main():
             message(PLAN)
             return result()
         if consult:
+            # A consultation has the tools that read, and may use them.
+            if os.environ.get("FAKE_ADVISOR_READS") and CORRECTED not in lower:
+                call = "toolu_" + uuid.uuid4().hex[:10]
+                notes = os.path.join(cwd, "notes.txt")
+                message("Let me read the notes first.", tool={"id": call, "name": "Read", "input": {"file_path": notes}})
+                tool_result(call, open(notes).read() if os.path.exists(notes) else "")
             state["said"] += "\n" + lower
             said = state["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
