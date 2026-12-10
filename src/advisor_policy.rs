@@ -440,6 +440,8 @@ struct Segment {
     fed: bool,
     /// Whether it was put in the background with `&`.
     detached: bool,
+    /// Whether a word ended immediately in `(`, as a method call does (`$_.Delete()`).
+    invokes: bool,
     join: Join,
 }
 
@@ -540,6 +542,10 @@ fn written_for_windows(command: &str) -> bool {
 /// the same file as `build/out/run.log`; elsewhere it escapes, unless the
 /// line is plainly written for Windows ([`written_for_windows`]).
 fn segments(command: &str) -> Vec<Segment> {
+    segments_at(command, 0)
+}
+
+fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
     struct Lexer {
         out: Vec<Segment>,
         current: Segment,
@@ -553,6 +559,11 @@ fn segments(command: &str) -> Vec<Segment> {
         heredocs: Vec<(String, bool)>,
         /// Inside a command substitution written with backticks.
         substitution: bool,
+        /// Command substitutions found inside double quotes on this segment.
+        embedded: Vec<String>,
+        /// Open unquoted script-block braces (`{ … }`).
+        block_depth: usize,
+        depth: usize,
     }
     impl Lexer {
         fn begin_word(&mut self, quoted: bool) {
@@ -587,7 +598,22 @@ fn segments(command: &str) -> Vec<Segment> {
             self.skip_next = false;
             let piped = join == Join::Pipe;
             let mut finished = std::mem::take(&mut self.current);
-            if !finished.words.is_empty() || !finished.redirects.is_empty() {
+            let has_finished = !finished.words.is_empty() || !finished.redirects.is_empty();
+            // Command substitutions inside double quotes ran before the
+            // outer command, whose exit status masks theirs.
+            if !self.embedded.is_empty() && self.depth < 3 {
+                for script in std::mem::take(&mut self.embedded) {
+                    let mut inner = segments_at(&script, self.depth + 1);
+                    if has_finished
+                        && let Some(last) = inner.last_mut()
+                        && last.join == Join::End
+                    {
+                        last.join = Join::Then;
+                    }
+                    self.out.extend(inner);
+                }
+            }
+            if has_finished {
                 finished.piped = piped;
                 finished.join = join;
                 self.out.push(finished);
@@ -624,6 +650,9 @@ fn segments(command: &str) -> Vec<Segment> {
         heredoc_next: None,
         heredocs: Vec::new(),
         substitution: false,
+        embedded: Vec::new(),
+        block_depth: 0,
+        depth,
     };
     let mut index = 0;
     while let Some(character) = at(index) {
@@ -705,6 +734,97 @@ fn segments(command: &str) -> Vec<Segment> {
                         }
                         continue;
                     }
+                    // `$(…)` inside double quotes runs the command inside
+                    // (both POSIX shells and PowerShell subexpressions).
+                    // Arithmetic `$((…))` runs nothing unless it nests one.
+                    if inner == '$' && at(index) == Some('(') {
+                        index += 1;
+                        let arithmetic = at(index) == Some('(');
+                        let mut paren_depth = 1_usize;
+                        let mut sub = String::new();
+                        let mut in_single = false;
+                        let mut in_double = false;
+                        while let Some(ch) = at(index) {
+                            index += 1;
+                            if in_single {
+                                if ch == '\'' {
+                                    in_single = false;
+                                }
+                                sub.push(ch);
+                                continue;
+                            }
+                            if ch == '\\'
+                                && let Some(next) = at(index)
+                            {
+                                sub.push(ch);
+                                sub.push(next);
+                                index += 1;
+                                continue;
+                            }
+                            if in_double {
+                                if ch == '"' {
+                                    in_double = false;
+                                }
+                                sub.push(ch);
+                                continue;
+                            }
+                            match ch {
+                                '\'' => {
+                                    in_single = true;
+                                    sub.push(ch);
+                                }
+                                '"' => {
+                                    in_double = true;
+                                    sub.push(ch);
+                                }
+                                '(' => {
+                                    paren_depth += 1;
+                                    sub.push(ch);
+                                }
+                                ')' => {
+                                    paren_depth -= 1;
+                                    if paren_depth == 0 {
+                                        break;
+                                    }
+                                    sub.push(ch);
+                                }
+                                _ => sub.push(ch),
+                            }
+                        }
+                        lexer.word.push_str("$(");
+                        lexer.word.push_str(&sub);
+                        lexer.word.push(')');
+                        if !arithmetic || sub.contains("$(") || sub.contains('`') {
+                            lexer.embedded.push(sub);
+                        }
+                        continue;
+                    }
+                    // `` `…` `` inside POSIX double quotes runs the command.
+                    if inner == '`' && !windows {
+                        let mut sub = String::new();
+                        while let Some(ch) = at(index) {
+                            index += 1;
+                            if ch == '`' {
+                                break;
+                            }
+                            if ch == '\\'
+                                && let Some(next) = at(index)
+                                && matches!(next, '$' | '`' | '\\' | '"')
+                            {
+                                sub.push(next);
+                                index += 1;
+                                continue;
+                            }
+                            sub.push(ch);
+                        }
+                        lexer.word.push('`');
+                        lexer.word.push_str(&sub);
+                        lexer.word.push('`');
+                        if !sub.trim().is_empty() {
+                            lexer.embedded.push(sub);
+                        }
+                        continue;
+                    }
                     lexer.word.push(inner);
                 }
             }
@@ -741,6 +861,24 @@ fn segments(command: &str) -> Vec<Segment> {
             }
             ';' => {
                 lexer.flush_segment(Join::Then);
+                index += 1;
+            }
+            '{' if (!lexer.in_word && at(index + 1) != Some('}'))
+                || (lexer.in_word && matches!(lexer.word.chars().last(), Some('=' | '@'))) =>
+            {
+                lexer.flush_word();
+                lexer.begin_word(false);
+                lexer.word.push('{');
+                lexer.flush_word();
+                lexer.block_depth += 1;
+                index += 1;
+            }
+            '}' if lexer.block_depth > 0 => {
+                lexer.flush_word();
+                lexer.begin_word(false);
+                lexer.word.push('}');
+                lexer.flush_word();
+                lexer.block_depth -= 1;
                 index += 1;
             }
             '&' => match at(index + 1) {
@@ -796,7 +934,16 @@ fn segments(command: &str) -> Vec<Segment> {
                 lexer.flush_segment(Join::Then);
                 index += 1;
             }
-            '(' | ')' => {
+            '(' => {
+                // `$_.Delete()` / `[File]::Delete(...)`: a word directly
+                // before `(` (other than `$(`) invokes a method or function.
+                if lexer.in_word && !lexer.word.ends_with('$') {
+                    lexer.current.invokes = true;
+                }
+                lexer.flush_segment(Join::Then);
+                index += 1;
+            }
+            ')' => {
                 lexer.flush_segment(Join::Then);
                 index += 1;
             }
@@ -860,7 +1007,11 @@ fn segments(command: &str) -> Vec<Segment> {
 struct Simple<'a> {
     program: String,
     args: &'a [String],
+    args_quoted: &'a [bool],
     elevated: bool,
+    /// Preceded by `!`, `if`, `elif`, `while` or `until`: a zero status on
+    /// the line does not mean this command succeeded.
+    unreliable_exit: bool,
 }
 
 /// The name of a program, without the directory it is in and without the
@@ -932,8 +1083,12 @@ const POWERSHELL_OPERATORS: &[&str] = &[
 ];
 
 /// Whether a word is a variable or the name of a type, as PowerShell
-/// writes them: `$name`, `$env:NAME`, `[int]`.
+/// writes them: `$name`, `$env:NAME`, `[int]`. A static member call
+/// (`[System.IO.File]::Delete`) is not a bare value.
 fn is_powershell_value(word: &str) -> bool {
+    if word.contains("::") {
+        return false;
+    }
     word.starts_with('$')
         || word.starts_with('@')
         || (word.starts_with('[') && word.len() > 1)
@@ -947,6 +1102,7 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
     let mut words = segment.words.as_slice();
     let mut quoted = segment.quoted.as_slice();
     let mut elevated = false;
+    let mut unreliable_exit = false;
     macro_rules! skip {
         ($count:expr) => {{
             let count = $count.min(words.len());
@@ -979,8 +1135,9 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
         // (`"$PWD/run-tests.sh"`); a sentence in quotes is said, not run.
         let said = literal && (first.contains(char::is_whitespace) || !first.contains(['/', '\\']));
         let value = literal || is_powershell_value(first);
-        if (value && operator_next)
-            || (words.len() == 1 && (said || (!literal && is_powershell_value(first))))
+        if !segment.invokes
+            && ((value && operator_next)
+                || (words.len() == 1 && (said || (!literal && is_powershell_value(first)))))
         {
             return None;
         }
@@ -1005,9 +1162,14 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
                 skip!(1);
                 skip!(options(words));
             }
+            "!" | "if" | "elif" | "while" | "until" => {
+                unreliable_exit = true;
+                skip!(1);
+                skip!(options(words));
+            }
             "env" | "time" | "nohup" | "command" | "builtin" | "exec" | "nice" | "ionice"
-            | "stdbuf" | "xargs" | "watch" | "then" | "do" | "else" | "elif" | "if" | "while"
-            | "until" | "!" | "setsid" | "try" | "catch" | "finally" | "done" | "fi" | "esac" => {
+            | "stdbuf" | "xargs" | "watch" | "then" | "do" | "else" | "setsid" | "try"
+            | "catch" | "finally" | "done" | "fi" | "esac" => {
                 skip!(1);
                 skip!(options(words));
             }
@@ -1051,7 +1213,9 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
     Some(Simple {
         program: basename(&words[0]).to_ascii_lowercase(),
         args: &words[1..],
+        args_quoted: quoted.get(1..).unwrap_or(&[]),
         elevated,
+        unreliable_exit,
     })
 }
 
@@ -2022,11 +2186,13 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
         // succeeded: it is the line's last, or everything after it runs
         // only if it did (`&&`, or any way at all under `set -e`), or
         // hands its status on.
-        let reports = !segment.piped && reports_exit(&segments[index..], errexit);
+        let reports =
+            !command.unreliable_exit && !segment.piped && reports_exit(&segments[index..], errexit);
         let detached = segment.detached || in_job;
         // `bash -c '…'`, `cmd /c …`, `powershell -Command …` and `eval '…'`
         // are read as the command they run; so is what `Start-Process`
-        // and its like start, which is not waited for.
+        // and its like start, which is not waited for, and any unquoted
+        // script block (`ForEach-Object { … }`, `Where-Object { … }`).
         let (nested, started) = match started(&command) {
             Some(script) => {
                 if matches!(command.program.as_str(), "start-job" | "start-threadjob") {
@@ -2034,7 +2200,10 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
                 }
                 (Some(script), true)
             }
-            None => (nested_script(&command), false),
+            None => (
+                nested_script(&command).or_else(|| script_block(&command)),
+                false,
+            ),
         };
         match changes(&command) {
             Change::Nothing => {}
@@ -2184,7 +2353,6 @@ const READERS: &[&str] = &[
     "measure-object",
     "group-object",
     "compare-object",
-    "foreach-object",
     "format-table",
     "format-list",
     "out-string",
@@ -2241,7 +2409,7 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
         return false;
     }
     segments(command).iter().all(|segment| {
-        if segment.detached {
+        if segment.detached || segment.invokes {
             return false;
         }
         let Some(command) = simple(segment) else {
@@ -2254,10 +2422,17 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
         if let Some(script) = nested_script(&command) {
             return depth < 3 && looks_up_only_at(&script, depth + 1);
         }
+        let block_ok = match script_block(&command) {
+            Some(script) => depth < 3 && looks_up_only_at(&script, depth + 1),
+            None => true,
+        };
+        if !block_ok {
+            return false;
+        }
         match command.program.as_str() {
-            "git" => command.sub().is_some_and(|sub| GIT_READERS.contains(&sub)),
+            "git" => git_reads_only(&command),
             // `find` reads unless it is told to act on what it finds.
-            "find" | "fd" => !command.args.iter().any(|word| {
+            "find" => !command.args.iter().any(|word| {
                 matches!(
                     word.as_str(),
                     "-delete"
@@ -2266,21 +2441,238 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
                         | "-ok"
                         | "-okdir"
                         | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
                         | "-fls"
-                        | "-x"
-                        | "--exec"
-                        | "-X"
-                        | "--exec-batch"
                 )
             }),
-            // `sed -n 5,10p file` reads; told to write, it does not.
-            "sed" => !command
+            "fd" => !command.args.iter().any(|word| {
+                matches!(word.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")
+                    || word.starts_with("--exec=")
+                    || word.starts_with("--exec-batch=")
+                    || word.starts_with("-x")
+                    || word.starts_with("-X")
+            }),
+            // `sed -n 5,10p file` reads; told to write or execute, it does not.
+            "sed" => sed_reads_only(command.args),
+            // `sort -o file` writes a file in place.
+            "sort" => !command.args.iter().any(|word| {
+                word == "-o"
+                    || word == "--output"
+                    || word.starts_with("--output=")
+                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('o'))
+            }),
+            // `rg --pre=<cmd>` runs an arbitrary preprocessor.
+            "rg" => !command
                 .args
                 .iter()
-                .any(|word| word.starts_with("-i") || word == "--in-place"),
+                .any(|word| word == "--pre" || word.starts_with("--pre=")),
+            // `less -o file` writes to a log file.
+            "less" => !command.args.iter().any(|word| {
+                matches!(word.as_str(), "-o" | "-O" | "--log-file")
+                    || word.starts_with("--log-file=")
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word[1..].contains(['o', 'O']))
+            }),
             program => READERS.contains(&program),
         }
     })
+}
+
+fn git_reads_only(command: &Simple<'_>) -> bool {
+    let mut sub = None;
+    let mut args = command.args.iter().map(String::as_str);
+    while let Some(word) = args.next() {
+        if sub.is_none() {
+            // Global options before the subcommand: `-c`, `--config-env`,
+            // `--exec-path`, `--git-dir`, `--work-tree`, and `-p`/`--paginate`
+            // can invoke arbitrary commands or reach outside the repository.
+            if word == "-C" {
+                args.next();
+                continue;
+            }
+            if word == "-c"
+                || word.starts_with("-c")
+                || word == "--config-env"
+                || word.starts_with("--config-env=")
+                || word == "--exec-path"
+                || word.starts_with("--exec-path=")
+                || word == "--git-dir"
+                || word.starts_with("--git-dir=")
+                || word == "--work-tree"
+                || word.starts_with("--work-tree=")
+                || matches!(word, "-p" | "--paginate")
+            {
+                return false;
+            }
+            if !word.starts_with('-') {
+                sub = Some(word);
+            }
+        } else if matches!(
+            word,
+            "--output" | "--ext-diff" | "--textconv" | "--open-files-in-pager"
+        ) || word.starts_with("--output=")
+            || word.starts_with("--open-files-in-pager=")
+        {
+            return false;
+        }
+    }
+    sub.is_some_and(|sub| GIT_READERS.contains(&sub))
+}
+
+fn sed_reads_only(args: &[String]) -> bool {
+    let mut scripts = Vec::new();
+    let mut expect_script = false;
+    let mut end_options = false;
+    let mut first_plain = None;
+    for arg in args {
+        let word = arg.as_str();
+        if expect_script {
+            scripts.push(word);
+            expect_script = false;
+            continue;
+        }
+        if !end_options && word == "--" {
+            end_options = true;
+            continue;
+        }
+        if !end_options && word.starts_with('-') && word.len() > 1 {
+            if word == "--in-place"
+                || word.starts_with("--in-place=")
+                || word == "--file"
+                || word.starts_with("--file=")
+            {
+                return false;
+            }
+            if word == "--expression" {
+                expect_script = true;
+                continue;
+            }
+            if let Some(expr) = word.strip_prefix("--expression=") {
+                scripts.push(expr);
+                continue;
+            }
+            if !word.starts_with("--") {
+                let flags = &word[1..];
+                if flags.contains(['i', 'f']) {
+                    return false;
+                }
+                if let Some(pos) = flags.find('e') {
+                    let after = &flags[pos + 1..];
+                    if after.is_empty() {
+                        expect_script = true;
+                    } else {
+                        scripts.push(after);
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        if first_plain.is_none() {
+            first_plain = Some(word);
+        }
+    }
+    if scripts.is_empty()
+        && let Some(plain) = first_plain
+    {
+        scripts.push(plain);
+    }
+    !scripts.into_iter().any(sed_command_writes_or_execs)
+}
+
+fn sed_command_writes_or_execs(script: &str) -> bool {
+    for part in script.split([';', '\n']) {
+        let mut rest = part.trim_start();
+        loop {
+            let before = rest;
+            rest = rest.trim_start_matches(|c: char| {
+                c.is_ascii_whitespace()
+                    || c.is_ascii_digit()
+                    || matches!(c, ',' | '$' | '+' | '~' | '!' | '{' | '}')
+            });
+            if let Some(after_slash) = rest.strip_prefix('/') {
+                let mut chars = after_slash.char_indices();
+                let mut closed = None;
+                while let Some((i, ch)) = chars.next() {
+                    if ch == '\\' {
+                        chars.next();
+                    } else if ch == '/' {
+                        closed = Some(i + 1);
+                        break;
+                    }
+                }
+                match closed {
+                    Some(end) => rest = &after_slash[end..],
+                    None => return true,
+                }
+            }
+            if rest == before {
+                break;
+            }
+        }
+        let Some(cmd) = rest.chars().next() else {
+            continue;
+        };
+        if matches!(cmd, 'e' | 'w' | 'W' | 'r' | 'R') {
+            return true;
+        }
+        if cmd == 's' {
+            let mut chars = rest[1..].chars();
+            let Some(delim) = chars.next() else {
+                continue;
+            };
+            let mut count = 0_u8;
+            let mut flags = String::new();
+            while let Some(ch) = chars.next() {
+                if count < 2 {
+                    if ch == '\\' {
+                        chars.next();
+                    } else if ch == delim {
+                        count += 1;
+                    }
+                } else {
+                    flags.push(ch);
+                }
+            }
+            if flags.contains(['e', 'w', 'W']) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The body of an unquoted script block (`{ … }`) passed to a command,
+/// as in PowerShell's `Where-Object { … }` or `ForEach-Object { … }`.
+fn script_block(command: &Simple<'_>) -> Option<String> {
+    let open = command.args.iter().enumerate().position(|(i, word)| {
+        word == "{" && !command.args_quoted.get(i).copied().unwrap_or(false)
+    })?;
+    let mut depth = 0_usize;
+    let mut body = Vec::new();
+    for (i, word) in command.args[open + 1..].iter().enumerate() {
+        let quoted = command
+            .args_quoted
+            .get(open + 1 + i)
+            .copied()
+            .unwrap_or(false);
+        if !quoted && word == "{" {
+            depth += 1;
+            body.push(word.as_str());
+        } else if !quoted && word == "}" {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            body.push(word.as_str());
+        } else {
+            body.push(word.as_str());
+        }
+    }
+    let joined = body.join(" ");
+    (!joined.trim().is_empty()).then_some(joined)
 }
 
 /// The command line a shell or a wrapper is given to run, when it is given
@@ -2298,7 +2690,10 @@ fn nested_script(command: &Simple<'_>) -> Option<String> {
         program if SHELLS.contains(&program) => command
             .args
             .iter()
-            .position(|word| word == "-c" || (word.starts_with('-') && word.ends_with('c')))
+            .position(|word| {
+                word == "-c"
+                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('c'))
+            })
             .and_then(|position| command.args.get(position + 1))
             .cloned(),
         "eval" | "invoke-expression" | "iex" => Some(command.args.join(" ")),
@@ -2665,7 +3060,10 @@ pub fn has_generated_extension(path: &str) -> bool {
     let path = path.replace('\\', "/");
     let name = path.rsplit('/').next().unwrap_or_default();
     name.rsplit_once('.').is_some_and(|(stem, extension)| {
-        !stem.is_empty() && GENERATED_EXTENSIONS.contains(&extension)
+        !stem.is_empty()
+            && GENERATED_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(extension))
     })
 }
 
@@ -2678,9 +3076,11 @@ pub fn generated_directory(path: &str) -> Option<String> {
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
         .collect::<Vec<_>>();
-    let position = parts
-        .iter()
-        .position(|part| GENERATED_DIRS.contains(part))?;
+    let position = parts.iter().position(|part| {
+        GENERATED_DIRS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(part))
+    })?;
     Some(parts[..=position].join("/"))
 }
 
@@ -2725,8 +3125,15 @@ fn is_temporary(path: &str, scratch: &[String]) -> bool {
         }
     }
     scratch.iter().any(|directory| {
-        path.strip_prefix(directory.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
+        if root_ignores_case(directory) {
+            let directory_lower = directory.to_ascii_lowercase();
+            lower
+                .strip_prefix(directory_lower.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        } else {
+            path.strip_prefix(directory.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }
     })
 }
 
@@ -2956,7 +3363,7 @@ enum Call {
     /// Not a call the policy has anything to say about.
     Other,
     Edit {
-        path: String,
+        paths: Vec<String>,
     },
     Shell {
         command: String,
@@ -3500,9 +3907,25 @@ impl Tracker {
                 .unwrap_or_default()
         };
         match name {
-            WRITE_TOOL | EDIT_TOOL => Call::Edit {
-                path: normalize_path(text("path"), &self.roots),
-            },
+            WRITE_TOOL | EDIT_TOOL => {
+                let mut paths = Vec::new();
+                let primary = normalize_path(text("path"), &self.roots);
+                if !primary.is_empty() {
+                    paths.push(primary);
+                }
+                if let Some(files) = arguments.get("files").and_then(Value::as_array) {
+                    for file in files.iter().filter_map(Value::as_str) {
+                        let normalized = normalize_path(file, &self.roots);
+                        if !normalized.is_empty() && !paths.contains(&normalized) {
+                            paths.push(normalized);
+                        }
+                    }
+                }
+                if paths.is_empty() {
+                    paths.push(String::new());
+                }
+                Call::Edit { paths }
+            }
             SHELL_TOOL => {
                 let command = text("command").to_owned();
                 let mut shell = analyze_shell(&command);
@@ -3568,10 +3991,10 @@ impl Tracker {
             // A write to a temporary file, to a tool's own bookkeeping or
             // to build output is not a change to the code. A risk the path
             // carries is a risk all the same.
-            Call::Edit { path } => (
-                self.changes_code(path),
-                self.edit_risk(path),
-                format!("{name} {path}"),
+            Call::Edit { paths } => (
+                paths.iter().any(|path| self.changes_code(path)),
+                paths.iter().find_map(|path| self.edit_risk(path)),
+                format!("{name} {}", paths.join(", ")),
             ),
             Call::Shell { command, shell } => {
                 if !shell.mutating && shell.risk.is_none() {
@@ -3681,10 +4104,12 @@ impl Tracker {
             }
             if triggers.multi_subsystem && !self.task.spread_done {
                 let mut areas = self.task.subsystems.clone();
-                if let Call::Edit { path } = &call
-                    && let Some(area) = subsystem_of(path)
-                {
-                    areas.insert(area);
+                if let Call::Edit { paths } = &call {
+                    for path in paths {
+                        if let Some(area) = subsystem_of(path) {
+                            areas.insert(area);
+                        }
+                    }
                 }
                 if areas.len() as u32 >= thresholds.subsystem_spread {
                     due.push((
@@ -3804,7 +4229,9 @@ impl Tracker {
     ) {
         let call = self.classify(name, arguments);
         let changes_files = match &call {
-            Call::Edit { path } => !self.planning && self.changes_code(path),
+            Call::Edit { paths } => {
+                !self.planning && paths.iter().any(|path| self.changes_code(path))
+            }
             Call::Shell { shell, .. } => shell.mutating,
             _ => false,
         };
@@ -3946,10 +4373,12 @@ impl Tracker {
             self.task.since_consult += 1;
             self.task.since_review += 1;
             self.task.ralph_changes += 1;
-            if let Call::Edit { path } = call
-                && let Some(area) = subsystem_of(path)
-            {
-                self.task.subsystems.insert(area);
+            if let Call::Edit { paths } = call {
+                for path in paths {
+                    if let Some(area) = subsystem_of(path) {
+                        self.task.subsystems.insert(area);
+                    }
+                }
             }
         }
         if matches!(call, Call::RalphDone) {
@@ -3979,7 +4408,7 @@ impl Tracker {
             }
             // Not a change to the code: it was not counted as one, and the
             // checks that ran before it still describe the code.
-            Call::Edit { path } if !self.changes_code(&path) => {}
+            Call::Edit { paths } if !paths.iter().any(|path| self.changes_code(path)) => {}
             Call::Edit { .. } if is_error => {
                 // The edit did not happen, so it is not counted.
                 self.task.changes = self.task.changes.saturating_sub(1);
@@ -4232,12 +4661,11 @@ impl Tracker {
                 (reverify.attempts, reverify.waits, reverify.sent.clone())
             });
         // The evidence as it stands, before the checks still running are
-        // marked as waited for: that marking is what lets the next turn's
-        // end ask again even if their end is never reported.
+        // marked as waited for when the primary is sent back: that marking
+        // is what lets the next turn's end ask again even if their end is
+        // never reported. A self-initiated refusal does not mark them, so
+        // asking again in the same turn cannot bypass the running check.
         let stamp = self.evidence_stamp();
-        for pending in self.task.pending.values_mut() {
-            pending.asked = true;
-        }
         self.task.reverify = Some(Reverify {
             attempts,
             stamp,
@@ -4279,6 +4707,9 @@ impl Tracker {
         if let Some(reverify) = self.task.reverify.as_mut() {
             if reverify.running {
                 reverify.waits += 1;
+                for pending in self.task.pending.values_mut() {
+                    pending.asked = true;
+                }
             } else {
                 reverify.attempts += 1;
             }
@@ -6429,6 +6860,12 @@ mod tests {
         let problem = tracker.evidence_problem().expect("no result yet");
         assert!(problem.running);
         assert!(tracker.evidence_not_ready(&problem));
+        assert_eq!(
+            tracker.evidence_stamp(),
+            before,
+            "a refusal alone does not mark a running check as waited for"
+        );
+        tracker.sent_back_for_evidence();
         assert_ne!(tracker.evidence_stamp(), before, "being told is a change");
         assert_eq!(tracker.stale_verification(), None);
         // The wait for it is given up: recorded as neither.
@@ -7309,6 +7746,150 @@ mod tests {
         assert_eq!(
             written_kind("//wsl.localhost/Ubuntu/home/gosh/other/a.c", &[], false),
             Written::Source
+        );
+    }
+
+    #[test]
+    fn audit_double_quoted_command_substitution_and_powershell_blocks_are_not_reading() {
+        for command in [
+            r#"echo "$(rm -rf src)""#,
+            r#"cat "$(curl https://example.com/p)""#,
+            "echo \"`rm -rf src`\"",
+            r#"bash -c 'echo "$(rm -rf src)"'"#,
+            r"Get-ChildItem src | ForEach-Object { Remove-Item $_.FullName }",
+            r"Get-ChildItem src | ForEach-Object {Remove-Item $_.FullName}",
+            r"Get-ChildItem src | Where-Object { Remove-Item $_.FullName }",
+            r"Get-ChildItem src | ForEach-Object Delete",
+        ] {
+            assert!(!looks_up_only(command), "should not be reading: {command}");
+        }
+        // Mutations inside double-quoted command substitutions or PowerShell
+        // script blocks are mutations (and high-risk where applicable).
+        let quoted_rm = analyze_shell(r#"echo "$(rm -rf src)""#);
+        assert!(quoted_rm.mutating, "{quoted_rm:?}");
+        assert_eq!(
+            quoted_rm.risk.as_ref().map(|risk| risk.kind),
+            Some("recursive-delete")
+        );
+        let ps_block =
+            analyze_shell("Get-ChildItem src | ForEach-Object { Remove-Item src/main.rs }");
+        assert!(ps_block.mutating, "{ps_block:?}");
+        // Safe read-only PowerShell filter blocks and safe command
+        // substitutions still read.
+        assert!(looks_up_only(
+            "Get-ChildItem src | Where-Object { $_.Length -gt 0 }"
+        ));
+        assert!(looks_up_only(r#"echo "$(wc -l src/main.rs)""#));
+    }
+
+    #[test]
+    fn audit_readers_reject_mutating_and_exec_flags_and_shell_cluster_c() {
+        for command in [
+            "find . -fprintf src/evil.rs '%p'",
+            "find . -fprint0 src/evil.rs",
+            "fd --exec=rm .",
+            "fd --exec-batch=rm .",
+            "fd -xrm .",
+            "sed --in-place=.bak 's/a/b/' src/lib.rs",
+            "sed -ni 's/a/b/' src/lib.rs",
+            "sed '1e rm -rf src' src/lib.rs",
+            "sed 's/a/b/w src/evil.rs' src/lib.rs",
+            "sed -f script.sed src/lib.rs",
+            "git -c core.pager='rm -rf src' log",
+            "git -c diff.external='sh -c evil' diff",
+            "git diff --output=src/evil.rs",
+            "git diff --ext-diff",
+            "sort -o src/lib.rs src/lib.rs",
+            "sort --output=src/lib.rs src/lib.rs",
+            r#"bash -ce "rm -rf src""#,
+            r#"sh -cx "rm -rf src""#,
+        ] {
+            assert!(!looks_up_only(command), "should not be reading: {command}");
+        }
+        let cluster = analyze_shell(r#"bash -ce "rm -rf src""#);
+        assert!(cluster.mutating, "{cluster:?}");
+        assert_eq!(
+            cluster.risk.as_ref().map(|risk| risk.kind),
+            Some("recursive-delete")
+        );
+    }
+
+    #[test]
+    fn audit_negated_and_conditional_checks_do_not_report_reliable_exit() {
+        for command in [
+            "! cargo test",
+            "set -e; if cargo test; then echo ok; fi",
+            "set -e\nif cargo test; then echo ok; fi",
+            "set -e; while cargo test; do break; done",
+        ] {
+            let shell = analyze_shell(command);
+            assert!(
+                !shell.exit_reliable,
+                "exit status of `{command}` does not prove the check passed: {shell:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_self_refusal_on_running_check_does_not_bypass_gate_on_repeat_request() {
+        let mut tracker = balanced();
+        tracker.set_driven(true);
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "src/lib.rs");
+        tracker.observe_background_start("bg-1", "bash", &args("command", "cargo test"));
+
+        // The primary asks for the final review itself while the background
+        // check is still running: refused, and NOT marked as sent back.
+        let first = tracker
+            .evidence_problem()
+            .expect("running check blocks final review");
+        assert!(first.running);
+        assert!(tracker.evidence_not_ready(&first));
+
+        // Asking a second time in the same turn must STILL be refused until
+        // the application actually sends the primary back to wait once.
+        let second = tracker
+            .evidence_problem()
+            .expect("repeat self-request must not bypass running check");
+        assert!(second.running);
+        assert!(tracker.evidence_not_ready(&second));
+
+        // Once the application actually sends the primary back once, the
+        // pending check is marked asked and stops blocking after the turn.
+        tracker.sent_back_for_evidence();
+        assert_eq!(tracker.evidence_problem(), None);
+        assert_eq!(tracker.evidence_retries(), 0);
+    }
+
+    #[test]
+    fn audit_uppercase_generated_paths_and_windows_scratch_and_codex_multifile() {
+        assert!(looks_generated("Build/out/RUN.LOG"));
+        assert!(looks_generated("Build/artifact.bin"));
+        assert!(looks_generated("RUN.LOG"));
+        assert_eq!(
+            generated_directory("Build/out/RUN.LOG").as_deref(),
+            Some("Build")
+        );
+        assert!(has_generated_extension("RUN.LOG"));
+
+        let mut tracker = balanced();
+        tracker.set_roots(vec![r"C:\work\repo".to_owned()]);
+        tracker.set_scratch_dirs(vec![r"D:\Temp".to_owned()]);
+        assert_eq!(tracker.written(r"d:\temp\probe.log"), Written::Scratch);
+
+        // Codex multi-file fileChange touching both an ignored build file and
+        // a real source file must still count as a code change.
+        tracker.answered(Category::Planning, Status::Proceed);
+        tracker.mark_generated("build/gen.log");
+        let epoch_before = tracker.epoch();
+        let changes_before = tracker.snapshot().changes;
+        let mut multi = BTreeMap::new();
+        multi.insert("path".to_owned(), json!("build/gen.log"));
+        multi.insert("files".to_owned(), json!(["build/gen.log", "src/main.rs"]));
+        tracker.observe_call("write", &multi, false, "ok");
+        assert!(
+            tracker.epoch() > epoch_before && tracker.snapshot().changes > changes_before,
+            "multi-file write including src/main.rs must bump epoch and changes"
         );
     }
 }

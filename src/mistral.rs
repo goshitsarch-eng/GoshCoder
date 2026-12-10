@@ -783,6 +783,7 @@ mod tests {
             session_id: "session-1".to_owned(),
             assistant_event_listener: None,
             required_auth: None,
+            has_steering: None,
         }
     }
 

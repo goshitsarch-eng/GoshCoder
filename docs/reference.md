@@ -1304,14 +1304,17 @@ from GoshCoder's. GoshCoder sends it only what is new.
   a session that has been put to rest (see **Sessions**) until your next
   message takes it up.
 - **The context gauge** shows the agent's own figures: the tokens it reports
-  for its last request, against the context size it reports for the model in
-  use (Claude Code and Codex with each turn; Antigravity, Copilot CLI, Kimi
-  Code CLI, Mistral Vibe and OpenCode with their usage updates; Muse Code
-  when asked; Kiro reports a percentage only). Grok Build reports its usage
-  with the end of a turn in a form GoshCoder does not read, and Devin's is
-  not documented, so for those two the gauge has nothing from the agent.
-  Until an agent has said how large its context is, the size shown is the
-  catalog's guess.
+  against the context size it reports for the model in use (Muse Code pushes
+  live active context occupancy and its effective context window via
+  `session/contextUsage` notifications — refreshed after both automatic
+  agent-side compaction and GoshCoder-initiated `/compact`, which are reported
+  distinctly — falling back to `model/list`'s `contextLimit` before the first
+  update; Claude Code and Codex report with each turn; Antigravity, Copilot
+  CLI, Kimi Code CLI, Mistral Vibe and OpenCode with their usage updates; Kiro
+  reports a percentage only). Grok Build reports its usage with the end of a
+  turn in a form GoshCoder does not read, and Devin's is not documented, so for
+  those two the gauge has nothing from the agent. Until an agent has said how
+  large its context is, the size shown is the catalog's guess.
 
 ### Stopping, and messages while it works
 

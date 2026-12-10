@@ -950,6 +950,7 @@ impl Runtime {
                     session_id,
                     assistant_event_listener: None,
                     required_auth: None,
+                    has_steering: None,
                 },
             )
         }));

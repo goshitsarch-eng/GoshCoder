@@ -17,10 +17,11 @@
 //! What this client relies on, all from the stable surface:
 //!
 //! - `initialize` then the `initialized` notification;
-//! - `session/start` (and `session/resume`), `turn/start`, `turn/steer`,
-//!   `turn/interrupt`;
-//! - the `item/started`, `item/updated`, `item/delta` and `item/completed`
-//!   notifications for what the agent says and does, and `turn/completed`;
+//! - `session/start` (and `session/resume`), `session/compact`, `turn/start`,
+//!   `turn/steer`, `turn/interrupt`, `model/list`, and `view/page`;
+//! - the `item/started`, `item/updated`, `item/delta`, `item/completed`,
+//!   `session/contextUsage`, `session/tokenUsage`, `session/modelChanged`, and
+//!   `turn/completed` notifications;
 //! - `approval/request` answered with `approval/decide`, and
 //!   `userInput/request` answered with `userInput/answer` or
 //!   `userInput/cancel`.
@@ -47,8 +48,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
-        Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        self, Answer, Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, Driver, Event,
+        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
+        Running, Session, Spec, ToolEnd, ToolStart,
     },
     llm,
 };
@@ -171,12 +173,57 @@ impl RpcError {
 
 type Waiter = Sender<Result<Value, RpcError>>;
 
+/// Context limits reported by `model/list`, used as a fallback until live
+/// `session/contextUsage` notifications report the session's effective window.
+#[derive(Default)]
+struct ModelLimits {
+    limits: Mutex<BTreeMap<String, u64>>,
+    default: AtomicU64,
+}
+
+impl ModelLimits {
+    fn record(&self, listed: &Value) -> (BTreeMap<String, u64>, u64) {
+        let mut limits = BTreeMap::new();
+        let mut default = 0u64;
+        if let Some(models) = listed.get("models").and_then(Value::as_array) {
+            for model in models {
+                let id = text(Some(model), "modelId");
+                let limit = model
+                    .get("contextLimit")
+                    .and_then(Value::as_u64)
+                    .filter(|&tokens| tokens > 0);
+                if let Some(limit) = limit {
+                    if !id.is_empty() {
+                        limits.insert(id, limit);
+                    }
+                    if model.get("isDefault").and_then(Value::as_bool) == Some(true) {
+                        default = limit;
+                    }
+                }
+            }
+        }
+        *lock(&self.limits) = limits.clone();
+        self.default.store(default, Ordering::Release);
+        (limits, default)
+    }
+
+    fn get(&self, model_id: &str) -> Option<u64> {
+        if !model_id.is_empty() {
+            lock(&self.limits).get(model_id).copied()
+        } else {
+            let default = self.default.load(Ordering::Acquire);
+            (default > 0).then_some(default)
+        }
+    }
+}
+
 /// One running `muse serve` and everything in flight on it.
 struct Host {
     writer: Mutex<Box<dyn Write + Send>>,
     waiting: Mutex<BTreeMap<u64, Waiter>>,
     next_request: AtomicU64,
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
+    model_limits: Arc<ModelLimits>,
     alive: AtomicBool,
     /// Whether the connection began with the capability to give a session
     /// MCP servers of its own.
@@ -192,6 +239,7 @@ impl Host {
             waiting: Mutex::new(BTreeMap::new()),
             next_request: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
+            model_limits: Arc::new(ModelLimits::default()),
             alive: AtomicBool::new(true),
             session_mcp: AtomicBool::new(false),
             child: Mutex::new(wire.child),
@@ -220,6 +268,14 @@ impl Host {
             reader.lost();
         });
         host
+    }
+
+    fn record_model_limits(&self, listed: &Value) {
+        let (limits, default_limit) = self.model_limits.record(listed);
+        let sessions = lock(&self.sessions).values().cloned().collect::<Vec<_>>();
+        for shared in sessions {
+            shared.seed_fallback_window(&limits, default_limit);
+        }
     }
 
     fn write(&self, message: &Value) -> Result<(), Failure> {
@@ -301,6 +357,7 @@ impl Host {
         lock(&self.waiting).clear();
         let failure = self.gone();
         for shared in lock(&self.sessions).values() {
+            shared.mark_closed(failure.clone());
             shared.emit(Event::Finished(Finish::failed(failure.clone())));
         }
     }
@@ -410,17 +467,76 @@ struct Fold {
     /// Whether what runs is a compaction that was asked for, which ends
     /// with its own item.
     compacting: bool,
+    /// Per-completion counted-once usage from the latest `session/tokenUsage`
+    /// notification in this turn (cleared on compaction).
+    last_completion_usage: Option<llm::Usage>,
+    /// Whether a compaction succeeded during this turn.
+    compacted_in_turn: bool,
+}
+
+/// Live context accounting for one Muse Code session, kept in its own mutex
+/// so UI frames can read it without locking [`Fold`] or [`agents::Live`].
+#[derive(Default)]
+struct MuseContext {
+    occupancy: ContextOccupancy,
+    /// Authoritative effective context-window size from `session/contextUsage`.
+    live_window: Option<u64>,
+    /// Fallback catalog context limit from `model/list`, used until
+    /// `live_window` is observed.
+    fallback_window: Option<u64>,
+    /// Effective model id known for this session.
+    model_id: String,
+    /// Whether any live `session/contextUsage` or compaction notification has
+    /// arrived; prevents async `view/page` hydration from overwriting fresher
+    /// live state.
+    live_seen: bool,
+    /// Whether a live `session/contextUsage` notification updated occupancy
+    /// during the current turn.
+    observed_in_turn: bool,
+    /// Whether a compaction item is currently in progress.
+    compaction_in_progress: bool,
+    /// Whether a `session/contextUsage` notification arrived while
+    /// `compaction_in_progress` was true.
+    post_compact_usage_seen: bool,
+}
+
+impl MuseContext {
+    fn effective_window(&self) -> Option<u64> {
+        self.live_window.or(self.fallback_window)
+    }
+
+    fn snapshot(&self) -> ContextUsage {
+        ContextUsage {
+            occupancy: self.occupancy,
+            window: self.effective_window(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CompactionOrigin {
+    /// Initiated by GoshCoder via `/compact` (`session/compact`).
+    GoshCoder,
+    /// Automatic agent-side compaction by Muse Code.
+    Automatic,
+    /// Manual compaction initiated outside GoshCoder.
+    ExternalManual,
 }
 
 struct Shared {
     session: String,
     fold: Mutex<Fold>,
-    /// How many tokens the session's context holds, once Muse Code has
-    /// said; zero until then.
-    window: AtomicU64,
+    context: Mutex<MuseContext>,
+    model_limits: Arc<ModelLimits>,
     /// What the session left running in the background. It outlives a
     /// turn: such a call usually ends after the turn that started it.
     left: Mutex<Left>,
+}
+
+impl LiveContext for Shared {
+    fn context(&self) -> ContextUsage {
+        lock(&self.context).snapshot()
+    }
 }
 
 /// Calls the agent moved to the background, and how they ended.
@@ -436,15 +552,199 @@ struct Left {
     /// Muse Code may report an end twice (as an item of its own and on the
     /// call's), and a later turn knows nothing of an earlier turn's calls.
     done: Vec<String>,
+    /// Set when the host exits or closes this session, so a background wait
+    /// stops promptly instead of waiting out the full timeout.
+    closed: Option<Failure>,
 }
 
 impl agents::BackgroundEnds for Shared {
     fn take(&self) -> Vec<ToolEnd> {
         std::mem::take(&mut lock(&self.left).ended)
     }
+
+    fn closed(&self) -> Option<Failure> {
+        lock(&self.left).closed.clone()
+    }
 }
 
 impl Shared {
+    fn seed_fallback_window(&self, limits: &BTreeMap<String, u64>, default_limit: u64) {
+        let mut ctx = lock(&self.context);
+        if ctx.live_window.is_some() || ctx.fallback_window.is_some() {
+            return;
+        }
+        let fallback = if !ctx.model_id.is_empty() {
+            limits.get(&ctx.model_id).copied()
+        } else {
+            (default_limit > 0).then_some(default_limit)
+        };
+        ctx.fallback_window = fallback;
+    }
+
+    /// Hydrates the latest durable occupancy and effective window from a
+    /// backward `view/page` result on session resume, stopping occupancy
+    /// lookup at any installed compaction boundary so pre-compaction counts
+    /// are never restored.
+    fn hydrate_from_page(&self, events: &[Value]) {
+        let mut saw_compaction = false;
+        let mut occupancy = None;
+        let mut window = None;
+        let mut window_cleared = false;
+        for event in events.iter().rev() {
+            let method = text(Some(event), "method");
+            let params = event.get("params").unwrap_or(&Value::Null);
+            match method.as_str() {
+                "session/contextUsage" => {
+                    let (used, win) = context_usage_fields(params);
+                    if window.is_none() && !window_cleared {
+                        if let Some(win) = win {
+                            window = Some(win);
+                        } else if has_context_pressure(params) {
+                            window_cleared = true;
+                        }
+                    }
+                    if occupancy.is_none()
+                        && !saw_compaction
+                        && let Some(used) = used
+                    {
+                        occupancy = Some(ContextOccupancy::Measured(used));
+                    }
+                }
+                "item/completed" => {
+                    let item = params.get("item");
+                    if text(item, "kind") == "compaction" {
+                        let outcome = text(item, "outcome");
+                        if !matches!(outcome.as_str(), "failed" | "cancelled" | "noop") {
+                            if occupancy.is_none() {
+                                occupancy = Some(
+                                    item.and_then(|item| item.get("tokensAfter"))
+                                        .and_then(Value::as_u64)
+                                        .map_or(
+                                            ContextOccupancy::UnknownAfterCompaction,
+                                            ContextOccupancy::Measured,
+                                        ),
+                                );
+                            }
+                            saw_compaction = true;
+                        }
+                    }
+                }
+                "session/modelChanged" if window.is_none() => {
+                    window_cleared = true;
+                }
+                _ => {}
+            }
+            if occupancy.is_some() && (window.is_some() || window_cleared) {
+                break;
+            }
+        }
+        if occupancy.is_none() && window.is_none() {
+            return;
+        }
+        let (changed_window, snapshot) = {
+            let mut ctx = lock(&self.context);
+            if ctx.live_seen {
+                return;
+            }
+            let prev_window = ctx.effective_window();
+            if let Some(occ) = occupancy {
+                ctx.occupancy = occ;
+            }
+            if let Some(win) = window {
+                ctx.live_window = Some(win);
+            }
+            let now_window = ctx.effective_window();
+            (
+                now_window.filter(|&w| Some(w) != prev_window),
+                ctx.snapshot(),
+            )
+        };
+        if let Some(window) = changed_window {
+            self.emit(Event::Window(window));
+        }
+        self.emit(Event::Context(snapshot));
+    }
+
+    fn context_usage_notified(&self, params: &Value) {
+        let (used, window) = context_usage_fields(params);
+        let has_pressure = has_context_pressure(params);
+        if used.is_none() && window.is_none() && !has_pressure {
+            return;
+        }
+        let (changed_window, snapshot) = {
+            let mut ctx = lock(&self.context);
+            ctx.live_seen = true;
+            if let Some(used) = used {
+                ctx.occupancy = ContextOccupancy::Measured(used);
+                ctx.observed_in_turn = true;
+                if ctx.compaction_in_progress {
+                    ctx.post_compact_usage_seen = true;
+                }
+            }
+            let prev_window = ctx.effective_window();
+            if let Some(window) = window {
+                ctx.live_window = Some(window);
+            } else if has_pressure {
+                ctx.live_window = None;
+            }
+            let now_window = ctx.effective_window();
+            (
+                now_window.filter(|&w| Some(w) != prev_window),
+                ctx.snapshot(),
+            )
+        };
+        if let Some(window) = changed_window {
+            self.emit(Event::Window(window));
+        }
+        self.emit(Event::Context(snapshot));
+    }
+
+    fn token_usage_notified(&self, params: &Value) {
+        let usage = parse_token_usage(params);
+        let mut fold = lock(&self.fold);
+        let turn = text(Some(params), "turnId");
+        if !fold.turn.is_empty() && !turn.is_empty() && fold.turn != turn {
+            return;
+        }
+        fold.last_completion_usage = Some(usage);
+    }
+
+    fn model_changed_notified(&self, params: &Value) {
+        let model_id = text(Some(params), "modelId");
+        if model_id.is_empty() {
+            return;
+        }
+        let fallback = self.model_limits.get(&model_id);
+        let (changed_window, snapshot) = {
+            let mut ctx = lock(&self.context);
+            if ctx.model_id == model_id {
+                return;
+            }
+            ctx.model_id = model_id;
+            let prev_window = ctx.effective_window();
+            ctx.live_window = None;
+            ctx.fallback_window = fallback;
+            let now_window = ctx.effective_window();
+            (
+                now_window.filter(|&w| Some(w) != prev_window),
+                ctx.snapshot(),
+            )
+        };
+        if let Some(window) = changed_window {
+            self.emit(Event::Window(window));
+        }
+        self.emit(Event::Context(snapshot));
+    }
+
+    /// Remembers that the host or session closed so any background wait fails
+    /// promptly instead of hanging.
+    fn mark_closed(&self, failure: Failure) {
+        let mut left = lock(&self.left);
+        if left.closed.is_none() {
+            left.closed = Some(failure);
+        }
+    }
+
     /// Remembers a call the agent moved to the background.
     fn leave_running(&self, item: &Value) {
         let id = text(Some(item), "itemId");
@@ -477,13 +777,24 @@ impl Shared {
     }
 
     /// Passes on how a call left running ended: in the turn that is open,
-    /// or, with none open, kept for whoever asks
-    /// ([`agents::BackgroundEnds`]).
+    /// or, with none open (or if the turn's receiver already closed), kept
+    /// for whoever asks ([`agents::BackgroundEnds`]).
     fn ended_in_background(&self, end: ToolEnd) {
-        let open = lock(&self.fold).events.is_some();
-        if open {
-            self.emit(Event::BackgroundFinished(end));
-        } else {
+        let unsent = {
+            let mut fold = lock(&self.fold);
+            match &fold.events {
+                Some(events) => match events.send(Event::BackgroundFinished(end)) {
+                    Ok(()) => None,
+                    Err(mpsc::SendError(Event::BackgroundFinished(end))) => {
+                        fold.events = None;
+                        Some(end)
+                    }
+                    Err(_) => None,
+                },
+                None => Some(end),
+            }
+        };
+        if let Some(end) = unsent {
             lock(&self.left).ended.push(end);
         }
     }
@@ -497,6 +808,7 @@ impl Shared {
         if last {
             fold.events = None;
             fold.turn.clear();
+            fold.compacting = false;
         }
     }
 
@@ -508,12 +820,16 @@ impl Shared {
                 }
             }
             "item/delta" => self.delta(params),
+            "session/contextUsage" => self.context_usage_notified(params),
+            "session/tokenUsage" => self.token_usage_notified(params),
+            "session/modelChanged" => self.model_changed_notified(params),
             "approval/request" | "approval/requested" => self.approval(params),
             "approval/resolved" => self.settled(&text(Some(params), "approvalId")),
             "userInput/request" | "userInput/requested" => self.question(params),
             "userInput/settled" => self.settled(&text(Some(params), "userInputId")),
             "turn/completed" => self.turn_completed(params),
             "session/closed" => {
+                self.mark_closed(Failure::other("Muse Code closed the session."));
                 let open = !lock(&self.fold).turn.is_empty();
                 if open {
                     self.emit(Event::Finished(Finish::failed(Failure::other(
@@ -544,8 +860,10 @@ impl Shared {
         }
         if kind == "backgroundTerminalCompletion" {
             let facts = item.get("backgroundTerminalCompletion");
-            if let Some(left) = self.left_running(&text(facts, "toolCallId")) {
-                let ended = text(facts, "terminalStatus");
+            let ended = text(facts, "terminalStatus");
+            if (terminal || !ended.is_empty())
+                && let Some(left) = self.left_running(&text(facts, "toolCallId"))
+            {
                 let code = facts
                     .and_then(|facts| facts.get("exitCode"))
                     .and_then(Value::as_i64);
@@ -569,11 +887,14 @@ impl Shared {
         }
         let mut events = Vec::new();
         let mut left_running = false;
+        let mut compaction_started = false;
+        let mut compaction_finished: Option<(bool, Option<u64>)> = None;
         {
             let mut fold = lock(&self.fold);
             let spoke = fold.spoke;
             let asked_to_compact = fold.compacting;
             let mut spoke_now = false;
+            let mut compacted_now = false;
             let state = fold.items.entry(id.clone()).or_default();
             state.kind.clone_from(&kind);
             match kind.as_str() {
@@ -637,32 +958,38 @@ impl Shared {
                 }
                 // Muse Code summarised its own context to make room.
                 "compaction" => {
+                    if !terminal && !state.announced {
+                        state.announced = true;
+                        compaction_started = true;
+                    }
                     if terminal && !state.finished {
                         state.finished = true;
                         let outcome = text(Some(item), "outcome");
+                        let trigger = text(Some(item), "trigger");
                         let reason = text(Some(item), "reason");
-                        match outcome.as_str() {
-                            "failed" | "cancelled" => {
-                                events.push(Event::Notice(format!(
-                                    "Muse Code did not compact its context{}.",
-                                    if reason.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" ({reason})")
-                                    }
-                                )));
-                            }
-                            "noop" => {
-                                if asked_to_compact {
-                                    events.push(Event::Notice(
-                                        "Muse Code had nothing to compact.".to_owned(),
-                                    ));
-                                }
-                            }
-                            _ => events
-                                .push(Event::Notice("Muse Code compacted its context.".to_owned())),
+                        let tokens_before = item.get("tokensBefore").and_then(Value::as_u64);
+                        let tokens_after = item.get("tokensAfter").and_then(Value::as_u64);
+                        let origin = if asked_to_compact && trigger != "auto" {
+                            CompactionOrigin::GoshCoder
+                        } else if trigger == "manual" {
+                            CompactionOrigin::ExternalManual
+                        } else {
+                            CompactionOrigin::Automatic
+                        };
+                        let compacted =
+                            !matches!(outcome.as_str(), "failed" | "cancelled" | "noop");
+                        compacted_now = compacted;
+                        compaction_finished = Some((compacted, tokens_after));
+                        if let Some(notice) = compaction_notice(
+                            origin,
+                            &outcome,
+                            &reason,
+                            tokens_before,
+                            tokens_after,
+                        ) {
+                            events.push(Event::Notice(notice));
                         }
-                        if asked_to_compact {
+                        if origin == CompactionOrigin::GoshCoder {
                             events.push(Event::Finished(Finish {
                                 outcome: Outcome::Completed,
                                 usage: llm::Usage::default(),
@@ -688,9 +1015,40 @@ impl Shared {
                 _ => {}
             }
             fold.spoke |= spoke_now;
+            if compacted_now {
+                fold.compacted_in_turn = true;
+                fold.last_completion_usage = None;
+            }
+        }
+        if compaction_started {
+            let mut ctx = lock(&self.context);
+            ctx.compaction_in_progress = true;
+            ctx.post_compact_usage_seen = false;
+        }
+        // Update live context BEFORE emitting compaction events so callers
+        // waiting on `Event::Finished` (such as `/compact`) immediately read
+        // post-compaction occupancy.
+        let mut post_compact_context = None;
+        if let Some((compacted, tokens_after)) = compaction_finished {
+            let mut ctx = lock(&self.context);
+            if compacted {
+                ctx.live_seen = true;
+                if !ctx.post_compact_usage_seen {
+                    ctx.occupancy = match tokens_after {
+                        Some(after) => ContextOccupancy::Measured(after),
+                        None => ContextOccupancy::UnknownAfterCompaction,
+                    };
+                }
+                post_compact_context = Some(ctx.snapshot());
+            }
+            ctx.compaction_in_progress = false;
+            ctx.post_compact_usage_seen = false;
         }
         if left_running {
             self.leave_running(item);
+        }
+        if let Some(snapshot) = post_compact_context {
+            self.emit(Event::Context(snapshot));
         }
         for event in events {
             self.emit(event);
@@ -929,30 +1287,36 @@ impl Shared {
     }
 
     fn turn_completed(&self, params: &Value) {
-        {
+        let (last_completion_usage, compacted_in_turn) = {
             let fold = lock(&self.fold);
             let turn = text(Some(params), "turnId");
             if !fold.turn.is_empty() && !turn.is_empty() && fold.turn != turn {
                 return;
             }
-        }
-        let count = |name: &str| {
-            params
-                .get("usage")
-                .and_then(|usage| usage.get(name))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
+            (fold.last_completion_usage.clone(), fold.compacted_in_turn)
         };
-        let input = count("inputTokens");
-        let output = count("outputTokens");
-        let cached = count("cachedTokens");
-        let usage = llm::Usage {
-            input,
-            output,
-            cache_read: cached,
-            reasoning: Some(count("reasoningTokens")).filter(|tokens| *tokens > 0),
-            total_tokens: input + output,
-            ..llm::Usage::default()
+        let (occupancy, observed_in_turn) = {
+            let ctx = lock(&self.context);
+            (ctx.occupancy, ctx.observed_in_turn)
+        };
+        let usage = if let Some(mut last) = last_completion_usage {
+            if let ContextOccupancy::Measured(used) = occupancy {
+                last.total_tokens = used;
+            }
+            last
+        } else if observed_in_turn || compacted_in_turn {
+            match occupancy {
+                ContextOccupancy::Measured(used) => llm::Usage {
+                    input: used,
+                    total_tokens: used,
+                    ..llm::Usage::default()
+                },
+                ContextOccupancy::UnknownAfterCompaction | ContextOccupancy::Unreported => {
+                    llm::Usage::default()
+                }
+            }
+        } else {
+            parse_turn_usage(params)
         };
         let outcome = match text(Some(params), "terminal").as_str() {
             "completed" => Outcome::Completed,
@@ -1182,6 +1546,7 @@ impl MuseDriver {
             let listing = Arc::clone(&host);
             thread::spawn(move || {
                 if let Ok(listed) = listing.request("model/list", json!({}), REQUEST_TIMEOUT) {
+                    listing.record_model_limits(&listed);
                     notes(PROVIDER_ID, &listed_models(&listed));
                 }
             });
@@ -1191,9 +1556,9 @@ impl MuseDriver {
 
     /// The models Muse Code offers, as it lists them: `(id, label)`.
     pub fn models(&self) -> Result<Vec<(String, String)>, Failure> {
-        let listed = self
-            .host()?
-            .request("model/list", json!({}), REQUEST_TIMEOUT)?;
+        let host = self.host()?;
+        let listed = host.request("model/list", json!({}), REQUEST_TIMEOUT)?;
+        host.record_model_limits(&listed);
         Ok(listed_models(&listed))
     }
 
@@ -1364,10 +1729,33 @@ impl Driver for MuseDriver {
                 "Muse Code started a session without saying which.",
             ));
         }
+        let effective_model = [
+            text(answer.get("session"), "modelId"),
+            spec.model_choice().unwrap_or_default().to_owned(),
+        ]
+        .into_iter()
+        .find(|model| !model.is_empty())
+        .unwrap_or_default();
+        let fallback_window = host.model_limits.get(&effective_model);
+        let snapshot_usage = answer
+            .pointer("/history/snapshot/state/contextUsage")
+            .or_else(|| answer.get("contextUsage"));
+        let (snap_used, snap_window) = snapshot_usage
+            .map(context_usage_fields)
+            .unwrap_or((None, None));
+        let hydrated_from_answer = snap_used.is_some() || snap_window.is_some();
         let shared = Arc::new(Shared {
             session: session.clone(),
             fold: Mutex::new(Fold::default()),
-            window: AtomicU64::new(0),
+            context: Mutex::new(MuseContext {
+                occupancy: snap_used
+                    .map_or(ContextOccupancy::Unreported, ContextOccupancy::Measured),
+                live_window: snap_window,
+                fallback_window,
+                model_id: effective_model,
+                ..MuseContext::default()
+            }),
+            model_limits: Arc::clone(&host.model_limits),
             left: Mutex::new(Left::default()),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
@@ -1380,13 +1768,33 @@ impl Driver for MuseDriver {
                 REQUEST_TIMEOUT,
             )?;
         }
+        // On resume with `excludeItems: true`, hydrate the latest durable
+        // `session/contextUsage` / compaction state asynchronously via
+        // `view/page` if the resume response carried no snapshot usage.
+        if spec.resume.is_some() && !hydrated_from_answer {
+            let host = Arc::clone(&host);
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                if let Ok(Ok(page)) = host.call(
+                    "view/page",
+                    json!({
+                        "sessionId": shared.session,
+                        "direction": "backward",
+                        "limit": 50,
+                    }),
+                    Duration::from_secs(10),
+                ) && let Some(events) = page.get("events").and_then(Value::as_array)
+                {
+                    shared.hydrate_from_page(events);
+                }
+            });
+        }
         Ok(Box::new(MuseSession {
             host,
             shared,
             instructions: spec.instructions.clone(),
             read_only: spec.role == Role::Consult,
             notice,
-            sized: false,
             left_out,
         }))
     }
@@ -1437,8 +1845,6 @@ struct MuseSession {
     read_only: bool,
     /// Said at the start of the first turn, then dropped.
     notice: Option<String>,
-    /// Whether the size of the session's context has been asked for.
-    sized: bool,
     /// Which of the MCP servers it was opened with it was not given.
     left_out: Vec<String>,
 }
@@ -1484,14 +1890,21 @@ impl Session for MuseSession {
                 ..Fold::default()
             };
         }
+        let snapshot = {
+            let mut ctx = lock(&self.shared.context);
+            ctx.observed_in_turn = false;
+            ctx.snapshot()
+        };
         if let Some(notice) = self.notice.take() {
             self.shared.emit(Event::Notice(notice));
         }
-        // Said again with each turn: an answer that came after the turn it
-        // was asked beside had ended was heard by nobody.
-        let window = self.shared.window.load(Ordering::Relaxed);
-        if window > 0 {
+        // Replay any window or context usage observed between turns (or via
+        // resume hydration) so the bridge's model window table stays current.
+        if let Some(window) = snapshot.window {
             self.shared.emit(Event::Window(window));
+        }
+        if snapshot.occupancy != ContextOccupancy::Unreported || snapshot.window.is_some() {
+            self.shared.emit(Event::Context(snapshot));
         }
         // The words, then each picture as an `image` part: its base64 and
         // its media type.
@@ -1523,24 +1936,6 @@ impl Session for MuseSession {
         };
         let turn = text(Some(&started), "turnId");
         lock(&self.shared.fold).turn.clone_from(&turn);
-        // How large the session's context is, asked once and beside the
-        // turn, which does not wait for it. A host without the request
-        // leaves the catalog's figure standing.
-        if !std::mem::replace(&mut self.sized, true) {
-            let host = Arc::clone(&self.host);
-            let shared = Arc::clone(&self.shared);
-            thread::spawn(move || {
-                if let Ok(Ok(usage)) = host.call(
-                    "session/contextUsage",
-                    json!({"sessionId": shared.session}),
-                    Duration::from_secs(10),
-                ) && let Some(window) = context_window(&usage)
-                {
-                    shared.window.store(window, Ordering::Relaxed);
-                    shared.emit(Event::Window(window));
-                }
-            });
-        }
         Ok(Running {
             events: receiver,
             control: Arc::new(MuseControl {
@@ -1551,7 +1946,8 @@ impl Session for MuseSession {
         })
     }
 
-    /// `session/compact`: it ends with a compaction item, not with a turn.
+    /// `session/compact`: ends with a compaction item, or settles immediately
+    /// when the server answers `status: "noop"`.
     fn compact(&mut self, _instructions: &str) -> Result<Option<Running>, Failure> {
         let (events, receiver) = mpsc::channel();
         *lock(&self.shared.fold) = Fold {
@@ -1564,9 +1960,29 @@ impl Session for MuseSession {
             json!({"commandId": command_id(), "sessionId": self.shared.session}),
             REQUEST_TIMEOUT,
         );
-        if let Err(failure) = asked {
-            lock(&self.shared.fold).events = None;
-            return Err(failure);
+        let ack = match asked {
+            Ok(ack) => ack,
+            Err(failure) => {
+                let mut fold = lock(&self.shared.fold);
+                fold.events = None;
+                fold.compacting = false;
+                return Err(failure);
+            }
+        };
+        if text(Some(&ack), "status") == "noop" {
+            let reason = text(Some(&ack), "reason");
+            let detail = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            };
+            self.shared.emit(Event::Notice(format!(
+                "Muse Code had nothing to compact at GoshCoder's request{detail}."
+            )));
+            self.shared.emit(Event::Finished(Finish {
+                outcome: Outcome::Completed,
+                usage: llm::Usage::default(),
+            }));
         }
         Ok(Some(Running {
             events: receiver,
@@ -1582,6 +1998,12 @@ impl Session for MuseSession {
     /// background: on the call's own item, and as an item of its own.
     fn background(&self) -> Option<Arc<dyn agents::BackgroundEnds>> {
         Some(Arc::clone(&self.shared) as Arc<dyn agents::BackgroundEnds>)
+    }
+
+    /// Live context occupancy and effective window from `session/contextUsage`
+    /// notifications and compaction items.
+    fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+        Some(Arc::clone(&self.shared) as Arc<dyn LiveContext>)
     }
 
     fn close(&mut self) {
@@ -1691,21 +2113,173 @@ impl Control for MuseControl {
     }
 }
 
-/// `model/list`'s answer as `(id, label)`.
-/// `windowTokens` of a `session/contextUsage` answer, wherever in it the
-/// counts are.
-fn context_window(answer: &Value) -> Option<u64> {
-    [
-        Some(answer),
-        answer.get("usage"),
-        answer.get("contextUsage"),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|counts| counts.get("windowTokens").and_then(Value::as_u64))
-    .filter(|tokens| *tokens > 0)
+/// `(usedTokens, windowTokens)` from a `session/contextUsage` notification
+/// or snapshot `contextUsage` block, supporting both flat MSP payloads and
+/// nested `contextUsage`/`usage` wrappers.
+fn context_usage_fields(value: &Value) -> (Option<u64>, Option<u64>) {
+    let sources = [Some(value), value.get("contextUsage"), value.get("usage")];
+    let used = sources
+        .into_iter()
+        .flatten()
+        .find_map(|counts| counts.get("usedTokens").and_then(Value::as_u64));
+    let window = sources
+        .into_iter()
+        .flatten()
+        .find_map(|counts| counts.get("windowTokens").and_then(Value::as_u64))
+        .filter(|tokens| *tokens > 0);
+    (used, window)
 }
 
+fn has_context_pressure(value: &Value) -> bool {
+    [Some(value), value.get("contextUsage"), value.get("usage")]
+        .into_iter()
+        .flatten()
+        .any(|counts| counts.get("pressure").is_some())
+}
+
+/// Per-completion counted-once usage from a `session/tokenUsage` notification
+/// (tdd SS4.6.5). Never reads `cumulative`, which tracks session-lifetime sum.
+fn parse_token_usage(params: &Value) -> llm::Usage {
+    let raw = params.get("usage");
+    let count = |name: &str| {
+        raw.and_then(|usage| usage.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let output = count("outputTokens");
+    let prompt = params
+        .get("promptTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| count("inputTokens"));
+    let total = params
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| prompt.saturating_add(output));
+    let cache_read = raw
+        .and_then(|usage| usage.get("cacheReadTokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| count("cachedTokens"));
+    let cache_write = count("cacheWriteTokens");
+    llm::Usage {
+        input: prompt,
+        output,
+        cache_read,
+        cache_write,
+        reasoning: Some(count("reasoningTokens")).filter(|tokens| *tokens > 0),
+        total_tokens: total,
+        ..llm::Usage::default()
+    }
+}
+
+/// Fallback usage from `turn/completed.usage` when a host sent neither
+/// `session/tokenUsage` nor `session/contextUsage` nor a compaction item.
+fn parse_turn_usage(params: &Value) -> llm::Usage {
+    let count = |name: &str| {
+        params
+            .get("usage")
+            .and_then(|usage| usage.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let input = count("inputTokens");
+    let output = count("outputTokens");
+    let cached = count("cachedTokens");
+    llm::Usage {
+        input,
+        output,
+        cache_read: cached,
+        reasoning: Some(count("reasoningTokens")).filter(|tokens| *tokens > 0),
+        total_tokens: input.saturating_add(output),
+        ..llm::Usage::default()
+    }
+}
+
+fn format_grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn compaction_token_detail(before: Option<u64>, after: Option<u64>) -> String {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            format!(
+                " ({} → {} tokens)",
+                format_grouped(before),
+                format_grouped(after)
+            )
+        }
+        (None, Some(after)) => format!(" (now {} tokens)", format_grouped(after)),
+        (Some(before), None) => format!(" (from {} tokens)", format_grouped(before)),
+        (None, None) => String::new(),
+    }
+}
+
+fn compaction_notice(
+    origin: CompactionOrigin,
+    outcome: &str,
+    reason: &str,
+    tokens_before: Option<u64>,
+    tokens_after: Option<u64>,
+) -> Option<String> {
+    let why = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(" ({reason})")
+    };
+    match outcome {
+        "failed" => Some(match origin {
+            CompactionOrigin::GoshCoder => {
+                format!("Muse Code could not compact its context at GoshCoder's request{why}.")
+            }
+            CompactionOrigin::Automatic => {
+                format!("Muse Code's automatic compaction failed{why}.")
+            }
+            CompactionOrigin::ExternalManual => {
+                format!("Muse Code's manual compaction failed{why}.")
+            }
+        }),
+        "cancelled" => Some(match origin {
+            CompactionOrigin::GoshCoder => {
+                format!("Muse Code cancelled the compaction requested by GoshCoder{why}.")
+            }
+            CompactionOrigin::Automatic => {
+                format!("Muse Code's automatic compaction was cancelled{why}.")
+            }
+            CompactionOrigin::ExternalManual => {
+                format!("Muse Code's manual compaction was cancelled{why}.")
+            }
+        }),
+        "noop" => match origin {
+            CompactionOrigin::GoshCoder => Some(format!(
+                "Muse Code had nothing to compact at GoshCoder's request{why}."
+            )),
+            CompactionOrigin::Automatic | CompactionOrigin::ExternalManual => None,
+        },
+        _ => {
+            let detail = compaction_token_detail(tokens_before, tokens_after);
+            Some(match origin {
+                CompactionOrigin::GoshCoder => {
+                    format!("Muse Code compacted its context at GoshCoder's request{detail}.")
+                }
+                CompactionOrigin::Automatic => {
+                    format!("Muse Code automatically compacted its context{detail}.")
+                }
+                CompactionOrigin::ExternalManual => {
+                    format!("Muse Code compacted its context (manual, outside GoshCoder){detail}.")
+                }
+            })
+        }
+    }
+}
+
+/// `model/list`'s answer as `(id, label)`.
 fn listed_models(listed: &Value) -> Vec<(String, String)> {
     listed
         .get("models")
@@ -1768,7 +2342,8 @@ mod tests {
         let shared = Shared {
             session: "sess".to_owned(),
             fold: Mutex::new(Fold::default()),
-            window: AtomicU64::new(0),
+            context: Mutex::new(MuseContext::default()),
+            model_limits: Arc::new(ModelLimits::default()),
             left: Mutex::new(Left::default()),
         };
         let listen = || {
@@ -2464,11 +3039,11 @@ mod tests {
         );
     }
 
-    /// How large a session's context is, asked once beside its first turn,
-    /// which does not wait for the answer, and said again with each turn
-    /// after it.
+    /// A session's effective context window and occupancy come from live MSP
+    /// `session/contextUsage` server notifications (never a client RPC call),
+    /// and carry forward into subsequent turns.
     #[test]
-    fn the_size_of_a_sessions_context_is_asked_once() {
+    fn session_context_usage_notifications_update_window_and_occupancy() {
         let host = host(Arc::new(|frame, send| {
             match frame.get("method").and_then(Value::as_str) {
                 Some("session/start") => {
@@ -2478,51 +3053,66 @@ mod tests {
                 }
                 Some("turn/start") => {
                     send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
-                    // The first turn runs until it is stopped.
-                    if frame["params"]["input"][0]["text"] == "again" {
+                    if frame["params"]["input"][0]["text"] == "work" {
+                        notify(
+                            send,
+                            "session/contextUsage",
+                            json!({
+                                "usedTokens": 5_000,
+                                "windowTokens": 1_007_997,
+                                "pressure": "normal",
+                            }),
+                        );
+                    } else {
                         completed(send);
                     }
                 }
-                Some("session/contextUsage") => send(json!({"id": frame["id"],
-                    "result": {"windowTokens": 1_000_000, "usedTokens": 5_000}})),
                 Some("turn/interrupt") => notify(
                     send,
                     "turn/completed",
-                    json!({"turnId": "turn-1", "terminal": "interrupted"}),
+                    json!({"turnId": "turn-1", "terminal": "cancelled"}),
                 ),
                 _ => {}
             }
         }));
         let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
         let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let live = session.live_context().expect("live context");
         let running = session.send("work", "").expect("turn");
-        // The answer arrives while the turn is under way.
+        // The server notification arrives while the turn is under way.
         let heard = running
             .events
             .recv_timeout(Duration::from_secs(5))
             .expect("an event");
-        assert_eq!(heard, Event::Window(1_000_000));
+        assert_eq!(heard, Event::Window(1_007_997));
         assert_eq!(
-            host.frames("session/contextUsage")[0]["params"]["sessionId"],
-            "sess-1"
+            live.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(5_000),
+                window: Some(1_007_997),
+            }
         );
+        // Must NEVER issue a client-to-server `session/contextUsage` RPC.
+        assert!(host.frames("session/contextUsage").is_empty());
         running.control.interrupt().expect("asked to stop");
         collect(&running.events);
 
-        // Not asked again, and said with the next turn all the same.
+        // Remembered effective window and occupancy are replayed on the next turn.
         let events = collect(&session.send("again", "").expect("turn").events);
-        assert_eq!(events.first(), Some(&Event::Window(1_000_000)));
+        assert_eq!(events.first(), Some(&Event::Window(1_007_997)));
         assert!(matches!(events.last(), Some(Event::Finished(_))));
-        assert_eq!(host.frames("session/contextUsage").len(), 1);
+        assert!(host.frames("session/contextUsage").is_empty());
 
-        // Wherever in the answer the counts are, and nothing from a host
-        // that gives none.
+        // Nested and edge payloads.
         assert_eq!(
-            context_window(&json!({"usage": {"windowTokens": 200_000}})),
-            Some(200_000)
+            context_usage_fields(&json!({"usage": {"windowTokens": 200_000, "usedTokens": 0}})),
+            (Some(0), Some(200_000))
         );
-        assert_eq!(context_window(&json!({"windowTokens": 0})), None);
-        assert_eq!(context_window(&json!({})), None);
+        assert_eq!(
+            context_usage_fields(&json!({"windowTokens": 0})),
+            (None, None)
+        );
+        assert_eq!(context_usage_fields(&json!({})), (None, None));
     }
 
     /// A turn's input is parts: the words, then each picture as an `image`
@@ -2568,7 +3158,7 @@ mod tests {
             })(frame, send);
             if frame.get("method").and_then(Value::as_str) == Some("session/compact") {
                 send(
-                    json!({"id": frame["id"], "result": {"commandId": frame["params"]["commandId"]}}),
+                    json!({"id": frame["id"], "result": {"commandId": frame["params"]["commandId"], "status": "accepted"}}),
                 );
                 notify(
                     send,
@@ -2588,7 +3178,7 @@ mod tests {
         let mut session = driver.open(&spec(Role::Coding)).expect("session");
         let events = collect(&session.send("work", "").expect("turn").events);
         assert!(events.contains(&Event::Notice(
-            "Muse Code compacted its context.".to_owned()
+            "Muse Code automatically compacted its context.".to_owned()
         )));
         // Asked for: the compaction is the whole of what runs, and its end.
         let running = session.compact("").expect("asked").expect("it can");
@@ -2598,7 +3188,7 @@ mod tests {
             "sess-1"
         );
         assert!(events.contains(&Event::Notice(
-            "Muse Code compacted its context.".to_owned()
+            "Muse Code compacted its context at GoshCoder's request.".to_owned()
         )));
         assert!(matches!(
             events.last(),
@@ -2835,5 +3425,903 @@ mod tests {
         let said = |name: &str| (name == BINARY_ENVIRONMENT).then(|| "/opt/muse/muse".to_owned());
         assert_eq!(find_binary(said), Some(PathBuf::from("/opt/muse/muse")));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn audit_ended_in_background_is_not_lost_when_turn_receiver_closes() {
+        let shared = Shared {
+            session: "s-race".to_owned(),
+            fold: Mutex::new(Fold::default()),
+            context: Mutex::new(MuseContext::default()),
+            model_limits: Arc::new(ModelLimits::default()),
+            left: Mutex::new(Left::default()),
+        };
+        let (tx, rx) = mpsc::channel();
+        lock(&shared.fold).events = Some(tx);
+        // Simulate a turn receiver closing right as the background command ends.
+        drop(rx);
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "bg-1", "kind": "toolCall", "status": "inProgress",
+                             "tool": "shell", "args": "{\"command\":\"cargo test\"}"}}),
+        );
+        shared.notified(
+            "item/updated",
+            &json!({"item": {"itemId": "bg-1", "kind": "toolCall", "status": "inProgress",
+                             "background": true, "callId": "call_bg1",
+                             "tool": "shell", "args": "{\"command\":\"cargo test\"}"}}),
+        );
+        shared.notified(
+            "item/completed",
+            &json!({"item": {"itemId": "bg-1", "kind": "toolCall", "status": "completed",
+                             "background": true, "visibleOutput": "all ok"}}),
+        );
+        let kept = agents::BackgroundEnds::take(&shared);
+        assert_eq!(
+            kept.len(),
+            1,
+            "background completion must fall back to BackgroundEnds when turn channel is closed"
+        );
+        assert_eq!(kept[0].id, "bg-1");
+    }
+
+    #[test]
+    fn audit_background_terminal_completion_waits_for_terminal_state() {
+        let shared = Shared {
+            session: "s-term".to_owned(),
+            fold: Mutex::new(Fold::default()),
+            context: Mutex::new(MuseContext::default()),
+            model_limits: Arc::new(ModelLimits::default()),
+            left: Mutex::new(Left::default()),
+        };
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "bg-2", "kind": "toolCall", "status": "inProgress",
+                             "tool": "shell", "args": "{\"command\":\"cargo test\"}"}}),
+        );
+        shared.notified(
+            "item/updated",
+            &json!({"item": {"itemId": "bg-2", "kind": "toolCall", "status": "inProgress",
+                             "background": true, "callId": "call_bg2",
+                             "tool": "shell", "args": "{\"command\":\"cargo test\"}"}}),
+        );
+        // A non-terminal `item/started` for backgroundTerminalCompletion with
+        // no terminalStatus yet must not consume the running call as passed.
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "btc-1", "kind": "backgroundTerminalCompletion",
+                             "status": "inProgress",
+                             "backgroundTerminalCompletion": {"toolCallId": "call_bg2"}}}),
+        );
+        assert!(
+            agents::BackgroundEnds::take(&shared).is_empty(),
+            "inProgress backgroundTerminalCompletion must not be recorded as a pass"
+        );
+        shared.notified(
+            "item/completed",
+            &json!({"item": {"itemId": "btc-1", "kind": "backgroundTerminalCompletion",
+                             "status": "completed",
+                             "backgroundTerminalCompletion": {"toolCallId": "call_bg2",
+                                                              "terminalStatus": "failed",
+                                                              "exitCode": 1,
+                                                              "output": "test failed"}}}),
+        );
+        let ended = agents::BackgroundEnds::take(&shared);
+        assert_eq!(ended.len(), 1);
+        assert!(ended[0].is_error, "real failure must be preserved");
+    }
+
+    #[test]
+    fn audit_watch_stops_promptly_when_muse_session_closes() {
+        let host = host(playing(|_, send| {
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "bg-c", "kind": "toolCall", "status": "inProgress",
+                                "tool": "shell", "args": "{\"command\":\"sleep 60\"}"}}),
+            );
+            notify(
+                send,
+                "item/updated",
+                json!({"item": {"itemId": "bg-c", "kind": "toolCall", "status": "inProgress",
+                                "background": true, "callId": "call_bgc",
+                                "tool": "shell", "args": "{\"command\":\"sleep 60\"}"}}),
+            );
+            completed(send);
+            let send_close = send.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                notify(&send_close, "session/closed", json!({}));
+            });
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let bridge = Arc::new(agents::Bridge::new(vec![Arc::new(driver)]));
+        bridge.set_background_wait(Duration::from_secs(10));
+        let model = agents::test_support::model("m");
+        let context = agents::test_support::coding(vec![agents::test_support::user("run")]);
+        let options = agents::test_support::options("s-muse-close");
+        let mut first = agents::test_support::Collected::default();
+        assert_eq!(
+            bridge.run(&model, &context, &options, &mut first),
+            Ok(agents::Step::Tools)
+        );
+        bridge
+            .made_call(&first.tools()[0].0, &options.cancellation)
+            .expect("bg start");
+        // Next run enters Bridge::watch; session/closed arrives ~120ms later.
+        let started = std::time::Instant::now();
+        let mut second = agents::test_support::Collected::default();
+        let step = bridge.run(&model, &context, &options, &mut second);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Bridge::watch hung for {elapsed:?} after Muse closed the session"
+        );
+        assert!(
+            step.is_err(),
+            "closing the session during background wait must fail promptly, got {step:?}"
+        );
+    }
+
+    #[test]
+    fn mid_turn_auto_compaction_refreshes_occupancy_and_ignores_turn_cumulative_usage() {
+        let host = host(playing(|_, send| {
+            // Step 1: large pre-compaction completion (with much larger cumulative total).
+            notify(
+                send,
+                "session/tokenUsage",
+                json!({
+                    "turnId": "turn-1",
+                    "modelId": "muse-ember-1.1",
+                    "promptTokens": 150_000,
+                    "totalTokens": 155_000,
+                    "usage": {"inputTokens": 150_000, "outputTokens": 5_000, "cachedTokens": 90_000, "reasoningTokens": 1_000},
+                    "cumulative": {"promptTokens": 860_000, "outputTokens": 40_000, "totalTokens": 900_000, "cachedTokens": 500_000, "reasoningTokens": 5_000, "completions": 10},
+                }),
+            );
+            notify(
+                send,
+                "session/contextUsage",
+                json!({"usedTokens": 155_000, "windowTokens": 1_007_997, "pressure": "warning"}),
+            );
+            // Mid-turn automatic agent-side compaction.
+            notify(
+                send,
+                "item/started",
+                json!({"item": {"itemId": "c-auto", "kind": "compaction", "status": "inProgress", "trigger": "auto"}}),
+            );
+            notify(
+                send,
+                "item/completed",
+                json!({"item": {
+                    "itemId": "c-auto", "kind": "compaction", "status": "completed",
+                    "trigger": "auto", "outcome": "compacted",
+                    "tokensBefore": 161_000, "tokensAfter": 31_000,
+                }}),
+            );
+            notify(
+                send,
+                "session/contextUsage",
+                json!({"usedTokens": 29_500, "windowTokens": 1_007_997, "pressure": "normal"}),
+            );
+            // Step 2: post-compaction model completion.
+            notify(
+                send,
+                "session/tokenUsage",
+                json!({
+                    "turnId": "turn-1",
+                    "modelId": "muse-ember-1.1",
+                    "promptTokens": 31_000,
+                    "totalTokens": 32_400,
+                    "usage": {"inputTokens": 31_000, "outputTokens": 1_400, "cachedTokens": 20_000, "reasoningTokens": 400},
+                    "cumulative": {"promptTokens": 891_000, "outputTokens": 41_400, "totalTokens": 932_400, "cachedTokens": 520_000, "reasoningTokens": 5_400, "completions": 11},
+                }),
+            );
+            notify(
+                send,
+                "session/contextUsage",
+                json!({"usedTokens": 32_400, "windowTokens": 1_007_997, "pressure": "normal"}),
+            );
+            // Turn ends with turn-cumulative aggregate usage (348,215 total across all calls).
+            notify(
+                send,
+                "turn/completed",
+                json!({
+                    "turnId": "turn-1",
+                    "terminal": "completed",
+                    "usage": {"inputTokens": 340_000, "outputTokens": 8_215, "cachedTokens": 200_000, "reasoningTokens": 1_400},
+                }),
+            );
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let live = session.live_context().expect("live context");
+        let events = collect(&session.send("keep going", "").expect("turn").events);
+
+        assert!(
+            events.contains(&Event::Notice(
+                "Muse Code automatically compacted its context (161,000 → 31,000 tokens)."
+                    .to_owned()
+            )),
+            "expected distinct automatic compaction notice with token delta, got {events:?}"
+        );
+        assert_eq!(
+            live.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(32_400),
+                window: Some(1_007_997),
+            }
+        );
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("expected Finished event, got {events:?}");
+        };
+        assert_eq!(finish.outcome, Outcome::Completed);
+        assert_eq!(finish.usage.input, 31_000);
+        assert_eq!(finish.usage.output, 1_400);
+        assert_eq!(finish.usage.total_tokens, 32_400);
+        assert_eq!(finish.usage.cache_read, 20_000);
+        assert_eq!(finish.usage.reasoning, Some(400));
+    }
+
+    #[test]
+    fn compaction_ordering_variants_and_post_turn_context_usage_refresh() {
+        let shared = Shared {
+            session: "sess-ord".to_owned(),
+            fold: Mutex::new(Fold::default()),
+            context: Mutex::new(MuseContext::default()),
+            model_limits: Arc::new(ModelLimits::default()),
+            left: Mutex::new(Left::default()),
+        };
+
+        // Ordering A: `session/contextUsage` arrives BEFORE `item/completed` (while compaction is in progress).
+        shared.notified(
+            "session/contextUsage",
+            &json!({"usedTokens": 161_000, "windowTokens": 1_007_997, "pressure": "warning"}),
+        );
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "c1", "kind": "compaction", "status": "inProgress", "trigger": "auto"}}),
+        );
+        shared.notified(
+            "session/contextUsage",
+            &json!({"usedTokens": 28_500, "windowTokens": 1_007_997, "pressure": "normal"}),
+        );
+        shared.notified(
+            "item/completed",
+            &json!({"item": {"itemId": "c1", "kind": "compaction", "status": "completed",
+                             "trigger": "auto", "outcome": "compacted", "tokensBefore": 161_000, "tokensAfter": 31_000}}),
+        );
+        assert_eq!(
+            shared.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(28_500),
+                window: Some(1_007_997),
+            },
+            "authoritative post-compaction session/contextUsage must not be overwritten by tokensAfter"
+        );
+
+        // Ordering B: `item/completed` arrives WITHOUT `tokensAfter` and WITHOUT `session/contextUsage` yet.
+        let (tx, rx) = mpsc::channel();
+        *lock(&shared.fold) = Fold {
+            events: Some(tx),
+            turn: "t2".to_owned(),
+            ..Fold::default()
+        };
+        shared.notified(
+            "session/contextUsage",
+            &json!({"usedTokens": 180_000, "windowTokens": 1_007_997, "pressure": "warning"}),
+        );
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "c2", "kind": "compaction", "status": "inProgress", "trigger": "auto"}}),
+        );
+        shared.notified(
+            "item/completed",
+            &json!({"item": {"itemId": "c2", "kind": "compaction", "status": "completed",
+                             "trigger": "auto", "outcome": "compacted"}}),
+        );
+        assert_eq!(
+            shared.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::UnknownAfterCompaction,
+                window: Some(1_007_997),
+            },
+            "stale pre-compaction occupancy must be cleared when neither tokensAfter nor post-compaction contextUsage arrived"
+        );
+        // Turn completes with stale cumulative usage; must not leak 348,215 into Finish.usage.
+        shared.notified(
+            "turn/completed",
+            &json!({"turnId": "t2", "terminal": "completed",
+                    "usage": {"inputTokens": 340_000, "outputTokens": 8_215, "cachedTokens": 0, "reasoningTokens": 0}}),
+        );
+        let events = rx.try_iter().collect::<Vec<_>>();
+        let Some(Event::Finished(finish)) = events.last() else {
+            panic!("expected Finished, got {events:?}");
+        };
+        assert_eq!(finish.usage, llm::Usage::default());
+
+        // Post-turn `session/contextUsage` arrives between turns (fold.events is now None):
+        // LiveContext immediately reflects the refreshed occupancy.
+        shared.notified(
+            "session/contextUsage",
+            &json!({"usedTokens": 27_000, "windowTokens": 1_007_997, "pressure": "normal"}),
+        );
+        assert_eq!(
+            shared.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(27_000),
+                window: Some(1_007_997),
+            }
+        );
+
+        // Ordering C: failed or cancelled automatic compaction must not clobber occupancy.
+        let (tx, rx) = mpsc::channel();
+        *lock(&shared.fold) = Fold {
+            events: Some(tx),
+            turn: "t3".to_owned(),
+            ..Fold::default()
+        };
+        shared.notified(
+            "item/started",
+            &json!({"item": {"itemId": "c3", "kind": "compaction", "status": "inProgress", "trigger": "auto"}}),
+        );
+        shared.notified(
+            "item/completed",
+            &json!({"item": {"itemId": "c3", "kind": "compaction", "status": "failed",
+                             "trigger": "auto", "outcome": "failed", "reason": "summarizer_failed"}}),
+        );
+        assert_eq!(
+            shared.context().occupancy,
+            ContextOccupancy::Measured(27_000),
+            "failed compaction must leave current occupancy intact"
+        );
+        let notices = rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            notices.contains(&Event::Notice(
+                "Muse Code's automatic compaction failed (summarizer_failed).".to_owned()
+            )),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn goshcoder_compact_distinguishes_origin_refreshes_occupancy_and_handles_noop_ack() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let host = host(Arc::new(move |frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/start") => {
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": "sess-1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    notify(
+                        send,
+                        "session/contextUsage",
+                        json!({"usedTokens": 161_000, "windowTokens": 1_007_997, "pressure": "warning"}),
+                    );
+                    completed(send);
+                }
+                Some("session/compact") => {
+                    let call = count_cb.fetch_add(1, Ordering::AcqRel);
+                    if call == 0 {
+                        send(json!({
+                            "id": frame["id"],
+                            "result": {"commandId": frame["params"]["commandId"], "status": "accepted"},
+                        }));
+                        notify(
+                            send,
+                            "item/started",
+                            json!({"item": {"itemId": "cm1", "kind": "compaction", "status": "inProgress", "trigger": "manual"}}),
+                        );
+                        notify(
+                            send,
+                            "item/completed",
+                            json!({"item": {
+                                "itemId": "cm1", "kind": "compaction", "status": "completed",
+                                "trigger": "manual", "outcome": "compacted",
+                                "tokensBefore": 161_000, "tokensAfter": 31_000,
+                            }}),
+                        );
+                        let send_later = send.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(40));
+                            notify(
+                                &send_later,
+                                "session/contextUsage",
+                                json!({"usedTokens": 29_200, "windowTokens": 1_007_997, "pressure": "normal"}),
+                            );
+                        });
+                    } else {
+                        // MSP SS3.7: noop returns directly on the ack with NO compaction item.
+                        send(json!({
+                            "id": frame["id"],
+                            "result": {
+                                "commandId": frame["params"]["commandId"],
+                                "status": "noop",
+                                "reason": "no_compactable_history",
+                            },
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let live = session.live_context().expect("live context");
+        collect(&session.send("work", "").expect("turn").events);
+        assert_eq!(
+            live.context().occupancy,
+            ContextOccupancy::Measured(161_000)
+        );
+
+        // 1. Accepted /compact refreshes occupancy immediately and emits distinct GoshCoder notice.
+        let running = session.compact("").expect("compact").expect("supported");
+        let events = collect(&running.events);
+        assert!(
+            events.contains(&Event::Notice(
+                "Muse Code compacted its context at GoshCoder's request (161,000 → 31,000 tokens)."
+                    .to_owned()
+            )),
+            "{events:?}"
+        );
+        assert!(
+            matches!(
+                live.context().occupancy,
+                ContextOccupancy::Measured(31_000 | 29_200)
+            ),
+            "occupancy must be refreshed before compact returns: {:?}",
+            live.context()
+        );
+        // Post-compact `session/contextUsage` arriving between turns refines to 29,200.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while live.context().occupancy != ContextOccupancy::Measured(29_200)
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(live.context().occupancy, ContextOccupancy::Measured(29_200));
+
+        // 2. Direct `status: "noop"` ack settles immediately without hanging and preserves occupancy.
+        let running = session
+            .compact("")
+            .expect("noop compact")
+            .expect("supported");
+        let events = collect(&running.events);
+        assert!(
+            events.contains(&Event::Notice(
+                "Muse Code had nothing to compact at GoshCoder's request (no_compactable_history)."
+                    .to_owned()
+            )),
+            "{events:?}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::Finished(Finish {
+                outcome: Outcome::Completed,
+                ..
+            }))
+        ));
+        assert_eq!(live.context().occupancy, ContextOccupancy::Measured(29_200));
+    }
+
+    #[test]
+    fn model_list_context_limit_is_fallback_overridden_by_context_usage_and_cleared_on_model_change()
+     {
+        let host = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("model/list") => send(json!({
+                    "id": frame["id"],
+                    "result": {"models": [
+                        {"modelId": "muse-ember-1.1", "displayLabel": "Muse Ember 1.1", "isDefault": true, "contextLimit": 1_048_576},
+                        {"modelId": "muse-mini", "displayLabel": "Muse Mini", "isDefault": false, "contextLimit": 200_000},
+                        {"modelId": "muse-unbounded", "displayLabel": "Muse Unbounded", "isDefault": false, "contextLimit": null},
+                    ]},
+                })),
+                Some("session/start") => {
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": "sess-1", "modelId": "muse-ember-1.1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    let input = frame["params"]["input"][0]["text"].as_str().unwrap_or("");
+                    send(json!({"id": frame["id"], "result": {"turnId": "turn-1"}}));
+                    if input == "live-window" {
+                        notify(
+                            send,
+                            "session/contextUsage",
+                            json!({"usedTokens": 40_000, "windowTokens": 1_007_997, "pressure": "normal"}),
+                        );
+                    } else if input == "switch-mini" {
+                        notify(
+                            send,
+                            "session/modelChanged",
+                            json!({"modelId": "muse-mini", "providerId": "meta", "source": "user"}),
+                        );
+                    } else if input == "switch-unbounded" {
+                        notify(
+                            send,
+                            "session/modelChanged",
+                            json!({"modelId": "muse-unbounded", "providerId": "meta", "source": "user"}),
+                        );
+                        notify(
+                            send,
+                            "session/contextUsage",
+                            json!({"usedTokens": 0, "pressure": "normal"}),
+                        );
+                    }
+                    completed(send);
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        // Populate host.model_limits via `model/list`.
+        assert_eq!(driver.models().expect("models").len(), 3);
+
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let live = session.live_context().expect("live context");
+        // Before any `session/contextUsage`, Rank-2 fallback comes from `model/list`.
+        assert_eq!(
+            live.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Unreported,
+                window: Some(1_048_576),
+            }
+        );
+
+        // Live `session/contextUsage.windowTokens` (1,007,997) overrides catalog `1,048,576`.
+        collect(&session.send("live-window", "").expect("turn").events);
+        assert_eq!(
+            live.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(40_000),
+                window: Some(1_007_997),
+            }
+        );
+
+        // `session/modelChanged` clears stale live window and adopts new model's fallback.
+        collect(&session.send("switch-mini", "").expect("turn").events);
+        assert_eq!(live.context().window, Some(200_000));
+
+        // Switching to a model with `contextLimit: null` + explicit `usedTokens: 0` with no windowTokens.
+        collect(&session.send("switch-unbounded", "").expect("turn").events);
+        assert_eq!(
+            live.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(0),
+                window: None,
+            }
+        );
+    }
+
+    #[test]
+    fn resume_hydrates_context_usage_via_view_page_respecting_compaction_boundary() {
+        let host = host(Arc::new(|frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/resume") => {
+                    let id = frame["params"]["sessionId"].as_str().unwrap_or("sess-r");
+                    send(json!({
+                        "id": frame["id"],
+                        "result": {"session": {"sessionId": id, "modelId": "muse-ember-1.1"}},
+                    }));
+                }
+                Some("view/page") => {
+                    let id = frame["params"]["sessionId"].as_str().unwrap_or("");
+                    let events = if id == "sess-compacted-no-after" {
+                        json!([
+                            {"method": "session/contextUsage", "params": {"usedTokens": 161_000, "windowTokens": 1_007_997, "pressure": "warning"}},
+                            {"method": "item/completed", "params": {"item": {"itemId": "c1", "kind": "compaction", "status": "completed", "outcome": "compacted", "trigger": "auto"}}},
+                        ])
+                    } else {
+                        json!([
+                            {"method": "session/contextUsage", "params": {"usedTokens": 161_000, "windowTokens": 1_007_997, "pressure": "warning"}},
+                            {"method": "item/completed", "params": {"item": {"itemId": "c2", "kind": "compaction", "status": "completed", "outcome": "compacted", "trigger": "manual", "tokensAfter": 31_000}}},
+                        ])
+                    };
+                    send(
+                        json!({"id": frame["id"], "result": {"events": events, "nextCursor": null}}),
+                    );
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+
+        // Case A: compaction boundary with no tokensAfter -> UnknownAfterCompaction (never 161,000!), keeps effective window.
+        let session_a = driver
+            .open(&Spec {
+                resume: Some("sess-compacted-no-after".to_owned()),
+                ..spec(Role::Coding)
+            })
+            .expect("resume a");
+        let live_a = session_a.live_context().expect("live a");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while live_a.context().occupancy == ContextOccupancy::Unreported
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            live_a.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::UnknownAfterCompaction,
+                window: Some(1_007_997),
+            }
+        );
+
+        // Case B: compaction boundary with tokensAfter -> Measured(31_000) + effective window.
+        let session_b = driver
+            .open(&Spec {
+                resume: Some("sess-compacted-after".to_owned()),
+                ..spec(Role::Coding)
+            })
+            .expect("resume b");
+        let live_b = session_b.live_context().expect("live b");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while live_b.context().occupancy == ContextOccupancy::Unreported
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            live_b.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(31_000),
+                window: Some(1_007_997),
+            }
+        );
+
+        // Case C: live notification beats slower hydration and must not be overwritten.
+        let shared = Shared {
+            session: "sess-race".to_owned(),
+            fold: Mutex::new(Fold::default()),
+            context: Mutex::new(MuseContext::default()),
+            model_limits: Arc::new(ModelLimits::default()),
+            left: Mutex::new(Left::default()),
+        };
+        shared.notified(
+            "session/contextUsage",
+            &json!({"usedTokens": 45_000, "windowTokens": 1_007_997, "pressure": "normal"}),
+        );
+        shared.hydrate_from_page(&[json!({
+            "method": "session/contextUsage",
+            "params": {"usedTokens": 12_000, "windowTokens": 200_000, "pressure": "normal"},
+        })]);
+        assert_eq!(
+            shared.context(),
+            ContextUsage {
+                occupancy: ContextOccupancy::Measured(45_000),
+                window: Some(1_007_997),
+            }
+        );
+    }
+
+    #[test]
+    fn bridge_context_usage_updates_mid_turn_without_blocking_isolates_consult_and_refreshes_on_compact()
+     {
+        let release_turn = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_cb = Arc::clone(&release_turn);
+        let session_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_cb = Arc::clone(&session_counter);
+        let host = host(Arc::new(move |frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/start") => {
+                    let n = counter_cb.fetch_add(1, Ordering::AcqRel);
+                    let id = if n == 0 { "coding-1" } else { "consult-1" };
+                    send(
+                        json!({"id": frame["id"], "result": {"session": {"sessionId": id, "modelId": "muse-ember-1.1"}}}),
+                    );
+                }
+                Some("turn/start") => {
+                    let session_id = frame["params"]["sessionId"].as_str().unwrap_or("");
+                    let turn_id = format!("t-{session_id}");
+                    send(json!({"id": frame["id"], "result": {"turnId": turn_id}}));
+                    if session_id == "consult-1" {
+                        // Advisor consultation with completely different usage/window.
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/contextUsage",
+                            "params": {"sessionId": "consult-1", "usedTokens": 5_000, "windowTokens": 128_000, "pressure": "normal"},
+                        }));
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {"sessionId": "consult-1", "turnId": turn_id, "terminal": "completed"},
+                        }));
+                        return;
+                    }
+                    // Coding session: open a slow tool call so Bridge::run holds lock(&live),
+                    // emit pre-compaction contextUsage, then mid-turn auto-compaction, then wait for release.
+                    let send_bg = send.clone();
+                    let release_bg = Arc::clone(&release_cb);
+                    thread::spawn(move || {
+                        let emit = |method: &str, mut params: Value| {
+                            params["sessionId"] = json!("coding-1");
+                            send_bg(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+                        };
+                        emit(
+                            "session/contextUsage",
+                            json!({"usedTokens": 150_000, "windowTokens": 1_007_997, "pressure": "warning"}),
+                        );
+                        emit(
+                            "item/started",
+                            json!({"item": {"itemId": "tool-1", "kind": "toolCall", "status": "inProgress",
+                                            "tool": "shell", "args": "{\"command\":\"cargo test\"}"}}),
+                        );
+                        // Wait until the test observes 150,000 mid-turn, then auto-compact mid-turn.
+                        let (lock_flag, cv) = &*release_bg;
+                        let mut stage = lock_flag.lock().unwrap();
+                        while !*stage {
+                            stage = cv.wait(stage).unwrap();
+                        }
+                        emit(
+                            "item/started",
+                            json!({"item": {"itemId": "c-mid", "kind": "compaction", "status": "inProgress", "trigger": "auto"}}),
+                        );
+                        emit(
+                            "item/completed",
+                            json!({"item": {"itemId": "c-mid", "kind": "compaction", "status": "completed",
+                                            "trigger": "auto", "outcome": "compacted",
+                                            "tokensBefore": 150_000, "tokensAfter": 29_000}}),
+                        );
+                        emit(
+                            "session/contextUsage",
+                            json!({"usedTokens": 29_000, "windowTokens": 1_007_997, "pressure": "normal"}),
+                        );
+                        emit(
+                            "item/completed",
+                            json!({"item": {"itemId": "tool-1", "kind": "toolCall", "status": "completed",
+                                            "tool": "shell", "args": "{\"command\":\"cargo test\"}", "visibleOutput": "ok"}}),
+                        );
+                        emit(
+                            "turn/completed",
+                            json!({"turnId": "t-coding-1", "terminal": "completed",
+                                   "usage": {"inputTokens": 340_000, "outputTokens": 8_215, "cachedTokens": 0, "reasoningTokens": 0}}),
+                        );
+                    });
+                }
+                Some("session/compact") => {
+                    let session_id = frame["params"]["sessionId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    send(
+                        json!({"id": frame["id"], "result": {"commandId": frame["params"]["commandId"], "status": "accepted"}}),
+                    );
+                    send(json!({
+                        "jsonrpc": "2.0", "method": "item/started",
+                        "params": {"sessionId": session_id, "item": {"itemId": "cm", "kind": "compaction", "status": "inProgress", "trigger": "manual"}},
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0", "method": "item/completed",
+                        "params": {"sessionId": session_id, "item": {"itemId": "cm", "kind": "compaction", "status": "completed",
+                                                                     "trigger": "manual", "outcome": "compacted",
+                                                                     "tokensBefore": 29_000, "tokensAfter": 14_500}},
+                    }));
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&host.launcher));
+        let bridge = Arc::new(agents::Bridge::new(vec![Arc::new(driver)]));
+        let mut model = agents::test_support::model("muse-ember-1.1");
+        model.provider = PROVIDER_ID.to_owned();
+        let context = agents::test_support::coding(vec![agents::test_support::user("run suite")]);
+        let options = agents::test_support::options("sess-bridge-ctx");
+
+        // Run first step of coding turn in a thread; while Bridge::run is active,
+        // `bridge.context_usage` must observe 150,000 / 1,007,997 without blocking.
+        let b_run = Arc::clone(&bridge);
+        let m_run = model.clone();
+        let c_run = context.clone();
+        let o_run = options.clone();
+        let worker = thread::spawn(move || {
+            let mut sink = agents::test_support::Collected::default();
+            let step = b_run.run(&m_run, &c_run, &o_run, &mut sink);
+            (step, sink)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_mid_turn = None;
+        while std::time::Instant::now() < deadline {
+            let u = bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx");
+            if u == Some(ContextUsage {
+                occupancy: ContextOccupancy::Measured(150_000),
+                window: Some(1_007_997),
+            }) {
+                saw_mid_turn = u;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_mid_turn.is_some(),
+            "expected non-blocking mid-turn occupancy 150,000 / 1,007,997"
+        );
+
+        // Release mid-turn auto-compaction and tool completion.
+        {
+            let (lock_flag, cv) = &*release_turn;
+            *lock_flag.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let (step, sink) = worker.join().expect("worker joined");
+        assert_eq!(step, Ok(agents::Step::Tools));
+        bridge
+            .made_call(&sink.tools()[0].0, &options.cancellation)
+            .expect("tool result");
+        let mut second = agents::test_support::Collected::default();
+        assert_eq!(
+            bridge.run(&model, &context, &options, &mut second),
+            Ok(agents::Step::Done)
+        );
+        // Occupancy refreshed immediately to 29,000 (not 150,000 and not 348,215!).
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
+            Some(ContextUsage {
+                occupancy: ContextOccupancy::Measured(29_000),
+                window: Some(1_007_997),
+            })
+        );
+        // Wrong model id does not receive this session's context usage.
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "other-model", "sess-bridge-ctx"),
+            None
+        );
+
+        // Role::Consult on the SAME session_id must NOT overwrite coding session context.
+        let consult_ctx = llm::Context {
+            system_prompt: "review".to_owned(),
+            messages: vec![agents::test_support::user("check")],
+            tools: Vec::new(),
+        };
+        let mut consult_sink = agents::test_support::Collected::default();
+        assert_eq!(
+            bridge.run(&model, &consult_ctx, &options, &mut consult_sink),
+            Ok(agents::Step::Done)
+        );
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
+            Some(ContextUsage {
+                occupancy: ContextOccupancy::Measured(29_000),
+                window: Some(1_007_997),
+            }),
+            "consultation must never overwrite coding session context usage"
+        );
+
+        // GoshCoder-initiated /compact refreshes occupancy immediately and states origin.
+        let told = bridge
+            .compact(PROVIDER_ID, "sess-bridge-ctx", "", &|| false)
+            .expect("compact");
+        assert!(
+            told.contains("at GoshCoder's request") && told.contains("29,000 → 14,500 tokens"),
+            "{told}"
+        );
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
+            Some(ContextUsage {
+                occupancy: ContextOccupancy::Measured(14_500),
+                window: Some(1_007_997),
+            })
+        );
+
+        // Resting idle preserves the last known snapshot until resumed; close_all clears it.
+        assert!(bridge.rest_idle(Duration::ZERO) >= 1);
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
+            Some(ContextUsage {
+                occupancy: ContextOccupancy::Measured(14_500),
+                window: Some(1_007_997),
+            })
+        );
+        bridge.close_all();
+        assert_eq!(
+            bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
+            None
+        );
     }
 }

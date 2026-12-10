@@ -595,6 +595,7 @@ fn summary_attempt(
                 session_id: source_agent.session_id(),
                 assistant_event_listener: None,
                 required_auth: None,
+                has_steering: None,
             },
         )
     }))

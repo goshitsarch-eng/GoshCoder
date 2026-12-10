@@ -63,6 +63,8 @@ const IDLE_TURNS_BEFORE_PAUSE: u32 = 2;
 /// What is remembered of a loop between two turn ends.
 #[derive(Default)]
 struct Progress {
+    /// The loop name this progress belongs to; switching loops resets it.
+    loop_name: Option<String>,
     /// Whether the primary ran any tool since the loop last moved on.
     acted: bool,
     /// Turns in a row that ended without one.
@@ -429,6 +431,12 @@ fn turn_end_step(
         Ok(Some(state)) if state.status == ralph::LoopStatus::Active => state,
         _ => return None,
     };
+    if progress.loop_name.as_deref() != Some(state.name.as_str()) {
+        *progress = Progress {
+            loop_name: Some(state.name.clone()),
+            ..Progress::default()
+        };
+    }
     let called_tool = assistant
         .content
         .iter()
@@ -438,8 +446,6 @@ fn turn_end_step(
         crate::stream::STOP_ABORTED | crate::stream::STOP_ERROR
     );
     let marker = ralph::has_complete_marker(assistant);
-    // A claim made earlier in this iteration and held still stands.
-    let claimed = marker || progress.claimed == Some(state.iteration);
     if progress
         .claimed
         .is_some_and(|iteration| iteration != state.iteration)
@@ -453,13 +459,12 @@ fn turn_end_step(
         }))
     };
     if stopped {
-        // An interrupted turn decides nothing; a claim it made is kept.
-        if marker {
-            progress.claimed = Some(state.iteration);
-            return keep(state, None);
-        }
+        // An interrupted or failed turn decides nothing and must not latch
+        // a completion claim onto future turns.
         return None;
     }
+    // A claim made earlier in this iteration and held still stands.
+    let claimed = marker || progress.claimed == Some(state.iteration);
     if called_tool {
         // Not the end of the primary's turn. A marker beside a tool call is
         // a claim to weigh when the turn is over.
@@ -468,6 +473,21 @@ fn turn_end_step(
             return keep(state, None);
         }
         return None;
+    }
+    let driven = queue
+        .model()
+        .is_some_and(|model| crate::agents::is_agent_api(&model.api));
+    // If a coding agent explicitly reports it is blocked (even after an
+    // earlier held completion claim), pause rather than completing the loop.
+    if driven && ralph::has_blocked_marker(assistant) {
+        *progress = Progress::default();
+        return Some(store.pause(&mut state).map(|()| Step {
+            notice: Some(format!(
+                "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
+                state.name, state.iteration, state.name
+            )),
+            prompt: None,
+        }));
     }
     let ask = |completing: bool| match checkpoint {
         Some(checkpoint) => checkpoint(assistant, completing),
@@ -509,21 +529,8 @@ fn turn_end_step(
     // A model that calls GoshCoder's tools moves the loop on with
     // `ralph_done`. Only a coding agent, which has no such tool, is moved on
     // here.
-    if !queue
-        .model()
-        .is_some_and(|model| crate::agents::is_agent_api(&model.api))
-    {
+    if !driven {
         return None;
-    }
-    if ralph::has_blocked_marker(assistant) {
-        *progress = Progress::default();
-        return Some(store.pause(&mut state).map(|()| Step {
-            notice: Some(format!(
-                "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
-                state.name, state.iteration, state.name
-            )),
-            prompt: None,
-        }));
     }
     match ask(false) {
         Clearance::Go => {}
@@ -836,6 +843,117 @@ mod tests {
 
         drop(integration);
         runtime.close().expect("close runtime");
+        fs::remove_dir_all(directory).expect("remove temporary directory");
+    }
+
+    #[test]
+    fn audit_ralph_progress_does_not_leak_between_loops_or_override_blocked_or_aborted_turns() {
+        let directory = temporary_directory();
+        let store = ralph::Store::new(&directory, "test-session");
+        let agent = agent::Agent::new(agent::AgentOptions {
+            initial_state: agent::InitialState {
+                model: llm::Model {
+                    provider: "muse-code".to_owned(),
+                    id: "default".to_owned(),
+                    api: crate::agents::API.to_owned(),
+                    ..llm::Model::default()
+                },
+                ..agent::InitialState::default()
+            },
+            ..agent::AgentOptions::default()
+        });
+        let queue = agent.weak_follow_up_queue();
+
+        // 1. Aborted turn emitting COMPLETE_MARKER must NOT latch `claimed`
+        // onto the next turn when the user did not let it finish.
+        store
+            .start(
+                "loop-a",
+                "task a",
+                ralph::LoopOptions {
+                    max_iterations: 5,
+                    ..ralph::LoopOptions::default()
+                },
+            )
+            .expect("start loop-a");
+        let mut progress = Progress::default();
+        let mut aborted = assistant_text(ralph::COMPLETE_MARKER);
+        aborted.stop_reason = crate::stream::STOP_ABORTED.to_owned();
+        let go: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Go));
+        let stop: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Stop));
+        let _ = turn_end_step(&store, &queue, &aborted, &go, &mut progress);
+        assert!(
+            progress.claimed.is_none(),
+            "aborted turn must not latch completion claim for subsequent turns"
+        );
+
+        // 2. Claimed completion on loop-a (held at iteration 1), then loop-a
+        // is cancelled and loop-b starts at iteration 1: loop-b must NOT
+        // inherit loop-a's completion claim!
+        let _ = turn_end_step(
+            &store,
+            &queue,
+            &assistant_text(ralph::COMPLETE_MARKER),
+            &stop,
+            &mut progress,
+        );
+        assert_eq!(progress.claimed, Some(1));
+        store.stop(Some("loop-a")).expect("stop loop-a");
+        store
+            .start(
+                "loop-b",
+                "task b",
+                ralph::LoopOptions {
+                    max_iterations: 5,
+                    ..ralph::LoopOptions::default()
+                },
+            )
+            .expect("start loop-b");
+        progress.acted = true;
+        let _ = turn_end_step(
+            &store,
+            &queue,
+            &assistant_text("Finished step 1 of loop-b, continuing."),
+            &go,
+            &mut progress,
+        );
+        let state_b = store
+            .load("loop-b", false)
+            .expect("load loop-b")
+            .expect("loop-b exists");
+        assert_eq!(
+            state_b.status,
+            ralph::LoopStatus::Active,
+            "loop-b must advance, not inherit loop-a's claimed completion: {state_b:?}"
+        );
+        assert_eq!(state_b.iteration, 2);
+
+        // 3. Agent claims COMPLETE, is held (e.g. stale evidence), then hits a
+        // blocker and emits BLOCKED_MARKER: must pause, NOT complete!
+        let _ = turn_end_step(
+            &store,
+            &queue,
+            &assistant_text(ralph::COMPLETE_MARKER),
+            &stop,
+            &mut progress,
+        );
+        let _ = turn_end_step(
+            &store,
+            &queue,
+            &assistant_text(&format!("Need credentials. {}", ralph::BLOCKED_MARKER)),
+            &go,
+            &mut progress,
+        );
+        let state_b = store
+            .load("loop-b", false)
+            .expect("load loop-b")
+            .expect("loop-b exists");
+        assert_eq!(
+            state_b.status,
+            ralph::LoopStatus::Paused,
+            "BLOCKED_MARKER must pause even after an earlier held COMPLETE claim: {state_b:?}"
+        );
+
         fs::remove_dir_all(directory).expect("remove temporary directory");
     }
 }

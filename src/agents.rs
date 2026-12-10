@@ -424,7 +424,37 @@ pub enum Event {
     /// How many tokens the agent says the context of the model in use
     /// holds, where it says.
     Window(u64),
+    /// Live context occupancy and effective window reported by the agent.
+    Context(ContextUsage),
     Finished(Finish),
+}
+
+/// Active context occupancy as reported by a coding agent, distinct from
+/// transcript-based estimation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ContextOccupancy {
+    /// The agent has not reported a live occupancy figure yet.
+    #[default]
+    Unreported,
+    /// The agent reported this active context occupancy in tokens.
+    Measured(u64),
+    /// The agent compacted its context, invalidating earlier occupancy
+    /// figures, and has not yet reported a post-compaction token count.
+    UnknownAfterCompaction,
+}
+
+/// Live context occupancy and effective context-window size reported by an
+/// agent session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ContextUsage {
+    pub occupancy: ContextOccupancy,
+    pub window: Option<u64>,
+}
+
+/// Reads the latest context usage a session has observed from its agent,
+/// including notifications arriving mid-turn or between turns.
+pub trait LiveContext: Send + Sync {
+    fn context(&self) -> ContextUsage;
 }
 
 /// The ends of calls a session left running, reported while no turn was
@@ -432,6 +462,12 @@ pub enum Event {
 pub trait BackgroundEnds: Send + Sync {
     /// Takes what has been reported since this was last asked.
     fn take(&self) -> Vec<ToolEnd>;
+
+    /// Reports that the underlying agent or session closed and will never
+    /// deliver further background completions.
+    fn closed(&self) -> Option<Failure> {
+        None
+    }
 }
 
 /// A [`Sink`] that knows whether anything has been said through it.
@@ -547,6 +583,10 @@ pub trait Session: Send {
     /// that does not report such ends at all: what it leaves running is
     /// known to have started, and no more.
     fn background(&self) -> Option<Arc<dyn BackgroundEnds>> {
+        None
+    }
+    /// Live context usage reported by this session outside or during a turn.
+    fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
         None
     }
     /// Ends it, stopping whatever runs.
@@ -935,6 +975,8 @@ struct Turn {
     /// context sizes agents report are kept, by that.
     model: String,
     windows: Windows,
+    /// Per-session live context state for coding turns (`None` for consult).
+    context: Option<Arc<Mutex<SessionContext>>>,
     /// The calls the agent's session has left running, by the agent's id
     /// for each: shared with the session's other turns.
     background: Book,
@@ -975,9 +1017,50 @@ impl Control for WatchControl {
 /// The context size each agent has reported for a model, by `provider/id`.
 type Windows = Arc<Mutex<BTreeMap<String, u64>>>;
 
+/// Latest live context state for one coding session, readable without locking
+/// [`Live`].
+#[derive(Default)]
+struct SessionContext {
+    model: String,
+    source: Option<Arc<dyn LiveContext>>,
+    fallback: ContextUsage,
+}
+
+impl SessionContext {
+    fn current(&self) -> ContextUsage {
+        let Some(source) = &self.source else {
+            return self.fallback;
+        };
+        let live = source.context();
+        if live.occupancy != ContextOccupancy::Unreported {
+            live
+        } else {
+            ContextUsage {
+                occupancy: self.fallback.occupancy,
+                window: live.window.or(self.fallback.window),
+            }
+        }
+    }
+
+    fn apply_event(&mut self, usage: ContextUsage) {
+        if usage.occupancy != ContextOccupancy::Unreported {
+            self.fallback.occupancy = usage.occupancy;
+        }
+        self.fallback.window = usage.window.filter(|&tokens| tokens > 0);
+    }
+}
+
+/// One call an agent left running in the background. `wait` is true until
+/// the user explicitly stops or supersedes the wait for it: even then the
+/// entry is kept so a completion arriving later is still reported.
+struct BackgroundCall {
+    start: ToolStart,
+    wait: bool,
+}
+
 /// The calls an agent session has left running in the background, by the
 /// agent's id for each, as each was started.
-type Book = Arc<Mutex<BTreeMap<String, ToolStart>>>;
+type Book = Arc<Mutex<BTreeMap<String, BackgroundCall>>>;
 
 /// The call that reports how one left running ended: it is recorded as a
 /// call of its own, like the one that started the command, and names that
@@ -1006,16 +1089,50 @@ fn background_end(start: &ToolStart, end: ToolEnd, confirmed: bool) -> (ToolStar
 
 impl Turn {
     fn apply(&self, event: Event) {
+        match event {
+            Event::Window(tokens) => {
+                if tokens > 0 {
+                    lock(&self.windows).insert(self.model.clone(), tokens);
+                    if let Some(context) = &self.context {
+                        lock(context).fallback.window = Some(tokens);
+                    }
+                }
+                return;
+            }
+            Event::Context(usage) => {
+                if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+                    lock(&self.windows).insert(self.model.clone(), window);
+                }
+                if let Some(context) = &self.context {
+                    lock(context).apply_event(usage);
+                }
+                return;
+            }
+            _ => {}
+        }
         let mut state = lock(&self.state);
         match event {
             Event::Text(delta) => state.say(&delta),
             Event::Thinking(delta) => state.think(&delta),
             Event::ToolStarted(mut start) => {
-                if let Activity::Edit { path }
-                | Activity::Write { path }
-                | Activity::Read { path } = &mut start.activity
-                {
-                    *path = workspace_path(path, &self.workspace);
+                match &mut start.activity {
+                    Activity::Edit { path }
+                    | Activity::Write { path }
+                    | Activity::Read { path } => {
+                        *path = workspace_path(path, &self.workspace);
+                    }
+                    Activity::Search { .. } => {
+                        if let Some(path) = start
+                            .arguments
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .filter(|path| !path.is_empty())
+                            .map(|path| workspace_path(path, &self.workspace))
+                        {
+                            start.arguments.insert("path".to_owned(), json!(path));
+                        }
+                    }
+                    _ => {}
                 }
                 let known = state
                     .tools
@@ -1052,13 +1169,19 @@ impl Turn {
                 if background
                     && let Some(tool) = state.tools.iter().find(|tool| tool.start.id == id)
                 {
-                    lock(&self.background).insert(id, tool.start.clone());
+                    lock(&self.background).insert(
+                        id,
+                        BackgroundCall {
+                            start: tool.start.clone(),
+                            wait: true,
+                        },
+                    );
                 }
             }
             Event::BackgroundFinished(end) => {
                 // The end of a call nobody remembers leaving is nobody's.
-                if let Some(start) = lock(&self.background).remove(&end.id) {
-                    let (start, end) = background_end(&start, end, true);
+                if let Some(entry) = lock(&self.background).remove(&end.id) {
+                    let (start, end) = background_end(&entry.start, end, true);
                     state.start_tool(start, Some(end));
                 }
             }
@@ -1069,11 +1192,7 @@ impl Turn {
             }
             Event::Settled { id } => state.asks.retain(|ask| ask.id != id),
             Event::Notice(text) => state.say(&format!("\n\n> {text}\n\n")),
-            Event::Window(tokens) => {
-                if tokens > 0 {
-                    lock(&self.windows).insert(self.model.clone(), tokens);
-                }
-            }
+            Event::Window(_) | Event::Context(_) => unreachable!("handled above"),
             Event::Finished(finish) => {
                 if state.finish.is_none() {
                     state.finish = Some(finish);
@@ -1154,6 +1273,9 @@ struct Live {
     /// What the agent is told when its next turn is started for it because
     /// what it left running has ended.
     resumes_with: Option<String>,
+    /// Live context usage for this session, shared with [`Bridge::contexts`]
+    /// for coding sessions so reads never contend on [`Live`].
+    context: Arc<Mutex<SessionContext>>,
 }
 
 impl Live {
@@ -1175,6 +1297,7 @@ impl Live {
             told_of_advisor: false,
             background: Book::default(),
             resumes_with: None,
+            context: Arc::new(Mutex::new(SessionContext::default())),
         }
     }
 
@@ -1192,6 +1315,10 @@ impl Live {
     fn rest(&mut self) {
         self.turn = None;
         if let Some(mut session) = self.session.take() {
+            let mut ctx = lock(&self.context);
+            ctx.fallback = ctx.current();
+            ctx.source = None;
+            drop(ctx);
             session.close();
             self.rested = true;
         }
@@ -1208,6 +1335,7 @@ impl Live {
         if let Some(mut session) = self.session.take() {
             session.close();
         }
+        *lock(&self.context) = SessionContext::default();
         self.users = 0;
         self.digest.clear();
         self.resumed = false;
@@ -1267,8 +1395,14 @@ pub const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 pub struct Bridge {
     drivers: Vec<Arc<dyn Driver>>,
     live: Mutex<BTreeMap<String, Arc<Mutex<Live>>>>,
+    /// Per-coding-session live context state, indexed by `provider|coding|session`.
+    /// Separate from `live` so UI frames can read without locking a running turn.
+    contexts: Mutex<BTreeMap<String, Arc<Mutex<SessionContext>>>>,
     /// Tool calls handed to the agent loop, by the id they were given.
     calls: Mutex<BTreeMap<String, Arc<Turn>>>,
+    /// Active coding-agent turns (weak refs so lock ordering never nests
+    /// `self.live` when checking for finished unobserved tool calls).
+    coding_turns: Mutex<BTreeMap<String, std::sync::Weak<Turn>>>,
     asker: Mutex<Option<Asker>>,
     /// Where agent session ids are remembered between runs.
     memory: Mutex<Option<PathBuf>>,
@@ -1308,7 +1442,9 @@ impl Bridge {
         Self {
             drivers,
             live: Mutex::new(BTreeMap::new()),
+            contexts: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(BTreeMap::new()),
+            coding_turns: Mutex::new(BTreeMap::new()),
             asker: Mutex::new(None),
             memory: Mutex::new(None),
             workspace: Mutex::new(None),
@@ -1325,6 +1461,45 @@ impl Bridge {
             #[cfg(test)]
             watch_lag: Mutex::new(Duration::ZERO),
         }
+    }
+
+    fn track_turn(&self, key: &str, turn: Option<&Arc<Turn>>) {
+        let mut turns = lock(&self.coding_turns);
+        match turn {
+            Some(turn) if turn.role == Role::Coding => {
+                turns.insert(key.to_owned(), Arc::downgrade(turn));
+            }
+            _ => {
+                turns.remove(key);
+            }
+        }
+    }
+
+    /// Whether any active coding-agent turn has a tool call that has already
+    /// finished in the agent (`tool.end.is_some()`) and has not yet been
+    /// handed to and observed by the agent loop. Used by the persistent MCP
+    /// advisor relay so an immediate `consult_advisor` call cannot race ahead
+    /// of freshly finished edits or checks.
+    pub fn has_finished_unobserved_call(&self, in_flight: &BTreeSet<String>) -> bool {
+        let turns: Vec<Arc<Turn>> = {
+            let mut turns = lock(&self.coding_turns);
+            turns.retain(|_, weak| weak.strong_count() > 0);
+            turns
+                .values()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        let pending: BTreeSet<String> = lock(&self.calls).keys().cloned().collect();
+        turns.into_iter().any(|turn| {
+            let state = lock(&turn.state);
+            state.tools.iter().any(|tool| {
+                if tool.end.is_none() {
+                    return false;
+                }
+                let id = call_id(&tool.start.id);
+                !tool.handed || pending.contains(&id) || in_flight.contains(&id)
+            })
+        })
     }
 
     /// How long the end of a command an agent left running is waited for
@@ -1554,6 +1729,7 @@ impl Bridge {
         for live in sessions.into_values() {
             lock(&live).close();
         }
+        lock(&self.contexts).clear();
         lock(&self.calls).clear();
     }
 
@@ -1721,10 +1897,17 @@ impl Bridge {
                 && digest(&users[..live.users]) == live.digest;
             if lost_session {
                 live.close();
+                self.track_turn(&key, None);
                 live.forgotten = true;
             } else if waiting {
+                if let Some(ended) = lock(&turn.resumes).take() {
+                    live.resumes_with = Some(ended);
+                }
                 live.turn = None;
-                sink.text("\n\n").map_err(Stop::Failed)?;
+                self.track_turn(&key, None);
+                if sink.any {
+                    sink.text("\n\n").map_err(Stop::Failed)?;
+                }
             } else {
                 break;
             }
@@ -1744,6 +1927,15 @@ impl Bridge {
         // the request. Each of these begins another turn and is looked at
         // again when that one is over.
         while matches!(step, Ok(Step::Done)) && role == Role::Coding {
+            // If the user queued a message while waiting on a background
+            // command, stop waiting here so the agent loop delivers it at
+            // once (carrying along any background summary already gathered).
+            if options.has_steering.as_ref().is_some_and(|check| check()) {
+                if let Some(ended) = lock(&turn.resumes).take() {
+                    live.resumes_with = Some(ended);
+                }
+                break;
+            }
             let next = if let Some(ended) = lock(&turn.resumes).take() {
                 // A wait on what the agent left running is over, with
                 // something to tell it: its next turn is started for it.
@@ -1755,7 +1947,7 @@ impl Bridge {
             } else if users.len() > live.users && digest(&users[..live.users]) == live.digest {
                 // The user said something while a wait was on: it is sent.
                 None
-            } else if let Some(watch) = self.watch(&mut live, &turn) {
+            } else if let Some(watch) = self.watch(&mut live, &turn, options.has_steering.clone()) {
                 // The agent's turn is over and it left a command running
                 // whose end it will report: the turn's last words are a
                 // report on the way, not the end of the work. The run
@@ -1772,10 +1964,12 @@ impl Bridge {
             turn = match next {
                 Some(watch) => {
                     live.turn = Some(Arc::clone(&watch));
+                    self.track_turn(&key, Some(&watch));
                     watch
                 }
                 None => {
                     live.turn = None;
+                    self.track_turn(&key, None);
                     self.start_turn(
                         driver,
                         &mut live,
@@ -1791,7 +1985,10 @@ impl Bridge {
             step = self.next_step(&turn, &options.cancellation, sink);
         }
         match &step {
-            Ok(Step::Done) => live.turn = None,
+            Ok(Step::Done) => {
+                live.turn = None;
+                self.track_turn(&key, None);
+            }
             Ok(Step::Tools) => {}
             Err(Stop::Cancelled) => {
                 // An agent that did not stop in time is closed; the next
@@ -1802,6 +1999,7 @@ impl Bridge {
                 } else {
                     live.close();
                 }
+                self.track_turn(&key, None);
             }
             Err(Stop::Failed(_)) => {
                 live.turn = None;
@@ -1809,6 +2007,7 @@ impl Bridge {
                 if turn.abandoned.load(Ordering::Acquire) {
                     live.close();
                 }
+                self.track_turn(&key, None);
             }
         }
         step
@@ -1822,13 +2021,19 @@ impl Bridge {
     /// running, when [`Self::set_background_wait`]'s limit has passed (what
     /// is still running is then recorded as unconfirmed), when the run is
     /// stopped, or when the user says something.
-    fn watch(&self, live: &mut Live, ended: &Arc<Turn>) -> Option<Arc<Turn>> {
+    fn watch(
+        &self,
+        live: &mut Live,
+        ended: &Arc<Turn>,
+        has_steering: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Option<Arc<Turn>> {
         let ends = live.session.as_ref()?.background()?;
         let running = lock(&live.background)
             .values()
-            .map(|start| match &start.activity {
+            .filter(|entry| entry.wait)
+            .map(|entry| match &entry.start.activity {
                 Activity::Shell { command } => format!("`{}`", clip(command, 120)),
-                _ => format!("`{}`", start.name),
+                _ => format!("`{}`", entry.start.name),
             })
             .collect::<Vec<_>>();
         if running.is_empty() {
@@ -1851,6 +2056,7 @@ impl Bridge {
             later: AtomicBool::new(false),
             model: ended.model.clone(),
             windows: Arc::clone(&ended.windows),
+            context: None,
             background: Arc::clone(&live.background),
             resumes: Mutex::new(None),
         });
@@ -1874,9 +2080,9 @@ impl Bridge {
                 for end in ends.take() {
                     let command = lock(&watching.background)
                         .get(&end.id)
-                        .map(|start| match &start.activity {
+                        .map(|entry| match &entry.start.activity {
                             Activity::Shell { command } => command.clone(),
-                            _ => start.name.clone(),
+                            _ => entry.start.name.clone(),
                         });
                     if let Some(command) = command {
                         told.push(format!(
@@ -1896,21 +2102,46 @@ impl Bridge {
                     }
                     watching.apply(Event::BackgroundFinished(end));
                 }
-                if lock(&watching.background).is_empty() {
+                if !lock(&watching.background).values().any(|entry| entry.wait) {
                     break Outcome::Completed;
                 }
+                if let Some(failure) = ends.closed() {
+                    watching.abandoned.store(true, Ordering::Release);
+                    break Outcome::Failed(failure);
+                }
                 if control.stopped.load(Ordering::Acquire) {
+                    for entry in lock(&watching.background).values_mut() {
+                        entry.wait = false;
+                    }
                     break Outcome::Cancelled;
                 }
-                if control.released.load(Ordering::Acquire) {
+                if control.released.load(Ordering::Acquire)
+                    || has_steering.as_ref().is_some_and(|check| check())
+                {
+                    for entry in lock(&watching.background).values_mut() {
+                        entry.wait = false;
+                    }
                     break Outcome::Completed;
                 }
                 if started.elapsed() >= limit {
                     // Given up on: neither a pass nor a failure, and
                     // recorded as neither.
-                    let left = std::mem::take(&mut *lock(&watching.background));
+                    let mut left = Vec::new();
+                    {
+                        let mut book = lock(&watching.background);
+                        let timed_out = book
+                            .iter()
+                            .filter(|(_, entry)| entry.wait)
+                            .map(|(id, _)| id.clone())
+                            .collect::<Vec<_>>();
+                        for id in timed_out {
+                            if let Some(entry) = book.remove(&id) {
+                                left.push(entry.start);
+                            }
+                        }
+                    }
                     let minutes = limit.as_secs().div_ceil(60).max(1);
-                    for start in left.into_values() {
+                    for start in left {
                         let command = match &start.activity {
                             Activity::Shell { command } => command.clone(),
                             _ => start.name.clone(),
@@ -1960,6 +2191,31 @@ impl Bridge {
         lock(&self.windows)
             .get(&format!("{provider}/{model}"))
             .copied()
+    }
+
+    /// Live context occupancy and effective context-window size reported by
+    /// the coding agent session for `(provider, model, session_id)`, when
+    /// available. Reads without locking [`Live`], so UI frames can query it
+    /// while a turn or compaction is running.
+    pub fn context_usage(
+        &self,
+        provider: &str,
+        model: &str,
+        session_id: &str,
+    ) -> Option<ContextUsage> {
+        let session_key = if session_id.is_empty() {
+            "unsaved"
+        } else {
+            session_id
+        };
+        let key = format!("{provider}|{}|{session_key}", Role::Coding.as_str());
+        let entry = lock(&self.contexts).get(&key).cloned()?;
+        let ctx = lock(&entry);
+        if ctx.model != model {
+            return None;
+        }
+        let usage = ctx.current();
+        (usage.occupancy != ContextOccupancy::Unreported || usage.window.is_some()).then_some(usage)
     }
 
     /// Has the agent working in this conversation compact its own context,
@@ -2015,6 +2271,13 @@ impl Bridge {
                 Ok(Event::Notice(text)) => notes.push(text),
                 Ok(Event::Window(tokens)) if tokens > 0 => {
                     lock(&self.windows).insert(format!("{provider}/{}", live.model), tokens);
+                    lock(&live.context).fallback.window = Some(tokens);
+                }
+                Ok(Event::Context(usage)) => {
+                    if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+                        lock(&self.windows).insert(format!("{provider}/{}", live.model), window);
+                    }
+                    lock(&live.context).apply_event(usage);
                 }
                 // Compacting changes nothing outside the agent; anything it
                 // asks on the way is not for this.
@@ -2143,6 +2406,11 @@ impl Bridge {
             && users.len() >= live.users
             && digest(&users[..live.users]) == live.digest)
             .then(|| (live.agent_session.clone(), live.users));
+        let kept_context = (live.session.is_none()
+            && live.rested
+            && role == Role::Coding
+            && live.model == model.id)
+            .then(|| lock(&live.context).current());
         if !same {
             // A change of model continues the agent's session under the new
             // one; a different conversation starts another.
@@ -2197,12 +2465,25 @@ impl Bridge {
                 Err(failure) => return Err(failed(failure)),
             };
             live.agent_session = session.id();
+            let live_context = session.live_context();
             live.session = Some(session);
             live.permissions = permissions;
             live.servers.clone_from(&servers);
             widened = permissions == Permissions::Full;
             live.model = model.id.clone();
             live.digest = digest(&users[..live.users]);
+            if role == Role::Coding {
+                let mut ctx = lock(&live.context);
+                ctx.model = model.id.clone();
+                ctx.source = live_context;
+                ctx.fallback = if live.resumed {
+                    kept_context.unwrap_or_default()
+                } else {
+                    ContextUsage::default()
+                };
+                drop(ctx);
+                lock(&self.contexts).insert(key.to_owned(), Arc::clone(&live.context));
+            }
         }
 
         // What is new to the agent. A session that has the conversation so
@@ -2368,6 +2649,7 @@ impl Bridge {
             later: AtomicBool::new(false),
             model: format!("{}/{}", model.provider, model.id),
             windows: Arc::clone(&self.windows),
+            context: (role == Role::Coding).then(|| Arc::clone(&live.context)),
             background: Arc::clone(&live.background),
             resumes: Mutex::new(None),
         });
@@ -2430,6 +2712,7 @@ impl Bridge {
             )))));
         });
         live.turn = Some(Arc::clone(&turn));
+        self.track_turn(key, Some(&turn));
         Ok(turn)
     }
 
@@ -3314,10 +3597,15 @@ pub fn workspace_path(path: &str, workspace: &Path) -> String {
         .into_iter()
         .flatten()
         .find_map(|root| path_under(given, root, cfg!(windows)))
-        .filter(|inside| !inside.as_os_str().is_empty())
         .map_or_else(
             || path.to_owned(),
-            |inside| inside.to_string_lossy().into_owned(),
+            |inside| {
+                if inside.as_os_str().is_empty() {
+                    ".".to_owned()
+                } else {
+                    inside.to_string_lossy().into_owned()
+                }
+            },
         )
 }
 
@@ -3989,6 +4277,7 @@ pub mod test_support {
             session_id: session.to_owned(),
             assistant_event_listener: None,
             required_auth: None,
+            has_steering: None,
         }
     }
 
@@ -6276,5 +6565,145 @@ mod tests {
         assert_eq!(line_diff("same\n", "same\n"), "");
         assert_eq!(clip_lines("a\nb\nc\nd", 2), "a\nb\n… 2 more lines");
         assert_eq!(clip_lines("a\nb", 2), "a\nb");
+    }
+
+    #[test]
+    fn audit_search_tool_relativizes_workspace_path_and_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-agents-search-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(dir.join("src")).expect("dir");
+        let inside = dir.join("src").to_string_lossy().into_owned();
+        let root = dir.to_string_lossy().into_owned();
+        let (bridge, _board) = bridge(ScriptedDriver::new(Arc::new(move |_, events, _| {
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "s1".to_owned(),
+                name: "Grep".to_owned(),
+                arguments: BTreeMap::from([
+                    ("pattern".to_owned(), json!("TODO")),
+                    ("path".to_owned(), json!(inside.clone())),
+                ]),
+                activity: Activity::Search {
+                    pattern: "TODO".to_owned(),
+                },
+                label: String::new(),
+            }));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "s1".to_owned(),
+                output: "match".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "s2".to_owned(),
+                name: "Grep".to_owned(),
+                arguments: BTreeMap::from([
+                    ("pattern".to_owned(), json!("fn")),
+                    ("path".to_owned(), json!(root.clone())),
+                ]),
+                activity: Activity::Search {
+                    pattern: "fn".to_owned(),
+                },
+                label: String::new(),
+            }));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "s2".to_owned(),
+                output: "match".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(done());
+        })));
+        bridge.set_workspace(Some(dir.clone()));
+        let context = coding(vec![user("search")]);
+        let options = options("s-search");
+        let mut paths = Vec::new();
+        while paths.len() < 2 {
+            let (step, wrote) = run(&bridge, &context, &options);
+            assert_eq!(step, Ok(Step::Tools));
+            for item in &wrote.wrote {
+                if let Wrote::Tool { id, arguments, .. } = item {
+                    if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                        paths.push(path.to_owned());
+                    }
+                    bridge
+                        .await_call(id, &options.cancellation, &no_update())
+                        .expect("search tool");
+                }
+            }
+        }
+        assert_eq!(paths, vec!["src".to_owned(), ".".to_owned()]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_multi_background_steer_preserves_completed_command_summary() {
+        let mut driver = ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text.contains("user steer") {
+                let _ = events.send(Event::Text("got steer".to_owned()));
+                let _ = events.send(done());
+                return;
+            }
+            let _ = events.send(Event::ToolStarted(shell("b1", "cargo test unit")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "b1".to_owned(),
+                output: "Running in the background.".to_owned(),
+                background: true,
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::ToolStarted(shell("b2", "cargo test slow")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "b2".to_owned(),
+                output: "Running in the background.".to_owned(),
+                background: true,
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text("Both running.".to_owned()));
+            let _ = events.send(done());
+        }));
+        driver.confirms = true;
+        let (bridge, board) = bridge(driver);
+        bridge.set_background_wait(Duration::from_secs(30));
+        let context = coding(vec![user("start both")]);
+        let options = options("s-steer");
+        // Drain initial b1 and b2 starts (they may arrive in one or two tool
+        // batches depending on thread scheduling).
+        let mut drained = Vec::new();
+        while drained.len() < 2 {
+            let (step, wrote) = run(&bridge, &context, &options);
+            assert_eq!(step, Ok(Step::Tools));
+            for (id, _) in wrote.tools() {
+                bridge
+                    .await_call(&id, &options.cancellation, &no_update())
+                    .expect("bg start");
+                drained.push(id);
+            }
+        }
+        assert_eq!(drained, vec!["ag_b1".to_owned(), "ag_b2".to_owned()]);
+        // Complete b1 while b2 keeps running.
+        lock(&board.ended).push(ToolEnd {
+            id: "b1".to_owned(),
+            output: "unit: 5 passed".to_owned(),
+            ..ToolEnd::default()
+        });
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        bridge
+            .await_call("ag_b1-end", &options.cancellation, &no_update())
+            .expect("b1 end");
+        // User speaks while watch is still waiting on b2.
+        let steered = coding(vec![
+            user("start both"),
+            reply("Both running."),
+            user("user steer: also check logs"),
+        ]);
+        let (step, _) = run(&bridge, &steered, &options);
+        assert_eq!(step, Ok(Step::Done));
+        let sent = lock(&board.sent).clone();
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(
+            sent[1].contains("unit: 5 passed") && sent[1].contains("user steer: also check logs"),
+            "b1 completion summary must not be dropped when user steers: {}",
+            sent[1]
+        );
     }
 }

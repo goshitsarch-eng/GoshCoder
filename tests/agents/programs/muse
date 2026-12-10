@@ -111,9 +111,22 @@ def tool(session, turn, name, args, output, status="completed", stream=True, **f
 
 
 def finish(session, turn, terminal="completed", error=None):
+    usage = {"inputTokens": 1200, "outputTokens": 140, "cachedTokens": 900, "reasoningTokens": 20}
+    if terminal == "completed":
+        notify("session/tokenUsage", {
+            "sessionId": session, "turnId": turn, "modelId": sessions.get(session, {}).get("model") or "muse-spark-1.3",
+            "promptTokens": 1200, "totalTokens": 1340, "usage": usage,
+            "cumulative": {"promptTokens": 1200, "outputTokens": 140, "totalTokens": 1340,
+                           "cachedTokens": 900, "reasoningTokens": 20, "completions": 1},
+            "sourceRange": {}, "viewCursor": "tu",
+        })
+        notify("session/contextUsage", {
+            "sessionId": session, "usedTokens": 1340, "windowTokens": 1007997, "pressure": "normal",
+            "sourceRange": {}, "viewCursor": "cu",
+        })
     params = {
         "sessionId": session, "turnId": turn, "terminal": terminal, "sourceRange": {}, "viewCursor": "end",
-        "usage": {"inputTokens": 1200, "outputTokens": 140, "cachedTokens": 900, "reasoningTokens": 20},
+        "usage": usage,
     }
     if error:
         params["error"] = error
@@ -422,13 +435,16 @@ def handle(message):
         send({"id": request, "result": {"usage": {"observedAtMs": int(time.time() * 1000), "tier": "everyday",
                                                  "window": {"usedPercent": 12, "resetsAtMs": 0, "windowDurationMins": 300},
                                                  "weekly": {"usedPercent": 4, "resetsAtMs": 0}}}})
-    elif method == "session/contextUsage":
-        send({"id": request, "result": {"windowTokens": 1048576, "usedTokens": 2100}})
     elif method == "session/compact":
-        send({"id": request, "result": {"commandId": params.get("commandId")}})
+        send({"id": request, "result": {"commandId": params.get("commandId"), "status": "accepted"}})
         item_id = str(uuid.uuid4())
         notify("item/started", item(params["sessionId"], "", item_id, "compaction", "inProgress", trigger="manual"))
-        notify("item/completed", item(params["sessionId"], "", item_id, "compaction", "completed", trigger="manual", outcome="compacted"))
+        notify("item/completed", item(params["sessionId"], "", item_id, "compaction", "completed", trigger="manual",
+                                      outcome="compacted", tokensBefore=1340, tokensAfter=320))
+        notify("session/contextUsage", {
+            "sessionId": params["sessionId"], "usedTokens": 320, "windowTokens": 1007997, "pressure": "normal",
+            "sourceRange": {}, "viewCursor": "cu-compact",
+        })
     elif method == "session/setApprovalMode":
         sessions[params["sessionId"]]["approvalMode"] = params.get("mode")
         send({"id": request, "result": {"applyOutcome": "completed", "commandId": params.get("commandId")}})

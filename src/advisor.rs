@@ -3672,6 +3672,7 @@ impl Service {
                 session_id: session_id.to_owned(),
                 assistant_event_listener: None,
                 required_auth: Some(mechanism),
+                has_steering: None,
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 responder(model, context, options)
@@ -3751,6 +3752,18 @@ impl Service {
                     .is_none_or(|bridge| bridge.made_call(&call.id, inner).is_ok());
                 if cancellation.is_cancelled() {
                     return Err(cancelled().into());
+                }
+                if timed_out.load(Ordering::Acquire) {
+                    stop_turn();
+                    return Err(Failure::new(
+                        FailureKind::Timeout,
+                        format!(
+                            "The advisor {} did not answer within {}s.",
+                            target.reference(),
+                            timeout.as_secs()
+                        ),
+                    )
+                    .into());
                 }
                 match kind {
                     Ok(what) => answered.read.push(what),
@@ -3943,18 +3956,51 @@ fn reading(call: &llm::ToolCall) -> Result<String, String> {
             let path = text("path");
             if is_secret_path(path) {
                 Err(format!("a search of {path}, which holds credentials"))
+            } else if !path.is_empty() && outside(path) {
+                Err(format!("a search of {path}, outside the project"))
             } else {
                 Ok(format!("searched for {}", clip_middle(text("pattern"), 80)))
             }
         }
         "bash" => {
             let command = text("command");
-            let secret = command
-                .split_whitespace()
-                .any(|word| is_secret_path(word.trim_matches(['"', '\'', ',', ';', '(', ')'])));
+            let touches_forbidden = command
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')' | '`')
+                })
+                .filter(|piece| !piece.is_empty())
+                .any(|piece| {
+                    let word = piece.trim_matches(['"', '\'', ',']);
+                    let mut candidates = vec![word];
+                    if let Some((_, value)) = word.split_once('=') {
+                        candidates.push(value.trim_matches(['"', '\'']));
+                    }
+                    if word.starts_with('-')
+                        && let Some((_, value)) = word.split_once(':')
+                    {
+                        candidates.push(value.trim_matches(['"', '\'']));
+                    }
+                    candidates
+                        .into_iter()
+                        .filter(|candidate| !candidate.is_empty())
+                        .any(|candidate| {
+                            let lower = candidate.to_ascii_lowercase();
+                            let home_var = candidate.starts_with("$HOME")
+                                || candidate.starts_with("${HOME")
+                                || lower == "$env:userprofile"
+                                || lower.starts_with("$env:userprofile/")
+                                || lower.starts_with("$env:userprofile\\")
+                                || lower.starts_with("%userprofile%");
+                            let device = matches!(
+                                candidate,
+                                "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+                            );
+                            is_secret_path(candidate) || home_var || (!device && outside(candidate))
+                        })
+                });
             // Every command on the line is one known to only read: not
             // merely none that is known to do more.
-            let looks_up = crate::advisor_policy::looks_up_only(command) && !secret;
+            let looks_up = crate::advisor_policy::looks_up_only(command) && !touches_forbidden;
             if looks_up {
                 Ok(format!("ran `{}`", clip_middle(command, 80)))
             } else {
@@ -4819,10 +4865,7 @@ mod tests {
         for (name, arguments) in [
             ("claude_read", json!({"path": "scripts/sanitize.py"})),
             ("claude_grep", json!({"pattern": "def main"})),
-            (
-                "claude_grep",
-                json!({"pattern": "TODO", "path": "/work/repo/src"}),
-            ),
+            ("claude_grep", json!({"pattern": "TODO", "path": "src"})),
             ("muse_read", json!({"path": "src/lib.rs"})),
             // As Windows names a file of the project.
             ("claude_read", json!({"path": "scripts\\sanitize.py"})),
@@ -6507,5 +6550,80 @@ mod tests {
             )
             .expect_err("nothing selected");
         assert_eq!(unconfigured.kind, FailureKind::NotConfigured);
+    }
+
+    #[test]
+    fn audit_reading_rejects_outside_grep_and_bash_and_unspaced_secret_paths() {
+        let call = |name: &str, arguments: Value| llm::ToolCall {
+            id: "c".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments
+                .as_object()
+                .expect("object")
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            ..llm::ToolCall::default()
+        };
+        for (name, arguments) in [
+            ("claude_grep", json!({"pattern": "root", "path": "/etc"})),
+            (
+                "claude_grep",
+                json!({"pattern": "secret", "path": "../other-repo"}),
+            ),
+            (
+                "claude_grep",
+                json!({"pattern": "token", "path": "~/.kube"}),
+            ),
+            ("codex_bash", json!({"command": "cat /etc/passwd"})),
+            ("codex_bash", json!({"command": "cat ../secret.txt"})),
+            ("codex_bash", json!({"command": "cat ~/.bashrc"})),
+            ("codex_bash", json!({"command": "cat .env|head -5"})),
+            ("codex_bash", json!({"command": "cat <.env"})),
+            ("codex_bash", json!({"command": "cat --file=.env"})),
+            ("codex_bash", json!({"command": "Get-Content -Path:.env"})),
+            ("codex_bash", json!({"command": "cat .env;echo ok"})),
+        ] {
+            assert!(
+                reading(&call(name, arguments.clone())).is_err(),
+                "expected rejection for {name} {arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_timeout_during_made_call_reports_timeout_not_misuse() {
+        let (service, mut settings, board, _bridge) =
+            agent_advisor(Arc::new(|_text, events, board| {
+                // Start a prohibited call that blocks until interrupted, so
+                // the consultation timeout fires while `made_call` waits.
+                let _ = events.send(Event::ToolStarted(ToolStart {
+                    id: "slow-bad".to_owned(),
+                    name: "Write".to_owned(),
+                    arguments: BTreeMap::new(),
+                    activity: Activity::Write {
+                        path: "src/fix.rs".to_owned(),
+                    },
+                    label: String::new(),
+                }));
+                board.interrupted();
+                let _ = events.send(Event::Finished(crate::agents::Finish {
+                    outcome: crate::agents::Outcome::Cancelled,
+                    usage: llm::Usage::default(),
+                }));
+            }));
+        settings.timeout_seconds = 1;
+        settings.retries = 0;
+        let failure = consult(&service, &settings).expect_err("must time out");
+        assert_eq!(
+            failure.kind,
+            FailureKind::Timeout,
+            "expected Timeout, got {failure:?}"
+        );
+        assert_eq!(
+            lock_plain(&board.sent).len(),
+            1,
+            "timeout must not trigger a tool-misuse correction attempt"
+        );
     }
 }

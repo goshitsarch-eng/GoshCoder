@@ -21,12 +21,12 @@
 //! `Agent → Tool → state → Agent` cycle cannot form.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -487,6 +487,16 @@ struct Active {
     cancellation: agent::CancellationToken,
 }
 
+#[derive(Default)]
+struct Observing {
+    /// Number of `ToolExecutionEnd` handlers currently running (including
+    /// outside-the-lock git checks).
+    active: usize,
+    /// Mirrored non-advisor tool call ids currently between
+    /// `ToolExecutionStart` and the end of `ToolExecutionEnd`.
+    in_flight: BTreeSet<String>,
+}
+
 struct Core {
     catalog: Catalog,
     cwd: PathBuf,
@@ -497,6 +507,11 @@ struct Core {
     planner: Mutex<Option<PlannerProbe>>,
     loop_probe: Mutex<Option<LoopProbe>>,
     active: Mutex<Option<Active>>,
+    /// Synchronization with mirrored tool observations so persistent MCP
+    /// `consult_advisor` calls wait for already-finished edits/checks.
+    observing: (Mutex<Observing>, Condvar),
+    #[cfg(test)]
+    bridge: Mutex<Option<Arc<crate::agents::Bridge>>>,
     /// Bumped when the session behind the runtime changes, so a
     /// consultation that was in flight does not land in another session.
     generation: AtomicU64,
@@ -587,6 +602,9 @@ impl AdvisorRuntime {
                 planner: Mutex::new(None),
                 loop_probe: Mutex::new(None),
                 active: Mutex::new(None),
+                observing: (Mutex::new(Observing::default()), Condvar::new()),
+                #[cfg(test)]
+                bridge: Mutex::new(None),
                 generation: AtomicU64::new(0),
             }),
             subscription: None,
@@ -691,7 +709,7 @@ impl AdvisorRuntime {
                     .unwrap_or_default(),
             );
             let update: agent::ToolUpdate = Arc::new(|_| {});
-            match core.consult_from_tool(cancellation, &arguments, &update) {
+            match core.consult_from_relay(cancellation, &arguments, &update) {
                 Ok(result) => crate::agents_relay::Advice {
                     text: result
                         .content
@@ -1419,6 +1437,13 @@ impl Core {
                 // A driven agent's first call of a task marks where the task
                 // started, as a gated call of GoshCoder's own does.
                 if crate::agents::is_mirrored(&event.tool_name) {
+                    if crate::agents::localized(&event.tool_name, &event.arguments).is_some()
+                        && !event.tool_call_id.is_empty()
+                    {
+                        lock(&self.observing.0)
+                            .in_flight
+                            .insert(event.tool_call_id.clone());
+                    }
                     self.note_task_base();
                 }
             }
@@ -1426,6 +1451,25 @@ impl Core {
                 // The advisor's own tools are not evidence about the work,
                 // and what the primary model wrote in them is its account.
                 if event.tool_name != TOOL_NAME && event.tool_name != RESPONSE_TOOL_NAME {
+                    struct ObserveGuard<'a> {
+                        observing: &'a (Mutex<Observing>, Condvar),
+                        call_id: &'a str,
+                    }
+                    impl Drop for ObserveGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut obs = lock(&self.observing.0);
+                            obs.active = obs.active.saturating_sub(1);
+                            if !self.call_id.is_empty() {
+                                obs.in_flight.remove(self.call_id);
+                            }
+                            self.observing.1.notify_all();
+                        }
+                    }
+                    lock(&self.observing.0).active += 1;
+                    let _guard = ObserveGuard {
+                        observing: &self.observing,
+                        call_id: &event.tool_call_id,
+                    };
                     let entry = describe_tool_call(event);
                     let localized = crate::agents::localized(&event.tool_name, &event.arguments);
                     // Which of the files it wrote are output and not the
@@ -1456,8 +1500,9 @@ impl Core {
                         match crate::agents::background_of(&event.arguments, event.result.as_ref())
                         {
                             // The agent moved the command to the background
-                            // and went on: it has started, not ended.
-                            crate::agents::Background::Started => state
+                            // and went on: it has started, not ended. A failed
+                            // or rejected start never launched one.
+                            crate::agents::Background::Started if !event.is_error => state
                                 .tracker
                                 .observe_background_start(&event.tool_call_id, &name, &arguments),
                             // How a command left running ended, or that the
@@ -1465,7 +1510,7 @@ impl Core {
                             crate::agents::Background::Ended { call, confirmed } => state
                                 .tracker
                                 .observe_background_end(&call, confirmed, event.is_error, &output),
-                            crate::agents::Background::No => {
+                            _ => {
                                 state.tracker.observe_call(
                                     &name,
                                     &arguments,
@@ -1720,6 +1765,12 @@ impl Core {
         });
         match self.consult(request, Origin::Primary, &cancellation, &|_| {}) {
             Ok(consulted) => {
+                // Nothing newly consulted or settled: the evidence did not
+                // change since the cached verdict, so neither queue another
+                // follow-up nor falsely clear an open objection.
+                if consulted.duplicate {
+                    return self.standing();
+                }
                 let budget = lock(&self.state).settings.max_response_tokens;
                 let advice = advisor::parse_advice(&consulted.record.advice);
                 self.notify(format!(
@@ -2045,15 +2096,93 @@ impl Core {
 
     // -- Consulting --------------------------------------------------------
 
+    #[cfg(test)]
+    fn set_bridge(&self, bridge: Arc<crate::agents::Bridge>) {
+        *lock(&self.bridge) = Some(bridge);
+    }
+
+    /// Waits (bounded) for any already-finished mirrored tool call to finish
+    /// passing through the bridge and `ToolExecutionEnd` observation before a
+    /// persistent MCP `consult_advisor` evaluates freshness or builds evidence.
+    /// When `settle` is true, also waits a brief quiescence window (75ms) while
+    /// a coding turn is active so tool-completion events arriving concurrently
+    /// on the agent's stdout/event stream have time to land before evaluating.
+    fn wait_for_observations(&self, cancellation: &agent::CancellationToken, settle: bool) {
+        #[cfg(test)]
+        let bridge = lock(&self.bridge).clone().or_else(crate::agents::bridge);
+        #[cfg(not(test))]
+        let bridge = crate::agents::bridge();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let quiet_window = if settle {
+            Duration::from_millis(75)
+        } else {
+            Duration::ZERO
+        };
+        let mut quiet_since: Option<Instant> = None;
+        let (mutex, condvar) = &self.observing;
+        let mut obs = lock(mutex);
+        loop {
+            if cancellation.is_cancelled() || Instant::now() >= deadline {
+                return;
+            }
+            let pending_in_bridge = bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.has_finished_unobserved_call(&obs.in_flight));
+            if obs.active == 0 && !pending_in_bridge {
+                if quiet_window.is_zero() {
+                    return;
+                }
+                let since = *quiet_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= quiet_window {
+                    return;
+                }
+            } else {
+                quiet_since = None;
+            }
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5));
+            obs = condvar
+                .wait_timeout(obs, slice)
+                .map_or_else(|poisoned| poisoned.into_inner().0, |(guard, _)| guard);
+        }
+    }
+
     fn consult_from_tool(
         &self,
         cancellation: &agent::CancellationToken,
         arguments: &BTreeMap<String, Value>,
         update: &agent::ToolUpdate,
     ) -> Result<agent::ToolResult, String> {
+        self.consult_tool_request(cancellation, arguments, update, false)
+    }
+
+    fn consult_from_relay(
+        &self,
+        cancellation: &agent::CancellationToken,
+        arguments: &BTreeMap<String, Value>,
+        update: &agent::ToolUpdate,
+    ) -> Result<agent::ToolResult, String> {
+        self.wait_for_observations(cancellation, true);
+        self.consult_tool_request(cancellation, arguments, update, true)
+    }
+
+    fn consult_tool_request(
+        &self,
+        cancellation: &agent::CancellationToken,
+        arguments: &BTreeMap<String, Value>,
+        update: &agent::ToolUpdate,
+        sync_observations: bool,
+    ) -> Result<agent::ToolResult, String> {
         let request = Request::from_arguments(arguments)?;
         let progress = |note: String| update(agent::ToolResult::text(note));
-        match self.consult(request, Origin::Primary, cancellation, &progress) {
+        match self.consult_inner(
+            request,
+            Origin::Primary,
+            cancellation,
+            &progress,
+            sync_observations,
+        ) {
             Ok(consulted) => Ok(advice_result(&consulted, &lock(&self.state).settings)),
             // Nothing was sent, and it is for the primary model to put
             // right: a refusal with the reason, not an advisor failure.
@@ -2170,6 +2299,17 @@ impl Core {
         cancellation: &agent::CancellationToken,
         progress: &dyn Fn(String),
     ) -> Result<Consulted, Refused> {
+        self.consult_inner(request, origin, cancellation, progress, false)
+    }
+
+    fn consult_inner(
+        &self,
+        request: Request,
+        origin: Origin,
+        cancellation: &agent::CancellationToken,
+        progress: &dyn Fn(String),
+        sync_observations: bool,
+    ) -> Result<Consulted, Refused> {
         let refuse = |failure: Failure| Refused {
             failure,
             paused: false,
@@ -2189,6 +2329,9 @@ impl Core {
             .then(|| planner.plan_path.clone())
             .filter(|path| !path.is_empty());
         let observed = self.observe_workspace(plan_path.as_deref());
+        if sync_observations {
+            self.wait_for_observations(cancellation, false);
+        }
 
         // Everything decided from the session's state, in one short lock.
         let (settings, context_seed, task, mandatory, evidence, consultation) = {
@@ -3175,7 +3318,17 @@ fn generated_candidates(
 ) -> Vec<String> {
     let text = |key: &str| arguments.get(key).and_then(Value::as_str);
     let named = match name {
-        "write" | "edit" => text("path").map(str::to_owned).into_iter().collect(),
+        "write" | "edit" => {
+            let mut paths: Vec<String> = text("path").map(str::to_owned).into_iter().collect();
+            if let Some(files) = arguments.get("files").and_then(Value::as_array) {
+                for file in files.iter().filter_map(Value::as_str) {
+                    if !paths.iter().any(|known| known == file) {
+                        paths.push(file.to_owned());
+                    }
+                }
+            }
+            paths
+        }
         "bash" => {
             let shell = crate::advisor_policy::analyze_shell(text("command").unwrap_or_default());
             if shell.opaque {
@@ -3209,6 +3362,9 @@ fn generated_paths(cwd: &Path, candidates: Vec<String>) -> Vec<String> {
 #[derive(Default)]
 struct GitAnswers {
     tracked: BTreeMap<String, bool>,
+    /// Set once `git ls-files` fails (e.g., outside a repository or timed out)
+    /// so later candidates in the same batch do not spawn wasted git calls.
+    unavailable: bool,
 }
 
 impl GitAnswers {
@@ -3219,6 +3375,9 @@ impl GitAnswers {
     /// Whether the project tracks `path`, or any file under it. Where git
     /// cannot say (no repository, no answer in time), it is taken to.
     fn tracks(&mut self, cwd: &Path, path: &str) -> bool {
+        if self.unavailable {
+            return true;
+        }
         if let Some(known) = self.tracked.get(path) {
             return *known;
         }
@@ -3226,8 +3385,13 @@ impl GitAnswers {
             return true;
         }
         let literal = format!(":(literal){path}");
-        let tracks = bounded_git(cwd, &["ls-files", "-z", "--", &literal], 8)
-            .is_none_or(|listed| !listed.trim_matches('\0').is_empty());
+        let tracks = match bounded_git(cwd, &["ls-files", "-z", "--", &literal], 8) {
+            Some(listed) => !listed.trim_matches('\0').is_empty(),
+            None => {
+                self.unavailable = true;
+                true
+            }
+        };
         self.tracked.insert(path.to_owned(), tracks);
         tracks
     }
@@ -3247,7 +3411,7 @@ impl GitAnswers {
 /// directory is called. Outside a repository nothing can be asked, and
 /// everything is the project's.
 fn not_the_projects(cwd: &Path, path: &str, asked: &mut GitAnswers) -> bool {
-    if !crate::advisor_policy::looks_generated(path) {
+    if asked.unavailable || !crate::advisor_policy::looks_generated(path) {
         return false;
     }
     bounded_git(cwd, &["check-ignore", "-q", "--", path], 64).is_some()
@@ -3279,7 +3443,7 @@ fn untracked_output(cwd: &Path, path: &str, untracked: bool, asked: &mut GitAnsw
 fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Observed {
     let Some(status) = bounded_git(
         cwd,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "--untracked-files=normal"],
         32 * 1024,
     ) else {
         return Observed::default();
@@ -3300,16 +3464,70 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
     let head = bounded_git(cwd, &["rev-parse", "--verify", "HEAD"], 128)
         .map(|sha| sha.trim().to_owned())
         .unwrap_or_default();
-    let entries = status
-        .lines()
-        .filter_map(|line| Some((line.get(..2)?, line.get(3..)?.trim().trim_matches('"'))))
-        .filter(|(_, path)| !advisor::is_secret_path(path) && !excluded(path))
-        .collect::<Vec<_>>();
-    let untracked = entries
-        .iter()
-        .filter(|(code, _)| *code == "??")
-        .map(|(_, path)| (*path).to_owned())
-        .collect::<Vec<_>>();
+    // A new file or directory that is output (a log, or a directory of build
+    // output in which the project tracks nothing) is skipped before expanding
+    // so large unignored build trees cannot crowd real source files out of
+    // git status's bounded output or move the fingerprint.
+    let mut asked = GitAnswers::default();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut untracked: Vec<String> = Vec::new();
+    for line in status.lines() {
+        let Some(code) = line.get(..2) else {
+            continue;
+        };
+        let Some(raw) = line.get(3..) else {
+            continue;
+        };
+        let path = raw.trim().trim_matches('"');
+        if code == "??" {
+            if let Some(dir) = path.strip_suffix('/') {
+                if advisor::is_secret_path(dir)
+                    || excluded(dir)
+                    || (crate::advisor_policy::looks_generated(dir)
+                        && untracked_output(cwd, dir, true, &mut asked))
+                {
+                    continue;
+                }
+                let spec = format!(":(literal){dir}/");
+                if let Some(expanded) = bounded_git(
+                    cwd,
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        &spec,
+                    ],
+                    32 * 1024,
+                ) {
+                    for file in expanded.split('\0').filter(|file| !file.is_empty()) {
+                        if advisor::is_secret_path(file)
+                            || excluded(file)
+                            || (crate::advisor_policy::looks_generated(file)
+                                && untracked_output(cwd, file, true, &mut asked))
+                        {
+                            continue;
+                        }
+                        entries.push(("??".to_owned(), file.to_owned()));
+                        untracked.push(file.to_owned());
+                    }
+                }
+                continue;
+            }
+            if advisor::is_secret_path(path)
+                || excluded(path)
+                || (crate::advisor_policy::looks_generated(path)
+                    && untracked_output(cwd, path, true, &mut asked))
+            {
+                continue;
+            }
+            entries.push(("??".to_owned(), path.to_owned()));
+            untracked.push(path.to_owned());
+        } else if !advisor::is_secret_path(path) && !excluded(path) {
+            entries.push((code.to_owned(), path.to_owned()));
+        }
+    }
 
     // The fingerprint: the commit, the whole of the tracked changes, and
     // each new file's size and modification time. It is compared, never
@@ -3332,17 +3550,7 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
             };
         }
     }
-    // A new file that is output (a log, a file under a directory of build
-    // output in which the project tracks nothing) is not part of the state:
-    // a test still running goes on writing such files, and nothing it
-    // writes there is a change to the code an earlier check ran on.
-    let mut asked = GitAnswers::default();
     for path in &untracked {
-        if crate::advisor_policy::looks_generated(path)
-            && untracked_output(cwd, path, true, &mut asked)
-        {
-            continue;
-        }
         hasher.update(path.as_bytes());
         if let Ok(metadata) = std::fs::metadata(cwd.join(path)) {
             hasher.update(metadata.len().to_le_bytes());
@@ -3443,6 +3651,36 @@ fn git_digest(cwd: &Path, arguments: &[&str]) -> Option<[u8; 32]> {
     status?.success().then_some(digest)
 }
 
+/// Extracts the destination path from a `diff --git ...` header line,
+/// handling both plain (`diff --git a/p b/p`) and git-quoted paths with
+/// spaces (`diff --git "a/my dir/.env" "b/my dir/.env"`).
+fn diff_header_path(header: &str) -> &str {
+    let trimmed = header.trim_end();
+    if let Some(without_end_quote) = trimmed.strip_suffix('"') {
+        let bytes = without_end_quote.as_bytes();
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'"' {
+                let mut backslashes = 0_usize;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    backslashes += 1;
+                    j -= 1;
+                }
+                if backslashes.is_multiple_of(2) {
+                    return without_end_quote[i + 1..].trim_start_matches("b/");
+                }
+            }
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .last()
+        .unwrap_or_default()
+        .trim_start_matches("b/")
+}
+
 /// Drops the per-file sections of a diff whose path names a credential
 /// file, or is excluded. The redactor would scrub known values anyway; an
 /// `.env` nobody has seen before is better left out whole.
@@ -3451,11 +3689,7 @@ fn without_paths(diff: &str, excluded: &dyn Fn(&str) -> bool) -> String {
     let mut keep = true;
     for line in diff.split_inclusive('\n') {
         if let Some(header) = line.strip_prefix("diff --git ") {
-            let path = header
-                .split_whitespace()
-                .last()
-                .unwrap_or_default()
-                .trim_start_matches("b/");
+            let path = diff_header_path(header);
             let secret = advisor::is_secret_path(path);
             keep = !secret && !excluded(path);
             if secret {
@@ -7190,5 +7424,366 @@ mod tests {
             .expect("report");
         assert_eq!(report.billing.kind, advisor::BillingKind::ApiUsage);
         assert!(report.billing.label.contains("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn audit_without_paths_redacts_quoted_secret_paths_with_spaces() {
+        let diff = concat!(
+            "diff --git \"a/my dir/.env\" \"b/my dir/.env\"\n",
+            "--- \"a/my dir/.env\"\n",
+            "+++ \"b/my dir/.env\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+API_SECRET=supersecretvalue\n",
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "+fn ok() {}\n",
+        );
+        let filtered = without_paths(diff, &|_| false);
+        assert!(
+            !filtered.contains("supersecretvalue"),
+            "quoted secret path with spaces leaked into diff:\n{filtered}"
+        );
+        assert!(filtered.contains("fn ok() {}"));
+    }
+
+    #[test]
+    fn audit_read_workspace_does_not_truncate_source_files_behind_large_unignored_build_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-audit-ws-{}-{}",
+            std::process::id(),
+            advisor::now_millis()
+        ));
+        fs::create_dir_all(dir.join("src")).expect("src");
+        fs::create_dir_all(dir.join("build/obj")).expect("build");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init"]);
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").expect("main");
+        git(&["add", "src/main.rs"]);
+        git(&["commit", "-m", "init"]);
+
+        // 1,500 untracked files in an unignored build/ directory (> 32 KiB of
+        // `--untracked-files=all` status output), plus a new source file that
+        // sorts alphabetically after `build/`.
+        for index in 0..1500 {
+            fs::write(dir.join(format!("build/obj/file_{index:04}.o")), "x").expect("obj");
+        }
+        fs::write(dir.join("src/new_untracked.rs"), "fn a() {}\n").expect("new");
+
+        let first = read_workspace(&dir, None, None);
+        assert!(
+            first
+                .untracked
+                .iter()
+                .any(|path| path == "src/new_untracked.rs"),
+            "src/new_untracked.rs was truncated behind build/: {:?}",
+            &first.untracked[..first.untracked.len().min(10)]
+        );
+        assert!(
+            !first
+                .untracked
+                .iter()
+                .any(|path| path.starts_with("build/")),
+            "untracked build output should not flood untracked list"
+        );
+        // Modifying the new source file must move the workspace fingerprint.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            dir.join("src/new_untracked.rs"),
+            "fn a() { println!(\"changed\"); }\n",
+        )
+        .expect("modify new");
+        let second = read_workspace(&dir, None, None);
+        assert_ne!(
+            first.state, second.state,
+            "workspace fingerprint missed edit to src/new_untracked.rs"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_failed_background_start_is_not_left_pending() {
+        let harness = harness("failed-bg", &[("policy", json!("strict"))], |_| {});
+        let core = Arc::clone(&harness.prepared.advisor.core);
+        let event = agent::Event {
+            kind: agent::EventKind::ToolExecutionEnd,
+            message: None,
+            assistant_event: None,
+            assistant_was_streamed: false,
+            messages: Vec::new(),
+            kept: Vec::new(),
+            compaction: None,
+            tool_call_id: "ag_bg_err".to_owned(),
+            tool_name: "claude_bash".to_owned(),
+            arguments: BTreeMap::from([
+                ("command".to_owned(), json!("cargo test")),
+                ("run_in_background".to_owned(), json!(true)),
+            ]),
+            is_error: true,
+            result: Some(agent::ToolResult::text("Permission denied")),
+            provider: String::new(),
+            model_id: String::new(),
+            thinking_level: String::new(),
+            reason: String::new(),
+        };
+        core.on_event(&event);
+        assert!(
+            !lock(&core.state).tracker.background_pending(),
+            "a failed/rejected run_in_background call must not stay pending"
+        );
+    }
+
+    #[test]
+    fn audit_user_steering_ends_background_wait_promptly() {
+        use crate::agents::{
+            Event, ToolEnd,
+            test_support::{ScriptedDriver, done, shell},
+        };
+        let mut driver = ScriptedDriver::new(Arc::new(|text, events, _| {
+            if text.contains("never mind") {
+                let _ = events.send(Event::Text("Switched to the new task.".to_owned()));
+                let _ = events.send(done());
+                return;
+            }
+            let _ = events.send(Event::ToolStarted(shell("bg", "sh slow.sh")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "bg".to_owned(),
+                output: "Running in the background.".to_owned(),
+                background: true,
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text("Running slow.sh in background.".to_owned()));
+            let _ = events.send(done());
+        }));
+        driver.confirms = true;
+        let board = Arc::clone(&driver.board);
+        let bridge = Arc::new(crate::agents::Bridge::new(vec![Arc::new(driver)]));
+        // Long wait: if user steering does not break the wait, this will hang.
+        bridge.set_background_wait(Duration::from_secs(10));
+        let harness = driven_harness("steer-wait", &[("policy", json!("advisory"))], |_| {});
+        *lock(&harness.script.bridge) = Some(Arc::clone(&bridge));
+        let agent = harness.prepared.runtime.agent().clone();
+        agent.set_external_tools(bridge.external_tools());
+
+        let steer_agent = agent.clone();
+        let steered_at = Arc::new(Mutex::new(None::<Instant>));
+        let mark = Arc::clone(&steered_at);
+        let user_thread =
+            thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    if steer_agent.state().messages.iter().any(
+                        |m| matches!(m, llm::Message::ToolResult(r) if r.tool_name == "muse_bash"),
+                    ) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                thread::sleep(Duration::from_millis(150));
+                *lock(&mark) = Some(Instant::now());
+                steer_agent.steer(llm::Message::User(llm::UserMessage::text(
+                    "never mind, do X instead",
+                    advisor::now_millis(),
+                )));
+            });
+        harness.prompt("start slow.sh");
+        user_thread.join().expect("user thread");
+        let elapsed = lock(&steered_at).expect("steered").elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "user speaking during background wait took {elapsed:?} instead of ending wait promptly"
+        );
+        let sent = lock(&board.sent).clone();
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(sent[1].contains("never mind, do X instead"), "{}", sent[1]);
+    }
+
+    #[test]
+    fn audit_duplicate_review_in_consult_for_agent_does_not_resend_or_falsely_clear() {
+        let harness = driven_harness("dup-agent", &[("policy", json!("strict"))], |_| {});
+        let core = Arc::clone(&harness.prepared.advisor.core);
+        let agent = harness.prepared.runtime.agent().clone();
+        {
+            let mut state = lock(&core.state);
+            state.tracker.set_driven(true);
+            state.tracker.begin_run("fix parser");
+            state.tracker.observe_call(
+                "write",
+                &BTreeMap::from([("path".to_owned(), json!("src/lib.rs"))]),
+                false,
+                "ok",
+            );
+            state.tracker.observe_call(
+                "bash",
+                &BTreeMap::from([("command".to_owned(), json!("cargo test"))]),
+                false,
+                "ok",
+            );
+        }
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::REVISE),
+        ]);
+        let links = lock(&core.links).clone().expect("links");
+        let first = core.consult_for_agent(
+            "final_verification",
+            "files were changed and the work is about to be reported complete",
+            "Done.",
+            &links,
+        );
+        assert_eq!(first, Settled::Continues);
+        // Drain the first follow-up message.
+        agent.clear_all_queues();
+
+        // Now simulate the agent repeating the exact same report with no
+        // changes to files or evidence: consult() returns `duplicate: true`
+        // (nothing newly consulted or settled). consult_for_agent must NOT
+        // queue another bogus follow-up or report Settled::Clear.
+        let second = core.consult_for_agent(
+            "final_verification",
+            "the advisor asked for changes, and the work has been revised since",
+            "Done.",
+            &links,
+        );
+        assert_eq!(
+            second,
+            Settled::Held,
+            "duplicate cached Revise must hold instead of re-sending or clearing"
+        );
+        assert!(
+            !agent.has_queued_messages(),
+            "duplicate cached review must not queue a bogus follow-up"
+        );
+    }
+
+    #[test]
+    fn audit_persistent_mcp_consult_waits_for_in_flight_tool_observation() {
+        use crate::agents::{
+            Activity, Event, ToolEnd, ToolStart,
+            test_support::{ScriptedDriver, done, shell},
+        };
+        let harness = driven_harness("mcp-race", &[("policy", json!("strict"))], |_| {});
+        let advisor_fn = harness.prepared.advisor.agent_advisor();
+        let core = Arc::clone(&harness.prepared.advisor.core);
+        let core_wait = Arc::clone(&core);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        let mcp_result = Arc::new(Mutex::new(None::<(bool, String)>));
+        let mcp_slot = Arc::clone(&mcp_result);
+        let driver = ScriptedDriver::new(Arc::new(move |_text, events, _| {
+            if lock(&mcp_slot).is_some() {
+                let _ = events.send(done());
+                return;
+            }
+            // 1. Write a source file and run a passing test, then wait until
+            //    AdvisorRuntime has observed both so evidence is FRESH.
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: BTreeMap::from([("path".to_owned(), json!("src/a.rs"))]),
+                activity: Activity::Write {
+                    path: "src/a.rs".to_owned(),
+                },
+                label: String::new(),
+            }));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "w1".to_owned(),
+                output: "Wrote src/a.rs".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::ToolStarted(shell("t1", "cargo test")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t1".to_owned(),
+                output: "test result: ok. 5 passed".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let stamp = lock(&core_wait.state).tracker.evidence_stamp();
+                if stamp.starts_with("e1:c1:") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            // 2. Run a command with several generated-looking log paths (so
+            //    AdvisorRuntime's sequential ToolExecutionEnd has real git
+            //    work in flight), immediately edit src/b.rs AFTER tests so
+            //    evidence is STALE, and call persistent MCP `consult_advisor`
+            //    with 0ms delay (as a persistent MCP server connection does).
+            let _ = events.send(Event::ToolStarted(shell(
+                "logs",
+                "echo 1 > build/a.log && echo 2 > build/b.log && echo 3 > build/c.log && echo 4 > build/d.log && echo 5 > build/e.log && echo 6 > build/f.log && echo 7 > build/g.log && echo 8 > build/h.log",
+            )));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "logs".to_owned(),
+                output: "ok".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::ToolStarted(ToolStart {
+                id: "w2".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: BTreeMap::from([("path".to_owned(), json!("src/b.rs"))]),
+                activity: Activity::Write {
+                    path: "src/b.rs".to_owned(),
+                },
+                label: String::new(),
+            }));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "w2".to_owned(),
+                output: "Wrote src/b.rs".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let advice = advisor_fn(
+                &json!({
+                    "category": "final_verification",
+                    "reason": "done",
+                    "objective": "fix a",
+                    "proposed_approach": "edited a and b",
+                    "questions": ["ok?"]
+                }),
+                &agent::CancellationToken::default(),
+            );
+            *lock(&mcp_slot) = Some((advice.failed, advice.text));
+            let _ = events.send(Event::Text("finished".to_owned()));
+            let _ = events.send(done());
+        }));
+        let bridge = Arc::new(crate::agents::Bridge::new(vec![Arc::new(driver)]));
+        *lock(&harness.script.bridge) = Some(Arc::clone(&bridge));
+        core.set_bridge(Arc::clone(&bridge));
+        let agent = harness.prepared.runtime.agent().clone();
+        agent.set_external_tools(bridge.external_tools());
+        // Seed planning done so final_verification is the gate under test.
+        lock(&core.state).tracker.consulted(&Verdict {
+            consultation: 1,
+            category: Category::Planning,
+            status: Status::Proceed,
+            summary: "ok".to_owned(),
+            by_user: false,
+        });
+        harness.prompt("fix a and b");
+
+        let (failed, text) = lock(&mcp_result)
+            .clone()
+            .expect("persistent MCP consult ran");
+        assert!(
+            failed && text.contains("ran before the latest 2 changes"),
+            "persistent MCP consult raced ahead of logs/w2 and bypassed stale-evidence gate: failed={failed}, text={text}"
+        );
     }
 }

@@ -5709,8 +5709,12 @@ fn refresh_runtime_app(
             weight
         }
     };
-    let context = context_usage_of(state, weight);
-    app.context_hint = format!("{}% context", context.percent);
+    let session_id = prepared.request_session_id();
+    let context = context_usage_of(state, &session_id, weight);
+    app.context_hint = match context.percent {
+        Some(percent) => format!("{percent}% context"),
+        None => "context compacted".to_owned(),
+    };
     if !matches!(&memo.activity, Some((known, _)) if *known == messages_key) {
         memo.activity = Some((messages_key, activity_of(&state.messages)));
     }
@@ -6538,11 +6542,13 @@ fn tool_title(call: &llm::ToolCall) -> String {
     }
 }
 
-/// Estimated context use of the next request, against the model's window.
+/// Context use of the active session against the model's effective window.
+/// `tokens` and `percent` are `None` right after a coding agent reports
+/// compaction without a post-compaction token count yet.
 struct ContextUsage {
-    tokens: u64,
+    tokens: Option<u64>,
     limit: u64,
-    percent: u8,
+    percent: Option<u8>,
     cost: f64,
 }
 
@@ -6568,13 +6574,42 @@ fn context_weight(state: &agent::State) -> (u64, f64) {
     )
 }
 
-fn context_usage_of(state: &agent::State, (tokens, cost): (u64, f64)) -> ContextUsage {
-    let limit = context_limit(&state.model);
-    let percent = if limit == 0 {
-        0
+fn context_usage_of(state: &agent::State, session_id: &str, weight: (u64, f64)) -> ContextUsage {
+    let live = if agents::is_agent_api(&state.model.api) {
+        agents::bridge().and_then(|bridge| {
+            bridge.context_usage(&state.model.provider, &state.model.id, session_id)
+        })
     } else {
-        tokens.saturating_mul(100).saturating_div(limit).min(100) as u8
+        None
     };
+    context_usage_with(state, live, weight)
+}
+
+fn context_usage_with(
+    state: &agent::State,
+    live: Option<agents::ContextUsage>,
+    (estimated_tokens, cost): (u64, f64),
+) -> ContextUsage {
+    let limit = live
+        .and_then(|usage| usage.window)
+        .filter(|&window| window > 0)
+        .unwrap_or_else(|| context_limit(&state.model));
+    let tokens = if state.messages.is_empty() {
+        Some(0)
+    } else {
+        match live.map(|usage| usage.occupancy) {
+            Some(agents::ContextOccupancy::Measured(used)) => Some(used),
+            Some(agents::ContextOccupancy::UnknownAfterCompaction) => None,
+            Some(agents::ContextOccupancy::Unreported) | None => Some(estimated_tokens),
+        }
+    };
+    let percent = tokens.map(|used| {
+        if limit == 0 {
+            0
+        } else {
+            used.saturating_mul(100).saturating_div(limit).min(100) as u8
+        }
+    });
     ContextUsage {
         tokens,
         limit,
@@ -6879,19 +6914,24 @@ fn runtime_sidebar(
     {
         lines.push(state::SidebarLine::accent("full permissions · allow all"));
     }
+    let token_line = match context.tokens {
+        Some(tokens) => format!(
+            "{} / {} tokens",
+            grouped_number(tokens),
+            grouped_number(context.limit)
+        ),
+        None => format!("— / {} tokens", grouped_number(context.limit)),
+    };
+    let percent_line = match context.percent {
+        Some(percent) => format!("{percent}% used · ${:.4} spent", context.cost),
+        None => format!("compacted · ${:.4} spent", context.cost),
+    };
     lines.extend([
         state::SidebarLine::blank(),
         state::SidebarLine::section("Context"),
-        state::SidebarLine::progress(context.percent),
-        state::SidebarLine::meta(format!(
-            "{} / {} tokens",
-            grouped_number(context.tokens),
-            grouped_number(context.limit)
-        )),
-        state::SidebarLine::meta(format!(
-            "{}% used · ${:.4} spent",
-            context.percent, context.cost
-        )),
+        state::SidebarLine::progress(context.percent.unwrap_or(0)),
+        state::SidebarLine::meta(token_line),
+        state::SidebarLine::meta(percent_line),
     ]);
 
     let busy = state.is_streaming || view.turn_pending || view.background.is_some();
@@ -6987,14 +7027,29 @@ fn runtime_sidebar(
     lines
 }
 
+fn format_status_context(usage: &ContextUsage) -> String {
+    match (usage.tokens, usage.limit) {
+        (Some(tokens), 0) => format!("{} tokens", compact_number(tokens)),
+        (Some(tokens), limit) => format!(
+            "{} / {} tokens",
+            compact_number(tokens),
+            compact_number(limit)
+        ),
+        (None, 0) => "compacted (awaiting update)".to_owned(),
+        (None, limit) => format!(
+            "compacted (awaiting update) / {} tokens",
+            compact_number(limit)
+        ),
+    }
+}
+
 fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String {
     let state = prepared.runtime.agent().state();
-    let context = llm::Context {
-        system_prompt: state.system_prompt.clone(),
-        messages: state.messages.clone(),
-        tools: state.tools.iter().map(agent::Tool::llm_tool).collect(),
-    };
-    let estimate = stream::estimate_context_tokens(&context);
+    let usage = context_usage_of(
+        &state,
+        &prepared.request_session_id(),
+        context_weight(&state),
+    );
     let storage = if prepared.runtime.recording() {
         prepared.runtime.id().map_or_else(
             || "recording".to_owned(),
@@ -7005,16 +7060,7 @@ fn session_status(prepared: &runtime::PreparedSession, activity: &str) -> String
     } else {
         "not recording".to_owned()
     };
-    let context_limit = context_limit(&state.model);
-    let context = if context_limit == 0 {
-        format!("{} tokens", compact_number(estimate.tokens))
-    } else {
-        format!(
-            "{} / {} tokens",
-            compact_number(estimate.tokens),
-            compact_number(context_limit)
-        )
-    };
+    let context = format_status_context(&usage);
     let planner = prepared.planner.as_ref().map_or_else(
         || "Planner: unavailable".to_owned(),
         planner_runtime::PlannerRuntime::status_line,
@@ -8368,5 +8414,90 @@ mod tests {
         assert!(summary.starts_with("a=\"value\" z=\""));
         assert!(summary.ends_with("..."));
         assert!(summary.len() <= "a=\"value\" z=".len() + 63);
+    }
+
+    #[test]
+    fn muse_context_usage_prefers_live_occupancy_and_effective_window_over_transcript_estimate() {
+        let model = llm::Model {
+            id: "muse-ember-1.1".to_owned(),
+            name: "Muse Ember 1.1".to_owned(),
+            api: agents::API.to_owned(),
+            provider: agents_muse::PROVIDER_ID.to_owned(),
+            context_window: 1_048_576,
+            ..llm::Model::default()
+        };
+        let mut state = agent::State {
+            system_prompt: String::new(),
+            model,
+            thinking_level: llm::THINKING_OFF.to_owned(),
+            tools: Vec::new(),
+            messages: vec![llm::Message::User(llm::UserMessage::text("keep going", 1))],
+            compactions: Vec::new(),
+            is_streaming: false,
+            streaming_message: None,
+            pending_tool_calls: Vec::new(),
+            error_message: String::new(),
+        };
+
+        // Live Muse occupancy + effective window override BOTH a stale 348,215 transcript
+        // estimate AND the static 1,048,576 catalog window.
+        let live = context_usage_with(
+            &state,
+            Some(agents::ContextUsage {
+                occupancy: agents::ContextOccupancy::Measured(32_400),
+                window: Some(1_007_997),
+            }),
+            (348_215, 0.0),
+        );
+        assert_eq!(live.tokens, Some(32_400));
+        assert_eq!(live.limit, 1_007_997);
+        assert_eq!(live.percent, Some(3));
+        assert_eq!(format_status_context(&live), "32.4k / 1.0M tokens");
+
+        // Immediately after compaction without a new token count yet, never fall back to
+        // stale pre-compaction transcript estimation.
+        let compacted = context_usage_with(
+            &state,
+            Some(agents::ContextUsage {
+                occupancy: agents::ContextOccupancy::UnknownAfterCompaction,
+                window: Some(1_007_997),
+            }),
+            (348_215, 0.0),
+        );
+        assert_eq!(compacted.tokens, None);
+        assert_eq!(compacted.limit, 1_007_997);
+        assert_eq!(compacted.percent, None);
+        assert_eq!(
+            format_status_context(&compacted),
+            "compacted (awaiting update) / 1.0M tokens"
+        );
+
+        // Unreported live occupancy falls back cleanly to the transcript estimate and
+        // still applies a live/model-list window when known.
+        let unreported = context_usage_with(
+            &state,
+            Some(agents::ContextUsage {
+                occupancy: agents::ContextOccupancy::Unreported,
+                window: Some(200_000),
+            }),
+            (40_000, 0.0),
+        );
+        assert_eq!(unreported.tokens, Some(40_000));
+        assert_eq!(unreported.limit, 200_000);
+        assert_eq!(unreported.percent, Some(20));
+
+        // Empty conversation (e.g. `/new` in `--no-session` mode) always reports 0 tokens.
+        state.messages.clear();
+        let fresh = context_usage_with(
+            &state,
+            Some(agents::ContextUsage {
+                occupancy: agents::ContextOccupancy::Measured(32_400),
+                window: Some(1_007_997),
+            }),
+            (0, 0.0),
+        );
+        assert_eq!(fresh.tokens, Some(0));
+        assert_eq!(fresh.limit, 1_007_997);
+        assert_eq!(fresh.percent, Some(0));
     }
 }

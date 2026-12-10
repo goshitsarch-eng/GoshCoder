@@ -316,6 +316,10 @@ pub struct RequestOptions {
     /// that resolves credentials itself refuses the request rather than use
     /// another; `None` takes whatever the provider resolves to.
     pub required_auth: Option<crate::catalog::AuthMechanism>,
+    /// Reports whether the user has queued a message while a request is in
+    /// progress, so a bridge waiting on a background command can end the wait
+    /// and let the loop deliver the message at once.
+    pub has_steering: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl fmt::Debug for RequestOptions {
@@ -335,6 +339,7 @@ impl fmt::Debug for RequestOptions {
                 &self.assistant_event_listener.is_some(),
             )
             .field("required_auth", &self.required_auth)
+            .field("has_steering", &self.has_steering.is_some())
             .finish()
     }
 }
@@ -1515,6 +1520,9 @@ impl Agent {
         let assistant_event_listener: AssistantEventListener = Arc::new(move |event| {
             event_agent.forward_assistant_event(event);
         });
+        let steering_agent = self.clone();
+        let has_steering: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || steering_agent.has_queued_messages());
         let response = catch_unwind(AssertUnwindSafe(|| {
             (self.inner.responder)(
                 &model,
@@ -1530,6 +1538,7 @@ impl Agent {
                     session_id: self.inner.session_id.get(),
                     assistant_event_listener: Some(assistant_event_listener),
                     required_auth: None,
+                    has_steering: Some(has_steering),
                 },
             )
         }));
