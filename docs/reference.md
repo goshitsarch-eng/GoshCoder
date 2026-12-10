@@ -447,7 +447,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
-| `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (and the rest it gives a session nothing is using), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
+| `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (with the rest it gives a session nothing is using, and the wait for a command an agent left running), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
 | `src/{agents_muse,agents_acp,agents_codex,agents_claude}.rs` | The drivers: Muse Code, the Agent Client Protocol (eight agents, one `Profile` each: Antigravity, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build, Devin), Codex, Claude Code |
 | `src/{mcp,mcp_manager,mcp_client,mcp_http,mcp_config}.rs` | Your own MCP servers: the files, the client over a program's streams and over HTTP, a session's servers, and their tools |
 | `src/attachments.rs` | Pictures named with `@` in a message: finding them, the limits, and the message they make |
@@ -661,6 +661,30 @@ is recorded in [`NOTICE`](../NOTICE).
   started or resumed with `goshcoder ralph` have no owner, and the next chat
   session in the workspace claims one. A `.ralph` that cannot be read is
   reported once and never blocks a prompt.
+
+  A model that calls GoshCoder's tools ends an iteration with `ralph_done`,
+  which starts the next. A loop ends when a reply contains
+  `<promise>COMPLETE</promise>`, or at its iteration limit (50 unless
+  `--max-iterations` says otherwise). Since 2.1.0 the completion marker
+  closes a loop only when nothing the session requires is owed. With the
+  [advisor](#model-advisor) on, a loop said to be complete while a final
+  review is due, a `revise` is unanswered, another consultation the policy
+  requires is waiting or the advisor is paused stays open at the same
+  iteration. The claim is kept. While the primary can still settle what is
+  owed (ask for the review, rerun its checks) the run goes on; when only
+  you can, you are told:
+
+  ```text
+  loop "x" is not closed yet: the work was said to be complete, and something the session requires is still owed. It stays at iteration N; once that is settled, the loop is closed.
+  ```
+
+  When what was owed has been settled the loop is closed (`loop "x"
+  completed at iteration N`). That holds for every primary model, the ones
+  that call `ralph_done` included. Before 2.1.0 the marker closed the loop
+  whatever was owed. A coding agent GoshCoder runs has no `ralph_done` to
+  call, and until 2.1.0 a loop on one stopped after its first turn; how
+  such a loop goes on now is under
+  [Ralph loops on an agent](#ralph-loops-on-an-agent).
 - **Planner** (native adaptation of
   [`@plannotator/pi-extension`](https://github.com/backnotprop/plannotator) by
   the Plannotator contributors, based on version 0.26.8 with later fixes up to
@@ -1017,7 +1041,11 @@ What the agent says, thinks and does appears as it would for any model. Its
 tool calls are shown under the names of GoshCoder's own tools where there is a
 counterpart (a shell command as `bash`, a file change as `edit` or `write`,
 with a diff where the agent reports one) and under the agent's own name
-otherwise. Files inside the workspace are named from it.
+otherwise. Files inside the workspace are named from it. Calls an agent
+makes together are recorded one after the other, in the order the agent
+made them. Until 2.1.0 they were recorded in whichever order their results
+arrived, so "ran the tests, then edited" could be recorded as "edited, then
+ran the tests", and stale evidence read as fresh.
 
 If the program is somewhere GoshCoder does not look, name it:
 `GOSHCODER_MUSE_BIN`, `GOSHCODER_AGY_BIN`, `GOSHCODER_CODEX_BIN`,
@@ -1293,6 +1321,10 @@ interrupt signal
 (on Windows, where a signal cannot be sent, its run is ended and the session
 is continued in a new one). An agent that has not stopped after eight seconds
 is closed; your next message starts it again, told the conversation so far.
+A message that arrives while the agent is still ending a turn it was told
+to stop waits for that, within the same eight seconds: a turn that is
+ending at that moment is not treated as one that refused to stop, and the
+session is not closed over it.
 
 A message you send while the agent is working joins the running turn for
 Muse Code, Codex and Antigravity. For every other agent it is sent when the
@@ -1301,6 +1333,159 @@ at a time; Kimi Code CLI, Mistral Vibe and OpenCode refuse a second prompt
 while a turn runs; and for Copilot CLI, Kiro, Grok Build and Devin the
 documentation read does not say what a second prompt does to a running
 turn.
+
+### Commands an agent leaves running
+
+An agent can move a command to the background and end its turn ("the tests
+are running, I will report"). Until 2.1.0 three things went wrong with
+that. The call was recorded as finished the moment it was moved, and so as
+a check that had passed. How the command really ended was thrown away. And
+the agent's last words were taken as the end of its work, so a review was
+asked for, and a Ralph loop moved on, with the tests still running. Now a
+command left running is recorded as started, and what happens next depends
+on whether the agent reports how it ends.
+
+**Muse Code reports it, and GoshCoder follows it.** Muse Code marks the call
+as running in the background (`background: true` on the call's item) and
+reports its end either on the call's own item or as a
+`backgroundTerminalCompletion` item that names the call; either is followed,
+once. When Muse Code's turn ends with such a command still running, the run
+does not end. GoshCoder waits, and the reply says so:
+
+```text
+> Muse Code ended its turn with `sh guest-tests.sh` still running in the background. Waiting for its result before going on; what it said above is a report on the way, not the end of the work.
+```
+
+- The command's end is recorded as a call of its own, under the name of the
+  call that started it, with the argument `background_of` naming that call.
+- Muse Code is then told the result in a turn GoshCoder starts for it. The
+  message says who it is from:
+
+  ```text
+  This is Muse Code's front end, not the user. What you left running in the background when your last turn ended has been waited for:
+
+  `sh guest-tests.sh` ended without error. Its output ended:
+  guest tests: 3 passed
+
+  Go on from there: deal with what it shows, then finish the work or say what is left.
+  ```
+
+- `Esc` stops the wait, as it stops a turn. The agent's session is kept and
+  the command goes on running in it; if its end is reported later, it is
+  recorded at the start of the agent's next turn. A message you send ends
+  the wait too, and is then sent to the agent.
+- The wait is given up after 30 minutes, since a command may be a server
+  that never ends. A command given up on is **unconfirmed**: it is recorded
+  as neither a pass nor a failure (`background_confirmed: false` on its
+  record), the agent is told it `was still running after 30 minutes; nobody
+  waited longer, and how it ends is not known here.`, the advisor is shown
+  it as `started and left running; how it ended was never reported, so it
+  is neither a pass nor a failure`, and it is not waited for again. If its
+  end is reported after that, the report is not picked up: the command
+  stays unconfirmed until it is run again to its end.
+- A check's result is for the files as they were when the check started. A
+  file changed while it ran makes the result stale, and the review that
+  follows is refused until the check has been run again (see
+  [At the end of a turn](#at-the-end-of-a-turn)).
+- A session that left a command running is not put to rest for sitting
+  unused (see **Sessions**).
+
+**The other ten agents** do not report such ends through the interfaces
+GoshCoder drives them by, or not in a form these drivers read. For them
+GoshCoder reads the agent's own argument for running a command in the
+background (`run_in_background`, as Claude Code's shell tool has it) and
+records such a call as started, not as passed. Nothing waits for it. If a
+final review comes due while it has no result, the agent is told once,
+through the message that sends it back for evidence, to wait for it:
+
+```text
+`npm test` was started and is still running, so it has no result yet. Wait for it to finish and see how it ended.
+```
+
+After that the command no longer stands in the way of the review, and the
+advisor is shown it as `started and still running; it has no result yet`.
+What the agent then says about how it ended is the agent's word, and
+reaches the advisor as that. The same command run again to its end
+replaces the one left running.
+
+One more sign is read from the command itself, for any primary, a model
+that uses GoshCoder's own shell tool included: a command put in the
+background with `&` (`cargo build &`, `nohup ./run-tests.sh > /tmp/log 2>&1
+&`). The line returns at once, and nothing it returns says how the command
+ended, so it is not recorded as a pass. It is shown to the advisor as
+`started and left running; how it ended was never reported, so it is
+neither a pass nor a failure`, and nothing waits for it. A line that also
+runs something to its end (`npm run dev & sleep 3; npm run e2e`) is
+followed for that: the server started behind it is not the check. Anything
+else that leaves a process behind (a tool of the agent's own that detaches,
+a script that forks) is not recognised.
+
+One thing Muse Code may do is not handled: starting a turn by itself
+when a background command ends (a "wake turn"). Its items would arrive
+with no turn of GoshCoder's open, and only the command's end is read from
+them.
+
+How the real Muse Code reports the end of a background command is taken
+from the type declarations in the SDK Meta publishes (`background`,
+`backgroundTerminalCompletion`), not observed: like everything else about
+the agents, this is tested against a stand-in.
+
+### Ralph loops on an agent
+
+A [Ralph](#extensions) loop moves on when the model calls `ralph_done`. An
+agent runs its own tools and cannot call it, so until 2.1.0 a loop on an
+agent stopped after one turn. Now the end of the agent's turn is what moves
+the loop on.
+
+- **The next iteration is started for the agent.** When its turn ends,
+  GoshCoder asks on the agent's behalf what the advisor's policy would ask
+  before `ralph_done`, advances the loop and sends the next iteration's
+  prompt. `/ralph start` and `/ralph resume` word the prompt for an agent.
+  Instead of being told to call a tool it does not have, it reads:
+
+  ```text
+  Otherwise, end your turn when this iteration's work is done: the next iteration is started for you (you have no ralph_done tool to call). If you cannot go on without the user, say why and end with: <promise>BLOCKED</promise>
+  ```
+
+- **Each iteration's work is reviewed before the loop moves on, where the
+  policy requires a review of work about to be reported**, as at the end of
+  any turn of an agent: under Strict, every iteration that changed the
+  code; under Balanced, once the loop has made four file changes, every
+  iteration that changed the code since the last review. An iteration is
+  not over while its review is owed. A review refused on stale evidence
+  sends the agent back as described under
+  [At the end of a turn](#at-the-end-of-a-turn), and a command the agent
+  left running is waited for first (above).
+- **A loop left to run is one task for the consultation limits**
+  (`maxPerTask` 8 and `maxPerSession` 40 by default). Under Strict a long
+  loop therefore reaches the limit, and stops for you when it does. You are
+  told why, by the pause notice and by the loop:
+
+  ```text
+  The advisor is paused: A final review is required, but the limit of 8 advisor consultations for one task has been reached. Nothing more is asked of it until you decide: /advisor retry asks again, /advisor override allows what is waiting once, and the limits are set in /advisor.
+  loop "x" is held at iteration N: something the session requires is owed before it goes on.
+  ```
+
+  The limits are settings. Raise them in `/advisor` (or with `/advisor set
+  maxPerTask 30`) for a loop you mean to leave running, or choose a policy
+  that reviews less often.
+- **`<promise>BLOCKED</promise>`** in the agent's last reply pauses the
+  loop: `paused x at iteration N: the agent says it cannot go on without
+  you. /ralph resume x continues it.`
+- **Two turns in a row in which the agent ran nothing** pause it as well:
+  `paused x at iteration N: the agent ended 2 turns in a row without doing
+  anything. /ralph resume x continues it.`
+- **The iteration limit** stops it: `loop "x" stopped: max iterations (N)
+  reached`.
+- **`<promise>COMPLETE</promise>`** closes the loop once nothing is owed, as
+  for every primary (see **Ralph** under [Extensions](#extensions)): the
+  last iteration's work is reviewed first where the policy requires it.
+- **A run you stop** is not reported as held by anything. The loop stays at
+  its iteration.
+
+With the advisor off, or under a policy that requires nothing at these
+points, the loop simply moves on at the end of each turn, and the pauses and
+the iteration limit are what stop it.
 
 ### Sessions
 
@@ -1313,8 +1498,9 @@ turn.
 - **An agent nothing is using is stopped.** An agent's program is often
   hundreds of megabytes, and until 1.3.0 it ran from its first turn until
   you left GoshCoder, even after you had moved to another model. Now a
-  session that nothing has used for ten minutes, and that has no turn in
-  hand, is put to rest: closed, with what GoshCoder knows of it kept. Each
+  session that nothing has used for ten minutes, that has no turn in hand
+  and (since 2.1.0) that left no command running in the background, is put
+  to rest: closed, with what GoshCoder knows of it kept. Each
   program that no session is using any more is then stopped. Your next
   message to that agent starts it again and continues the agent's own
   session, sent only what is new, provided the conversation and the
@@ -1454,9 +1640,17 @@ reached two ways:
   calls for a review (under Balanced, a turn that changed four or more
   files with no final review), GoshCoder consults the advisor on what the
   agent reported and the changes it recorded, and a `revise` is handed to
-  the agent as its next message. With a small change under Balanced nothing
-  is reviewed, which is the policy and not a fault; `/advisor` asks for a
-  consultation at any time.
+  the agent as its next message. A review that cannot rest on the evidence
+  yet (the agent's checks ran before its last change, or one is still
+  running) is not made and costs nothing. Since 2.1.0 the agent is then
+  sent back to run its checks again, and the review is asked for again when
+  it finishes, at most three times: see
+  [At the end of a turn](#at-the-end-of-a-turn). Before, the refusal was
+  shown as a notice and the run ended there. In a
+  [Ralph loop](#ralph-loops-on-an-agent) the same review is made of each
+  iteration's work before the loop moves on. With a small change under
+  Balanced nothing is reviewed, which is the policy and not a fault;
+  `/advisor` asks for a consultation at any time.
 
 The holds the advisor places before a step do not apply, for the reason
 above: nothing of the agent's passes through GoshCoder before it runs.
@@ -1670,6 +1864,8 @@ are theirs.
 | The fullscreen interface with an agent: prompts, questions, typed answers, `Esc`, the model list, the advisor in both directions, a plan reviewed, `/compact`, the context gauge, a model changed mid-conversation | by hand, against the stand-ins of the six agents 1.2.0 had. The five added in 1.3.0 go through the same driver as three of those six and are covered by the end-to-end suite above |
 | Pictures: what is attached and what is not, and the form each agent is sent them in | unit tests, and the end-to-end suite reading what each stand-in received |
 | The saved full-permissions setting: that it applies, gives way to a flag, brings no tools, and cannot be planted by a project | unit tests and the end-to-end suite |
+| A command left running: the wait for its end (the result handed on to the agent, also when the wait ends while the next request is already asking; the wait stopped; the wait given up; an agent that reports no ends); Muse Code's call followed to its end, reported either way; an agent's calls recorded in the order it made them | unit tests of the bridge with a scripted driver (`src/agents.rs`), of the Muse Code driver against its in-memory agent (`src/agents_muse.rs`) and of the agent loop (`src/agent.rs`) |
+| A Ralph loop under Strict on a coding agent, unattended: tests left running, the wait, the review refused on stale evidence, the agent sent back, the review made, the next iteration started, the loop closed | `a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended` in `tests/driven_agents.rs`, with the `muse` stand-in doing the work and the `claude` stand-in advising. The other end-of-turn and loop tests are listed under the [advisor](#tested-simulated-not-verified-1) |
 | **The real agents** | **not verified.** Nothing here has been run against Muse Code, Antigravity, Codex, Claude Code, GitHub Copilot CLI, Kiro, Kimi Code CLI, Mistral Vibe, OpenCode, Grok Build or Devin themselves, or with a real account of any of them. The stand-ins are written from the vendors' documentation, so what passes shows that GoshCoder does what the documentation asks of a client; it does not show that the agents behave as documented |
 | Windows | compiled for, not run |
 
@@ -1801,7 +1997,11 @@ force, and so is whether it is offered the `consult_advisor` tool at all.
 due, the next gated tool call (`write`, `edit`, a shell command that changes
 files or is high-risk, `planner_submit_plan`, `ralph_done`) is not run; its
 result is a message beginning `Advisor gate:` that says what is required. The
-call goes through once the consultation has happened.
+call goes through once the consultation has happened. A `write` or `edit`
+is held as a file change only when it changes the project's code: one to a
+temporary file, to a tool's own bookkeeping (`.ralph/task.md`) or to ignored
+build output is not, though a risk its path carries still counts (see
+[What counts as a change to the code](#what-counts-as-a-change-to-the-code)).
 
 | Trigger (`triggers.*`) | A consultation is required when | Threshold (`thresholds.*`, balanced / strict) |
 | --- | --- | --- |
@@ -1820,7 +2020,9 @@ call goes through once the consultation has happened.
 So under Balanced the primary model is told to consult before it starts on
 anything non-trivial, and is made to before its fourth file change; under
 Strict, before its first. The final review is asked for with a message of its
-own at the end of the turn, shown in the transcript as an `advisor gate` line.
+own at the end of the turn, shown in the transcript as an `advisor gate` line;
+what happens when that review cannot be made yet is under
+[At the end of a turn](#at-the-end-of-a-turn).
 A model that keeps attempting gated calls without consulting (six in a row)
 is paused, and so is a task that needs a consultation its limits no longer
 allow.
@@ -1929,24 +2131,176 @@ Nothing is chosen for you. Together with `maxPerTask` (8) and `maxPerSession`
 
 ### Evidence that goes stale
 
-GoshCoder keeps its own record of the task: every file change, and every
-check (test, build, lint command) with its result and when it ran relative to
-the changes. From that:
+GoshCoder keeps its own record of the task: every change to the project's
+code, and every check (test, build, lint command) with its result and when it
+ran relative to the changes. From that:
 
-- a check that ran before the latest file change is stale, and the status
+- a check that ran before the latest change is stale, and the status
   report, the sidebar and the advisor's context say so;
 - a `final_verification` consultation is refused before it is sent
-  (`not-ready`, no request made) when the newest check predates the latest
-  change. The primary model is told to rerun the checks first;
+  (`not-ready`, no request made, nothing counted against the limits) when
+  the newest check predates the latest change, or when a check was started
+  and is still running and the primary has not yet been told to wait for
+  it. The primary model is then sent back to put the evidence right: see
+  [At the end of a turn](#at-the-end-of-a-turn);
 - a final review covers the files as they were. Any change after it makes it
   stale and a new one due;
+- a check an agent started and left running (see
+  [Commands an agent leaves running](#commands-an-agent-leaves-running))
+  counts as started when it starts, and as a result only when its end is
+  confirmed. The result is then for the files as they were when the check
+  started: a file changed while it ran makes it stale like any other;
 - a change made by something GoshCoder did not see as a change (a script, an
   editor in another window) is caught by comparing the working tree through
   git before a review is relied on. Outside a git repository this check does
   not exist.
 
-Freshness is conservative: any change makes every earlier check stale, because
-GoshCoder does not know which test covers which file.
+Freshness is conservative: any change to the code makes every earlier check
+stale, because GoshCoder does not know which test covers which file. It is
+not complete: a command that changes files in a way the patterns do not
+recognise is seen only through git, and outside a repository not at all.
+
+### What counts as a change to the code
+
+Until 2.1.0 every write counted. A script written to `/tmp`, a Ralph loop's
+task file or a log under `target/` made tests that had just passed stale, and
+counted toward the changes that make a review due. Now only a change to the
+project's code does either. Not counted:
+
+- **A temporary file outside the workspace**: a path under `/tmp`,
+  `/var/tmp`, `/private/tmp`, `/var/folders`, `/dev/shm`, a Windows
+  `…\AppData\Local\Temp`, or the system's own temporary directory.
+- **Bookkeeping of the tools at work**, at the top of the workspace: `.git`,
+  `.ralph`, `.goshcoder`, `.pi`, and the coding agents' own directories
+  (`.muse`, `.claude`, `.codex`, `.gemini`, `.antigravity`, `.agy`, `.kiro`,
+  `.kimi`, `.vibe`, `.opencode`, `.grok`, `.devin`, `.copilot`). `.github`
+  is not bookkeeping. The same paths are left out of the git comparison
+  that catches changes nobody recorded.
+- **Generated output the project ignores**: a path that reads as build or
+  test output (under `target`, `node_modules`, `dist`, `build`, `out`,
+  `obj`, `coverage`, `__pycache__`, `.pytest_cache`, `logs` and the like,
+  or ending `.log`, `.pyc`, `.o`, `.class` and a few more) **and** that git
+  says the project ignores (`git check-ignore`). Both are required: `.env`
+  is ignored and is still code, and `target/x` in a project that does not
+  ignore `target` is still code. This is asked for a `write` or an `edit`
+  that names the path, not for a shell command.
+- **A shell command whose targets are all temporary or bookkeeping**: a
+  redirect, `mkdir`, `touch`, `tee`, `rm`, `rmdir`, `mv`, `chmod`, `chown`,
+  `truncate`, and `cp`, `ln` or `install` by their destination (the `-t`
+  forms stay a change). For a command, temporary means `/tmp`, `/var/tmp`,
+  `/private/tmp`, a path under `/dev` or `/proc`, or one written with
+  `$TMPDIR`.
+
+The rule is conservative: whatever cannot be told apart from code is code.
+A risk a path carries is a risk whatever kind of file it is, so a protected
+path or a dependency manifest is high-risk even where writing it is not
+counted as a change. `git commit` still counts as a change, on purpose: a
+hook may rewrite files, and the git comparison moves with `HEAD`. Tests run
+before a commit are therefore stale after it.
+
+This holds for every primary, a model that uses GoshCoder's own tools
+included: under Strict a `write` to `.ralph/task.md` or `/tmp/x.sh` is no
+longer held at the gate as a file-changing call.
+
+### At the end of a turn
+
+When the primary's turn ends with nothing more to do, the run is about to
+finish. If the policy still requires a consultation (a final review that is
+due, a `revise` that has not been answered, your own request for the
+advisor), the run is kept going for it.
+
+- **A model with GoshCoder's tools** is sent a message beginning `Advisor
+  gate:` that says what is required: for a final review, to call
+  `consult_advisor` with the category `final_verification`. When the review
+  is refused on the evidence, the refusal is the tool's result, as it was
+  before:
+
+  ```text
+  Advisor gate: no request was sent. A final review needs current evidence, and the last check, `cargo test`, ran before the latest change to the files, so its result (pass) says nothing about the code as it is. Run it again. Then request the review again.
+  ```
+
+  Since 2.1.0 a model that then reruns its checks and stops without asking
+  again is kept going for the review, within the bounds below. Before, the
+  review was asked for once per task and never again.
+- **A coding agent** has no advisor tool to be told to call, so GoshCoder
+  asks on its behalf: the advisor is given your request, what the agent
+  reported and the evidence GoshCoder recorded, and a `revise` is handed to
+  the agent as its next message. Until 2.1.0 a review refused on the
+  evidence was shown as a notice and the session went back to Ready:
+  nothing was sent to the agent, and nothing asked again. Now the agent is
+  sent back with a message from GoshCoder:
+
+  ```text
+  Advisor gate: this work was about to be reviewed before it is reported complete, and the review was not made, because the evidence it would rest on is not current: the last check, `cargo test`, ran before the latest change to the files, so its result (pass) says nothing about the code as it is. Run it again.
+
+  Do that now, together with any other test or build that covers what changed since, and report the results as they are. Change nothing else unless a check fails. The review is asked for again when you finish.
+  ```
+
+  You are told `The review was not made yet: <the problem> The primary
+  model has been asked to put that right; the review is asked for again
+  when it has.`, and the review is asked for again when the agent's next
+  turn ends.
+
+**Bounds.** A refusal on the evidence sends nothing to the advisor and
+counts against no limit. The primary is sent back at most three times for
+one review, and only while the evidence changes in between: a primary that
+comes back with no file changed, no check run and nothing new from you is
+not asked the same thing a second time. The count starts again when a
+review is made or when you say something.
+
+**When it stops** with the review still owed, you are told what is owed and
+why. For example, after an agent came back without rerunning its check:
+
+```text
+A final review is still required for this task, and it was not made: the last check, `cargo test`, ran before the latest change to the files, so its result (pass) says nothing about the code as it is. Run it again. The primary model was sent back once to bring the evidence up to date. Your next message goes on with this task; once the evidence is current, the review is asked for again, or run /advisor consult to ask for it yourself.
+```
+
+A task that owes a review asked for on an agent's behalf, or one refused on
+the evidence, goes on with your next message. It is the same task, with the
+same change counts and the same checks, and its end asks for the review
+again. A model that was to ask for its own review and never tried is
+reported as before (`The policy required a final review, and the primary
+model finished without one. Run /advisor consult to get it yourself.`), and
+its next request is a new task, as before.
+
+**Notices about an agent.** The notices for a model that did not consult say
+"the primary model finished without" or "did not consult", which is not
+true of an agent that has no way to consult. When the primary is a coding
+agent they read:
+
+| Situation | Notice |
+| --- | --- |
+| a final review is due and has not been made | `The policy requires a final review of this work, and it has not been made. Your next message goes on with this task, or run /advisor consult to ask for the review yourself.` |
+| you asked for the advisor and it was not consulted | `You asked for the advisor in this task, and it has not been consulted. Run /advisor consult to ask it directly.` |
+| the same, where the consultation was refused on the evidence | `You asked for the advisor in this task, and the consultation was not made: <why> Run /advisor consult to ask it directly.` |
+| the advisor was paused at the end of the agent's turn | `The advisor is paused: <reason> Nothing more is asked of it until you decide: /advisor retry asks again, /advisor override allows what is waiting once, and the limits are set in /advisor.` |
+
+GoshCoder says the last one itself because an agent is not told to tell
+you; until 2.1.0 a pause that began at the end of an agent's turn was told
+to nobody. A run that begins with one of GoshCoder's own messages (one left
+queued when a run was stopped) continues the task and is never read as you
+asking for the advisor.
+
+**Stopping.** `Esc`, or `Ctrl+C` in the interface, stops a review that is
+being made on an agent's behalf at once. Nothing is recorded as an advisor
+failure, nothing is paused, and no message is queued for the agent
+afterwards.
+
+### When you are needed
+
+A run stops for you, and says so, only for:
+
+- the advisor paused, or unreachable where a consultation is required;
+- the revision limit, when the two models disagree;
+- an `escalate`;
+- the consultation limit (`maxPerTask`, `maxPerSession`);
+- evidence still out of date after the primary was sent back three times,
+  or after it came back with nothing changed;
+- in a Ralph loop on a coding agent, an agent that says it is blocked or
+  that does nothing two turns running;
+- a run you stopped;
+- a coding agent's own requests for permission and its questions, as
+  before.
 
 ### Not asking twice
 
@@ -2068,8 +2422,14 @@ here; `auth` names a kind of credential, not a secret.
 - **Planner.** With `planReview` on, `planner_submit_plan` waits for the
   advisor: the plan is reviewed before it is shown to you, and the advisor's
   answer comes with it.
-- **Ralph.** A loop is not consulted about every iteration. A checkpoint is
-  required when the loop stalls (no file change for `ralphStall` iterations).
+- **Ralph.** A loop run by a model that calls `ralph_done` is not consulted
+  about every iteration. A checkpoint is required when the loop stalls (no
+  file change for `ralphStall` iterations). A loop on a coding agent has
+  each iteration's work reviewed where the policy requires a final review,
+  since the end of the agent's turn is all there is to hold: see
+  [Ralph loops on an agent](#ralph-loops-on-an-agent). For either, the
+  completion marker closes a loop only when nothing the policy requires is
+  owed.
 - **Sessions.** Every consultation, the independent assessment, each answer,
   override and disagreement is written to the session file as a
   `goshcoder.advisor` custom entry, which pi ignores and GoshCoder reads back
@@ -2125,6 +2485,10 @@ assumes the answer.
 | Settings, layering, trust, pinning, refusal on a changed credential | unit tests against the real catalog and auth code, with temporary agent directories |
 | Gates at the tool boundary, thresholds, high-risk patterns, limits, deduplication, freshness, revision bound | deterministic unit tests of the tracker |
 | The whole flow in a session: gate → two-step consultation → objection → answer → reconsult → write → final review; compaction; reopening; Planner; Ralph | tests with scripted model responses through the real agent loop and session log |
+| What is not a change to the code, checks left running, the bound on sending a primary back and the rule that the evidence must have changed, the notices that are true of an agent | deterministic unit tests of the tracker (`src/advisor_policy.rs`) |
+| A final review refused on stale evidence: the primary sent back and then reviewed, for a coding agent and for a model with tools; the bound; a primary that does not rerun its checks; stopping the run during the review; a run that begins with one of GoshCoder's own messages; a command left running whose end is never reported | tests with scripted primary and advisor through the real agent loop (`src/advisor_runtime.rs`) |
+| A Ralph loop on a coding agent: going on across turns, closing only after the review, pausing when the agent does nothing, stopping at the consultation limit | the same |
+| The sequence in which the defect was seen: tests started in the background, the turn ending while they run, the wait, the review refused, the agent sent back, the tests rerun, the review made, the loop moved on; and the run stopped by the user while the tests are waited for, while the agent reruns them, and while the advisor reviews | two tests through the real bridge, agent loop, advisor and loop with a scripted driver (`src/advisor_runtime.rs`), and one through the shipped binary with the `muse` and `claude` stand-ins (`tests/driven_agents.rs`) |
 | The same flow through the shipped binary, HTTP transport, fullscreen and line interfaces | run by hand and by `advisor-eval.py --mock` against a local scripted gateway; the first step of each two-step review was checked on the wire to carry nothing of the proposal |
 | Expired logins, rate limits, outages, timeouts, malformed replies | simulated provider responses |
 | **Real providers** | **not verified.** No run has been made with a real subscription or API account on either side. The advisor sends requests through the same code path as the primary model, so a provider that works as one should work as the other, but that is an expectation, not a result |
@@ -2136,6 +2500,18 @@ assumes the answer.
   is a tripwire, not a sandbox.
 - "Subsystem" is a path heuristic, and architectural significance is not
   detected at all.
+- What is a change to the code is told from the path and, for build output,
+  from git's ignore rules. Code that a project keeps under an ignored
+  directory with a build-output name (`build/`, `out/`) is not counted as
+  code. Not every stale situation is detected: see
+  [Evidence that goes stale](#evidence-that-goes-stale).
+- A check an agent left running counts only once its end is confirmed, and
+  only Muse Code's are followed to their end. For the other agents the
+  advisor is shown such a check as started, with no result, and is left
+  with the agent's word for how it ended.
+- A Ralph loop on a coding agent is one task for `maxPerTask` while it runs
+  on, so under a policy that reviews every iteration it stops for you when
+  that limit is reached.
 - Rewording a proposal makes it a different decision, so a model that
   alternates between two wordings is asked about again each time, until the
   limits stop it.
@@ -2513,6 +2889,24 @@ the reason. What remains worth knowing:
   apply inside an agent's turn; an agent's models appear in `/model` only
   after its first session; on Windows the code is compiled and not run, and
   stopping a Claude Code turn there ends its run and resumes the session.
+- Commands a coding agent leaves running in the background (2.1.0): only
+  Muse Code's are followed to their end. The other ten agents do not report
+  such ends in a form GoshCoder reads, so a command one of them leaves
+  running is known to have started and no more; the agent is told once to
+  wait for it, and after that the advisor has only the agent's word for how
+  it ended. A turn Muse Code starts by itself when a background command
+  ends (a "wake turn") is not handled: only the command's end is read. A
+  command still running after 30 minutes is given up on and recorded as
+  neither a pass nor a failure, and stays so if its end is reported later.
+  None of this was run against a real agent:
+  how the real Muse Code reports such an end is taken from the type
+  declarations in Meta's published SDK, not observed. See
+  [Commands an agent leaves running](#commands-an-agent-leaves-running).
+- A Ralph loop on a coding agent, the end-of-turn review being asked for
+  again, and the rule for what counts as a change to the code (all 2.1.0)
+  are tested against scripted stand-ins only, like the rest. Not every
+  stale or risky situation is detected: shell commands are read by pattern,
+  and a change nobody recorded is seen only through git.
 - The three logins removed in 1.3.0 (`grok-cli`, the Claude Pro/Max login of
   `anthropic`, the device login of `meta`) took with them the Grok CLI
   extras that had no counterpart elsewhere: several accounts with rotation,

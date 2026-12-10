@@ -29,6 +29,26 @@ Words a prompt can contain, and what the stand-in then does:
 | `signed out` | fails as not signed in (for `codex` set `FAKE_CODEX_ACCOUNT=none` instead) |
 | `quota` | fails with the plan's allowance used up |
 | `vanish` | the program exits in the middle of the turn |
+| `guest tests` | (`muse` only) a piece of work in several turns that leaves its tests running; see below |
+
+`guest tests` makes `muse` play the sequence GoshCoder 2.1.0 was fixed for.
+Once begun, every later message of the session belongs to it:
+
+1. It writes `hello.txt`, starts `sh guest-tests.sh` as a call it marks as
+   running in the background (`background: true`), says the tests are
+   running, and ends its turn. The call reaches its end by itself
+   `FAKE_MUSE_BACKGROUND` seconds later, outside any turn, on the call's
+   own item, with the output `guest tests: 3 passed`.
+2. Told how the tests ended (a message containing "left running in the
+   background", which is what GoshCoder sends after waiting), it writes one
+   more file, `greeting.txt`, and says so. The tests are now from before
+   the last change.
+3. Sent back (a message containing "Run it again"), it runs the tests in
+   the foreground and reports that they pass.
+4. Asked for "Iteration 2" of a Ralph loop, it answers that the task is
+   complete, with `<promise>COMPLETE</promise>`.
+
+The command is reported, not run: there is no `guest-tests.sh`.
 
 A session opened for a consultation (read-only) answers in the advisor's
 format and changes nothing. In a read-only session a message that begins
@@ -87,6 +107,7 @@ Variables that change how a stand-in behaves:
 | variable | effect |
 | --- | --- |
 | `FAKE_MUSE_NO_PROFILES=1` | `muse` refuses permission profiles, as a host that will not give one |
+| `FAKE_MUSE_BACKGROUND=<seconds>` | how long after `muse` starts them the `guest tests` end (0.6 when unset) |
 | `FAKE_CLAUDE_ROOT=1` | `claude` refuses its bypass mode, as Claude Code does when it runs as root |
 | `FAKE_KIRO_V2=1` | `kiro-cli` is the older server that knows no presets |
 | `FAKE_VIBE_NO_AUTO=1` | `vibe-acp` leaves `auto-approve` out of its modes, as an administrator can |
@@ -105,6 +126,22 @@ code). `FAKE_MUSE_NO_CAPABILITIES=1` makes `muse` an older host that knows
 no capabilities to ask for.
 The stand-in MCP server itself is `tests/mcp/server.py` (its switches are in
 its docstring), used by `tests/mcp_servers.rs` and the unit tests.
+
+A loop left to run. `tests/driven_agents.rs` has one test that runs the
+`guest tests` sequence through the real binary with nobody at the keyboard:
+`a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended`.
+`muse` does the work in a Ralph loop (`/ralph start`, typed on standard
+input), `claude` advises, and the policy is Strict. It checks, from what
+`muse` was sent turn by turn and from the output, that the loop's prompt
+does not tell the agent to call `ralph_done`, that GoshCoder waited for the
+tests and told the agent how they ended, that the review was refused on
+stale evidence and the agent sent back to run the tests again, that the
+review was then made (`proceed`), that the second iteration was started
+for the agent, and that the loop closed at iteration 2 with nothing left
+for the user to do. It covers Muse Code's way
+of reporting a background command's end on the call's own item; the other
+way (a `backgroundTerminalCompletion` item) is covered by the driver's unit
+test in `src/agents_muse.rs`, not by this stand-in.
 
 Adding a stand-in for another protocol agent is an entry in `FLAVOURS` and a
 launcher file named after its program (copy `kimi`); then add its row to

@@ -47,8 +47,8 @@ the vendor's own agent, which GoshCoder runs for you.
   plan before work starts, weigh in on risky steps and stuck debugging, and
   check the result before the agent calls it done.
 - **Long jobs and side questions.** Ralph loops (`/ralph`) work through a task
-  over many iterations; `/btw` asks a quick side question without cluttering
-  the conversation.
+  over many iterations, with a model or with a coding agent GoshCoder runs;
+  `/btw` asks a quick side question without cluttering the conversation.
 - **Built-in web search**, plus optional gateways (OmniRoute, Tailscale
   Aperture) and desktop control on Linux.
 - **Stays light in long sessions.** Since 1.3.0 a key press or a streamed
@@ -206,7 +206,9 @@ your advisor too, read-only.
 With `/advisor` on, the agent doing the work can consult the advisor itself:
 it is given a `consult_advisor` tool and told so. That goes for all eleven
 agents. GoshCoder also asks the advisor to review when a turn that changed
-several files ends.
+several files ends. If the agent's tests ran before its last change, that
+review is not made on stale results: the agent is sent back to run them
+again, and the review is asked for when it has.
 
 ![A session where the agent asked a question, was answered, and now asks before changing a file](docs/screenshots/agents.png)
 
