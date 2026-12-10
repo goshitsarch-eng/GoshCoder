@@ -1427,19 +1427,32 @@ impl Core {
                 // and what the primary model wrote in them is its account.
                 if event.tool_name != TOOL_NAME && event.tool_name != RESPONSE_TOOL_NAME {
                     let entry = describe_tool_call(event);
+                    let localized = crate::agents::localized(&event.tool_name, &event.arguments);
+                    // Which of the files it wrote are output and not the
+                    // project's: git is asked before the session's lock is
+                    // taken, not under it.
+                    let generated = localized
+                        .as_ref()
+                        .map(|(name, arguments)| {
+                            let candidates =
+                                generated_candidates(&lock(&self.state).tracker, name, arguments);
+                            generated_paths(&self.cwd, candidates)
+                        })
+                        .unwrap_or_default();
                     let mut state = lock(&self.state);
                     state.digest.activity(entry);
                     // What a driven agent ran could not be held at
                     // GoshCoder's tool boundary. It is counted as the work
                     // it was.
-                    if let Some((name, arguments)) =
-                        crate::agents::localized(&event.tool_name, &event.arguments)
-                    {
+                    if let Some((name, arguments)) = localized {
                         let output = event
                             .result
                             .as_ref()
                             .map(|result| tail_text(&result.content))
                             .unwrap_or_default();
+                        for path in &generated {
+                            state.tracker.mark_generated(path);
+                        }
                         match crate::agents::background_of(&event.arguments, event.result.as_ref())
                         {
                             // The agent moved the command to the background
@@ -1453,9 +1466,6 @@ impl Core {
                                 .tracker
                                 .observe_background_end(&call, confirmed, event.is_error, &output),
                             crate::agents::Background::No => {
-                                if let Some(path) = generated_path(&self.cwd, &name, &arguments) {
-                                    state.tracker.mark_ignored(&path);
-                                }
                                 state.tracker.observe_call(
                                     &name,
                                     &arguments,
@@ -1753,6 +1763,8 @@ impl Core {
                 send_back: Some(problem),
                 ..
             }) => {
+                // This is the application sending the agent back: counted.
+                lock(&self.state).tracker.sent_back_for_evidence();
                 self.notify(format!(
                     "The review was not made yet: {problem} The primary model has been asked to put that right; the review is asked for again when it has."
                 ));
@@ -1986,12 +1998,14 @@ impl Core {
         tool.execute = Arc::new(move |cancellation, call_id, arguments, update| {
             let planning = core.planner_view().planning;
             core.note_task_base();
-            let generated = generated_path(&core.cwd, &name, &arguments);
+            // Git is asked outside the session's lock.
+            let candidates = generated_candidates(&lock(&core.state).tracker, &name, &arguments);
+            let generated = generated_paths(&core.cwd, candidates);
             let decision = {
                 let mut state = lock(&core.state);
                 state.tracker.set_planning(planning);
-                if let Some(path) = &generated {
-                    state.tracker.mark_ignored(path);
+                for path in &generated {
+                    state.tracker.mark_generated(path);
                 }
                 state.tracker.before_tool(&name, &arguments)
             };
@@ -2214,13 +2228,16 @@ impl Core {
             }
             if origin == Origin::Primary
                 && category == Category::FinalVerification
-                && let Some(problem) = state.tracker.stale_verification()
+                && let Some(problem) = state.tracker.evidence_problem()
             {
                 // A final review may not rest on results from before the
                 // code changed, or on a check that has not finished. Nothing
-                // is sent, and nothing is counted. The primary may bring the
-                // evidence up to date a bounded number of times.
+                // is sent, and nothing is counted: a refusal uses nothing
+                // up, however often the primary asks. What is bounded is
+                // how often the application sends it back for this, and
+                // that is counted where it is done.
                 let again = state.tracker.evidence_not_ready(&problem);
+                let problem = problem.reason;
                 return Err(Refused {
                     failure: Failure::new(
                         FailureKind::NotReady,
@@ -3142,18 +3159,114 @@ fn describe_tool_call(event: &agent::Event) -> String {
     line
 }
 
-/// The path a write names, when it reads as build output and git says the
-/// project ignores it: such a file is not the project's code. Git is asked
-/// only about a path that already looks the part.
-fn generated_path(cwd: &Path, name: &str, arguments: &BTreeMap<String, Value>) -> Option<String> {
-    if !matches!(name, "write" | "edit") {
-        return None;
+/// How many of a call's targets git is asked about. A command that names
+/// more than this many files of build output is rare, and the rest are
+/// taken as the project's.
+const GENERATED_QUESTIONS: usize = 8;
+
+/// The files a call writes that read as build output, as the workspace
+/// sees them: for a write or an edit its path, for a command the files
+/// named on its line, where every file it changes is named there. Whether
+/// they are the project's is then git's to say ([`not_the_projects`]).
+fn generated_candidates(
+    tracker: &crate::advisor_policy::Tracker,
+    name: &str,
+    arguments: &BTreeMap<String, Value>,
+) -> Vec<String> {
+    let text = |key: &str| arguments.get(key).and_then(Value::as_str);
+    let named = match name {
+        "write" | "edit" => text("path").map(str::to_owned).into_iter().collect(),
+        "bash" => {
+            let shell = crate::advisor_policy::analyze_shell(text("command").unwrap_or_default());
+            if shell.opaque {
+                Vec::new()
+            } else {
+                shell.writes
+            }
+        }
+        _ => Vec::new(),
+    };
+    named
+        .iter()
+        .filter_map(|path| tracker.project_path(path))
+        .filter(|path| crate::advisor_policy::looks_generated(path))
+        .take(GENERATED_QUESTIONS)
+        .collect()
+}
+
+/// Those of `candidates` that are not files the project keeps: git says
+/// the project ignores them, or tracks nothing where they lie.
+fn generated_paths(cwd: &Path, candidates: Vec<String>) -> Vec<String> {
+    let mut asked = GitAnswers::default();
+    candidates
+        .into_iter()
+        .filter(|path| not_the_projects(cwd, path, &mut asked))
+        .collect()
+}
+
+/// What git has been asked in the course of one look at the workspace, so
+/// that a directory with a thousand files in it is asked about once.
+#[derive(Default)]
+struct GitAnswers {
+    tracked: BTreeMap<String, bool>,
+}
+
+impl GitAnswers {
+    /// More questions than this in one look, and the rest are answered
+    /// "the project's" without asking.
+    const LIMIT: usize = 24;
+
+    /// Whether the project tracks `path`, or any file under it. Where git
+    /// cannot say (no repository, no answer in time), it is taken to.
+    fn tracks(&mut self, cwd: &Path, path: &str) -> bool {
+        if let Some(known) = self.tracked.get(path) {
+            return *known;
+        }
+        if self.tracked.len() >= Self::LIMIT {
+            return true;
+        }
+        let literal = format!(":(literal){path}");
+        let tracks = bounded_git(cwd, &["ls-files", "-z", "--", &literal], 8)
+            .is_none_or(|listed| !listed.trim_matches('\0').is_empty());
+        self.tracked.insert(path.to_owned(), tracks);
+        tracks
     }
-    let path = arguments.get("path").and_then(Value::as_str)?;
+}
+
+/// Whether a path inside the workspace that reads as build output is not a
+/// file the project keeps, as far as git can say. It is not when
+///
+/// * the project tells git to ignore it, or
+/// * it lies in a directory build tools write to (`build`, `target`, …) in
+///   which the project tracks no file at all, or
+/// * it has the name of a log or of a compiler's output (`.log`, `.o`, …)
+///   and the project does not track it.
+///
+/// A file the project tracks is the project's wherever it lies, and so is
+/// a new file in a directory where the project keeps others, whatever the
+/// directory is called. Outside a repository nothing can be asked, and
+/// everything is the project's.
+fn not_the_projects(cwd: &Path, path: &str, asked: &mut GitAnswers) -> bool {
     if !crate::advisor_policy::looks_generated(path) {
-        return None;
+        return false;
     }
-    bounded_git(cwd, &["check-ignore", "-q", "--", path], 64).map(|_| path.to_owned())
+    bounded_git(cwd, &["check-ignore", "-q", "--", path], 64).is_some()
+        || untracked_output(cwd, path, false, asked)
+}
+
+/// The second and third cases of [`not_the_projects`], for a path git does
+/// not ignore. `untracked` is whether git has already said it does not
+/// track the path itself.
+fn untracked_output(cwd: &Path, path: &str, untracked: bool, asked: &mut GitAnswers) -> bool {
+    if let Some(directory) = crate::advisor_policy::generated_directory(path) {
+        // The directory itself only as a directory: a file called `build`
+        // is a file, and may be a script.
+        let itself = directory.trim_end_matches('/') == path.trim_end_matches('/');
+        if !(itself && cwd.join(path).is_file()) && !asked.tracks(cwd, &directory) {
+            return true;
+        }
+    }
+    crate::advisor_policy::has_generated_extension(path) && (untracked || !asked.tracks(cwd, path))
 }
 
 /// Reads the workspace through git: what changed since `base` (the commit
@@ -3200,7 +3313,8 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
 
     // The fingerprint: the commit, the whole of the tracked changes, and
     // each new file's size and modification time. It is compared, never
-    // shown beyond a short prefix, and holds no content.
+    // shown beyond a short prefix, and holds no content. Files git is told
+    // to ignore are in none of this.
     let mut hasher = Sha256::new();
     hasher.update(head.as_bytes());
     hasher.update([0]);
@@ -3218,7 +3332,17 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
             };
         }
     }
+    // A new file that is output (a log, a file under a directory of build
+    // output in which the project tracks nothing) is not part of the state:
+    // a test still running goes on writing such files, and nothing it
+    // writes there is a change to the code an earlier check ran on.
+    let mut asked = GitAnswers::default();
     for path in &untracked {
+        if crate::advisor_policy::looks_generated(path)
+            && untracked_output(cwd, path, true, &mut asked)
+        {
+            continue;
+        }
         hasher.update(path.as_bytes());
         if let Ok(metadata) = std::fs::metadata(cwd.join(path)) {
             hasher.update(metadata.len().to_le_bytes());
@@ -4308,6 +4432,260 @@ mod tests {
         let notices = harness.notices();
         assert_eq!(notices.len(), 1, "{notices:#?}");
         assert!(notices[0].contains("final review"), "{}", notices[0]);
+    }
+
+    /// A repository in the session's directory, with `files` committed.
+    /// False where there is no usable git: the session then falls back to
+    /// the changes it recorded itself, which other tests cover.
+    fn repository(directory: &Path, files: &[(&str, &str)]) -> bool {
+        let git = |arguments: &[&str]| {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(directory)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        for (path, text) in files {
+            let file = directory.join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("directory");
+            fs::write(file, text).expect("file");
+        }
+        git(&["init", "-q"])
+            && git(&["add", "."])
+            && git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ])
+    }
+
+    /// The lines a session ran when the defect was seen, as PowerShell
+    /// wrote them: the real tests, their output sent to a log under
+    /// `build\`; the evidence copied into the documentation and hashed; the
+    /// hashes alone.
+    const REAL_TESTS: &str = r#"Get-Content build\ember-sanitize-r3\dirsan.log -Tail 3 -ErrorAction SilentlyContinue; echo ---PY---; python -m unittest discover -s tests/unit > build\ember-sanitize-r3\python-rerun3.log 2>&1; "python exit=$LASTEXITCODE"; Get-Content build\ember-sanitize-r3\python-rerun3.log -Tail 3; echo ---HASHLAST---; Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+    const COPY_AND_HASH: &str = r#"Copy-Item build\ember-sanitize-r3\sanitizer-suite-r3.json docs\evidence\sanitizer-suite-2026-12-10.json; Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+    const HASH_ONLY: &str = r#"Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+
+    /// The session in which the defect was seen, at the point where it went
+    /// wrong: a coding agent on Windows runs its tests with their output
+    /// sent to a log under build output the project ignores, copies the
+    /// evidence into the documentation and lists file hashes.
+    ///
+    /// The hash listing was recorded as the last check, and as a pass; the
+    /// test run as a change to the files. Here the copy into the
+    /// documentation is what it is, a change after the tests, so the agent
+    /// is sent back once, for the tests; it runs them again, lists the
+    /// hashes last, and is reviewed on the tests.
+    #[test]
+    fn a_review_rests_on_the_tests_not_on_a_listing_of_hashes() {
+        let harness = driven_harness("hashes", &[("policy", json!("strict"))], |_| {});
+        if !repository(
+            &harness.directory,
+            &[
+                (".gitignore", "build/\n"),
+                ("scripts/sanitize.py", "print('sanitize')\n"),
+                ("docs/evidence/README.md", "Evidence.\n"),
+            ],
+        ) {
+            return;
+        }
+        let ran = |command: &str| call("muse_bash", json!({ "command": command }));
+        harness.script.primary([
+            call("muse_write", json!({ "path": "scripts/sanitize.py" })),
+            ran(REAL_TESTS),
+            ran(COPY_AND_HASH),
+            test_support::reply("The suite is green and the evidence is in the documentation."),
+            // Sent back: the tests ran before the evidence was copied in.
+            ran(REAL_TESTS),
+            ran(HASH_ONLY),
+            test_support::reply("Ran the tests again on the tree as it is: they pass."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(test_support::SOUND),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Record the sanitizer suite's evidence");
+
+        let sent = sent_back(&harness);
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("`python -m unittest`, ran before the latest change"),
+            "{}",
+            sent[0]
+        );
+        assert!(lock(&harness.script.primary).is_empty());
+        // Reviewed once, on the tests as they ran last.
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(!requests.is_empty(), "the review was made");
+        let brief = &requests[0].prompt;
+        assert!(
+            brief.contains("`python -m unittest`")
+                && brief.contains("current: no file has changed since"),
+            "{brief}"
+        );
+        for not_a_check in [
+            "copy-item",
+            "get-filehash",
+            "select-object",
+            "get-content",
+            "rewrites files",
+        ] {
+            assert!(!brief.contains(not_a_check), "{not_a_check}: {brief}");
+        }
+        drop(requests);
+        let snapshot = harness.prepared.advisor.overview().snapshot;
+        assert!(!snapshot.final_review_due);
+        assert!(!snapshot.checks_stale);
+        assert!(
+            harness
+                .notices()
+                .iter()
+                .all(|notice| !notice.contains("sent back"))
+        );
+    }
+
+    /// An agent that asks for the review itself, several times over, on
+    /// evidence from before its last change is refused each time, and each
+    /// refusal costs nothing. Those are not the application sending it
+    /// back: when its turn ends it is sent back, the first time, and the
+    /// review is made when the evidence is current.
+    #[test]
+    fn an_agents_own_refused_requests_do_not_use_up_its_send_backs() {
+        let harness = driven_harness("own-requests", &[("policy", json!("strict"))], |_| {});
+        let finished = || consult("final_verification", "finished, tests pass");
+        harness.script.primary([
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            call("muse_bash", json!({ "command": "cargo test" })),
+            call("muse_write", json!({ "path": "src/extra.rs" })),
+            finished(),
+            finished(),
+            finished(),
+            finished(),
+            test_support::reply("I will stop here."),
+            // Sent back by GoshCoder, once.
+            call("muse_bash", json!({ "command": "cargo test" })),
+            test_support::reply("The tests pass on the final code."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(test_support::SOUND),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Add the greeting module");
+
+        let refused = harness
+            .results()
+            .iter()
+            .filter(|result| result.2.contains("no request was sent"))
+            .count();
+        assert_eq!(refused, 4, "{:#?}", harness.results());
+        let sent = sent_back(&harness);
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("ran before the latest change"),
+            "{}",
+            sent[0]
+        );
+        assert!(lock(&harness.script.primary).is_empty());
+        assert!(
+            harness.script.advisor_requests() >= 1,
+            "the review was made"
+        );
+        let notices = harness.notices();
+        assert!(
+            notices.iter().all(|notice| !notice.contains("sent back")),
+            "{notices:#?}"
+        );
+        assert!(
+            !harness
+                .prepared
+                .advisor
+                .overview()
+                .snapshot
+                .final_review_due
+        );
+    }
+
+    /// The fingerprint of the files' state is what tells a change nobody
+    /// recorded. Output that a running test goes on writing is not such a
+    /// change: a log, or a file under a directory build tools write to in
+    /// which the project keeps nothing. The project's own files are, and so
+    /// is anything not told apart from them.
+    #[test]
+    fn output_a_running_test_keeps_writing_does_not_move_the_fingerprint() {
+        let directory = temp_dir("fingerprint");
+        if !repository(
+            &directory,
+            &[
+                (".gitignore", "target/\n"),
+                ("src/lib.rs", "fn a() {}\n"),
+                ("tools/ci.sh", "echo ci\n"),
+                ("dist/README.md", "Kept in the repository.\n"),
+            ],
+        ) {
+            return;
+        }
+        let state = || {
+            read_workspace(&directory, None, None)
+                .state
+                .expect("a state")
+        };
+        let write = |path: &str, text: &str| {
+            let file = directory.join(path);
+            fs::create_dir_all(file.parent().expect("a directory")).expect("directory");
+            fs::write(file, text).expect("file");
+        };
+        let quiet = state();
+
+        // Not the project's: none of these moves it, however often written.
+        for (round, text) in ["one\n", "one\ntwo\n", "one\ntwo\nthree\n"]
+            .iter()
+            .enumerate()
+        {
+            // Ignored by the project.
+            write("target/debug/guest.log", text);
+            write("target/debug/result.json", text);
+            // Not ignored, and under a directory of build output in which
+            // the project keeps no file.
+            write("build/ember-sanitize-r3/dirsan.log", text);
+            write("build/ember-sanitize-r3/sanitizer-suite-r3.json", text);
+            write(&format!("build/ember-sanitize-r3/case-{round}.bin"), text);
+            // A log, wherever it is written.
+            write("asan.4242.log", text);
+            write(&format!("tests/guest/run-{round}.log"), text);
+            assert_eq!(state(), quiet, "round {round}");
+        }
+
+        // The project's: each of these does.
+        let mut seen = vec![quiet];
+        let moved = |what: &str, seen: &mut Vec<String>| {
+            let now = state();
+            assert!(!seen.contains(&now), "{what}");
+            seen.push(now);
+        };
+        // A file it tracks.
+        write("src/lib.rs", "fn a() {}\nfn b() {}\n");
+        moved("a tracked file", &mut seen);
+        // A new file among its sources.
+        write("src/new.rs", "fn c() {}\n");
+        moved("a new source file", &mut seen);
+        write("src/new.rs", "fn c() {}\nfn d() {}\n");
+        moved("a new source file, changed", &mut seen);
+        // A new file under a directory with a build tool's name in which
+        // the project does keep files: it is one of the project's.
+        write("dist/install.sh", "echo install\n");
+        moved("a new file where the project keeps files", &mut seen);
+        // A new file that only looks unimportant.
+        write("notes.txt", "remember\n");
+        moved("a new file of no known kind", &mut seen);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     /// Stopping the run stops a review being made on an agent's behalf, and

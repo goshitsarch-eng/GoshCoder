@@ -8,7 +8,7 @@ in."""
 import json, os, subprocess
 
 
-def consult_advisor(command, args, env):
+def consult_advisor(command, args, env, category="planning"):
     """What the advisor answered, or why it could not be asked, as a sentence
     for the agent to say."""
     environment = dict(os.environ)
@@ -34,8 +34,9 @@ def consult_advisor(command, args, env):
         if "consult_advisor" not in tools:
             return "no advisor: the server offers " + (", ".join(tools) or "nothing")
         answer = call(3, "tools/call", {"name": "consult_advisor", "arguments": {
-            "category": "planning",
-            "reason": "Checking the approach before writing anything.",
+            "category": category,
+            "reason": "Checking the approach before writing anything." if category == "planning"
+                      else "The work is finished and the tests pass.",
             "objective": "A greeting file for the project.",
             "proposed_approach": "Write hello.txt with one line.",
             "questions": ["Is one line enough?"]}})
@@ -49,10 +50,10 @@ def consult_advisor(command, args, env):
         child.wait(timeout=10)
 
 
-def consult_through(servers):
+def consult_through(servers, category="planning"):
     """`consult_advisor` for the `goshcoder` server among `servers`, a map of
     name to `{command, args, env}`."""
     server = (servers or {}).get("goshcoder")
     if server is None:
         return "no advisor: this session was given no server called goshcoder"
-    return consult_advisor(server["command"], server.get("args"), server.get("env"))
+    return consult_advisor(server["command"], server.get("args"), server.get("env"), category)

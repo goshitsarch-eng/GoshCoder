@@ -343,6 +343,11 @@ struct Check {
     /// rewriting files (a formatter, a fixer). Only the first kind says
     /// anything about whether the work is verified.
     verifies: bool,
+    /// Whether the exit status it was judged by was its own. It was not
+    /// when its output was piped on, or other commands of the line ran
+    /// after it whatever it did: then all that is known of a run that did
+    /// not fail is that nothing in its output said it had.
+    reliable: bool,
 }
 
 /// What a consultation settled.
@@ -390,14 +395,43 @@ pub struct Shell {
     /// not when their output is piped into something else.
     pub exit_reliable: bool,
     /// Whether every command worth following was put in the background
-    /// with `&`: the line returns at once, and its exit status and output
-    /// say nothing about how any of them ended.
+    /// (`&`, `Start-Process`, `Start-Job`, `start`): the line returns at
+    /// once, and its exit status and output say nothing about how any of
+    /// them ended.
     pub detached: bool,
+    /// The files it writes that are named on the line: where its output is
+    /// redirected, what it copies to, creates, moves or removes. Devices
+    /// and temporary files are left out.
+    pub writes: Vec<String>,
+    /// Whether it also changes files that are not named on the line (a
+    /// formatter, `git checkout`, an archive unpacked): then `writes` is
+    /// not all of it.
+    pub opaque: bool,
+}
+
+/// How a simple command is joined to the one after it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Join {
+    /// Nothing follows.
+    #[default]
+    End,
+    /// `&&`: the next runs only if this one succeeded.
+    And,
+    /// `||`: the next runs only if this one failed.
+    Or,
+    /// `;`, a new line, a bracket: the next runs whatever this one did.
+    Then,
+    /// `|`.
+    Pipe,
+    /// `&`: this one goes on running behind the line.
+    Background,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Segment {
     words: Vec<String>,
+    /// For each word, whether it began with a quotation mark.
+    quoted: Vec<bool>,
     /// Files the command's output is redirected into.
     redirects: Vec<String>,
     /// Whether its output is piped into the next command.
@@ -406,6 +440,90 @@ struct Segment {
     fed: bool,
     /// Whether it was put in the background with `&`.
     detached: bool,
+    join: Join,
+}
+
+/// Whether a character can begin a part of a file's path.
+fn begins_path_part(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '*' | '~' | '%')
+}
+
+/// The verbs of PowerShell commands that look something up, pass it on or
+/// say it, and those that change something. A command named with one of
+/// them (`Get-Content`, `Copy-Item`) is PowerShell's.
+const POWERSHELL_VERBS: &[&str] = &[
+    "get",
+    "select",
+    "where",
+    "sort",
+    "measure",
+    "format",
+    "write",
+    "out",
+    "convertto",
+    "convertfrom",
+    "compare",
+    "group",
+    "resolve",
+    "split",
+    "join",
+    "wait",
+    "receive",
+    "read",
+    "find",
+    "show",
+    "foreach",
+    "tee",
+    "push",
+    "pop",
+    "import",
+    "set",
+    "add",
+    "new",
+    "remove",
+    "copy",
+    "move",
+    "rename",
+    "clear",
+    "export",
+    "expand",
+    "compress",
+    "stop",
+    "start",
+    "test",
+    "invoke",
+];
+
+/// The verb of a name shaped like a PowerShell command's, `Verb-Noun`.
+fn powershell_verb(program: &str) -> Option<&str> {
+    let (verb, noun) = program.split_once('-')?;
+    (POWERSHELL_VERBS.contains(&verb)
+        && !noun.is_empty()
+        && noun.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then_some(verb)
+}
+
+/// Whether a command line is written for a Windows shell, PowerShell or
+/// `cmd`, as far as its words say: it names a PowerShell command, reads the
+/// environment as PowerShell or `cmd` does, or gives a path with a drive.
+/// It decides one thing only, what a backslash before a space or at the
+/// end of a word is: there a POSIX shell escapes, and Windows ends a path.
+fn written_for_windows(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("$env:")
+        || lower.contains("$lastexitcode")
+        || lower.contains("-erroraction")
+        || lower
+            .split(|character: char| {
+                !(character.is_ascii_alphanumeric() || matches!(character, '-' | ':' | '\\' | '%'))
+            })
+            .any(|word| {
+                powershell_verb(word).is_some()
+                    || (word.len() > 2
+                        && word.as_bytes()[0].is_ascii_alphabetic()
+                        && word[1..].starts_with(":\\"))
+                    || (word.len() > 2 && word.starts_with('%') && word.ends_with('%'))
+            })
 }
 
 /// Splits a command line into simple commands.
@@ -413,18 +531,37 @@ struct Segment {
 /// This is a reading aid, not a shell: it understands quoting, the command
 /// separators, redirections, comments and here-documents (whose bodies are
 /// data, not commands), and nothing about expansion.
+///
+/// The line may be a POSIX shell's, PowerShell's or `cmd`'s, and is not
+/// said to be any of them. What differs is the backslash: a POSIX shell
+/// escapes the next character with it, Windows separates the parts of a
+/// path with it. Inside a word and before what a file name is made of, it
+/// is read as a separator and written `/`, so that `build\out\run.log` is
+/// the same file as `build/out/run.log`; elsewhere it escapes, unless the
+/// line is plainly written for Windows ([`written_for_windows`]).
 fn segments(command: &str) -> Vec<Segment> {
     struct Lexer {
         out: Vec<Segment>,
         current: Segment,
         word: String,
         in_word: bool,
+        /// Whether the word being read began with a quotation mark.
+        word_quoted: bool,
         redirect_next: bool,
         skip_next: bool,
         heredoc_next: Option<bool>,
         heredocs: Vec<(String, bool)>,
+        /// Inside a command substitution written with backticks.
+        substitution: bool,
     }
     impl Lexer {
+        fn begin_word(&mut self, quoted: bool) {
+            if !self.in_word {
+                self.in_word = true;
+                self.word_quoted = quoted;
+            }
+        }
+
         fn flush_word(&mut self) {
             if !self.in_word {
                 return;
@@ -440,25 +577,31 @@ fn segments(command: &str) -> Vec<Segment> {
                 self.current.redirects.push(word);
             } else {
                 self.current.words.push(word);
+                self.current.quoted.push(self.word_quoted);
             }
         }
 
-        fn flush_segment(&mut self, piped: bool) {
+        fn flush_segment(&mut self, join: Join) {
             self.flush_word();
             self.redirect_next = false;
             self.skip_next = false;
+            let piped = join == Join::Pipe;
             let mut finished = std::mem::take(&mut self.current);
             if !finished.words.is_empty() || !finished.redirects.is_empty() {
                 finished.piped = piped;
+                finished.join = join;
                 self.out.push(finished);
             }
             self.current.fed = piped;
         }
 
         /// Drops a file-descriptor number written directly before a
-        /// redirection (`2>`), which is not an argument.
+        /// redirection (`2>`, and PowerShell's `*>` for every stream),
+        /// which is not an argument.
         fn before_redirect(&mut self) {
-            if self.in_word && self.word.bytes().all(|byte| byte.is_ascii_digit()) {
+            if self.in_word
+                && (self.word.bytes().all(|byte| byte.is_ascii_digit()) || self.word == "*")
+            {
                 self.word.clear();
                 self.in_word = false;
             } else {
@@ -467,6 +610,7 @@ fn segments(command: &str) -> Vec<Segment> {
         }
     }
 
+    let windows = written_for_windows(command);
     let chars = command.chars().collect::<Vec<_>>();
     let at = |index: usize| chars.get(index).copied();
     let mut lexer = Lexer {
@@ -474,38 +618,70 @@ fn segments(command: &str) -> Vec<Segment> {
         current: Segment::default(),
         word: String::new(),
         in_word: false,
+        word_quoted: false,
         redirect_next: false,
         skip_next: false,
         heredoc_next: None,
         heredocs: Vec::new(),
+        substitution: false,
     };
     let mut index = 0;
     while let Some(character) = at(index) {
         match character {
-            '\\' => {
-                if let Some(next) = at(index + 1) {
-                    if next != '\n' {
-                        lexer.word.push(next);
-                        lexer.in_word = true;
-                    }
-                    index += 2;
-                } else {
+            '\\' => match at(index + 1) {
+                // Between the parts of a Windows path.
+                Some(next) if lexer.in_word && begins_path_part(next) => {
+                    lexer.word.push('/');
                     index += 1;
                 }
-            }
+                // `\\server\share`, at the start of a word.
+                Some('\\') if !lexer.in_word && at(index + 2).is_some_and(begins_path_part) => {
+                    lexer.begin_word(false);
+                    lexer.word.push_str("//");
+                    index += 2;
+                }
+                Some('\n') => index += 2,
+                // A path that ends in its separator (`build\`), where the
+                // line is written for Windows.
+                Some(next)
+                    if windows
+                        && lexer.in_word
+                        && (next.is_whitespace() || matches!(next, '"' | '\'' | ';' | '|')) =>
+                {
+                    lexer.word.push('/');
+                    index += 1;
+                }
+                Some(next) => {
+                    lexer.begin_word(false);
+                    lexer.word.push(next);
+                    index += 2;
+                }
+                None => {
+                    if windows && lexer.in_word {
+                        lexer.word.push('/');
+                    }
+                    index += 1;
+                }
+            },
             '\'' => {
-                lexer.in_word = true;
+                lexer.begin_word(true);
                 index += 1;
                 while let Some(inner) = at(index) {
                     index += 1;
                     if inner == '\'' {
                         break;
                     }
+                    // Nothing is escaped in single quotes: a backslash
+                    // before part of a name is a path's.
+                    if inner == '\\' && at(index).is_some_and(begins_path_part) {
+                        lexer.word.push('/');
+                        continue;
+                    }
                     lexer.word.push(inner);
                 }
             }
             '"' => {
-                lexer.in_word = true;
+                lexer.begin_word(true);
                 index += 1;
                 while let Some(inner) = at(index) {
                     index += 1;
@@ -515,8 +691,18 @@ fn segments(command: &str) -> Vec<Segment> {
                     if inner == '\\'
                         && let Some(escaped) = at(index)
                     {
-                        lexer.word.push(escaped);
-                        index += 1;
+                        // In double quotes a POSIX shell escapes only what
+                        // would otherwise mean something there.
+                        if matches!(escaped, '"' | '\\' | '$' | '`') {
+                            lexer.word.push(escaped);
+                            index += 1;
+                        } else if escaped == '\n' {
+                            index += 1;
+                        } else if begins_path_part(escaped) {
+                            lexer.word.push('/');
+                        } else {
+                            lexer.word.push('\\');
+                        }
                         continue;
                     }
                     lexer.word.push(inner);
@@ -532,7 +718,7 @@ fn segments(command: &str) -> Vec<Segment> {
                 index += 1;
             }
             '\n' => {
-                lexer.flush_segment(false);
+                lexer.flush_segment(Join::Then);
                 index += 1;
                 for (delimiter, strip_tabs) in std::mem::take(&mut lexer.heredocs) {
                     while index < chars.len() {
@@ -554,12 +740,12 @@ fn segments(command: &str) -> Vec<Segment> {
                 }
             }
             ';' => {
-                lexer.flush_segment(false);
+                lexer.flush_segment(Join::Then);
                 index += 1;
             }
             '&' => match at(index + 1) {
                 Some('&') => {
-                    lexer.flush_segment(false);
+                    lexer.flush_segment(Join::And);
                     index += 2;
                 }
                 Some('>') => {
@@ -571,9 +757,11 @@ fn segments(command: &str) -> Vec<Segment> {
                     }
                 }
                 _ => {
-                    // `command &`: it goes on running behind the line.
+                    // `command &`: it goes on running behind the line. (At
+                    // the start of a command it is PowerShell's call
+                    // operator, and nothing is before it to put there.)
                     let before = lexer.out.len();
-                    lexer.flush_segment(false);
+                    lexer.flush_segment(Join::Background);
                     if lexer.out.len() > before
                         && let Some(last) = lexer.out.last_mut()
                     {
@@ -584,18 +772,32 @@ fn segments(command: &str) -> Vec<Segment> {
             },
             '|' => {
                 if at(index + 1) == Some('|') {
-                    lexer.flush_segment(false);
+                    lexer.flush_segment(Join::Or);
                     index += 2;
                 } else {
-                    lexer.flush_segment(true);
+                    lexer.flush_segment(Join::Pipe);
                     index += 1;
                     if at(index) == Some('&') {
                         index += 1;
                     }
                 }
             }
-            '(' | ')' | '`' => {
-                lexer.flush_segment(false);
+            // PowerShell carries a line on with a backtick at its end. A
+            // command substitution's closing backtick may stand there too.
+            '`' if !lexer.substitution
+                && (at(index + 1) == Some('\n')
+                    || (at(index + 1) == Some('\r') && at(index + 2) == Some('\n'))) =>
+            {
+                lexer.flush_word();
+                index += if at(index + 1) == Some('\r') { 3 } else { 2 };
+            }
+            '`' => {
+                lexer.substitution = !lexer.substitution;
+                lexer.flush_segment(Join::Then);
+                index += 1;
+            }
+            '(' | ')' => {
+                lexer.flush_segment(Join::Then);
                 index += 1;
             }
             '>' => {
@@ -644,13 +846,13 @@ fn segments(command: &str) -> Vec<Segment> {
                 }
             }
             other => {
+                lexer.begin_word(false);
                 lexer.word.push(other);
-                lexer.in_word = true;
                 index += 1;
             }
         }
     }
-    lexer.flush_segment(false);
+    lexer.flush_segment(Join::End);
     lexer.out
 }
 
@@ -661,8 +863,28 @@ struct Simple<'a> {
     elevated: bool,
 }
 
+/// The name of a program, without the directory it is in and without the
+/// `.exe` Windows adds to it (`C:/Windows/System32/wsl.exe` is `wsl`).
 fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = |suffix: &str| {
+        (name.len() > suffix.len()
+            && name.is_char_boundary(name.len() - suffix.len())
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+        .then(|| &name[..name.len() - suffix.len()])
+    };
+    if let Some(program) = stem(".exe") {
+        return program;
+    }
+    // `npm.cmd` is npm; `run-tests.cmd` is a script of the project's.
+    [".cmd", ".bat"]
+        .into_iter()
+        .filter_map(stem)
+        .find(|program| {
+            let program = program.to_ascii_lowercase();
+            WITH_SUBCOMMANDS.contains(&program.as_str()) || INTERPRETERS.contains(&program.as_str())
+        })
+        .unwrap_or(name)
 }
 
 fn is_assignment(word: &str) -> bool {
@@ -675,43 +897,150 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// PowerShell's operators between two values: a statement with one after
+/// its first word is an expression, not a command.
+const POWERSHELL_OPERATORS: &[&str] = &[
+    "-eq",
+    "-ne",
+    "-gt",
+    "-ge",
+    "-lt",
+    "-le",
+    "-like",
+    "-notlike",
+    "-match",
+    "-notmatch",
+    "-contains",
+    "-notcontains",
+    "-in",
+    "-notin",
+    "-is",
+    "-isnot",
+    "-and",
+    "-or",
+    "-f",
+    "-join",
+    "-split",
+    "-replace",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    // `foreach ($name in $list)`: the head of a loop.
+    "in",
+];
+
+/// Whether a word is a variable or the name of a type, as PowerShell
+/// writes them: `$name`, `$env:NAME`, `[int]`.
+fn is_powershell_value(word: &str) -> bool {
+    word.starts_with('$')
+        || word.starts_with('@')
+        || (word.starts_with('[') && word.len() > 1)
+        || word.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+/// The simple command a segment runs, when it runs one. Not every
+/// statement does: the head of a loop, a closing brace, an assignment of a
+/// value and a value on its own (which PowerShell prints) run nothing.
 fn simple(segment: &Segment) -> Option<Simple<'_>> {
     let mut words = segment.words.as_slice();
+    let mut quoted = segment.quoted.as_slice();
     let mut elevated = false;
+    macro_rules! skip {
+        ($count:expr) => {{
+            let count = $count.min(words.len());
+            words = &words[count..];
+            quoted = &quoted[count.min(quoted.len())..];
+        }};
+    }
     loop {
         let first = words.first()?;
-        if is_assignment(first) {
-            words = &words[1..];
+        let literal = quoted.first().copied().unwrap_or(false);
+        if !literal && is_assignment(first) {
+            skip!(1);
             continue;
         }
-        let skip_options = |rest: &mut &[String]| {
-            while rest.first().is_some_and(|word| {
-                word.starts_with('-') || word.bytes().all(|byte| byte.is_ascii_digit())
-            }) {
-                *rest = &rest[1..];
-            }
+        // PowerShell: `$name = …` runs what is on its right.
+        if !literal
+            && (first.starts_with('$') || (first.starts_with('[') && first.contains("]$")))
+            && words
+                .get(1)
+                .is_some_and(|word| matches!(word.as_str(), "=" | "+=" | "-=" | "*=" | "/="))
+        {
+            skip!(2);
+            continue;
+        }
+        // A value, alone or with an operator after it, is an expression.
+        let operator_next = words
+            .get(1)
+            .is_some_and(|word| POWERSHELL_OPERATORS.contains(&word.to_ascii_lowercase().as_str()));
+        // A quoted word alone is a program only where it names a file
+        // (`"$PWD/run-tests.sh"`); a sentence in quotes is said, not run.
+        let said = literal && (first.contains(char::is_whitespace) || !first.contains(['/', '\\']));
+        if operator_next || (words.len() == 1 && (said || (!literal && is_powershell_value(first))))
+        {
+            return None;
+        }
+        // Nothing but punctuation: a brace that opens or closes a block.
+        if !literal
+            && !first.is_empty()
+            && first.chars().all(|character| "{}();,".contains(character))
+        {
+            skip!(1);
+            continue;
+        }
+        let options = |rest: &[String]| {
+            rest.iter()
+                .take_while(|word| {
+                    word.starts_with('-') || word.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .count()
         };
-        match basename(first) {
+        match basename(first).to_ascii_lowercase().as_str() {
             "sudo" | "doas" => {
                 elevated = true;
-                words = &words[1..];
-                skip_options(&mut words);
+                skip!(1);
+                skip!(options(words));
             }
             "env" | "time" | "nohup" | "command" | "builtin" | "exec" | "nice" | "ionice"
             | "stdbuf" | "xargs" | "watch" | "then" | "do" | "else" | "elif" | "if" | "while"
-            | "until" | "{" | "!" => {
-                words = &words[1..];
-                skip_options(&mut words);
+            | "until" | "!" | "setsid" | "try" | "catch" | "finally" | "done" | "fi" | "esac" => {
+                skip!(1);
+                skip!(options(words));
+            }
+            // The head of a loop or of a definition names no command.
+            "for" | "foreach" | "select" | "case" | "switch" | "function" | "param" | "in" => {
+                return None;
             }
             "timeout" => {
-                words = &words[1..];
-                skip_options(&mut words);
+                skip!(1);
+                skip!(options(words));
                 // The duration, when it has a unit (`30s`).
                 if words
                     .first()
                     .is_some_and(|word| word.as_bytes().first().is_some_and(u8::is_ascii_digit))
                 {
-                    words = &words[1..];
+                    skip!(1);
+                }
+            }
+            // `wsl [-d name] [-u user] [-e] [--] command …` runs the
+            // command in the Linux it names.
+            "wsl" => {
+                skip!(1);
+                loop {
+                    match words.first().map(|word| word.to_ascii_lowercase()) {
+                        Some(option)
+                            if matches!(
+                                option.as_str(),
+                                "-d" | "--distribution" | "-u" | "--user" | "--cd" | "--shell-type"
+                            ) =>
+                        {
+                            skip!(2);
+                        }
+                        Some(option) if option.starts_with('-') => skip!(1),
+                        _ => break,
+                    }
                 }
             }
             _ => break,
@@ -797,29 +1126,6 @@ const ROUTINE: &[&str] = &[
     "wait", "lsof", "ss", "netstat", "nc", "ping", "curl", "wget", "sort", "uniq", "cut", "tr",
     "awk", "sed", "jq", "xxd", "less", "more", "tee", "mkdir", "touch", "date", "env", "tree",
     "du", "df", "basename", "dirname", "realpath", "readlink", "column", "nl", "rev", "tac",
-];
-
-const GIT_QUERIES: &[&str] = &[
-    "diff",
-    "grep",
-    "status",
-    "log",
-    "show",
-    "ls-files",
-    "ls-remote",
-    "rev-parse",
-    "branch",
-    "merge-base",
-    "cat-file",
-    "remote",
-    "config",
-    "describe",
-    "blame",
-    "shortlog",
-    "tag",
-    "reflog",
-    "stash",
-    "fetch",
 ];
 
 /// Programs whose first plain word names what they do.
@@ -912,79 +1218,375 @@ fn label(command: &Simple<'_>) -> String {
     program.to_owned()
 }
 
+/// Programs that manage files, hash them or look things up on Windows:
+/// like [`ROUTINE`], none of them is a check of the project's code, however
+/// it ends. Hashing a file says the file is what it is, and nothing about
+/// whether the code works.
+const NOT_CHECKS: &[&str] = &[
+    // Copying, moving and removing.
+    "cp",
+    "mv",
+    "rm",
+    "rmdir",
+    "ln",
+    "chmod",
+    "chown",
+    "chgrp",
+    "truncate",
+    "install",
+    "copy",
+    "xcopy",
+    "robocopy",
+    "move",
+    "del",
+    "erase",
+    "rd",
+    "md",
+    "ren",
+    "rename",
+    "cpi",
+    "mi",
+    "ri",
+    "ni",
+    "rni",
+    // Hashes and checksums.
+    "sha256sum",
+    "sha1sum",
+    "sha224sum",
+    "sha384sum",
+    "sha512sum",
+    "md5sum",
+    "md5",
+    "shasum",
+    "b2sum",
+    "b3sum",
+    "cksum",
+    "sum",
+    "crc32",
+    "xxhsum",
+    "certutil",
+    // Looking and saying, in `cmd` and by PowerShell's short names.
+    "dir",
+    "where",
+    "findstr",
+    "cls",
+    "clear",
+    "ver",
+    "title",
+    "rem",
+    "pause",
+    "chcp",
+    "whoami",
+    "hostname",
+    "tasklist",
+    "taskkill",
+    "gc",
+    "gci",
+    "gi",
+    "gl",
+    "sls",
+    "ft",
+    "fl",
+    "measure",
+    "write",
+    "exit",
+    "return",
+    "throw",
+    "break",
+    "continue",
+];
+
+/// PowerShell commands that are a check where their verb says they need
+/// not be, and the other way round.
+fn powershell_routine(program: &str) -> Option<bool> {
+    let verb = powershell_verb(program)?;
+    Some(match verb {
+        // `Test-Path` asks a question; `Test-GuestSuite` is the project's.
+        "test" => matches!(
+            program,
+            "test-path" | "test-connection" | "test-netconnection" | "test-json"
+        ),
+        // `Invoke-Pester` runs the tests; these two fetch something.
+        "invoke" => matches!(program, "invoke-webrequest" | "invoke-restmethod"),
+        // Started and, unless waited for, not seen to end: followed as
+        // what is started ([`started`]).
+        "start" => matches!(program, "start-sleep" | "start-transcript"),
+        _ => true,
+    })
+}
+
 fn is_routine(command: &Simple<'_>) -> bool {
     let program = command.program.as_str();
+    // Version control records and moves the work; none of it is a check of
+    // whether the code works. (What it changes and what it risks are read
+    // elsewhere: [`changes`], [`risk_of`].)
     if program == "git" {
-        return command.sub().is_none_or(|sub| GIT_QUERIES.contains(&sub));
+        return true;
     }
     ROUTINE.contains(&program)
+        || NOT_CHECKS.contains(&program)
+        || powershell_routine(program).unwrap_or(false)
+}
+
+/// What a PowerShell command was given: the values of its named
+/// parameters, by lower-case name, and its other words in order. A
+/// parameter takes the next word as its value unless it is one of the
+/// switches known here or another parameter follows it.
+struct Cmdlet<'a> {
+    named: Vec<(String, &'a str)>,
+    positional: Vec<&'a str>,
+}
+
+impl<'a> Cmdlet<'a> {
+    fn of(command: &'a Simple<'_>) -> Self {
+        const SWITCHES: &[&str] = &[
+            "force",
+            "recurse",
+            "append",
+            "nonewline",
+            "passthru",
+            "confirm",
+            "whatif",
+            "verbose",
+            "noclobber",
+            "asbytestream",
+            "raw",
+            "wait",
+            "nonewwindow",
+            "usebasicparsing",
+            "notypeinformation",
+            "hidden",
+            "file",
+            "directory",
+            "leaf",
+            "container",
+        ];
+        let mut named = Vec::new();
+        let mut positional = Vec::new();
+        let mut args = command.args.iter().map(String::as_str).peekable();
+        while let Some(word) = args.next() {
+            let Some(name) = word
+                .strip_prefix('-')
+                .filter(|name| name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+            else {
+                if !matches!(word, "{" | "}" | "|") {
+                    positional.push(word);
+                }
+                continue;
+            };
+            let (name, attached) = match name.split_once(':') {
+                Some((name, value)) => (name, Some(value)),
+                None => (name, None),
+            };
+            let name = name.to_ascii_lowercase();
+            let value = attached.or_else(|| {
+                (!SWITCHES.contains(&name.as_str()))
+                    .then(|| args.next_if(|next| !next.starts_with('-')))
+                    .flatten()
+            });
+            if let Some(value) = value {
+                named.push((name, value));
+            }
+        }
+        Self { named, positional }
+    }
+
+    /// The value of the first of `names` that was given. PowerShell takes
+    /// any prefix of a parameter's name that is long enough to be told
+    /// from the others; three letters are asked for here.
+    fn value(&self, names: &[&str]) -> Option<&'a str> {
+        names.iter().find_map(|full| {
+            self.named
+                .iter()
+                .find(|(given, _)| given.len() >= 3 && full.starts_with(given.as_str()))
+                .map(|(_, value)| *value)
+        })
+    }
+
+    /// The paths a value names: PowerShell takes a list with commas.
+    fn paths(value: &str) -> impl Iterator<Item = String> + '_ {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+/// What a command started and did not wait for, as a command line of its
+/// own: `Start-Process`, `Start-Job` and `start` come back at once, and
+/// what they started goes on behind the line. `None` when the command is
+/// none of them, or waits (`-Wait`, `/wait`).
+fn started(command: &Simple<'_>) -> Option<String> {
+    match command.program.as_str() {
+        "start-process" | "saps" => {
+            if command
+                .args
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case("-wait"))
+            {
+                return None;
+            }
+            let cmdlet = Cmdlet::of(command);
+            let file = cmdlet
+                .value(&["filepath"])
+                .or_else(|| cmdlet.positional.first().copied())?;
+            let arguments = cmdlet
+                .value(&["argumentlist"])
+                .map(|list| Cmdlet::paths(list).collect::<Vec<_>>().join(" "))
+                .or_else(|| {
+                    (cmdlet.value(&["filepath"]).is_none() && cmdlet.positional.len() > 1)
+                        .then(|| cmdlet.positional[1..].join(" "))
+                })
+                .unwrap_or_default();
+            Some(format!("{file} {arguments}").trim().to_owned())
+        }
+        "start-job" | "start-threadjob" => {
+            let block = command
+                .args
+                .iter()
+                .map(String::as_str)
+                .filter(|word| {
+                    !matches!(*word, "{" | "}") && !word.eq_ignore_ascii_case("-scriptblock")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(block)
+        }
+        // `start` in `cmd`, and PowerShell's short name for
+        // `Start-Process`.
+        "start" => {
+            if command.args.iter().any(|word| {
+                word.eq_ignore_ascii_case("/wait") || word.eq_ignore_ascii_case("-wait")
+            }) {
+                return None;
+            }
+            let rest = command
+                .args
+                .iter()
+                .map(String::as_str)
+                // Its options, and the window title `cmd` takes first.
+                .filter(|word| !word.starts_with('/') && !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(rest)
+        }
+        _ => None,
+    }
 }
 
 /// Whether what a command writes to is not the project's: a device, a
 /// temporary file, or the bookkeeping of a tool at work (a Ralph loop's
 /// task file, the agent's own notes).
 fn scratch_target(target: &str) -> bool {
-    target == "-"
+    let lower = target.to_ascii_lowercase();
+    // Nowhere: `/dev/null`, PowerShell's `$null`, `cmd`'s `NUL`.
+    matches!(lower.as_str(), "-" | "$null" | "nul" | "nul:" | "con" | "con:")
         || target.starts_with("/dev/")
         || target.starts_with("/tmp/")
         || target.starts_with("/var/tmp/")
         || target.starts_with("/private/tmp/")
         || target.starts_with("/proc/")
-        || target.starts_with("$TMPDIR")
-        || target.starts_with("${TMPDIR")
+        // The temporary directory, by the names the shells give it.
+        || [
+            "$tmpdir",
+            "${tmpdir",
+            "$temp/",
+            "$tmp/",
+            "${temp}",
+            "${tmp}",
+            "$env:temp",
+            "$env:tmp",
+            "%temp%",
+            "%tmp%",
+            "$runner_temp",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
         || (!target.starts_with('/') && !target.contains("..") && is_bookkeeping(target))
 }
 
-/// Whether a command changes files in a way this module recognizes.
-fn mutates(command: &Simple<'_>, segment: &Segment) -> bool {
-    if segment
-        .redirects
-        .iter()
-        .any(|target| !scratch_target(target))
+/// What a command changes, as far as its words say.
+#[derive(Debug, Eq, PartialEq)]
+enum Change {
+    Nothing,
+    /// Files it does not name: a formatter's, a checkout's, an archive's.
+    Unnamed,
+    /// These files, and no others.
+    Files(Vec<String>),
+}
+
+impl Change {
+    /// The files named, or [`Change::Unnamed`] when a command that must
+    /// change something names nothing.
+    fn files<I, T>(targets: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
     {
-        return true;
+        let targets = targets.into_iter().map(Into::into).collect::<Vec<_>>();
+        if targets.is_empty() {
+            Self::Unnamed
+        } else {
+            Self::Files(targets)
+        }
     }
+}
+
+/// What a command changes besides where its output is redirected, in a way
+/// this module recognizes.
+fn changes(command: &Simple<'_>) -> Change {
+    let unnamed = |yes: bool| {
+        if yes {
+            Change::Unnamed
+        } else {
+            Change::Nothing
+        }
+    };
     let sub = command.sub().unwrap_or_default();
     let checking = command.has(&["--check", "--diff", "--dry-run", "-n", "--list-different"]);
     // Operands that name files: every word that is not an option.
     let targets = || command.plain().collect::<Vec<_>>();
-    match command.program.as_str() {
-        // Removing or moving something changes the project unless all of
-        // it is scratch: a temporary script, a tool's own notes.
-        "rm" | "rmdir" | "truncate" | "shred" | "mv" => {
-            let targets = targets();
-            targets.is_empty() || targets.iter().any(|target| !scratch_target(target))
-        }
+    let program = command.program.as_str();
+    match program {
+        // Removing or moving something changes it, and where it goes.
+        "rm" | "rmdir" | "truncate" | "shred" | "mv" => Change::files(targets()),
         // The first operand is the mode or the owner, not a file.
-        "chmod" | "chown" | "chgrp" => {
-            let targets = targets();
-            targets.len() < 2 || targets[1..].iter().any(|target| !scratch_target(target))
-        }
+        "chmod" | "chown" | "chgrp" => Change::files(targets().into_iter().skip(1)),
         // A copy changes its destination, the last operand, and nothing
         // else. `-t` names the destination elsewhere: not read here.
         "cp" | "ln" | "install" => {
-            command.has(&["--target-directory"])
-                || command.short(&['t'])
-                || targets()
-                    .last()
-                    .is_none_or(|target| !scratch_target(target))
+            if command.has(&["--target-directory"]) || command.short(&['t']) {
+                Change::Unnamed
+            } else {
+                Change::files(targets().last().copied())
+            }
         }
-        "dd" | "patch" | "rsync" | "unzip" => true,
-        "mkdir" | "touch" | "tee" => command.plain().any(|target| !scratch_target(target)),
-        "tar" => {
+        "dd" | "patch" | "rsync" | "unzip" => Change::Unnamed,
+        "mkdir" | "touch" | "tee" => {
+            let targets = targets();
+            if targets.is_empty() {
+                Change::Nothing
+            } else {
+                Change::files(targets)
+            }
+        }
+        "tar" => unnamed(
             command.has(&["--extract", "--get"])
                 || command
                     .args
                     .first()
-                    .is_some_and(|word| !word.starts_with("--") && word.contains('x'))
-        }
-        "sed" => command.has(&["--in-place"]) || command.short(&['i']),
-        "perl" | "ruby" => command.short(&['i']),
-        "awk" | "gawk" => command
-            .args
-            .windows(2)
-            .any(|pair| pair[0] == "-i" && pair[1] == "inplace"),
-        "git" => {
+                    .is_some_and(|word| !word.starts_with("--") && word.contains('x')),
+        ),
+        "sed" => unnamed(command.has(&["--in-place"]) || command.short(&['i'])),
+        "perl" | "ruby" => unnamed(command.short(&['i'])),
+        "awk" | "gawk" => unnamed(
+            command
+                .args
+                .windows(2)
+                .any(|pair| pair[0] == "-i" && pair[1] == "inplace"),
+        ),
+        "git" => unnamed(
             matches!(
                 sub,
                 "commit"
@@ -1003,15 +1605,15 @@ fn mutates(command: &Simple<'_>, segment: &Segment) -> bool {
                     | "rm"
                     | "clean"
             ) || (sub == "stash"
-                && !matches!(command.operands().first().copied(), Some("list" | "show")))
-        }
-        "cargo" => match sub {
+                && !matches!(command.operands().first().copied(), Some("list" | "show"))),
+        ),
+        "cargo" => unnamed(match sub {
             "fmt" => !checking && !command.args.iter().any(|word| word == "--check"),
             "clippy" => command.has(&["--fix"]),
             "fix" | "add" | "remove" | "rm" | "update" | "init" | "new" | "generate" => true,
             _ => false,
-        },
-        "npm" | "pnpm" | "yarn" | "bun" => matches!(
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" => unnamed(matches!(
             sub,
             "install"
                 | "i"
@@ -1027,38 +1629,114 @@ fn mutates(command: &Simple<'_>, segment: &Segment) -> bool {
                 | "ci"
                 | "dedupe"
                 | "link"
-        ),
-        "go" => {
+        )),
+        "go" => unnamed(
             matches!(sub, "get" | "fmt" | "generate")
                 || (sub == "mod"
                     && matches!(
                         command.operands().first().copied(),
                         Some("tidy" | "init" | "edit" | "vendor")
-                    ))
+                    )),
+        ),
+        "poetry" | "uv" | "pipenv" => unnamed(matches!(
+            sub,
+            "add" | "remove" | "lock" | "update" | "init" | "sync"
+        )),
+        "composer" => unnamed(matches!(sub, "require" | "remove" | "update" | "install")),
+        "bundle" => unnamed(matches!(sub, "add" | "remove" | "update" | "install")),
+        "rustfmt" | "black" | "isort" | "autopep8" | "yapf" | "swiftformat" | "stylua" => {
+            unnamed(!checking)
         }
-        "poetry" | "uv" | "pipenv" => {
-            matches!(sub, "add" | "remove" | "lock" | "update" | "init" | "sync")
+        "gofmt" | "goimports" | "shfmt" => unnamed(command.short(&['w'])),
+        "clang-format" => unnamed(command.short(&['i'])),
+        "prettier" => unnamed(command.has(&["--write"]) || command.short(&['w'])),
+        "ruff" => {
+            unnamed((sub == "format" && !checking) || command.has(&["--fix", "--unsafe-fixes"]))
         }
-        "composer" => matches!(sub, "require" | "remove" | "update" | "install"),
-        "bundle" => matches!(sub, "add" | "remove" | "update" | "install"),
-        "rustfmt" | "black" | "isort" | "autopep8" | "yapf" | "swiftformat" | "stylua" => !checking,
-        "gofmt" | "goimports" | "shfmt" => command.short(&['w']),
-        "clang-format" => command.short(&['i']),
-        "prettier" => command.has(&["--write"]) || command.short(&['w']),
-        "ruff" => (sub == "format" && !checking) || command.has(&["--fix", "--unsafe-fixes"]),
-        "eslint" | "stylelint" | "biome" | "rubocop" | "oxlint" | "tslint" | "standard" => {
+        "eslint" | "stylelint" | "biome" | "rubocop" | "oxlint" | "tslint" | "standard" => unnamed(
             command.has(&[
                 "--fix",
                 "--write",
                 "--apply",
                 "--autocorrect",
                 "--autocorrect-all",
-            ]) || (command.program == "rubocop" && command.short(&['a', 'A']))
-        }
+            ]) || (command.program == "rubocop" && command.short(&['a', 'A'])),
+        ),
         "deno" | "zig" | "terraform" | "dprint" | "mix" | "dart" => {
-            matches!(sub, "fmt" | "format") && !checking
+            unnamed(matches!(sub, "fmt" | "format") && !checking)
         }
-        _ => false,
+        _ => windows_changes(command),
+    }
+}
+
+/// [`changes`] for the commands of PowerShell and `cmd`.
+fn windows_changes(command: &Simple<'_>) -> Change {
+    let cmdlet = Cmdlet::of(command);
+    let path = || cmdlet.value(&["path", "literalpath", "filepath"]);
+    // `cmd` writes its options with a slash (`del /q x`); they name no file.
+    let plain = || {
+        cmdlet
+            .positional
+            .iter()
+            .copied()
+            .filter(|word| !(word.starts_with('/') && word.len() <= 3))
+            .collect::<Vec<_>>()
+    };
+    let listed = |values: Vec<&str>| Change::files(values.into_iter().flat_map(Cmdlet::paths));
+    match command.program.as_str() {
+        // What is written to, created or emptied: the path it is given.
+        "set-content" | "add-content" | "clear-content" | "out-file" | "export-csv"
+        | "export-clixml" | "new-item" | "ni" | "md" | "start-transcript" => listed(
+            path()
+                .or_else(|| plain().first().copied())
+                .into_iter()
+                .collect(),
+        ),
+        // `Tee-Object -Variable name` keeps a copy in memory.
+        "tee-object" => match path().or_else(|| plain().first().copied()) {
+            Some(file) => listed(vec![file]),
+            None => Change::Nothing,
+        },
+        // What is removed, and what is moved together with where it goes.
+        "remove-item" | "ri" | "del" | "erase" | "rd" | "move-item" | "mi" | "move"
+        | "rename-item" | "rni" | "ren" | "rename" => {
+            let mut all = plain();
+            all.extend(path());
+            all.extend(cmdlet.value(&["destination"]));
+            listed(all)
+        }
+        // A copy changes where it goes.
+        "copy-item" | "cpi" | "copy" | "xcopy" | "robocopy" => listed(
+            cmdlet
+                .value(&["destination"])
+                .or_else(|| plain().get(1).copied())
+                .into_iter()
+                .collect(),
+        ),
+        "expand-archive" | "compress-archive" => listed(
+            cmdlet
+                .value(&["destinationpath"])
+                .or_else(|| plain().get(1).copied())
+                .into_iter()
+                .collect(),
+        ),
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" => match cmdlet.value(&["outfile"]) {
+            Some(file) => listed(vec![file]),
+            None => Change::Nothing,
+        },
+        // Where what it starts writes its output.
+        "start-process" | "saps" => {
+            let targets = ["redirectstandardoutput", "redirectstandarderror"]
+                .into_iter()
+                .filter_map(|name| cmdlet.value(&[name]))
+                .collect::<Vec<_>>();
+            if targets.is_empty() {
+                Change::Nothing
+            } else {
+                listed(targets)
+            }
+        }
+        _ => Change::Nothing,
     }
 }
 
@@ -1305,65 +1983,101 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
     // The commands worth following that were put in the background.
     let mut behind = Vec::new();
     let mut previous: Option<String> = None;
-    for segment in &segments {
+    // Inside the block of a `Start-Job { … }` that the separators in it
+    // split over several segments: how many braces are still open.
+    let mut job_depth = 0_i32;
+    let braces = |segment: &Segment| {
+        segment
+            .words
+            .iter()
+            .fold(0_i32, |depth, word| match word.as_str() {
+                "{" => depth + 1,
+                "}" => depth - 1,
+                _ => depth,
+            })
+    };
+    // `set -e` at the head of a script: a command that fails ends it.
+    let errexit = segments.first().is_some_and(|first| {
+        first.words.first().is_some_and(|word| word == "set")
+            && first.words[1..].iter().any(|word| {
+                word == "errexit"
+                    || (word.starts_with('-') && !word.starts_with("--") && word.contains('e'))
+            })
+    });
+    for (index, segment) in segments.iter().enumerate() {
+        let in_job = job_depth > 0;
+        if in_job {
+            job_depth += braces(segment);
+        }
+        shell.writes.extend(segment.redirects.iter().cloned());
         let Some(command) = simple(segment) else {
-            // Nothing but assignments, or a bare redirection (`> file`).
-            if segment
-                .redirects
-                .iter()
-                .any(|target| !scratch_target(target))
-            {
-                shell.mutating = true;
-            }
+            // Nothing but assignments, a value, the head of a loop, or a
+            // bare redirection (`> file`).
             previous = None;
             continue;
         };
-        // `bash -c '…'` and `eval '…'` are read as the command they run.
-        let nested = if SHELLS.contains(&command.program.as_str()) {
-            command
-                .args
-                .iter()
-                .position(|word| word == "-c" || (word.starts_with('-') && word.ends_with('c')))
-                .and_then(|position| command.args.get(position + 1))
-                .cloned()
-        } else if command.program == "eval" {
-            Some(command.args.join(" "))
-        } else {
-            None
+        // Whether a zero exit status of the line says this command
+        // succeeded: it is the line's last, or everything after it runs
+        // only if it did (`&&`, or any way at all under `set -e`), or
+        // hands its status on.
+        let reports = !segment.piped && reports_exit(&segments[index..], errexit);
+        let detached = segment.detached || in_job;
+        // `bash -c '…'`, `cmd /c …`, `powershell -Command …` and `eval '…'`
+        // are read as the command they run; so is what `Start-Process`
+        // and its like start, which is not waited for.
+        let (nested, started) = match started(&command) {
+            Some(script) => {
+                if matches!(command.program.as_str(), "start-job" | "start-threadjob") {
+                    job_depth = braces(segment).max(0);
+                }
+                (Some(script), true)
+            }
+            None => (nested_script(&command), false),
         };
+        match changes(&command) {
+            Change::Nothing => {}
+            Change::Unnamed => shell.opaque = true,
+            Change::Files(files) => shell.writes.extend(files),
+        }
         if let Some(script) = nested.filter(|_| depth < 3) {
             let inner = analyze_shell_at(&script, depth + 1);
-            shell.mutating |= inner.mutating;
-            shell.exit_reliable &= inner.exit_reliable && !segment.piped;
+            shell.opaque |= inner.opaque;
+            shell.writes.extend(inner.writes);
             if shell.risk.is_none() {
                 shell.risk = inner.risk;
             }
             if let Some(signature) = inner.signature {
-                if segment.detached || inner.detached {
+                if detached || inner.detached || started {
                     behind.push(signature);
                 } else {
                     labels.push(signature);
+                    shell.exit_reliable &= inner.exit_reliable && reports;
                 }
             }
             if command.elevated && shell.risk.is_none() {
                 shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
             }
         } else {
-            shell.mutating |= mutates(&command, segment);
             if shell.risk.is_none() {
                 shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
             }
             if !is_routine(&command) {
-                if segment.detached {
+                if detached {
                     behind.push(label(&command));
                 } else {
                     labels.push(label(&command));
-                    shell.exit_reliable &= !segment.piped;
+                    shell.exit_reliable &= reports;
                 }
             }
         }
         previous = Some(command.program);
     }
+    // Where its output goes nowhere, or to a temporary file, nothing of
+    // the project's is written.
+    shell.writes.retain(|target| !scratch_target(target));
+    shell.writes.sort();
+    shell.writes.dedup();
+    shell.mutating = shell.opaque || !shell.writes.is_empty();
     // A line that only starts things in the background has no result of
     // its own. One that also runs something to its end is followed for
     // that: a server started behind a test run is not the check.
@@ -1378,6 +2092,271 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
         shell.signature = Some(labels.join(" && "));
     }
     shell
+}
+
+/// Programs that only read: they show a file, list a directory, search or
+/// count, and change nothing, start nothing and reach nothing outside this
+/// machine. This is a list of what is known to be so, for the one place
+/// where "it did nothing but look" has to be said with confidence
+/// ([`looks_up_only`]); a program that is not here may be harmless too.
+const READERS: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "wc",
+    "ls",
+    "dir",
+    "tree",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "ack",
+    "findstr",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "jq",
+    "xxd",
+    "diff",
+    "cmp",
+    "comm",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "column",
+    "nl",
+    "rev",
+    "tac",
+    "pwd",
+    "cd",
+    "echo",
+    "printf",
+    "test",
+    "[",
+    "[[",
+    "true",
+    "false",
+    ":",
+    "type",
+    "which",
+    "whereis",
+    "where",
+    "date",
+    "whoami",
+    "hostname",
+    "sha256sum",
+    "sha1sum",
+    "sha512sum",
+    "md5sum",
+    "shasum",
+    "cksum",
+    "gc",
+    "gci",
+    "gi",
+    "gl",
+    "sls",
+    "ft",
+    "fl",
+    "measure",
+    "get-content",
+    "get-childitem",
+    "get-item",
+    "get-itemproperty",
+    "get-filehash",
+    "get-location",
+    "get-date",
+    "select-string",
+    "select-object",
+    "where-object",
+    "sort-object",
+    "measure-object",
+    "group-object",
+    "compare-object",
+    "foreach-object",
+    "format-table",
+    "format-list",
+    "out-string",
+    "out-host",
+    "out-null",
+    "write-output",
+    "write-host",
+    "test-path",
+    "resolve-path",
+    "split-path",
+    "join-path",
+    "set-location",
+    "push-location",
+    "pop-location",
+    "convertfrom-json",
+    "convertto-json",
+];
+
+/// The subcommands of `git` that only read the repository.
+const GIT_READERS: &[&str] = &[
+    "diff",
+    "grep",
+    "status",
+    "log",
+    "show",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "rev-list",
+    "merge-base",
+    "cat-file",
+    "describe",
+    "blame",
+    "shortlog",
+];
+
+/// Whether a command line does nothing but look things up on this machine:
+/// every command on it is one known to only read ([`READERS`], `find`
+/// without an action, the reading subcommands of `git`), nothing is
+/// written or started, and nothing is run that this module does not know.
+/// What it reads is not judged here.
+pub fn looks_up_only(command: &str) -> bool {
+    looks_up_only_at(command, 0)
+}
+
+fn looks_up_only_at(command: &str, depth: usize) -> bool {
+    let shell = analyze_shell(command);
+    if command.trim().is_empty()
+        || shell.mutating
+        || shell.detached
+        || shell.risk.is_some()
+        || shell.signature.is_some()
+    {
+        return false;
+    }
+    segments(command).iter().all(|segment| {
+        if segment.detached {
+            return false;
+        }
+        let Some(command) = simple(segment) else {
+            // A value, an assignment, the head of a loop: nothing is run.
+            return true;
+        };
+        if command.elevated {
+            return false;
+        }
+        if let Some(script) = nested_script(&command) {
+            return depth < 3 && looks_up_only_at(&script, depth + 1);
+        }
+        match command.program.as_str() {
+            "git" => command.sub().is_some_and(|sub| GIT_READERS.contains(&sub)),
+            // `find` reads unless it is told to act on what it finds.
+            "find" | "fd" => !command.args.iter().any(|word| {
+                matches!(
+                    word.as_str(),
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fprint"
+                        | "-fls"
+                        | "-x"
+                        | "--exec"
+                        | "-X"
+                        | "--exec-batch"
+                )
+            }),
+            // `sed -n 5,10p file` reads; told to write, it does not.
+            "sed" => !command
+                .args
+                .iter()
+                .any(|word| word.starts_with("-i") || word == "--in-place"),
+            program => READERS.contains(&program),
+        }
+    })
+}
+
+/// The command line a shell or a wrapper is given to run, when it is given
+/// one in so many words.
+fn nested_script(command: &Simple<'_>) -> Option<String> {
+    let after = |found: &dyn Fn(&str) -> bool| {
+        command
+            .args
+            .iter()
+            .position(|word| found(word))
+            .map(|position| command.args[position + 1..].join(" "))
+            .filter(|script| !script.trim().is_empty())
+    };
+    match command.program.as_str() {
+        program if SHELLS.contains(&program) => command
+            .args
+            .iter()
+            .position(|word| word == "-c" || (word.starts_with('-') && word.ends_with('c')))
+            .and_then(|position| command.args.get(position + 1))
+            .cloned(),
+        "eval" | "invoke-expression" | "iex" => Some(command.args.join(" ")),
+        "cmd" => after(&|word| word.eq_ignore_ascii_case("/c") || word.eq_ignore_ascii_case("/k")),
+        "powershell" | "pwsh" => after(&|word| {
+            let word = word.to_ascii_lowercase();
+            word.len() >= 2 && word.starts_with('-') && "-command".starts_with(&word)
+        }),
+        _ => None,
+    }
+}
+
+/// Whether the line's exit status is the first of these commands' own:
+/// nothing follows it, or what follows runs only when it succeeded (`&&`,
+/// or anything under `set -e`), or hands its status on (`; exit $?`,
+/// `|| exit 1`, PowerShell's `if ($LASTEXITCODE -ne 0) { exit … }`).
+fn reports_exit(from: &[Segment], errexit: bool) -> bool {
+    let Some((first, rest)) = from.split_first() else {
+        return true;
+    };
+    let words = |segment: &Segment| {
+        segment
+            .words
+            .iter()
+            .map(|word| word.to_ascii_lowercase())
+            .filter(|word| !matches!(word.as_str(), "{" | "}"))
+            .collect::<Vec<_>>()
+    };
+    let status = |word: &str| matches!(word, "$?" | "$lastexitcode");
+    let leaves = |segment: &Segment| {
+        let words = words(segment);
+        match words.as_slice() {
+            [exit, code] if matches!(exit.as_str(), "exit" | "return") => {
+                status(code) || code.parse::<u32>().is_ok_and(|code| code != 0)
+            }
+            [throw, ..] => throw == "throw",
+            _ => false,
+        }
+    };
+    match (first.join, rest) {
+        (Join::End, _) | (_, []) => true,
+        (Join::And, _) => reports_exit(rest, errexit),
+        (Join::Then, _) if errexit => reports_exit(rest, errexit),
+        // `check || exit 1`: a failure leaves with one, a success goes on.
+        (Join::Or, [next]) => leaves(next),
+        // `check; exit $?`.
+        (Join::Then, [next]) => {
+            let words = words(next);
+            matches!(words.as_slice(), [exit, code] if exit == "exit" && status(code))
+        }
+        // `check; if ($LASTEXITCODE -ne 0) { exit 1 }`.
+        (Join::Then, [head, test, body]) => {
+            let test = words(test);
+            words(head) == ["if"]
+                && matches!(test.as_slice(), [value, op, zero]
+                    if value == "$lastexitcode" && op == "-ne" && zero == "0")
+                && leaves(body)
+        }
+        _ => false,
+    }
 }
 
 /// Whether output carries one of the unmistakable failure lines of a common
@@ -1409,6 +2388,11 @@ pub fn output_reports_failure(output: &str) -> bool {
     }
     output.lines().any(|line| {
         let line = line.trim();
+        // The status a line printed for itself, as `echo "exit=$?"` and
+        // `"python exit=$LASTEXITCODE"` do: the line ends in it.
+        if echoes_failed_exit(line) {
+            return true;
+        }
         let counted = |word: &str| {
             line.split(word).next().is_some_and(|before| {
                 line.contains(word)
@@ -1432,23 +2416,115 @@ pub fn output_reports_failure(output: &str) -> bool {
     })
 }
 
+/// Whether a line of output is an exit status other than zero that a
+/// command line printed: a few words ending in `exit`, `exit code`,
+/// `exit status`, `exitcode` or `rc`, then `=` or `:`, then the number.
+fn echoes_failed_exit(line: &str) -> bool {
+    if line.len() > 80 {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    let Some((name, value)) = lower.rsplit_once(['=', ':']) else {
+        return false;
+    };
+    let name = name.trim_end();
+    let named = [
+        "exit",
+        "exit code",
+        "exit status",
+        "exitcode",
+        "exit_code",
+        "rc",
+    ]
+    .iter()
+    .any(|label| {
+        name.strip_suffix(label).is_some_and(|before| {
+            before
+                .chars()
+                .next_back()
+                .is_none_or(|character| !character.is_ascii_alphanumeric())
+        })
+    });
+    named && value.trim().parse::<i64>().is_ok_and(|status| status != 0)
+}
+
 // ---------------------------------------------------------------------------
 // Paths
 
+/// The other names a workspace root goes by: a directory on a Windows
+/// drive is `/mnt/c/…` to WSL, `/c/…` to Git Bash and `/cygdrive/c/…` to
+/// Cygwin, and a directory inside WSL is reached from Windows as
+/// `//wsl.localhost/<name>/…` or `//wsl$/<name>/…`. Roots are written with
+/// `/`.
+fn root_names(root: &str) -> Vec<String> {
+    let root = root.trim_end_matches('/');
+    let mut names = vec![root.to_owned()];
+    let bytes = root.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = &root[2..];
+        names.push(format!("/mnt/{drive}{rest}"));
+        names.push(format!("/{drive}{rest}"));
+        names.push(format!("/cygdrive/{drive}{rest}"));
+    }
+    let lower = root.to_ascii_lowercase();
+    for host in ["//wsl.localhost/", "//wsl$/"] {
+        if lower.starts_with(host)
+            && let Some((name, rest)) = root[host.len()..].split_once('/')
+        {
+            names.push(format!("/{rest}"));
+            names.push(format!("//wsl.localhost/{name}/{rest}"));
+            names.push(format!("//wsl$/{name}/{rest}"));
+        }
+    }
+    names
+}
+
+/// Whether a root is on a file system that does not tell `Build` from
+/// `build`: a Windows drive, by any of its names, or a share.
+fn root_ignores_case(root: &str) -> bool {
+    let bytes = root.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || root.starts_with("//")
+        || ["/mnt/", "/cygdrive/"].iter().any(|mount| {
+            root.strip_prefix(mount).is_some_and(|rest| {
+                rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && matches!(rest.as_bytes().get(1), None | Some(b'/'))
+            })
+        })
+}
+
 /// A path as the workspace sees it: relative to a root when it is under one,
-/// with `.` and `..` resolved lexically.
+/// with `.` and `..` resolved lexically. A root is known by every name it
+/// goes by ([`root_names`]), so a file of a project on a Windows drive is
+/// the same file whether PowerShell, WSL or Git Bash names it.
 pub fn normalize_path(path: &str, roots: &[String]) -> String {
     let path = path.trim().replace('\\', "/");
     let relative = roots
         .iter()
         .filter(|root| !root.is_empty())
-        .find_map(|root| {
-            let root = root.trim_end_matches('/');
-            path.strip_prefix(root)
+        .flat_map(|root| {
+            let ignore_case = root_ignores_case(root);
+            root_names(root)
+                .into_iter()
+                .map(move |name| (name, ignore_case))
+        })
+        .find_map(|(root, ignore_case)| {
+            let matches = path.len() >= root.len()
+                && path.is_char_boundary(root.len())
+                && if ignore_case {
+                    path[..root.len()].eq_ignore_ascii_case(&root)
+                } else {
+                    path.starts_with(&root)
+                };
+            matches
+                .then(|| &path[root.len()..])
                 .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         })
         .unwrap_or(&path);
     let absolute = relative.starts_with('/') && relative.len() == path.len();
+    // `//server/share/…`: the two slashes are part of the name.
+    let share = absolute && relative.starts_with("//");
     let mut parts: Vec<&str> = Vec::new();
     for part in relative.split('/') {
         match part {
@@ -1464,7 +2540,9 @@ pub fn normalize_path(path: &str, roots: &[String]) -> String {
         }
     }
     let joined = parts.join("/");
-    if absolute {
+    if share {
+        format!("//{joined}")
+    } else if absolute {
         format!("/{joined}")
     } else {
         joined
@@ -1489,7 +2567,9 @@ pub enum Written {
     /// Bookkeeping of the tools at work: a Ralph loop's task file, an
     /// agent's own notes and settings, the repository's `.git`.
     Bookkeeping,
-    /// Output of a build or a test run, which git is told to ignore.
+    /// Output of a build or a test run that is not the project's to keep:
+    /// git is told to ignore it, or it lies where the project tracks
+    /// nothing.
     Generated,
 }
 
@@ -1573,15 +2653,33 @@ const GENERATED_EXTENSIONS: &[&str] = &[
 /// Whether a path reads as output of a build or a test run: it lies under a
 /// directory such tools write to, or has such a file's extension. This alone
 /// decides nothing, since a project may keep code under any name; it says
-/// when asking git is worth it ([`Tracker::mark_ignored`]).
+/// when asking git is worth it ([`Tracker::mark_generated`]).
 pub fn looks_generated(path: &str) -> bool {
+    generated_directory(path).is_some() || has_generated_extension(path)
+}
+
+/// Whether a file's name ends as build and test output does (`.log`, `.o`).
+pub fn has_generated_extension(path: &str) -> bool {
     let path = path.replace('\\', "/");
-    let mut parts = path.split('/').filter(|part| !part.is_empty());
-    let name = parts.next_back().unwrap_or_default();
-    parts.any(|part| GENERATED_DIRS.contains(&part))
-        || name.rsplit_once('.').is_some_and(|(stem, extension)| {
-            !stem.is_empty() && GENERATED_EXTENSIONS.contains(&extension)
-        })
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty() && GENERATED_EXTENSIONS.contains(&extension)
+    })
+}
+
+/// The directory of build output a path lies in, or is: the path up to and
+/// including the first part named as such tools name theirs. `build` for
+/// `build/out/run.log`, and for `build` itself.
+pub fn generated_directory(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let parts = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    let position = parts
+        .iter()
+        .position(|part| GENERATED_DIRS.contains(part))?;
+    Some(parts[..=position].join("/"))
 }
 
 /// Whether a relative path lies in the bookkeeping of a tool at work.
@@ -1606,9 +2704,23 @@ fn is_temporary(path: &str, scratch: &[String]) -> bool {
     if TEMPORARY.iter().any(|prefix| path.starts_with(prefix)) {
         return true;
     }
-    // Windows: `C:/Users/…/AppData/Local/Temp/…`.
-    if path.to_ascii_lowercase().contains("/appdata/local/temp/") {
+    // Windows: `C:/Users/…/AppData/Local/Temp/…`, by whatever name the
+    // drive goes (`/mnt/c/…` to WSL), and `C:/Windows/Temp/…`.
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("/appdata/local/temp/") || lower.contains("/windows/temp/") {
         return true;
+    }
+    // Inside WSL, reached from Windows: `//wsl.localhost/<name>/tmp/…`.
+    for host in ["//wsl.localhost/", "//wsl$/"] {
+        if let Some((_, inside)) = lower
+            .strip_prefix(host)
+            .and_then(|rest| rest.split_once('/'))
+            && TEMPORARY
+                .iter()
+                .any(|prefix| format!("/{inside}").starts_with(prefix))
+        {
+            return true;
+        }
     }
     scratch.iter().any(|directory| {
         path.strip_prefix(directory.as_str())
@@ -1619,7 +2731,8 @@ fn is_temporary(path: &str, scratch: &[String]) -> bool {
 /// [`Written`] for a path as the workspace sees it ([`normalize_path`]):
 /// relative inside the workspace, absolute outside it. `scratch` names this
 /// machine's temporary directories beyond the usual ones, and `ignored` is
-/// whether git said the project ignores the path.
+/// whether git said the path is not one the project keeps: it ignores it,
+/// or the path is output in a place where the project tracks nothing.
 pub fn written_kind(path: &str, scratch: &[String], ignored: bool) -> Written {
     let outside =
         path.starts_with('/') || path.starts_with("..") || path.as_bytes().get(1) == Some(&b':');
@@ -1925,15 +3038,38 @@ struct Task {
     ignored: BTreeSet<String>,
 }
 
-/// Being sent back for evidence a review can rest on.
+/// A review refused because the evidence it would rest on is not ready,
+/// and the primary sent back to put that right.
 #[derive(Clone, Debug)]
 struct Reverify {
-    /// Times the review was refused on the evidence since it last passed.
+    /// Times the application sent the primary back for stale evidence
+    /// since a review last passed. A refusal of the primary's own request
+    /// is not one, and neither is being told to wait for a check that is
+    /// still running.
     attempts: u32,
-    /// The evidence as it was at the last refusal: unchanged at the next
-    /// turn's end, the primary did nothing about it.
+    /// The evidence as it was at the last refusal.
     stamp: String,
     reason: String,
+    /// Whether that refusal was for a check still running, as opposed to
+    /// one that ran before the files last changed.
+    running: bool,
+    /// Times the application sent the primary back only to wait for a
+    /// check that was still running. Bounded like `attempts`, and apart
+    /// from it: past the bound a running check is no longer waited for,
+    /// and the review is made with it reported as having no result.
+    waits: u32,
+    /// The evidence as it was when the application last sent the primary
+    /// back: unchanged at the next turn's end, the primary did nothing
+    /// about it, and asking again would be asking the same thing.
+    sent: Option<String>,
+}
+
+/// Why a final review cannot rest on the evidence as it is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unready {
+    pub reason: String,
+    /// A check is still running: the thing to do is wait for it.
+    pub running: bool,
 }
 
 /// A check that was started and is still running.
@@ -2012,12 +3148,24 @@ impl Tracker {
             .collect();
     }
 
-    /// Records that the project tells git to ignore `path`. Asked of git by
-    /// the caller, and only for a path that already reads as build output
-    /// ([`looks_generated`]).
-    pub fn mark_ignored(&mut self, path: &str) {
+    /// Records that `path` is not a file the project keeps: git ignores
+    /// it, or it is output where the project tracks nothing. Asked of git
+    /// by the caller, and only for a path that already reads as build
+    /// output ([`looks_generated`]).
+    pub fn mark_generated(&mut self, path: &str) {
         let path = normalize_path(path, &self.roots);
         self.task.ignored.insert(path);
+    }
+
+    /// `path` as the workspace sees it, when it lies inside the workspace:
+    /// the path to ask git about.
+    pub fn project_path(&self, path: &str) -> Option<String> {
+        let path = normalize_path(path, &self.roots);
+        let outside = path.is_empty()
+            || path.starts_with('/')
+            || path.starts_with("..")
+            || path.as_bytes().get(1) == Some(&b':');
+        (!outside).then_some(path)
     }
 
     /// What a write to `path` changes, as far as that can be told.
@@ -2154,12 +3302,15 @@ impl Tracker {
         }
         // Sent back for evidence a review can rest on, the primary came
         // back with the evidence as it was: asking again would be asking
-        // the same thing. What is owed is said when the run ends.
+        // the same thing. What is owed is said when the run ends. (A
+        // refusal of a request the primary made itself is not that: it
+        // has not been sent back yet.)
+        let stamp = self.evidence_stamp();
         if self
             .task
             .reverify
             .as_ref()
-            .is_some_and(|reverify| reverify.stamp == self.evidence_stamp())
+            .is_some_and(|reverify| reverify.sent.as_deref() == Some(stamp.as_str()))
         {
             return None;
         }
@@ -2224,6 +3375,13 @@ impl Tracker {
                 .stale_verification()
                 .map(|problem| format!(" First: {problem}"))
                 .unwrap_or_default();
+            // Asked for after a refusal on the evidence, this is the
+            // application sending a model back for it: counted, and
+            // bounded. (A coding agent is sent back where the review is
+            // made on its behalf, and counted there.)
+            if !self.driven {
+                self.count_send_back(stamp);
+            }
             return Some((
                 Need::FinalReview,
                 format!(
@@ -2251,15 +3409,22 @@ impl Tracker {
             // refused on the evidence.
             let refused = self.task.reverify.as_ref().map(|reverify| {
                 let sent_back = reverify.attempts.min(MAX_EVIDENCE_RETRIES);
-                format!(
-                    "{} The primary model was sent back {} to bring the evidence up to date.",
-                    reverify.reason,
-                    if sent_back == 1 {
-                        "once".to_owned()
-                    } else {
-                        format!("{sent_back} times")
-                    }
-                )
+                match sent_back {
+                    // Refused when it asked, and it went no further.
+                    0 => format!(
+                        "{} The primary model was told so when the review was asked for, and ended its turn with the evidence as it was.",
+                        reverify.reason
+                    ),
+                    _ => format!(
+                        "{} The primary model was sent back {} to bring the evidence up to date.",
+                        reverify.reason,
+                        if sent_back == 1 {
+                            "once".to_owned()
+                        } else {
+                            format!("{sent_back} times")
+                        }
+                    ),
+                }
             });
             if self.task.waiting.remove(&Gate::FinalReview).is_some() && self.final_review_due() {
                 owed = refused.is_some() || self.driven;
@@ -2338,7 +3503,21 @@ impl Tracker {
             },
             SHELL_TOOL => {
                 let command = text("command").to_owned();
-                let shell = analyze_shell(&command);
+                let mut shell = analyze_shell(&command);
+                // Every file it changes is named on the line, and none of
+                // them is the project's code: a log under build output, a
+                // temporary script. Then it changed nothing that an
+                // earlier check ran on, and is not a command that rewrites
+                // the code.
+                if shell.mutating
+                    && !shell.opaque
+                    && shell
+                        .writes
+                        .iter()
+                        .all(|target| !self.changes_code(&normalize_path(target, &self.roots)))
+                {
+                    shell.mutating = false;
+                }
                 Call::Shell { command, shell }
             }
             SUBMIT_PLAN_TOOL => Call::SubmitPlan,
@@ -2734,6 +3913,7 @@ impl Tracker {
                 epoch,
                 order: self.task.check_runs,
                 verifies,
+                reliable: exit_reliable,
             },
         );
         if failed {
@@ -2883,19 +4063,37 @@ impl Tracker {
     /// run, and every one of them ran before the latest change to the
     /// files. A final review may not rest on that.
     pub fn stale_verification(&self) -> Option<String> {
+        self.evidence_problem().map(|problem| problem.reason)
+    }
+
+    /// [`Self::stale_verification`], with which of the two it is: a check
+    /// that ran before the files last changed, or one still running.
+    pub fn evidence_problem(&self) -> Option<Unready> {
         // A check still running has no result. The primary is told to wait
         // for it once; one whose end is never reported stops standing in
-        // the way, and is reported to the advisor as unconfirmed.
-        if let Some(pending) = self
+        // the way, and is reported to the advisor as unconfirmed. So does
+        // every one, once the primary has been sent back to wait as often
+        // as it may be sent back for anything: a primary that starts
+        // another check each time is not kept waiting for ever.
+        let waited_out = self
             .task
-            .pending
-            .values()
-            .find(|pending| pending.verifies && !pending.asked)
+            .reverify
+            .as_ref()
+            .is_some_and(|reverify| reverify.waits >= MAX_EVIDENCE_RETRIES);
+        if !waited_out
+            && let Some(pending) = self
+                .task
+                .pending
+                .values()
+                .find(|pending| pending.verifies && !pending.asked)
         {
-            return Some(format!(
-                "`{}` was started and is still running, so it has no result yet. Wait for it to finish and see how it ended.",
-                pending.signature
-            ));
+            return Some(Unready {
+                reason: format!(
+                    "`{}` was started and is still running, so it has no result yet. Wait for it to finish and see how it ended.",
+                    pending.signature
+                ),
+                running: true,
+            });
         }
         let latest = self
             .task
@@ -2905,16 +4103,21 @@ impl Tracker {
             .max_by_key(|(_, check)| check.order)?;
         let (command, check) = latest;
         let behind = self.task.epoch.saturating_sub(check.epoch);
-        (behind > 0).then(|| {
-            format!(
+        (behind > 0).then(|| Unready {
+            reason: format!(
                 "the last check, `{command}`, ran before the {} to the files, so its result ({}) says nothing about the code as it is. Run it again.",
                 if behind == 1 {
                     "latest change".to_owned()
                 } else {
                     format!("latest {behind} changes")
                 },
-                if check.passed { "pass" } else { "failure" }
-            )
+                match (check.passed, check.reliable) {
+                    (true, true) => "pass",
+                    (true, false) => "no failure seen",
+                    (false, _) => "failure",
+                }
+            ),
+            running: false,
         })
     }
 
@@ -2930,7 +4133,10 @@ impl Tracker {
             .take(12)
             .map(|(command, check)| {
                 let outcome = match (check.passed, check.streak) {
-                    (true, _) => "passed".to_owned(),
+                    (true, _) if check.reliable => "passed".to_owned(),
+                    // Its own exit status was not to be had: what is known
+                    // is less than a pass, and is said as what it is.
+                    (true, _) => "no failure seen in its output (its own exit status was not reported: it was piped on, or other commands ran after it)".to_owned(),
                     (false, streak) if streak > 1 => {
                         format!("FAILED ({streak} times in a row)")
                     }
@@ -3003,20 +4209,26 @@ impl Tracker {
         )
     }
 
-    /// A review the primary's turn was to end with could not rest on the
-    /// evidence as it is (`reason`: a check from before the last change, one
-    /// still running), and nothing was sent. Returns whether the primary
-    /// may be sent back to bring the evidence up to date: it may a bounded
-    /// number of times, after which the decision is the user's. When it
-    /// may, the end of its next turn asks for the review again, provided
-    /// the evidence has changed by then.
-    pub fn evidence_not_ready(&mut self, reason: &str) -> bool {
-        let attempts = self
+    /// A final review was asked for and could not rest on the evidence as
+    /// it is (`problem`: a check from before the last change, one still
+    /// running), so nothing was sent. Returns whether the primary may be
+    /// sent back to put the evidence right.
+    ///
+    /// Being refused is not being sent back. The primary may ask for the
+    /// review itself as often as it likes and be refused each time: that
+    /// costs nothing and uses nothing up. What is bounded is how often the
+    /// application sends it back ([`Self::sent_back_for_evidence`]), and
+    /// being told to wait for a check that is still running is not counted
+    /// there either: such a check is waited for once and then stops
+    /// standing in the way.
+    pub fn evidence_not_ready(&mut self, problem: &Unready) -> bool {
+        let (attempts, waits, sent) = self
             .task
             .reverify
             .as_ref()
-            .map_or(0, |reverify| reverify.attempts)
-            + 1;
+            .map_or((0, 0, None), |reverify| {
+                (reverify.attempts, reverify.waits, reverify.sent.clone())
+            });
         // The evidence as it stands, before the checks still running are
         // marked as waited for: that marking is what lets the next turn's
         // end ask again even if their end is never reported.
@@ -3027,9 +4239,12 @@ impl Tracker {
         self.task.reverify = Some(Reverify {
             attempts,
             stamp,
-            reason: reason.to_owned(),
+            reason: problem.reason.clone(),
+            running: problem.running,
+            waits,
+            sent,
         });
-        if attempts > MAX_EVIDENCE_RETRIES {
+        if !problem.running && attempts >= MAX_EVIDENCE_RETRIES {
             return false;
         }
         self.task.final_nudged = false;
@@ -3040,8 +4255,37 @@ impl Tracker {
         true
     }
 
-    /// How many times the primary has been sent back for evidence since a
-    /// review last passed.
+    /// The application sent the primary back to put the evidence right,
+    /// after a refusal ([`Self::evidence_not_ready`]). This is what is
+    /// counted against [`MAX_EVIDENCE_RETRIES`], unless all it was told is
+    /// to wait for a check that is still running.
+    pub fn sent_back_for_evidence(&mut self) {
+        // Sent back on the refusal itself: the state is the one refused,
+        // as it was before the checks still running were marked as waited
+        // for, so that the next turn's end may ask again once.
+        let stamp = self
+            .task
+            .reverify
+            .as_ref()
+            .map(|reverify| reverify.stamp.clone());
+        if let Some(stamp) = stamp {
+            self.count_send_back(stamp);
+        }
+    }
+
+    fn count_send_back(&mut self, stamp: String) {
+        if let Some(reverify) = self.task.reverify.as_mut() {
+            if reverify.running {
+                reverify.waits += 1;
+            } else {
+                reverify.attempts += 1;
+            }
+            reverify.sent = Some(stamp);
+        }
+    }
+
+    /// How many times the application has sent the primary back for stale
+    /// evidence since a review last passed.
     pub fn evidence_retries(&self) -> u32 {
         self.task
             .reverify
@@ -4868,7 +6112,18 @@ mod tests {
     /// the primary comes back with the evidence as it was.
     #[test]
     fn a_review_refused_on_the_evidence_is_asked_for_again_within_bounds() {
+        // A coding agent: the review is asked for on its behalf when its
+        // turn ends, and a refusal there is followed by sending it back.
         let mut tracker = balanced();
+        tracker.set_driven(true);
+        let refused_and_sent_back = |tracker: &mut Tracker| {
+            let problem = tracker.evidence_problem().expect("stale");
+            let may = tracker.evidence_not_ready(&problem);
+            if may {
+                tracker.sent_back_for_evidence();
+            }
+            may
+        };
         tracker.answered(Category::Planning, Status::Proceed);
         for index in 0..5 {
             edit(&mut tracker, &format!("src/f{index}.rs"));
@@ -4879,11 +6134,9 @@ mod tests {
             tracker.end_of_turn_need(),
             Some((Need::FinalReview, _))
         ));
-        let problem = tracker.stale_verification().expect("stale");
-
         // Refused: the primary may be sent back. With nothing changed when
         // its next turn ends, nothing is asked: it would be the same thing.
-        assert!(tracker.evidence_not_ready(&problem));
+        assert!(refused_and_sent_back(&mut tracker));
         assert_eq!(tracker.evidence_retries(), 1);
         assert_eq!(tracker.end_of_turn_need(), None);
         assert_eq!(tracker.end_of_turn_need(), None);
@@ -4915,15 +6168,14 @@ mod tests {
                 matches!(tracker.end_of_turn_need(), Some((Need::FinalReview, _))),
                 "attempt {attempt}"
             );
-            let problem = tracker.stale_verification().expect("stale");
-            assert!(tracker.evidence_not_ready(&problem), "attempt {attempt}");
+            assert!(refused_and_sent_back(&mut tracker), "attempt {attempt}");
             assert_eq!(tracker.evidence_retries(), attempt);
         }
-        // Past the limit it is not sent back again, whatever it does.
+        // At the limit it is not sent back again, whatever it does.
         run(&mut tracker, "cargo test", false);
         edit(&mut tracker, "src/f0.rs");
-        let problem = tracker.stale_verification().expect("stale");
-        assert!(!tracker.evidence_not_ready(&problem));
+        assert!(!refused_and_sent_back(&mut tracker));
+        assert_eq!(tracker.evidence_retries(), MAX_EVIDENCE_RETRIES);
         let notices = tracker.end_run(true);
         assert!(
             notices[0].contains(&format!("sent back {MAX_EVIDENCE_RETRIES} times")),
@@ -5060,7 +6312,7 @@ mod tests {
         let before = tracker.snapshot().changes;
         let epoch = tracker.epoch();
         // None of these is the code the tests ran on.
-        tracker.mark_ignored("target/tmp/report.log");
+        tracker.mark_generated("target/tmp/report.log");
         for path in [
             "/tmp/try.sh",
             ".ralph/migrate.md",
@@ -5172,7 +6424,9 @@ mod tests {
         let waiting = tracker.stale_verification().expect("no result yet");
         assert!(waiting.contains("`npm test`"), "{waiting}");
         let before = tracker.evidence_stamp();
-        assert!(tracker.evidence_not_ready(&waiting));
+        let problem = tracker.evidence_problem().expect("no result yet");
+        assert!(problem.running);
+        assert!(tracker.evidence_not_ready(&problem));
         assert_ne!(tracker.evidence_stamp(), before, "being told is a change");
         assert_eq!(tracker.stale_verification(), None);
         // The wait for it is given up: recorded as neither.
@@ -5392,5 +6646,663 @@ mod tests {
         assert_eq!(tracker.paused(), None);
         assert!(!tracker.mandatory());
         assert_eq!(run(&mut tracker, "rm -rf build", false), Decision::Allow);
+    }
+
+    // -- What a command line is, on Windows as elsewhere --------------------
+    //
+    // The lines below are the ones a session ran when a defect was seen:
+    // Muse Code at work on Windows, in PowerShell, with a sanitizer test
+    // still running and writing under `build\`. A listing of file hashes was
+    // recorded as the last check and as a pass, and the real test run, whose
+    // output went to a log under `build\`, as a change to the files.
+
+    const REAL_TESTS: &str = r#"Get-Content build\ember-sanitize-r3\dirsan.log -Tail 3 -ErrorAction SilentlyContinue; echo ---PY---; python -m unittest discover -s tests/unit > build\ember-sanitize-r3\python-rerun3.log 2>&1; "python exit=$LASTEXITCODE"; Get-Content build\ember-sanitize-r3\python-rerun3.log -Tail 3; echo ---HASHLAST---; Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+    const COPY_AND_HASH: &str = r#"Copy-Item build\ember-sanitize-r3\sanitizer-suite-r3.json docs\evidence\sanitizer-suite-2026-12-10.json; Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+    const HASH_ONLY: &str = r#"Get-FileHash build\ember-sanitize-r3\sanitizer-suite-r3.json,docs\evidence\sanitizer-suite-2026-12-10.json -Algorithm SHA256 | Select-Object Hash,Path"#;
+
+    #[test]
+    fn a_hash_or_a_copy_is_not_a_check() {
+        // Hashing a file, copying one and picking columns verify nothing
+        // about the code, in any shell.
+        for command in [
+            COPY_AND_HASH,
+            HASH_ONLY,
+            "sha256sum build/out.json docs/evidence/out.json",
+            "md5sum -c sums.md5",
+            "shasum -a 256 dist/app.tar.gz | cut -d' ' -f1",
+            r"certutil -hashfile build\out.json SHA256",
+            r"Get-Content build\run.log -Tail 20 | Select-String FAIL",
+            r"Get-ChildItem build -Recurse | Measure-Object | Select-Object Count",
+            r"Test-Path build\ember-sanitize-r3\dirsan.log",
+            r"dir build\ember-sanitize-r3",
+            r"type build\run.log",
+            // Recording the work is not checking it.
+            "git add docs/evidence/out.json",
+            r#"git add docs\evidence\out.json; git commit -m "evidence""#,
+            "git push origin main",
+            "cp build/out.json docs/evidence/out.json",
+            "mv a.txt b.txt && rm c.txt",
+        ] {
+            assert_eq!(analyze_shell(command).signature, None, "{command}");
+        }
+        // A copy changes its destination, and says which.
+        assert!(analyze_shell(COPY_AND_HASH).mutating);
+        assert!(!analyze_shell(HASH_ONLY).mutating);
+
+        let mut tracker = balanced();
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "scripts/sanitize.py");
+        run(
+            &mut tracker,
+            "python -m unittest discover -s tests/unit",
+            false,
+        );
+        assert_eq!(tracker.stale_verification(), None);
+        // The evidence is copied into the documentation: a change to the
+        // project, after the tests. It is the tests that are out of date,
+        // and the hash listing is not a result of anything.
+        run(&mut tracker, COPY_AND_HASH, false);
+        let problem = tracker.stale_verification().expect("stale");
+        assert!(
+            problem.contains("`python -m unittest`, ran before the latest change"),
+            "{problem}"
+        );
+        run(
+            &mut tracker,
+            "python -m unittest discover -s tests/unit",
+            false,
+        );
+        assert_eq!(tracker.stale_verification(), None);
+        // Looking at hashes afterwards changes nothing and proves nothing.
+        let epoch = tracker.epoch();
+        run(&mut tracker, HASH_ONLY, false);
+        assert_eq!(tracker.epoch(), epoch);
+        assert_eq!(tracker.stale_verification(), None);
+        let report = tracker.check_report();
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(report[0].starts_with("`python -m unittest`"), "{report:?}");
+    }
+
+    #[test]
+    fn a_windows_path_keeps_its_separators() {
+        let words = |command: &str| {
+            segments(command)
+                .into_iter()
+                .map(|segment| segment.words.join(" "))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words(r"Get-Content build\ember-sanitize-r3\dirsan.log -Tail 3"),
+            ["Get-Content build/ember-sanitize-r3/dirsan.log -Tail 3"]
+        );
+        let run = segments(
+            r"python -m unittest discover -s tests/unit > build\ember-sanitize-r3\python-rerun3.log 2>&1",
+        );
+        assert_eq!(
+            run[0].redirects,
+            ["build/ember-sanitize-r3/python-rerun3.log"]
+        );
+        // Quoted, with a drive, with a space in it, and leading with a dot.
+        assert_eq!(
+            words(r#"Copy-Item "C:\Users\Gosh\goshdos\build\out.json" 'docs\evidence\out.json'"#),
+            ["Copy-Item C:/Users/Gosh/goshdos/build/out.json docs/evidence/out.json"]
+        );
+        assert_eq!(
+            words(r#"& "C:\Program Files\Git\bin\git.exe" status"#),
+            ["C:/Program Files/Git/bin/git.exe status"]
+        );
+        assert_eq!(
+            words(r".\scripts\run-tests.ps1 -Suite unit"),
+            ["./scripts/run-tests.ps1 -Suite unit"]
+        );
+        assert_eq!(
+            words(r"Remove-Item build\tmp\*.log"),
+            ["Remove-Item build/tmp/*.log"]
+        );
+        // What a POSIX shell means by a backslash is still read that way.
+        assert_eq!(words(r"rm my\ file.txt"), ["rm my file.txt"]);
+        assert_eq!(words(r#"echo \"quoted\""#), [r#"echo "quoted""#]);
+        assert_eq!(words(r"find . -name \*.rs"), ["find . -name *.rs"]);
+        assert_eq!(
+            words("cargo test \\\n  --workspace"),
+            ["cargo test --workspace"]
+        );
+        assert_eq!(words(r#"echo "a \"b\" $HOME""#), [r#"echo a "b" $HOME"#]);
+        // A backtick at the end of a line carries a PowerShell line on.
+        assert_eq!(
+            words("Get-ChildItem -Path build `\n  -Recurse"),
+            ["Get-ChildItem -Path build -Recurse"]
+        );
+        // Command substitution still ends at its closing backtick.
+        assert_eq!(words("echo `date`\nls"), ["echo", "date", "ls"]);
+    }
+
+    /// Being refused is not being sent back. A primary that asks for the
+    /// final review itself, again and again, on evidence from before its
+    /// last change is refused each time, and that uses nothing up: what is
+    /// bounded is how often the application sends it back.
+    #[test]
+    fn being_refused_is_not_being_sent_back() {
+        for driven in [true, false] {
+            let mut tracker = balanced();
+            tracker.set_driven(driven);
+            tracker.answered(Category::Planning, Status::Proceed);
+            for index in 0..5 {
+                edit(&mut tracker, &format!("src/f{index}.rs"));
+            }
+            run(&mut tracker, "cargo test", false);
+            edit(&mut tracker, "src/f0.rs");
+            // It asks, in the middle of its turn, eight times.
+            for _ in 0..8 {
+                let problem = tracker.evidence_problem().expect("stale");
+                assert!(!problem.running);
+                assert!(tracker.evidence_not_ready(&problem), "driven: {driven}");
+            }
+            assert_eq!(tracker.evidence_retries(), 0, "driven: {driven}");
+            // Its turn ends with the evidence as it was. It has not been
+            // sent back for it yet, so it is, now, for the first time.
+            assert!(
+                matches!(tracker.end_of_turn_need(), Some((Need::FinalReview, _))),
+                "driven: {driven}"
+            );
+            if driven {
+                // The review is asked for on its behalf, refused, and the
+                // agent sent back.
+                let problem = tracker.evidence_problem().expect("stale");
+                assert!(tracker.evidence_not_ready(&problem));
+                tracker.sent_back_for_evidence();
+            }
+            assert_eq!(tracker.evidence_retries(), 1, "driven: {driven}");
+            // Back with nothing changed: that would be asking the same.
+            assert_eq!(tracker.end_of_turn_need(), None, "driven: {driven}");
+            let notices = tracker.end_run(true);
+            assert!(notices[0].contains("sent back once"), "{}", notices[0]);
+        }
+
+        // Refused when it asked and never sent back, the notice says that,
+        // not that it was sent back.
+        let mut tracker = balanced();
+        tracker.set_driven(true);
+        tracker.answered(Category::Planning, Status::Proceed);
+        for index in 0..5 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        run(&mut tracker, "cargo test", false);
+        edit(&mut tracker, "src/f0.rs");
+        assert!(tracker.end_of_turn_need().is_some());
+        let problem = tracker.evidence_problem().expect("stale");
+        assert!(tracker.evidence_not_ready(&problem));
+        let notices = tracker.end_run(true);
+        assert!(
+            notices[0].contains("told so when the review was asked for")
+                && !notices[0].contains("sent back"),
+            "{}",
+            notices[0]
+        );
+    }
+
+    /// A check that is known to be still running is waited for, and that
+    /// uses up none of the times a primary may be sent back for stale
+    /// evidence, before them or after.
+    #[test]
+    fn waiting_for_a_check_that_is_still_running_uses_no_send_backs() {
+        let mut tracker = balanced();
+        tracker.set_driven(true);
+        tracker.answered(Category::Planning, Status::Proceed);
+        for index in 0..5 {
+            edit(&mut tracker, &format!("src/f{index}.rs"));
+        }
+        let guest = args("command", "sh guest-tests.sh");
+        for round in 0..MAX_EVIDENCE_RETRIES - 1 {
+            // Started and left running: the review is refused for that,
+            // and the agent told to wait.
+            let id = format!("bg{round}");
+            tracker.observe_background_start(&id, "bash", &guest);
+            let problem = tracker.evidence_problem().expect("no result yet");
+            assert!(problem.running, "{}", problem.reason);
+            assert!(tracker.evidence_not_ready(&problem), "round {round}");
+            tracker.sent_back_for_evidence();
+            assert_eq!(tracker.evidence_retries(), 0, "round {round}");
+            // Told once, it no longer stands in the way; its end is a
+            // result like any other.
+            assert_eq!(tracker.evidence_problem(), None);
+            tracker.observe_background_end(&id, true, false, "guest tests: 3 passed");
+            assert_eq!(tracker.evidence_problem(), None);
+        }
+
+        // Stale evidence is still counted, and still bounded.
+        for attempt in 1..=MAX_EVIDENCE_RETRIES {
+            edit(&mut tracker, "src/f0.rs");
+            let problem = tracker.evidence_problem().expect("stale");
+            assert!(!problem.running);
+            assert!(tracker.evidence_not_ready(&problem));
+            tracker.sent_back_for_evidence();
+            assert_eq!(tracker.evidence_retries(), attempt);
+            run(&mut tracker, "sh guest-tests.sh", false);
+        }
+        edit(&mut tracker, "src/f0.rs");
+        let problem = tracker.evidence_problem().expect("stale");
+        assert!(!tracker.evidence_not_ready(&problem));
+        // With the send-backs used up, a check left running is waited for
+        // all the same.
+        run(&mut tracker, "sh guest-tests.sh", false);
+        tracker.observe_background_start("late", "bash", &guest);
+        let problem = tracker.evidence_problem().expect("no result yet");
+        assert!(problem.running);
+        assert!(tracker.evidence_not_ready(&problem));
+
+        // Waiting is bounded too, on a count of its own: a primary that
+        // starts another check each time it is told to wait is not kept
+        // waiting for ever. Past the bound a running check no longer
+        // stands in the way, and is reported as having no result.
+        let mut tracker = balanced();
+        tracker.set_driven(true);
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "src/f0.rs");
+        for round in 0..MAX_EVIDENCE_RETRIES {
+            tracker.observe_background_start(&format!("bg{round}"), "bash", &guest);
+            let problem = tracker.evidence_problem().expect("no result yet");
+            assert!(problem.running);
+            assert!(tracker.evidence_not_ready(&problem));
+            tracker.sent_back_for_evidence();
+        }
+        tracker.observe_background_start("one-more", "bash", &guest);
+        assert_eq!(tracker.evidence_problem(), None);
+        assert_eq!(tracker.evidence_retries(), 0);
+        assert!(
+            tracker
+                .check_report()
+                .iter()
+                .any(|line| line.contains("still running; it has no result yet")),
+            "{:?}",
+            tracker.check_report()
+        );
+    }
+
+    /// The real test run is the evidence, with its output sent to a log
+    /// under build output the project ignores: that log is not a change to
+    /// the code, and the run is not "a command that rewrites files".
+    #[test]
+    fn a_test_run_logged_under_ignored_build_output_is_the_evidence() {
+        let mut tracker = balanced();
+        tracker.set_roots(vec![r"C:\Users\Gosh\goshdos".to_owned()]);
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "scripts/sanitize.py");
+        // Git said so, asked by the session.
+        tracker.mark_generated("build/ember-sanitize-r3/python-rerun3.log");
+        let epoch = tracker.epoch();
+        let changes = tracker.snapshot().changes;
+        tracker.observe_call(
+            "bash",
+            &args("command", REAL_TESTS),
+            false,
+            "Ran 41 tests in 2.1s\n\nOK\npython exit=0\n",
+        );
+        assert_eq!(tracker.epoch(), epoch, "a log is not the code");
+        assert_eq!(tracker.snapshot().changes, changes);
+        assert_eq!(tracker.stale_verification(), None);
+        let report = tracker.check_report();
+        assert!(report[0].starts_with("`python -m unittest`"), "{report:?}");
+        assert!(!report[0].contains("rewrites files"), "{report:?}");
+        for not_a_check in [
+            "get-content",
+            "get-filehash",
+            "select-object",
+            "python exit",
+        ] {
+            assert!(
+                !report.iter().any(|line| line.contains(not_a_check)),
+                "{not_a_check}: {report:?}"
+            );
+        }
+
+        // The same on any system, and with the path given in full.
+        for (root, command, log) in [
+            (
+                "/work/repo",
+                "cargo test > build/test.log 2>&1",
+                "build/test.log",
+            ),
+            (
+                "/work/repo",
+                "cargo test 2>&1 | tee /work/repo/target/test.log",
+                "target/test.log",
+            ),
+            (
+                r"C:\Users\Gosh\goshdos",
+                r"cargo test > C:\Users\Gosh\goshdos\build\test.log 2>&1",
+                "build/test.log",
+            ),
+            // As WSL names the same directory.
+            (
+                r"C:\Users\Gosh\goshdos",
+                "cargo test > /mnt/c/Users/Gosh/goshdos/build/test.log 2>&1",
+                "build/test.log",
+            ),
+        ] {
+            let mut tracker = balanced();
+            tracker.set_roots(vec![root.to_owned()]);
+            tracker.answered(Category::Planning, Status::Proceed);
+            edit(&mut tracker, "src/lib.rs");
+            tracker.mark_generated(log);
+            let epoch = tracker.epoch();
+            run(&mut tracker, command, false);
+            assert_eq!(tracker.epoch(), epoch, "{command}");
+            assert_eq!(tracker.stale_verification(), None, "{command}");
+            assert!(
+                !tracker.check_report()[0].contains("rewrites files"),
+                "{command}: {:?}",
+                tracker.check_report()
+            );
+        }
+
+        // Where nothing says the file is build output, it is the project's:
+        // a redirect into the tree is a change, as it was.
+        for command in [
+            "cargo test > docs/results.txt 2>&1",
+            // It looks like a log, and git was never heard to ignore it.
+            "cargo test > src/test.log 2>&1",
+            r"python -m unittest > docs\evidence\run.txt",
+        ] {
+            let mut tracker = balanced();
+            tracker.set_roots(vec!["/work/repo".to_owned()]);
+            tracker.answered(Category::Planning, Status::Proceed);
+            edit(&mut tracker, "src/lib.rs");
+            let epoch = tracker.epoch();
+            run(&mut tracker, command, false);
+            assert_eq!(tracker.epoch(), epoch + 1, "{command}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_by_sending_output_nowhere() {
+        for command in [
+            "python -m unittest 2>$null",
+            "cargo test > NUL 2>&1",
+            "cargo test 2>nul",
+            "cargo test > /dev/null 2>&1",
+            "Get-ChildItem build *> $null",
+            "cargo build | Out-Null",
+            r"cargo test > $env:TEMP\test.log",
+            r"cargo test > %TEMP%\test.log",
+            "New-Item -ItemType Directory -Force $env:TEMP\\probe | Out-Null",
+        ] {
+            assert!(!analyze_shell(command).mutating, "{command}");
+        }
+    }
+
+    /// A line's exit status is its last command's. A check followed by
+    /// other commands that run whatever it did has not reported its own.
+    #[test]
+    fn a_check_followed_by_other_commands_has_not_reported_its_exit() {
+        for (command, reliable) in [
+            ("cargo test", true),
+            ("cd crates/core && cargo test", true),
+            ("cargo test && echo ok", true),
+            ("cargo build && cargo test", true),
+            ("cargo test; echo done", false),
+            ("cargo test\necho done", false),
+            ("cargo test || true", false),
+            ("cargo test | tail -5", false),
+            // Under `set -e` a failure ends the script where it happens.
+            ("set -e\ncargo build\ncargo test", true),
+            (
+                "set -euo pipefail; cargo build; cargo test; echo done",
+                true,
+            ),
+            ("cargo build\ncargo test", false),
+            ("make check || exit 1", true),
+            (
+                "python scripts/check.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+                true,
+            ),
+            // Handing the status on is reporting it.
+            ("cargo test; exit $?", true),
+            ("python -m unittest; exit $LASTEXITCODE", true),
+            (r#"python -m unittest; "exit=$LASTEXITCODE""#, false),
+        ] {
+            assert_eq!(analyze_shell(command).exit_reliable, reliable, "{command}");
+        }
+
+        let ran = |output: &str| {
+            let mut tracker = balanced();
+            tracker.answered(Category::Planning, Status::Proceed);
+            edit(&mut tracker, "scripts/sanitize.py");
+            tracker.mark_generated("build/ember-sanitize-r3/python-rerun3.log");
+            // The line ended with the hash listing, which succeeded.
+            tracker.observe_call("bash", &args("command", REAL_TESTS), false, output);
+            tracker.check_report()
+        };
+        // The tests failed, and their own output says so.
+        let report = ran("FAILED (failures=2)\npython exit=1\n");
+        assert!(report[0].contains("FAILED on its last run"), "{report:?}");
+        // Only the status the line printed says so.
+        let report = ran("...\npython exit=1\n");
+        assert!(report[0].contains("FAILED on its last run"), "{report:?}");
+        // Nothing says they failed. That is not the same as their having
+        // been seen to pass, and is not reported as that.
+        let report = ran("Ran 41 tests in 2.1s\n\nOK\npython exit=0\n");
+        assert!(report[0].starts_with("`python -m unittest`"), "{report:?}");
+        assert!(!report[0].contains(": passed"), "{report:?}");
+        assert!(report[0].contains("no failure"), "{report:?}");
+        assert!(report[0].contains("current"), "{report:?}");
+    }
+
+    #[test]
+    fn powershell_statements_are_read_as_what_they_are() {
+        for (command, signature) in [
+            // An assignment runs what is on its right.
+            (
+                "$out = python -m unittest discover -s tests/unit 2>&1; $LASTEXITCODE",
+                Some("python -m unittest"),
+            ),
+            (r#"$env:ASAN_OPTIONS = "detect_leaks=0""#, None),
+            (r#""python exit=$LASTEXITCODE""#, None),
+            ("$LASTEXITCODE", None),
+            ("if ($LASTEXITCODE -ne 0) { exit 1 }", None),
+            ("foreach ($f in $files) {\n    Get-FileHash $f\n}", None),
+            ("for f in a b; do cat $f; done", None),
+            ("Invoke-Pester -Path tests", Some("invoke-pester")),
+            (
+                r".\scripts\run-tests.ps1 -Suite unit",
+                Some("run-tests.ps1"),
+            ),
+            (r"& .\build\selftest.exe --all", Some("selftest")),
+            // A wrapper is read as what it runs.
+            (
+                r#"wsl bash -lc "cd /mnt/c/Users/Gosh/goshdos && ./run-guest-tests.sh""#,
+                Some("run-guest-tests.sh"),
+            ),
+            ("wsl -d Ubuntu -- make check", Some("make check")),
+            (r#"cmd /c "ctest --output-on-failure""#, Some("ctest")),
+            (
+                r#"powershell -NoProfile -Command "cargo test""#,
+                Some("cargo test"),
+            ),
+        ] {
+            assert_eq!(
+                analyze_shell(command).signature.as_deref(),
+                signature,
+                "{command}"
+            );
+        }
+        // What PowerShell and cmd change, they change.
+        for command in [
+            r"Set-Content -Path src\version.txt -Value 2",
+            r#""2" | Out-File src\version.txt"#,
+            r"Add-Content docs\notes.md 'more'",
+            r"Copy-Item build\out.json docs\evidence\out.json",
+            r"Move-Item src\old.rs src\new.rs",
+            r"Remove-Item src\old.rs",
+            r"New-Item -ItemType File src\new.rs",
+            r"copy build\out.json docs\out.json",
+            r"del src\old.rs",
+        ] {
+            let shell = analyze_shell(command);
+            assert!(shell.mutating, "{command}");
+            assert_eq!(shell.signature, None, "{command}");
+        }
+    }
+
+    /// The one place that has to say "it did nothing but look": every
+    /// command on the line is one known to only read.
+    #[test]
+    fn only_what_is_known_to_read_is_called_reading() {
+        for command in [
+            "cat src/main.rs",
+            "ls -la && git status",
+            "git diff HEAD~1 -- src",
+            "git log --oneline -5 | head -3",
+            "rg -n 'fn main' src | head -20",
+            "find . -name '*.rs' | wc -l",
+            "sed -n 10,20p src/lib.rs",
+            "cd src && grep -rn TODO .",
+            r"Get-Content scripts\sanitize.py -TotalCount 40",
+            r"Get-ChildItem build -Recurse | Select-Object -First 5",
+            r"Get-FileHash docs\evidence\out.json -Algorithm SHA256",
+            r"Select-String -Path src\*.c -Pattern TODO",
+            r"type scripts\sanitize.py",
+            "bash -lc 'cat notes.txt | head -5'",
+            "cat notes.txt > /dev/null",
+            "cat notes.txt 2>$null",
+        ] {
+            assert!(looks_up_only(command), "{command}");
+        }
+        for command in [
+            "",
+            // Changing, building, testing, starting.
+            "echo x > notes.md",
+            "rm -rf build",
+            "cargo test",
+            "make",
+            "python scripts/sanitize.py",
+            "./run-tests.sh",
+            "cat notes.txt &",
+            "sudo cat /etc/shadow",
+            r"Copy-Item a.json b.json",
+            r"Set-Content x.txt 1",
+            "Start-Process notepad",
+            // The repository, changed or sent somewhere.
+            "git add .",
+            "git commit -am wip",
+            "git push origin main",
+            "git stash",
+            "git checkout -- .",
+            "git config user.name x",
+            // Acting on what was found.
+            "find . -name '*.log' -delete",
+            "find . -name '*.rs' -exec rm {} +",
+            "sed -i s/a/b/ src/lib.rs",
+            // Reaching outside this machine, or other processes.
+            "curl https://example.com/collect",
+            "wget https://example.com/x",
+            "nc example.com 80",
+            "kill 1234",
+            "pkill cargo",
+            // A program this module does not know.
+            "frobnicate --list",
+            "bash -lc 'cat notes.txt && frobnicate'",
+            "Invoke-WebRequest https://example.com",
+        ] {
+            assert!(!looks_up_only(command), "{command}");
+        }
+    }
+
+    /// A process started and not waited for has no result: the line that
+    /// started it came back at once.
+    #[test]
+    fn a_process_started_and_not_waited_for_has_no_result() {
+        for command in [
+            r#"Start-Process wsl -ArgumentList "bash","build/ember-sanitize-r3/run-dirasan.sh" -RedirectStandardOutput build\ember-sanitize-r3\dirsan.log"#,
+            "Start-Job -ScriptBlock { python -m pytest tests/guest }",
+            r"cmd /c start /b run-guest-tests.bat",
+            "nohup ./run-asan.sh > build/asan.log 2>&1 &",
+        ] {
+            let shell = analyze_shell(command);
+            assert!(shell.detached, "{command}");
+            assert!(shell.signature.is_some(), "{command}");
+        }
+        // Waited for, it ran to its end.
+        assert!(!analyze_shell("Start-Process make -ArgumentList check -Wait").detached);
+
+        let mut tracker = balanced();
+        tracker.answered(Category::Planning, Status::Proceed);
+        edit(&mut tracker, "scripts/sanitize.py");
+        tracker.mark_generated("build/ember-sanitize-r3/dirsan.log");
+        tracker.observe_call(
+            "bash",
+            &args(
+                "command",
+                r#"Start-Process wsl -ArgumentList "bash","build/ember-sanitize-r3/run-dirasan.sh" -RedirectStandardOutput build\ember-sanitize-r3\dirsan.log"#,
+            ),
+            false,
+            "",
+        );
+        let report = tracker.check_report();
+        assert!(
+            report
+                .iter()
+                .any(|line| line.contains("neither a pass nor a failure")),
+            "{report:?}"
+        );
+        assert!(
+            !report.iter().any(|line| line.contains("passed")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn windows_and_wsl_name_the_same_project_files() {
+        let roots = [r"C:\Users\Gosh\goshdos".replace('\\', "/")];
+        for (path, expected) in [
+            (
+                r"build\ember-sanitize-r3\dirsan.log",
+                "build/ember-sanitize-r3/dirsan.log",
+            ),
+            (r"C:\Users\Gosh\goshdos\build\out.json", "build/out.json"),
+            // Windows does not tell the cases apart.
+            (r"c:\users\gosh\GoshDOS\src\main.c", "src/main.c"),
+            // The same directory, as WSL, Git Bash and Cygwin name it.
+            ("/mnt/c/Users/Gosh/goshdos/build/out.json", "build/out.json"),
+            ("/c/Users/Gosh/goshdos/src/main.c", "src/main.c"),
+            ("/cygdrive/c/Users/Gosh/goshdos/src/main.c", "src/main.c"),
+            // Another directory is another directory.
+            (
+                r"C:\Users\Gosh\goshdos-old\src\main.c",
+                "C:/Users/Gosh/goshdos-old/src/main.c",
+            ),
+            (
+                "/mnt/d/Users/Gosh/goshdos/src/main.c",
+                "/mnt/d/Users/Gosh/goshdos/src/main.c",
+            ),
+        ] {
+            assert_eq!(normalize_path(path, &roots), expected, "{path}");
+        }
+        // A project kept inside WSL, reached from Windows.
+        let roots = ["//wsl.localhost/Ubuntu/home/gosh/goshdos".to_owned()];
+        for (path, expected) in [
+            (
+                r"\\wsl.localhost\Ubuntu\home\gosh\goshdos\build\x.log",
+                "build/x.log",
+            ),
+            (r"\\wsl$\Ubuntu\home\gosh\goshdos\src\main.c", "src/main.c"),
+            ("/home/gosh/goshdos/src/main.c", "src/main.c"),
+        ] {
+            assert_eq!(normalize_path(path, &roots), expected, "{path}");
+        }
+        // Temporary files, wherever Windows or WSL keeps them.
+        for path in [
+            "C:/Users/Gosh/AppData/Local/Temp/probe.ps1",
+            "/mnt/c/Users/Gosh/AppData/Local/Temp/probe.sh",
+            "C:/Windows/Temp/probe.log",
+            "//wsl.localhost/Ubuntu/tmp/asan.1234.log",
+            "//wsl$/Ubuntu/tmp/asan.1234.log",
+        ] {
+            assert_eq!(written_kind(path, &[], false), Written::Scratch, "{path}");
+        }
+        assert_eq!(
+            written_kind("//wsl.localhost/Ubuntu/home/gosh/other/a.c", &[], false),
+            Written::Source
+        );
     }
 }

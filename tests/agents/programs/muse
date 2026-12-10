@@ -18,13 +18,21 @@ What a turn does is chosen by words in the prompt:
                 Told how they ended, it writes one more file; sent back to
                 "Run it again", it runs them in the foreground; asked for
                 "Iteration 2" of a loop, it says the task is complete.
+  "sanitizer suite" the same kind of work as a session on Windows did it when
+                a defect was seen, in PowerShell: it starts a run that goes on
+                writing under build/ (output_writer.py, for FAKE_ASAN_SECONDS,
+                60), runs the real tests with their output sent to a log
+                there, copies the evidence into docs/ and lists file hashes,
+                asks for the final review itself four times, and stops. Sent
+                back to "Run it again", it runs the tests and lists the hashes
+                last; asked for "Iteration 2", it says the task is complete.
 A session started with approvalMode "denyUnmatched" never touches anything:
 asked to plan ("[Planning] ..."), it answers with a plan; otherwise (a
 consultation) it answers in the advisor's format. A session started with the
 ":unrestricted" permission profile, or approvalMode "allowAll", asks for
 nothing. Set FAKE_MUSE_NO_PROFILES to refuse every permission profile.
 """
-import json, os, sys, threading, time, uuid
+import json, os, subprocess, sys, threading, time, uuid
 import re
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -151,6 +159,68 @@ def campaign(session, turn, lower, info):
     finish(session, turn, "cancelled" if turn in cancelled else "completed")
 
 
+# The lines a session ran when a defect was seen, as PowerShell wrote them.
+OUT = "build\\ember-sanitize-r3"
+REAL_TESTS = ("Get-Content " + OUT + "\\dirsan.log -Tail 3 -ErrorAction SilentlyContinue; echo ---PY---; "
+              "python -m unittest discover -s tests/unit > " + OUT + "\\python-rerun3.log 2>&1; "
+              "\"python exit=$LASTEXITCODE\"; Get-Content " + OUT + "\\python-rerun3.log -Tail 3; echo ---HASHLAST---; "
+              "Get-FileHash " + OUT + "\\sanitizer-suite-r3.json,docs\\evidence\\sanitizer-suite.json -Algorithm SHA256 | Select-Object Hash,Path")
+HASH_ONLY = ("Get-FileHash " + OUT + "\\sanitizer-suite-r3.json,docs\\evidence\\sanitizer-suite.json -Algorithm SHA256 | Select-Object Hash,Path")
+COPY_AND_HASH = "Copy-Item " + OUT + "\\sanitizer-suite-r3.json docs\\evidence\\sanitizer-suite.json; " + HASH_ONLY
+HASHES = "Hash                 Path\n----                 ----\n9F2C...              sanitizer-suite-r3.json\n9F2C...              sanitizer-suite.json"
+
+
+def sanitizer(session, turn, lower, info):
+    """Work with a run left writing its output, as the "sanitizer suite"
+    prompt asks."""
+    out = os.path.join(info["cwd"], "build", "ember-sanitize-r3")
+
+    def shell(command, output=""):
+        tool(session, turn, "shell", {"command": command}, output, stream=False)
+
+    def tests():
+        with open(os.path.join(out, "python-rerun3.log"), "a") as handle:
+            handle.write("Ran 41 tests in 2.1s\n\nOK\n")
+        shell(REAL_TESTS, "guest case 12 ok\n---PY---\npython exit=0\nRan 41 tests in 2.1s\n\nOK\n---HASHLAST---\n" + HASHES)
+
+    if "run it again" in lower:
+        # Sent back: the tests ran before the evidence was copied in.
+        tests()
+        shell(HASH_ONLY, HASHES)
+        say(session, turn, "Ran the tests again on the tree as it is: they pass.")
+    elif "iteration 2" in lower:
+        say(session, turn, "Nothing is left to do. <promise>COMPLETE</promise>")
+    else:
+        os.makedirs(out, exist_ok=True)
+        os.makedirs(os.path.join(info["cwd"], "docs", "evidence"), exist_ok=True)
+        script = os.path.join(info["cwd"], "scripts", "sanitize.py")
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as handle:
+            handle.write("print('sanitize, fixed')\n")
+        tool(session, turn, "write_file", {"path": "scripts/sanitize.py", "content": "print('sanitize, fixed')\n"},
+             "Wrote scripts/sanitize.py", stream=False)
+        shell("New-Item -ItemType Directory -Force " + OUT + " | Out-Null")
+        # The sanitizer run: started, not waited for, and writing from now
+        # on. Nothing of it is this process's to wait for.
+        writer = os.path.join(os.path.dirname(os.path.realpath(__file__)), "output_writer.py")
+        subprocess.Popen([sys.executable, writer, out, os.environ.get("FAKE_ASAN_SECONDS", "60")],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         **({"start_new_session": True} if os.name == "posix" else {}))
+        shell("Start-Process wsl -ArgumentList \"bash\",\"build/ember-sanitize-r3/run-dirasan.sh\" "
+              "-RedirectStandardOutput " + OUT + "\\dirsan.log")
+        time.sleep(0.2)
+        tests()
+        with open(os.path.join(info["cwd"], "docs", "evidence", "sanitizer-suite.json"), "w") as handle:
+            handle.write('{"cases": 12}\n')
+        shell(COPY_AND_HASH, HASHES)
+        # It asks for the review itself, and again, without running
+        # anything in between.
+        for _ in range(4):
+            say(session, turn, "On the final review, " + advisor_call.consult_through(info["mcp"], "final_verification") + "\n\n")
+        say(session, turn, "I will stop here and let that run finish.")
+    finish(session, turn, "cancelled" if turn in cancelled else "completed")
+
+
 def run_turn(session, turn, text):
     info = sessions[session]
     notify("turn/started", {"sessionId": session, "turnId": turn, "commandId": turn, "sourceRange": {}, "viewCursor": "s"})
@@ -186,6 +256,9 @@ def run_turn(session, turn, text):
 
         # Once begun, the work in several turns is what every later message
         # of the session belongs to.
+        if "sanitizer suite" in lower or info.get("campaign") == "sanitizer":
+            info["campaign"] = "sanitizer"
+            return sanitizer(session, turn, lower, info)
         if "guest tests" in lower or info.get("campaign"):
             info["campaign"] = True
             return campaign(session, turn, lower, info)

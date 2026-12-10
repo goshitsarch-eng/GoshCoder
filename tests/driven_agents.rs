@@ -58,6 +58,16 @@ fn python_is_here() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Whether git is here to make a repository of a workspace.
+fn git_is_here() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 struct Run {
     output: String,
     workspace: PathBuf,
@@ -144,9 +154,16 @@ fn goshcoder_reviewing(
         .copied()
         .partition(|(name, _)| name.starts_with('@'));
     let mut typed = None;
+    let mut repository = false;
     for (name, text) in planted {
         if name == "@typed" {
             typed = Some(text.to_owned());
+            continue;
+        }
+        // `@git`: the workspace is a repository, with the files planted in
+        // it committed.
+        if name == "@git" {
+            repository = true;
             continue;
         }
         let file = match name.split_once(':') {
@@ -156,6 +173,34 @@ fn goshcoder_reviewing(
         };
         fs::create_dir_all(file.parent().expect("a directory")).expect("directory");
         fs::write(file, text).expect("a planted file");
+    }
+    if repository {
+        let git = |arguments: &[&str]| {
+            let done = Command::new("git")
+                .args(arguments)
+                .current_dir(&workspace)
+                .env("GIT_CONFIG_GLOBAL", root.join("no-git-config"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git runs");
+            assert!(
+                done.status.success(),
+                "git {arguments:?}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ]);
     }
     let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
     let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
@@ -1294,6 +1339,144 @@ fn a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattend
     assert_eq!(run.file("greeting.txt").as_deref(), Some("good morning\n"));
     let state = run
         .file(".ralph/greeting.state.json")
+        .expect("the loop's state");
+    let state: serde_json::Value = serde_json::from_str(&state).expect("json");
+    assert_eq!(state["status"], "completed", "{state}");
+    assert_eq!(state["iteration"], 2, "{state}");
+}
+
+/// The session in which a second defect was seen, through the real binary:
+/// Muse Code on Windows, in a Ralph loop under the Strict policy, with
+/// Claude Code advising, and a sanitizer run that goes on writing its output
+/// under `build\`, which the project tells git to ignore, for the whole of
+/// it. Here that run is a process that really does write, every few
+/// hundredths of a second, until the test stops it.
+///
+/// 1. Muse Code changes a script, starts the sanitizer run and does not wait
+///    for it, runs the real tests with their output sent to a log under
+///    `build\`, copies the evidence into `docs\` and lists file hashes.
+/// 2. It asks for the final review itself, four times running. Each is
+///    refused, rightly: the tests ran before the evidence was copied in.
+/// 3. Its turn ends. GoshCoder sends it back once, for the tests.
+/// 4. It runs them again and lists the hashes last. The advisor reviews the
+///    work on the tests.
+/// 5. The loop moves on to its second iteration and is closed.
+///
+/// Before the fix the listing of hashes was recorded as the last check and
+/// as a pass, the test run as a change to the files, and the four refusals
+/// as the three times the agent may be sent back: the session stopped with
+/// a notice, and the loop was held.
+#[test]
+fn a_loop_goes_on_while_a_running_test_keeps_writing_ignored_build_output() {
+    if !python_is_here() || !git_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents, or no git");
+        return;
+    }
+    let settings = r#"{"enabled": true, "provider": "claude-code", "model": "opus",
+        "auth": "agent-login", "nonInteractive": true, "policy": "strict"}"#;
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "muse-code/default", "-tools"],
+        &[
+            ("FAKE_MUSE_LOG", log.to_str().expect("a path")),
+            ("@agent:advisor.json", settings),
+            ("@workspace:.gitignore", "build/\n"),
+            ("@workspace:scripts/sanitize.py", "print('sanitize')\n"),
+            (
+                "@workspace:tests/unit/test_sanitize.py",
+                "import unittest\n",
+            ),
+            ("@workspace:docs/evidence/README.md", "Evidence.\n"),
+            ("@git", ""),
+            (
+                "@typed",
+                "/ralph start sanitize Fix the sanitizer and record the sanitizer suite\n/quit\n",
+            ),
+        ],
+    );
+    // The sanitizer run wrote throughout, and is writing still.
+    let output = run.workspace.join("build/ember-sanitize-r3");
+    let written = || {
+        fs::metadata(output.join("dirsan.log"))
+            .map(|log| log.len())
+            .unwrap_or(0)
+    };
+    let before = written();
+    std::thread::sleep(Duration::from_millis(300));
+    let after = written();
+    let _ = fs::write(output.join("stop"), "");
+    assert!(
+        before > 0 && after > before,
+        "the run was to be writing all along: {before} then {after}\n{}",
+        run.output
+    );
+
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+    let told = lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "turn/start")
+        .map(|line| {
+            line["msg"]["params"]["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(told.len(), 3, "{told:#?}\n{}", run.output);
+    assert!(told[0].contains("Iteration 1"), "{}", told[0]);
+    // Sent back once, for the tests, which are named as what they are.
+    for expected in [
+        "Advisor gate",
+        "`python -m unittest`",
+        "ran before the latest change",
+        "Run it again",
+    ] {
+        assert!(told[1].contains(expected), "{expected}: {}", told[1]);
+    }
+    assert!(told[2].contains("Iteration 2"), "{}", told[2]);
+
+    // Its own four requests were refused, and cost nothing.
+    assert_eq!(
+        run.output
+            .matches("On the final review, the advisor could not be asked")
+            .count(),
+        4,
+        "{}",
+        run.output
+    );
+    assert_eq!(
+        run.output.matches("The review was not made yet").count(),
+        1,
+        "{}",
+        run.output
+    );
+    for expected in ["final verification → proceed", "completed at iteration 2"] {
+        assert!(run.output.contains(expected), "{expected}: {}", run.output);
+    }
+    // A listing of hashes, a copy and a look at a log are not checks, and
+    // nothing was left for the user to do.
+    for unexpected in [
+        "`copy-item",
+        "`get-filehash",
+        "`get-content",
+        "sent back 3 times",
+        "/advisor consult",
+        "finished without",
+        "is held",
+        "paused",
+    ] {
+        assert!(
+            !run.output.contains(unexpected),
+            "{unexpected}: {}",
+            run.output
+        );
+    }
+    let state = run
+        .file(".ralph/sanitize.state.json")
         .expect("the loop's state");
     let state: serde_json::Value = serde_json::from_str(&state).expect("json");
     assert_eq!(state["status"], "completed", "{state}");
