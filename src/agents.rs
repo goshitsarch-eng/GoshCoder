@@ -434,6 +434,37 @@ pub trait BackgroundEnds: Send + Sync {
     fn take(&self) -> Vec<ToolEnd>;
 }
 
+/// A [`Sink`] that knows whether anything has been said through it.
+struct Marked<'a> {
+    sink: &'a mut dyn Sink,
+    any: bool,
+}
+
+impl Sink for Marked<'_> {
+    fn text(&mut self, delta: &str) -> Result<(), String> {
+        self.any |= !delta.is_empty();
+        self.sink.text(delta)
+    }
+
+    fn thinking(&mut self, delta: &str) -> Result<(), String> {
+        self.sink.thinking(delta)
+    }
+
+    fn tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: BTreeMap<String, Value>,
+    ) -> Result<(), String> {
+        self.any = true;
+        self.sink.tool(id, name, arguments)
+    }
+
+    fn usage(&mut self, usage: llm::Usage) {
+        self.sink.usage(usage);
+    }
+}
+
 /// What can be done to a running turn.
 pub trait Control: Send + Sync {
     fn reply(&self, ask: &Ask, reply: &Reply) -> Result<(), Failure>;
@@ -1262,6 +1293,10 @@ pub struct Bridge {
     interrupt_grace: Duration,
     /// How long the end of a command an agent left running is waited for.
     background_wait: Mutex<Duration>,
+    /// For tests: how long a wait takes to be over once its last result
+    /// has been handed on, as a slow machine would take.
+    #[cfg(test)]
+    watch_lag: Mutex<Duration>,
 }
 
 /// For a provider, what the user should hear before its agent works when
@@ -1287,6 +1322,8 @@ impl Bridge {
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
             background_wait: Mutex::new(BACKGROUND_WAIT),
+            #[cfg(test)]
+            watch_lag: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -1479,6 +1516,7 @@ impl Bridge {
         options: &agent::RequestOptions,
         sink: &mut dyn Sink,
     ) -> Result<Step, Stop> {
+        let sink = &mut Marked { sink, any: false };
         let driver = self.driver(&model.provider).ok_or_else(|| {
             Stop::Failed(format!(
                 "GoshCoder has no driver for the agent provider {}.",
@@ -1525,7 +1563,16 @@ impl Bridge {
         // nothing left to hand over.
         if let Some(turn) = live.turn.clone() {
             let (finished, interrupted, drained, completed) = {
-                let state = lock(&turn.state);
+                let mut state = lock(&turn.state);
+                // An agent that was told to stop is given its time to end
+                // the turn: one that is ending it this moment has not
+                // failed to, and its session is not closed over that.
+                while state.finish.is_none()
+                    && state.interrupted_at.is_some()
+                    && !Turn::overdue(&state, self.interrupt_grace)
+                {
+                    state = turn.wait(state);
+                }
                 (
                     state.finish.is_some(),
                     state.interrupted_at.is_some(),
@@ -1641,37 +1688,55 @@ impl Bridge {
             )?;
             step = self.next_step(&turn, &options.cancellation, sink);
         }
-        // The agent's turn is over and it left a command running whose end
-        // it will report: the turn's last words are a report on the way,
-        // not the end of the work. The run waits for the result here, and
-        // the agent is then told of it in a turn started for it.
-        if matches!(step, Ok(Step::Done))
-            && role == Role::Coding
-            && let Some(watch) = self.watch(&mut live, &turn)
-        {
-            live.turn = Some(Arc::clone(&watch));
-            sink.text("\n\n").map_err(Stop::Failed)?;
-            turn = watch;
-            step = self.next_step(&turn, &options.cancellation, sink);
-            // The wait ended with nothing to hand over (the user spoke):
-            // what was said is sent now.
-            if matches!(step, Ok(Step::Done))
-                && users.len() > live.users
-                && digest(&users[..live.users]) == live.digest
-            {
-                live.turn = None;
-                turn = self.start_turn(
-                    driver,
-                    &mut live,
-                    &key,
-                    (role, permissions),
-                    model,
-                    context,
-                    options,
-                    &users,
-                )?;
-                step = self.next_step(&turn, &options.cancellation, sink);
+        // What a finished turn of the work leads to, when it does not end
+        // the request. Each of these begins another turn and is looked at
+        // again when that one is over.
+        while matches!(step, Ok(Step::Done)) && role == Role::Coding {
+            let next = if let Some(ended) = lock(&turn.resumes).take() {
+                // A wait on what the agent left running is over, with
+                // something to tell it: its next turn is started for it.
+                // (Looked at here and not only when the next request
+                // comes: the wait may end a moment after its last result
+                // was handed on, inside this very request.)
+                live.resumes_with = Some(ended);
+                None
+            } else if users.len() > live.users && digest(&users[..live.users]) == live.digest {
+                // The user said something while a wait was on: it is sent.
+                None
+            } else if let Some(watch) = self.watch(&mut live, &turn) {
+                // The agent's turn is over and it left a command running
+                // whose end it will report: the turn's last words are a
+                // report on the way, not the end of the work. The run
+                // waits for the result.
+                Some(watch)
+            } else {
+                break;
+            };
+            // Set apart from what this request has already said, if it has
+            // said anything.
+            if sink.any {
+                sink.text("\n\n").map_err(Stop::Failed)?;
             }
+            turn = match next {
+                Some(watch) => {
+                    live.turn = Some(Arc::clone(&watch));
+                    watch
+                }
+                None => {
+                    live.turn = None;
+                    self.start_turn(
+                        driver,
+                        &mut live,
+                        &key,
+                        (role, permissions),
+                        model,
+                        context,
+                        options,
+                        &users,
+                    )?
+                }
+            };
+            step = self.next_step(&turn, &options.cancellation, sink);
         }
         match &step {
             Ok(Step::Done) => live.turn = None,
@@ -1747,6 +1812,8 @@ impl Bridge {
         let limit = *lock(&self.background_wait);
         let agent = ended.agent;
         let watching = Arc::clone(&turn);
+        #[cfg(test)]
+        let lag = *lock(&self.watch_lag);
         thread::spawn(move || {
             let started = Instant::now();
             // What ended and how, for the agent's next turn.
@@ -1818,6 +1885,8 @@ impl Bridge {
                 }
                 thread::sleep(TICK);
             };
+            #[cfg(test)]
+            thread::sleep(lag);
             if outcome == Outcome::Completed && !told.is_empty() {
                 *lock(&watching.resumes) = Some(format!(
                     "This is {agent}'s front end, not the user. What you left running in the background when your last turn ended has been waited for:\n\n{}\n\nGo on from there: deal with what it shows, then finish the work or say what is left.",
@@ -4683,6 +4752,35 @@ mod tests {
         // Nothing is running now, so nothing is waited for again.
         assert_eq!(*lock(&board.interrupts), 0);
         assert_eq!(bridge.rest_idle(Duration::ZERO), 1);
+    }
+
+    /// The wait may be over a moment after its last result was handed on,
+    /// with the next request already asking. The agent is told the result
+    /// all the same: a request that finds the wait ending starts the
+    /// agent's turn itself.
+    #[test]
+    fn a_wait_that_ends_while_the_next_request_is_asking_still_tells_the_agent() {
+        let (bridge, board) = bridge(leaves_tests_running());
+        *lock(&bridge.watch_lag) = Duration::from_millis(250);
+        let context = coding(vec![user("run the tests")]);
+        let options = options("s1");
+        start_the_tests(&bridge, &context, &options);
+        lock(&board.ended).push(passed());
+        assert_eq!(run(&bridge, &context, &options).0, Ok(Step::Tools));
+        bridge
+            .await_call("ag_t1-end", &options.cancellation, &no_update())
+            .expect("how it ended");
+        // The wait is still ending when this asks.
+        let (step, third) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+        assert!(
+            third
+                .text()
+                .ends_with("The tests passed, so the work is done."),
+            "{:?}",
+            third.text()
+        );
+        assert_eq!(lock(&board.sent).len(), 2);
     }
 
     /// Stopping the run stops the wait at once. The agent's session is kept
