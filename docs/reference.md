@@ -1463,7 +1463,12 @@ the loop on.
   not over while its review is owed. A review refused on stale evidence
   sends the agent back as described under
   [At the end of a turn](#at-the-end-of-a-turn), and a command the agent
-  left running is waited for first (above).
+  left running is waited for first (above). Two defects held a loop here
+  that should have gone on, and 2.1.1 fixes both: an advisor that read the
+  project before it answered was discarded
+  ([As the advisor](#as-the-advisor-and-with-the-advisor)), and a test
+  still running and writing its output kept the evidence "stale" for as
+  long as it ran ([Evidence that goes stale](#evidence-that-goes-stale)).
 - **A loop left to run is one task for the consultation limits**
   (`maxPerTask` 8 and `maxPerSession` 40 by default). Under Strict a long
   loop therefore reaches the limit, and stops for you when it does. You are

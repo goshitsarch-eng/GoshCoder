@@ -202,7 +202,7 @@ h4{font-size:1rem;margin:1.2rem 0 .3rem}
 .anchor{opacity:0;text-decoration:none;color:var(--muted);margin-left:-1.1em;width:1.1em;display:inline-block}
 h2:hover .anchor,h3:hover .anchor,.anchor:focus{opacity:1}
 .lead{font-size:1.08rem;color:var(--muted)}
-.unit{scroll-margin-top:72px}
+.unit,h4[id]{scroll-margin-top:72px}
 .callout{border-left:4px solid var(--accent);background:var(--accent-bg);padding:.6rem .9rem;border-radius:0 8px 8px 0;margin:1rem 0}
 .callout.warn{border-color:var(--sev-medium);background:color-mix(in srgb,var(--sev-medium) 12%,var(--surface))}
 .callout.danger{border-color:var(--sev-high);background:color-mix(in srgb,var(--sev-high) 12%,var(--surface))}
