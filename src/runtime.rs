@@ -1267,11 +1267,22 @@ pub fn prepare_session_with_advisor(
                 },
                 planner_runtime::PlannerRuntime::system_prompt_sync,
             );
+            // On a coding agent the loop decides at each turn's end whether
+            // the work goes on, and asks the advisor's policy as it does:
+            // the advisor leaves that turn's end to it.
+            let probe = store.clone();
+            advisor.set_loop_probe(Arc::new(move || {
+                matches!(
+                    probe.current(),
+                    Ok(Some(state)) if state.status == ralph::LoopStatus::Active
+                )
+            }));
             ralph_runtime::RalphRuntime::attach(
                 &runtime,
                 store,
                 system_prompt.clone(),
                 system_prompt_sync,
+                Some(advisor.loop_checkpoint()),
             )
         })
         .transpose()

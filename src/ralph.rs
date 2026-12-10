@@ -61,6 +61,11 @@ use crate::{
 pub const STORE_DIR: &str = ".ralph";
 pub const ARCHIVE_DIR: &str = "archive";
 pub const COMPLETE_MARKER: &str = "<promise>COMPLETE</promise>";
+/// What a coding agent GoshCoder drives ends its reply with when it cannot
+/// go on without the user. Such an agent has no `ralph_done` to withhold:
+/// its turn ending is what starts the next iteration, so it needs a way to
+/// say that the next one should not start.
+pub const BLOCKED_MARKER: &str = "<promise>BLOCKED</promise>";
 pub const DEFAULT_MAX_ITERATIONS: i64 = 50;
 pub const MAX_RALPH_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const START_TOOL_NAME: &str = "ralph_start";
@@ -1374,6 +1379,20 @@ pub fn sanitize_name(name: &str) -> String {
 
 /// Renders a per-iteration user prompt.
 pub fn build_prompt(state: &LoopState, task_content: &str, is_reflection: bool) -> String {
+    build_prompt_for(state, task_content, is_reflection, false)
+}
+
+/// [`build_prompt`], for a model that calls `ralph_done` itself or, with
+/// `by_agent`, for a coding agent GoshCoder drives. Such an agent runs its
+/// own tools and has no `ralph_done`: the next iteration is started for it
+/// when its turn ends, and it is told so instead of being told to call a
+/// tool it does not have.
+pub fn build_prompt_for(
+    state: &LoopState,
+    task_content: &str,
+    is_reflection: bool,
+    by_agent: bool,
+) -> String {
     let max = max_suffix(state);
     let reflection_tag = if is_reflection { " | REFLECTION" } else { "" };
     let rule = "─".repeat(71);
@@ -1410,8 +1429,13 @@ pub fn build_prompt(state: &LoopState, task_content: &str, is_reflection: bool) 
     let mut step = 1;
     if state.items_per_iteration > 0 {
         prompt.push_str(&format!(
-            "**THIS ITERATION: process approximately {} items, then call ralph_done.**\n\n",
-            state.items_per_iteration
+            "**THIS ITERATION: process approximately {} items, then {}.**\n\n",
+            state.items_per_iteration,
+            if by_agent {
+                "end your turn"
+            } else {
+                "call ralph_done"
+            }
         ));
         prompt.push_str(&format!(
             "{step}. Work on the next ~{} items from your checklist\n",
@@ -1430,9 +1454,15 @@ pub fn build_prompt(state: &LoopState, task_content: &str, is_reflection: bool) 
         "{step}. When FULLY COMPLETE and the completion gate is satisfied, respond with: {COMPLETE_MARKER}\n"
     ));
     step += 1;
-    prompt.push_str(&format!(
-        "{step}. Otherwise, call the ralph_done tool to proceed to the next iteration\n"
-    ));
+    if by_agent {
+        prompt.push_str(&format!(
+            "{step}. Otherwise, end your turn when this iteration's work is done: the next iteration is started for you (you have no ralph_done tool to call). If you cannot go on without the user, say why and end with: {BLOCKED_MARKER}\n"
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "{step}. Otherwise, call the ralph_done tool to proceed to the next iteration\n"
+        ));
+    }
     prompt
 }
 
@@ -1478,6 +1508,17 @@ pub fn has_complete_marker(message: &AssistantMessage) -> bool {
         matches!(
             block,
             ContentBlock::Text(text) if text.text.contains(COMPLETE_MARKER)
+        )
+    })
+}
+
+/// Tests an assistant message's text blocks for the marker a driven agent
+/// ends with when it cannot go on without the user.
+pub fn has_blocked_marker(message: &AssistantMessage) -> bool {
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Text(text) if text.text.contains(BLOCKED_MARKER)
         )
     })
 }

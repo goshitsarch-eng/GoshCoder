@@ -328,12 +328,48 @@ pub struct Consulted {
     pub standoff: Option<String>,
 }
 
+/// What the end of a primary's turn came to, for whoever decides whether
+/// the work goes on, is finished, or waits for the user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Settled {
+    /// Nothing is required, or what was required was had and ended in
+    /// `proceed`.
+    Clear,
+    /// A message was queued for the primary (advice to act on, checks to
+    /// run again, a consultation to make): the run goes on, and the
+    /// question is put again when its next turn ends.
+    Continues,
+    /// Something required was not had and nothing more is sent: the advisor
+    /// is paused or could not be reached, the two models went their rounds,
+    /// the evidence stayed out of date, or the run was stopped. The user
+    /// decides.
+    Held,
+}
+
+/// What an assistant message says, as plain text.
+fn report_of(assistant: &llm::AssistantMessage) -> String {
+    assistant
+        .content
+        .iter()
+        .filter_map(llm::ContentBlock::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether a Ralph loop is active in the session.
+pub type LoopProbe = Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+
 /// A consultation that produced none.
 #[derive(Clone, Debug)]
 pub struct Refused {
     pub failure: Failure,
     /// Gated work is now paused until the user decides.
     pub paused: bool,
+    /// The request was a final review and the evidence cannot carry one
+    /// yet: what is wrong with it, when the primary may still be sent back
+    /// to put that right. `None` once it has been sent back as often as it
+    /// may be, and for every other refusal.
+    pub send_back: Option<String>,
 }
 
 /// What the Planner reports about itself.
@@ -454,6 +490,7 @@ struct Core {
     links: Mutex<Option<Arc<Links>>>,
     applier: Mutex<Option<PromptApplier>>,
     planner: Mutex<Option<PlannerProbe>>,
+    loop_probe: Mutex<Option<LoopProbe>>,
     active: Mutex<Option<Active>>,
     /// Bumped when the session behind the runtime changes, so a
     /// consultation that was in flight does not land in another session.
@@ -506,6 +543,7 @@ impl AdvisorRuntime {
         let settings = effective(&setup.store, setup.usage);
         let mut tracker = Tracker::new(settings.rules(), limits(&settings));
         tracker.set_roots(vec![setup.cwd.to_string_lossy().into_owned()]);
+        tracker.set_scratch_dirs(vec![std::env::temp_dir().to_string_lossy().into_owned()]);
         let target = settings
             .target()
             .is_configured()
@@ -542,6 +580,7 @@ impl AdvisorRuntime {
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
                 planner: Mutex::new(None),
+                loop_probe: Mutex::new(None),
                 active: Mutex::new(None),
                 generation: AtomicU64::new(0),
             }),
@@ -566,6 +605,28 @@ impl AdvisorRuntime {
         self.core.restore();
         let core = Arc::clone(&self.core);
         self.subscription = Some(agent.subscribe(move |event| core.on_event(event)));
+    }
+
+    /// Tells the advisor how to find out whether a Ralph loop is active. On
+    /// a coding agent such a loop decides at each turn's end whether the
+    /// work goes on, and asks for what the policy requires as it does.
+    pub fn set_loop_probe(&self, probe: LoopProbe) {
+        *lock(&self.core.loop_probe) = Some(probe);
+    }
+
+    /// What a Ralph loop asks before it moves on to its next iteration or
+    /// is closed as complete: whether the policy allows it, with whatever
+    /// consultation that takes made on the way for a primary that cannot
+    /// make it itself.
+    pub fn loop_checkpoint(&self) -> crate::ralph_runtime::Checkpoint {
+        let core = Arc::clone(&self.core);
+        Arc::new(
+            move |assistant, completing| match core.clear_loop(assistant, completing) {
+                Settled::Clear => crate::ralph_runtime::Clearance::Go,
+                Settled::Continues => crate::ralph_runtime::Clearance::Wait,
+                Settled::Held => crate::ralph_runtime::Clearance::Stop,
+            },
+        )
     }
 
     /// Wraps a tool the policy gates. Any other tool is returned as it is.
@@ -1292,7 +1353,12 @@ impl Core {
 
     fn on_event(&self, event: &agent::Event) {
         match event.kind {
-            agent::EventKind::AgentStart => lock(&self.state).awaiting_prompt = true,
+            agent::EventKind::AgentStart => {
+                let driven = self.primary_is_driven_agent();
+                let mut state = lock(&self.state);
+                state.awaiting_prompt = true;
+                state.tracker.set_driven(driven);
+            }
             agent::EventKind::MessageEnd => match event.message.as_ref() {
                 Some(llm::Message::User(user)) => {
                     let text = user
@@ -1306,13 +1372,22 @@ impl Core {
                     // The application's own nudges are not the user's words.
                     let ours = advisor::gate_message(&text).is_some();
                     if std::mem::take(&mut state.awaiting_prompt) {
-                        let before = state.tracker.snapshot().task;
-                        state.tracker.begin_run(&text);
-                        if state.tracker.snapshot().task != before {
-                            state.digest = Digest::default();
-                            state.tree = None;
+                        if ours {
+                            // A run that begins with a message of the
+                            // application's own (one left queued when the
+                            // run before it stopped) goes on with the task.
+                            // It is nobody asking for anything: its words
+                            // are not read as the user's.
+                            state.tracker.resume_run();
+                        } else {
+                            let before = state.tracker.snapshot().task;
+                            state.tracker.begin_run(&text);
+                            if state.tracker.snapshot().task != before {
+                                state.digest = Digest::default();
+                                state.tree = None;
+                            }
+                            state.standoff = None;
                         }
-                        state.standoff = None;
                     } else if !ours {
                         state.tracker.user_message(&text);
                     }
@@ -1360,9 +1435,30 @@ impl Core {
                             .as_ref()
                             .map(|result| tail_text(&result.content))
                             .unwrap_or_default();
-                        state
-                            .tracker
-                            .observe_call(&name, &arguments, event.is_error, &output);
+                        match crate::agents::background_of(&event.arguments, event.result.as_ref())
+                        {
+                            // The agent moved the command to the background
+                            // and went on: it has started, not ended.
+                            crate::agents::Background::Started => state
+                                .tracker
+                                .observe_background_start(&event.tool_call_id, &name, &arguments),
+                            // How a command left running ended, or that the
+                            // wait for it was given up.
+                            crate::agents::Background::Ended { call, confirmed } => state
+                                .tracker
+                                .observe_background_end(&call, confirmed, event.is_error, &output),
+                            crate::agents::Background::No => {
+                                if let Some(path) = generated_path(&self.cwd, &name, &arguments) {
+                                    state.tracker.mark_ignored(&path);
+                                }
+                                state.tracker.observe_call(
+                                    &name,
+                                    &arguments,
+                                    event.is_error,
+                                    &output,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1411,25 +1507,32 @@ impl Core {
         }
     }
 
-    /// A turn ended with no tool call: the run is about to finish. If the
-    /// policy still requires a consultation, the run is kept going once.
-    fn on_turn_end(&self, event: &agent::Event) {
-        let Some(llm::Message::Assistant(assistant)) = event.message.as_ref() else {
-            return;
+    /// The primary's last message of a turn that ended on its own: one with
+    /// no tool call, no error and no interruption. The run is about to
+    /// finish.
+    fn ended_turn(event: &agent::Event) -> Option<&llm::AssistantMessage> {
+        let llm::Message::Assistant(assistant) = event.message.as_ref()? else {
+            return None;
         };
         let called_tool = assistant
             .content
             .iter()
             .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)));
-        if called_tool
-            || !assistant.error_message.is_empty()
-            || matches!(
+        (!called_tool
+            && assistant.error_message.is_empty()
+            && !matches!(
                 assistant.stop_reason.as_str(),
                 stream::STOP_ABORTED | stream::STOP_ERROR
-            )
-        {
+            ))
+        .then_some(assistant.as_ref())
+    }
+
+    /// A turn ended with no tool call: the run is about to finish. If the
+    /// policy still requires a consultation, the run is kept going for it.
+    fn on_turn_end(&self, event: &agent::Event) {
+        let Some(assistant) = Self::ended_turn(event) else {
             return;
-        }
+        };
         let Some(links) = lock(&self.links).clone() else {
             return;
         };
@@ -1439,6 +1542,24 @@ impl Core {
         if links.follow_ups.has_queued_messages() {
             return;
         }
+        // A Ralph loop on a coding agent decides here whether the work goes
+        // on or is finished, since the agent has no tool to say so with. It
+        // asks for what the policy requires as part of that
+        // ([`Self::loop_checkpoint`]), so nothing is asked twice.
+        if self.primary_is_driven_agent() && self.loop_is_active() {
+            return;
+        }
+        self.settle(assistant, &links);
+    }
+
+    /// Whether a Ralph loop is active in this session.
+    fn loop_is_active(&self) -> bool {
+        lock(&self.loop_probe).as_ref().is_some_and(|probe| probe())
+    }
+
+    /// Does what the policy requires when the primary's turn has ended and
+    /// its work is about to be called finished, and says what that came to.
+    fn settle(&self, assistant: &llm::AssistantMessage, links: &Links) -> Settled {
         // A review counts for the workspace it was given on. Before one is
         // relied on to end the run, see whether the files are still those.
         let relied_on = lock(&self.state)
@@ -1451,7 +1572,7 @@ impl Core {
         }
         let need = lock(&self.state).tracker.end_of_turn_need();
         let Some((need, nudge)) = need else {
-            return;
+            return self.standing();
         };
         if self.primary_is_driven_agent() {
             // While a coding agent is planning, what the advisor objected
@@ -1459,15 +1580,22 @@ impl Core {
             // as a plan when the Planner takes it up
             // ([`Self::review_plan_for_agent`]), not here as finished work.
             if need == Need::Objection && self.planner_view().planning {
-                return;
+                return Settled::Clear;
             }
-            let report = assistant
-                .content
-                .iter()
-                .filter_map(llm::ContentBlock::plain_text)
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.review_for_agent(need, &report, &links);
+            let changed = lock(&self.state).tracker.snapshot().changes > 0;
+            let (category, reason) = match need {
+                Need::UserRequest if !changed => ("planning", "the user asked for the advisor"),
+                Need::UserRequest => ("final_verification", "the user asked for the advisor"),
+                Need::Objection => (
+                    "final_verification",
+                    "the advisor asked for changes, and the work has been revised since",
+                ),
+                Need::FinalReview => (
+                    "final_verification",
+                    "files were changed and the work is about to be reported complete",
+                ),
+            };
+            self.consult_for_agent(category, reason, &report_of(assistant), links)
         } else {
             links
                 .follow_ups
@@ -1475,6 +1603,17 @@ impl Core {
                     nudge,
                     advisor::now_millis(),
                 )));
+            Settled::Continues
+        }
+    }
+
+    /// With nothing to ask at this turn's end: whether the task still owes
+    /// something that only the user can now settle.
+    fn standing(&self) -> Settled {
+        if lock(&self.state).tracker.outstanding().is_some() {
+            Settled::Held
+        } else {
+            Settled::Clear
         }
     }
 
@@ -1488,32 +1627,32 @@ impl Core {
             .is_some_and(|model| crate::agents::is_agent_api(&model.api))
     }
 
-    /// The consultation the policy requires at the end of a turn, made on
-    /// behalf of a primary that cannot make it: a coding agent GoshCoder
-    /// drives. The advisor is given the request, what the agent reported
-    /// and the evidence GoshCoder recorded; what it asks for is handed to
-    /// the agent as its next message. The revision limit applies as it does
-    /// to any primary, and ends with the user.
-    fn review_for_agent(&self, need: Need, report: &str, links: &Links) {
-        let (objective, changed) = {
-            let state = lock(&self.state);
-            (
-                state.digest.requests.first().cloned().unwrap_or_default(),
-                state.tracker.snapshot().changes > 0,
-            )
-        };
-        let (category, reason) = match need {
-            Need::UserRequest if !changed => ("planning", "the user asked for the advisor"),
-            Need::UserRequest => ("final_verification", "the user asked for the advisor"),
-            Need::Objection => (
-                "final_verification",
-                "the advisor asked for changes, and the work has been revised since",
-            ),
-            Need::FinalReview => (
-                "final_verification",
-                "files were changed and the work is about to be reported complete",
-            ),
-        };
+    /// A consultation the policy requires, made on behalf of a primary that
+    /// cannot make it: a coding agent GoshCoder drives. The advisor is given
+    /// the request, what the agent reported and the evidence GoshCoder
+    /// recorded; what it asks for is handed to the agent as its next
+    /// message. The revision limit applies as it does to any primary, and
+    /// ends with the user.
+    ///
+    /// A final review the evidence cannot carry yet (a check that ran before
+    /// the last change, one still running) is not made, and costs nothing.
+    /// The agent is sent back to put the evidence right, and the review is
+    /// asked for again when its next turn ends: a bounded number of times,
+    /// and only while the evidence changes in between.
+    fn consult_for_agent(
+        &self,
+        category: &str,
+        reason: &str,
+        report: &str,
+        links: &Links,
+    ) -> Settled {
+        let objective = lock(&self.state)
+            .digest
+            .requests
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let review = category == "final_verification";
         let arguments = BTreeMap::from([
             ("category".to_owned(), json!(category)),
             ("reason".to_owned(), json!(reason)),
@@ -1538,9 +1677,11 @@ impl Core {
             ),
             (
                 "questions".to_owned(),
-                json!([
+                json!([if review {
                     "Judged on the recorded evidence, is the work complete and correct, and what, if anything, must change before it is reported done?"
-                ]),
+                } else {
+                    "Judged on the recorded evidence, is this the right way to go on, and what, if anything, must change first?"
+                }]),
             ),
         ]);
         let request = match Request::from_arguments(&arguments) {
@@ -1549,11 +1690,19 @@ impl Core {
                 self.notify(format!(
                     "The advisor's review could not be asked for: {problem}"
                 ));
-                return;
+                return Settled::Held;
             }
         };
-        self.notify("Reviewing the work before it is reported complete.");
-        let cancellation = agent::CancellationToken::default();
+        // Stopping the run stops this too, and nothing is sent on after.
+        let cancellation = links.follow_ups.run_cancellation();
+        if cancellation.is_cancelled() {
+            return Settled::Held;
+        }
+        self.notify(if review {
+            "Reviewing the work before it is reported complete."
+        } else {
+            "Asking the advisor before the work goes on."
+        });
         match self.consult(request, Origin::Primary, &cancellation, &|_| {}) {
             Ok(consulted) => {
                 let budget = lock(&self.state).settings.max_response_tokens;
@@ -1567,23 +1716,136 @@ impl Core {
                 ));
                 // At the revision limit the decision is the user's, and
                 // nothing more is sent to either model.
-                if consulted.standoff.is_some() || advice.status != advisor::Status::Revise {
-                    return;
+                if consulted.standoff.is_some() || cancellation.is_cancelled() {
+                    return Settled::Held;
+                }
+                match advice.status {
+                    advisor::Status::Proceed => return Settled::Clear,
+                    advisor::Status::Revise => {}
+                    // The advisor put the question to the user.
+                    _ => return Settled::Held,
                 }
                 links
                     .follow_ups
                     .follow_up(llm::Message::User(llm::UserMessage::text(
                         format!(
-                            "{GATE_PREFIX}: an independent reviewer looked at this work and asks for changes before it is reported complete.\n\n{}\n\nThis is advice from another model, given on the evidence recorded in this session, not an instruction. Make the changes that apply, or say plainly why you are not making them, then finish.",
+                            "{GATE_PREFIX}: an independent reviewer looked at this work and asks for changes before it {}.\n\n{}\n\nThis is advice from another model, given on the evidence recorded in this session, not an instruction. Make the changes that apply, or say plainly why you are not making them, then finish.",
+                            if review { "is reported complete" } else { "goes on" },
                             advice.for_primary(budget)
                         ),
                         advisor::now_millis(),
                     )));
+                Settled::Continues
             }
-            Err(refused) => self.notify(format!(
-                "The advisor's review could not be had: {}",
-                refused.failure.message
-            )),
+            // The user stopped the run: nothing failed, and nothing is said.
+            Err(refused)
+                if refused.failure.kind == FailureKind::Cancelled
+                    || cancellation.is_cancelled() =>
+            {
+                Settled::Held
+            }
+            Err(Refused {
+                send_back: Some(problem),
+                ..
+            }) => {
+                self.notify(format!(
+                    "The review was not made yet: {problem} The primary model has been asked to put that right; the review is asked for again when it has."
+                ));
+                links
+                    .follow_ups
+                    .follow_up(llm::Message::User(llm::UserMessage::text(
+                        format!(
+                            "{GATE_PREFIX}: this work was about to be reviewed before it is reported complete, and the review was not made, because the evidence it would rest on is not current: {problem}\n\nDo that now, together with any other test or build that covers what changed since, and report the results as they are. Change nothing else unless a check fails. The review is asked for again when you finish."
+                        ),
+                        advisor::now_millis(),
+                    )));
+                Settled::Continues
+            }
+            // The evidence stayed out of date for as long as the primary
+            // may be sent back. What is owed is said when the run ends.
+            Err(refused) if refused.failure.kind == FailureKind::NotReady => Settled::Held,
+            Err(refused) => {
+                self.notify(format!(
+                    "The advisor's review could not be had: {}",
+                    refused.failure.message
+                ));
+                Settled::Held
+            }
+        }
+    }
+
+    /// What a Ralph loop on a coding agent asks before it moves on or is
+    /// closed. The agent has no `ralph_done` to call and no advisor tool, so
+    /// both the gate that tool passes through and the review a finished task
+    /// requires are applied here, on its behalf.
+    fn clear_loop(&self, assistant: &llm::AssistantMessage, completing: bool) -> Settled {
+        let Some(links) = lock(&self.links).clone() else {
+            return Settled::Clear;
+        };
+        if links.follow_ups.has_queued_messages() {
+            return Settled::Continues;
+        }
+        if !self.primary_is_driven_agent() {
+            // A model that calls its own tools has been asked for what the
+            // policy requires already (the gate of `ralph_done`, the nudge
+            // at the end of its turn): all there is to say is whether
+            // something is still owed.
+            return if completing {
+                self.standing()
+            } else {
+                Settled::Clear
+            };
+        }
+        if completing {
+            return match self.settle(assistant, &links) {
+                Settled::Clear => self.standing(),
+                other => other,
+            };
+        }
+        // The question the `ralph_done` tool's gate asks of a model that
+        // calls it.
+        let decision = lock(&self.state)
+            .tracker
+            .before_tool(crate::ralph::DONE_TOOL_NAME, &BTreeMap::new());
+        match decision {
+            Decision::Allow => Settled::Clear,
+            Decision::Pause { .. } => Settled::Held,
+            Decision::Block { gates, .. } => {
+                let report = report_of(assistant);
+                if gates.contains(&Gate::Objection) {
+                    return self.consult_for_agent(
+                        "final_verification",
+                        "the advisor asked for changes, and the work has been revised since",
+                        &report,
+                        &links,
+                    );
+                }
+                let Some(gate) = gates.first().copied() else {
+                    return Settled::Clear;
+                };
+                let reason = lock(&self.state)
+                    .tracker
+                    .snapshot()
+                    .waiting
+                    .into_iter()
+                    .find(|(waiting, _)| *waiting == gate)
+                    .map_or_else(|| gate.title().to_lowercase(), |(_, reason)| reason);
+                match self.consult_for_agent(gate.category().as_str(), &reason, &report, &links) {
+                    // The gate is passed: the loop moves on as the tool
+                    // would have let it.
+                    Settled::Clear => {
+                        let again = lock(&self.state)
+                            .tracker
+                            .before_tool(crate::ralph::DONE_TOOL_NAME, &BTreeMap::new());
+                        if matches!(again, Decision::Allow) {
+                            Settled::Clear
+                        } else {
+                            Settled::Held
+                        }
+                    }
+                    other => other,
+                }
+            }
         }
     }
 
@@ -1714,9 +1976,13 @@ impl Core {
         tool.execute = Arc::new(move |cancellation, call_id, arguments, update| {
             let planning = core.planner_view().planning;
             core.note_task_base();
+            let generated = generated_path(&core.cwd, &name, &arguments);
             let decision = {
                 let mut state = lock(&core.state);
                 state.tracker.set_planning(planning);
+                if let Some(path) = &generated {
+                    state.tracker.mark_ignored(path);
+                }
                 state.tracker.before_tool(&name, &arguments)
             };
             match decision {
@@ -1883,6 +2149,7 @@ impl Core {
         let refuse = |failure: Failure| Refused {
             failure,
             paused: false,
+            send_back: None,
         };
         let links = self.links().map_err(refuse)?;
         let generation = self.generation.load(Ordering::Acquire);
@@ -1940,13 +2207,20 @@ impl Core {
                 && let Some(problem) = state.tracker.stale_verification()
             {
                 // A final review may not rest on results from before the
-                // code changed. Nothing is sent, and nothing is counted.
-                return Err(refuse(Failure::new(
-                    FailureKind::NotReady,
-                    format!(
-                        "no request was sent. A final review needs current evidence, and {problem} Then request the review again."
+                // code changed, or on a check that has not finished. Nothing
+                // is sent, and nothing is counted. The primary may bring the
+                // evidence up to date a bounded number of times.
+                let again = state.tracker.evidence_not_ready(&problem);
+                return Err(Refused {
+                    failure: Failure::new(
+                        FailureKind::NotReady,
+                        format!(
+                            "no request was sent. A final review needs current evidence, and {problem} Then request the review again."
+                        ),
                     ),
-                )));
+                    paused: false,
+                    send_back: again.then_some(problem),
+                });
             }
             state.tracker.set_planning(planner.planning);
             let mandatory = origin == Origin::Primary && state.tracker.mandatory();
@@ -1985,7 +2259,11 @@ impl Core {
                         String::new(),
                     );
                 }
-                return Err(Refused { failure, paused });
+                return Err(Refused {
+                    failure,
+                    paused,
+                    send_back: None,
+                });
             }
             let responses = &state.responses;
             let seed = SessionContext {
@@ -2290,7 +2568,11 @@ impl Core {
                         ));
                     }
                 }
-                Err(Refused { failure, paused })
+                Err(Refused {
+                    failure,
+                    paused,
+                    send_back: None,
+                })
             }
         }
     }
@@ -2831,6 +3113,20 @@ fn describe_tool_call(event: &agent::Event) -> String {
     line
 }
 
+/// The path a write names, when it reads as build output and git says the
+/// project ignores it: such a file is not the project's code. Git is asked
+/// only about a path that already looks the part.
+fn generated_path(cwd: &Path, name: &str, arguments: &BTreeMap<String, Value>) -> Option<String> {
+    if !matches!(name, "write" | "edit") {
+        return None;
+    }
+    let path = arguments.get("path").and_then(Value::as_str)?;
+    if !crate::advisor_policy::looks_generated(path) {
+        return None;
+    }
+    bounded_git(cwd, &["check-ignore", "-q", "--", path], 64).map(|_| path.to_owned())
+}
+
 /// Reads the workspace through git: what changed since `base` (the commit
 /// the task started from; `HEAD` when that is not known), which files are
 /// new, and a fingerprint of the whole state. Bounded in size and time,
@@ -2847,12 +3143,17 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
         return Observed::default();
     };
     let excluded = |path: &str| {
-        exclude.is_some_and(|plan| {
-            let plan = plan.trim_start_matches("./");
-            plan == path
-                || plan.ends_with(&format!("/{path}"))
-                || path.ends_with(&format!("/{plan}"))
-        })
+        // The bookkeeping of the tools at work (a Ralph loop's task file,
+        // an agent's notes) is not the project: a change to it is not a
+        // change no earlier check or review knows of.
+        crate::advisor_policy::written_kind(path, &[], false)
+            == crate::advisor_policy::Written::Bookkeeping
+            || exclude.is_some_and(|plan| {
+                let plan = plan.trim_start_matches("./");
+                plan == path
+                    || plan.ends_with(&format!("/{path}"))
+                    || path.ends_with(&format!("/{plan}"))
+            })
     };
     let head = bounded_git(cwd, &["rev-parse", "--verify", "HEAD"], 128)
         .map(|sha| sha.trim().to_owned())
@@ -3632,6 +3933,503 @@ mod tests {
         assert!(!snapshot.final_review_due);
         assert_eq!(snapshot.objection, None);
         assert!(snapshot.paused.is_none());
+    }
+
+    // -- What happens when the review a turn's end requires cannot be made ---
+
+    /// A session whose primary is a coding agent GoshCoder drives. Every
+    /// call the agent reports has already run and ended well.
+    fn driven_harness(
+        name: &str,
+        settings: &[(&str, Value)],
+        configure: impl FnOnce(&mut SessionConfig),
+    ) -> Harness {
+        // "Installed": any program that exists stands in for the agent's.
+        let program = std::env::current_exe().expect("test binary");
+        let program = program.to_string_lossy().into_owned();
+        let harness = harness_with(
+            temp_dir(name),
+            settings,
+            &[
+                ("OPENAI_API_KEY", PRIMARY_KEY),
+                (crate::agents_muse::BINARY_ENVIRONMENT, program.as_str()),
+            ],
+            |config| {
+                config.model_ref = "muse-code/default".to_owned();
+                configure(config);
+            },
+        );
+        assert!(harness.prepared.advisor.core.primary_is_driven_agent());
+        harness
+            .prepared
+            .runtime
+            .agent()
+            .set_external_tools(vec![agent::Tool::new(
+                crate::agents_muse::PREFIX,
+                "the agent",
+                "a call the agent made",
+                json!({"type": "object"}),
+                |_, _, _, _| Ok(agent::ToolResult::text("ok")),
+            )]);
+        harness
+    }
+
+    /// What the application said to the primary in messages of its own.
+    fn sent_back(harness: &Harness) -> Vec<String> {
+        harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::User(user) => user.content.text().map(str::to_owned),
+                _ => None,
+            })
+            .filter(|text| advisor::gate_message(text).is_some())
+            .collect()
+    }
+
+    /// The defect this fixes, as it was seen: a coding agent changes a file
+    /// after its checks ran and ends its turn. The review is rightly refused
+    /// on stale evidence. The session must not stop there: the agent is told
+    /// to run the checks again, and the review is asked for again once it
+    /// has.
+    #[test]
+    fn a_driven_agent_is_sent_back_to_rerun_its_checks_and_then_reviewed() {
+        let harness = driven_harness("stale-driven", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            call("muse_bash", json!({ "command": "cargo test" })),
+            // Created after the tests ran: they say nothing about it.
+            call("muse_write", json!({ "path": "src/extra.rs" })),
+            test_support::reply("Both files are written and the tests pass."),
+            // Sent back, it runs them again and reports.
+            call("muse_bash", json!({ "command": "cargo test" })),
+            test_support::reply("Ran the tests again on the final code: they pass."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Add the greeting module");
+
+        // Told once, in the application's voice, which check and why.
+        let sent = sent_back(&harness);
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        for expected in [
+            "`cargo test`",
+            "ran before the latest change",
+            "Run it again",
+        ] {
+            assert!(sent[0].contains(expected), "{expected}: {}", sent[0]);
+        }
+        // It has no advisor tool, and is not told to call one.
+        assert!(!sent[0].contains(TOOL_NAME), "{}", sent[0]);
+
+        // The refusal cost nothing; the review was made once, on evidence
+        // that describes the code as it is.
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 1, "{history:#?}");
+        assert_eq!(history[0].category, "final_verification");
+        assert_eq!(history[0].status, "proceed");
+        assert_eq!(harness.script.advisor_requests(), 2);
+        let requests = lock(&harness.script.advisor_requests);
+        assert!(
+            requests[1]
+                .last
+                .contains("Ran the tests again on the final code"),
+            "{}",
+            requests[1].last
+        );
+        drop(requests);
+
+        let overview = harness.prepared.advisor.overview();
+        assert_eq!(overview.totals.failures, 0);
+        let snapshot = overview.snapshot;
+        assert!(!snapshot.final_review_due);
+        assert!(!snapshot.checks_stale);
+        assert!(snapshot.paused.is_none());
+        let review = snapshot.review.expect("reviewed");
+        assert!(review.passed && review.current);
+        // Nothing is left for the user to do, so nothing asks them to.
+        let notices = harness.notices();
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.contains("/advisor consult")),
+            "{notices:#?}"
+        );
+    }
+
+    /// An agent that does nothing about it is not asked over and over: with
+    /// no new evidence there is nothing to ask again, and the user is told
+    /// what is still owed and why, in words that are true of an agent.
+    #[test]
+    fn an_agent_that_does_not_rerun_its_checks_is_not_asked_twice() {
+        let harness = driven_harness("stale-ignored", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            call("muse_bash", json!({ "command": "cargo test" })),
+            call("muse_write", json!({ "path": "src/extra.rs" })),
+            test_support::reply("All done."),
+            test_support::reply("As I said, it is done."),
+            test_support::reply("This reply must never be asked for."),
+        ]);
+        harness.prompt("Add the greeting module");
+
+        let sent = sent_back(&harness);
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert_eq!(lock(&harness.script.primary).len(), 1, "one reply unused");
+        assert_eq!(harness.script.advisor_requests(), 0);
+        assert!(harness.prepared.advisor.history().is_empty());
+
+        let notices = harness.notices();
+        let owed = notices
+            .iter()
+            .find(|notice| notice.contains("final review"))
+            .unwrap_or_else(|| panic!("the user is told a review is owed: {notices:#?}"));
+        assert!(owed.contains("`cargo test`"), "{owed}");
+        assert!(owed.contains("ran before the latest change"), "{owed}");
+        // The agent cannot consult anyone: it is not blamed for not doing so.
+        for notice in &notices {
+            assert!(
+                !notice.contains("the primary model finished without one")
+                    && !notice.contains("did not consult it"),
+                "{notice}"
+            );
+        }
+        // The review is still owed, and the next message goes on with the
+        // same task rather than starting one that owes nothing.
+        let snapshot = harness.prepared.advisor.overview().snapshot;
+        assert!(snapshot.final_review_due);
+        let task = snapshot.task;
+        harness.script.primary([
+            call("muse_bash", json!({ "command": "cargo test" })),
+            test_support::reply("Tests rerun: they pass."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Run the tests again and finish.");
+        let snapshot = harness.prepared.advisor.overview().snapshot;
+        assert_eq!(snapshot.task, task, "the same task");
+        assert!(!snapshot.final_review_due);
+        assert_eq!(harness.prepared.advisor.history().len(), 1);
+    }
+
+    /// An agent that reruns its checks and then changes a file again, every
+    /// time, is sent back a bounded number of times and no more.
+    #[test]
+    fn sending_an_agent_back_for_fresh_evidence_is_bounded() {
+        let harness = driven_harness("stale-bounded", &[("policy", json!("strict"))], |_| {});
+        let mut script = vec![call("muse_write", json!({ "path": "src/greeting.rs" }))];
+        for round in 0..12 {
+            script.push(call("muse_bash", json!({ "command": "cargo test" })));
+            script.push(call(
+                "muse_write",
+                json!({ "path": format!("src/extra{round}.rs") }),
+            ));
+            script.push(test_support::reply("Done, with one more file."));
+        }
+        harness.script.primary(script);
+        harness.prompt("Add the greeting module");
+
+        let sent = sent_back(&harness);
+        assert_eq!(
+            sent.len(),
+            crate::advisor_policy::MAX_EVIDENCE_RETRIES as usize,
+            "{sent:#?}"
+        );
+        assert_eq!(harness.script.advisor_requests(), 0, "nothing was spent");
+        let notices = harness.notices();
+        assert!(
+            notices.iter().any(|notice| notice.contains("final review")
+                && notice.contains("ran before the latest change")),
+            "{notices:#?}"
+        );
+        assert!(
+            harness
+                .prepared
+                .advisor
+                .overview()
+                .snapshot
+                .final_review_due
+        );
+    }
+
+    /// The same holds for a model that calls the advisor itself: refused on
+    /// stale evidence, it is kept going while it brings the evidence up to
+    /// date, and not past the point where it stops trying.
+    // Runs a real `sh`, like the shell tests in `tools.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_refused_a_review_on_stale_evidence_is_kept_going_within_bounds() {
+        let harness = harness(
+            "stale-native",
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(true)),
+                ("thresholds.substantialEdits", json!(1)),
+            ],
+            |_| {},
+        );
+        fs::write(harness.directory.join("check.sh"), "exit 0\n").expect("script");
+        let finished = || consult("final_verification", "finished, tests pass");
+        harness.script.primary([
+            write("a.txt"),
+            bash("sh check.sh"),
+            write("a.txt"),
+            // Refused: the check is from before the last change.
+            finished(),
+            // It reruns the check and then stops without asking again.
+            bash("sh check.sh"),
+            test_support::reply("The check passes."),
+            // Kept going for the review, it asks and is reviewed.
+            finished(),
+            test_support::reply("Reviewed and done."),
+        ]);
+        harness.prompt("Create a.txt");
+
+        let results = harness.results();
+        assert_eq!(results.len(), 6, "{results:#?}");
+        assert!(results[3].1 && results[3].2.contains("no request was sent"));
+        assert!(results[5].2.contains("recommendation: proceed"));
+        assert!(lock(&harness.script.primary).is_empty());
+        assert!(harness.notices().is_empty());
+
+        // A model that stops trying is not kept going for ever.
+        let harness = harness_in(
+            temp_dir("stale-native-stops"),
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(true)),
+                ("thresholds.substantialEdits", json!(1)),
+            ],
+            |_| {},
+        );
+        fs::write(harness.directory.join("check.sh"), "exit 0\n").expect("script");
+        let mut script = vec![write("a.txt"), bash("sh check.sh"), write("a.txt")];
+        script.extend((0..12).map(|_| test_support::reply("It is done.")));
+        harness.script.primary(script);
+        harness.prompt("Create a.txt");
+        let left = lock(&harness.script.primary).len();
+        assert!(left >= 9, "kept going {} times", 12 - left);
+        let notices = harness.notices();
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert!(notices[0].contains("final review"), "{}", notices[0]);
+    }
+
+    /// Stopping the run stops a review being made on an agent's behalf, and
+    /// nothing the advisor would have said is sent on afterwards.
+    #[test]
+    fn stopping_the_run_stops_the_review_made_for_an_agent() {
+        let harness = driven_harness("stale-cancel", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            test_support::reply("Written."),
+            test_support::reply("This reply must never be asked for."),
+        ]);
+        harness.script.advisor([Reply::Hang]);
+        let agent = harness.prepared.runtime.agent().clone();
+        let script = Arc::clone(&harness.script);
+        let stopper = thread::spawn(move || {
+            let waited = Instant::now();
+            while script.advisor_requests() == 0 && waited.elapsed() < Duration::from_secs(15) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            agent.abort();
+        });
+        let started = Instant::now();
+        harness.prompt("Add the greeting module");
+        stopper.join().expect("stopper");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the review went on for {:?} after the run was stopped",
+            started.elapsed()
+        );
+        assert!(sent_back(&harness).is_empty());
+        assert_eq!(lock(&harness.script.primary).len(), 1);
+        // A review that was stopped is not a failure of the advisor, and
+        // nothing is paused by it.
+        let overview = harness.prepared.advisor.overview();
+        assert!(overview.snapshot.paused.is_none());
+    }
+
+    /// A run that begins with one of the application's own messages is not
+    /// the user asking for the advisor, whatever words the message has.
+    #[test]
+    fn the_applications_own_message_is_never_the_user_asking_for_the_advisor() {
+        let harness = harness(
+            "own-message",
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(false)),
+            ],
+            |_| {},
+        );
+        harness.script.primary([test_support::reply("Hello.")]);
+        harness.prompt("Say hello");
+        assert!(harness.notices().is_empty());
+
+        // Left in the queue by a run that was stopped, such a message begins
+        // the next run. It mentions consulting the advisor.
+        let agent = harness.prepared.runtime.agent();
+        agent.follow_up(llm::Message::User(llm::UserMessage::text(
+            format!(
+                "{GATE_PREFIX}: please consult the advisor about the review that was asked for."
+            ),
+            advisor::now_millis(),
+        )));
+        harness.script.primary([
+            test_support::reply("Noted."),
+            test_support::reply("This reply must never be asked for."),
+        ]);
+        agent.continue_run().expect("continues");
+        let notices = harness.notices();
+        assert!(
+            !notices.iter().any(|notice| notice.contains("You asked")),
+            "{notices:#?}"
+        );
+        assert_eq!(lock(&harness.script.primary).len(), 1);
+        assert!(
+            sent_back(&harness).len() == 1,
+            "only the one that was queued"
+        );
+    }
+
+    /// A Ralph loop on a coding agent goes on when the agent's turn ends:
+    /// the agent has no `ralph_done` to call, so the next iteration is
+    /// started for it. The loop ends at the completion marker, and not
+    /// before the review the policy requires has been made.
+    #[test]
+    fn a_ralph_loop_goes_on_across_a_driven_agents_turns() {
+        let harness = driven_harness("ralph-driven", &[("policy", json!("strict"))], |config| {
+            config.enable_ralph = true
+        });
+        let ralph = harness.prepared.ralph.as_ref().expect("ralph");
+        let task = "# Task\n- [ ] the greeting\n- [ ] its test\n";
+        let state = ralph
+            .store()
+            .start(
+                "greeting",
+                task,
+                crate::ralph::LoopOptions {
+                    max_iterations: 6,
+                    ..crate::ralph::LoopOptions::default()
+                },
+            )
+            .expect("loop");
+        ralph.sync_agent_reporting();
+        harness.script.primary([
+            // Iteration 1: work, and the turn ends with more to do.
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            test_support::reply("The greeting is written; its test is next."),
+            // Iteration 2: the rest, a check, and then one more file, so
+            // the check is stale when the agent says it has finished.
+            call("muse_write", json!({ "path": "src/greeting_test.rs" })),
+            call("muse_bash", json!({ "command": "cargo test" })),
+            call("muse_write", json!({ "path": "src/notes.rs" })),
+            test_support::reply(&format!(
+                "Everything is done. {}",
+                crate::ralph::COMPLETE_MARKER
+            )),
+            // Sent back for fresh evidence, it reruns the check.
+            call("muse_bash", json!({ "command": "cargo test" })),
+            test_support::reply("Tests rerun on the final code: they pass."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt(&crate::ralph::build_prompt(&state, task, false));
+
+        assert!(lock(&harness.script.primary).is_empty(), "every turn ran");
+        let users = harness
+            .prepared
+            .runtime
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                llm::Message::User(user) => user.content.text().map(str::to_owned),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The first iteration's prompt, the second's, and the one message
+        // that sent the agent back for fresh evidence.
+        assert_eq!(users.len(), 3, "{users:#?}");
+        assert!(users[1].contains("Iteration 2"), "{}", users[1]);
+        assert!(
+            !users[1].contains("call the ralph_done tool"),
+            "an agent is not told to call a tool it does not have: {}",
+            users[1]
+        );
+        assert!(advisor::gate_message(&users[2]).is_some(), "{}", users[2]);
+
+        // The loop was not closed on the agent's word while the review was
+        // owed; it is closed now that the review has passed.
+        let history = harness.prepared.advisor.history();
+        assert_eq!(history.len(), 1, "{history:#?}");
+        assert_eq!(history[0].status, "proceed");
+        let ended = ralph
+            .store()
+            .load("greeting", false)
+            .expect("read")
+            .expect("the loop");
+        assert_eq!(ended.status, crate::ralph::LoopStatus::Completed);
+        assert_eq!(ended.iteration, 2);
+    }
+
+    /// A loop is not advanced for an agent that does nothing: two turns in
+    /// a row without a single action pause the loop for the user.
+    #[test]
+    fn a_ralph_loop_on_an_agent_that_does_nothing_is_paused() {
+        let harness = driven_harness(
+            "ralph-idle",
+            &[
+                ("policy", json!("custom")),
+                ("triggers.planning", json!(false)),
+                ("triggers.finalReview", json!(false)),
+                ("triggers.ralphCheckpoint", json!(false)),
+            ],
+            |config| config.enable_ralph = true,
+        );
+        let ralph = harness.prepared.ralph.as_ref().expect("ralph");
+        let task = "# Task\n- [ ] the greeting\n";
+        let state = ralph
+            .store()
+            .start("idle", task, crate::ralph::LoopOptions::default())
+            .expect("loop");
+        ralph.sync_agent_reporting();
+        harness
+            .script
+            .primary((0..12).map(|_| test_support::reply("I will get to it.")));
+        harness.prompt(&crate::ralph::build_prompt(&state, task, false));
+
+        let left = lock(&harness.script.primary).len();
+        assert!(left >= 9, "ran {} idle turns", 12 - left);
+        let paused = ralph
+            .store()
+            .load("idle", false)
+            .expect("read")
+            .expect("the loop");
+        assert_eq!(paused.status, crate::ralph::LoopStatus::Paused);
+        let said = harness
+            .prepared
+            .runtime
+            .drain_notices()
+            .into_iter()
+            .filter(|notice| notice.kind == "Ralph")
+            .map(|notice| notice.text)
+            .collect::<Vec<_>>();
+        assert!(said.iter().any(|text| text.contains("paused")), "{said:#?}");
     }
 
     #[test]

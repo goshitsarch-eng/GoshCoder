@@ -4,6 +4,21 @@
 //! adapter binds that state to one live agent: it installs an iteration-aware
 //! system prompt after each assistant turn and routes loop completion notices
 //! back through the session frontend.
+//!
+//! Two things are decided here when the primary's turn ends with a loop
+//! active, neither of them on the primary's word alone:
+//!
+//! - **Whether the loop is complete.** The completion marker closes a loop
+//!   only once nothing the session still requires is outstanding
+//!   ([`Checkpoint`]): a review that is owed, a recommendation that is
+//!   unanswered, checks that have to be run again. Until then the claim is
+//!   kept, and the loop is closed when what was owed has been settled.
+//! - **Whether the next iteration starts.** A model that calls GoshCoder's
+//!   tools says so with `ralph_done`. A coding agent GoshCoder drives has no
+//!   such tool, so the end of its turn is what moves the loop on: the gate
+//!   `ralph_done` passes through is asked on its behalf, and the next
+//!   iteration's prompt is queued. An agent that ends turn after turn
+//!   without doing anything pauses the loop instead of being asked again.
 
 use std::{
     error::Error as StdError,
@@ -19,6 +34,45 @@ use crate::{
 /// Callback that applies an extension-composed system prompt and any coupled
 /// tool-set changes to the live agent.
 pub type SystemPromptSync = Arc<dyn Fn(String) + Send + Sync + 'static>;
+
+/// Whether a loop may move on, or be closed, as far as the rest of the
+/// session is concerned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Clearance {
+    /// Nothing stands in the way.
+    Go,
+    /// The primary has been sent a message to act on first: the run goes
+    /// on, and the question is asked again when its next turn ends.
+    Wait,
+    /// Something is owed that only the user can settle now. The loop stays
+    /// as it is, active and at this iteration.
+    Stop,
+}
+
+/// Asked when the primary's turn ended with a loop active: with `true` when
+/// the work was said to be complete, with `false` before the next iteration
+/// is started for a coding agent. The session's advisor answers it
+/// ([`crate::advisor_runtime::AdvisorRuntime::loop_checkpoint`]).
+pub type Checkpoint =
+    Arc<dyn Fn(&llm::AssistantMessage, bool) -> Clearance + Send + Sync + 'static>;
+
+/// Turns in a row in which a coding agent did nothing before its loop is
+/// paused: asking it again is not getting the task anywhere.
+const IDLE_TURNS_BEFORE_PAUSE: u32 = 2;
+
+/// What is remembered of a loop between two turn ends.
+#[derive(Default)]
+struct Progress {
+    /// Whether the primary ran any tool since the loop last moved on.
+    acted: bool,
+    /// Turns in a row that ended without one.
+    idle: u32,
+    /// The iteration in which the work was said to be complete while
+    /// something was still owed. The claim lapses when the loop moves on.
+    claimed: Option<u64>,
+    /// Whether the user has been told the loop is held.
+    held_said: bool,
+}
 
 /// Errors while attaching or synchronizing a Ralph loop with a live session.
 #[derive(Debug)]
@@ -72,6 +126,7 @@ impl RalphRuntime {
         store: ralph::Store,
         base_system_prompt: String,
         system_prompt_sync: SystemPromptSync,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self> {
         let notices = runtime.notice_sender();
         let problems = ProblemReporter::new(notices.clone());
@@ -83,6 +138,7 @@ impl RalphRuntime {
             Arc::clone(&system_prompt_sync),
             notices.clone(),
             problems.clone(),
+            checkpoint,
         );
         let integration = Self {
             store,
@@ -273,10 +329,19 @@ fn ralph_subscription(
     system_prompt_sync: SystemPromptSync,
     notices: SessionNoticeSender,
     problems: ProblemReporter,
+    checkpoint: Option<Checkpoint>,
 ) -> agent::Subscription {
+    let queue = agent.weak_follow_up_queue();
+    let progress = Mutex::new(Progress::default());
     agent.subscribe(move |event| {
-        if event.kind != agent::EventKind::TurnEnd {
-            return;
+        match event.kind {
+            // Anything the primary ran is progress, as far as this can see.
+            agent::EventKind::ToolExecutionEnd => {
+                lock(&progress).acted = true;
+                return;
+            }
+            agent::EventKind::TurnEnd => {}
+            _ => return,
         }
         let Some(llm::Message::Assistant(assistant)) = event.message.as_ref() else {
             return;
@@ -289,6 +354,29 @@ fn ralph_subscription(
         }
 
         let base_system_prompt = lock(&base_system_prompt).clone();
+        let mut progress = lock(&progress);
+        if let Some(step) = turn_end_step(&store, &queue, assistant, &checkpoint, &mut progress) {
+            match step {
+                Ok(Step { notice, prompt }) => {
+                    problems.report(None);
+                    if let Some(notice) = notice {
+                        notices.push("Ralph", notice);
+                    }
+                    system_prompt_sync(match prompt {
+                        Some(state) => ralph::inject_system_prompt(&base_system_prompt, &state),
+                        None => base_system_prompt,
+                    });
+                }
+                Err(error) => {
+                    let detail = error.to_string();
+                    problems.report(Some((
+                        detail.clone(),
+                        format!("could not update the loop after this turn: {detail}"),
+                    )));
+                }
+            }
+            return;
+        }
         match store.prepare_next_turn(&base_system_prompt, assistant) {
             Ok(preparation) => {
                 problems.report(None);
@@ -296,6 +384,7 @@ fn ralph_subscription(
                 if preparation.completed
                     && let Some(state) = preparation.active_loop
                 {
+                    *progress = Progress::default();
                     notices.push(
                         "Ralph",
                         format!(
@@ -313,6 +402,192 @@ fn ralph_subscription(
                 )));
             }
         }
+    })
+}
+
+/// What a turn's end did to the loop, when this module decided it.
+struct Step {
+    notice: Option<String>,
+    /// The loop whose instructions the next turn carries; `None` when no
+    /// loop is active any more.
+    prompt: Option<ralph::LoopState>,
+}
+
+/// Decides what the end of a turn means for the active loop: closed as
+/// complete, held because something is owed, moved on for a coding agent,
+/// or paused. `None` leaves the turn to the ordinary path
+/// ([`ralph::Store::prepare_next_turn`]), which closes a loop at its marker
+/// and otherwise keeps the prompt in step.
+fn turn_end_step(
+    store: &ralph::Store,
+    queue: &agent::WeakFollowUpQueue,
+    assistant: &llm::AssistantMessage,
+    checkpoint: &Option<Checkpoint>,
+    progress: &mut Progress,
+) -> Option<ralph::Result<Step>> {
+    let mut state = match store.current() {
+        Ok(Some(state)) if state.status == ralph::LoopStatus::Active => state,
+        _ => return None,
+    };
+    let called_tool = assistant
+        .content
+        .iter()
+        .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)));
+    let stopped = matches!(
+        assistant.stop_reason.as_str(),
+        crate::stream::STOP_ABORTED | crate::stream::STOP_ERROR
+    );
+    let marker = ralph::has_complete_marker(assistant);
+    // A claim made earlier in this iteration and held still stands.
+    let claimed = marker || progress.claimed == Some(state.iteration);
+    if progress
+        .claimed
+        .is_some_and(|iteration| iteration != state.iteration)
+    {
+        progress.claimed = None;
+    }
+    let keep = |state: ralph::LoopState, notice: Option<String>| {
+        Some(Ok(Step {
+            notice,
+            prompt: Some(state),
+        }))
+    };
+    if stopped {
+        // An interrupted turn decides nothing; a claim it made is kept.
+        if marker {
+            progress.claimed = Some(state.iteration);
+            return keep(state, None);
+        }
+        return None;
+    }
+    if called_tool {
+        // Not the end of the primary's turn. A marker beside a tool call is
+        // a claim to weigh when the turn is over.
+        if marker {
+            progress.claimed = Some(state.iteration);
+            return keep(state, None);
+        }
+        return None;
+    }
+    let ask = |completing: bool| match checkpoint {
+        Some(checkpoint) => checkpoint(assistant, completing),
+        // With nobody to ask: whatever is queued runs first.
+        None if queue.has_queued_messages() => Clearance::Wait,
+        None => Clearance::Go,
+    };
+    if claimed {
+        return match ask(true) {
+            Clearance::Go => {
+                *progress = Progress::default();
+                if marker {
+                    // The ordinary path closes it.
+                    return None;
+                }
+                Some(store.complete(&mut state).map(|()| Step {
+                    notice: Some(format!(
+                        "loop {:?} completed at iteration {}",
+                        state.name, state.iteration
+                    )),
+                    prompt: None,
+                }))
+            }
+            clearance => {
+                progress.claimed = Some(state.iteration);
+                let notice = (clearance == Clearance::Stop && !progress.held_said).then(|| {
+                    format!(
+                        "loop {:?} is not closed yet: the work was said to be complete, and something the session requires is still owed. It stays at iteration {}; once that is settled, the loop is closed.",
+                        state.name, state.iteration
+                    )
+                });
+                progress.held_said |= clearance == Clearance::Stop;
+                keep(state, notice)
+            }
+        };
+    }
+    // A model that calls GoshCoder's tools moves the loop on with
+    // `ralph_done`. Only a coding agent, which has no such tool, is moved on
+    // here.
+    if !queue
+        .model()
+        .is_some_and(|model| crate::agents::is_agent_api(&model.api))
+    {
+        return None;
+    }
+    if ralph::has_blocked_marker(assistant) {
+        *progress = Progress::default();
+        return Some(store.pause(&mut state).map(|()| Step {
+            notice: Some(format!(
+                "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
+                state.name, state.iteration, state.name
+            )),
+            prompt: None,
+        }));
+    }
+    match ask(false) {
+        Clearance::Go => {}
+        Clearance::Wait => return keep(state, None),
+        Clearance::Stop => {
+            let notice = (!progress.held_said).then(|| {
+                format!(
+                    "loop {:?} is held at iteration {}: something the session requires is owed before it goes on.",
+                    state.name, state.iteration
+                )
+            });
+            progress.held_said = true;
+            return keep(state, notice);
+        }
+    }
+    progress.held_said = false;
+    if std::mem::take(&mut progress.acted) {
+        progress.idle = 0;
+    } else {
+        progress.idle += 1;
+    }
+    if progress.idle >= IDLE_TURNS_BEFORE_PAUSE {
+        *progress = Progress::default();
+        return Some(store.pause(&mut state).map(|()| Step {
+            notice: Some(format!(
+                "paused {} at iteration {}: the agent ended {IDLE_TURNS_BEFORE_PAUSE} turns in a row without doing anything. /ralph resume {} continues it.",
+                state.name, state.iteration, state.name
+            )),
+            prompt: None,
+        }));
+    }
+    Some(next_iteration(store, queue, state))
+}
+
+/// Starts the next iteration for a coding agent, as `ralph_done` does for a
+/// model that calls it: the loop is advanced and the iteration's prompt is
+/// queued to follow the turn that just ended.
+fn next_iteration(
+    store: &ralph::Store,
+    queue: &agent::WeakFollowUpQueue,
+    mut state: ralph::LoopState,
+) -> ralph::Result<Step> {
+    let advance = store.advance(&mut state)?;
+    if advance.done {
+        return Ok(Step {
+            notice: Some(format!(
+                "loop {:?} stopped: max iterations ({}) reached",
+                state.name, state.max_iterations
+            )),
+            prompt: None,
+        });
+    }
+    let task = match store.read_task(&state) {
+        Ok(task) => task,
+        Err(error) => {
+            store.pause(&mut state)?;
+            return Err(error);
+        }
+    };
+    queue.follow_up(llm::Message::User(llm::UserMessage::text(
+        ralph::build_prompt_for(&state, &task, advance.reflection, true),
+        crate::advisor::now_millis(),
+    )));
+    Ok(Step {
+        notice: None,
+        prompt: Some(state),
     })
 }
 
@@ -413,6 +688,7 @@ mod tests {
             store.clone(),
             "base prompt".to_owned(),
             prompt_sync,
+            None,
         )
         .expect("attach Ralph");
 
@@ -487,6 +763,7 @@ mod tests {
             ralph::Store::new(&directory, "test-session"),
             "base prompt".to_owned(),
             prompt_sync,
+            None,
         )
         .expect("an unreadable store must not refuse the session");
 
@@ -533,7 +810,7 @@ mod tests {
             Arc::new(move |prompt| agent.set_system_prompt(prompt))
         };
         let integration =
-            RalphRuntime::attach(&runtime, store, "base prompt".to_owned(), prompt_sync)
+            RalphRuntime::attach(&runtime, store, "base prompt".to_owned(), prompt_sync, None)
                 .expect("attach Ralph");
 
         let notices = runtime

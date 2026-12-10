@@ -50,6 +50,11 @@ use crate::advisor::{Category, GATE_PREFIX, RESPONSE_TOOL_NAME, Rules, Stance, S
 /// going to be talked out of it by an eleventh refusal.
 pub const MAX_BLOCKS_IN_A_ROW: u32 = 6;
 
+/// How many times a primary is sent back to bring its evidence up to date
+/// (rerun a check that ran before the last change, wait for one still
+/// running) before the review it was sent back for is left to the user.
+pub const MAX_EVIDENCE_RETRIES: u32 = 3;
+
 const WRITE_TOOL: &str = "write";
 const EDIT_TOOL: &str = "edit";
 const SHELL_TOOL: &str = "bash";
@@ -902,14 +907,19 @@ fn is_routine(command: &Simple<'_>) -> bool {
     ROUTINE.contains(&program)
 }
 
+/// Whether what a command writes to is not the project's: a device, a
+/// temporary file, or the bookkeeping of a tool at work (a Ralph loop's
+/// task file, the agent's own notes).
 fn scratch_target(target: &str) -> bool {
     target == "-"
         || target.starts_with("/dev/")
         || target.starts_with("/tmp/")
         || target.starts_with("/var/tmp/")
+        || target.starts_with("/private/tmp/")
         || target.starts_with("/proc/")
         || target.starts_with("$TMPDIR")
         || target.starts_with("${TMPDIR")
+        || (!target.starts_with('/') && !target.contains("..") && is_bookkeeping(target))
 }
 
 /// Whether a command changes files in a way this module recognizes.
@@ -923,9 +933,30 @@ fn mutates(command: &Simple<'_>, segment: &Segment) -> bool {
     }
     let sub = command.sub().unwrap_or_default();
     let checking = command.has(&["--check", "--diff", "--dry-run", "-n", "--list-different"]);
+    // Operands that name files: every word that is not an option.
+    let targets = || command.plain().collect::<Vec<_>>();
     match command.program.as_str() {
-        "rm" | "mv" | "cp" | "rmdir" | "chmod" | "chown" | "chgrp" | "ln" | "dd" | "truncate"
-        | "install" | "patch" | "rsync" | "shred" | "unzip" => true,
+        // Removing or moving something changes the project unless all of
+        // it is scratch: a temporary script, a tool's own notes.
+        "rm" | "rmdir" | "truncate" | "shred" | "mv" => {
+            let targets = targets();
+            targets.is_empty() || targets.iter().any(|target| !scratch_target(target))
+        }
+        // The first operand is the mode or the owner, not a file.
+        "chmod" | "chown" | "chgrp" => {
+            let targets = targets();
+            targets.len() < 2 || targets[1..].iter().any(|target| !scratch_target(target))
+        }
+        // A copy changes its destination, the last operand, and nothing
+        // else. `-t` names the destination elsewhere: not read here.
+        "cp" | "ln" | "install" => {
+            command.has(&["--target-directory"])
+                || command.short(&['t'])
+                || targets()
+                    .last()
+                    .is_none_or(|target| !scratch_target(target))
+        }
+        "dd" | "patch" | "rsync" | "unzip" => true,
         "mkdir" | "touch" | "tee" => command.plain().any(|target| !scratch_target(target)),
         "tar" => {
             command.has(&["--extract", "--get"])
@@ -1409,6 +1440,174 @@ pub fn normalize_path(path: &str, roots: &[String]) -> String {
     }
 }
 
+/// What a write changes, where its path says so.
+///
+/// Only what can be told reliably is told. A temporary file outside the
+/// workspace, the bookkeeping of the tools at work and build output the
+/// project itself tells git to ignore are not the project's code: writing
+/// one does not make an earlier test run say less about the code, and is
+/// not work that needs a review. Everything else is [`Written::Source`],
+/// including whatever merely looks unimportant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Written {
+    /// The project's own files, or anything not told apart from them.
+    Source,
+    /// A temporary file outside the workspace: a script written to try
+    /// something, a log.
+    Scratch,
+    /// Bookkeeping of the tools at work: a Ralph loop's task file, an
+    /// agent's own notes and settings, the repository's `.git`.
+    Bookkeeping,
+    /// Output of a build or a test run, which git is told to ignore.
+    Generated,
+}
+
+impl Written {
+    pub const fn is_source(self) -> bool {
+        matches!(self, Self::Source)
+    }
+}
+
+/// Directories at the top of a workspace that hold the state of a tool at
+/// work on the project, not the project: the repository itself, GoshCoder's
+/// and pi's, a Ralph loop's, and the coding agents'.
+const BOOKKEEPING_DIRS: &[&str] = &[
+    ".git",
+    ".ralph",
+    ".goshcoder",
+    ".pi",
+    ".muse",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".antigravity",
+    ".agy",
+    ".kiro",
+    ".kimi",
+    ".vibe",
+    ".opencode",
+    ".grok",
+    ".devin",
+    ".copilot",
+];
+
+/// Directory names build tools and test runners write their output under.
+const GENERATED_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "obj",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    ".gradle",
+    "coverage",
+    "htmlcov",
+    ".nyc_output",
+    ".dart_tool",
+    ".zig-cache",
+    "zig-out",
+    "_build",
+    ".build",
+    "logs",
+];
+
+/// File extensions of build and test output.
+const GENERATED_EXTENSIONS: &[&str] = &[
+    "log",
+    "pyc",
+    "pyo",
+    "o",
+    "class",
+    "tsbuildinfo",
+    "lcov",
+    "gcda",
+    "gcno",
+    "profraw",
+];
+
+/// Whether a path reads as output of a build or a test run: it lies under a
+/// directory such tools write to, or has such a file's extension. This alone
+/// decides nothing, since a project may keep code under any name; it says
+/// when asking git is worth it ([`Tracker::mark_ignored`]).
+pub fn looks_generated(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    let name = parts.next_back().unwrap_or_default();
+    parts.any(|part| GENERATED_DIRS.contains(&part))
+        || name.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty() && GENERATED_EXTENSIONS.contains(&extension)
+        })
+}
+
+/// Whether a relative path lies in the bookkeeping of a tool at work.
+fn is_bookkeeping(path: &str) -> bool {
+    let path = path.trim_start_matches("./");
+    path.split('/')
+        .next()
+        .is_some_and(|top| BOOKKEEPING_DIRS.contains(&top))
+}
+
+/// Whether an absolute path lies in a temporary directory.
+fn is_temporary(path: &str, scratch: &[String]) -> bool {
+    const TEMPORARY: &[&str] = &[
+        "/tmp/",
+        "/var/tmp/",
+        "/private/tmp/",
+        "/private/var/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+        "/dev/shm/",
+    ];
+    if TEMPORARY.iter().any(|prefix| path.starts_with(prefix)) {
+        return true;
+    }
+    // Windows: `C:/Users/…/AppData/Local/Temp/…`.
+    if path.to_ascii_lowercase().contains("/appdata/local/temp/") {
+        return true;
+    }
+    scratch.iter().any(|directory| {
+        path.strip_prefix(directory.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// [`Written`] for a path as the workspace sees it ([`normalize_path`]):
+/// relative inside the workspace, absolute outside it. `scratch` names this
+/// machine's temporary directories beyond the usual ones, and `ignored` is
+/// whether git said the project ignores the path.
+pub fn written_kind(path: &str, scratch: &[String], ignored: bool) -> Written {
+    let outside =
+        path.starts_with('/') || path.starts_with("..") || path.as_bytes().get(1) == Some(&b':');
+    if outside {
+        return if is_temporary(path, scratch) {
+            Written::Scratch
+        } else {
+            Written::Source
+        };
+    }
+    if is_bookkeeping(path) {
+        return Written::Bookkeeping;
+    }
+    if ignored && looks_generated(path) {
+        return Written::Generated;
+    }
+    Written::Source
+}
+
 const CONTAINER_DIRS: &[&str] = &[
     "src",
     "lib",
@@ -1682,6 +1881,40 @@ struct Task {
     rounds: u32,
     standoff: bool,
     reviewed_by: Option<u64>,
+    /// The review a turn's end required could not rest on the evidence as
+    /// it was, and the primary was sent back to bring it up to date.
+    reverify: Option<Reverify>,
+    /// Checks the primary started and left running, by the call that
+    /// started them. None of them is a result yet.
+    pending: BTreeMap<String, Pending>,
+    /// Checks left running whose end nobody reported: neither a pass nor a
+    /// failure, and said to be neither.
+    unconfirmed: Vec<String>,
+    /// Paths the project tells git to ignore, as far as anyone asked git.
+    ignored: BTreeSet<String>,
+}
+
+/// Being sent back for evidence a review can rest on.
+#[derive(Clone, Debug)]
+struct Reverify {
+    /// Times the review was refused on the evidence since it last passed.
+    attempts: u32,
+    /// The evidence as it was at the last refusal: unchanged at the next
+    /// turn's end, the primary did nothing about it.
+    stamp: String,
+    reason: String,
+}
+
+/// A check that was started and is still running.
+#[derive(Clone, Debug)]
+struct Pending {
+    signature: String,
+    /// The files as they were when it started: what its result is about.
+    epoch: u64,
+    verifies: bool,
+    exit_reliable: bool,
+    /// Whether the primary has been told to wait for it.
+    asked: bool,
 }
 
 /// Follows one session's tasks and decides when a consultation is due.
@@ -1695,6 +1928,11 @@ pub struct Tracker {
     paused: Option<String>,
     session_requests: u32,
     overrides: u32,
+    /// Whether the primary is a coding agent GoshCoder drives: it cannot
+    /// consult the advisor, so what is required is asked for it.
+    driven: bool,
+    /// Temporary directories of this machine beyond the usual ones.
+    scratch: Vec<String>,
     task: Task,
 }
 
@@ -1709,11 +1947,49 @@ impl Tracker {
             paused: None,
             session_requests: 0,
             overrides: 0,
+            driven: false,
+            scratch: Vec::new(),
             task: Task {
                 number: 0,
                 ..Task::default()
             },
         }
+    }
+
+    /// Says whether the primary is a coding agent GoshCoder drives. What
+    /// the user is told about a consultation that was not had depends on
+    /// who was to ask for it.
+    pub fn set_driven(&mut self, driven: bool) {
+        self.driven = driven;
+    }
+
+    /// This machine's temporary directories, beyond `/tmp` and the like: a
+    /// file written there, outside the workspace, is not the project's.
+    pub fn set_scratch_dirs(&mut self, directories: Vec<String>) {
+        self.scratch = directories
+            .into_iter()
+            .map(|directory| {
+                directory
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_owned()
+            })
+            .filter(|directory| !directory.is_empty())
+            .collect();
+    }
+
+    /// Records that the project tells git to ignore `path`. Asked of git by
+    /// the caller, and only for a path that already reads as build output
+    /// ([`looks_generated`]).
+    pub fn mark_ignored(&mut self, path: &str) {
+        let path = normalize_path(path, &self.roots);
+        self.task.ignored.insert(path);
+    }
+
+    /// What a write to `path` changes, as far as that can be told.
+    pub fn written(&self, path: &str) -> Written {
+        let path = normalize_path(path, &self.roots);
+        written_kind(&path, &self.scratch, self.task.ignored.contains(&path))
     }
 
     /// The workspace roots, so absolute paths are read as project paths.
@@ -1793,6 +2069,10 @@ impl Tracker {
     fn user_spoke(&mut self) {
         self.task.requirements += 1;
         self.task.rounds = 0;
+        // What the user says can change what is required, so what a turn's
+        // end asks for is asked afresh.
+        self.task.reverify = None;
+        self.task.final_nudged = false;
         if self.task.standoff {
             self.task.standoff = false;
             self.task.objection = None;
@@ -1836,6 +2116,17 @@ impl Tracker {
     /// primary that cannot consult the advisor itself has it done for it.
     pub fn end_of_turn_need(&mut self) -> Option<(Need, String)> {
         if self.paused.is_some() {
+            return None;
+        }
+        // Sent back for evidence a review can rest on, the primary came
+        // back with the evidence as it was: asking again would be asking
+        // the same thing. What is owed is said when the run ends.
+        if self
+            .task
+            .reverify
+            .as_ref()
+            .is_some_and(|reverify| reverify.stamp == self.evidence_stamp())
+        {
             return None;
         }
         if self.task.user_requested && self.task.consultations == 0 && !self.task.user_nudged {
@@ -1914,18 +2205,46 @@ impl Tracker {
     pub fn end_run(&mut self, clean: bool) -> Vec<String> {
         self.running = false;
         let mut notices = Vec::new();
+        // A final review the policy requires, which was asked for on the
+        // primary's behalf or refused on the evidence, and was not made. The
+        // task is not over: the next message goes on with it, and its end
+        // asks for the review again. (A model that was to ask for one itself
+        // and did not is reported, and its next task starts clean, as
+        // before.)
+        let mut owed = false;
         if clean && self.paused.is_none() {
+            // Why a review that was asked for was not made, when it was
+            // refused on the evidence.
+            let refused = self.task.reverify.as_ref().map(|reverify| {
+                let sent_back = reverify.attempts.min(MAX_EVIDENCE_RETRIES);
+                format!(
+                    "{} The primary model was sent back {} to bring the evidence up to date.",
+                    reverify.reason,
+                    if sent_back == 1 {
+                        "once".to_owned()
+                    } else {
+                        format!("{sent_back} times")
+                    }
+                )
+            });
             if self.task.waiting.remove(&Gate::FinalReview).is_some() && self.final_review_due() {
-                notices.push(
-                    "The policy required a final review, and the primary model finished without one. Run /advisor consult to get it yourself."
-                        .to_owned(),
-                );
+                owed = refused.is_some() || self.driven;
+                notices.push(match &refused {
+                    Some(why) => format!(
+                        "A final review is still required for this task, and it was not made: {why} Your next message goes on with this task; once the evidence is current, the review is asked for again, or run /advisor consult to ask for it yourself."
+                    ),
+                    None if self.driven => "The policy requires a final review of this work, and it has not been made. Your next message goes on with this task, or run /advisor consult to ask for the review yourself.".to_owned(),
+                    None => "The policy required a final review, and the primary model finished without one. Run /advisor consult to get it yourself.".to_owned(),
+                });
             }
             if self.task.waiting.remove(&Gate::UserRequest).is_some() {
-                notices.push(
-                    "You asked for the advisor, and the primary model did not consult it. Run /advisor consult to ask it directly."
-                        .to_owned(),
-                );
+                notices.push(match &refused {
+                    Some(why) => format!(
+                        "You asked for the advisor in this task, and the consultation was not made: {why} Run /advisor consult to ask it directly."
+                    ),
+                    None if self.driven => "You asked for the advisor in this task, and it has not been consulted. Run /advisor consult to ask it directly.".to_owned(),
+                    None => "You asked for the advisor, and the primary model did not consult it. Run /advisor consult to ask it directly.".to_owned(),
+                });
             }
             if !self.task.status_reported
                 && let Some(objection) = &self.task.objection
@@ -1947,6 +2266,7 @@ impl Tracker {
             }
         }
         self.task.continues = !clean
+            || owed
             || self.paused.is_some()
             || self.task.objection.is_some()
             || self.task.waiting.keys().any(|gate| gate.blocks_tools());
@@ -2014,7 +2334,14 @@ impl Tracker {
             Call::Other => return Decision::Allow,
             // While planning, the Planner confines edits to the plan file.
             Call::Edit { .. } if self.planning => return Decision::Allow,
-            Call::Edit { path } => (true, self.edit_risk(path), format!("{name} {path}")),
+            // A write to a temporary file, to a tool's own bookkeeping or
+            // to build output is not a change to the code. A risk the path
+            // carries is a risk all the same.
+            Call::Edit { path } => (
+                self.changes_code(path),
+                self.edit_risk(path),
+                format!("{name} {path}"),
+            ),
             Call::Shell { command, shell } => {
                 if !shell.mutating && shell.risk.is_none() {
                     return Decision::Allow;
@@ -2246,12 +2573,139 @@ impl Tracker {
     ) {
         let call = self.classify(name, arguments);
         let changes_files = match &call {
-            Call::Edit { .. } => !self.planning,
+            Call::Edit { path } => !self.planning && self.changes_code(path),
             Call::Shell { shell, .. } => shell.mutating,
             _ => false,
         };
         self.admit_call(&call, changes_files);
         self.after_tool(name, arguments, is_error, output);
+    }
+
+    /// Whether a write to this path (already as the workspace sees it) is
+    /// a change to the project's code, as opposed to a temporary file, a
+    /// tool's bookkeeping or build output. Anything that cannot be told
+    /// apart from code is code.
+    fn changes_code(&self, path: &str) -> bool {
+        written_kind(path, &self.scratch, self.task.ignored.contains(path)).is_source()
+    }
+
+    /// Records a check a coding agent started and left running: it moved
+    /// the command to the background and went on. That is not a result, and
+    /// is not counted as one. The call is counted as the work it was.
+    pub fn observe_background_start(
+        &mut self,
+        id: &str,
+        name: &str,
+        arguments: &BTreeMap<String, Value>,
+    ) {
+        let call = self.classify(name, arguments);
+        let Call::Shell { shell, .. } = &call else {
+            return;
+        };
+        let shell = shell.clone();
+        self.admit_call(&call, shell.mutating);
+        if shell.mutating {
+            // Whatever it rewrites, it has begun to.
+            self.task.epoch += 1;
+        }
+        let Some(signature) = shell.signature else {
+            return;
+        };
+        self.task.pending.insert(
+            id.to_owned(),
+            Pending {
+                signature,
+                epoch: self.task.epoch,
+                verifies: !shell.mutating,
+                exit_reliable: shell.exit_reliable,
+                asked: false,
+            },
+        );
+    }
+
+    /// Records how a check that was left running ended. Its result is about
+    /// the files as they were when it started: a file changed while it ran
+    /// makes it stale like any other. `confirmed` is false when nobody
+    /// reported its end (the wait for it was given up): then it is recorded
+    /// as neither a pass nor a failure.
+    pub fn observe_background_end(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        failed: bool,
+        output: &str,
+    ) {
+        let Some(pending) = self.task.pending.remove(id) else {
+            return;
+        };
+        if !confirmed {
+            if !self.task.unconfirmed.contains(&pending.signature) {
+                self.task.unconfirmed.push(pending.signature);
+            }
+            return;
+        }
+        self.task
+            .unconfirmed
+            .retain(|signature| *signature != pending.signature);
+        let failed = failed || (!pending.exit_reliable && output_reports_failure(output));
+        self.record_check(
+            pending.signature,
+            failed,
+            pending.exit_reliable,
+            pending.epoch,
+            pending.verifies,
+        );
+    }
+
+    /// Whether a check the primary left running has not reported its end.
+    pub fn background_pending(&self) -> bool {
+        !self.task.pending.is_empty()
+    }
+
+    fn record_check(
+        &mut self,
+        signature: String,
+        failed: bool,
+        exit_reliable: bool,
+        epoch: u64,
+        verifies: bool,
+    ) {
+        self.task.check_runs += 1;
+        let streak = if failed {
+            self.task.failures.get(&signature).copied().unwrap_or(0) + 1
+        } else {
+            0
+        };
+        self.task.checks.insert(
+            signature.clone(),
+            Check {
+                passed: !failed,
+                streak,
+                epoch,
+                order: self.task.check_runs,
+                verifies,
+            },
+        );
+        if failed {
+            *self.task.failures.entry(signature.clone()).or_default() += 1;
+            self.task.last_check_failed = true;
+            if self.task.passed.contains(&signature)
+                && self.task.regressed.insert(signature.clone())
+            {
+                self.task.regression = Some(signature);
+            }
+        } else {
+            self.task.failures.remove(&signature);
+            self.task.last_check_failed = false;
+            if self.task.regression.as_ref() == Some(&signature) {
+                self.task.regression = None;
+            }
+            // A zero exit from a pipeline is `tail`'s, not the build's:
+            // enough to end a streak, not to call it a pass.
+            if exit_reliable {
+                self.task.passed.insert(signature);
+            }
+        }
     }
 
     fn admit_call(&mut self, call: &Call, changes_files: bool) {
@@ -2291,6 +2745,9 @@ impl Tracker {
                     self.task.plan_edits += 1;
                 }
             }
+            // Not a change to the code: it was not counted as one, and the
+            // checks that ran before it still describe the code.
+            Call::Edit { path } if !self.changes_code(&path) => {}
             Call::Edit { .. } if is_error => {
                 // The edit did not happen, so it is not counted.
                 self.task.changes = self.task.changes.saturating_sub(1);
@@ -2308,42 +2765,22 @@ impl Tracker {
                     return;
                 };
                 let failed = is_error || (!shell.exit_reliable && output_reports_failure(output));
-                self.task.check_runs += 1;
-                let streak = if failed {
-                    self.task.failures.get(&signature).copied().unwrap_or(0) + 1
-                } else {
-                    0
-                };
-                self.task.checks.insert(
-                    signature.clone(),
-                    Check {
-                        passed: !failed,
-                        streak,
-                        epoch: self.task.epoch,
-                        order: self.task.check_runs,
-                        verifies: !shell.mutating,
-                    },
+                let epoch = self.task.epoch;
+                // The same command run to its end supersedes one of it
+                // that was left running and never reported.
+                self.task
+                    .unconfirmed
+                    .retain(|unconfirmed| *unconfirmed != signature);
+                self.task
+                    .pending
+                    .retain(|_, pending| pending.signature != signature);
+                self.record_check(
+                    signature,
+                    failed,
+                    shell.exit_reliable,
+                    epoch,
+                    !shell.mutating,
                 );
-                if failed {
-                    *self.task.failures.entry(signature.clone()).or_default() += 1;
-                    self.task.last_check_failed = true;
-                    if self.task.passed.contains(&signature)
-                        && self.task.regressed.insert(signature.clone())
-                    {
-                        self.task.regression = Some(signature);
-                    }
-                } else {
-                    self.task.failures.remove(&signature);
-                    self.task.last_check_failed = false;
-                    if self.task.regression.as_ref() == Some(&signature) {
-                        self.task.regression = None;
-                    }
-                    // A zero exit from a pipeline is `tail`'s, not the
-                    // build's: enough to end a streak, not to call it a pass.
-                    if shell.exit_reliable {
-                        self.task.passed.insert(signature);
-                    }
-                }
             }
             _ => {}
         }
@@ -2386,6 +2823,20 @@ impl Tracker {
     /// run, and every one of them ran before the latest change to the
     /// files. A final review may not rest on that.
     pub fn stale_verification(&self) -> Option<String> {
+        // A check still running has no result. The primary is told to wait
+        // for it once; one whose end is never reported stops standing in
+        // the way, and is reported to the advisor as unconfirmed.
+        if let Some(pending) = self
+            .task
+            .pending
+            .values()
+            .find(|pending| pending.verifies && !pending.asked)
+        {
+            return Some(format!(
+                "`{}` was started and is still running, so it has no result yet. Wait for it to finish and see how it ended.",
+                pending.signature
+            ));
+        }
         let latest = self
             .task
             .checks
@@ -2442,6 +2893,17 @@ impl Tracker {
                 format!("`{command}`{kind}: {outcome} on its last run; {freshness}")
             })
             .collect::<Vec<_>>();
+        for pending in self.task.pending.values() {
+            lines.push(format!(
+                "`{}`: started and still running; it has no result yet",
+                pending.signature
+            ));
+        }
+        for signature in &self.task.unconfirmed {
+            lines.push(format!(
+                "`{signature}`: started and left running; how it ended was never reported, so it is neither a pass nor a failure"
+            ));
+        }
         let verifying = self.task.checks.values().any(|check| check.verifies);
         if !verifying && self.task.changes > 0 {
             lines.push(format!(
@@ -2462,10 +2924,69 @@ impl Tracker {
     /// when the files change, when a command produces a new result, and
     /// when the user says something more.
     pub fn evidence_stamp(&self) -> String {
+        // A check still running that the primary has not been told to wait
+        // for counts: being told is itself something that happened.
+        let waiting = self
+            .task
+            .pending
+            .values()
+            .filter(|pending| !pending.asked)
+            .count();
         format!(
-            "e{}:c{}:r{}:p{}",
-            self.task.epoch, self.task.check_runs, self.task.requirements, self.task.plan_edits
+            "e{}:c{}:r{}:p{}:b{}:u{}",
+            self.task.epoch,
+            self.task.check_runs,
+            self.task.requirements,
+            self.task.plan_edits,
+            waiting,
+            self.task.unconfirmed.len()
         )
+    }
+
+    /// A review the primary's turn was to end with could not rest on the
+    /// evidence as it is (`reason`: a check from before the last change, one
+    /// still running), and nothing was sent. Returns whether the primary
+    /// may be sent back to bring the evidence up to date: it may a bounded
+    /// number of times, after which the decision is the user's. When it
+    /// may, the end of its next turn asks for the review again, provided
+    /// the evidence has changed by then.
+    pub fn evidence_not_ready(&mut self, reason: &str) -> bool {
+        let attempts = self
+            .task
+            .reverify
+            .as_ref()
+            .map_or(0, |reverify| reverify.attempts)
+            + 1;
+        // The evidence as it stands, before the checks still running are
+        // marked as waited for: that marking is what lets the next turn's
+        // end ask again even if their end is never reported.
+        let stamp = self.evidence_stamp();
+        for pending in self.task.pending.values_mut() {
+            pending.asked = true;
+        }
+        self.task.reverify = Some(Reverify {
+            attempts,
+            stamp,
+            reason: reason.to_owned(),
+        });
+        if attempts > MAX_EVIDENCE_RETRIES {
+            return false;
+        }
+        self.task.final_nudged = false;
+        self.task.user_nudged = false;
+        if let Some(objection) = self.task.objection.as_mut() {
+            objection.nudged = false;
+        }
+        true
+    }
+
+    /// How many times the primary has been sent back for evidence since a
+    /// review last passed.
+    pub fn evidence_retries(&self) -> u32 {
+        self.task
+            .reverify
+            .as_ref()
+            .map_or(0, |reverify| reverify.attempts)
     }
 
     // -- Consultations -----------------------------------------------------
@@ -2513,6 +3034,31 @@ impl Tracker {
 
     pub fn remember(&mut self, decision: String, evidence: String, consultation: u64) {
         self.task.asked.insert(decision, (evidence, consultation));
+    }
+
+    /// What the policy still requires before this task's work can be called
+    /// finished, when something is: the advisor is paused, a recommendation
+    /// the policy holds work for is unanswered, a final review is due, or a
+    /// consultation is waited for.
+    pub fn outstanding(&self) -> Option<String> {
+        if let Some(reason) = &self.paused {
+            return Some(reason.clone());
+        }
+        if let Some(objection) = self.enforced_objection() {
+            return Some(format!(
+                "consultation #{} ended in `{}` and has not been answered",
+                objection.consultation,
+                objection.status.as_str()
+            ));
+        }
+        if self.final_review_due() {
+            return Some("a final review is required and has not been made".to_owned());
+        }
+        self.task
+            .waiting
+            .iter()
+            .next()
+            .map(|(gate, reason)| format!("{}: {reason}", gate.title().to_lowercase()))
     }
 
     /// Whether a consultation is currently required, so that failing to get
@@ -2580,6 +3126,8 @@ impl Tracker {
             self.task.since_review = 0;
             self.task.reviewed_by = Some(verdict.consultation);
             self.task.final_nudged = false;
+            // The review was made: whatever stood in its way no longer does.
+            self.task.reverify = None;
         }
         let approved = !self.rules.require_approval || status == Status::Proceed;
         if approved {

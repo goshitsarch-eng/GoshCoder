@@ -603,6 +603,28 @@ impl WeakFollowUpQueue {
             !state.steering.is_empty() || !state.follow_ups.is_empty()
         })
     }
+
+    /// The model the live agent is on, for an extension that behaves
+    /// differently for a model that runs its own tools.
+    #[must_use]
+    pub fn model(&self) -> Option<llm::Model> {
+        self.inner
+            .upgrade()
+            .map(|agent| lock(&agent.state).model.clone())
+    }
+
+    /// The token [`Agent::abort`] cancels for the run in progress
+    /// ([`Agent::run_cancellation`]), for an extension that does something
+    /// slow of its own while the run is open: a review at the end of a turn
+    /// must stop when the user stops the run. With no agent or nothing
+    /// running it is a token nothing will cancel.
+    #[must_use]
+    pub fn run_cancellation(&self) -> CancellationToken {
+        self.inner
+            .upgrade()
+            .and_then(|agent| lock(&agent.state).cancellation.clone())
+            .unwrap_or_default()
+    }
 }
 
 struct AgentInner {

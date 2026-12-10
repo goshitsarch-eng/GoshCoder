@@ -2482,6 +2482,57 @@ pub const PREFIXES: [&str; 11] = [
     crate::agents_codex::PREFIX,
 ];
 
+/// What a recorded call of an agent's says about work left running.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Background {
+    /// An ordinary call: it ran and ended.
+    No,
+    /// The agent moved the command to the background and went on. The call
+    /// is recorded as begun; whatever it printed so far is not a result.
+    Started,
+    /// How a call that was left running ended: `call` is the recorded id of
+    /// the call that started it. `confirmed` is false when its end was never
+    /// reported and the wait for it was given up.
+    Ended { call: String, confirmed: bool },
+}
+
+/// The argument a recorded call carries when it reports the end of one that
+/// was left running: the recorded id of that call.
+pub const BACKGROUND_OF: &str = "background_of";
+/// With [`BACKGROUND_OF`]: false when the end was never reported.
+pub const BACKGROUND_CONFIRMED: &str = "background_confirmed";
+/// The detail a recorded result carries when the call goes on running.
+pub const BACKGROUND_DETAIL: &str = "background";
+
+/// Reads [`Background`] from a recorded call's arguments and result. An
+/// agent's own argument for running a command in the background
+/// (`run_in_background`, as Claude Code's shell tool has it) counts as a
+/// start: the result that comes back at once is not the command's.
+pub fn background_of(
+    arguments: &BTreeMap<String, Value>,
+    result: Option<&agent::ToolResult>,
+) -> Background {
+    if let Some(call) = arguments.get(BACKGROUND_OF).and_then(Value::as_str) {
+        return Background::Ended {
+            call: call.to_owned(),
+            confirmed: arguments.get(BACKGROUND_CONFIRMED).and_then(Value::as_bool) != Some(false),
+        };
+    }
+    let flagged = result
+        .and_then(|result| result.details.as_ref())
+        .and_then(|details| details.get(BACKGROUND_DETAIL))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let asked = ["run_in_background", "runInBackground", "is_background"]
+        .iter()
+        .any(|name| arguments.get(*name).and_then(Value::as_bool) == Some(true));
+    if flagged || asked {
+        Background::Started
+    } else {
+        Background::No
+    }
+}
+
 /// Whether `name` is a tool call a driven agent made.
 pub fn is_mirrored(name: &str) -> bool {
     PREFIXES.iter().any(|prefix| name.starts_with(prefix))
