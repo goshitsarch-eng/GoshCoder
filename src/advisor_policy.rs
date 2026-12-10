@@ -389,6 +389,10 @@ pub struct Shell {
     /// Whether a zero exit status means those commands succeeded. It does
     /// not when their output is piped into something else.
     pub exit_reliable: bool,
+    /// Whether every command worth following was put in the background
+    /// with `&`: the line returns at once, and its exit status and output
+    /// say nothing about how any of them ended.
+    pub detached: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -400,6 +404,8 @@ struct Segment {
     piped: bool,
     /// Whether it reads the previous command's output.
     fed: bool,
+    /// Whether it was put in the background with `&`.
+    detached: bool,
 }
 
 /// Splits a command line into simple commands.
@@ -565,7 +571,14 @@ fn segments(command: &str) -> Vec<Segment> {
                     }
                 }
                 _ => {
+                    // `command &`: it goes on running behind the line.
+                    let before = lexer.out.len();
                     lexer.flush_segment(false);
+                    if lexer.out.len() > before
+                        && let Some(last) = lexer.out.last_mut()
+                    {
+                        last.detached = true;
+                    }
                     index += 1;
                 }
             },
@@ -1289,6 +1302,8 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
         ..Shell::default()
     };
     let mut labels = Vec::new();
+    // The commands worth following that were put in the background.
+    let mut behind = Vec::new();
     let mut previous: Option<String> = None;
     for segment in &segments {
         let Some(command) = simple(segment) else {
@@ -1324,7 +1339,11 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
                 shell.risk = inner.risk;
             }
             if let Some(signature) = inner.signature {
-                labels.push(signature);
+                if segment.detached || inner.detached {
+                    behind.push(signature);
+                } else {
+                    labels.push(signature);
+                }
             }
             if command.elevated && shell.risk.is_none() {
                 shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
@@ -1335,11 +1354,23 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
                 shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
             }
             if !is_routine(&command) {
-                labels.push(label(&command));
-                shell.exit_reliable &= !segment.piped;
+                if segment.detached {
+                    behind.push(label(&command));
+                } else {
+                    labels.push(label(&command));
+                    shell.exit_reliable &= !segment.piped;
+                }
             }
         }
         previous = Some(command.program);
+    }
+    // A line that only starts things in the background has no result of
+    // its own. One that also runs something to its end is followed for
+    // that: a server started behind a test run is not the check.
+    if labels.is_empty() && !behind.is_empty() {
+        labels = behind;
+        shell.detached = true;
+        shell.exit_reliable = false;
     }
     labels.dedup();
     if !labels.is_empty() {
@@ -2783,6 +2814,16 @@ impl Tracker {
                 let Some(signature) = shell.signature else {
                     return;
                 };
+                // Put in the background with `&`: the line came back at
+                // once, and nothing it returned says how the command ended.
+                // It is recorded as started, and as neither a pass nor a
+                // failure, unless the shell could not even start it.
+                if shell.detached && !is_error {
+                    if !self.task.unconfirmed.contains(&signature) {
+                        self.task.unconfirmed.push(signature);
+                    }
+                    return;
+                }
                 let failed = is_error || (!shell.exit_reliable && output_reports_failure(output));
                 let epoch = self.task.epoch;
                 // The same command run to its end supersedes one of it
@@ -5144,6 +5185,47 @@ mod tests {
                     && line.contains("neither a pass nor a failure")),
             "{report:?}"
         );
+        // Put behind the line with `&`, by any primary: the line returns at
+        // once with nothing to say, so it is not a pass either.
+        for command in [
+            "cargo build &",
+            "cargo build > /tmp/build.log 2>&1 &",
+            "nohup cargo build &",
+            "(cargo build &)",
+            "bash -c 'cargo build' &",
+        ] {
+            let shell = analyze_shell(command);
+            assert!(shell.detached, "{command}");
+            assert!(shell.signature.is_some(), "{command}");
+        }
+        // A server started behind a test that runs to its end: the test is
+        // the check, and its result is its own.
+        let shell = analyze_shell("npm run dev & sleep 3; npm run e2e");
+        assert!(!shell.detached);
+        assert_eq!(shell.signature.as_deref(), Some("npm run e2e"));
+        for command in [
+            "cargo build && echo ok",
+            "cargo build 2>&1 | tail",
+            "true & true",
+        ] {
+            assert!(!analyze_shell(command).detached, "{command}");
+        }
+        run(&mut tracker, "cargo build &", false);
+        let report = tracker.check_report();
+        assert!(
+            report.iter().any(|line| line.contains("`cargo build`")
+                && line.contains("neither a pass nor a failure")),
+            "{report:?}"
+        );
+        assert!(
+            !report
+                .iter()
+                .any(|line| line.starts_with("`cargo build`: passed")),
+            "{report:?}"
+        );
+        run(&mut tracker, "cargo build", false);
+        assert!(tracker.check_report()[0].starts_with("`cargo build`: passed"));
+
         // Run to its end later, it is an ordinary result again.
         tracker.observe_call("bash", &args("command", "npm test"), false, "");
         let report = tracker.check_report();
