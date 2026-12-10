@@ -68,10 +68,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind,
-        Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
-        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
-        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer,
+        Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
+        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_relay::{self, Asked, Relay, Respond},
     agents_rpc::{lock, text},
@@ -266,7 +266,7 @@ struct Shared {
     cwd: PathBuf,
     fold: Mutex<Fold>,
     context: Mutex<ContextUsage>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     /// Whether Claude Code has the session: it has said so, or ended a turn
     /// in it.
     known: AtomicBool,
@@ -351,7 +351,7 @@ impl Shared {
             },
             "rate_limit_event" => {
                 if let Some(snapshot) = parse_claude_rate_limit_event(line, now_epoch_ms()) {
-                    *lock(&self.allowance) = Some(snapshot);
+                    self.allowance.set(snapshot);
                 }
             }
             "stream_event" if !nested => self.streamed(line.get("event")),
@@ -1123,7 +1123,7 @@ pub struct ClaudeDriver {
     /// How long a run asked to finish is given before it is ended.
     stop_grace: Duration,
     /// Cached rate-limit / utilization snapshot from official `rate_limit_event` frames.
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
 }
 
 impl ClaudeDriver {
@@ -1143,7 +1143,7 @@ impl ClaudeDriver {
             relay,
             helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("goshcoder")),
             stop_grace: Duration::from_secs(3),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
         }
     }
 }
@@ -1171,11 +1171,11 @@ impl Driver for ClaudeDriver {
     }
 
     fn allowance(&self) -> Option<AllowanceSnapshot> {
-        lock(&self.allowance).clone()
+        self.allowance.get()
     }
 
     fn clear_allowance(&self) {
-        *lock(&self.allowance) = None;
+        self.allowance.clear();
     }
 
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {

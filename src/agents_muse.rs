@@ -48,10 +48,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind, Choice,
-        ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
-        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
-        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        self, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer, Ask,
+        AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
+        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     llm,
 };
@@ -225,7 +225,7 @@ struct Host {
     next_request: AtomicU64,
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
     model_limits: Arc<ModelLimits>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     alive: AtomicBool,
     /// Whether the connection began with the capability to give a session
     /// MCP servers of its own.
@@ -235,7 +235,7 @@ struct Host {
 }
 
 impl Host {
-    fn start(wire: Wire, allowance: Arc<Mutex<Option<AllowanceSnapshot>>>) -> Arc<Self> {
+    fn start(wire: Wire, allowance: Arc<AllowanceSlot>) -> Arc<Self> {
         let host = Arc::new(Self {
             writer: Mutex::new(wire.input),
             waiting: Mutex::new(BTreeMap::new()),
@@ -398,7 +398,7 @@ impl Host {
                 let params = message.get("params").unwrap_or(&empty);
                 if method == "usage/changed" {
                     if let Some(snapshot) = parse_muse_usage(params, now_epoch_ms()) {
-                        *lock(&self.allowance) = Some(snapshot);
+                        self.allowance.set(snapshot);
                     }
                     return;
                 }
@@ -537,7 +537,7 @@ struct Shared {
     fold: Mutex<Fold>,
     context: Mutex<MuseContext>,
     model_limits: Arc<ModelLimits>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     /// What the session left running in the background. It outlives a
     /// turn: such a call usually ends after the turn that started it.
     left: Mutex<Left>,
@@ -1486,7 +1486,7 @@ fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd
 pub struct MuseDriver {
     launcher: Launcher,
     host: Mutex<Option<Arc<Host>>>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
 }
@@ -1505,7 +1505,7 @@ impl MuseDriver {
         Self {
             launcher,
             host: Mutex::new(None),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             openings: agents::Openings::default(),
             notes: None,
         }
@@ -1576,13 +1576,16 @@ impl MuseDriver {
         }
         // Ask for initial subscription allowance once in the background without
         // blocking startup; failures are ignored (pay-as-you-go or unsupported).
+        // Capture the slot revision up front so a delayed initial reply can
+        // never overwrite a newer `usage/changed` push or `clear_allowance()`.
         {
             let usage_host = Arc::clone(&host);
+            let rev = usage_host.allowance.revision();
             thread::spawn(move || {
                 if let Ok(read) = usage_host.request("usage/read", json!({}), REQUEST_TIMEOUT)
                     && let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms())
                 {
-                    *lock(&usage_host.allowance) = Some(snapshot);
+                    usage_host.allowance.set_if_unchanged(rev, snapshot);
                 }
             });
         }
@@ -1600,13 +1603,14 @@ impl MuseDriver {
     /// The plan's allowance as Muse Code last saw it, in words; `None` when
     /// it reports none (pay-as-you-go, or nothing observed yet).
     pub fn usage(&self) -> Option<String> {
+        let rev = self.allowance.revision();
         let read = self
             .host()
             .ok()?
             .request("usage/read", json!({}), REQUEST_TIMEOUT)
             .ok()?;
         if let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms()) {
-            *lock(&self.allowance) = Some(snapshot);
+            self.allowance.set_if_unchanged(rev, snapshot);
         }
         let usage = read.get("usage")?;
         let percent = |block: &str| {
@@ -1645,7 +1649,7 @@ impl Driver for MuseDriver {
     }
 
     fn allowance(&self) -> Option<AllowanceSnapshot> {
-        lock(&self.allowance).clone()
+        self.allowance.get()
     }
 
     fn supports_allowance_refresh(&self) -> bool {
@@ -1666,17 +1670,20 @@ impl Driver for MuseDriver {
                 .filter(|host| host.alive.load(Ordering::Acquire))
                 .cloned()
         }?;
-        if let Ok(read) = host.request("usage/read", json!({}), Duration::from_secs(5))
-            && let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms())
-        {
-            *lock(&self.allowance) = Some(snapshot.clone());
-            return Some(snapshot);
+        let rev = self.allowance.revision();
+        if let Ok(read) = host.request("usage/read", json!({}), Duration::from_secs(5)) {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            if let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms()) {
+                self.allowance.set_if_unchanged(rev, snapshot);
+            }
         }
         self.allowance()
     }
 
     fn clear_allowance(&self) {
-        *lock(&self.allowance) = None;
+        self.allowance.clear();
     }
 
     fn rest(&self) {
@@ -2359,11 +2366,7 @@ fn parse_muse_usage(value: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
     })
 }
 
-fn record_muse_quota_error(
-    slot: &Arc<Mutex<Option<AllowanceSnapshot>>>,
-    quota: &Value,
-    now_ms: i64,
-) {
+fn record_muse_quota_error(slot: &Arc<AllowanceSlot>, quota: &Value, now_ms: i64) {
     let label = match text(Some(quota), "limitKind").as_str() {
         "" => "window".to_owned(),
         other => other.to_owned(),
@@ -2372,31 +2375,32 @@ fn record_muse_quota_error(
         .get("resetsAtMs")
         .or_else(|| quota.get("resetsAt"))
         .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
-    let mut guard = lock(slot);
-    let snapshot = guard.get_or_insert_with(|| AllowanceSnapshot {
-        provider: PROVIDER_ID.to_owned(),
-        auth_scope: "agent-signin".to_owned(),
-        kind: AllowanceKind::RateLimits,
-        plan_label: None,
-        windows: Vec::new(),
-        note: Some("usage limit reached".to_owned()),
-        fetched_at_ms: now_ms,
-        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
-    });
-    snapshot.fetched_at_ms = now_ms;
-    snapshot.note = Some("usage limit reached".to_owned());
-    if let Some(existing) = snapshot.windows.iter_mut().find(|w| w.label == label) {
-        existing.rate_limited = true;
-        existing.used_percent = Some(100.0);
-        existing.remaining_percent = Some(0.0);
-        if resets_at.is_some() {
-            existing.resets_at = resets_at;
+    slot.update(|guard| {
+        let snapshot = guard.get_or_insert_with(|| AllowanceSnapshot {
+            provider: PROVIDER_ID.to_owned(),
+            auth_scope: "agent-signin".to_owned(),
+            kind: AllowanceKind::RateLimits,
+            plan_label: None,
+            windows: Vec::new(),
+            note: Some("usage limit reached".to_owned()),
+            fetched_at_ms: now_ms,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+        });
+        snapshot.fetched_at_ms = now_ms;
+        snapshot.note = Some("usage limit reached".to_owned());
+        if let Some(existing) = snapshot.windows.iter_mut().find(|w| w.label == label) {
+            existing.rate_limited = true;
+            existing.used_percent = Some(100.0);
+            existing.remaining_percent = Some(0.0);
+            if resets_at.is_some() {
+                existing.resets_at = resets_at;
+            }
+        } else {
+            snapshot.windows.push(AllowanceWindow::from_used_percent(
+                label, 100.0, resets_at, true,
+            ));
         }
-    } else {
-        snapshot.windows.push(AllowanceWindow::from_used_percent(
-            label, 100.0, resets_at, true,
-        ));
-    }
+    });
 }
 
 /// Fallback usage from `turn/completed.usage` when a host sent neither
@@ -2572,7 +2576,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             left: Mutex::new(Left::default()),
         };
         let listen = || {
@@ -3663,7 +3667,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             left: Mutex::new(Left::default()),
         };
         let (tx, rx) = mpsc::channel();
@@ -3702,7 +3706,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -3901,7 +3905,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             left: Mutex::new(Left::default()),
         };
 
@@ -4313,7 +4317,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -4676,5 +4680,130 @@ mod tests {
             "read-only resume fallback must enforce session/setApprovalMode(denyUnmatched)"
         );
         assert!(session.holds_to_reading());
+    }
+
+    #[test]
+    fn muse_stale_initial_usage_read_does_not_clobber_newer_push_or_clear() {
+        use std::sync::mpsc;
+
+        // 1. A delayed startup `usage/read` response must not overwrite a newer
+        //    `usage/changed` push notification that arrived first.
+        {
+            let now_ms = agents::now_epoch_ms();
+            let reset_window = now_ms + 3 * 3_600 * 1_000;
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = host(Arc::new(move |frame, send| {
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("usage/read") => {
+                        let id = frame["id"].clone();
+                        let send = Arc::clone(send);
+                        let seen = read_seen_tx.clone();
+                        let rx = Arc::clone(&release_rx);
+                        thread::spawn(move || {
+                            let _ = seen.send(());
+                            let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "tier": "pro",
+                                    "window": {"usedPercent": 38.0, "resetsAtMs": reset_window}
+                                }
+                            }));
+                        });
+                    }
+                    Some("session/start") => send(json!({
+                        "id": frame["id"],
+                        "result": {"session": {"sessionId": "muse-race-1", "modelId": "muse-ember-1.1"}}
+                    })),
+                    Some("turn/start") => {
+                        send(json!({"id": frame["id"], "result": {"turnId": "t1"}}));
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "usage/changed",
+                            "params": {
+                                "tier": "pro",
+                                "window": {"usedPercent": 42.0, "resetsAtMs": reset_window}
+                            }
+                        }));
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {"sessionId": "muse-race-1", "turnId": "t1", "status": "completed"}
+                        }));
+                    }
+                    _ => {}
+                }
+            }));
+            let driver = MuseDriver::with_launcher(Arc::clone(&fake.launcher));
+            let mut session = driver.open(&spec(Role::Coding)).expect("open");
+            // Wait until the startup `usage/read` request is definitely in flight.
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup usage/read arrived");
+            // Complete a turn that delivers a newer `usage/changed` (42% used => 58% remaining).
+            let _ = collect(&session.send("check", "").expect("turn").events);
+            assert_eq!(
+                driver.allowance().expect("push snapshot").windows[0].remaining_percent,
+                Some(58.0)
+            );
+            // Release the delayed initial `usage/read` (38% used => 62% remaining).
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                driver.allowance().expect("allowance snapshot").windows[0].remaining_percent,
+                Some(58.0),
+                "stale startup usage/read must never overwrite a newer usage/changed snapshot"
+            );
+        }
+
+        // 2. A delayed startup `usage/read` response must not resurrect an
+        //    allowance snapshot after `clear_allowance()` (e.g. auth switch).
+        {
+            let now_ms = agents::now_epoch_ms();
+            let reset_window = now_ms + 3 * 3_600 * 1_000;
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = host(Arc::new(move |frame, send| {
+                match frame.get("method").and_then(Value::as_str) {
+                    Some("usage/read") => {
+                        let id = frame["id"].clone();
+                        let send = Arc::clone(send);
+                        let seen = read_seen_tx.clone();
+                        let rx = Arc::clone(&release_rx);
+                        thread::spawn(move || {
+                            let _ = seen.send(());
+                            let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                            send(json!({
+                                "id": id,
+                                "result": {
+                                    "tier": "pro",
+                                    "window": {"usedPercent": 38.0, "resetsAtMs": reset_window}
+                                }
+                            }));
+                        });
+                    }
+                    Some("session/start") => send(json!({
+                        "id": frame["id"],
+                        "result": {"session": {"sessionId": "muse-race-2", "modelId": "muse-ember-1.1"}}
+                    })),
+                    _ => {}
+                }
+            }));
+            let driver = MuseDriver::with_launcher(Arc::clone(&fake.launcher));
+            let _session = driver.open(&spec(Role::Coding)).expect("open");
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup usage/read arrived");
+            driver.clear_allowance();
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                driver.allowance().is_none(),
+                "stale startup usage/read must never resurrect a cleared allowance snapshot"
+            );
+        }
     }
 }

@@ -679,6 +679,60 @@ pub fn now_epoch_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+#[derive(Default)]
+struct AllowanceState {
+    snapshot: Option<AllowanceSnapshot>,
+    revision: u64,
+}
+
+/// Thread-safe allowance cache with a monotonic revision counter.
+///
+/// Authoritative push events, quota errors, and auth-switch clears advance the
+/// revision unconditionally. Background startup probes and in-flight status
+/// refreshes capture [`Self::revision`] before sending their RPC and commit via
+/// [`Self::set_if_unchanged`], so a delayed read can never overwrite a newer
+/// live update or resurrect a cleared snapshot.
+#[derive(Default)]
+pub struct AllowanceSlot(Mutex<AllowanceState>);
+
+impl AllowanceSlot {
+    pub fn get(&self) -> Option<AllowanceSnapshot> {
+        lock(&self.0).snapshot.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        lock(&self.0).revision
+    }
+
+    pub fn set(&self, snapshot: AllowanceSnapshot) {
+        let mut guard = lock(&self.0);
+        guard.snapshot = Some(snapshot);
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+
+    pub fn set_if_unchanged(&self, expected_revision: u64, snapshot: AllowanceSnapshot) -> bool {
+        let mut guard = lock(&self.0);
+        if guard.revision != expected_revision {
+            return false;
+        }
+        guard.snapshot = Some(snapshot);
+        guard.revision = guard.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut Option<AllowanceSnapshot>)) {
+        let mut guard = lock(&self.0);
+        f(&mut guard.snapshot);
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = lock(&self.0);
+        guard.snapshot = None;
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+}
+
 /// Active context occupancy as reported by a coding agent, distinct from
 /// transcript-based estimation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -7216,5 +7270,47 @@ mod tests {
         let allow = bridge.allowance(crate::agents_muse::PROVIDER_ID);
         assert_eq!(allow.kind, AllowanceKind::Unavailable);
         bridge.on_auth_changed(crate::agents_muse::PROVIDER_ID);
+    }
+
+    #[test]
+    fn allowance_slot_guards_stale_probes_against_live_pushes_and_clears() {
+        let slot = AllowanceSlot::default();
+        let snap = |rem: f64| AllowanceSnapshot {
+            provider: "muse-code".to_owned(),
+            auth_scope: "agent-signin:pro".to_owned(),
+            kind: AllowanceKind::Reported,
+            plan_label: Some("pro".to_owned()),
+            windows: vec![AllowanceWindow::from_remaining_percent(
+                "window", rem, None, false,
+            )],
+            note: None,
+            fetched_at_ms: 1_000,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+        };
+
+        // 1. Uncontested probe commits cleanly and advances revision.
+        let rev0 = slot.revision();
+        assert!(slot.set_if_unchanged(rev0, snap(62.0)));
+        assert_eq!(slot.get().unwrap().windows[0].remaining_percent, Some(62.0));
+        assert_ne!(slot.revision(), rev0);
+
+        // 2. Stale probe started before a live push is rejected.
+        let rev_before_push = slot.revision();
+        slot.set(snap(58.0));
+        assert!(!slot.set_if_unchanged(rev_before_push, snap(62.0)));
+        assert_eq!(slot.get().unwrap().windows[0].remaining_percent, Some(58.0));
+
+        // 3. Stale probe started before clear_allowance() cannot resurrect old data.
+        let rev_before_clear = slot.revision();
+        slot.clear();
+        assert!(slot.get().is_none());
+        assert!(!slot.set_if_unchanged(rev_before_clear, snap(58.0)));
+        assert!(slot.get().is_none());
+
+        // 4. Stale probe started before an in-place quota-error update is rejected.
+        let rev_before_update = slot.revision();
+        slot.update(|guard| *guard = Some(snap(0.0)));
+        assert!(!slot.set_if_unchanged(rev_before_update, snap(50.0)));
+        assert_eq!(slot.get().unwrap().windows[0].remaining_percent, Some(0.0));
     }
 }

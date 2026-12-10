@@ -70,10 +70,10 @@ use serde_json::{Value, json};
 
 use crate::{
     agents::{
-        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Ask, AskKind, Choice,
-        ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
-        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Reply, Role, Running,
-        Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Ask,
+        AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Reply,
+        Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, RpcError, lock, text},
     llm,
@@ -840,7 +840,7 @@ struct Shared {
     session_tokens: Mutex<SessionTokens>,
     /// Shared allowance cache for the parent driver (populated only if the agent
     /// advertises and emits official quota updates).
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     /// Whether the user chose to let the agent run without asking, and it
     /// has no switch of its own in force, so its requests for permission
     /// are answered yes here.
@@ -917,7 +917,7 @@ impl Shared {
                 if let Some(snapshot) =
                     parse_acp_quota(self.profile.provider, update, now_epoch_ms())
                 {
-                    *lock(&self.allowance) = Some(snapshot);
+                    self.allowance.set(snapshot);
                 }
             }
             "available_commands_update" => {
@@ -1612,7 +1612,7 @@ struct Hub {
     /// a session exists, ahead of this side learning the session's id from
     /// the answer that created it. Kept, a few, until the session is.
     early: Mutex<Vec<(String, Value)>>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
 }
 
 /// The most early updates kept.
@@ -1663,7 +1663,7 @@ impl Hub {
                 params,
             } => {
                 if let Some(snapshot) = parse_acp_quota(self.provider, params, now_epoch_ms()) {
-                    *lock(&self.allowance) = Some(snapshot);
+                    self.allowance.set(snapshot);
                 }
             }
             Incoming::Request {
@@ -1722,7 +1722,7 @@ struct Runs {
     reading: Mutex<Option<Arc<Agent>>>,
     openings: agents::Openings,
     notes: OnceLock<agents::ModelNotes>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
 }
 
 /// Which run of the agent serves a session.
@@ -1797,7 +1797,7 @@ impl AcpDriver {
                 reading: Mutex::new(None),
                 openings: agents::Openings::default(),
                 notes: OnceLock::new(),
-                allowance: Arc::new(Mutex::new(None)),
+                allowance: Arc::new(AllowanceSlot::default()),
             }),
         }
     }
@@ -1950,12 +1950,13 @@ impl Runs {
             let conn = Arc::clone(&agent.connection);
             let allowance = Arc::clone(&self.allowance);
             let provider = self.profile.provider;
+            let rev = allowance.revision();
             thread::spawn(move || {
                 if let Ok(Ok(payload)) =
                     conn.call("quota/status", json!({}), Duration::from_secs(5))
                     && let Some(snapshot) = parse_acp_quota(provider, &payload, now_epoch_ms())
                 {
-                    *lock(&allowance) = Some(snapshot);
+                    allowance.set_if_unchanged(rev, snapshot);
                 }
             });
         }
@@ -2161,7 +2162,7 @@ impl Driver for AcpDriver {
     }
 
     fn allowance(&self) -> Option<AllowanceSnapshot> {
-        lock(&self.runs.allowance).clone()
+        self.runs.allowance.get()
     }
 
     fn supports_allowance_refresh(&self) -> bool {
@@ -2178,6 +2179,7 @@ impl Driver for AcpDriver {
         // Only query an already-running agent that explicitly advertised
         // `agentCapabilities.quota`; never spawn a subprocess just to poll.
         let agent = self.runs.running_quota_agent()?;
+        let rev = self.runs.allowance.revision();
         let payload = agent
             .connection
             .call("quota/status", json!({}), Duration::from_secs(5))
@@ -2186,13 +2188,16 @@ impl Driver for AcpDriver {
         if cancel.is_cancelled() {
             return None;
         }
-        let snapshot = parse_acp_quota(self.runs.profile.provider, &payload, now_epoch_ms())?;
-        *lock(&self.runs.allowance) = Some(snapshot.clone());
-        Some(snapshot)
+        if let Some(snapshot) =
+            parse_acp_quota(self.runs.profile.provider, &payload, now_epoch_ms())
+        {
+            self.runs.allowance.set_if_unchanged(rev, snapshot);
+        }
+        self.runs.allowance.get()
     }
 
     fn clear_allowance(&self) {
-        *lock(&self.runs.allowance) = None;
+        self.runs.allowance.clear();
     }
 }
 
@@ -4088,5 +4093,126 @@ mod tests {
         assert_eq!(parsed.windows.len(), 1);
         assert_eq!(parsed.windows[0].remaining_percent, Some(73.0));
         assert!(parse_acp_quota(COPILOT_PROVIDER_ID, &json!({}), now_ms).is_none());
+    }
+
+    #[test]
+    fn acp_stale_initial_quota_status_does_not_clobber_newer_push_or_clear() {
+        let now_secs = now_epoch_ms() / 1_000;
+
+        // 1. Delayed startup `quota/status` must not overwrite a newer
+        //    `quota/status_update` push.
+        {
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = agent(
+                true,
+                Arc::new(
+                    move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                        Some("quota/status") => {
+                            let id = frame["id"].clone();
+                            let send = Arc::clone(send);
+                            let seen = read_seen_tx.clone();
+                            let rx = Arc::clone(&release_rx);
+                            thread::spawn(move || {
+                                let _ = seen.send(());
+                                let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                                send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "plan": "pro",
+                                        "windows": [{"label": "monthly", "usedPercent": 20.0, "resetsAt": now_secs + 86400}]
+                                    }
+                                }));
+                            });
+                        }
+                        _ => playing(json!({"quota": true}), move |frame, send| {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "method": "quota/status_update",
+                                "params": {
+                                    "plan": "pro",
+                                    "windows": [{"label": "monthly", "usedPercent": 27.0, "resetsAt": now_secs + 86400}]
+                                }
+                            }));
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": frame["id"],
+                                "result": {"stopReason": "end_turn"}
+                            }));
+                        })(frame, send),
+                    },
+                ),
+            );
+            let drv = driver(&fake);
+            let mut session = drv.open(&spec(Role::Coding)).expect("session");
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup quota/status arrived");
+            let _ = collect(&session.send("hi", "").expect("turn").events);
+            assert_eq!(
+                drv.allowance().expect("push snapshot").windows[0].remaining_percent,
+                Some(73.0)
+            );
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                drv.allowance().expect("acp allowance").windows[0].remaining_percent,
+                Some(73.0),
+                "stale startup quota/status must never overwrite newer quota/status_update"
+            );
+        }
+
+        // 2. Delayed startup `quota/status` must not resurrect a cleared snapshot.
+        {
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = agent(
+                true,
+                Arc::new(
+                    move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                        Some("quota/status") => {
+                            let id = frame["id"].clone();
+                            let send = Arc::clone(send);
+                            let seen = read_seen_tx.clone();
+                            let rx = Arc::clone(&release_rx);
+                            thread::spawn(move || {
+                                let _ = seen.send(());
+                                let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                                send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "plan": "pro",
+                                        "windows": [{"label": "monthly", "usedPercent": 20.0, "resetsAt": now_secs + 86400}]
+                                    }
+                                }));
+                            });
+                        }
+                        _ => playing(json!({"quota": true}), |frame, send| {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": frame["id"],
+                                "result": {"stopReason": "end_turn"}
+                            }));
+                        })(frame, send),
+                    },
+                ),
+            );
+            let drv = driver(&fake);
+            let _session = drv.open(&spec(Role::Coding)).expect("session");
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup quota/status arrived");
+            drv.clear_allowance();
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                drv.allowance().is_none(),
+                "stale startup quota/status must never resurrect cleared allowance"
+            );
+        }
     }
 }

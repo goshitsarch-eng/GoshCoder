@@ -48,10 +48,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind,
-        Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
-        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
-        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
+        self, Activity, AllowanceKind, AllowanceSlot, AllowanceSnapshot, AllowanceWindow, Answer,
+        Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS,
+        Driver, Event, Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question,
+        Reply, Role, Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, lock, text},
     llm,
@@ -793,7 +793,7 @@ fn tool_end(id: &str, kind: &str, item: &Value, status: &str, cwd: &std::path::P
 /// Every thread of one server process.
 struct Hub {
     threads: Mutex<BTreeMap<String, Arc<Shared>>>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
 }
 
 impl Hub {
@@ -808,7 +808,7 @@ impl Hub {
             Incoming::Notification { method, params } => {
                 if method == "account/rateLimits/updated" {
                     if let Some(snapshot) = parse_codex_rate_limits(params, now_epoch_ms()) {
-                        *lock(&self.allowance) = Some(snapshot);
+                        self.allowance.set(snapshot);
                     }
                     return;
                 }
@@ -876,7 +876,7 @@ struct Server {
 pub struct CodexDriver {
     launcher: Launcher,
     server: Mutex<Option<Arc<Server>>>,
-    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
+    allowance: Arc<AllowanceSlot>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
     /// Whether it has been said that Codex bills an API key.
@@ -897,7 +897,7 @@ impl CodexDriver {
         Self {
             launcher,
             server: Mutex::new(None),
-            allowance: Arc::new(Mutex::new(None)),
+            allowance: Arc::new(AllowanceSlot::default()),
             openings: agents::Openings::default(),
             notes: None,
             told_of_key: AtomicBool::new(false),
@@ -966,9 +966,12 @@ impl CodexDriver {
         }
         // Fetch initial official rate-limit / plan windows once in the background
         // without blocking startup; ignored if unsupported (e.g. API-key login).
+        // Capture the slot revision up front so a delayed startup read can never
+        // overwrite a newer `account/rateLimits/updated` push or `clear_allowance()`.
         {
             let limits_conn = Arc::clone(&server.connection);
             let allowance = Arc::clone(&self.allowance);
+            let rev = allowance.revision();
             thread::spawn(move || {
                 if let Ok(read) = limits_conn.request(
                     "account/rateLimits/read",
@@ -976,7 +979,7 @@ impl CodexDriver {
                     Duration::from_secs(10),
                 ) && let Some(snapshot) = parse_codex_rate_limits(&read, now_epoch_ms())
                 {
-                    *lock(&allowance) = Some(snapshot);
+                    allowance.set_if_unchanged(rev, snapshot);
                 }
             });
         }
@@ -1133,7 +1136,7 @@ impl Driver for CodexDriver {
     }
 
     fn allowance(&self) -> Option<AllowanceSnapshot> {
-        lock(&self.allowance).clone()
+        self.allowance.get()
     }
 
     fn supports_allowance_refresh(&self) -> bool {
@@ -1154,18 +1157,22 @@ impl Driver for CodexDriver {
                 .filter(|server| server.connection.alive())
                 .map(|server| Arc::clone(&server.connection))
         }?;
+        let rev = self.allowance.revision();
         if let Ok(read) =
             connection.request("account/rateLimits/read", json!({}), Duration::from_secs(5))
-            && let Some(snapshot) = parse_codex_rate_limits(&read, now_epoch_ms())
         {
-            *lock(&self.allowance) = Some(snapshot.clone());
-            return Some(snapshot);
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            if let Some(snapshot) = parse_codex_rate_limits(&read, now_epoch_ms()) {
+                self.allowance.set_if_unchanged(rev, snapshot);
+            }
         }
         self.allowance()
     }
 
     fn clear_allowance(&self) {
-        *lock(&self.allowance) = None;
+        self.allowance.clear();
     }
 
     fn rest(&self) {
@@ -2446,5 +2453,121 @@ mod tests {
         assert!(driver.refresh_allowance(&cancel).is_none());
         driver.clear_allowance();
         assert!(driver.allowance().is_none());
+    }
+
+    #[test]
+    fn codex_stale_initial_rate_limits_read_does_not_clobber_newer_push_or_clear() {
+        let now_secs = agents::now_epoch_ms() / 1_000;
+
+        // 1. Delayed initial `account/rateLimits/read` must not overwrite newer
+        //    `account/rateLimits/updated` push.
+        {
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = agent(
+                false,
+                Arc::new(
+                    move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                        Some("account/rateLimits/read") => {
+                            let id = frame["id"].clone();
+                            let send = Arc::clone(send);
+                            let seen = read_seen_tx.clone();
+                            let rx = Arc::clone(&release_rx);
+                            thread::spawn(move || {
+                                let _ = seen.send(());
+                                let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                                send(json!({
+                                    "id": id,
+                                    "result": {
+                                        "rateLimits": {
+                                            "planType": "plus",
+                                            "primary": {"usedPercent": 35.0, "windowDurationMins": 300, "resetsAt": now_secs + 7200}
+                                        }
+                                    }
+                                }));
+                            });
+                        }
+                        _ => playing(plan(), move |_, send| {
+                            send(json!({
+                                "method": "account/rateLimits/updated",
+                                "params": {
+                                    "rateLimits": {
+                                        "planType": "plus",
+                                        "primary": {"usedPercent": 40.0, "windowDurationMins": 300, "resetsAt": now_secs + 7000}
+                                    }
+                                }
+                            }));
+                            completed(send, "completed", Value::Null);
+                        })(frame, send),
+                    },
+                ),
+            );
+            let driver = driver(&fake);
+            let mut session = driver.open(&spec(Role::Coding)).expect("thread");
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup rateLimits/read arrived");
+            let _ = collect(&session.send("go", "").expect("turn").events);
+            assert_eq!(
+                driver.allowance().expect("push snapshot").windows[0].remaining_percent,
+                Some(60.0)
+            );
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                driver.allowance().expect("codex allowance").windows[0].remaining_percent,
+                Some(60.0),
+                "stale startup account/rateLimits/read must never overwrite newer push"
+            );
+        }
+
+        // 2. Delayed initial `account/rateLimits/read` must not resurrect cleared allowance.
+        {
+            let (read_seen_tx, read_seen_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let fake = agent(
+                false,
+                Arc::new(
+                    move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                        Some("account/rateLimits/read") => {
+                            let id = frame["id"].clone();
+                            let send = Arc::clone(send);
+                            let seen = read_seen_tx.clone();
+                            let rx = Arc::clone(&release_rx);
+                            thread::spawn(move || {
+                                let _ = seen.send(());
+                                let _ = lock(&rx).recv_timeout(Duration::from_secs(5));
+                                send(json!({
+                                    "id": id,
+                                    "result": {
+                                        "rateLimits": {
+                                            "planType": "plus",
+                                            "primary": {"usedPercent": 35.0, "windowDurationMins": 300, "resetsAt": now_secs + 7200}
+                                        }
+                                    }
+                                }));
+                            });
+                        }
+                        _ => playing(plan(), |_, send| {
+                            completed(send, "completed", Value::Null);
+                        })(frame, send),
+                    },
+                ),
+            );
+            let driver = driver(&fake);
+            let _session = driver.open(&spec(Role::Coding)).expect("thread");
+            read_seen_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("startup rateLimits/read arrived");
+            driver.clear_allowance();
+            let _ = release_tx.send(());
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                driver.allowance().is_none(),
+                "stale startup account/rateLimits/read must never resurrect cleared allowance"
+            );
+        }
     }
 }
