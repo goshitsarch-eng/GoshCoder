@@ -1303,18 +1303,30 @@ from GoshCoder's. GoshCoder sends it only what is new.
   there is no agent session, and so nothing to compact; the same is said of
   a session that has been put to rest (see **Sessions**) until your next
   message takes it up.
-- **The context gauge** shows the agent's own figures: the tokens it reports
-  against the context size it reports for the model in use (Muse Code pushes
-  live active context occupancy and its effective context window via
-  `session/contextUsage` notifications — refreshed after both automatic
-  agent-side compaction and GoshCoder-initiated `/compact`, which are reported
-  distinctly — falling back to `model/list`'s `contextLimit` before the first
-  update; Claude Code and Codex report with each turn; Antigravity, Copilot
-  CLI, Kimi Code CLI, Mistral Vibe and OpenCode with their usage updates; Kiro
-  reports a percentage only). Grok Build reports its usage with the end of a
-  turn in a form GoshCoder does not read, and Devin's is not documented, so for
-  those two the gauge has nothing from the agent. Until an agent has said how
-  large its context is, the size shown is the catalog's guess.
+- **The context gauge** shows **active context occupancy** as reported by the
+  agent against its effective context window — kept strictly separate from
+  cumulative **session tokens** and from **subscription allowance**:
+  - **Muse Code** pushes live active context occupancy and effective context
+    window via `session/contextUsage` notifications (refreshed after both
+    automatic agent-side compaction and GoshCoder-initiated `/compact`, which
+    are reported distinctly by origin), falling back to `model/list`'s
+    `contextLimit` before the first update. Cumulative session tokens come
+    separately from `session/tokenUsage.cumulative`.
+  - **Codex** reports per-turn active input context (`last`) separately from
+    cumulative session tokens (`total`); an automatic or manual
+    `contextCompaction` event invalidates the gauge (`UnknownAfterCompaction`)
+    until the next turn reports fresh occupancy.
+  - **Claude Code** reports live turn context from assistant turn usage
+    separately from cumulative session tokens (`result.modelUsage`); a
+    `compact_boundary` system frame invalidates the gauge until the next turn
+    reports fresh post-compaction occupancy.
+  - **ACP agents** (Antigravity, Copilot CLI, Kimi Code CLI, Mistral Vibe,
+    OpenCode) report active context via `usage_update` notifications and
+    cumulative session tokens separately via `PromptResponse.usage` (where
+    reported); `/compact` invalidates cached occupancy until the next update.
+    Kiro reports a percentage only. Grok Build and Devin do not expose context
+    occupancy in a form GoshCoder reads. Until an agent reports its own window
+    size, the denominator is the catalog's estimate.
 
 ### Stopping, and messages while it works
 
@@ -1592,8 +1604,52 @@ and never changes it:
 When a variable sends the work to a key, the first reply says so in the
 conversation as well. When a plan's allowance runs out the turn fails with
 the agent's message; GoshCoder does not switch to another account, another
-provider or pay-as-you-go. Token counts are the agent's own figures (for
-the protocol agents, the size of their context). No cost is shown.
+provider or pay-as-you-go. Token counts are the agent's own figures; no
+fabricated cost (`$0.0000 spent`) is shown on subscription or agent-login
+sessions.
+
+### Usage, allowance and rate-limit reporting
+
+Since 2.2.0, GoshCoder separates five distinct measurements in the sidebar and
+`/status` and never conflates them:
+
+- **Context occupancy:** active tokens currently occupying the model's context
+  window versus its effective limit.
+- **Session token consumption:** cumulative input, output, reasoning and cached
+  tokens consumed during the current session (where reported).
+- **Subscription allowance:** officially reported percentage consumed/remaining
+  and reset times across one or more plan windows (`window`, `weekly`, `5h`,
+  `7d`).
+- **Rate limits:** official request/token rate-limit windows or HTTP `429`
+  `retry-after` windows reported by a provider.
+- **Metered API usage:** dollar spend calculated from documented catalog
+  pricing, shown **only** when billed through an API key — never shown as
+  `$0.0000 spent` on subscription/agent-login sessions.
+
+GoshCoder only reads official protocol frames, documented RPC status calls, and
+standard HTTP response headers. It never queries undocumented provider
+endpoints, extracts stored agent credentials, scrapes account pages, or
+invents remaining percentages or reset times.
+
+| Agent / Provider | Subscription allowance / rate limits | Official interface | Polling & refresh behavior | Unavailable fields |
+| --- | --- | --- | --- | --- |
+| **Muse Code** (`muse-code`) | Reported (`window` & `weekly` % remaining, reset time, tier, quota exhaustion) | `usage/read` RPC, `usage/changed` notification, `quota` error | Event-driven during turns; throttled (≥60 s) idle refresh only while session is open | Dollar spend (subscription) |
+| **Codex** (`codex-cli`) | Reported (`5h` & `7d` windows, % remaining, reset time, plan type) | `account/rateLimits/read` RPC, `account/rateLimits/updated` notification | Event-driven during turns; throttled (≥60 s) idle refresh only while session is open | Dollar spend (subscription) |
+| **Claude Code** (`claude-code`) | Reported when emitted (`five_hour` / `seven_day` or active window utilization, reset time, status) | `rate_limit_event` stream-json event | Purely passive from turn output; **never** spawns background `claude -p` calls to poll | Pre-turn allowance before first event; dollar spend on subscription |
+| **GitHub Copilot CLI** (`copilot-cli`) | Optional (`agentCapabilities.quota`: `quota/status` & `quota/status_update`); otherwise `allowance: unavailable` | ACP (`copilot --acp`) | Zero polling unless server advertises `agentCapabilities.quota` | Universal subscription quota (not in core ACP) |
+| **Kimi Code CLI** (`kimi-cli`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`kimi acp`) | Zero polling unless advertised | Universal subscription quota |
+| **Mistral Vibe** (`mistral-vibe`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`vibe-acp`) | Zero polling unless advertised | Universal subscription quota |
+| **Grok Build** (`grok-build`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`grok agent stdio`) | Zero polling unless advertised | Universal subscription quota; context occupancy |
+| **Devin** (`devin-cli`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`devin acp`) | Zero polling unless advertised | Universal subscription quota; context occupancy |
+| **Antigravity** (`antigravity`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`agy acp`) | Zero polling unless advertised | Universal subscription quota |
+| **Kiro** (`kiro-cli`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`kiro-cli acp`) | Zero polling unless advertised | Universal subscription quota; absolute token counts (% context only) |
+| **OpenCode** (`opencode-cli`) | Optional (`agentCapabilities.quota`); otherwise `allowance: unavailable` | ACP (`opencode acp`) | Zero polling unless advertised | Universal subscription quota |
+| **Native HTTP APIs** (`anthropic`, `openai`, `xai`, `mistral`, gateways, etc.) | Rate-limit headers when sent (`anthropic-ratelimit-unified-5h/7d-*`, `anthropic-ratelimit-*`, `x-ratelimit-*`, `retry-after`) | Standard HTTP response headers on success & error responses | Zero extra requests; cached per `(provider, auth_scope)` using a non-secret SHA-256 credential tag and cleared on `/login` / `/logout` | Plan/subscription allowance (API-key billing) |
+
+Cached allowance snapshots older than 5 minutes are explicitly labeled
+`(stale)` rather than presented as current. Usage refresh errors never
+interrupt active coding turns, and cached data is strictly isolated per
+provider and authentication scope so different accounts are never combined.
 
 ### As the advisor, and with the advisor
 
@@ -2200,22 +2256,178 @@ GoshCoder checks that a justification exists, not that it is right.
 
 ### When the two models disagree
 
-Consecutive `revise` verdicts are counted. An adopted recommendation, a
-`proceed` or any message from you resets the count. At `maxRevisionRounds`
-(default 3) the exchange stops: nothing more is sent to the advisor, gated
-work is held, the primary model is told to stop, and you are shown both
-positions, the advisor's unresolved risks and requested verification, the
-evidence GoshCoder itself recorded, and your options:
+Consecutive `revise` verdicts do not automatically mean a deadlock. Since
+2.2.0, GoshCoder inspects recorded evidence and actual workspace progress
+before advancing the standoff counter:
 
-- reply with a decision or an instruction;
-- `/advisor override`: continue with the primary model's approach, recorded
-  as an override;
-- `/advisor retry`: allow the same number of rounds again;
-- `/advisor off`;
-- or leave it stopped.
+- **Not counted as a deadlock:** an executor that adopted advice and made
+  corrective file edits or ran new checks, an executor awaiting background test
+  results, or an advisor raising a genuinely new defect after earlier changes.
+  An overall safety cap (`3 × maxRevisionRounds`) still bounds runaway revision
+  loops without stalling productive corrective work.
+- **Counted toward a genuine deadlock:** repeated `revise` verdicts with no
+  meaningful file/check progress, explicit rejection of advisory guidance
+  (`reject` / `adopt_partly`), or repeated conflicting technical positions.
 
-Nothing is chosen for you. Together with `maxPerTask` (8) and `maxPerSession`
-(40) this is what bounds the cost of two models that will not agree.
+An adopted recommendation, a `proceed`, or any message from you resets the
+count. At `maxRevisionRounds` (default 3):
+
+- **When the Independent Arbitrator is off (the default):** the exchange stops
+  as before — nothing more is sent to the advisor, gated work is held, the
+  primary model is told to stop, and you are shown both positions, the
+  advisor's unresolved risks and requested verification, the evidence GoshCoder
+  itself recorded, and your options:
+  - reply with a decision or an instruction;
+  - `/advisor override`: continue with the primary model's approach, recorded
+    as an override;
+  - `/advisor retry`: allow the same number of rounds again;
+  - `/advisor off`;
+  - or leave it stopped.
+- **When the Independent Arbitrator is on:** GoshCoder evaluates arbitration
+  eligibility and, if the deadlock is a routine technical dispute within
+  authorized scope, invokes the configured read-only arbitrator (below).
+
+### Independent arbitrator
+
+Since 2.2.0, GoshCoder supports an optional third model role: **Independent
+Arbitrator**, designed so extended autonomous sessions (such as overnight
+8–12 hour Ralph loops) do not halt on routine technical disagreements between
+the primary executor and the advisor.
+
+#### Three-role architecture
+
+| Role | Responsibility | Active during normal work? |
+| --- | --- | --- |
+| **Primary executor** | Implementation, tool execution, testing, debugging, documentation, delivery | Yes |
+| **Advisor** | Plan review, architectural guidance, risk checks, debugging help, final verification | At policy checkpoints |
+| **Independent arbitrator** | Exclusively resolves genuine unresolved technical deadlocks between executor and advisor | **No — strictly dormant** |
+
+The arbitrator is never a continuously running coding agent. It does not edit
+files, execute arbitrary shell commands, or expand project scope. It reuses
+GoshCoder's catalog, provider protocols, external agent bridges, credential
+redactor, and auth/billing pinning — supporting native API models, gateways,
+and read-only-enforced coding agents across any provider family without
+hardcoded model names.
+
+#### Arbitration versus advisor fallback
+
+Arbitration and advisor fallback are strictly separate mechanisms:
+
+- **Arbitration** resolves a genuine technical disagreement between the
+  primary executor and the advisor.
+- **Advisor fallback** (`onUnavailable: fallback`) handles an unavailable
+  advisor (exhausted quota, expired auth, provider outage, persistent network
+  failure, repeated timeout, invalid response).
+
+GoshCoder never silently substitutes the arbitrator as a fallback advisor,
+never rotates accounts, and never silently switches from subscription usage to
+metered API billing.
+
+#### Evidence package and two-step review
+
+When arbitration triggers, GoshCoder constructs a bounded, redacted evidence
+package containing:
+
+- Original user requirements and authorized workspace/trust scope.
+- Relevant architectural constraints and project instructions.
+- The executor's position (proposed approach, alternatives, recorded responses).
+- The advisor's position and outstanding objections/gates.
+- Relevant working-tree diff, workspace state, and named file excerpts.
+- Objective evidence clearly separated from model assertions: confirmed checks,
+  failed or pending checks, and evidence freshness status.
+- Prior attempts to resolve the dispute and applicable safety constraints.
+
+All values in `auth.json`, credential environment variables, and key-shaped
+strings are stripped by `Redactor`, and secret files (`.env`, private keys,
+etc.) are never attached. When `independentReview` is enabled (`significant` or
+`always`), the arbitrator runs in two steps: first writing an independent
+assessment from the objective evidence alone, then seeing both models'
+positions to render its verdict.
+
+#### Structured verdicts and applying decisions
+
+The arbitrator must return either the strict 8-section structured format or a
+strict JSON object with the same fields, choosing one of six outcomes:
+
+| Outcome | Effect when valid and within safety boundaries |
+| --- | --- |
+| `uphold_advisor` | Lifts standoff pause, keeps `Gate::FinalReview` and fresh verification required, queues corrective actions to executor |
+| `uphold_executor` | Records justification; proceeds **only** if no failed, stale, or unverified checks and no additional verification are pending — otherwise preserves mandatory verification |
+| `require_corrective_work` | Lifts standoff pause, sends concrete corrective actions and required verification to executor, requires fresh review before completion |
+| `recommend_alternative` | Lifts standoff pause, sends bounded alternative approach and required verification to executor, requires fresh review |
+| `require_additional_evidence` | Lifts standoff pause, sends required tests/evidence collection to executor, requires fresh review |
+| `escalate_to_user` | Keeps standoff paused for the user's decision |
+
+Every verdict requires technical reasoning, supporting evidence, outstanding
+risks, required corrective actions (for corrective/alternative outcomes),
+required verification, `may_continue`, and `needs_human_authorization`.
+Arbitrator output is treated as **untrusted model-generated advice**, never
+privileged system instructions. Malformed, partial, unsupported, or
+contradictory verdicts (such as `escalate_to_user` with `may_continue=yes`)
+always **fail closed** to pausing for the user and are never treated as
+approval.
+
+Decisions are bound to `(dispute_key, evidence_stamp)`. A materially changed
+implementation or new test failure can be reconsidered, but an identical
+unchanged dispute will not repeatedly consume arbitration requests.
+
+#### Hard safety boundaries
+
+The arbitrator can resolve ordinary engineering trade-offs inside authorized
+scope, and can **never** override:
+
+- User approval requirements (`requireApproval` on high-risk operations) or an
+  advisor `escalate` verdict.
+- Workspace confinement, agent permission modes, or `/trust` project trust.
+- Provider security restrictions, subscription usage limits, or pinned
+  authentication/billing sources.
+- Credential protection and secret redaction.
+- Mandatory verification: an arbitrator **cannot** turn a failed test into a
+  passed test, waive stale checks, or declare unverified code changes verified.
+- Explicit user instructions, destructive approvals, or external/hardware
+  authorizations.
+
+**Read-only agent enforcement:** external coding agents that cannot guarantee
+read-only behavior through supported interfaces (`antigravity`, `kiro-cli`,
+`opencode-cli`) are **refused** as arbitrators both in configuration and at
+session start (`holds_to_reading()` check). Muse Code (`denyUnmatched` +
+`:read-only`, enforced even on resume fallback), Codex (`sandbox: read-only`),
+Claude Code (`Read`/`Glob`/`Grep` only), Copilot CLI (`--deny-tool=shell
+--deny-tool=write`), and asking-enforced agents (`kimi-cli`, `mistral-vibe`,
+`grok-build`, `devin-cli`) are permitted subject to their documented read-only
+guards.
+
+#### Ralph integration, durability and cancellation
+
+- A Ralph iteration never completes while arbitration, corrective work,
+  mandatory verification, or advisory objections remain unresolved.
+- When arbitration resolves a dispute with `continue_work` or
+  `resolved_proceed`, GoshCoder automatically continues the active Ralph
+  iteration, runs fresh verification, and advances to the next iteration once
+  the advisor confirms the fresh evidence.
+- Loop identity, iteration number, held `<promise>COMPLETE</promise>` claim
+  (`claimedIteration`), pending objections, consultation and arbitration
+  budgets, standoff state, and arbitration history persist across context
+  compaction, session continuation (`-continue` / `/resume`), application
+  restart, and external agent restarts. Reopening a session never resets
+  budgets or unresolved dispute state.
+- Pressing `Esc`, `Ctrl+C`, `/advisor cancel`, or leaving chat cancels any
+  in-flight arbitration immediately and prevents any post-cancel follow-up turn.
+
+#### Arbitrator settings and defaults
+
+| Setting (`arbitrator.*`) | Default | Range / Values |
+| --- | --- | --- |
+| `enabled` | `false` | `true` / `false` (off until explicitly enabled) |
+| `provider` | `""` | Any catalog provider (excluding non-read-only agents) |
+| `model` | `""` | Any model on `provider` (discovered from catalog) |
+| `auth` | pinned | `oauth-login`, `stored-key`, `environment`, `gateway`, `ambient`, `agent-login` |
+| `thinking` | unset | Model-supported reasoning effort |
+| `maxPerTask` | `5` | `1–50` |
+| `maxPerSession` | `10` | `1–100` |
+| `maxAttemptsPerDispute` | `1` | `1–3` |
+| `timeoutSeconds` | `180` | `10–1,800` |
+| `onUnavailable` | `pause` | `pause` (pause for user) or `escalate` (escalate directly to user) |
 
 ### Evidence that goes stale
 
@@ -2578,19 +2790,25 @@ to show, and GoshCoder does not invent one.
 | Command | Does |
 | --- | --- |
 | `/advisor` | the settings panel (fullscreen), or a summary (line mode) |
-| `/advisor on`, `/advisor off` | turn it on or off |
+| `/advisor on`, `/advisor off` | turn the advisor on or off |
 | `/advisor model [provider/model]` | choose the advisor |
 | `/advisor policy [name]` | `disabled`, `on-demand`, `balanced`, `strict`, `custom` |
 | `/advisor consult [question]` | ask the advisor yourself; never refused by a gate or the revision limit, counted like any other |
-| `/advisor status` | models, sign-in, what is waiting, stale evidence, usage |
+| `/advisor status` | models, sign-in, allowance (where reported), what is waiting, stale evidence, usage, arbitrator status |
 | `/advisor history [n]` | list consultations, or show number *n* in full |
-| `/advisor test` | check the connection and how it is billed |
+| `/advisor test` | check the advisor connection and how it is billed |
 | `/advisor retry` | try a paused consultation again, or allow more revision rounds |
 | `/advisor override` | let the waiting step proceed once, or keep the primary model's approach |
-| `/advisor cancel` | stop a consultation in progress |
-| `/advisor reset [settings]` | forget this session's advisory history, or the saved settings |
+| `/advisor cancel` | stop a consultation or arbitration in progress |
+| `/advisor reset [settings]` | forget this session's advisory/arbitration history, or the saved settings |
 | `/advisor settings` | every setting, its key and where its value comes from |
-| `/advisor set [--project] <key> <value>`, `/advisor unset [--project] <key>` | change one setting without the panel |
+| `/advisor set [--project] <key> <value>`, `/advisor unset [--project] <key>` | change one setting without the panel (`arbitrator.*` keys supported) |
+| `/advisor arbitrator on \| off` | enable or disable the independent arbitrator |
+| `/advisor arbitrator model [provider/model]` | choose the arbitrator model (refuses non-read-only external agents) |
+| `/advisor arbitrator test` | send a one-word connection test to the arbitrator and report billing |
+| `/advisor arbitrator status` | show arbitrator model, pinned auth, standby/active state, budgets, allowance |
+| `/advisor arbitrator history [n]` | list arbitrations, or show arbitration *n* with reasoning, evidence, corrective actions and independent assessment |
+| `/advisor arbitrator set [--project] <key> <value>`, `unset` | shorthand for `arbitrator.<key>` settings |
 
 Saying it in words works too: a prompt such as "ask the advisor whether this
 schema is sane" or "get a second opinion on the locking" makes a consultation
@@ -2609,19 +2827,35 @@ where your code is sent. Until then the panel says the file is being ignored.
 Project values override global ones key by key, and `/advisor settings` shows
 which is which.
 
+Example for an unattended overnight Ralph session (such as extended OS or
+systems development with Muse Code primary, Claude Code Opus strict advisor,
+and Codex read-only independent arbitrator):
+
 ```json
 {
   "enabled": true,
-  "provider": "codex-cli",
-  "model": "default",
+  "provider": "claude-code",
+  "model": "opus",
   "auth": "agent-login",
   "thinking": "high",
-  "policy": "balanced",
+  "policy": "strict",
   "independentReview": "significant",
-  "maxPerTask": 8,
+  "maxPerTask": 80,
+  "maxPerSession": 200,
   "maxRevisionRounds": 3,
   "onUnavailable": "pause",
-  "protectedPaths": ["migrations/", "*.pem"]
+  "protectedPaths": ["migrations/", "*.pem"],
+  "arbitrator": {
+    "enabled": true,
+    "provider": "codex-cli",
+    "model": "default",
+    "auth": "agent-login",
+    "maxPerTask": 5,
+    "maxPerSession": 10,
+    "maxAttemptsPerDispute": 1,
+    "timeoutSeconds": 180,
+    "onUnavailable": "pause"
+  }
 }
 ```
 
@@ -2640,25 +2874,31 @@ here; `auth` names a kind of credential, not a secret.
   since the end of the agent's turn is all there is to hold: see
   [Ralph loops on an agent](#ralph-loops-on-an-agent). For either, the
   completion marker closes a loop only when nothing the policy requires is
-  owed.
+  owed — including any unresolved arbitration, arbitrator-ordered corrective
+  work, or required verification — and a held completion claim
+  (`claimedIteration`) persists across application restart.
 - **Sessions.** Every consultation, the independent assessment, each answer,
-  override and disagreement is written to the session file as a
+  override, disagreement/standoff, arbitration first step, arbitration verdict,
+  and arbitration failure is written to the session file as a
   `goshcoder.advisor` custom entry, which pi ignores and GoshCoder reads back
-  on `-continue` and `/resume`: history, totals, and a `revise` that was still
-  unanswered.
-- **Compaction.** The advisory record does not depend on the conversation.
-  Once a compaction removes the original exchange, the decisions are restated
-  to the primary model from the record.
+  on `-continue` and `/resume`: history, totals, task/session consultation and
+  arbitration budgets, unresolved standoff state, and unanswered objections all
+  survive restart.
+- **Compaction.** The advisory and arbitration record does not depend on the
+  conversation. Once a compaction removes the original exchange, decisions and
+  outstanding requirements are restated to the primary model from the record.
 - **Switching the primary model or provider** changes nothing about the
-  advisor, which is configured and pinned separately.
+  advisor or arbitrator, which are configured and pinned separately.
 - **Project instructions and skills** apply to the primary model as before,
-  and the project's instructions are part of what the advisor is shown.
-- **`goshcoder run`** uses the advisor only with `-advisor`, or with
-  `nonInteractive` set; `-advisor=false` turns it off for one session either
-  way. A run that reaches a pause or a disagreement stops with a message that
-  says so and a non-zero status, since there is nobody to ask.
-- **Gateways** (OmniRoute, Aperture) work on either side, and are reported as
-  gateways.
+  and the project's instructions are part of what the advisor and arbitrator
+  are shown.
+- **`goshcoder run`** uses the advisor (and arbitrator, if enabled) only with
+  `-advisor`, or with `nonInteractive` set; `-advisor=false` turns it off for
+  one session either way. A run that reaches an unresolved pause or user
+  escalation stops with a message that says so and a non-zero status, since
+  there is nobody to ask.
+- **Gateways** (OmniRoute, Aperture) work for primary, advisor, and arbitrator,
+  and are reported as gateways.
 
 ### What it costs
 
@@ -2706,7 +2946,11 @@ assumes the answer.
 | What is counted (2.1.1): a refusal is not being sent back; waiting for a check still running uses none of the three | the same |
 | What is the project's (2.1.1): a test run logged under ignored output, under output where nothing is tracked, to an untracked log; under a directory where the project keeps files; to a tracked log; the fingerprint while output keeps changing | tests in a real git repository (`git_says_whether_what_a_command_wrote_is_the_projects`, `output_a_running_test_keeps_writing_does_not_move_the_fingerprint`, `a_review_rests_on_the_tests_not_on_a_listing_of_hashes` in `src/advisor_runtime.rs`) |
 | An advisor that uses a tool (2.1.1): an agent that reads and is heard, one that does more and is corrected once, one that does it twice, a model that writes a tool call | unit tests with a scripted agent through the real bridge (`src/advisor.rs`), and through a session (`src/advisor_runtime.rs`) |
-| **In real use** | Claude Code (Opus) as the advisor through its own sign-in, to Muse Code, under Strict in a Ralph loop on Windows: see the table under [How the agents are tested](#how-the-agents-are-tested). The rows above use scripted responses and stand-ins |
+| Independent arbitration (2.2.0): genuine disagreement vs productive corrective work, all six verdict outcomes, strict 8-section & JSON fail-closed parsing, security boundaries (failed/stale/unverified checks, high-risk approval, advisor `escalate`, unsafe read-only agent refusal), timeouts/auth/quota/budget/duplicate handling, cancellation, session-restart budget & claim persistence, disabled-arbitration parity | unit & integration tests across `src/advisor.rs`, `src/advisor_policy.rs`, `src/advisor_runtime.rs`, `src/advisor_ui.rs`, `src/agents.rs` |
+| Usage, allowance & context accounting (2.2.0): Muse Code `usage/read` + `usage/changed` + `:read-only` resume fallback, Codex `account/rateLimits/read` + `contextCompaction` + `last` vs `total`, Claude `rate_limit_event` + `compact_boundary` + zero polling, ACP `usage_update` vs `PromptResponse.usage` + optional `agentCapabilities.quota`, native HTTP rate-limit headers & account isolation, sidebar rendering across terminal sizes (`80×24`..`160×45`) | unit & bridge tests in `src/agents*.rs`, `src/providers.rs`, `src/advisor_ui.rs` |
+| Combined GoshDOS end-to-end & native HTTP arbitration scenarios (2.2.0): 16-step plan review, background tests, genuine deadlock, read-only arbitration, corrective implementation, auto compaction, live allowance reporting, Ralph iteration 2 completion, and `-continue` restart durability | two full-binary end-to-end tests in `tests/driven_agents.rs` (`goshdos_end_to_end_arbitration_ralph_compaction_and_resume` and `native_models_end_to_end_arbitration_and_ralph_completion`) |
+| Extended overnight stress & real-time soak (2.2.0): 105+ Ralph iterations, 250+ consultations, 21 arbitrations, 1,050+ tool calls, bounded memory assertions, repeated parallel concurrency stress, and a 60+ minute real-time soak of the compiled `2.2.0` binary against stand-in agents | `extended_overnight_stress_100_ralph_iterations_arbitrations_compaction_and_restart` (`src/advisor_runtime.rs`) and real-time soak harness |
+| **In real use** | Claude Code (Opus) as the advisor through its own sign-in, to Muse Code, under Strict in a Ralph loop on Windows: see the table under [How the agents are tested](#how-the-agents-are-tested). The 2.2.0 arbitration and usage-reporting suites use deterministic protocol stand-ins and local mock HTTP servers; live real-account arbitration and allowance polling have not been run in CI without authorized provider accounts |
 
 ### Limits worth knowing
 
@@ -2733,16 +2977,21 @@ assumes the answer.
   with the agent's word for how it ended.
 - A Ralph loop on a coding agent is one task for `maxPerTask` while it runs
   on, so under a policy that reviews every iteration it stops for you when
-  that limit is reached.
+  that limit is reached unless you raise `maxPerTask` (e.g., 80 for overnight
+  runs).
 - Rewording a proposal makes it a different decision, so a model that
   alternates between two wordings is asked about again each time, until the
   limits stop it.
 - Your own `/advisor consult` is never refused, and counts toward the
   session's totals.
-- The per-session limit counts consultations since the session was opened;
-  revision rounds and a disagreement in progress are not carried across
-  closing and reopening a session, where your next message decides.
-- Two-step review doubles the requests of the consultations it applies to.
+- Since 2.2.0, session consultation/arbitration budgets, unresolved standoff
+  state, unanswered objections, arbitration history, and Ralph held completion
+  claims persist across closing and reopening a session (`-continue` /
+  `/resume`).
+- Two-step review doubles the requests of the consultations and arbitrations
+  it applies to.
+- External coding agents that cannot enforce read-only execution from outside
+  (`antigravity`, `kiro-cli`, `opencode-cli`) are refused as arbitrators.
 
 ## MCP servers
 
@@ -3144,6 +3393,21 @@ the reason. What remains worth knowing:
   from pi) is used until it expires and then reported, not refreshed.
 - Pictures are attached by path only: nothing is read from the clipboard,
   nothing is resized, and a picture over 5 MB is refused.
+- Independent arbitration and subscription usage reporting (2.2.0):
+  - Subscription allowance reporting depends strictly on each coding agent's
+    official interface. Muse Code (`usage/read` / `usage/changed`), Codex
+    (`account/rateLimits/read` / `account/rateLimits/updated`), and Claude Code
+    (`rate_limit_event` passively during turns) expose official quota/rate-limit
+    signals; standard ACP does not include a universal subscription quota RPC,
+    so the eight ACP-driven agents display `allowance: unavailable` unless the
+    agent explicitly advertises `agentCapabilities.quota`.
+  - External agents that cannot enforce read-only behavior from outside
+    (`antigravity`, `kiro-cli`, `opencode-cli`) are refused as arbitrators.
+  - All 2.2.0 arbitration, allowance-reporting, GoshDOS end-to-end, accelerated
+    105-iteration stress, and 60+ minute real-time soak tests exercise the
+    compiled `goshcoder` binary against deterministic protocol stand-ins and a
+    local mock OpenAI-compatible HTTP server; live third-party provider accounts
+    were not run during automated verification.
 
 ## Deviations from pi
 

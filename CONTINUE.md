@@ -29,24 +29,24 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.1.1 (2026-12-10): see **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.2.0 (2026-12-10): see **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.1.1 is two fixes found in real use (Muse Code at work
-on Windows with Claude Code advising, under Strict, in a Ralph loop): an
-agent that is the advisor may read, and what a command line is taken to be.
-2.1.0 is a fix to the advisor's end-of-turn review, to Ralph loops and
-to the coding agents GoshCoder runs; neither adds anything to the two ways
-2.0.0 leaves of reaching a model. The entries below are a record of each
-release as it stood: where an older one says no real agent had been run,
-that was so then. The
-handbook is still the 0.7.0 edition, plus the two Advisor units and their
-screenshots, which describe the advisor as 1.0.0 ships it, the agents unit,
-which describes 1.3.0, and its units on logins, providers and web search,
-which were brought to 2.0.0; what the Ralph, Advisor and agents units say
-of a turn's end, of loops on an agent and of commands left running, and
-the troubleshooting entries for the new notices, were brought to 2.1.0, and
-to 2.1.1 for the two fixes. Its **Audit findings** chapter ends every
-finding with its resolution.
+overhaul** below. 2.2.0 adds an optional read-only **Independent Arbitrator**
+(dormant during normal work; steps in only on genuine unresolved
+executor–advisor technical deadlocks), fixes confirmed unattended
+long-running reliability defects (false disagreement, session-restart budget
+wiping, Ralph held completion claims, cancellation gaps, Muse read-only
+resume enforcement, memory bounds), and adds official-interface coding agent
+subscription allowance, rate-limit, and separated context/session-token
+reporting across all eleven external agent bridges and native HTTP providers.
+Neither arbitration nor usage reporting adds unofficial endpoints or weakens
+2.0.0's authentication and billing boundaries. The entries below are a record
+of each release as it stood: where an older one says no real agent had been
+run, that was so then. The handbook (`docs/handbook/index.html`) includes the
+2.2.0 Independent Arbitrator unit, updated Advisor/Ralph/Agents/Usage sections,
+new screenshots (`arbitrator-settings.png`, `usage-sidebar.png`,
+`arbitration-lifecycle.png`), and updated troubleshooting entries. Its **Audit
+findings** chapter ends every finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -429,6 +429,99 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.2.0, 2026-12: independent arbitration, unattended reliability and official-interface usage reporting
+
+Three tightly scoped additions/fixes targeting reliable 8–12+ hour unattended
+autonomous sessions (such as GoshDOS development with Muse Code primary,
+Claude Code Opus strict advisor, and a Ralph loop), while keeping the existing
+feature freeze intact:
+
+**1. Independent Arbitrator (third read-only role).**
+
+- **Settings & config (`src/advisor.rs`, `src/advisor_ui.rs`):** `ArbitratorSettings`
+  lives under `advisor.json` / trusted `.goshcoder/advisor.json` (`arbitrator`
+  object, disabled by default: `enabled: false`, `maxPerTask: 5`,
+  `maxPerSession: 10`, `maxAttemptsPerDispute: 1`, `timeoutSeconds: 180`,
+  `onUnavailable: "pause"`). Reuses catalog discovery, pinned `AuthMechanism`,
+  `Redactor`, and external agent bridges without hardcoding model names.
+  Strictly separate from `onUnavailable: fallback`.
+- **Genuine disagreement classification (`src/advisor_policy.rs`):**
+  `Tracker::consulted` distinguishes productive corrective work (code/check
+  progress between revisions, pending background checks, new defects) from
+  genuine deadlocks (repeated revisions without progress, explicit rejection,
+  conflicting technical stances), with a `3 × maxRevisionRounds` safety cap.
+- **Bounded redacted context & strict fail-closed verdicts (`src/advisor.rs`,
+  `src/advisor_policy.rs`, `src/advisor_runtime.rs`):**
+  `build_arbitration_brief` assembles requirements, scope, constraints, both
+  model positions, diffs, workspace state, split confirmed vs failed/pending
+  checks, freshness, prior attempts, files, and safety rules through
+  `Redactor`, using two-step independent review when `independentReview != Off`.
+  `parse_arbitration_verdict` strictly validates the 8-section or strict JSON
+  format across 6 outcomes (`uphold_advisor`, `uphold_executor`,
+  `require_corrective_work`, `recommend_alternative`,
+  `require_additional_evidence`, `escalate_to_user`); malformed, partial, or
+  contradictory outputs fail closed to `PauseForUser`.
+- **Hard invariants to keep:** `Tracker::apply_arbitration` NEVER waives
+  `requireApproval` on high-risk operations, advisor `Status::Escalate`,
+  failed/stale checks, or unverified modified files (`has_unverified_changes`).
+  On `ContinueWork`, `Task.arbitration_review_owed = true` and `Gate::FinalReview`
+  is explicitly inserted so a Ralph `<promise>COMPLETE</promise>` cannot bypass
+  arbitrator-ordered work even on <3 changed files. `supports_safe_arbitration`
+  and `Bridge::start_turn` (`-arbitrator` suffix) refuse `antigravity`,
+  `kiro-cli`, `opencode-cli`, and any session where `!session.holds_to_reading()`.
+  Decisions are bound to `(dispute_key, evidence_stamp)` inside bounded
+  `Task.disputes` (`MAX_TRACKED_KEYS = 256`).
+
+**2. Unattended reliability & Ralph durability fixes.**
+
+- **Session resumption (`src/advisor_runtime.rs`):** replaying
+  `goshcoder.advisor` entries now restores task/session consultation &
+  arbitration counts, standoff state, and arbitration history so `-continue` /
+  `/resume` never silently resets budgets or unresolved disputes.
+- **Ralph held completion claims (`src/ralph.rs`, `src/ralph_runtime.rs`):**
+  `RalphState::claimed_iteration` (`claimedIteration` in `.ralph/<name>.json`)
+  persists across restart so a loop whose completion claim was held for
+  arbitration or final review closes cleanly once settled after restart.
+- **Cancellation (`src/main.rs`, `src/advisor_runtime.rs`):** `leave_chat()`
+  cancels in-flight `advisor_job` and `prepared.advisor.cancel()`;
+  `review_plan_for_agent` and `run_arbitration` check `CancellationToken` and
+  `generation` before and after provider work so cancelled arbitrations never
+  queue follow-up turns.
+- **Read-only & UI hardening (`src/agents_muse.rs`, `src/ui.rs`, `src/agents.rs`):**
+  `MuseDriver` resume fallback on `:read-only` sessions calls
+  `session/setApprovalMode(mode="denyUnmatched")`; `render_advisor_panel`
+  adjusts viewport scrolling so `↑ N more` / `↓ N more` indicators never
+  overwrite the selected row; `Bridge.contexts` is capped at 128 entries.
+
+**3. Official-interface usage, allowance & context reporting.**
+
+- **Strict separation (`src/agents.rs`, `src/providers.rs`, `src/advisor_ui.rs`,
+  `src/main.rs`):** `SessionTokens`, `AllowanceWindow`, `AllowanceKind`
+  (`Reported`, `RateLimits`, `Unavailable`), and `AllowanceSnapshot` keep active
+  context occupancy, cumulative session tokens, subscription allowance windows,
+  rate limits, and metered API spend completely distinct. Subscription/agent
+  sessions never print `$0.0000 spent`; snapshots older than 5 minutes show
+  `(stale)`.
+- **Driver interfaces:** `agents_muse.rs` (`usage/read`, `usage/changed`,
+  `quota`, `session/tokenUsage.cumulative` vs `session/contextUsage`),
+  `agents_codex.rs` (`account/rateLimits/read`, `account/rateLimits/updated`,
+  `contextCompaction`, `last` vs `total`), `agents_claude.rs` (`rate_limit_event`
+  passively, `supports_allowance_refresh() == false` so `-p` is never polled,
+  `compact_boundary`, live turn context vs `result.modelUsage`),
+  `agents_acp.rs` (`usage_update` live context vs `PromptResponse.usage`
+  cumulative tokens, `/compact` invalidation, optional `agentCapabilities.quota`
+  only when advertised), and `providers.rs` (`anthropic-ratelimit-*`,
+  `x-ratelimit-*`, `retry-after` cached per non-secret truncated SHA-256
+  `auth_scope`, capped at 64 entries, cleared on auth changes).
+- **Verification:** unit/security/driver/UI tests across all touched modules,
+  two full-binary end-to-end tests in `tests/driven_agents.rs` (16-step GoshDOS
+  Muse+Claude+Codex scenario + native OpenAI-compatible HTTP arbitration
+  scenario), 105-iteration overnight stress test, repeated parallel concurrency
+  stress, 60+ minute real-time soak of the compiled `2.2.0` binary against
+  stand-ins, and before/after performance benchmarks. All 2.2.0 arbitration and
+  allowance tests use deterministic stand-ins and local mock HTTP servers (no
+  live paid accounts were exercised in automated testing).
 
 ### 2.1.1, 2026-12: an advisor that reads is heard, and a hash is not a test
 
