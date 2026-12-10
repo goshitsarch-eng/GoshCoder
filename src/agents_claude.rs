@@ -68,9 +68,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
-        Finish, Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd,
-        ToolStart,
+        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind,
+        Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
+        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
+        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_relay::{self, Asked, Relay, Respond},
     agents_rpc::{lock, text},
@@ -264,6 +265,8 @@ struct Shared {
     session: Mutex<String>,
     cwd: PathBuf,
     fold: Mutex<Fold>,
+    context: Mutex<ContextUsage>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     /// Whether Claude Code has the session: it has said so, or ended a turn
     /// in it.
     known: AtomicBool,
@@ -274,6 +277,12 @@ struct Shared {
     /// still be on its way out; what it says and its ending are not the
     /// session's any more.
     run: AtomicU64,
+}
+
+impl LiveContext for Shared {
+    fn context(&self) -> ContextUsage {
+        *lock(&self.context)
+    }
 }
 
 impl Shared {
@@ -324,6 +333,13 @@ impl Shared {
                         .get("compact_metadata")
                         .and_then(|metadata| metadata.get("pre_tokens"))
                         .and_then(Value::as_u64);
+                    lock(&self.fold).usage = llm::Usage::default();
+                    let snapshot = {
+                        let mut ctx = lock(&self.context);
+                        ctx.occupancy = ContextOccupancy::UnknownAfterCompaction;
+                        *ctx
+                    };
+                    self.emit(Event::Context(snapshot));
                     self.emit(Event::Notice(match before {
                         Some(tokens) => {
                             format!("{NAME} compacted its context, which held {tokens} tokens.")
@@ -333,6 +349,11 @@ impl Shared {
                 }
                 _ => {}
             },
+            "rate_limit_event" => {
+                if let Some(snapshot) = parse_claude_rate_limit_event(line, now_epoch_ms()) {
+                    *lock(&self.allowance) = Some(snapshot);
+                }
+            }
             "stream_event" if !nested => self.streamed(line.get("event")),
             "assistant" if !nested => self.said(line.get("message")),
             "user" if !nested => self.returned(line.get("message")),
@@ -401,7 +422,20 @@ impl Shared {
                 fold.speaking = false;
             }
             if let Some(usage) = message.and_then(|message| message.get("usage")) {
-                fold.usage = usage_of(usage);
+                let u = usage_of(usage);
+                let active_context = u
+                    .input
+                    .saturating_add(u.cache_read)
+                    .saturating_add(u.cache_write);
+                fold.usage = u;
+                if active_context > 0 {
+                    let snapshot = {
+                        let mut ctx = lock(&self.context);
+                        ctx.occupancy = ContextOccupancy::Measured(active_context);
+                        *ctx
+                    };
+                    events.push(Event::Context(snapshot));
+                }
             }
             for block in message
                 .and_then(|message| message.get("content"))
@@ -532,7 +566,14 @@ impl Shared {
             self.emit(Event::Notice(notice));
         }
         if let Some(window) = context_window(line) {
+            {
+                let mut ctx = lock(&self.context);
+                ctx.window = Some(window);
+            }
             self.emit(Event::Window(window));
+        }
+        if let Some(tokens) = claude_session_tokens(line) {
+            self.emit(Event::SessionTokens(tokens));
         }
         self.abandon_requests("The turn is over.");
         self.emit(Event::Finished(Finish { outcome, usage }));
@@ -945,6 +986,133 @@ impl Asked for Shared {
 // ---------------------------------------------------------------------------
 // Driver, session and control
 
+/// Parses Claude Code's official `rate_limit_event` stream-json frame into an
+/// [`AllowanceSnapshot`]. Supports both flat `rate_limit_info` fields and
+/// `unifiedWindows` / `windows` arrays without fabricating missing values.
+fn parse_claude_rate_limit_event(line: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
+    let info = line.get("rate_limit_info").unwrap_or(line);
+    if !info.is_object() {
+        return None;
+    }
+    let map_type = |raw: &str| -> String {
+        match raw {
+            "five_hour" | "5h" => "5h".to_owned(),
+            "seven_day" | "7d" => "7d".to_owned(),
+            "seven_day_opus" => "7d opus".to_owned(),
+            "seven_day_sonnet" => "7d sonnet".to_owned(),
+            "overage" => "overage".to_owned(),
+            "" => "limit".to_owned(),
+            other => other.replace('_', " "),
+        }
+    };
+    let normalize_pct = |raw: f64| -> f64 {
+        if (0.0..=1.0).contains(&raw) {
+            raw * 100.0
+        } else {
+            raw.clamp(0.0, 100.0)
+        }
+    };
+    let mut windows = Vec::new();
+    let parse_entry = |entry: &Value| -> Option<AllowanceWindow> {
+        let label = map_type(&text(Some(entry), "rateLimitType"));
+        let status = text(Some(entry), "status");
+        let rate_limited = matches!(status.as_str(), "rejected" | "rate_limited" | "exhausted");
+        let resets_at = entry
+            .get("resetsAt")
+            .or_else(|| entry.get("resets_at"))
+            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        if let Some(util) = entry
+            .get("utilization")
+            .or_else(|| entry.get("usedPercent"))
+            .and_then(Value::as_f64)
+        {
+            return Some(AllowanceWindow::from_used_percent(
+                label,
+                normalize_pct(util),
+                resets_at,
+                rate_limited,
+            ));
+        }
+        if rate_limited || resets_at.is_some() || !status.is_empty() {
+            return Some(AllowanceWindow {
+                label,
+                used_percent: None,
+                remaining_percent: None,
+                resets_at,
+                rate_limited,
+            });
+        }
+        None
+    };
+
+    if let Some(list) = info
+        .get("unifiedWindows")
+        .or_else(|| info.get("windows"))
+        .and_then(Value::as_array)
+    {
+        for entry in list {
+            if let Some(w) = parse_entry(entry) {
+                windows.push(w);
+            }
+        }
+    }
+    if windows.is_empty()
+        && let Some(w) = parse_entry(info)
+    {
+        windows.push(w);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let status = text(Some(info), "status");
+    let note = match status.as_str() {
+        "allowed_warning" => Some("approaching limit".to_owned()),
+        "rejected" | "rate_limited" => Some("rate limited".to_owned()),
+        _ => None,
+    };
+    let has_percent = windows.iter().any(|w| w.remaining_percent.is_some());
+    Some(AllowanceSnapshot {
+        provider: PROVIDER_ID.to_owned(),
+        auth_scope: "agent-signin".to_owned(),
+        kind: if has_percent {
+            AllowanceKind::Reported
+        } else {
+            AllowanceKind::RateLimits
+        },
+        plan_label: None,
+        windows,
+        note,
+        fetched_at_ms: now_ms,
+        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+    })
+}
+
+/// Extracts cumulative token counts from Claude Code's `result.modelUsage`
+/// (summed across models in the session) when reported. Never derives cost or
+/// subscription allowance from token counts.
+fn claude_session_tokens(result: &Value) -> Option<SessionTokens> {
+    let models = result.get("modelUsage").and_then(Value::as_object)?;
+    let mut tokens = SessionTokens::default();
+    for entry in models.values() {
+        let count = |name: &str| entry.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let input = count("inputTokens");
+        let output = count("outputTokens");
+        let cache_read = count("cacheReadInputTokens");
+        let cache_write = count("cacheCreationInputTokens");
+        tokens.input = tokens.input.saturating_add(input);
+        tokens.output = tokens.output.saturating_add(output);
+        tokens.cache_read = tokens.cache_read.saturating_add(cache_read);
+        tokens.cache_write = tokens.cache_write.saturating_add(cache_write);
+        tokens.total = tokens.total.saturating_add(
+            input
+                .saturating_add(output)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write),
+        );
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
 /// Claude Code, run as `claude -p` with JSON on its standard streams.
 pub struct ClaudeDriver {
     launcher: Launcher,
@@ -954,6 +1122,8 @@ pub struct ClaudeDriver {
     helper: PathBuf,
     /// How long a run asked to finish is given before it is ended.
     stop_grace: Duration,
+    /// Cached rate-limit / utilization snapshot from official `rate_limit_event` frames.
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
 }
 
 impl ClaudeDriver {
@@ -973,6 +1143,7 @@ impl ClaudeDriver {
             relay,
             helper: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("goshcoder")),
             stop_grace: Duration::from_secs(3),
+            allowance: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -999,6 +1170,14 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn allowance(&self) -> Option<AllowanceSnapshot> {
+        lock(&self.allowance).clone()
+    }
+
+    fn clear_allowance(&self) {
+        *lock(&self.allowance) = None;
+    }
+
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
         let cwd = std::path::absolute(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
         let resumed = spec.resume.is_some();
@@ -1012,6 +1191,8 @@ impl Driver for ClaudeDriver {
             session: Mutex::new(session),
             cwd: cwd.clone(),
             fold: Mutex::new(Fold::default()),
+            context: Mutex::new(ContextUsage::default()),
+            allowance: Arc::clone(&self.allowance),
             known: AtomicBool::new(resumed),
             noise: Mutex::new(VecDeque::new()),
             run: AtomicU64::new(0),
@@ -1376,6 +1557,10 @@ impl ClaudeSession {
 impl Session for ClaudeSession {
     fn id(&self) -> String {
         lock(&self.shared.session).clone()
+    }
+
+    fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+        Some(Arc::clone(&self.shared) as Arc<dyn LiveContext>)
     }
 
     fn send(&mut self, message: &str, effort: &str) -> Result<Running, Failure> {
@@ -2602,5 +2787,103 @@ mod tests {
         assert!(!agents::installed(PROVIDER_ID, &nowhere));
         assert_eq!(effort_name("minimal"), "low");
         assert_eq!(effort_name("max"), "max");
+    }
+
+    #[test]
+    fn claude_compact_boundary_marks_context_unknown_after_compaction() {
+        let fake = fake(
+            Arc::new(|_, say| {
+                say(json!({"type": "system", "subtype": "init", "session_id": "s-compact"}));
+                say(json!({
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "session_id": "s-compact",
+                    "compact_metadata": {"trigger": "auto", "pre_tokens": 180_000}
+                }));
+                say(json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "session_id": "s-compact",
+                    "modelUsage": {"claude-opus-4-6": {"inputTokens": 0, "outputTokens": 0, "contextWindow": 200_000}}
+                }));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let running = session.send("continue", "").expect("turn");
+        let events = collect(&running.events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Context(usage) if usage.occupancy == agents::ContextOccupancy::UnknownAfterCompaction
+            )),
+            "Claude compact_boundary must emit UnknownAfterCompaction: {events:?}"
+        );
+    }
+
+    #[test]
+    fn claude_captures_rate_limit_event_separates_session_tokens_and_never_polls() {
+        let now_secs = agents::now_epoch_ms() / 1_000;
+        let fake = fake(
+            Arc::new(move |_, say| {
+                say(json!({"type": "system", "subtype": "init", "session_id": "s-rl"}));
+                say(json!({
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {
+                        "status": "allowed_warning",
+                        "resetsAt": now_secs + 3600,
+                        "rateLimitType": "five_hour",
+                        "utilization": 0.52
+                    }
+                }));
+                say(json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{"type": "text", "text": "Reviewed."}],
+                        "usage": {"input_tokens": 24_000, "cache_read_input_tokens": 10_000, "output_tokens": 400}
+                    }
+                }));
+                say(json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "session_id": "s-rl",
+                    "total_cost_usd": 0.0,
+                    "modelUsage": {
+                        "claude-opus-4-6": {
+                            "inputTokens": 240_000,
+                            "outputTokens": 12_000,
+                            "cacheReadInputTokens": 80_000,
+                            "contextWindow": 200_000
+                        }
+                    }
+                }));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        assert!(
+            !driver.supports_allowance_refresh(),
+            "Claude Code -p must never spawn turns solely to poll allowance"
+        );
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let events = collect(&session.send("review", "").expect("turn").events);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Context(ctx) if ctx.occupancy == agents::ContextOccupancy::Measured(34_000)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SessionTokens(t) if t.input == 240_000 && t.output == 12_000 && t.cache_read == 80_000
+        )));
+        let snap = driver.allowance().expect("claude rate limit snapshot");
+        assert_eq!(snap.kind, agents::AllowanceKind::Reported);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert!((snap.windows[0].remaining_percent.unwrap() - 48.0).abs() < 0.01);
+        driver.clear_allowance();
+        assert!(driver.allowance().is_none());
     }
 }

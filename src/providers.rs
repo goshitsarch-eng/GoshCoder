@@ -29,7 +29,7 @@ use std::{
     fmt,
     io::{self, Read},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -42,10 +42,11 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
-    agent, aperture, bedrock, catalog, google_auth, llm, mistral, oauth, omni_prompt_tools,
+    agent, agents, aperture, bedrock, catalog, google_auth, llm, mistral, oauth, omni_prompt_tools,
     omniroute, stream,
 };
 
@@ -303,19 +304,27 @@ pub struct ProviderCredentials {
     api_key: Option<String>,
     headers: BTreeMap<String, Option<String>>,
     environment: BTreeMap<String, String>,
+    /// Non-secret scope fingerprint isolating cached HTTP rate-limit data
+    /// across accounts and auth sources.
+    auth_scope: String,
 }
 
 impl ProviderCredentials {
     pub fn api_key(api_key: impl Into<String>) -> Self {
+        let key = api_key.into();
+        let auth_scope = auth_scope_for("override", "", Some(&key));
         Self {
-            api_key: Some(api_key.into()),
+            api_key: Some(key),
             headers: BTreeMap::new(),
             environment: BTreeMap::new(),
+            auth_scope,
         }
     }
 
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
-        self.api_key = Some(api_key.into());
+        let key = api_key.into();
+        self.auth_scope = auth_scope_for("override", "", Some(&key));
+        self.api_key = Some(key);
         self
     }
 
@@ -338,14 +347,318 @@ impl ProviderCredentials {
         &self.headers
     }
 
+    pub fn auth_scope(&self) -> &str {
+        &self.auth_scope
+    }
+
     /// Copies catalog-resolved auth without exposing it through debug output.
     pub fn from_resolved_model(resolved: &catalog::ResolvedModel) -> Self {
         Self {
             api_key: resolved.auth().api_key().map(str::to_owned),
             headers: resolved.effective_headers().clone(),
             environment: resolved.auth().environment().clone(),
+            auth_scope: auth_scope_for_resolved(resolved),
         }
     }
+}
+
+/// Computes an opaque, non-secret auth-scope key combining auth mechanism,
+/// non-secret discovery source, and a truncated SHA-256 fingerprint of the
+/// credential so cached rate-limit snapshots never mix accounts or leak keys.
+pub fn auth_scope_for(mechanism: &str, source: &str, key_material: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(mechanism.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(source.as_bytes());
+    hasher.update(b"\0");
+    if let Some(key) = key_material {
+        hasher.update(key.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let tag = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    format!("{mechanism}:{tag:016x}")
+}
+
+/// Computes the non-secret auth-scope key for a catalog-resolved model.
+pub fn auth_scope_for_resolved(resolved: &catalog::ResolvedModel) -> String {
+    auth_scope_for(
+        resolved.auth().mechanism().as_str(),
+        resolved.auth().source(),
+        resolved.auth().api_key(),
+    )
+}
+
+const MAX_RATE_LIMIT_ENTRIES: usize = 64;
+
+fn rate_limit_store() -> &'static Mutex<BTreeMap<String, agents::AllowanceSnapshot>> {
+    static STORE: OnceLock<Mutex<BTreeMap<String, agents::AllowanceSnapshot>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn rate_limit_cache_key(provider: &str, auth_scope: &str) -> String {
+    format!("{provider}|{auth_scope}")
+}
+
+/// Returns the last officially reported HTTP rate-limit snapshot for
+/// `(provider, auth_scope)`, if any. Never blends data across accounts or
+/// auth mechanisms.
+pub fn rate_limits(provider: &str, auth_scope: &str) -> Option<agents::AllowanceSnapshot> {
+    let store = rate_limit_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store
+        .get(&rate_limit_cache_key(provider, auth_scope))
+        .cloned()
+}
+
+/// Clears all cached HTTP rate-limit snapshots for `provider` (called on
+/// `/login`, `/logout`, or credential switches).
+pub fn clear_rate_limits(provider: &str) {
+    let prefix = format!("{provider}|");
+    let mut store = rate_limit_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.retain(|key, _| !key.starts_with(&prefix));
+}
+
+/// Records official HTTP rate-limit response headers for `(provider, auth_scope)`.
+pub fn record_http_rate_limits(provider: &str, auth_scope: &str, headers: &HeaderMap, status: u16) {
+    if provider.is_empty() || auth_scope.is_empty() {
+        return;
+    }
+    let now_ms = agents::now_epoch_ms();
+    let Some(snapshot) = parse_http_rate_limits(provider, auth_scope, headers, status, now_ms)
+    else {
+        return;
+    };
+    let key = rate_limit_cache_key(provider, auth_scope);
+    let mut store = rate_limit_store()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !store.contains_key(&key)
+        && store.len() >= MAX_RATE_LIMIT_ENTRIES
+        && let Some(oldest) = store
+            .iter()
+            .min_by_key(|(_, v)| v.fetched_at_ms)
+            .map(|(k, _)| k.clone())
+    {
+        store.remove(&oldest);
+    }
+    store.insert(key, snapshot);
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
+    header_str(headers, name)?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn parse_header_reset(raw: &str, now_ms: i64) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(formatted) = agents::AllowanceSnapshot::format_reset_value(&json!(trimmed), now_ms)
+    {
+        return Some(formatted);
+    }
+    // Duration strings such as "1s", "6m0s", "1h2m3s", "250ms".
+    if let Some(secs) = parse_short_duration_secs(trimmed) {
+        return agents::AllowanceSnapshot::format_reset_ms(
+            now_ms.saturating_add((secs * 1_000) as i64),
+            now_ms,
+        );
+    }
+    None
+}
+
+fn parse_short_duration_secs(raw: &str) -> Option<u64> {
+    let mut total_ms: u64 = 0;
+    let mut num = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let val = num.parse::<f64>().ok()?;
+        num.clear();
+        let unit_ms = match c {
+            'd' => 86_400_000.0,
+            'h' => 3_600_000.0,
+            'm' => {
+                if chars.peek() == Some(&'s') {
+                    chars.next();
+                    1.0
+                } else {
+                    60_000.0
+                }
+            }
+            's' => 1_000.0,
+            _ => return None,
+        };
+        total_ms = total_ms.saturating_add((val * unit_ms).round() as u64);
+        any = true;
+    }
+    if !num.is_empty() || !any {
+        return None;
+    }
+    Some(total_ms.div_ceil(1_000))
+}
+
+fn parse_ratio_window(
+    label: &str,
+    limit: Option<f64>,
+    remaining: Option<f64>,
+    reset: Option<String>,
+    rate_limited: bool,
+) -> Option<agents::AllowanceWindow> {
+    let (limit, remaining) = (limit?, remaining?);
+    if limit <= 0.0 || remaining < 0.0 {
+        return None;
+    }
+    let rem_pct = ((remaining / limit) * 100.0).clamp(0.0, 100.0);
+    Some(agents::AllowanceWindow::from_remaining_percent(
+        label,
+        rem_pct,
+        reset,
+        rate_limited || remaining == 0.0,
+    ))
+}
+
+/// Parses official standard HTTP rate-limit response headers (`anthropic-ratelimit-*`,
+/// `x-ratelimit-*`, `retry-after`, `retry-after-ms`) without fabricating missing fields.
+pub fn parse_http_rate_limits(
+    provider: &str,
+    auth_scope: &str,
+    headers: &HeaderMap,
+    status: u16,
+    now_ms: i64,
+) -> Option<agents::AllowanceSnapshot> {
+    let is_429 = status == 429;
+    let retry_after_reset = header_f64(headers, "retry-after-ms")
+        .and_then(|ms| {
+            agents::AllowanceSnapshot::format_reset_ms(now_ms + ms.round() as i64, now_ms)
+        })
+        .or_else(|| {
+            header_str(headers, "retry-after").and_then(|v| {
+                if let Ok(secs) = v.parse::<f64>()
+                    && secs.is_finite()
+                    && secs >= 0.0
+                {
+                    agents::AllowanceSnapshot::format_reset_ms(
+                        now_ms + (secs * 1_000.0).round() as i64,
+                        now_ms,
+                    )
+                } else {
+                    parse_header_reset(v, now_ms)
+                }
+            })
+        });
+
+    let mut windows = Vec::new();
+
+    // 1. Anthropic unified subscription/rate-limit headers (5h / 7d).
+    for (prefix, label) in [
+        ("anthropic-ratelimit-unified-5h", "5h"),
+        ("anthropic-ratelimit-unified-7d", "7d"),
+    ] {
+        let util = header_f64(headers, &format!("{prefix}-utilization"));
+        let reset = header_str(headers, &format!("{prefix}-reset"))
+            .and_then(|v| parse_header_reset(v, now_ms));
+        let st = header_str(headers, &format!("{prefix}-status"))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let limited = matches!(st.as_str(), "rejected" | "rate_limited" | "exhausted");
+        if let Some(u) = util {
+            let used_pct = if u <= 1.0 { u * 100.0 } else { u };
+            windows.push(agents::AllowanceWindow::from_used_percent(
+                label, used_pct, reset, limited,
+            ));
+        } else if limited || reset.is_some() {
+            windows.push(agents::AllowanceWindow {
+                label: label.to_owned(),
+                used_percent: None,
+                remaining_percent: None,
+                resets_at: reset,
+                rate_limited: limited,
+            });
+        }
+    }
+
+    // 2. Anthropic standard per-minute request/token rate-limit headers.
+    if windows.is_empty() {
+        for (kind, label) in [
+            ("requests", "requests"),
+            ("tokens", "tokens"),
+            ("input-tokens", "input"),
+            ("output-tokens", "output"),
+        ] {
+            let limit = header_f64(headers, &format!("anthropic-ratelimit-{kind}-limit"));
+            let remaining = header_f64(headers, &format!("anthropic-ratelimit-{kind}-remaining"));
+            let reset = header_str(headers, &format!("anthropic-ratelimit-{kind}-reset"))
+                .and_then(|v| parse_header_reset(v, now_ms));
+            if let Some(win) = parse_ratio_window(label, limit, remaining, reset, is_429) {
+                windows.push(win);
+            }
+        }
+    }
+
+    // 3. OpenAI / xAI / Mistral / OpenAI-compatible `x-ratelimit-*` headers.
+    if windows.is_empty() {
+        for (suffix, label) in [
+            ("-requests", "requests"),
+            ("-tokens", "tokens"),
+            ("", "rate"),
+        ] {
+            let limit = header_f64(headers, &format!("x-ratelimit-limit{suffix}"));
+            let remaining = header_f64(headers, &format!("x-ratelimit-remaining{suffix}"));
+            let reset = header_str(headers, &format!("x-ratelimit-reset{suffix}"))
+                .and_then(|v| parse_header_reset(v, now_ms));
+            if let Some(win) = parse_ratio_window(label, limit, remaining, reset, is_429) {
+                windows.push(win);
+            }
+        }
+    }
+
+    // 4. Bare HTTP 429 with Retry-After when no ratio headers were supplied.
+    if windows.is_empty() && is_429 {
+        windows.push(agents::AllowanceWindow {
+            label: "rate".to_owned(),
+            used_percent: None,
+            remaining_percent: None,
+            resets_at: retry_after_reset,
+            rate_limited: true,
+        });
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    Some(agents::AllowanceSnapshot {
+        provider: provider.to_owned(),
+        auth_scope: auth_scope.to_owned(),
+        kind: agents::AllowanceKind::RateLimits,
+        plan_label: None,
+        windows,
+        note: None,
+        fetched_at_ms: now_ms,
+        stale_after_ms: agents::DEFAULT_ALLOWANCE_STALE_MS,
+    })
 }
 
 /// Transport policy for a provider responder.
@@ -915,8 +1228,22 @@ impl ProviderResponderFactory {
                 header_deadline,
             );
             match sent {
-                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) if response.status().is_success() => {
+                    record_http_rate_limits(
+                        &model.provider,
+                        credentials.auth_scope(),
+                        response.headers(),
+                        response.status().as_u16(),
+                    );
+                    return Ok(response);
+                }
                 Ok(response) => {
+                    record_http_rate_limits(
+                        &model.provider,
+                        credentials.auth_scope(),
+                        response.headers(),
+                        response.status().as_u16(),
+                    );
                     let error =
                         provider_error_from_response(response, self.config.max_error_body_bytes);
                     if !stream::is_retryable_provider_error(&error)
@@ -10266,6 +10593,7 @@ mod tests {
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
+            auth_scope: auth_scope_for("override", "", Some(api_key)),
         }
     }
 
@@ -11223,5 +11551,75 @@ mod tests {
         for (key, _) in UNREAD {
             assert!(keys.contains(*key), "stale UNREAD entry {key}");
         }
+    }
+
+    #[test]
+    fn http_rate_limit_headers_parse_accurately_and_isolate_accounts() {
+        let now_ms = 1_750_000_000_000i64;
+        // 1. Anthropic unified 5h / 7d headers.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.38"),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-5h-status",
+            HeaderValue::from_static("allowed"),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-7d-utilization",
+            HeaderValue::from_static("0.14"),
+        );
+        let scope_a = auth_scope_for("oauth-login", "auth.json", Some("secret-token-account-A"));
+        let scope_b = auth_scope_for("oauth-login", "auth.json", Some("secret-token-account-B"));
+        assert_ne!(scope_a, scope_b);
+        assert!(!scope_a.contains("secret-token-account-A"));
+
+        let snap = parse_http_rate_limits("anthropic", &scope_a, &h, 200, now_ms).expect("parsed");
+        assert_eq!(snap.kind, agents::AllowanceKind::RateLimits);
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert!((snap.windows[0].remaining_percent.unwrap() - 62.0).abs() < 0.01);
+        assert_eq!(snap.windows[1].label, "7d");
+        assert!((snap.windows[1].remaining_percent.unwrap() - 86.0).abs() < 0.01);
+
+        // 2. Record under scope_a and verify scope_b does NOT see scope_a's snapshot.
+        record_http_rate_limits("test-prov-rl", &scope_a, &h, 200);
+        assert!(rate_limits("test-prov-rl", &scope_a).is_some());
+        assert!(
+            rate_limits("test-prov-rl", &scope_b).is_none(),
+            "rate limits must never mix across different accounts"
+        );
+        clear_rate_limits("test-prov-rl");
+        assert!(rate_limits("test-prov-rl", &scope_a).is_none());
+
+        // 3. OpenAI x-ratelimit headers.
+        let mut oai = HeaderMap::new();
+        oai.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("500"),
+        );
+        oai.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("250"),
+        );
+        oai.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("2m0s"),
+        );
+        let oai_snap =
+            parse_http_rate_limits("openai", &scope_a, &oai, 200, now_ms).expect("oai parsed");
+        assert_eq!(oai_snap.windows[0].label, "requests");
+        assert!((oai_snap.windows[0].remaining_percent.unwrap() - 50.0).abs() < 0.01);
+        assert!(oai_snap.windows[0].resets_at.is_some());
+
+        // 4. Bare HTTP 429 with Retry-After marks rate_limited without fabricating percentages.
+        let mut h429 = HeaderMap::new();
+        h429.insert("retry-after", HeaderValue::from_static("120"));
+        let snap429 =
+            parse_http_rate_limits("openai", &scope_a, &h429, 429, now_ms).expect("429 parsed");
+        assert!(snap429.any_rate_limited());
+        assert!(snap429.windows[0].remaining_percent.is_none());
+        assert_eq!(snap429.windows[0].resets_at.as_deref(), Some("in 2m"));
     }
 }

@@ -70,8 +70,10 @@ use serde_json::{Value, json};
 
 use crate::{
     agents::{
-        self, Activity, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind, Finish,
-        Outcome, Permissions, Reply, Role, Running, Session, Spec, ToolEnd, ToolStart,
+        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Ask, AskKind, Choice,
+        ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
+        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Reply, Role, Running,
+        Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, RpcError, lock, text},
     llm,
@@ -831,6 +833,14 @@ struct Shared {
     fold: Mutex<Fold>,
     /// Tokens in the agent's context, as it last reported them.
     used: AtomicU64,
+    /// Live context occupancy and effective window reported via `usage_update`.
+    context: Mutex<ContextUsage>,
+    /// Cumulative session tokens reported via `PromptResponse.usage`, kept
+    /// strictly separate from active context occupancy (`usage_update.used`).
+    session_tokens: Mutex<SessionTokens>,
+    /// Shared allowance cache for the parent driver (populated only if the agent
+    /// advertises and emits official quota updates).
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     /// Whether the user chose to let the agent run without asking, and it
     /// has no switch of its own in force, so its requests for permission
     /// are answered yes here.
@@ -841,6 +851,12 @@ struct Shared {
     allow_reads: AtomicBool,
     /// The commands the agent has said it takes as messages, by name.
     commands: Mutex<Vec<String>>,
+}
+
+impl LiveContext for Shared {
+    fn context(&self) -> ContextUsage {
+        *lock(&self.context)
+    }
 }
 
 /// Which of two prompts' ends is the turn's. An interrupted turn was
@@ -873,11 +889,35 @@ impl Shared {
             "agent_thought_chunk" => self.said(update, true),
             "tool_call" | "tool_call_update" => self.tool(update),
             "usage_update" => {
-                if let Some(used) = update.get("used").and_then(Value::as_u64) {
+                let used = update.get("used").and_then(Value::as_u64);
+                let size = update.get("size").and_then(Value::as_u64);
+                if let Some(used) = used {
                     self.used.store(used, Ordering::Relaxed);
                 }
-                if let Some(size) = update.get("size").and_then(Value::as_u64) {
+                if used.is_some() || size.is_some() {
+                    let snapshot = {
+                        let mut ctx = lock(&self.context);
+                        if let Some(size) = size
+                            && size > 0
+                        {
+                            ctx.window = Some(size);
+                        }
+                        if let Some(used) = used {
+                            ctx.occupancy = ContextOccupancy::Measured(used);
+                        }
+                        *ctx
+                    };
+                    self.emit(Event::Context(snapshot));
+                }
+                if let Some(size) = size {
                     self.emit(Event::Window(size));
+                }
+            }
+            "quota_update" => {
+                if let Some(snapshot) =
+                    parse_acp_quota(self.profile.provider, update, now_epoch_ms())
+                {
+                    *lock(&self.allowance) = Some(snapshot);
                 }
             }
             "available_commands_update" => {
@@ -1235,6 +1275,23 @@ impl Shared {
             }
             Err(error) => Some(Outcome::Failed(self.failure(error))),
         };
+        let turn_tokens = answer
+            .as_ref()
+            .ok()
+            .and_then(|result| result.get("usage"))
+            .and_then(parse_acp_turn_tokens);
+        let session_tokens = if let Some(turn) = turn_tokens {
+            let mut total = lock(&self.session_tokens);
+            total.input = total.input.saturating_add(turn.input);
+            total.output = total.output.saturating_add(turn.output);
+            total.reasoning = total.reasoning.saturating_add(turn.reasoning);
+            total.cache_read = total.cache_read.saturating_add(turn.cache_read);
+            total.cache_write = total.cache_write.saturating_add(turn.cache_write);
+            total.total = total.total.saturating_add(turn.effective_total());
+            Some(*total)
+        } else {
+            None
+        };
         let finish = {
             let mut fold = lock(&self.fold);
             fold.open = fold.open.saturating_sub(1);
@@ -1251,15 +1308,31 @@ impl Shared {
                 None
             } else {
                 let used = self.used.load(Ordering::Relaxed);
-                Some(Finish {
-                    outcome: fold.outcome.take().unwrap_or(Outcome::Completed),
-                    // What the agent reports is the size of its context,
-                    // not what a turn cost.
-                    usage: llm::Usage {
+                let usage = match turn_tokens {
+                    Some(turn) => llm::Usage {
+                        input: if turn.input > 0 { turn.input } else { used },
+                        output: turn.output,
+                        cache_read: turn.cache_read,
+                        cache_write: turn.cache_write,
+                        total_tokens: if turn.effective_total() > 0 {
+                            turn.effective_total()
+                        } else {
+                            used
+                        },
+                        reasoning: (turn.reasoning > 0).then_some(turn.reasoning),
+                        ..llm::Usage::default()
+                    },
+                    None => llm::Usage {
+                        // What the agent reports is the size of its context,
+                        // not what a turn cost.
                         input: used,
                         total_tokens: used,
                         ..llm::Usage::default()
                     },
+                };
+                Some(Finish {
+                    outcome: fold.outcome.take().unwrap_or(Outcome::Completed),
+                    usage,
                 })
             }
         };
@@ -1267,9 +1340,157 @@ impl Shared {
             self.emit(Event::Notice(notice));
         }
         if let Some(finish) = finish {
+            // Emit explicit SessionTokens (empty if PromptResponse.usage was absent)
+            // so Bridge never mistakes context occupancy (`usage_update.used`) for
+            // cumulative session token consumption.
+            self.emit(Event::SessionTokens(session_tokens.unwrap_or_default()));
             self.emit(Event::Finished(finish));
         }
     }
+}
+
+fn parse_acp_turn_tokens(usage: &Value) -> Option<SessionTokens> {
+    let pick = |keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|key| usage.get(*key).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let tokens = SessionTokens {
+        input: pick(&["inputTokens", "input_tokens"]),
+        output: pick(&["outputTokens", "output_tokens"]),
+        reasoning: pick(&[
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoningTokens",
+            "reasoning_tokens",
+        ]),
+        cache_read: pick(&["cachedReadTokens", "cached_read_tokens", "cacheReadTokens"]),
+        cache_write: pick(&[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheWriteTokens",
+        ]),
+        total: pick(&["totalTokens", "total_tokens"]),
+    };
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Parses an official ACP quota status payload (only when an agent explicitly
+/// advertises `agentCapabilities.quota` and emits `quota/status` / `quota/status_update`).
+pub(crate) fn parse_acp_quota(
+    provider: &str,
+    payload: &Value,
+    now_ms: i64,
+) -> Option<AllowanceSnapshot> {
+    let parse_window = |obj: &Value, default_label: &str| -> Option<AllowanceWindow> {
+        let label = ["label", "name", "window", "windowType", "type"]
+            .into_iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_label);
+        let resets_at = ["resetsAt", "resets_at", "resetAt", "resetsAtMs"]
+            .into_iter()
+            .find_map(|k| obj.get(k))
+            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rate_limited = obj
+            .get("rateLimited")
+            .or_else(|| obj.get("rate_limited"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || matches!(
+                status.as_str(),
+                "rejected" | "exhausted" | "rate_limited" | "blocked"
+            );
+        if let Some(used) = obj
+            .get("usedPercent")
+            .or_else(|| obj.get("used_percent"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            return Some(AllowanceWindow::from_used_percent(
+                label,
+                used,
+                resets_at,
+                rate_limited,
+            ));
+        }
+        if let Some(rem) = obj
+            .get("remainingPercent")
+            .or_else(|| obj.get("remaining_percent"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            return Some(AllowanceWindow::from_remaining_percent(
+                label,
+                rem,
+                resets_at,
+                rate_limited,
+            ));
+        }
+        if let Some(util) = obj
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            let pct = if util <= 1.0 { util * 100.0 } else { util };
+            return Some(AllowanceWindow::from_used_percent(
+                label,
+                pct,
+                resets_at,
+                rate_limited,
+            ));
+        }
+        if rate_limited || resets_at.is_some() {
+            return Some(AllowanceWindow {
+                label: label.to_owned(),
+                used_percent: None,
+                remaining_percent: None,
+                resets_at,
+                rate_limited,
+            });
+        }
+        None
+    };
+
+    let mut windows = Vec::new();
+    if let Some(items) = payload.get("windows").and_then(Value::as_array) {
+        for (i, item) in items.iter().enumerate() {
+            let fallback = if i == 0 { "window" } else { "secondary" };
+            if let Some(window) = parse_window(item, fallback) {
+                windows.push(window);
+            }
+        }
+    }
+    if windows.is_empty()
+        && let Some(window) = parse_window(payload, "allowance")
+    {
+        windows.push(window);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_label = ["plan", "planLabel", "planType", "tier"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(AllowanceSnapshot {
+        provider: provider.to_owned(),
+        auth_scope: provider.to_owned(),
+        kind: AllowanceKind::Reported,
+        plan_label,
+        windows,
+        note: None,
+        fetched_at_ms: now_ms,
+        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+    })
 }
 
 /// Sends one prompt; its answer is the end of the turn (or of its part in
@@ -1326,6 +1547,9 @@ struct Capabilities {
     /// over SSE (`mcpCapabilities`). One that is a program always may.
     mcp_http: bool,
     mcp_sse: bool,
+    /// Whether the agent officially advertises `agentCapabilities.quota`
+    /// (`quota/status` and `quota/status_update`).
+    quota: bool,
 }
 
 /// The user's MCP servers in the protocol's shape, for an agent that can
@@ -1381,12 +1605,14 @@ fn mcp_servers(
 
 /// Every session of one agent process.
 struct Hub {
+    provider: &'static str,
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
     /// What an agent said of a session's state before the session was
     /// known here: an agent may list its commands or its usage the moment
     /// a session exists, ahead of this side learning the session's id from
     /// the answer that created it. Kept, a few, until the session is.
     early: Mutex<Vec<(String, Value)>>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
 }
 
 /// The most early updates kept.
@@ -1430,6 +1656,14 @@ impl Hub {
                         early.push((text(Some(params), "sessionId"), update.clone()));
                     }
                     None => {}
+                }
+            }
+            Incoming::Notification {
+                method: "quota/status_update",
+                params,
+            } => {
+                if let Some(snapshot) = parse_acp_quota(self.provider, params, now_epoch_ms()) {
+                    *lock(&self.allowance) = Some(snapshot);
                 }
             }
             Incoming::Request {
@@ -1488,6 +1722,7 @@ struct Runs {
     reading: Mutex<Option<Arc<Agent>>>,
     openings: agents::Openings,
     notes: OnceLock<agents::ModelNotes>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
 }
 
 /// Which run of the agent serves a session.
@@ -1562,6 +1797,7 @@ impl AcpDriver {
                 reading: Mutex::new(None),
                 openings: agents::Openings::default(),
                 notes: OnceLock::new(),
+                allowance: Arc::new(Mutex::new(None)),
             }),
         }
     }
@@ -1614,8 +1850,10 @@ impl Runs {
             return Ok(Arc::clone(agent));
         }
         let hub = Arc::new(Hub {
+            provider: self.profile.provider,
             sessions: Mutex::new(BTreeMap::new()),
             early: Mutex::new(Vec::new()),
+            allowance: Arc::clone(&self.allowance),
         });
         let handler: Handler = {
             let hub = Arc::clone(&hub);
@@ -1677,6 +1915,9 @@ impl Runs {
                 .and_then(Value::as_bool)
                 == Some(true)
         };
+        let quota = offered
+            .and_then(|offered| offered.get("quota"))
+            .is_some_and(|capability| !capability.is_null() && capability.as_bool() != Some(false));
         let agent = Arc::new(Agent {
             connection,
             hub,
@@ -1702,8 +1943,22 @@ impl Runs {
                 },
                 mcp_http: takes("http"),
                 mcp_sse: takes("sse"),
+                quota,
             },
         });
+        if quota {
+            let conn = Arc::clone(&agent.connection);
+            let allowance = Arc::clone(&self.allowance);
+            let provider = self.profile.provider;
+            thread::spawn(move || {
+                if let Ok(Ok(payload)) =
+                    conn.call("quota/status", json!({}), Duration::from_secs(5))
+                    && let Some(snapshot) = parse_acp_quota(provider, &payload, now_epoch_ms())
+                {
+                    *lock(&allowance) = Some(snapshot);
+                }
+            });
+        }
         *slot = Some(Arc::clone(&agent));
         Ok(agent)
     }
@@ -1793,6 +2048,9 @@ impl Runs {
             profile,
             fold: Mutex::new(Fold::default()),
             used: AtomicU64::new(0),
+            context: Mutex::new(ContextUsage::default()),
+            session_tokens: Mutex::new(SessionTokens::default()),
+            allowance: Arc::clone(&self.allowance),
             allow_all: AtomicBool::new(false),
             allow_reads: AtomicBool::new(false),
             commands: Mutex::new(Vec::new()),
@@ -1847,6 +2105,18 @@ impl Runs {
         }
         Ok(session)
     }
+
+    fn running_quota_agent(&self) -> Option<Arc<Agent>> {
+        for slot in [&self.asking, &self.approving, &self.reading] {
+            if let Some(agent) = lock(slot).as_ref()
+                && agent.connection.alive()
+                && agent.capabilities.quota
+            {
+                return Some(Arc::clone(agent));
+            }
+        }
+        None
+    }
 }
 
 impl Driver for AcpDriver {
@@ -1888,6 +2158,41 @@ impl Driver for AcpDriver {
     /// `session/new`, `session/load` and `session/resume` all take them.
     fn takes_mcp_servers(&self) -> bool {
         true
+    }
+
+    fn allowance(&self) -> Option<AllowanceSnapshot> {
+        lock(&self.runs.allowance).clone()
+    }
+
+    fn supports_allowance_refresh(&self) -> bool {
+        self.runs.running_quota_agent().is_some()
+    }
+
+    fn refresh_allowance(
+        &self,
+        cancel: &crate::agent::CancellationToken,
+    ) -> Option<AllowanceSnapshot> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        // Only query an already-running agent that explicitly advertised
+        // `agentCapabilities.quota`; never spawn a subprocess just to poll.
+        let agent = self.runs.running_quota_agent()?;
+        let payload = agent
+            .connection
+            .call("quota/status", json!({}), Duration::from_secs(5))
+            .ok()?
+            .ok()?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let snapshot = parse_acp_quota(self.runs.profile.provider, &payload, now_epoch_ms())?;
+        *lock(&self.runs.allowance) = Some(snapshot.clone());
+        Some(snapshot)
+    }
+
+    fn clear_allowance(&self) {
+        *lock(&self.runs.allowance) = None;
     }
 }
 
@@ -2262,6 +2567,12 @@ impl Session for AcpSession {
             lock(&self.shared.fold).events = None;
             return Err(failure);
         }
+        let snapshot = {
+            let mut ctx = lock(&self.shared.context);
+            ctx.occupancy = ContextOccupancy::UnknownAfterCompaction;
+            *ctx
+        };
+        self.shared.emit(Event::Context(snapshot));
         Ok(Some(Running {
             events: receiver,
             control: Arc::new(AcpControl {
@@ -2269,6 +2580,10 @@ impl Session for AcpSession {
                 shared: Arc::clone(&self.shared),
             }),
         }))
+    }
+
+    fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+        Some(Arc::clone(&self.shared) as Arc<dyn LiveContext>)
     }
 
     fn close(&mut self) {
@@ -3710,5 +4025,68 @@ mod tests {
                 ]
             )]
         );
+    }
+
+    #[test]
+    fn acp_separates_context_from_session_tokens_and_handles_optional_quota_honestly() {
+        // 1. Standard ACP agent WITHOUT agentCapabilities.quota: allowance stays None (Unavailable),
+        //    supports_allowance_refresh() is false, and usage_update is never conflated into SessionTokens.
+        {
+            let fake = agent(
+                true,
+                playing(json!({}), |frame, send| {
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {"sessionUpdate": "usage_update", "used": 18_000, "size": 256_000}
+                        }
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": {"inputTokens": 40_000, "outputTokens": 2_500, "totalTokens": 42_500}
+                        }
+                    }));
+                }),
+            );
+            let drv = driver(&fake);
+            assert!(!drv.supports_allowance_refresh());
+            let mut session = drv.open(&spec(Role::Coding)).expect("session");
+            let events = collect(&session.send("hi", "").expect("turn").events);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                Event::Context(ctx) if ctx.occupancy == ContextOccupancy::Measured(18_000) && ctx.window == Some(256_000)
+            )));
+            assert!(events.iter().any(|e| matches!(
+                e,
+                Event::SessionTokens(t) if t.effective_total() == 42_500
+            )));
+            assert!(!drv.supports_allowance_refresh());
+            assert!(drv.allowance().is_none());
+        }
+
+        // 2. When an ACP agent officially emits a quota payload, parse_acp_quota parses it
+        //    without fabricating missing fields.
+        let now_ms = now_epoch_ms();
+        let parsed = parse_acp_quota(
+            COPILOT_PROVIDER_ID,
+            &json!({
+                "plan": "pro",
+                "windows": [
+                    {"label": "monthly", "usedPercent": 27.0, "resetsAt": (now_ms / 1_000) + 86400}
+                ]
+            }),
+            now_ms,
+        )
+        .expect("parsed quota");
+        assert_eq!(parsed.kind, AllowanceKind::Reported);
+        assert_eq!(parsed.plan_label.as_deref(), Some("pro"));
+        assert_eq!(parsed.windows.len(), 1);
+        assert_eq!(parsed.windows[0].remaining_percent, Some(73.0));
+        assert!(parse_acp_quota(COPILOT_PROVIDER_ID, &json!({}), now_ms).is_none());
     }
 }

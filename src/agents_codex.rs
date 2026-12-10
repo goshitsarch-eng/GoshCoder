@@ -48,9 +48,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Activity, Answer, Ask, AskKind, Choice, Control, Driver, Event, Failure, FailureKind,
-        Finish, Outcome, Permissions, Question, Reply, Role, Running, Session, Spec, ToolEnd,
-        ToolStart,
+        self, Activity, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind,
+        Choice, ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
+        Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
+        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     agents_rpc::{self, Connection, Handler, Incoming, Launcher, Lost, lock, text},
     llm,
@@ -113,6 +114,13 @@ struct Shared {
     thread: String,
     cwd: PathBuf,
     fold: Mutex<Fold>,
+    context: Mutex<ContextUsage>,
+}
+
+impl LiveContext for Shared {
+    fn context(&self) -> ContextUsage {
+        *lock(&self.context)
+    }
 }
 
 impl Shared {
@@ -174,30 +182,70 @@ impl Shared {
             .get("tokenUsage")
             .and_then(|usage| usage.get("modelContextWindow"))
             .or_else(|| params.get("modelContextWindow"))
-            .and_then(Value::as_u64);
+            .and_then(Value::as_u64)
+            .filter(|&tokens| tokens > 0);
         if let Some(window) = window {
             self.emit(Event::Window(window));
         }
         let last = params.get("tokenUsage").and_then(|usage| usage.get("last"));
-        let count = |name: &str| {
-            last.and_then(|last| last.get(name))
+        let count = |obj: Option<&Value>, name: &str| {
+            obj.and_then(|obj| obj.get(name))
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         };
-        let cached = count("cachedInputTokens");
-        let written = count("cacheWriteInputTokens");
+        let cached = count(last, "cachedInputTokens");
+        let written = count(last, "cacheWriteInputTokens");
+        let raw_input = count(last, "inputTokens");
         // Codex counts what was read from its cache as input too.
-        let input = count("inputTokens").saturating_sub(cached);
-        let output = count("outputTokens");
+        let input = raw_input.saturating_sub(cached);
+        let output = count(last, "outputTokens");
+        let active_context = raw_input.saturating_add(written);
         lock(&self.fold).usage = llm::Usage {
             input,
             output,
             cache_read: cached,
             cache_write: written,
-            reasoning: Some(count("reasoningOutputTokens")).filter(|tokens| *tokens > 0),
-            total_tokens: count("totalTokens").max(input + output + cached),
+            reasoning: Some(count(last, "reasoningOutputTokens")).filter(|tokens| *tokens > 0),
+            total_tokens: count(last, "totalTokens").max(input + output + cached),
             ..llm::Usage::default()
         };
+        let snapshot = {
+            let mut ctx = lock(&self.context);
+            if let Some(w) = window {
+                ctx.window = Some(w);
+            }
+            if active_context > 0 {
+                ctx.occupancy = ContextOccupancy::Measured(active_context);
+            }
+            *ctx
+        };
+        if snapshot.occupancy != ContextOccupancy::Unreported || snapshot.window.is_some() {
+            self.emit(Event::Context(snapshot));
+        }
+        if let Some(total_obj) = params
+            .get("tokenUsage")
+            .and_then(|usage| usage.get("total"))
+        {
+            let t_cached = count(Some(total_obj), "cachedInputTokens");
+            let t_written = count(Some(total_obj), "cacheWriteInputTokens");
+            let t_raw_in = count(Some(total_obj), "inputTokens");
+            let t_in = t_raw_in.saturating_sub(t_cached);
+            let t_out = count(Some(total_obj), "outputTokens");
+            let t_reasoning = count(Some(total_obj), "reasoningOutputTokens");
+            let t_total = count(Some(total_obj), "totalTokens")
+                .max(t_in.saturating_add(t_out).saturating_add(t_cached));
+            let session_tokens = SessionTokens {
+                input: t_in,
+                output: t_out,
+                reasoning: t_reasoning,
+                cache_read: t_cached,
+                cache_write: t_written,
+                total: t_total,
+            };
+            if !session_tokens.is_empty() {
+                self.emit(Event::SessionTokens(session_tokens));
+            }
+        }
     }
 
     fn item(&self, item: &Value, completed: bool) {
@@ -252,6 +300,13 @@ impl Shared {
                 "contextCompaction" => {
                     if completed && !state.finished {
                         state.finished = true;
+                        fold.usage = llm::Usage::default();
+                        let snapshot = {
+                            let mut ctx = lock(&self.context);
+                            ctx.occupancy = ContextOccupancy::UnknownAfterCompaction;
+                            *ctx
+                        };
+                        events.push(Event::Context(snapshot));
                         events.push(Event::Notice("Codex compacted its context.".to_owned()));
                     }
                 }
@@ -738,6 +793,7 @@ fn tool_end(id: &str, kind: &str, item: &Value, status: &str, cwd: &std::path::P
 /// Every thread of one server process.
 struct Hub {
     threads: Mutex<BTreeMap<String, Arc<Shared>>>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
 }
 
 impl Hub {
@@ -750,6 +806,12 @@ impl Hub {
     fn receive(&self, connection: &Connection, incoming: Incoming<'_>) {
         match incoming {
             Incoming::Notification { method, params } => {
+                if method == "account/rateLimits/updated" {
+                    if let Some(snapshot) = parse_codex_rate_limits(params, now_epoch_ms()) {
+                        *lock(&self.allowance) = Some(snapshot);
+                    }
+                    return;
+                }
                 if let Some(shared) = self.thread(params) {
                     shared.notified(method, params);
                 }
@@ -814,6 +876,7 @@ struct Server {
 pub struct CodexDriver {
     launcher: Launcher,
     server: Mutex<Option<Arc<Server>>>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
     /// Whether it has been said that Codex bills an API key.
@@ -834,6 +897,7 @@ impl CodexDriver {
         Self {
             launcher,
             server: Mutex::new(None),
+            allowance: Arc::new(Mutex::new(None)),
             openings: agents::Openings::default(),
             notes: None,
             told_of_key: AtomicBool::new(false),
@@ -857,6 +921,7 @@ impl CodexDriver {
         }
         let hub = Arc::new(Hub {
             threads: Mutex::new(BTreeMap::new()),
+            allowance: Arc::clone(&self.allowance),
         });
         let handler: Handler = {
             let hub = Arc::clone(&hub);
@@ -899,8 +964,106 @@ impl CodexDriver {
                 }
             });
         }
+        // Fetch initial official rate-limit / plan windows once in the background
+        // without blocking startup; ignored if unsupported (e.g. API-key login).
+        {
+            let limits_conn = Arc::clone(&server.connection);
+            let allowance = Arc::clone(&self.allowance);
+            thread::spawn(move || {
+                if let Ok(read) = limits_conn.request(
+                    "account/rateLimits/read",
+                    json!({}),
+                    Duration::from_secs(10),
+                ) && let Some(snapshot) = parse_codex_rate_limits(&read, now_epoch_ms())
+                {
+                    *lock(&allowance) = Some(snapshot);
+                }
+            });
+        }
         Ok(server)
     }
+}
+
+/// Parses Codex's official `account/rateLimits/read` response or
+/// `account/rateLimits/updated` notification into an [`AllowanceSnapshot`].
+fn parse_codex_rate_limits(value: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
+    let root = value.get("rateLimits").unwrap_or(value);
+    if !root.is_object() {
+        return None;
+    }
+    let window_label = |block: &Value, fallback: &str| -> String {
+        match block.get("windowDurationMins").and_then(Value::as_u64) {
+            Some(mins) if mins >= 1_440 && mins.is_multiple_of(1_440) => {
+                format!("{}d", mins / 1_440)
+            }
+            Some(mins) if mins >= 60 && mins.is_multiple_of(60) => {
+                format!("{}h", mins / 60)
+            }
+            Some(mins) if mins > 0 => format!("{mins}m"),
+            _ => fallback.to_owned(),
+        }
+    };
+    let parse_block = |block: &Value, fallback: &str| -> Option<AllowanceWindow> {
+        if !block.is_object() {
+            return None;
+        }
+        let label = window_label(block, fallback);
+        let resets_at = block
+            .get("resetsAt")
+            .or_else(|| block.get("resetsAtMs"))
+            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
+            return Some(AllowanceWindow::from_used_percent(
+                label,
+                used,
+                resets_at,
+                used >= 100.0,
+            ));
+        }
+        if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
+            return Some(AllowanceWindow::from_remaining_percent(
+                label,
+                rem,
+                resets_at,
+                rem <= 0.0,
+            ));
+        }
+        None
+    };
+    let mut windows = Vec::new();
+    if let Some(primary) = root.get("primary")
+        && let Some(w) = parse_block(primary, "primary")
+    {
+        windows.push(w);
+    }
+    if let Some(secondary) = root.get("secondary")
+        && let Some(w) = parse_block(secondary, "secondary")
+    {
+        windows.push(w);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan = text(Some(root), "planType");
+    let has_credits = root
+        .get("credits")
+        .and_then(|c| c.get("unlimited"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    Some(AllowanceSnapshot {
+        provider: PROVIDER_ID.to_owned(),
+        auth_scope: if plan.is_empty() {
+            "agent-signin".to_owned()
+        } else {
+            format!("agent-signin:{plan}")
+        },
+        kind: AllowanceKind::Reported,
+        plan_label: (!plan.is_empty()).then_some(plan),
+        windows,
+        note: has_credits.then(|| "unlimited credits".to_owned()),
+        fetched_at_ms: now_ms,
+        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+    })
 }
 
 /// `model/list`'s answer as `(id, name)`.
@@ -967,6 +1130,42 @@ impl Driver for CodexDriver {
     /// thread, and `mcp_servers` is configuration.
     fn takes_mcp_servers(&self) -> bool {
         true
+    }
+
+    fn allowance(&self) -> Option<AllowanceSnapshot> {
+        lock(&self.allowance).clone()
+    }
+
+    fn supports_allowance_refresh(&self) -> bool {
+        true
+    }
+
+    fn refresh_allowance(
+        &self,
+        cancellation: &crate::agent::CancellationToken,
+    ) -> Option<AllowanceSnapshot> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        // Only query an already-running server; never spawn Codex just to poll.
+        let connection = {
+            let slot = lock(&self.server);
+            slot.as_ref()
+                .filter(|server| server.connection.alive())
+                .map(|server| Arc::clone(&server.connection))
+        }?;
+        if let Ok(read) =
+            connection.request("account/rateLimits/read", json!({}), Duration::from_secs(5))
+            && let Some(snapshot) = parse_codex_rate_limits(&read, now_epoch_ms())
+        {
+            *lock(&self.allowance) = Some(snapshot.clone());
+            return Some(snapshot);
+        }
+        self.allowance()
+    }
+
+    fn clear_allowance(&self) {
+        *lock(&self.allowance) = None;
     }
 
     fn rest(&self) {
@@ -1047,6 +1246,7 @@ impl Driver for CodexDriver {
             thread: thread.clone(),
             cwd,
             fold: Mutex::new(Fold::default()),
+            context: Mutex::new(ContextUsage::default()),
         });
         lock(&server.hub.threads).insert(thread, Arc::clone(&shared));
         // What Codex's own configuration gives the thread, to go back to
@@ -1150,6 +1350,10 @@ impl CodexSession {
 impl Session for CodexSession {
     fn id(&self) -> String {
         self.shared.thread.clone()
+    }
+
+    fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+        Some(Arc::clone(&self.shared) as Arc<dyn LiveContext>)
     }
 
     fn mcp_left_out(&self) -> Vec<String> {
@@ -2142,5 +2346,105 @@ mod tests {
         let nowhere = |name: &str| (name == "PATH").then(|| "/nonexistent".to_owned());
         assert_eq!(find_binary(nowhere), None);
         assert!(!agents::installed(PROVIDER_ID, &nowhere));
+    }
+
+    #[test]
+    fn codex_compaction_marks_context_unknown_after_compaction() {
+        let fake = agent(
+            false,
+            Arc::new(|frame, send| {
+                playing(plan(), |_, send| {
+                    send(json!({
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "thr_1",
+                            "item": {"id": "cmp_1", "type": "contextCompaction", "status": "completed"}
+                        }
+                    }));
+                    completed(send, "completed", Value::Null);
+                })(frame, send);
+            }),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("thread");
+        let events = collect(&session.send("go", "").expect("turn").events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Context(usage) if usage.occupancy == agents::ContextOccupancy::UnknownAfterCompaction
+            )),
+            "Codex contextCompaction must emit UnknownAfterCompaction: {events:?}"
+        );
+    }
+
+    #[test]
+    fn codex_reports_rate_limits_and_separates_context_from_session_tokens() {
+        let now_secs = agents::now_epoch_ms() / 1_000;
+        let fake = agent(
+            false,
+            Arc::new(
+                move |frame, send| match frame.get("method").and_then(Value::as_str) {
+                    Some("account/rateLimits/read") => send(json!({
+                        "id": frame["id"],
+                        "result": {
+                            "rateLimits": {
+                                "planType": "plus",
+                                "primary": {"usedPercent": 35.0, "windowDurationMins": 300, "resetsAt": now_secs + 7200},
+                                "secondary": {"usedPercent": 20.0, "windowDurationMins": 10080, "resetsAt": now_secs + 172800}
+                            }
+                        }
+                    })),
+                    _ => playing(plan(), move |_, send| {
+                        send(json!({
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": "thr_1",
+                                "tokenUsage": {
+                                    "modelContextWindow": 272_000,
+                                    "last": {"inputTokens": 42_000, "outputTokens": 1_500, "totalTokens": 43_500},
+                                    "total": {"inputTokens": 310_000, "outputTokens": 25_000, "reasoningOutputTokens": 15_000, "totalTokens": 350_000}
+                                }
+                            }
+                        }));
+                        send(json!({
+                            "method": "account/rateLimits/updated",
+                            "params": {
+                                "rateLimits": {
+                                    "planType": "plus",
+                                    "primary": {"usedPercent": 40.0, "windowDurationMins": 300, "resetsAt": now_secs + 7000},
+                                    "secondary": {"usedPercent": 22.0, "windowDurationMins": 10080, "resetsAt": now_secs + 172000}
+                                }
+                            }
+                        }));
+                        completed(send, "completed", Value::Null);
+                    })(frame, send),
+                },
+            ),
+        );
+        let driver = driver(&fake);
+        let mut session = driver.open(&spec(Role::Coding)).expect("thread");
+        let events = collect(&session.send("go", "").expect("turn").events);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Context(ctx) if ctx.occupancy == agents::ContextOccupancy::Measured(42_000) && ctx.window == Some(272_000)
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SessionTokens(t) if t.effective_total() == 350_000 && t.reasoning == 15_000
+        )));
+        let snap = driver.allowance().expect("codex allowance");
+        assert_eq!(snap.kind, agents::AllowanceKind::Reported);
+        assert_eq!(snap.plan_label.as_deref(), Some("plus"));
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "5h");
+        assert_eq!(snap.windows[0].remaining_percent, Some(60.0));
+        assert_eq!(snap.windows[1].label, "7d");
+        assert_eq!(snap.windows[1].remaining_percent, Some(78.0));
+
+        let cancel = crate::agent::CancellationToken::default();
+        cancel.cancel();
+        assert!(driver.refresh_allowance(&cancel).is_none());
+        driver.clear_allowance();
+        assert!(driver.allowance().is_none());
     }
 }

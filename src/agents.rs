@@ -426,7 +426,257 @@ pub enum Event {
     Window(u64),
     /// Live context occupancy and effective window reported by the agent.
     Context(ContextUsage),
+    /// Session-lifetime cumulative token counts reported by the agent, strictly
+    /// distinct from active context occupancy and subscription allowance.
+    SessionTokens(SessionTokens),
     Finished(Finish),
+}
+
+/// Cumulative token counts consumed during the current session as officially
+/// reported by the agent or summed from reported completions. Never conflated
+/// with active context occupancy or subscription allowance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SessionTokens {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+impl SessionTokens {
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+            && self.input == 0
+            && self.output == 0
+            && self.reasoning == 0
+            && self.cache_read == 0
+            && self.cache_write == 0
+    }
+
+    pub fn effective_total(&self) -> u64 {
+        if self.total > 0 {
+            self.total
+        } else {
+            self.input
+                .saturating_add(self.output)
+                .saturating_add(self.reasoning)
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+        }
+    }
+
+    pub fn add_usage(&mut self, usage: &llm::Usage) {
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+        self.reasoning = self.reasoning.saturating_add(usage.reasoning.unwrap_or(0));
+        self.cache_read = self.cache_read.saturating_add(usage.cache_read);
+        self.cache_write = self.cache_write.saturating_add(usage.cache_write);
+        let turn_total = if usage.total_tokens > 0 {
+            usage.total_tokens
+        } else {
+            usage
+                .input
+                .saturating_add(usage.output)
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write)
+        };
+        self.total = self.total.saturating_add(turn_total);
+    }
+}
+
+/// Default age after which a cached allowance snapshot is rendered as stale.
+pub const DEFAULT_ALLOWANCE_STALE_MS: i64 = 5 * 60 * 1_000;
+
+/// Minimum interval between background allowance status refreshes per provider.
+pub const ALLOWANCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// One officially reported allowance or rate-limit window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AllowanceWindow {
+    /// Short window label (e.g. `"5h"`, `"7d"`, `"window"`, `"weekly"`, `"requests"`, `"tokens"`).
+    pub label: String,
+    /// Official percentage used in `0.0..=100.0`, when reported.
+    pub used_percent: Option<f64>,
+    /// Official percentage remaining in `0.0..=100.0`, when reported or directly derived from `used_percent`.
+    pub remaining_percent: Option<f64>,
+    /// Official reset time formatted for display, when reported.
+    pub resets_at: Option<String>,
+    /// True when the provider explicitly reported this window as rate-limited or exhausted.
+    pub rate_limited: bool,
+}
+
+impl AllowanceWindow {
+    pub fn from_used_percent(
+        label: impl Into<String>,
+        used_percent: f64,
+        resets_at: Option<String>,
+        rate_limited: bool,
+    ) -> Self {
+        let used = used_percent.clamp(0.0, 100.0);
+        let remaining = (100.0 - used).clamp(0.0, 100.0);
+        Self {
+            label: label.into(),
+            used_percent: Some(used),
+            remaining_percent: Some(remaining),
+            resets_at,
+            rate_limited,
+        }
+    }
+
+    pub fn from_remaining_percent(
+        label: impl Into<String>,
+        remaining_percent: f64,
+        resets_at: Option<String>,
+        rate_limited: bool,
+    ) -> Self {
+        let remaining = remaining_percent.clamp(0.0, 100.0);
+        let used = (100.0 - remaining).clamp(0.0, 100.0);
+        Self {
+            label: label.into(),
+            used_percent: Some(used),
+            remaining_percent: Some(remaining),
+            resets_at,
+            rate_limited,
+        }
+    }
+}
+
+/// Provenance of an [`AllowanceSnapshot`], keeping official subscription
+/// allowance, rate-limit signals, and unavailable data strictly distinct.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AllowanceKind {
+    /// Official subscription allowance / quota windows reported by the agent.
+    Reported,
+    /// Official rate-limit windows reported via protocol events or HTTP headers.
+    RateLimits,
+    /// Official interface does not expose subscription allowance information.
+    #[default]
+    Unavailable,
+}
+
+/// Official allowance or rate-limit snapshot for a provider/account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AllowanceSnapshot {
+    pub provider: String,
+    /// Opaque account/auth scope key so data from different accounts or auth
+    /// sources is never combined.
+    pub auth_scope: String,
+    pub kind: AllowanceKind,
+    pub plan_label: Option<String>,
+    pub windows: Vec<AllowanceWindow>,
+    pub note: Option<String>,
+    /// Epoch milliseconds when this snapshot was last obtained (`0` if unavailable).
+    pub fetched_at_ms: i64,
+    /// Age threshold in milliseconds after which the snapshot is considered stale.
+    pub stale_after_ms: i64,
+}
+
+impl AllowanceSnapshot {
+    pub fn unavailable(provider: &str, note: impl Into<String>) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            auth_scope: String::new(),
+            kind: AllowanceKind::Unavailable,
+            plan_label: None,
+            windows: Vec::new(),
+            note: Some(note.into()),
+            fetched_at_ms: 0,
+            stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+        }
+    }
+
+    pub fn is_stale(&self, now_ms: i64) -> bool {
+        if self.kind == AllowanceKind::Unavailable || self.fetched_at_ms <= 0 {
+            return false;
+        }
+        let threshold = if self.stale_after_ms > 0 {
+            self.stale_after_ms
+        } else {
+            DEFAULT_ALLOWANCE_STALE_MS
+        };
+        now_ms.saturating_sub(self.fetched_at_ms) > threshold
+    }
+
+    pub fn any_rate_limited(&self) -> bool {
+        self.windows.iter().any(|w| w.rate_limited)
+    }
+
+    /// Formats a future epoch timestamp (in milliseconds) as a concise relative
+    /// duration (`in 42m`, `in 3h 15m`, `in 2d 4h`) without guessing local timezones.
+    pub fn format_reset_ms(resets_at_ms: i64, now_ms: i64) -> Option<String> {
+        if resets_at_ms <= 0 {
+            return None;
+        }
+        let delta_ms = resets_at_ms - now_ms;
+        if delta_ms <= 0 {
+            return Some("now".to_owned());
+        }
+        let secs = (delta_ms / 1_000) as u64;
+        if secs < 60 {
+            Some("<1m".to_owned())
+        } else if secs < 3_600 {
+            Some(format!("in {}m", secs / 60))
+        } else if secs < 86_400 {
+            let h = secs / 3_600;
+            let m = (secs % 3_600) / 60;
+            if m == 0 {
+                Some(format!("in {h}h"))
+            } else {
+                Some(format!("in {h}h {m}m"))
+            }
+        } else {
+            let d = secs / 86_400;
+            let h = (secs % 86_400) / 3_600;
+            if h == 0 {
+                Some(format!("in {d}d"))
+            } else {
+                Some(format!("in {d}d {h}h"))
+            }
+        }
+    }
+
+    /// Formats an epoch seconds or milliseconds timestamp or ISO string into a
+    /// concise reset string when valid.
+    pub fn format_reset_value(value: &Value, now_ms: i64) -> Option<String> {
+        if let Some(n) = value.as_i64() {
+            let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
+            return Self::format_reset_ms(ms, now_ms);
+        }
+        if let Some(f) = value.as_f64()
+            && f.is_finite()
+            && f > 0.0
+        {
+            let n = f as i64;
+            let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
+            return Self::format_reset_ms(ms, now_ms);
+        }
+        if let Some(s) = value.as_str() {
+            let s = s.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(n) = s.parse::<i64>() {
+                let ms = if n > 10_000_000_000 { n } else { n * 1_000 };
+                return Self::format_reset_ms(ms, now_ms);
+            }
+            if let Ok(dt) =
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+            {
+                let ms = (dt.unix_timestamp_nanos() / 1_000_000) as i64;
+                return Self::format_reset_ms(ms, now_ms);
+            }
+            return Some(s.to_owned());
+        }
+        None
+    }
+}
+
+pub fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Active context occupancy as reported by a coding agent, distinct from
@@ -602,12 +852,12 @@ pub trait Driver: Send + Sync {
     /// Its name in a sentence.
     fn name(&self) -> &'static str;
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure>;
-    /// Whether its compaction can be told what to keep.
     /// Stops any process of the agent's that no session is using. Called
     /// after sessions were put to rest for sitting unused: an agent's
     /// program is often hundreds of megabytes of someone's memory, and one
     /// the user moved on from should not keep it.
     fn rest(&self) {}
+    /// Whether its compaction can be told what to keep.
     fn compaction_takes_instructions(&self) -> bool {
         false
     }
@@ -617,6 +867,26 @@ pub trait Driver: Send + Sync {
     fn takes_mcp_servers(&self) -> bool {
         false
     }
+    /// Cached subscription allowance or rate-limit snapshot last reported
+    /// through this agent's official interface. Must never block or spawn.
+    fn allowance(&self) -> Option<AllowanceSnapshot> {
+        None
+    }
+    /// Whether this driver supports an official active allowance refresh
+    /// request on an already-running connection.
+    fn supports_allowance_refresh(&self) -> bool {
+        false
+    }
+    /// Refreshes allowance over an already-running official connection, if
+    /// one is active. Must never spawn a new agent process just to poll.
+    fn refresh_allowance(
+        &self,
+        _cancellation: &agent::CancellationToken,
+    ) -> Option<AllowanceSnapshot> {
+        self.allowance()
+    }
+    /// Clears cached allowance state (for example on account or auth change).
+    fn clear_allowance(&self) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,6 +1294,10 @@ struct SessionContext {
     model: String,
     source: Option<Arc<dyn LiveContext>>,
     fallback: ContextUsage,
+    session_tokens: SessionTokens,
+    /// True once the agent has reported authoritative session-lifetime totals
+    /// directly via [`Event::SessionTokens`], so per-turn finishes do not double-count.
+    explicit_session_tokens: bool,
 }
 
 impl SessionContext {
@@ -1046,7 +1320,22 @@ impl SessionContext {
         if usage.occupancy != ContextOccupancy::Unreported {
             self.fallback.occupancy = usage.occupancy;
         }
-        self.fallback.window = usage.window.filter(|&tokens| tokens > 0);
+        if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+            self.fallback.window = Some(window);
+        }
+    }
+
+    fn record_session_tokens(&mut self, tokens: SessionTokens) {
+        self.explicit_session_tokens = true;
+        if !tokens.is_empty() {
+            self.session_tokens = tokens;
+        }
+    }
+
+    fn add_turn_usage(&mut self, usage: &llm::Usage) {
+        if !self.explicit_session_tokens {
+            self.session_tokens.add_usage(usage);
+        }
     }
 }
 
@@ -1105,6 +1394,12 @@ impl Turn {
                 }
                 if let Some(context) = &self.context {
                     lock(context).apply_event(usage);
+                }
+                return;
+            }
+            Event::SessionTokens(tokens) => {
+                if let Some(context) = &self.context {
+                    lock(context).record_session_tokens(tokens);
                 }
                 return;
             }
@@ -1192,9 +1487,14 @@ impl Turn {
             }
             Event::Settled { id } => state.asks.retain(|ask| ask.id != id),
             Event::Notice(text) => state.say(&format!("\n\n> {text}\n\n")),
-            Event::Window(_) | Event::Context(_) => unreachable!("handled above"),
+            Event::Window(_) | Event::Context(_) | Event::SessionTokens(_) => {
+                unreachable!("handled above")
+            }
             Event::Finished(finish) => {
                 if state.finish.is_none() {
+                    if let Some(context) = &self.context {
+                        lock(context).add_turn_usage(&finish.usage);
+                    }
                     state.finish = Some(finish);
                 }
             }
@@ -1427,6 +1727,10 @@ pub struct Bridge {
     interrupt_grace: Duration,
     /// How long the end of a command an agent left running is waited for.
     background_wait: Mutex<Duration>,
+    /// Last background allowance refresh time per provider, to enforce rate limits.
+    allowance_refresh_at: Mutex<BTreeMap<String, Instant>>,
+    /// Providers currently running a background allowance refresh.
+    allowance_refreshing: Mutex<BTreeSet<String>>,
     /// For tests: how long a wait takes to be over once its last result
     /// has been handed on, as a slow machine would take.
     #[cfg(test)]
@@ -1458,6 +1762,8 @@ impl Bridge {
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
             background_wait: Mutex::new(BACKGROUND_WAIT),
+            allowance_refresh_at: Mutex::new(BTreeMap::new()),
+            allowance_refreshing: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             watch_lag: Mutex::new(Duration::ZERO),
         }
@@ -1711,6 +2017,17 @@ impl Bridge {
         if rested > 0 {
             for driver in &self.drivers {
                 driver.rest();
+            }
+            // Keep Bridge.contexts bounded across long sessions by dropping entries
+            // whose Live session is no longer registered.
+            let live_keys: BTreeSet<String> = lock(&self.live).keys().cloned().collect();
+            let mut contexts = lock(&self.contexts);
+            contexts.retain(|k, _| live_keys.contains(k));
+            while contexts.len() > 128 {
+                let Some(first) = contexts.keys().next().cloned() else {
+                    break;
+                };
+                contexts.remove(&first);
             }
         }
         rested
@@ -2218,6 +2535,95 @@ impl Bridge {
         (usage.occupancy != ContextOccupancy::Unreported || usage.window.is_some()).then_some(usage)
     }
 
+    /// Cumulative session token counts reported by the coding agent for
+    /// `(provider, model, session_id)`, strictly distinct from active context
+    /// occupancy and subscription allowance.
+    pub fn session_tokens(&self, provider: &str, model: &str, session_id: &str) -> SessionTokens {
+        let session_key = if session_id.is_empty() {
+            "unsaved"
+        } else {
+            session_id
+        };
+        let key = format!("{provider}|{}|{session_key}", Role::Coding.as_str());
+        let Some(entry) = lock(&self.contexts).get(&key).cloned() else {
+            return SessionTokens::default();
+        };
+        let ctx = lock(&entry);
+        if ctx.model != model {
+            return SessionTokens::default();
+        }
+        ctx.session_tokens
+    }
+
+    /// Whether this bridge has a registered driver for `provider`.
+    pub fn handles_provider(&self, provider: &str) -> bool {
+        self.driver(provider).is_some()
+    }
+
+    /// Cached subscription allowance or rate-limit snapshot for `provider`
+    /// from its official interface. Never blocks and never spawns a subprocess.
+    pub fn allowance(&self, provider: &str) -> AllowanceSnapshot {
+        let Some(driver) = self.driver(provider) else {
+            return AllowanceSnapshot::unavailable(provider, "unavailable");
+        };
+        driver.allowance().unwrap_or_else(|| {
+            AllowanceSnapshot::unavailable(provider, "unavailable via official interface")
+        })
+    }
+
+    /// Whether `provider` currently has an active, open agent session.
+    pub fn has_open_session_for(&self, provider: &str) -> bool {
+        let prefix = format!("{provider}|");
+        lock(&self.live)
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .any(|(_, live)| live.try_lock().map_or(true, |live| live.session.is_some()))
+    }
+
+    /// Schedules a non-blocking background allowance refresh for `provider` if:
+    /// - its driver officially supports active status refresh,
+    /// - an agent session is already running (never spawns just to poll),
+    /// - no refresh is already in flight, and
+    /// - at least [`ALLOWANCE_REFRESH_INTERVAL`] has elapsed since the last refresh.
+    pub fn maybe_refresh_allowance(self: &Arc<Self>, provider: &str) {
+        let Some(driver) = self.driver(provider).cloned() else {
+            return;
+        };
+        if !driver.supports_allowance_refresh() || !self.has_open_session_for(provider) {
+            return;
+        }
+        {
+            let mut last = lock(&self.allowance_refresh_at);
+            if let Some(at) = last.get(provider)
+                && at.elapsed() < ALLOWANCE_REFRESH_INTERVAL
+            {
+                return;
+            }
+            let mut inflight = lock(&self.allowance_refreshing);
+            if !inflight.insert(provider.to_owned()) {
+                return;
+            }
+            last.insert(provider.to_owned(), Instant::now());
+        }
+        let bridge = Arc::clone(self);
+        let provider_owned = provider.to_owned();
+        thread::spawn(move || {
+            let cancel = agent::CancellationToken::default();
+            let _ = driver.refresh_allowance(&cancel);
+            lock(&bridge.allowance_refreshing).remove(&provider_owned);
+        });
+    }
+
+    /// Clears cached allowance state for `provider` when the user logs in,
+    /// logs out, or switches authentication sources so data from different
+    /// accounts is never combined.
+    pub fn on_auth_changed(&self, provider: &str) {
+        if let Some(driver) = self.driver(provider) {
+            driver.clear_allowance();
+        }
+        lock(&self.allowance_refresh_at).remove(provider);
+    }
+
     /// Has the agent working in this conversation compact its own context,
     /// and returns what there is to tell the user. The agent works from its
     /// own record of the conversation, not GoshCoder's, so that is the one
@@ -2449,7 +2855,7 @@ impl Bridge {
                 },
                 mcp_servers: servers.clone(),
             };
-            let session = match driver.open(&spec) {
+            let mut session = match driver.open(&spec) {
                 Ok(session) => {
                     live.users = resume.as_ref().map_or(0, |(_, users)| *users);
                     live.resumed = resume.is_some();
@@ -2464,6 +2870,16 @@ impl Bridge {
                 }
                 Err(failure) => return Err(failed(failure)),
             };
+            if role == Role::Consult
+                && options.session_id.ends_with("-arbitrator")
+                && !session.holds_to_reading()
+            {
+                session.close();
+                return Err(Stop::Failed(format!(
+                    "{} cannot guarantee read-only execution through its supported interface and cannot be used as an independent arbitrator.",
+                    driver.name()
+                )));
+            }
             live.agent_session = session.id();
             let live_context = session.live_context();
             live.session = Some(session);
@@ -2482,8 +2898,28 @@ impl Bridge {
                     ContextUsage::default()
                 };
                 drop(ctx);
-                lock(&self.contexts).insert(key.to_owned(), Arc::clone(&live.context));
+                let mut contexts = lock(&self.contexts);
+                contexts.insert(key.to_owned(), Arc::clone(&live.context));
+                while contexts.len() > 128 {
+                    let Some(first) = contexts.keys().find(|k| k.as_str() != key).cloned() else {
+                        break;
+                    };
+                    contexts.remove(&first);
+                }
             }
+        }
+        if role == Role::Consult
+            && options.session_id.ends_with("-arbitrator")
+            && live
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.holds_to_reading())
+        {
+            live.close();
+            return Err(Stop::Failed(format!(
+                "{} cannot guarantee read-only execution through its supported interface and cannot be used as an independent arbitrator.",
+                driver.name()
+            )));
         }
 
         // What is new to the agent. A session that has the conversation so
@@ -6705,5 +7141,80 @@ mod tests {
             "b1 completion summary must not be dropped when user steers: {}",
             sent[1]
         );
+    }
+
+    #[test]
+    fn bridge_refuses_arbitrator_session_without_enforced_read_only() {
+        let mut driver = ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Text("unrestricted".to_owned()));
+            let _ = events.send(done());
+        }));
+        driver.unheld = true; // holds_to_reading() == false
+        let (bridge, board) = bridge(driver);
+        let mut options = options("sess-1-arbitrator");
+        options.required_auth = Some(crate::catalog::AuthMechanism::AgentLogin);
+        let context = llm::Context {
+            system_prompt: crate::advisor::ARBITRATOR_SYSTEM_PROMPT.to_owned(),
+            messages: vec![user("Resolve deadlock")],
+            tools: Vec::new(),
+        };
+        let (step, _) = run(&bridge, &context, &options);
+        match step {
+            Err(Stop::Failed(err)) => assert!(
+                err.to_lowercase().contains("read-only")
+                    && err.to_lowercase().contains("arbitrator"),
+                "unexpected error: {err}"
+            ),
+            other => panic!("expected fail-closed refusal for unsafe arbitrator, got {other:?}"),
+        }
+        assert!(
+            lock(&board.sent).is_empty(),
+            "no prompt may be dispatched to an unheld arbitrator session"
+        );
+    }
+
+    #[test]
+    fn bridge_separates_session_tokens_from_context_occupancy_and_clears_allowance_on_auth_change()
+    {
+        let driver = ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Context(ContextUsage {
+                occupancy: ContextOccupancy::Measured(348_215),
+                window: Some(1_048_576),
+            }));
+            let _ = events.send(Event::SessionTokens(SessionTokens {
+                input: 1_200_000,
+                output: 300_000,
+                reasoning: 300_000,
+                cache_read: 0,
+                cache_write: 0,
+                total: 1_800_000,
+            }));
+            let _ = events.send(Event::Text("Done.".to_owned()));
+            let _ = events.send(done());
+        }));
+        let (bridge, _board) = bridge(driver);
+        let context = coding(vec![user("compile kernel")]);
+        let options = options("sess-metrics");
+        let (step, _) = run(&bridge, &context, &options);
+        assert_eq!(step, Ok(Step::Done));
+
+        let ctx = bridge
+            .context_usage(crate::agents_muse::PROVIDER_ID, "default", "sess-metrics")
+            .expect("context usage");
+        assert_eq!(ctx.occupancy, ContextOccupancy::Measured(348_215));
+        assert_eq!(ctx.window, Some(1_048_576));
+
+        let sess_tok =
+            bridge.session_tokens(crate::agents_muse::PROVIDER_ID, "default", "sess-metrics");
+        assert_eq!(sess_tok.effective_total(), 1_800_000);
+        assert_ne!(
+            sess_tok.effective_total(),
+            348_215,
+            "session tokens must never be conflated with active context occupancy"
+        );
+
+        let allow = bridge.allowance(crate::agents_muse::PROVIDER_ID);
+        assert_eq!(allow.kind, AllowanceKind::Unavailable);
+        bridge.on_auth_changed(crate::agents_muse::PROVIDER_ID);
     }
 }

@@ -48,9 +48,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     agents::{
-        self, Answer, Ask, AskKind, Choice, ContextOccupancy, ContextUsage, Control, Driver, Event,
+        self, AllowanceKind, AllowanceSnapshot, AllowanceWindow, Answer, Ask, AskKind, Choice,
+        ContextOccupancy, ContextUsage, Control, DEFAULT_ALLOWANCE_STALE_MS, Driver, Event,
         Failure, FailureKind, Finish, LiveContext, Outcome, Permissions, Question, Reply, Role,
-        Running, Session, Spec, ToolEnd, ToolStart,
+        Running, Session, SessionTokens, Spec, ToolEnd, ToolStart, now_epoch_ms,
     },
     llm,
 };
@@ -224,6 +225,7 @@ struct Host {
     next_request: AtomicU64,
     sessions: Mutex<BTreeMap<String, Arc<Shared>>>,
     model_limits: Arc<ModelLimits>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     alive: AtomicBool,
     /// Whether the connection began with the capability to give a session
     /// MCP servers of its own.
@@ -233,13 +235,14 @@ struct Host {
 }
 
 impl Host {
-    fn start(wire: Wire) -> Arc<Self> {
+    fn start(wire: Wire, allowance: Arc<Mutex<Option<AllowanceSnapshot>>>) -> Arc<Self> {
         let host = Arc::new(Self {
             writer: Mutex::new(wire.input),
             waiting: Mutex::new(BTreeMap::new()),
             next_request: AtomicU64::new(1),
             sessions: Mutex::new(BTreeMap::new()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance,
             alive: AtomicBool::new(true),
             session_mcp: AtomicBool::new(false),
             child: Mutex::new(wire.child),
@@ -393,6 +396,12 @@ impl Host {
                 }
                 let empty = Value::Null;
                 let params = message.get("params").unwrap_or(&empty);
+                if method == "usage/changed" {
+                    if let Some(snapshot) = parse_muse_usage(params, now_epoch_ms()) {
+                        *lock(&self.allowance) = Some(snapshot);
+                    }
+                    return;
+                }
                 let session = text(Some(params), "sessionId");
                 let shared = lock(&self.sessions).get(&session).cloned();
                 if let Some(shared) = shared {
@@ -528,6 +537,7 @@ struct Shared {
     fold: Mutex<Fold>,
     context: Mutex<MuseContext>,
     model_limits: Arc<ModelLimits>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     /// What the session left running in the background. It outlives a
     /// turn: such a call usually ends after the turn that started it.
     left: Mutex<Left>,
@@ -701,12 +711,18 @@ impl Shared {
 
     fn token_usage_notified(&self, params: &Value) {
         let usage = parse_token_usage(params);
-        let mut fold = lock(&self.fold);
-        let turn = text(Some(params), "turnId");
-        if !fold.turn.is_empty() && !turn.is_empty() && fold.turn != turn {
-            return;
+        let cumulative = parse_cumulative_tokens(params);
+        {
+            let mut fold = lock(&self.fold);
+            let turn = text(Some(params), "turnId");
+            if !fold.turn.is_empty() && !turn.is_empty() && fold.turn != turn {
+                return;
+            }
+            fold.last_completion_usage = Some(usage);
         }
-        fold.last_completion_usage = Some(usage);
+        if let Some(tokens) = cumulative {
+            self.emit(Event::SessionTokens(tokens));
+        }
     }
 
     fn model_changed_notified(&self, params: &Value) {
@@ -1321,7 +1337,12 @@ impl Shared {
         let outcome = match text(Some(params), "terminal").as_str() {
             "completed" => Outcome::Completed,
             "cancelled" => Outcome::Cancelled,
-            _ => Outcome::Failed(turn_failure(params)),
+            _ => {
+                if let Some(quota) = params.get("error").and_then(|error| error.get("quota")) {
+                    record_muse_quota_error(&self.allowance, quota, now_epoch_ms());
+                }
+                Outcome::Failed(turn_failure(params))
+            }
         };
         self.emit(Event::Finished(Finish { outcome, usage }));
     }
@@ -1465,6 +1486,7 @@ fn tool_end(id: &str, item: &Value, status: &str, backgrounded: bool) -> ToolEnd
 pub struct MuseDriver {
     launcher: Launcher,
     host: Mutex<Option<Arc<Host>>>,
+    allowance: Arc<Mutex<Option<AllowanceSnapshot>>>,
     openings: agents::Openings,
     notes: Option<agents::ModelNotes>,
 }
@@ -1483,6 +1505,7 @@ impl MuseDriver {
         Self {
             launcher,
             host: Mutex::new(None),
+            allowance: Arc::new(Mutex::new(None)),
             openings: agents::Openings::default(),
             notes: None,
         }
@@ -1524,11 +1547,11 @@ impl MuseDriver {
                 START_TIMEOUT,
             )
         };
-        let mut host = Host::start((self.launcher)()?);
+        let mut host = Host::start((self.launcher)()?, Arc::clone(&self.allowance));
         let mut answer = greet(&host, true);
         if matches!(answer, Ok(Err(_))) {
             host.stop();
-            host = Host::start((self.launcher)()?);
+            host = Host::start((self.launcher)()?, Arc::clone(&self.allowance));
             answer = greet(&host, false);
         } else {
             host.session_mcp.store(true, Ordering::Release);
@@ -1551,6 +1574,18 @@ impl MuseDriver {
                 }
             });
         }
+        // Ask for initial subscription allowance once in the background without
+        // blocking startup; failures are ignored (pay-as-you-go or unsupported).
+        {
+            let usage_host = Arc::clone(&host);
+            thread::spawn(move || {
+                if let Ok(read) = usage_host.request("usage/read", json!({}), REQUEST_TIMEOUT)
+                    && let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms())
+                {
+                    *lock(&usage_host.allowance) = Some(snapshot);
+                }
+            });
+        }
         Ok(host)
     }
 
@@ -1570,6 +1605,9 @@ impl MuseDriver {
             .ok()?
             .request("usage/read", json!({}), REQUEST_TIMEOUT)
             .ok()?;
+        if let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms()) {
+            *lock(&self.allowance) = Some(snapshot);
+        }
         let usage = read.get("usage")?;
         let percent = |block: &str| {
             usage
@@ -1606,6 +1644,41 @@ impl Driver for MuseDriver {
         true
     }
 
+    fn allowance(&self) -> Option<AllowanceSnapshot> {
+        lock(&self.allowance).clone()
+    }
+
+    fn supports_allowance_refresh(&self) -> bool {
+        true
+    }
+
+    fn refresh_allowance(
+        &self,
+        cancellation: &crate::agent::CancellationToken,
+    ) -> Option<AllowanceSnapshot> {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        // Only query an already-running host; never spawn Muse solely to poll usage.
+        let host = {
+            let slot = lock(&self.host);
+            slot.as_ref()
+                .filter(|host| host.alive.load(Ordering::Acquire))
+                .cloned()
+        }?;
+        if let Ok(read) = host.request("usage/read", json!({}), Duration::from_secs(5))
+            && let Some(snapshot) = parse_muse_usage(&read, now_epoch_ms())
+        {
+            *lock(&self.allowance) = Some(snapshot.clone());
+            return Some(snapshot);
+        }
+        self.allowance()
+    }
+
+    fn clear_allowance(&self) {
+        *lock(&self.allowance) = None;
+    }
+
     fn rest(&self) {
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.host);
@@ -1638,6 +1711,8 @@ impl Driver for MuseDriver {
             Permissions::Ask => None,
         };
         let mut notice = None;
+        let mut profile_refused_readonly = false;
+        let mut enforced_readonly = permissions == Permissions::ReadOnly;
         let (method, mut params) = match &spec.resume {
             Some(session) => {
                 params.insert("sessionId".to_owned(), json!(session));
@@ -1707,7 +1782,9 @@ impl Driver for MuseDriver {
                 // off and keeps Muse Code's sandbox, and says so.
                 Err(refusal) => {
                     params.insert("commandId".to_owned(), json!(command_id()));
-                    if permissions == Permissions::Full {
+                    if permissions == Permissions::ReadOnly {
+                        profile_refused_readonly = true;
+                    } else if permissions == Permissions::Full {
                         if spec.resume.is_none() {
                             params.insert("approvalMode".to_owned(), json!("allowAll"));
                         }
@@ -1756,9 +1833,22 @@ impl Driver for MuseDriver {
                 ..MuseContext::default()
             }),
             model_limits: Arc::clone(&host.model_limits),
+            allowance: Arc::clone(&host.allowance),
             left: Mutex::new(Left::default()),
         });
         lock(&host.sessions).insert(session, Arc::clone(&shared));
+        // A session resumed in read-only mode whose `:read-only` profile was
+        // refused must still enforce `denyUnmatched` via `session/setApprovalMode`.
+        if profile_refused_readonly && spec.resume.is_some() {
+            let applied = host.request(
+                "session/setApprovalMode",
+                json!({"commandId": command_id(), "sessionId": shared.session, "mode": "denyUnmatched"}),
+                REQUEST_TIMEOUT,
+            );
+            if applied.is_err() {
+                enforced_readonly = false;
+            }
+        }
         // A session resumed to run without asking, on a host that would
         // not give the profile, has its approvals switched off instead.
         if notice.is_some() && spec.resume.is_some() {
@@ -1794,6 +1884,7 @@ impl Driver for MuseDriver {
             shared,
             instructions: spec.instructions.clone(),
             read_only: spec.role == Role::Consult,
+            enforced_readonly,
             notice,
             left_out,
         }))
@@ -1843,6 +1934,7 @@ struct MuseSession {
     /// Sent with the first message, then dropped.
     instructions: String,
     read_only: bool,
+    enforced_readonly: bool,
     /// Said at the start of the first turn, then dropped.
     notice: Option<String>,
     /// Which of the MCP servers it was opened with it was not given.
@@ -1852,6 +1944,10 @@ struct MuseSession {
 impl Session for MuseSession {
     fn id(&self) -> String {
         self.shared.session.clone()
+    }
+
+    fn holds_to_reading(&self) -> bool {
+        self.enforced_readonly
     }
 
     fn mcp_left_out(&self) -> Vec<String> {
@@ -2171,6 +2267,138 @@ fn parse_token_usage(params: &Value) -> llm::Usage {
     }
 }
 
+/// Session-lifetime cumulative token counts from `session/tokenUsage.cumulative`,
+/// kept strictly distinct from per-completion usage and active context occupancy.
+fn parse_cumulative_tokens(params: &Value) -> Option<SessionTokens> {
+    let raw = params.get("cumulative")?;
+    let count = |name: &str| raw.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let input = count("inputTokens");
+    let output = count("outputTokens");
+    let reasoning = count("reasoningTokens");
+    let cache_read = raw
+        .get("cacheReadTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| count("cachedTokens"));
+    let cache_write = count("cacheWriteTokens");
+    let total = count("totalTokens");
+    let tokens = SessionTokens {
+        input,
+        output,
+        reasoning,
+        cache_read,
+        cache_write,
+        total,
+    };
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Parses Muse Code's official `usage/read` response or `usage/changed`
+/// notification into an [`AllowanceSnapshot`]. Returns `None` if no official
+/// allowance windows are reported (e.g. pay-as-you-go API key).
+fn parse_muse_usage(value: &Value, now_ms: i64) -> Option<AllowanceSnapshot> {
+    let usage = value.get("usage").unwrap_or(value);
+    if !usage.is_object() {
+        return None;
+    }
+    let parse_window = |field: &str, label: &str| -> Option<AllowanceWindow> {
+        let block = usage.get(field)?;
+        if !block.is_object() {
+            return None;
+        }
+        let resets_at = block
+            .get("resetsAtMs")
+            .or_else(|| block.get("resetsAt"))
+            .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+        let rate_limited = block
+            .get("exhausted")
+            .or_else(|| block.get("rateLimited"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(used) = block.get("usedPercent").and_then(Value::as_f64) {
+            return Some(AllowanceWindow::from_used_percent(
+                label,
+                used,
+                resets_at,
+                rate_limited || used >= 100.0,
+            ));
+        }
+        if let Some(rem) = block.get("remainingPercent").and_then(Value::as_f64) {
+            return Some(AllowanceWindow::from_remaining_percent(
+                label,
+                rem,
+                resets_at,
+                rate_limited || rem <= 0.0,
+            ));
+        }
+        None
+    };
+    let mut windows = Vec::new();
+    if let Some(w) = parse_window("window", "window") {
+        windows.push(w);
+    }
+    if let Some(w) = parse_window("weekly", "weekly") {
+        windows.push(w);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let tier = text(Some(usage), "tier");
+    Some(AllowanceSnapshot {
+        provider: PROVIDER_ID.to_owned(),
+        auth_scope: if tier.is_empty() {
+            "agent-signin".to_owned()
+        } else {
+            format!("agent-signin:{tier}")
+        },
+        kind: AllowanceKind::Reported,
+        plan_label: (!tier.is_empty()).then_some(tier),
+        windows,
+        note: None,
+        fetched_at_ms: now_ms,
+        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+    })
+}
+
+fn record_muse_quota_error(
+    slot: &Arc<Mutex<Option<AllowanceSnapshot>>>,
+    quota: &Value,
+    now_ms: i64,
+) {
+    let label = match text(Some(quota), "limitKind").as_str() {
+        "" => "window".to_owned(),
+        other => other.to_owned(),
+    };
+    let resets_at = quota
+        .get("resetsAtMs")
+        .or_else(|| quota.get("resetsAt"))
+        .and_then(|v| AllowanceSnapshot::format_reset_value(v, now_ms));
+    let mut guard = lock(slot);
+    let snapshot = guard.get_or_insert_with(|| AllowanceSnapshot {
+        provider: PROVIDER_ID.to_owned(),
+        auth_scope: "agent-signin".to_owned(),
+        kind: AllowanceKind::RateLimits,
+        plan_label: None,
+        windows: Vec::new(),
+        note: Some("usage limit reached".to_owned()),
+        fetched_at_ms: now_ms,
+        stale_after_ms: DEFAULT_ALLOWANCE_STALE_MS,
+    });
+    snapshot.fetched_at_ms = now_ms;
+    snapshot.note = Some("usage limit reached".to_owned());
+    if let Some(existing) = snapshot.windows.iter_mut().find(|w| w.label == label) {
+        existing.rate_limited = true;
+        existing.used_percent = Some(100.0);
+        existing.remaining_percent = Some(0.0);
+        if resets_at.is_some() {
+            existing.resets_at = resets_at;
+        }
+    } else {
+        snapshot.windows.push(AllowanceWindow::from_used_percent(
+            label, 100.0, resets_at, true,
+        ));
+    }
+}
+
 /// Fallback usage from `turn/completed.usage` when a host sent neither
 /// `session/tokenUsage` nor `session/contextUsage` nor a compaction item.
 fn parse_turn_usage(params: &Value) -> llm::Usage {
@@ -2344,6 +2572,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance: Arc::new(Mutex::new(None)),
             left: Mutex::new(Left::default()),
         };
         let listen = || {
@@ -3434,6 +3663,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance: Arc::new(Mutex::new(None)),
             left: Mutex::new(Left::default()),
         };
         let (tx, rx) = mpsc::channel();
@@ -3472,6 +3702,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance: Arc::new(Mutex::new(None)),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -3670,6 +3901,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance: Arc::new(Mutex::new(None)),
             left: Mutex::new(Left::default()),
         };
 
@@ -4081,6 +4313,7 @@ mod tests {
             fold: Mutex::new(Fold::default()),
             context: Mutex::new(MuseContext::default()),
             model_limits: Arc::new(ModelLimits::default()),
+            allowance: Arc::new(Mutex::new(None)),
             left: Mutex::new(Left::default()),
         };
         shared.notified(
@@ -4323,5 +4556,125 @@ mod tests {
             bridge.context_usage(PROVIDER_ID, "muse-ember-1.1", "sess-bridge-ctx"),
             None
         );
+    }
+
+    #[test]
+    fn muse_reports_multi_window_allowance_and_distinct_session_tokens() {
+        let now_ms = agents::now_epoch_ms();
+        let reset_window = now_ms + 3 * 3_600 * 1_000;
+        let reset_weekly = now_ms + 4 * 86_400 * 1_000;
+        let fake = host(Arc::new(move |frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("usage/read") => send(json!({
+                    "id": frame["id"],
+                    "result": {
+                        "tier": "pro",
+                        "window": {"usedPercent": 38.0, "resetsAtMs": reset_window},
+                        "weekly": {"usedPercent": 15.0, "resetsAtMs": reset_weekly}
+                    }
+                })),
+                Some("session/start") => send(json!({
+                    "id": frame["id"],
+                    "result": {"session": {"sessionId": "muse-allow-1", "modelId": "muse-ember-1.1"}}
+                })),
+                Some("turn/start") => {
+                    send(json!({"id": frame["id"], "result": {"turnId": "t1"}}));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/contextUsage",
+                        "params": {"sessionId": "muse-allow-1", "usedTokens": 348_215, "windowTokens": 1_048_576, "pressure": "normal"}
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/tokenUsage",
+                        "params": {
+                            "sessionId": "muse-allow-1",
+                            "cumulative": {"inputTokens": 1_200_000, "outputTokens": 400_000, "reasoningTokens": 200_000, "totalTokens": 1_800_000}
+                        }
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "usage/changed",
+                        "params": {
+                            "tier": "pro",
+                            "window": {"usedPercent": 42.0, "resetsAtMs": reset_window},
+                            "weekly": {"usedPercent": 18.0, "resetsAtMs": reset_weekly}
+                        }
+                    }));
+                    send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {"sessionId": "muse-allow-1", "turnId": "t1", "status": "completed"}
+                    }));
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&fake.launcher));
+        let mut session = driver.open(&spec(Role::Coding)).expect("open");
+        let events = collect(&session.send("check", "").expect("turn").events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::SessionTokens(t) if t.effective_total() == 1_800_000)),
+            "expected cumulative SessionTokens event: {events:?}"
+        );
+        let snap = driver.allowance().expect("allowance snapshot");
+        assert_eq!(snap.kind, agents::AllowanceKind::Reported);
+        assert_eq!(snap.plan_label.as_deref(), Some("pro"));
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].label, "window");
+        assert_eq!(snap.windows[0].remaining_percent, Some(58.0));
+        assert_eq!(snap.windows[1].label, "weekly");
+        assert_eq!(snap.windows[1].remaining_percent, Some(82.0));
+
+        // Cancelled refresh returns None immediately.
+        let cancel = crate::agent::CancellationToken::default();
+        cancel.cancel();
+        assert!(driver.refresh_allowance(&cancel).is_none());
+
+        // Clear allowance on auth switch.
+        driver.clear_allowance();
+        assert!(driver.allowance().is_none());
+    }
+
+    #[test]
+    fn muse_read_only_resume_fallback_enforces_deny_unmatched() {
+        let saw_deny_unmatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_cb = Arc::clone(&saw_deny_unmatched);
+        let fake = host(Arc::new(move |frame, send| {
+            match frame.get("method").and_then(Value::as_str) {
+                Some("session/resume") => {
+                    let profile = frame["params"]["permissionProfile"].as_str().unwrap_or("");
+                    if profile == ":read-only" {
+                        send(json!({
+                            "id": frame["id"],
+                            "error": {"code": -32602, "message": "unknown permissionProfile"}
+                        }));
+                    } else {
+                        send(json!({
+                            "id": frame["id"],
+                            "result": {"session": {"sessionId": "s-ro", "modelId": "muse-ember-1.1"}}
+                        }));
+                    }
+                }
+                Some("session/setApprovalMode") => {
+                    if frame["params"]["mode"] == "denyUnmatched" {
+                        saw_cb.store(true, Ordering::Release);
+                    }
+                    send(json!({"id": frame["id"], "result": {}}));
+                }
+                _ => {}
+            }
+        }));
+        let driver = MuseDriver::with_launcher(Arc::clone(&fake.launcher));
+        let mut s = spec(Role::Consult);
+        s.resume = Some("s-ro".to_owned());
+        let session = driver.open(&s).expect("resumed read-only session");
+        assert!(
+            saw_deny_unmatched.load(Ordering::Acquire),
+            "read-only resume fallback must enforce session/setApprovalMode(denyUnmatched)"
+        );
+        assert!(session.holds_to_reading());
     }
 }
