@@ -126,6 +126,20 @@ def run_turn(thread, turn, text):
                 command(thread, turn, "cat notes.txt", open(notes).read() if os.path.exists(notes) else "")
             info["said"] = info.get("said", "") + "\n" + lower + "\n" + (info.get("instructions") or "").lower()
             said = info["said"]
+            if "independent technical arbitrator" in said or "arbitration brief" in said:
+                say(
+                    thread,
+                    turn,
+                    "1. Verdict\nrequire_corrective_work\n\n"
+                    "2. Technical reasoning\nThe x86_64 page-table base must enforce 4KiB alignment (ALIGN_4K); skipping the guard risks a boot fault.\n\n"
+                    "3. Supporting evidence\nObserved kernel/paging.c missing ALIGN_4K guard alongside the advisor objection.\n\n"
+                    "4. Outstanding risks\n- Unaligned page directory base during early kernel boot\n\n"
+                    "5. Required corrective actions\n- Add ALIGN_4K page-table alignment guard in kernel/paging.c\n\n"
+                    "6. Required verification\n- Run sh guest-tests.sh after updating kernel/paging.c\n\n"
+                    "7. May continue\nyes\n\n"
+                    "8. Needs human authorization\nno\n",
+                )
+                return finish(thread, turn)
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
             say(thread, turn,
                 "1. Assessment\nRead as a consultation; nothing was changed.\n\n2. Identified risks\n"
@@ -237,6 +251,13 @@ def handle(message):
     elif method == "account/read":
         account = {"chatgpt": {"type": "chatgpt", "email": None, "planType": "plus"}, "apikey": {"type": "apiKey"}}.get(ACCOUNT)
         send({"id": number, "result": {"account": account, "requiresOpenaiAuth": True}})
+    elif method == "account/rateLimits/read":
+        now_s = int(time.time())
+        send({"id": number, "result": {"rateLimits": {
+            "planType": "plus",
+            "primary": {"usedPercent": 24, "windowDurationMins": 300, "resetsAt": now_s + 7200},
+            "secondary": {"usedPercent": 11, "windowDurationMins": 10080, "resetsAt": now_s + 259200},
+        }}})
     elif method == "model/list":
         send({"id": number, "result": {"nextCursor": None, "data": [
             {"id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol", "hidden": False, "isDefault": True,

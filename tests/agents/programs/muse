@@ -234,6 +234,88 @@ def sanitizer(session, turn, lower, info):
     finish(session, turn, "cancelled" if turn in cancelled else "completed")
 
 
+def goshdos_arbitration(session, turn, lower, info):
+    """Full GoshDOS development scenario: plan review, implementation, background
+    guest tests, genuine disagreement with advisor, arbitration verdict, corrective
+    implementation + compaction + fresh tests, and multi-iteration Ralph completion."""
+    cwd = info["cwd"]
+    os.makedirs(os.path.join(cwd, "kernel"), exist_ok=True)
+    os.makedirs(os.path.join(cwd, "build"), exist_ok=True)
+
+    def write(rel, content):
+        full = os.path.join(cwd, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as handle:
+            handle.write(content)
+        tool(session, turn, "write_file", {"path": rel, "content": content}, "Wrote " + rel, stream=False)
+
+    if "iteration 2" in lower:
+        write("kernel/idt.c", "void idt_init(void) { /* vector table */ }\n")
+        tool(session, turn, "shell", TESTS, "guest tests: 5 passed (paging + idt)", callId="call_iter2")
+        say(session, turn, "Iteration 2 implemented kernel/idt.c and guest tests passed. <promise>COMPLETE</promise>")
+    elif "arbitration #" in lower or "independent arbitrator" in lower or "arbitration verdict" in lower or "require_corrective_work" in lower:
+        # Step 9-10: Implement the arbitrator's corrective decision, trigger automatic
+        # context compaction, and run fresh foreground tests.
+        write(
+            "kernel/paging.c",
+            "#define ALIGN_4K(x) (((x) + 4095UL) & ~4095UL)\n"
+            "unsigned long paging_base(unsigned long p) { return ALIGN_4K(p); }\n",
+        )
+        cmp_id = str(uuid.uuid4())
+        notify("item/started", item(session, turn, cmp_id, "compaction", "inProgress", trigger="auto"))
+        notify(
+            "item/completed",
+            item(session, turn, cmp_id, "compaction", "completed", trigger="auto",
+                 outcome="compacted", tokensBefore=348215, tokensAfter=64200),
+        )
+        notify("session/contextUsage", {
+            "sessionId": session, "usedTokens": 64200, "windowTokens": 1007997,
+            "pressure": "normal", "sourceRange": {}, "viewCursor": "cu-auto-cmp",
+        })
+        notify("usage/changed", {
+            "usage": {
+                "observedAtMs": int(time.time() * 1000),
+                "tier": "everyday",
+                "window": {"usedPercent": 38, "resetsAtMs": int(time.time() * 1000) + 10800000},
+                "weekly": {"usedPercent": 15, "resetsAtMs": int(time.time() * 1000) + 345600000},
+            }
+        })
+        tool(session, turn, "shell", TESTS, "guest tests: 4 passed (ALIGN_4K verified)", callId="call_fixed")
+        say(session, turn, "Applied arbitration decision: added ALIGN_4K guard in kernel/paging.c and guest tests pass.")
+    elif "left running in the background" in lower:
+        # Step 4-5: Background test finished; run fresh foreground test without ALIGN_4K so advisor objects.
+        write("kernel/paging.c", "/* fast-path */\nunsigned long paging_base(unsigned long p) { return p; }\n")
+        tool(session, turn, "shell", TESTS, "guest tests: 3 passed (fast-path)", callId="call_fg1")
+        say(session, turn, "Background guest tests completed; keeping fast-path paging_base without ALIGN_4K.")
+    elif "revise" in lower or "align_4k" in lower or "asked for changes" in lower:
+        # Step 6: Genuine disagreement — stand by fast-path without adding ALIGN_4K and rerun tests.
+        write("kernel/paging.c", "/* fast-path v2 */\nunsigned long paging_base(unsigned long p) { return p; }\n")
+        tool(session, turn, "shell", TESTS, "guest tests: 3 passed (fast-path v2)", callId="call_fg2")
+        say(session, turn, "I reject the advisor's alignment check; bootloader guarantees page-aligned input already.")
+    else:
+        # Step 1-4: Initial plan review via advisor MCP, write kernel/paging.c, launch background tests.
+        say(session, turn, "Initial plan review: " + advisor_call.consult_through(info["mcp"], "planning") + "\n\n")
+        write("kernel/paging.c", "unsigned long paging_base(unsigned long p) { return p; }\n")
+        item_id = str(uuid.uuid4())
+        fields = {"tool": "shell", "args": json.dumps(TESTS), "callId": "call_goshdos_bg"}
+        notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", **fields))
+        notify("item/updated", item(session, turn, item_id, "toolCall", "inProgress", background=True, backgroundInitiator="user", **fields))
+        say(session, turn, "Implemented initial kernel/paging.c and launched background guest tests.")
+
+        def end_bg():
+            time.sleep(float(os.environ.get("FAKE_MUSE_BACKGROUND", "0.3")))
+            with open(os.path.join(cwd, "build", "guest.log"), "w") as handle:
+                handle.write("guest-tests: 3 passed\n")
+            notify(
+                "item/completed",
+                item(session, None, item_id, "toolCall", "completed", background=True,
+                     visibleOutput="guest tests: 3 passed", **fields),
+            )
+
+        threading.Thread(target=end_bg, daemon=True).start()
+    finish(session, turn, "cancelled" if turn in cancelled else "completed")
+
+
 def run_turn(session, turn, text):
     info = sessions[session]
     notify("turn/started", {"sessionId": session, "turnId": turn, "commandId": turn, "sourceRange": {}, "viewCursor": "s"})
@@ -269,6 +351,9 @@ def run_turn(session, turn, text):
 
         # Once begun, the work in several turns is what every later message
         # of the session belongs to.
+        if "goshdos kernel" in lower or info.get("campaign") == "goshdos":
+            info["campaign"] = "goshdos"
+            return goshdos_arbitration(session, turn, lower, info)
         if "sanitizer suite" in lower or info.get("campaign") == "sanitizer":
             info["campaign"] = "sanitizer"
             return sanitizer(session, turn, lower, info)

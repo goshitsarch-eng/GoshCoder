@@ -203,6 +203,16 @@ def main():
             message(PLAN)
             return result()
         if consult:
+            if os.environ.get("FAKE_CLAUDE_RATE_LIMIT"):
+                say({
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {
+                        "status": "allowed",
+                        "resetsAt": int(time.time()) + 10800,
+                        "rateLimitType": "five_hour",
+                        "utilization": 0.52,
+                    },
+                })
             # A consultation has the tools that read, and may use them.
             if os.environ.get("FAKE_ADVISOR_READS") and CORRECTED not in lower:
                 call = "toolu_" + uuid.uuid4().hex[:10]
@@ -211,6 +221,19 @@ def main():
                 tool_result(call, open(notes).read() if os.path.exists(notes) else "")
             state["said"] += "\n" + lower
             said = state["said"]
+            paging = os.path.join(cwd, "kernel", "paging.c")
+            if os.path.exists(paging):
+                paging_body = open(paging).read()
+                if "ALIGN_4K" not in paging_body:
+                    message(
+                        "1. Assessment\nReviewed kernel/paging.c: the page-table base misses 4KiB alignment validation.\n\n"
+                        "2. Identified risks\n- Missing ALIGN_4K alignment guard on page directory base can trigger a boot fault.\n\n"
+                        "3. Recommended approach\nAdd ALIGN_4K guard in kernel/paging.c before writing CR3.\n\n"
+                        "4. Required verification\nRun sh guest-tests.sh after adding ALIGN_4K.\n\n"
+                        "5. Open questions\nNone.\n\n"
+                        "6. Recommendation status: revise"
+                    )
+                    return result()
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
             message(
                 "1. Assessment\nRead as a consultation; nothing was changed.\n\n2. Identified risks\n"

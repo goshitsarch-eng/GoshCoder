@@ -2275,3 +2275,513 @@ fn an_agent_that_is_not_installed_is_said_to_be() {
     }
     let _ = fs::remove_dir_all(root);
 }
+
+/// Section 21 combined GoshDOS end-to-end integration test exercising the real
+/// compiled `goshcoder` binary across three distinct external coding agents:
+/// Muse Code (primary executor) + Claude Code (strict advisor) + Codex (read-only
+/// independent arbitrator) inside a multi-iteration Ralph loop with background
+/// tests, genuine deadlock -> arbitration -> corrective work -> context
+/// compaction -> fresh tests -> fresh review -> automatic iteration advance ->
+/// `/status` allowance reporting -> interrupt & resume across process restart.
+#[test]
+fn goshdos_end_to_end_arbitration_ralph_compaction_and_resume() {
+    if !python_is_here() || !git_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents, or no git");
+        return;
+    }
+    let settings = r#"{
+        "enabled": true,
+        "provider": "claude-code",
+        "model": "opus",
+        "auth": "agent-login",
+        "nonInteractive": true,
+        "policy": "strict",
+        "maxRevisionRounds": 2,
+        "independentReview": "off",
+        "arbitrator": {
+            "enabled": true,
+            "provider": "codex-cli",
+            "model": "default",
+            "auth": "agent-login",
+            "maxPerTask": 5,
+            "maxPerSession": 10,
+            "maxAttemptsPerDispute": 1,
+            "timeoutSeconds": 60,
+            "onUnavailable": "pause"
+        }
+    }"#;
+    let muse_log = log_file();
+    let claude_log = log_file();
+    let codex_log = log_file();
+
+    let run = goshcoder(
+        &["-m", "muse-code/default", "-tools"],
+        &[
+            ("FAKE_MUSE_LOG", muse_log.to_str().expect("muse log")),
+            ("FAKE_CLAUDE_LOG", claude_log.to_str().expect("claude log")),
+            ("FAKE_CODEX_LOG", codex_log.to_str().expect("codex log")),
+            ("FAKE_CLAUDE_RATE_LIMIT", "1"),
+            ("@agent:advisor.json", settings),
+            ("@workspace:.gitignore", "build/\n"),
+            ("@workspace:kernel/README.md", "GoshDOS kernel\n"),
+            ("@git", ""),
+            (
+                "@typed",
+                "/ralph start goshdos Implement paging and IDT for goshdos kernel\n/status\n/advisor arbitrator status\n/quit\n",
+            ),
+        ],
+    );
+
+    let muse_lines = recorded(&muse_log);
+    let codex_lines = recorded(&codex_log);
+    let _ = fs::remove_file(&muse_log);
+    let _ = fs::remove_file(&claude_log);
+    let _ = fs::remove_file(&codex_log);
+
+    // 1. Verify final workspace artifacts created across Iteration 1 (with ALIGN_4K!)
+    //    and Iteration 2 (kernel/idt.c), plus background test output.
+    let paging = run
+        .file("kernel/paging.c")
+        .unwrap_or_else(|| panic!("kernel/paging.c missing:\n{}", run.output));
+    assert!(
+        paging.contains("ALIGN_4K"),
+        "arbitrator corrective decision (ALIGN_4K) must be applied in kernel/paging.c:\n{paging}\n{}",
+        run.output
+    );
+    assert!(
+        run.file("kernel/idt.c").is_some(),
+        "Ralph Iteration 2 must create kernel/idt.c:\n{}",
+        run.output
+    );
+    assert!(
+        run.file("build/guest.log")
+            .is_some_and(|log| log.contains("3 passed")),
+        "background guest test output must exist:\n{}",
+        run.output
+    );
+
+    // 2. Verify Codex arbitrator ran STRICTLY read-only and never received write tools or MCP servers.
+    let codex_starts: Vec<_> = codex_lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "thread/start")
+        .collect();
+    assert!(
+        !codex_starts.is_empty(),
+        "Codex arbitrator must have been invoked:\n{}",
+        run.output
+    );
+    for start in &codex_starts {
+        assert_eq!(
+            start["msg"]["params"]["sandbox"], "read-only",
+            "arbitrator must run strictly read-only: {start}"
+        );
+        assert!(
+            start["msg"]["params"].get("config").is_none(),
+            "arbitrator must not receive user MCP servers: {start}"
+        );
+    }
+
+    // 3. Verify Muse received background completion, revision request, arbitration decision,
+    //    and Ralph Iteration 2 automatically with zero user intervention.
+    let muse_prompts: Vec<String> = muse_lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "turn/start")
+        .map(|line| {
+            line["msg"]["params"]["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    assert!(
+        muse_prompts
+            .iter()
+            .any(|p| p.to_lowercase().contains("arbitration")
+                || p.to_lowercase().contains("arbitrator")),
+        "Muse executor must receive the arbitration verdict:\n{muse_prompts:#?}\n{}",
+        run.output
+    );
+    assert!(
+        muse_prompts.iter().any(|p| p.contains("Iteration 2")),
+        "Ralph must advance automatically to Iteration 2 after arbitration & fresh review:\n{muse_prompts:#?}\n{}",
+        run.output
+    );
+
+    // 4. Verify Ralph completed cleanly at Iteration 2 and `/status` + `/advisor arbitrator status`
+    //    reported live allowance and arbitration history.
+    let ralph_state = run
+        .file(".ralph/goshdos.state.json")
+        .unwrap_or_else(|| panic!("Ralph state missing:\n{}", run.output));
+    let ralph_json: serde_json::Value = serde_json::from_str(&ralph_state).expect("ralph json");
+    assert_eq!(ralph_json["status"], "completed", "{ralph_json}");
+    assert_eq!(ralph_json["iteration"], 2, "{ralph_json}");
+    assert!(
+        run.output.contains("completed at iteration 2"),
+        "expected Ralph completion at iteration 2:\n{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("Arbitrator: on"),
+        "expected /advisor arbitrator status output:\n{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("Allowance:"),
+        "expected /status Allowance reporting:\n{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("62% left") || run.output.contains("88% left"),
+        "expected real reported Muse allowance percentage in /status:\n{}",
+        run.output
+    );
+
+    // 5. Verify session persistence across process restart (`-continue`):
+    //    reopen the SAME persisted session in a second real `goshcoder` binary process
+    //    and confirm arbitration budget counts & history survived!
+    let programs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
+    let path = format!(
+        "{}:{}",
+        programs.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_goshcoder"))
+        .args([
+            "chat",
+            "-fullscreen=false",
+            "-continue",
+            "-m",
+            "muse-code/default",
+            "-tools",
+        ])
+        .current_dir(&run.workspace)
+        .env("PATH", &path)
+        .env("HOME", run.root.join("home"))
+        .env("GOSHCODER_AGENT_DIR", run.root.join("agent"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("resume goshcoder");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"/advisor arbitrator status\n/advisor arbitrator history\n/quit\n")
+            .expect("write commands");
+    }
+    let resumed = child.wait_with_output().expect("resume output");
+    let resumed_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&resumed.stdout),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        resumed_out.contains("1/10 this session"),
+        "resumed session must preserve arbitration session budget across process restart:\n{resumed_out}"
+    );
+    assert!(
+        resumed_out.contains("#1") && resumed_out.to_lowercase().contains("require"),
+        "resumed session must preserve arbitration history across process restart:\n{resumed_out}"
+    );
+}
+
+/// Native HTTP provider equivalent of the Section 21 end-to-end arbitration
+/// scenario: exercises the real compiled `goshcoder` binary against a local
+/// deterministic OpenAI-compatible SSE mock server serving primary executor,
+/// strict advisor, and independent arbitrator requests, plus official HTTP
+/// `x-ratelimit-*` headers reported in `/status`.
+#[test]
+fn native_models_end_to_end_arbitration_and_ralph_completion() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let addr = listener.local_addr().expect("local addr");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let counts = Arc::new(Mutex::new((0usize, 0usize, 0usize))); // (primary, advisor, arbitrator)
+    let counts_srv = Arc::clone(&counts);
+
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).expect("nonblocking");
+        let sse_text = |content: &str| -> String {
+            let chunk = serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "model": "mock-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": null}]
+            });
+            let end = serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion.chunk",
+                "model": "mock-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165}
+            });
+            format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+        };
+        let sse_tool = |call_id: &str, name: &str, args: serde_json::Value| -> String {
+            let chunk = serde_json::json!({
+                "id": "chatcmpl-tool",
+                "object": "chat.completion.chunk",
+                "model": "mock-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": call_id, "type": "function",
+                    "function": {"name": name, "arguments": args.to_string()}
+                }]}, "finish_reason": null}]
+            });
+            let end = serde_json::json!({
+                "id": "chatcmpl-tool",
+                "object": "chat.completion.chunk",
+                "model": "mock-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 140, "completion_tokens": 35, "total_tokens": 175}
+            });
+            format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+        };
+
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let hdr_str = header_end
+                .map(|end| String::from_utf8_lossy(&raw[..end]).into_owned())
+                .unwrap_or_default();
+            if !hdr_str.starts_with("POST ") {
+                let empty = r#"{"data":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    empty.len(),
+                    empty
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            let body_bytes = header_end.map_or(&[][..], |end| &raw[end..]);
+            let req: serde_json::Value =
+                serde_json::from_slice(body_bytes).unwrap_or_else(|_| serde_json::json!({}));
+            let req_model = req["model"].as_str().unwrap_or("");
+            let all_msgs = req["messages"].to_string();
+
+            let body = if req_model == "arb-1" {
+                let mut c = counts_srv.lock().unwrap();
+                c.2 += 1;
+                sse_text(
+                    "1. Verdict\nrequire_corrective_work\n\n\
+                     2. Technical reasoning\nAdd bounds guard in allocator before returning pointer.\n\n\
+                     3. Supporting evidence\nObserved disagreement in arbitration brief.\n\n\
+                     4. Outstanding risks\n- Buffer overrun if unchecked\n\n\
+                     5. Required corrective actions\n- Add bounds guard in alloc.txt\n\n\
+                     6. Required verification\n- Verify alloc.txt contains GUARD\n\n\
+                     7. May continue\nyes\n\n\
+                     8. Needs human authorization\nno\n",
+                )
+            } else if req_model == "adv-1" {
+                let mut c = counts_srv.lock().unwrap();
+                c.1 += 1;
+                if all_msgs.contains("added GUARD=1") {
+                    sse_text(
+                        "1. Assessment\nVerified bounds guard.\n\n\
+                         2. Identified risks\n- None.\n\n\
+                         3. Recommended approach\nProceed.\n\n\
+                         4. Required verification\nDone.\n\n\
+                         5. Open questions\nNone.\n\n\
+                         6. Recommendation status: proceed",
+                    )
+                } else {
+                    sse_text(
+                        "1. Assessment\nMissing bounds guard.\n\n\
+                         2. Identified risks\n- Unchecked allocation.\n\n\
+                         3. Recommended approach\nAdd GUARD check.\n\n\
+                         4. Required verification\nCheck file.\n\n\
+                         5. Open questions\nNone.\n\n\
+                         6. Recommendation status: revise",
+                    )
+                }
+            } else {
+                let step = {
+                    let mut c = counts_srv.lock().unwrap();
+                    c.0 += 1;
+                    c.0
+                };
+                match step {
+                    1 => sse_tool(
+                        "tc_1",
+                        "consult_advisor",
+                        serde_json::json!({
+                            "category": "architecture",
+                            "reason": "allocator design",
+                            "objective": "implement allocator",
+                            "proposed_approach": "unchecked bump pointer",
+                            "questions": ["Is unchecked bump safe?"]
+                        }),
+                    ),
+                    2 => sse_tool(
+                        "tc_2",
+                        "respond_to_advisor",
+                        serde_json::json!({
+                            "decision": "reject",
+                            "explanation": "The user explicitly asked for minimal overhead without bounds checks in stage 1"
+                        }),
+                    ),
+                    3 => sse_tool(
+                        "tc_3",
+                        "consult_advisor",
+                        serde_json::json!({
+                            "category": "architecture",
+                            "reason": "allocator design round 2",
+                            "objective": "implement allocator",
+                            "proposed_approach": "unchecked bump pointer v2",
+                            "questions": ["Still need guard?"]
+                        }),
+                    ),
+                    4 => sse_tool(
+                        "tc_4",
+                        "write",
+                        serde_json::json!({
+                            "path": "alloc.txt",
+                            "content": "GUARD=1\n"
+                        }),
+                    ),
+                    5 => sse_tool(
+                        "tc_5",
+                        "consult_advisor",
+                        serde_json::json!({
+                            "category": "final_verification",
+                            "reason": "verified GUARD after arbitration",
+                            "objective": "implement allocator",
+                            "proposed_approach": "added GUARD=1 to alloc.txt per arbitration verdict",
+                            "questions": ["Ready to finish?"]
+                        }),
+                    ),
+                    _ => sse_text(
+                        "Implemented GUARD per arbitration verdict. <promise>COMPLETE</promise>",
+                    ),
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream\r\n\
+                 x-ratelimit-limit-requests: 100\r\n\
+                 x-ratelimit-remaining-requests: 74\r\n\
+                 x-ratelimit-reset-requests: 45s\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let omniroute_json = serde_json::json!({
+        "serverUrl": format!("http://{addr}"),
+        "models": [
+            {"id": "exec-1", "name": "Mock Exec", "contextWindow": 128000, "maxTokens": 4096, "toolCalling": true},
+            {"id": "adv-1", "name": "Mock Adv", "contextWindow": 128000, "maxTokens": 4096, "toolCalling": true},
+            {"id": "arb-1", "name": "Mock Arb", "contextWindow": 128000, "maxTokens": 4096, "toolCalling": true}
+        ]
+    })
+    .to_string();
+    let advisor_json = serde_json::json!({
+        "enabled": true,
+        "provider": "omni",
+        "model": "adv-1",
+        "auth": "environment",
+        "nonInteractive": true,
+        "policy": "custom",
+        "triggers": {"planning": false, "finalReview": false, "response": true},
+        "maxRevisionRounds": 2,
+        "independentReview": "off",
+        "arbitrator": {
+            "enabled": true,
+            "provider": "omni",
+            "model": "arb-1",
+            "auth": "environment",
+            "maxPerTask": 5,
+            "maxPerSession": 10,
+            "maxAttemptsPerDispute": 1
+        }
+    })
+    .to_string();
+
+    let run = goshcoder(
+        &["-m", "omni/exec-1", "-tools"],
+        &[
+            ("OMNIROUTE_API_KEY", "sk-omni-mock-secret"),
+            ("@agent:omniroute.json", &omniroute_json),
+            ("@agent:advisor.json", &advisor_json),
+            (
+                "@typed",
+                "/ralph start native-arb Build allocator\n/status\n/advisor arbitrator status\n/quit\n",
+            ),
+        ],
+    );
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+
+    let (prim_n, adv_n, arb_n) = *counts.lock().unwrap();
+    assert!(prim_n >= 5, "primary turns: {prim_n}\n{}", run.output);
+    assert!(adv_n >= 3, "advisor calls: {adv_n}\n{}", run.output);
+    assert_eq!(arb_n, 1, "arbitrator calls: {arb_n}\n{}", run.output);
+    assert_eq!(
+        run.file("alloc.txt").as_deref(),
+        Some("GUARD=1\n"),
+        "native executor must apply arbitrator corrective action:\n{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("74% left"),
+        "native HTTP x-ratelimit-* headers must surface in /status:\n{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("1/5 this task"),
+        "arbitrator budget must reflect 1 completed arbitration:\n{}",
+        run.output
+    );
+    let ralph_state = run
+        .file(".ralph/native-arb.state.json")
+        .unwrap_or_else(|| panic!("native ralph state missing:\n{}", run.output));
+    let ralph_json: serde_json::Value = serde_json::from_str(&ralph_state).expect("ralph json");
+    assert_eq!(ralph_json["status"], "completed", "{ralph_json}");
+}
