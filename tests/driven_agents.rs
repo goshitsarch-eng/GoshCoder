@@ -1194,6 +1194,112 @@ fn a_coding_agent_asks_the_advisor_in_the_middle_of_its_work() {
     }
 }
 
+/// The sequence in which a defect was seen, through the real binary: Muse
+/// Code does the work in a Ralph loop under the Strict policy, and Claude
+/// Code advises. Nobody is at the keyboard after the loop is started.
+///
+/// 1. Muse Code starts its tests in the background and ends its turn.
+/// 2. GoshCoder waits for the tests' own end, which Muse Code reports
+///    outside any turn, and tells Muse Code how they ended.
+/// 3. Muse Code writes one more file. The review its turn's end requires
+///    is refused, because the tests ran before that file existed, and Muse
+///    Code is sent back to run them again.
+/// 4. It does. The advisor reviews the work on that evidence.
+/// 5. The loop moves on to its second iteration, where the task is said to
+///    be complete, and is closed.
+///
+/// Before the fix the session stopped at 1 with the tests counted as
+/// passed, or at 3 with a notice and nothing sent to the agent.
+#[test]
+fn a_loop_under_strict_goes_from_background_tests_to_its_next_iteration_unattended() {
+    if !python_is_here() {
+        eprintln!("skipped: no python3 for the stand-in agents");
+        return;
+    }
+    let settings = r#"{"enabled": true, "provider": "claude-code", "model": "default",
+        "auth": "agent-login", "nonInteractive": true, "policy": "strict"}"#;
+    let log = log_file();
+    let run = goshcoder(
+        &["-m", "muse-code/default", "-tools"],
+        &[
+            ("FAKE_MUSE_LOG", log.to_str().expect("a path")),
+            ("@agent:advisor.json", settings),
+            (
+                "@typed",
+                "/ralph start greeting Write the greeting and get the guest tests passing\n/quit\n",
+            ),
+        ],
+    );
+    let lines = recorded(&log);
+    let _ = fs::remove_file(&log);
+
+    // What Muse Code was told, turn by turn.
+    let told = lines
+        .iter()
+        .filter(|line| line["dir"] == "in" && line["msg"]["method"] == "turn/start")
+        .map(|line| {
+            line["msg"]["params"]["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(told.len(), 4, "{told:#?}\n{}", run.output);
+    assert!(told[0].contains("Iteration 1"), "{}", told[0]);
+    assert!(
+        !told[0].contains("call the ralph_done tool"),
+        "an agent is not told to call a tool it does not have: {}",
+        told[0]
+    );
+    // The tests' own end, waited for and passed on by GoshCoder as itself.
+    for expected in [
+        "left running in the background",
+        "`sh guest-tests.sh` ended without error",
+        "guest tests: 3 passed",
+    ] {
+        assert!(told[1].contains(expected), "{expected}: {}", told[1]);
+    }
+    // Sent back for evidence the review can rest on.
+    for expected in [
+        "Advisor gate",
+        "`sh guest-tests.sh`",
+        "ran before the latest change",
+        "Run it again",
+    ] {
+        assert!(told[2].contains(expected), "{expected}: {}", told[2]);
+    }
+    assert!(told[3].contains("Iteration 2"), "{}", told[3]);
+
+    // Shown to the user as it happened.
+    for expected in [
+        "still running in the background. Waiting for its result",
+        "The review was not made yet",
+        "→ proceed",
+        "completed at iteration 2",
+    ] {
+        assert!(run.output.contains(expected), "{expected}: {}", run.output);
+    }
+    // Nothing was left for the user to do.
+    for unexpected in ["/advisor consult", "finished without", "is held", "paused"] {
+        assert!(
+            !run.output.contains(unexpected),
+            "{unexpected}: {}",
+            run.output
+        );
+    }
+    assert_eq!(run.file("hello.txt").as_deref(), Some("hello\n"));
+    assert_eq!(run.file("greeting.txt").as_deref(), Some("good morning\n"));
+    let state = run
+        .file(".ralph/greeting.state.json")
+        .expect("the loop's state");
+    let state: serde_json::Value = serde_json::from_str(&state).expect("json");
+    assert_eq!(state["status"], "completed", "{state}");
+    assert_eq!(state["iteration"], 2, "{state}");
+}
+
 /// Claude Code already has a helper of GoshCoder's, for its permission
 /// questions. With the advisor on that one helper is told to offer the
 /// advisor too, and Claude Code is told it may call it without asking.

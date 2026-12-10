@@ -493,13 +493,15 @@ fn turn_end_step(
             }
             clearance => {
                 progress.claimed = Some(state.iteration);
-                let notice = (clearance == Clearance::Stop && !progress.held_said).then(|| {
+                // A run the user stopped is not held by anything.
+                let stopped = queue.run_cancellation().is_cancelled();
+                let notice = (clearance == Clearance::Stop && !progress.held_said && !stopped).then(|| {
                     format!(
                         "loop {:?} is not closed yet: the work was said to be complete, and something the session requires is still owed. It stays at iteration {}; once that is settled, the loop is closed.",
                         state.name, state.iteration
                     )
                 });
-                progress.held_said |= clearance == Clearance::Stop;
+                progress.held_said |= clearance == Clearance::Stop && !stopped;
                 keep(state, notice)
             }
         };
@@ -526,6 +528,8 @@ fn turn_end_step(
     match ask(false) {
         Clearance::Go => {}
         Clearance::Wait => return keep(state, None),
+        // A run the user stopped is not held by anything.
+        Clearance::Stop if queue.run_cancellation().is_cancelled() => return keep(state, None),
         Clearance::Stop => {
             let notice = (!progress.held_said).then(|| {
                 format!(

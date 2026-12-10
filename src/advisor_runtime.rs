@@ -4496,6 +4496,116 @@ mod tests {
         assert!(said.iter().any(|text| text.contains("paused")), "{said:#?}");
     }
 
+    /// An agent that leaves a command running and never reports how it
+    /// ended (Claude Code's shell tool has an argument for that, and its
+    /// result comes back at once) has not run a check that passed. It is
+    /// told once to wait for the command; after that the review is made,
+    /// and the advisor is shown the command for what it is: unconfirmed.
+    #[test]
+    fn a_command_left_running_with_no_end_reported_is_never_counted_as_passed() {
+        let harness = driven_harness("no-ends", &[("policy", json!("strict"))], |_| {});
+        harness.script.primary([
+            call("muse_write", json!({ "path": "src/greeting.rs" })),
+            call(
+                "muse_bash",
+                json!({ "command": "npm test", "run_in_background": true }),
+            ),
+            test_support::reply("The tests are running in the background."),
+            test_support::reply("They finished: all green."),
+        ]);
+        harness.script.advisor([
+            Reply::Advice(INDEPENDENT),
+            Reply::Advice(test_support::SOUND),
+        ]);
+        harness.prompt("Add the greeting module");
+
+        let sent = sent_back(&harness);
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        for expected in [
+            "`npm test` was started and is still running",
+            "Wait for it to finish",
+        ] {
+            assert!(sent[0].contains(expected), "{expected}: {}", sent[0]);
+        }
+        // The review was made after that, once, and what it was shown does
+        // not call the command a pass.
+        assert_eq!(harness.prepared.advisor.history().len(), 1);
+        let requests = lock(&harness.script.advisor_requests);
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .prompt
+                .contains("`npm test`: started and still running; it has no result yet"),
+            "{}",
+            requests[0].prompt
+        );
+        assert!(
+            !requests[0].prompt.contains("`npm test`: passed"),
+            "{}",
+            requests[0].prompt
+        );
+        // Its word for it is the agent's, and is shown as the agent's.
+        assert!(requests[1].last.contains("They finished: all green."));
+    }
+
+    /// The consultation limit holds for a loop as for anything else. When
+    /// it is reached the loop stops where it is and the user is told why,
+    /// by the application: an agent would not know to.
+    #[test]
+    fn a_loop_stops_for_the_user_when_the_consultation_limit_is_reached() {
+        let harness = driven_harness(
+            "ralph-limit",
+            &[("policy", json!("strict")), ("maxPerTask", json!(1))],
+            |config| config.enable_ralph = true,
+        );
+        let ralph = harness.prepared.ralph.as_ref().expect("ralph");
+        let task = "# Task\n- [ ] one\n- [ ] two\n";
+        let state = ralph
+            .store()
+            .start("limited", task, crate::ralph::LoopOptions::default())
+            .expect("loop");
+        ralph.sync_agent_reporting();
+        let mut script = Vec::new();
+        for round in 0..6 {
+            script.push(call(
+                "muse_write",
+                json!({ "path": format!("src/part{round}.rs") }),
+            ));
+            script.push(test_support::reply("One more part is written."));
+        }
+        harness.script.primary(script);
+        harness.prompt(&crate::ralph::build_prompt_for(&state, task, false, true));
+
+        // One iteration was reviewed and the loop moved on; the second
+        // could not be reviewed, and the loop went no further.
+        assert_eq!(harness.prepared.advisor.history().len(), 1);
+        let stopped = ralph
+            .store()
+            .load("limited", false)
+            .expect("read")
+            .expect("the loop");
+        assert_eq!(stopped.status, crate::ralph::LoopStatus::Active);
+        assert_eq!(stopped.iteration, 2);
+        assert_eq!(lock(&harness.script.primary).len(), 8, "four turns ran");
+        let notices = harness.prepared.runtime.drain_notices();
+        let said = notices
+            .iter()
+            .map(|notice| notice.text.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            said.iter()
+                .any(|text| text.contains("The advisor is paused")
+                    && text.contains("the limit of 1 advisor consultations for one task")
+                    && text.contains("/advisor retry")),
+            "{said:#?}"
+        );
+        assert!(
+            said.iter()
+                .any(|text| text.contains("is held at iteration 2")),
+            "{said:#?}"
+        );
+    }
+
     // -- The whole sequence, through the bridge ----------------------------
 
     /// Where a run of [`the_campaign`] is stopped by the user.

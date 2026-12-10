@@ -12,6 +12,12 @@ What a turn does is chosen by words in the prompt:
   "signed out"  fails as not signed in
   "quota"       fails with the allowance used up
   "vanish"      the host exits in the middle of the turn
+  "guest tests" a piece of work in several turns: the tests are started in
+                the background and the turn ends while they run; they end
+                FAKE_MUSE_BACKGROUND seconds later (0.6), outside any turn.
+                Told how they ended, it writes one more file; sent back to
+                "Run it again", it runs them in the foreground; asked for
+                "Iteration 2" of a loop, it says the task is complete.
 A session started with approvalMode "denyUnmatched" never touches anything:
 asked to plan ("[Planning] ..."), it answers with a plan; otherwise (a
 consultation) it answers in the advisor's format. A session started with the
@@ -106,6 +112,45 @@ def finish(session, turn, terminal="completed", error=None):
     notify("turn/completed", params)
 
 
+TESTS = {"command": "sh guest-tests.sh"}
+
+
+def campaign(session, turn, lower, info):
+    """Work that leaves its tests running, as the "guest tests" prompt asks."""
+    def write(name, content):
+        with open(os.path.join(info["cwd"], name), "w") as handle:
+            handle.write(content)
+        tool(session, turn, "write_file", {"path": name, "content": content}, "Wrote " + name, stream=False)
+
+    if "left running in the background" in lower:
+        # GoshCoder waited for the tests and says how they ended.
+        write("greeting.txt", "good morning\n")
+        say(session, turn, "The guest tests passed, and I added a greeting.")
+    elif "run it again" in lower:
+        # Sent back: the tests ran before the last file was written.
+        tool(session, turn, "shell", TESTS, "guest tests: 3 passed", callId="call_again")
+        say(session, turn, "Ran the guest tests again on the final code: they pass.")
+    elif "iteration 2" in lower:
+        say(session, turn, "Nothing is left to do. <promise>COMPLETE</promise>")
+    else:
+        write("hello.txt", "hello\n")
+        # The tests, moved to the background: the call is still in progress
+        # when the turn ends, and reaches its end on its own afterwards.
+        item_id = str(uuid.uuid4())
+        fields = {"tool": "shell", "args": json.dumps(TESTS), "callId": "call_tests"}
+        notify("item/started", item(session, turn, item_id, "toolCall", "inProgress", **fields))
+        notify("item/updated", item(session, turn, item_id, "toolCall", "inProgress", background=True, backgroundInitiator="user", **fields))
+        say(session, turn, "The guest tests are running in the background; I will report when they end.")
+
+        def end():
+            time.sleep(float(os.environ.get("FAKE_MUSE_BACKGROUND", "0.6")))
+            notify("item/completed", item(session, None, item_id, "toolCall", "completed", background=True,
+                                          visibleOutput="guest tests: 3 passed", **fields))
+
+        threading.Thread(target=end, daemon=True).start()
+    finish(session, turn, "cancelled" if turn in cancelled else "completed")
+
+
 def run_turn(session, turn, text):
     info = sessions[session]
     notify("turn/started", {"sessionId": session, "turnId": turn, "commandId": turn, "sourceRange": {}, "viewCursor": "s"})
@@ -132,6 +177,12 @@ def run_turn(session, turn, text):
                 + "\n3. Recommended approach\n" + ("Fold accents before slugging.\n" if status == "revise" else "Continue.\n")
                 + "\n4. Required verification\nRun the tests.\n\n5. Open questions\nNone.\n\n6. Recommendation status: " + status)
             return finish(session, turn)
+
+        # Once begun, the work in several turns is what every later message
+        # of the session belongs to.
+        if "guest tests" in lower or info.get("campaign"):
+            info["campaign"] = True
+            return campaign(session, turn, lower, info)
 
         reasoning = str(uuid.uuid4())
         notify("item/started", item(session, turn, reasoning, "reasoning", "inProgress", summary=[]))

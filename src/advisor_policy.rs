@@ -1931,6 +1931,8 @@ pub struct Tracker {
     /// Whether the primary is a coding agent GoshCoder drives: it cannot
     /// consult the advisor, so what is required is asked for it.
     driven: bool,
+    /// The pause the user has been told of at the end of a run.
+    pause_said: Option<String>,
     /// Temporary directories of this machine beyond the usual ones.
     scratch: Vec<String>,
     task: Task,
@@ -1948,6 +1950,7 @@ impl Tracker {
             session_requests: 0,
             overrides: 0,
             driven: false,
+            pause_said: None,
             scratch: Vec::new(),
             task: Task {
                 number: 0,
@@ -2264,6 +2267,22 @@ impl Tracker {
                     ),
                 });
             }
+        }
+        // A pause that began where no tool call could be refused (a review
+        // due at the end of an agent's turn, with the limit reached) has
+        // been said to nobody: the primary is an agent and is not told to
+        // tell the user. Said here, once for each reason.
+        if self.driven
+            && let Some(reason) = self.paused.clone()
+            && self.pause_said.as_deref() != Some(reason.as_str())
+        {
+            notices.push(format!(
+                "The advisor is paused: {reason} Nothing more is asked of it until you decide: /advisor retry asks again, /advisor override allows what is waiting once, and the limits are set in /advisor."
+            ));
+            self.pause_said = Some(reason);
+        }
+        if self.paused.is_none() {
+            self.pause_said = None;
         }
         self.task.continues = !clean
             || owed
