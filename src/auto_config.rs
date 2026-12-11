@@ -678,10 +678,13 @@ impl DecisionSettings {
         } else {
             0.30
         };
-        self.max_decisions_per_task = self.max_decisions_per_task.clamp(1, 500);
-        self.max_decisions_per_session = self
-            .max_decisions_per_session
-            .clamp(self.max_decisions_per_task, 2000);
+        self.max_decisions_per_task = self.max_decisions_per_task.min(500);
+        self.max_decisions_per_session = self.max_decisions_per_session.min(2000);
+        if self.max_decisions_per_task > 0 && self.max_decisions_per_session > 0 {
+            self.max_decisions_per_session = self
+                .max_decisions_per_session
+                .max(self.max_decisions_per_task);
+        }
         if let Some(spend) = self.max_decision_spend_usd
             && (!spend.is_finite() || spend < 0.0)
         {
@@ -781,10 +784,11 @@ impl SummarizerSettings {
         self.target_summary_tokens = self.target_summary_tokens.clamp(300, 8_000);
         self.timeout_seconds = self.timeout_seconds.clamp(10, 300);
         self.max_retries = self.max_retries.min(5);
-        self.max_calls_per_task = self.max_calls_per_task.clamp(1, 200);
-        self.max_calls_per_session = self
-            .max_calls_per_session
-            .clamp(self.max_calls_per_task, 1_000);
+        self.max_calls_per_task = self.max_calls_per_task.min(200);
+        self.max_calls_per_session = self.max_calls_per_session.min(1_000);
+        if self.max_calls_per_task > 0 && self.max_calls_per_session > 0 {
+            self.max_calls_per_session = self.max_calls_per_session.max(self.max_calls_per_task);
+        }
         if let Some(spend) = self.max_spend_usd
             && (!spend.is_finite() || spend < 0.0)
         {
@@ -1235,8 +1239,8 @@ impl AuditPolicy {
             .as_deref()
             .map(sanitize_profile_name)
             .filter(|s| !s.is_empty());
-        self.max_audits_per_task = self.max_audits_per_task.clamp(1, 50);
-        self.max_hardening_cycles = self.max_hardening_cycles.clamp(1, 20);
+        self.max_audits_per_task = self.max_audits_per_task.min(50);
+        self.max_hardening_cycles = self.max_hardening_cycles.min(20);
         self
     }
 }
@@ -1278,7 +1282,7 @@ impl EscalationPolicy {
             .filter(|s| !s.is_empty());
         self.consecutive_failures_threshold = self.consecutive_failures_threshold.clamp(2, 20);
         self.unproductive_turns_threshold = self.unproductive_turns_threshold.clamp(2, 30);
-        self.max_escalations_per_task = self.max_escalations_per_task.clamp(1, 20);
+        self.max_escalations_per_task = self.max_escalations_per_task.min(20);
         self.cooldown_turns = self.cooldown_turns.clamp(1, 50);
         self
     }
@@ -1549,12 +1553,26 @@ fn contains_forbidden_secret_fields(value: &Value) -> bool {
                     lower.as_str(),
                     "apikey"
                         | "api_key"
+                        | "x-api-key"
+                        | "x_api_key"
                         | "secret"
+                        | "client_secret"
+                        | "clientsecret"
                         | "token"
                         | "access_token"
+                        | "accesstoken"
                         | "refresh_token"
+                        | "refreshtoken"
+                        | "auth_token"
+                        | "authtoken"
+                        | "session_token"
+                        | "authorization"
+                        | "bearer"
+                        | "private_key"
+                        | "privatekey"
                         | "password"
                         | "credentials"
+                        | "cookie"
                 ) {
                     return true;
                 }
@@ -1566,12 +1584,71 @@ fn contains_forbidden_secret_fields(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(contains_forbidden_secret_fields),
         Value::String(text) => {
-            // Also block obvious raw API key prefixes in exported/imported JSON.
-            let prefixes = ["sk-ant-", "sk-proj-", "sk-or-v1-", "ghp_", "AIza"];
+            // Also block obvious raw API key prefixes, bearer headers, and private key blocks.
+            let prefixes = [
+                "sk-ant-",
+                "sk-proj-",
+                "sk-or-v1-",
+                "ghp_",
+                "gho_",
+                "github_pat_",
+                "AIza",
+                "ts-",
+                "gsk_",
+                "xai-",
+                "AKIA",
+                "Bearer ",
+                "BEGIN PRIVATE KEY",
+                "BEGIN RSA PRIVATE KEY",
+                "BEGIN OPENSSH PRIVATE KEY",
+            ];
             prefixes.iter().any(|prefix| text.contains(prefix))
         }
         _ => false,
     }
+}
+
+fn is_jev_model_target(target: &RoleTarget) -> bool {
+    let prov = target.provider.trim().to_ascii_lowercase();
+    let model = target.model.trim().to_ascii_lowercase();
+    prov == "typesafe"
+        || model.contains("typesafe/jev")
+        || model.starts_with("jev-")
+        || is_jev_router_model(&model)
+}
+
+fn detect_fallback_cycle(
+    start: &str,
+    profiles: &BTreeMap<String, EngineeringProfile>,
+) -> Option<Vec<String>> {
+    fn dfs(
+        current: &str,
+        profiles: &BTreeMap<String, EngineeringProfile>,
+        stack: &mut Vec<String>,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<Vec<String>> {
+        if let Some(pos) = stack.iter().position(|n| n == current) {
+            let mut cycle = stack[pos..].to_vec();
+            cycle.push(current.to_owned());
+            return Some(cycle);
+        }
+        if !visited.insert(current.to_owned()) {
+            return None;
+        }
+        stack.push(current.to_owned());
+        if let Some(profile) = profiles.get(current) {
+            for fb in &profile.fallback_profiles {
+                if let Some(cycle) = dfs(fb, profiles, stack, visited) {
+                    return Some(cycle);
+                }
+            }
+        }
+        stack.pop();
+        None
+    }
+    let mut stack = Vec::new();
+    let mut visited = BTreeSet::new();
+    dfs(start, profiles, &mut stack, &mut visited)
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,21 +1827,7 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
 
     // 2. Summarizer validation (never allow Jev for free-form summarization!)
     if settings.summarizer.enabled || settings.summarizer.is_configured() {
-        if settings
-            .summarizer
-            .provider
-            .eq_ignore_ascii_case("typesafe")
-            || settings
-                .summarizer
-                .model
-                .to_ascii_lowercase()
-                .contains("typesafe/jev")
-            || settings
-                .summarizer
-                .model
-                .to_ascii_lowercase()
-                .starts_with("jev-")
-        {
+        if is_jev_model_target(&settings.summarizer.target()) {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Error,
                 path: "summarizer.model".to_owned(),
@@ -1790,16 +1853,41 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
             message: "no engineering profiles are configured; Auto Mode will classify tasks but retain the active session model until profiles are added".to_owned(),
         });
     }
+    let mut sanitized_seen = BTreeMap::<String, String>::new();
     for (name, profile) in &settings.profiles {
         let prefix = format!("profiles.{name}");
-        validate_role_target(
-            catalog,
-            &format!("{prefix}.executor"),
-            &profile.executor,
-            false,
-            true,
-            &mut issues,
-        );
+        let canonical = sanitize_profile_name(name);
+        if canonical.is_empty() {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: prefix.clone(),
+                message: format!("profile key {name:?} has no valid identifier characters"),
+            });
+        } else if let Some(prev) = sanitized_seen.insert(canonical.clone(), name.clone()) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: prefix.clone(),
+                message: format!(
+                    "duplicate profile name after sanitization: {name:?} collides with {prev:?} ({canonical:?})"
+                ),
+            });
+        }
+        if is_jev_model_target(&profile.executor) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: format!("{prefix}.executor"),
+                message: "Jev is a structured decision model and cannot be configured as an engineering executor".to_owned(),
+            });
+        } else {
+            validate_role_target(
+                catalog,
+                &format!("{prefix}.executor"),
+                &profile.executor,
+                false,
+                true,
+                &mut issues,
+            );
+        }
         if profile.advisor_enabled {
             match profile.advisor.as_ref() {
                 Some(adv) => validate_role_target(
@@ -1837,7 +1925,13 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
             }
         }
         for fb in &profile.fallback_profiles {
-            if !settings.profiles.contains_key(fb) {
+            if fb == name {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    path: format!("{prefix}.fallbackProfiles"),
+                    message: format!("profile {name:?} cannot reference itself as a fallback"),
+                });
+            } else if !settings.profiles.contains_key(fb) {
                 issues.push(ValidationIssue {
                     severity: ValidationSeverity::Error,
                     path: format!("{prefix}.fallbackProfiles"),
@@ -1845,10 +1939,20 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
                 });
             }
         }
+        if let Some(cycle) = detect_fallback_cycle(name, &settings.profiles) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: format!("{prefix}.fallbackProfiles"),
+                message: format!(
+                    "circular fallback profile chain detected: {}",
+                    cycle.join(" -> ")
+                ),
+            });
+        }
     }
 
     // 4. Cross-references in rubric, audit, escalation, decision fallback
-    for rule in &settings.rubric.rules {
+    for (idx, rule) in settings.rubric.rules.iter().enumerate() {
         if !rule.target_profile.is_empty() && !settings.profiles.contains_key(&rule.target_profile)
         {
             issues.push(ValidationIssue {
@@ -1865,6 +1969,36 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
                 path: format!("rubric.rules.{}.escalationProfile", rule.name),
                 message: format!("references unknown escalation profile {esc:?}"),
             });
+        }
+        // Warn on overlapping rules that map the same category/complexity/risk slice to different profiles.
+        for other in &settings.rubric.rules[idx + 1..] {
+            if rule.target_profile == other.target_profile {
+                continue;
+            }
+            let cats_overlap = rule.categories.is_empty()
+                || other.categories.is_empty()
+                || rule.categories.iter().any(|c| other.categories.contains(c));
+            let comp_overlap = rule.min_complexity <= other.max_complexity
+                && other.min_complexity <= rule.max_complexity;
+            let risk_overlap = rule.min_risk <= other.max_risk && other.min_risk <= rule.max_risk;
+            let proj_overlap = rule.project_types.is_empty()
+                || other.project_types.is_empty()
+                || rule.project_types.iter().any(|p| {
+                    other
+                        .project_types
+                        .iter()
+                        .any(|q| q.eq_ignore_ascii_case(p))
+                });
+            if cats_overlap && comp_overlap && risk_overlap && proj_overlap {
+                issues.push(ValidationIssue {
+                    severity: ValidationSeverity::Warning,
+                    path: format!("rubric.rules.{}", other.name),
+                    message: format!(
+                        "conflicting rubric rule {:?} (profile {:?}) overlaps earlier rule {:?} (profile {:?}); earlier rule wins",
+                        other.name, other.target_profile, rule.name, rule.target_profile
+                    ),
+                });
+            }
         }
     }
     for (field, opt) in [
@@ -1950,14 +2084,20 @@ impl AutoStore {
             (Some(path), true) => read_layer(path, &mut warnings),
             _ => Map::new(),
         };
-        Self {
+        let mut store = Self {
             global_path,
             project_path,
             project_trusted,
             global,
             project,
             warnings,
+        };
+        if let Err(err) = store.try_settings() {
+            store.warnings.push(format!(
+                "merged Auto Mode configuration failed schema validation ({err}); falling back safely to Manual defaults"
+            ));
         }
+        store
     }
 
     pub fn global_path(&self) -> &Path {
@@ -1980,20 +2120,16 @@ impl AutoStore {
         !self.project.is_empty()
     }
 
+    /// Computes effective [`AutoSettings`] by merging defaults -> global -> project,
+    /// returning an explicit error when the merged object fails schema validation.
+    pub fn try_settings(&self) -> Result<AutoSettings, String> {
+        merge_layers_to_settings(&self.global, self.project_trusted.then_some(&self.project))
+    }
+
     /// Computes effective [`AutoSettings`] by merging defaults -> global -> project.
+    /// Falls back safely to Manual defaults if persisted JSON contains an invalid value.
     pub fn settings(&self) -> AutoSettings {
-        let mut merged = serde_json::to_value(AutoSettings::default())
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        merge_layer(&mut merged, &self.global);
-        if self.project_trusted {
-            merge_layer(&mut merged, &self.project);
-        }
-        let migrated = migrate_config_object(merged);
-        serde_json::from_value::<AutoSettings>(Value::Object(migrated))
-            .unwrap_or_default()
-            .sanitized()
+        self.try_settings().unwrap_or_default()
     }
 
     /// Saves a complete [`AutoSettings`] into the requested scope (updating the
@@ -2012,11 +2148,35 @@ impl AutoStore {
 
     /// Sets one dotted key (e.g. `"mode"`, `"decision.model"`, `"audit.everyNRalphIterations"`)
     /// in the requested scope layer and persists atomically.
+    /// Rejects invalid values BEFORE mutating in-memory layers or writing to disk.
     pub fn set(&mut self, scope: Scope, key: &str, value: Value) -> Result<(), String> {
-        let layer = self.layer_mut(scope)?;
-        set_dotted(layer, key, value)?;
-        // Validate that the merged settings still deserialize cleanly.
-        let _ = self.settings();
+        let mut candidate_layer = match scope {
+            Scope::Global => self.global.clone(),
+            Scope::Project => {
+                if self.project_path.is_none() {
+                    return Err("no project workspace is open".to_owned());
+                }
+                if !self.project_trusted {
+                    return Err(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    );
+                }
+                self.project.clone()
+            }
+        };
+        set_dotted(&mut candidate_layer, key, value)?;
+        // Validate merged result BEFORE mutating self or writing to disk.
+        let (cand_global, cand_project) = match scope {
+            Scope::Global => (
+                &candidate_layer,
+                self.project_trusted.then_some(&self.project),
+            ),
+            Scope::Project => (&self.global, Some(&candidate_layer)),
+        };
+        merge_layers_to_settings(cand_global, cand_project)
+            .map_err(|e| format!("invalid Auto Mode setting {key:?}: {e}"))?;
+        *self.layer_mut(scope)? = candidate_layer;
         self.persist(scope)
     }
 
@@ -2070,28 +2230,95 @@ impl AutoStore {
         Ok(removed)
     }
 
-    /// Imports a validated [`PortableAutoBundle`] into the requested scope,
-    /// merging profiles and updating rubric/rotation/audit/escalation policies.
+    /// Adds a rubric mapping rule strictly inside the target scope layer
+    /// without copying settings across Global and Project scopes.
+    pub fn add_rubric_rule(&mut self, scope: Scope, rule: RubricRule) -> Result<(), String> {
+        let mut scope_settings = self.scope_only_settings(scope)?;
+        scope_settings.rubric.rules.push(rule);
+        scope_settings.rubric = scope_settings.rubric.sanitized();
+        let rules_val = serde_json::to_value(&scope_settings.rubric.rules)
+            .map_err(|e| format!("serialize rubric rules: {e}"))?;
+        let layer = self.layer_mut(scope)?;
+        set_dotted(layer, "rubric.rules", rules_val)?;
+        self.persist(scope)
+    }
+
+    /// Removes a rubric mapping rule by name strictly from the target scope layer.
+    pub fn remove_rubric_rule(&mut self, scope: Scope, name: &str) -> Result<bool, String> {
+        let mut scope_settings = self.scope_only_settings(scope)?;
+        let before = scope_settings.rubric.rules.len();
+        scope_settings.rubric.rules.retain(|r| r.name != name);
+        if scope_settings.rubric.rules.len() == before {
+            return Ok(false);
+        }
+        let rules_val = serde_json::to_value(&scope_settings.rubric.rules)
+            .map_err(|e| format!("serialize rubric rules: {e}"))?;
+        let layer = self.layer_mut(scope)?;
+        set_dotted(layer, "rubric.rules", rules_val)?;
+        self.persist(scope)?;
+        Ok(true)
+    }
+
+    /// Imports a validated [`PortableAutoBundle`] strictly into the requested scope,
+    /// merging profiles and updating rubric/rotation/audit/escalation policies
+    /// without leaking overrides between Global and Project scopes.
     pub fn import_bundle(
         &mut self,
         scope: Scope,
         bundle: &PortableAutoBundle,
     ) -> Result<usize, String> {
-        let mut current = self.settings();
+        let mut scoped = self.scope_only_settings(scope)?;
         let mut count = 0usize;
         for (name, profile) in &bundle.profiles {
-            if current.profiles.len() >= MAX_PROFILES && !current.profiles.contains_key(name) {
+            if scoped.profiles.len() >= MAX_PROFILES && !scoped.profiles.contains_key(name) {
                 break;
             }
-            current.profiles.insert(name.clone(), profile.portable());
+            scoped.profiles.insert(name.clone(), profile.portable());
             count += 1;
         }
-        current.rubric = bundle.rubric.clone();
-        current.rotation = bundle.rotation.clone();
-        current.audit = bundle.audit.clone();
-        current.escalation = bundle.escalation.clone();
-        self.save_settings(scope, &current)?;
+        scoped.rubric = bundle.rubric.clone().sanitized();
+        scoped.rotation = bundle.rotation.clone().sanitized();
+        scoped.audit = bundle.audit.clone().sanitized();
+        scoped.escalation = bundle.escalation.clone().sanitized();
+
+        let profiles_val = serde_json::to_value(&scoped.profiles)
+            .map_err(|e| format!("serialize imported profiles: {e}"))?;
+        let rubric_val = serde_json::to_value(&scoped.rubric)
+            .map_err(|e| format!("serialize imported rubric: {e}"))?;
+        let rotation_val = serde_json::to_value(&scoped.rotation)
+            .map_err(|e| format!("serialize imported rotation: {e}"))?;
+        let audit_val = serde_json::to_value(&scoped.audit)
+            .map_err(|e| format!("serialize imported audit: {e}"))?;
+        let escalation_val = serde_json::to_value(&scoped.escalation)
+            .map_err(|e| format!("serialize imported escalation: {e}"))?;
+
+        let layer = self.layer_mut(scope)?;
+        layer.insert("version".to_owned(), json!(SCHEMA_VERSION));
+        layer.insert("profiles".to_owned(), profiles_val);
+        layer.insert("rubric".to_owned(), rubric_val);
+        layer.insert("rotation".to_owned(), rotation_val);
+        layer.insert("audit".to_owned(), audit_val);
+        layer.insert("escalation".to_owned(), escalation_val);
+        self.persist(scope)?;
         Ok(count)
+    }
+
+    fn scope_only_settings(&self, scope: Scope) -> Result<AutoSettings, String> {
+        match scope {
+            Scope::Global => Ok(merge_layers_to_settings(&self.global, None).unwrap_or_default()),
+            Scope::Project => {
+                if self.project_path.is_none() {
+                    return Err("no project workspace is open".to_owned());
+                }
+                if !self.project_trusted {
+                    return Err(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    );
+                }
+                Ok(merge_layers_to_settings(&self.project, None).unwrap_or_default())
+            }
+        }
     }
 
     /// Clears all overrides in the requested scope (deleting the file if Project).
@@ -2144,11 +2371,49 @@ impl AutoStore {
             }
             return Ok(());
         }
+        if scope == Scope::Global
+            && let Some(parent) = path.parent()
+        {
+            ensure_private_dir(parent)
+                .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
+        }
         let encoded = serde_json::to_vec_pretty(&Value::Object(layer.clone()))
             .map_err(|e| format!("encode {}: {e}", path.display()))?;
         config::atomic_write(path, &encoded, mode)
             .map_err(|e| format!("write {}: {e}", path.display()))
     }
+}
+
+/// Creates `dir` (and parents) and ensures `0o700` permissions on Unix when newly created.
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    let existed = dir.exists();
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+fn merge_layers_to_settings(
+    global: &Map<String, Value>,
+    project: Option<&Map<String, Value>>,
+) -> Result<AutoSettings, String> {
+    let mut merged = serde_json::to_value(AutoSettings::default())
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    merge_layer(&mut merged, global);
+    if let Some(proj) = project {
+        merge_layer(&mut merged, proj);
+    }
+    let migrated = migrate_config_object(merged);
+    serde_json::from_value::<AutoSettings>(Value::Object(migrated))
+        .map(AutoSettings::sanitized)
+        .map_err(|e| e.to_string())
 }
 
 fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
@@ -2166,8 +2431,30 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
         warnings.push(format!("could not read {}", path.display()));
         return Map::new();
     };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        warnings.push(format!("ignored empty {}", path.display()));
+        return Map::new();
+    }
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(Value::Object(map)) => map,
+        Ok(Value::Object(map)) => {
+            if let Some(ver) = map.get("version").and_then(Value::as_u64)
+                && ver > u64::from(SCHEMA_VERSION)
+            {
+                warnings.push(format!(
+                    "ignored {}: unsupported schema version {ver} (maximum supported is {SCHEMA_VERSION}); staying safely in Manual defaults",
+                    path.display()
+                ));
+                return Map::new();
+            }
+            if let Err(err) = merge_layers_to_settings(&map, None) {
+                warnings.push(format!(
+                    "ignored invalid Auto Mode settings in {} ({err}); staying safely in Manual defaults",
+                    path.display()
+                ));
+                return Map::new();
+            }
+            map
+        }
         Ok(_) => {
             warnings.push(format!(
                 "ignored {}: root must be a JSON object",
@@ -2182,8 +2469,10 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
     }
 }
 
-/// Deep-merges `overlay` onto `base` for nested config sections (`decision`,
-/// `summarizer`, `profiles`, `rubric`, `rotation`, `audit`, `escalation`, `budgets`).
+/// Recursively deep-merges `overlay` onto `base` for nested config sections
+/// (`decision`, `summarizer`, `profiles`, `rubric`, `rotation`, `audit`,
+/// `escalation`, `budgets`), preserving sibling keys (such as global spend caps
+/// when a trusted project overrides only a call limit).
 fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
     const DEEP_KEYS: [&str; 8] = [
         "decision",
@@ -2200,9 +2489,24 @@ fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
             && let (Some(Value::Object(base_sub)), Value::Object(overlay_sub)) =
                 (base.get_mut(key), value)
         {
-            for (sub_k, sub_v) in overlay_sub {
-                base_sub.insert(sub_k.clone(), sub_v.clone());
-            }
+            merge_objects_recursive(base_sub, overlay_sub, 8);
+            continue;
+        }
+        base.insert(key.clone(), value.clone());
+    }
+}
+
+fn merge_objects_recursive(
+    base: &mut Map<String, Value>,
+    overlay: &Map<String, Value>,
+    depth_remaining: usize,
+) {
+    for (key, value) in overlay {
+        if depth_remaining > 0
+            && let (Some(Value::Object(base_child)), Value::Object(overlay_child)) =
+                (base.get_mut(key), value)
+        {
+            merge_objects_recursive(base_child, overlay_child, depth_remaining - 1);
             continue;
         }
         base.insert(key.clone(), value.clone());
@@ -2431,5 +2735,210 @@ mod tests {
                 .match_rule(TaskCategory::NewApplication, 4, RiskLevel::High, "python")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn store_rejects_invalid_set_before_persisting_and_guards_future_schema_versions() {
+        let root = temp_root("validate-set-schema");
+        let agent_dir = root.join("agent");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let mut store = AutoStore::load(&agent_dir, Some(&project_dir), true);
+        store
+            .set(Scope::Global, "mode", json!("assisted"))
+            .expect("valid mode");
+        // Attempt invalid enum value: must return Err AND leave previous valid config intact!
+        let err = store
+            .set(Scope::Global, "mode", json!("totally_bogus_mode"))
+            .unwrap_err();
+        assert!(err.contains("invalid Auto Mode setting"));
+        assert_eq!(store.settings().mode, OperatingMode::Assisted);
+
+        // Reload from disk: previous valid Assisted config still persisted cleanly.
+        let reloaded = AutoStore::load(&agent_dir, Some(&project_dir), true);
+        assert_eq!(reloaded.settings().mode, OperatingMode::Assisted);
+        assert!(reloaded.warnings().is_empty());
+
+        // Unsupported future schema version must warn and fall back safely to Manual!
+        fs::write(
+            agent_dir.join(CONFIG_FILE),
+            r#"{"version": 99, "mode": "full"}"#,
+        )
+        .unwrap();
+        let future = AutoStore::load(&agent_dir, Some(&project_dir), true);
+        assert_eq!(future.settings().mode, OperatingMode::Manual);
+        assert!(
+            future
+                .warnings()
+                .iter()
+                .any(|w| w.contains("unsupported schema version 99"))
+        );
+
+        // Empty or truncated JSON must warn and fall back safely to Manual (never Full Auto).
+        for raw in ["", "   \n ", "{ \"mode\": \"full\""] {
+            fs::write(agent_dir.join(CONFIG_FILE), raw).unwrap();
+            let broken = AutoStore::load(&agent_dir, Some(&project_dir), true);
+            assert_eq!(broken.settings().mode, OperatingMode::Manual);
+            assert!(!broken.warnings().is_empty());
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deep_merge_preserves_nested_budget_siblings_and_scopes_never_leak() {
+        let root = temp_root("deep-merge-scope");
+        let agent_dir = root.join("agent");
+        let project_dir = root.join("project");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".goshcoder")).unwrap();
+
+        let mut store = AutoStore::load(&agent_dir, Some(&project_dir), true);
+        store
+            .set(Scope::Global, "budgets.executor.maxSpendUsd", json!(12.5))
+            .unwrap();
+        store.set(Scope::Global, "mode", json!("assisted")).unwrap();
+        store
+            .set(Scope::Project, "budgets.executor.maxCalls", json!(40))
+            .unwrap();
+        store.set(Scope::Project, "mode", json!("full")).unwrap();
+
+        // Trusted merge must keep BOTH global maxSpendUsd AND project maxCalls!
+        let merged = store.settings();
+        assert_eq!(merged.budgets.executor.max_spend_usd, Some(12.5));
+        assert_eq!(merged.budgets.executor.max_calls, Some(40));
+        assert_eq!(merged.mode, OperatingMode::Full);
+
+        // Adding a rubric rule to Global MUST NOT copy Project's `mode: "full"` into Global!
+        store
+            .add_rubric_rule(
+                Scope::Global,
+                RubricRule {
+                    name: "r1".to_owned(),
+                    categories: vec![TaskCategory::BugInvestigation],
+                    min_complexity: 2,
+                    max_complexity: 4,
+                    min_risk: RiskLevel::Low,
+                    max_risk: RiskLevel::High,
+                    project_types: Vec::new(),
+                    target_profile: "dev".to_owned(),
+                    require_advisor: None,
+                    require_ralph: None,
+                    context_strategy: None,
+                    require_audit: None,
+                    escalation_profile: None,
+                },
+            )
+            .unwrap();
+        let global_only = AutoStore::load(&agent_dir, None, false);
+        assert_eq!(
+            global_only.settings().mode,
+            OperatingMode::Assisted,
+            "Project mode must not leak into Global auto.json on rubric add"
+        );
+        assert_eq!(global_only.settings().rubric.rules.len(), 1);
+
+        // Importing a portable bundle into Global MUST NOT leak Project mode into Global!
+        let bundle = PortableAutoBundle::from_settings(&AutoSettings::default());
+        store.import_bundle(Scope::Global, &bundle).unwrap();
+        let global_after_import = AutoStore::load(&agent_dir, None, false);
+        assert_eq!(global_after_import.settings().mode, OperatingMode::Assisted);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn validation_detects_circular_fallbacks_jev_executors_zero_budgets_and_extended_secrets() {
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|key| match key {
+                "OPENAI_API_KEY" => Some("sk-test-openai-key-12345678".to_owned()),
+                "TYPESAFE_API_KEY" => Some("ts-test-key-12345678".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog");
+        let openai_model = catalog
+            .provider("openai")
+            .unwrap()
+            .models()
+            .first()
+            .unwrap()
+            .id
+            .clone();
+
+        let mut settings = AutoSettings {
+            mode: OperatingMode::Full,
+            ..AutoSettings::default()
+        };
+        // Explicit zero budgets must be preserved by sanitized() (never clamped to 1).
+        settings.decision.max_decisions_per_task = 0;
+        settings.summarizer.max_calls_per_task = 0;
+        settings.audit.max_audits_per_task = 0;
+        settings.audit.max_hardening_cycles = 0;
+        settings.escalation.max_escalations_per_task = 0;
+        let sanitized = settings.clone().sanitized();
+        assert_eq!(sanitized.decision.max_decisions_per_task, 0);
+        assert_eq!(sanitized.summarizer.max_calls_per_task, 0);
+        assert_eq!(sanitized.audit.max_audits_per_task, 0);
+        assert_eq!(sanitized.audit.max_hardening_cycles, 0);
+        assert_eq!(sanitized.escalation.max_escalations_per_task, 0);
+
+        // Circular fallback chain A -> B -> A + Jev configured as executor.
+        settings.profiles.insert(
+            "alpha".to_owned(),
+            EngineeringProfile {
+                name: "alpha".to_owned(),
+                executor: RoleTarget::new("openai", &openai_model, "", None),
+                fallback_profiles: vec!["beta".to_owned()],
+                ..EngineeringProfile::default()
+            },
+        );
+        settings.profiles.insert(
+            "beta".to_owned(),
+            EngineeringProfile {
+                name: "beta".to_owned(),
+                executor: RoleTarget::new("openai", &openai_model, "", None),
+                fallback_profiles: vec!["alpha".to_owned()],
+                ..EngineeringProfile::default()
+            },
+        );
+        settings.profiles.insert(
+            "jev-exec".to_owned(),
+            EngineeringProfile {
+                name: "jev-exec".to_owned(),
+                executor: RoleTarget::new("typesafe", "jev-latest", "", None),
+                ..EngineeringProfile::default()
+            },
+        );
+        let issues = validate_settings(&settings, &catalog);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("circular fallback profile chain")),
+            "expected circular fallback error, got: {issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == "profiles.jev-exec.executor"),
+            "expected Jev executor rejection, got: {issues:?}"
+        );
+
+        // Extended secret detection blocks ts-, AKIA, Bearer, private_key, authorization.
+        for bad_json in [
+            r#"{"format":"goshcoder-auto-bundle-v1","profiles":{},"authorization":"x"}"#,
+            r#"{"format":"goshcoder-auto-bundle-v1","profiles":{},"private_key":"x"}"#,
+            r#"{"format":"goshcoder-auto-bundle-v1","profiles":{"a":{"name":"a","description":"ts-live-secret"}}}"#,
+            r#"{"format":"goshcoder-auto-bundle-v1","profiles":{"a":{"name":"a","description":"AKIAIOSFODNN7EXAMPLE"}}}"#,
+            r#"{"format":"goshcoder-auto-bundle-v1","profiles":{"a":{"name":"a","description":"Bearer eyJhbGciOi"}}}"#,
+        ] {
+            assert!(
+                PortableAutoBundle::from_json(bad_json).is_err(),
+                "expected secret rejection for: {bad_json}"
+            );
+        }
     }
 }

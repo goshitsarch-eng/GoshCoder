@@ -2672,8 +2672,7 @@ fn dispatch_rubric_subcommand(
                 .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)))
                 .unwrap_or((1, 5));
             let target = sanitize_profile_name(parts[3]);
-            let mut settings = session.auto.settings();
-            settings.rubric.rules.push(RubricRule {
+            let rule = RubricRule {
                 name: parts[0].to_owned(),
                 categories: vec![cat],
                 min_complexity: min_c.clamp(1, 5),
@@ -2687,10 +2686,10 @@ fn dispatch_rubric_subcommand(
                 context_strategy: None,
                 require_audit: None,
                 escalation_profile: None,
-            });
+            };
             match session
                 .auto
-                .edit_store(|s| s.save_settings(Scope::Global, &settings))
+                .edit_store(|s| s.add_rubric_rule(Scope::Global, rule))
             {
                 Ok(()) => CommandOutcome::Message(format!(
                     "Added rubric rule {:?}: {} (L{}-L{}) -> profile {:?}.",
@@ -2707,17 +2706,12 @@ fn dispatch_rubric_subcommand(
             if rest.is_empty() {
                 return CommandOutcome::Error("usage: /auto rubric rm <rule-name>".to_owned());
             }
-            let mut settings = session.auto.settings();
-            let before = settings.rubric.rules.len();
-            settings.rubric.rules.retain(|r| r.name != rest);
-            if settings.rubric.rules.len() == before {
-                return CommandOutcome::Error(format!("No rubric rule named {rest:?}."));
-            }
             match session
                 .auto
-                .edit_store(|s| s.save_settings(Scope::Global, &settings))
+                .edit_store(|s| s.remove_rubric_rule(Scope::Global, rest))
             {
-                Ok(()) => CommandOutcome::Message(format!("Removed rubric rule {rest:?}.")),
+                Ok(true) => CommandOutcome::Message(format!("Removed rubric rule {rest:?}.")),
+                Ok(false) => CommandOutcome::Error(format!("No rubric rule named {rest:?}.")),
                 Err(err) => CommandOutcome::Error(err),
             }
         }
