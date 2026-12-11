@@ -994,7 +994,36 @@ impl SummarizerService {
                 extra_instructions,
                 correction_hint.as_deref(),
             );
-            let reply = self.call_once(&model, settings, &prompt, cancel)?;
+            let reply = match self.call_once(&model, settings, &prompt, cancel) {
+                Ok(reply) => reply,
+                Err(SummarizerError::Cancelled) => return Err(SummarizerError::Cancelled),
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        SummarizerError::Provider(_) | SummarizerError::Timeout(_)
+                    );
+                    if retryable && attempt < max_attempts {
+                        if !sleep_cancellable(
+                            Duration::from_millis(50 * u64::from(attempt)),
+                            cancel,
+                        ) {
+                            return Err(SummarizerError::Cancelled);
+                        }
+                        continue;
+                    }
+                    return handle_terminal_failure(
+                        settings,
+                        handover_id,
+                        clean_auth,
+                        err,
+                        total_in,
+                        total_out,
+                        total_cost,
+                        started.elapsed().as_millis() as u64,
+                        attempt,
+                    );
+                }
+            };
             total_in = total_in.saturating_add(reply.usage.input);
             total_out = total_out.saturating_add(reply.usage.output);
             total_cost += reply.usage.cost.total;
@@ -1631,5 +1660,153 @@ mod tests {
         assert!(prompt.contains("No unsafe code"));
         assert!(prompt.contains("Fix lock ordering in sched.rs"));
         assert!(!prompt.contains("MODEL NARRATIVE SUMMARY"));
+    }
+
+    #[test]
+    fn handles_large_histories_failure_policies_missing_fields_and_output_redaction() {
+        let catalog = test_catalog();
+        let model_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+
+        // 1. Missing required field (`recommendedNextAction` empty) fails schema validation.
+        let empty_next = NarrativeSummary::default();
+        assert!(validate_narrative(&empty_next, &base_authoritative(), true).is_err());
+
+        // 2. Large conversation history (> 100 messages) is safely middle-truncated and
+        //    secrets in BOTH input and model output are redacted.
+        let captured_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_prompt);
+        let responder: AssistantResponder = Arc::new(move |model, context, _| {
+            assert!(
+                context.tools.is_empty(),
+                "summarizer MUST receive zero tools"
+            );
+            let user_text = context
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    llm::Message::User(u) => match &u.content {
+                        llm::UserContent::Text(t) => Some(t.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            *captured_clone.lock().unwrap() = user_text;
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text(
+                    json!({
+                        "architecturalDecisions": ["Leaked key sk-test-openai-key-1234567890 must be scrubbed"],
+                        "implementationCompleted": ["Implemented scheduler core"],
+                        "filesInvolved": ["src/sched.rs"],
+                        "confirmedDefects": ["cargo test failed on timer tick"],
+                        "pendingWork": ["Resolve advisor objection and rerun cargo test"],
+                        "failedApproaches": [],
+                        "testResults": ["cargo test failed (authoritative)"],
+                        "verificationLimitations": ["No hardware timer"],
+                        "evidenceLocations": ["src/sched.rs"],
+                        "recommendedNextAction": "Fix timer tick failure and address advisor objection"
+                    })
+                    .to_string(),
+                )],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: stream::STOP_STOP.to_owned(),
+                ..llm::AssistantMessage::default()
+            })
+        });
+        let svc = SummarizerService::new(catalog.clone(), responder);
+        let mut big_history = Vec::new();
+        for i in 0..120 {
+            big_history.push(llm::Message::User(llm::UserMessage::text(
+                format!(
+                    "Message {i}: working on scheduler with secret sk-test-openai-key-1234567890 {}",
+                    "payload ".repeat(120)
+                ),
+                i as i64,
+            )));
+        }
+        let settings = SummarizerSettings {
+            enabled: true,
+            provider: "openai".to_owned(),
+            model: model_id,
+            max_input_bytes: 8_000,
+            max_retries: 0,
+            on_failure: SummarizerFailurePolicy::AuthoritativeStateOnly,
+            ..SummarizerSettings::default()
+        };
+        let out = svc
+            .generate_handover(
+                &settings,
+                "h-big",
+                &big_history,
+                &base_authoritative(),
+                "context rotation",
+                &CancellationToken::default(),
+            )
+            .expect("handover succeeds");
+        let sent = captured_prompt.lock().unwrap().clone();
+        assert!(sent.contains("Message 0:"), "head of history retained");
+        assert!(sent.contains("Message 119:"), "tail of history retained");
+        assert!(
+            !sent.contains("sk-test-openai-key-1234567890"),
+            "input secrets must be redacted before sending to summarizer"
+        );
+        let rendered = out.handover.render_for_session();
+        assert!(
+            !rendered.contains("sk-test-openai-key-1234567890"),
+            "output secrets must be redacted in handover"
+        );
+        assert_eq!(out.handover.authoritative, base_authoritative());
+
+        // 3. Provider failure degrades gracefully under AuthoritativeStateOnly, fails under Pause.
+        let failing_responder: AssistantResponder =
+            Arc::new(|_, _, _| Err("summarizer 503 unavailable".to_owned()));
+        let failing_svc = SummarizerService::new(catalog, failing_responder);
+        let degraded = failing_svc
+            .generate_handover(
+                &settings,
+                "h-degrade",
+                &[],
+                &base_authoritative(),
+                "rotation",
+                &CancellationToken::default(),
+            )
+            .expect("degrades cleanly to authoritative-only");
+        assert!(degraded.handover.narrative.is_none());
+        assert!(!degraded.handover.notices.is_empty());
+
+        let pause_settings = SummarizerSettings {
+            on_failure: SummarizerFailurePolicy::Pause,
+            ..settings.clone()
+        };
+        assert!(
+            failing_svc
+                .generate_handover(
+                    &pause_settings,
+                    "h-pause",
+                    &[],
+                    &base_authoritative(),
+                    "rotation",
+                    &CancellationToken::default(),
+                )
+                .is_err()
+        );
+
+        // 4. Cancellation returns SummarizerError::Cancelled immediately (never degraded).
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let cancel_err = failing_svc
+            .generate_handover(
+                &settings,
+                "h-cancel",
+                &[],
+                &base_authoritative(),
+                "rotation",
+                &cancelled,
+            )
+            .unwrap_err();
+        assert!(matches!(cancel_err, SummarizerError::Cancelled));
     }
 }

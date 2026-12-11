@@ -3152,4 +3152,95 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn small_terminal_panel_rendering_and_tab_navigation_succeed() {
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-autoui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let catalog = Catalog::with_environment(
+            None,
+            std::sync::Arc::new(|k| match k {
+                "OPENAI_API_KEY" => Some("sk-test-openai-key-123456".to_owned()),
+                "TYPESAFE_API_KEY" => Some("ts-test-key-123456".to_owned()),
+                _ => None,
+            }),
+        )
+        .unwrap();
+        let cfg = crate::runtime::SessionConfig {
+            workdir: ws.clone(),
+            allow_unselected_model: true,
+            no_session: true,
+            enable_tools: false,
+            enable_ralph: false,
+            quiet: true,
+            ..crate::runtime::SessionConfig::default()
+        };
+        let prepared = crate::runtime::prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+
+        // Exercise slash commands: on, full, status, override, pause, resume, reset, off.
+        assert!(matches!(
+            dispatch_command(&prepared, "on", true),
+            CommandOutcome::Message(_)
+        ));
+        assert_eq!(prepared.auto.mode(), OperatingMode::Assisted);
+        assert!(matches!(
+            dispatch_command(&prepared, "full", true),
+            CommandOutcome::Message(_)
+        ));
+        assert_eq!(prepared.auto.mode(), OperatingMode::Full);
+        assert!(matches!(
+            dispatch_command(&prepared, "status", true),
+            CommandOutcome::Message(_)
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "override phase:planning", true),
+            CommandOutcome::Message(_)
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "override clear", true),
+            CommandOutcome::Message(_)
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "pause testing", true),
+            CommandOutcome::Message(_)
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "resume", true),
+            CommandOutcome::Message(_)
+        ));
+        assert!(matches!(
+            dispatch_command(&prepared, "off", true),
+            CommandOutcome::Message(_)
+        ));
+        assert_eq!(prepared.auto.mode(), OperatingMode::Manual);
+
+        // Exercise panel tab switching & keyboard navigation across all 4 tabs and render on 80x24 terminal.
+        let mut panel = Panel::new(&prepared, PanelTab::Settings);
+        for tab_idx in 0..4 {
+            let view = panel.view();
+            assert!(!view.rows.is_empty(), "tab {tab_idx} must render rows");
+            // Move down & up safely without panic.
+            let _ = panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            let _ = panel.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            let _ = panel.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        }
+
+        let mut app = crate::state::App::new();
+        app.auto_panel = Some(panel);
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &app))
+            .expect("80x24 small terminal render must succeed");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

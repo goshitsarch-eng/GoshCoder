@@ -87,14 +87,13 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Supported structured decision providers.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum DecisionProvider {
     /// Direct TypeSafe API (`https://api.typesafe.ai/v1/systemone`).
     #[default]
-    #[serde(alias = "type-safe", alias = "typesafe-ai")]
+    #[serde(rename = "typesafe", alias = "type-safe", alias = "typesafe-ai")]
     TypeSafe,
     /// OpenRouter Decisions / System One API (`https://openrouter.ai/api/alpha/decisions`).
-    #[serde(alias = "open-router")]
+    #[serde(rename = "openrouter", alias = "open-router")]
     OpenRouter,
 }
 
@@ -148,6 +147,7 @@ pub enum OpenRouterSurface {
     #[default]
     Decisions,
     /// `POST /api/v1/systemone` (OpenRouter's TypeSafe SDK compatibility endpoint).
+    #[serde(alias = "systemone")]
     SystemOne,
 }
 
@@ -2043,6 +2043,30 @@ mod tests {
     #[test]
     fn normalizes_models_and_endpoints_for_both_providers() {
         assert_eq!(
+            serde_json::to_string(&DecisionProvider::TypeSafe).unwrap(),
+            "\"typesafe\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DecisionProvider::OpenRouter).unwrap(),
+            "\"openrouter\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DecisionProvider>("\"typesafe\"").unwrap(),
+            DecisionProvider::TypeSafe
+        );
+        assert_eq!(
+            serde_json::from_str::<DecisionProvider>("\"type-safe\"").unwrap(),
+            DecisionProvider::TypeSafe
+        );
+        assert_eq!(
+            serde_json::from_str::<DecisionProvider>("\"openrouter\"").unwrap(),
+            DecisionProvider::OpenRouter
+        );
+        assert_eq!(
+            serde_json::from_str::<DecisionProvider>("\"open-router\"").unwrap(),
+            DecisionProvider::OpenRouter
+        );
+        assert_eq!(
             normalize_model_id(
                 DecisionProvider::TypeSafe,
                 OpenRouterSurface::Decisions,
@@ -2420,5 +2444,234 @@ mod tests {
             validate_request(&req, 4096).unwrap_err().code(),
             "invalid-request"
         );
+    }
+
+    #[test]
+    fn openrouter_refusal_unsupported_type_missing_probs_and_malformed_json() {
+        let qs = sample_questions();
+
+        // 1. OpenRouter refusal answer parsed cleanly as Answer::Refusal.
+        let refusal_body = json!({
+            "id": "dec_refusal_1",
+            "model": "~typesafe/jev-latest",
+            "provider": "TypeSafe",
+            "answers": {
+                "category": { "type": "refusal" },
+                "complexity": { "type": "score", "score": 2.0 },
+                "needs_ralph": { "type": "noul", "noul": 0.5 }
+            }
+        })
+        .to_string();
+        let parsed = parse_and_validate_response(
+            refusal_body.as_bytes(),
+            &qs,
+            DecisionProvider::OpenRouter,
+            5,
+            1,
+        )
+        .expect("refusal parsed");
+        assert!(parsed.answers["category"].is_refusal());
+        assert_eq!(parsed.answers["category"].effective_confidence(), 0.0);
+        // Missing probabilities map on score falls back cleanly without panic.
+        assert_eq!(parsed.answers["complexity"].as_score(), Some(2.0));
+
+        // 2. Unsupported decision type ("box" or unknown) is rejected cleanly.
+        let unsupported_body = json!({
+            "answers": {
+                "category": { "type": "box", "boxes": [] },
+                "complexity": { "type": "score", "score": 1.0 },
+                "needs_ralph": { "type": "noul", "noul": 0.5 }
+            }
+        })
+        .to_string();
+        let err = parse_and_validate_response(
+            unsupported_body.as_bytes(),
+            &qs,
+            DecisionProvider::TypeSafe,
+            5,
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "malformed-response");
+
+        // 3. Unknown choice option not in allowed set is rejected cleanly.
+        let invented_opt = json!({
+            "answers": {
+                "category": { "type": "choice", "choice": "invented_option" },
+                "complexity": { "type": "score", "score": 1.0 },
+                "needs_ralph": { "type": "noul", "noul": 0.5 }
+            }
+        })
+        .to_string();
+        let err = parse_and_validate_response(
+            invented_opt.as_bytes(),
+            &qs,
+            DecisionProvider::TypeSafe,
+            5,
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "malformed-response");
+
+        // 4. Out-of-range score rejected.
+        let bad_score = json!({
+            "answers": {
+                "category": { "type": "choice", "choice": "simple" },
+                "complexity": { "type": "score", "score": 99.0 },
+                "needs_ralph": { "type": "noul", "noul": 0.5 }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_and_validate_response(
+                bad_score.as_bytes(),
+                &qs,
+                DecisionProvider::TypeSafe,
+                5,
+                1,
+            )
+            .unwrap_err()
+            .code(),
+            "malformed-response"
+        );
+    }
+
+    #[test]
+    fn http_rejects_redirects_retries_429_and_529_within_bounds_and_handles_timeout_and_cancel() {
+        // 1. 302 Redirect must NEVER be followed (prevents Authorization leak).
+        let (base_url, captured, handle) = spawn_http_server(vec![(
+            302,
+            vec![(
+                "Location".to_owned(),
+                "https://evil.example/steal".to_owned(),
+            )],
+            String::new(),
+        )]);
+        let catalog = test_catalog_with_env(vec![("TYPESAFE_API_KEY", "ts-secret-no-redirect")]);
+        let backend = HttpJevBackend::new(
+            HttpJevConfig {
+                provider: DecisionProvider::TypeSafe,
+                model: "jev-latest".to_owned(),
+                endpoint: Some(base_url),
+                required_auth: Some(AuthMechanism::Environment),
+                max_retries: 2,
+                ..HttpJevConfig::default()
+            },
+            catalog.clone(),
+        )
+        .unwrap();
+        let req = DecisionRequest::new(json!("test redirect"), sample_questions());
+        let err = backend
+            .evaluate(&req, &CancellationToken::default())
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.code(), "transport");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // 2. HTTP 529 Overloaded retries boundedly up to 1 + max_retries and then succeeds.
+        let ok_body = json!({
+            "model": "jev-latest",
+            "answers": {
+                "category": { "type": "choice", "choice": "simple", "probabilities": {"simple": 0.9, "new_app": 0.1}, "confidence": 0.8 },
+                "complexity": { "type": "score", "score": 1.0, "probabilities": {"1": 0.9}, "confidence": 0.9 },
+                "needs_ralph": { "type": "noul", "noul": 0.1 }
+            },
+            "usage": { "input_tokens": 50, "output_tokens": 5 }
+        })
+        .to_string();
+        let (base_url, captured, handle) = spawn_http_server(vec![
+            (
+                429,
+                vec![("Retry-After".to_owned(), "0".to_owned())],
+                r#"{"error":"rate limited"}"#.to_owned(),
+            ),
+            (529, Vec::new(), r#"{"error":"overloaded"}"#.to_owned()),
+            (200, Vec::new(), ok_body),
+        ]);
+        let backend = HttpJevBackend::new(
+            HttpJevConfig {
+                provider: DecisionProvider::TypeSafe,
+                model: "jev-latest".to_owned(),
+                endpoint: Some(base_url),
+                required_auth: Some(AuthMechanism::Environment),
+                max_retries: 2,
+                ..HttpJevConfig::default()
+            },
+            catalog.clone(),
+        )
+        .unwrap();
+        let resp = backend
+            .evaluate(&req, &CancellationToken::default())
+            .expect("succeeds on 3rd attempt after 429 and 529");
+        handle.join().unwrap();
+        assert_eq!(resp.attempts, 3);
+        assert_eq!(captured.lock().unwrap().len(), 3);
+
+        // 3. Cancellation before/during call aborts cleanly.
+        let cancel = CancellationToken::default();
+        cancel.cancel();
+        let err = backend.evaluate(&req, &cancel).unwrap_err();
+        assert_eq!(err.code(), "cancelled");
+
+        // 4. Stalled socket triggers clean Timeout error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stalled = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(1800));
+        });
+        let timeout_backend = HttpJevBackend::new(
+            HttpJevConfig {
+                provider: DecisionProvider::TypeSafe,
+                model: "jev-latest".to_owned(),
+                endpoint: Some(format!("http://{addr}")),
+                required_auth: Some(AuthMechanism::Environment),
+                timeout: Duration::from_secs(1),
+                max_retries: 0,
+                ..HttpJevConfig::default()
+            },
+            catalog,
+        )
+        .unwrap();
+        let err = timeout_backend
+            .evaluate(&req, &CancellationToken::default())
+            .unwrap_err();
+        assert_eq!(err.code(), "timeout");
+        let _ = stalled.join();
+    }
+
+    #[test]
+    fn decision_cache_stays_bounded_under_high_churn() {
+        let mock = Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([(
+                        "needs_ralph".to_owned(),
+                        Answer::Noul {
+                            noul: 0.2,
+                            confidence: None,
+                        },
+                    )]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 1,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ));
+        let engine = DecisionEngine::new(mock, true);
+        let mut qs = BTreeMap::new();
+        qs.insert("needs_ralph".to_owned(), Question::noul("Use Ralph?", None));
+        let cancel = CancellationToken::default();
+        for i in 0..(MAX_DECISION_CACHE_ENTRIES + 40) {
+            let mut req = DecisionRequest::new(json!({"turn": i}), qs.clone());
+            req.state_version = format!("v{i}");
+            engine.evaluate(&req, &cancel).unwrap();
+        }
+        assert!(engine.cache_len() <= MAX_DECISION_CACHE_ENTRIES);
     }
 }

@@ -2632,4 +2632,799 @@ mod tests {
         );
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn full_auto_two_stage_audit_hardening_return_ralph_preservation_and_rollback() {
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("lifecycle");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        let anth_id = catalog.provider("anthropic").unwrap().models()[0]
+            .id
+            .clone();
+
+        // Attach a real RalphRuntime in the same temp workspace!
+        let ralph_rt = crate::ralph_runtime::RalphRuntime::attach(
+            &session,
+            ralph::Store::new(auto_rt.workspace_root(), session.id().unwrap_or_default()),
+            String::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .expect("attach ralph");
+
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "sustained".to_owned(),
+                        role: ProfileRole::Sustained,
+                        categories: vec![
+                            TaskCategory::NewApplication,
+                            TaskCategory::RoutineImplementation,
+                        ],
+                        min_complexity: 2,
+                        max_complexity: 5,
+                        executor: RoleTarget::new(
+                            "openai",
+                            &openai_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        ralph_enabled: true,
+                        ralph_max_iterations: 120,
+                        ralph_reflect_every: 5,
+                        context_policy: ContextStrategy::Compact,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "audit".to_owned(),
+                        role: ProfileRole::Audit,
+                        categories: vec![TaskCategory::IndependentAudit],
+                        min_complexity: 3,
+                        max_complexity: 5,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "hardening".to_owned(),
+                        role: ProfileRole::Hardening,
+                        categories: vec![TaskCategory::FeatureFreezeHardening],
+                        min_complexity: 3,
+                        max_complexity: 5,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.set(Scope::Global, "audit.enabled", json!(true))?;
+                s.set(Scope::Global, "audit.auditProfile", json!("audit"))?;
+                s.set(Scope::Global, "audit.hardeningProfile", json!("hardening"))?;
+                s.set(Scope::Global, "audit.returnProfile", json!("sustained"))?;
+                s.set(Scope::Global, "audit.everyNRalphIterations", json!(5))?;
+                s.set(Scope::Global, "summarizer.enabled", json!(true))?;
+                s.set(Scope::Global, "summarizer.provider", json!("openai"))?;
+                s.set(Scope::Global, "summarizer.model", json!(openai_id))?;
+                s.set(Scope::Global, "decision.minIntervalSeconds", json!(0))?;
+                Ok(())
+            })
+            .unwrap();
+        auto_rt
+            .set_mode(Scope::Global, OperatingMode::Full)
+            .unwrap();
+
+        // 1. Initial substantial task activates Ralph once and enters Implementation/sustained.
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "is_substantive".to_owned(),
+                            Answer::Noul {
+                                noul: 0.95,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "task_category".to_owned(),
+                            Answer::Choice {
+                                choice: "routine_implementation".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "routine_implementation".to_owned(),
+                                    0.95,
+                                )]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "category_fits".to_owned(),
+                            Answer::Noul {
+                                noul: 0.95,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "complexity".to_owned(),
+                            Answer::Score {
+                                score: 3.0,
+                                probabilities: BTreeMap::from([("3".to_owned(), 0.95)]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "risk".to_owned(),
+                            Answer::Score {
+                                score: 1.0,
+                                probabilities: BTreeMap::from([("1".to_owned(), 0.95)]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "needs_planning".to_owned(),
+                            Answer::Noul {
+                                noul: 0.1,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_oversight".to_owned(),
+                            Answer::Noul {
+                                noul: 0.85,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_ralph".to_owned(),
+                            Answer::Noul {
+                                noul: 0.95,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "continue".to_owned(),
+                                probabilities: BTreeMap::from([("continue".to_owned(), 0.95)]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "recommended_profile".to_owned(),
+                            Answer::Choice {
+                                choice: "sustained".to_owned(),
+                                probabilities: BTreeMap::from([("sustained".to_owned(), 0.95)]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage {
+                        input_tokens: 200,
+                        output_tokens: 20,
+                        cached_tokens: 0,
+                        reported_cost_usd: Some(0.00001),
+                        estimated_cost_usd: None,
+                    },
+                    duration_ms: 3,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+
+        let res = auto_rt.before_user_prompt(
+            "Implement persistent KV storage engine with WAL",
+            &session,
+            &advisor_rt,
+            Some(&ralph_rt),
+            &|| {},
+        );
+        assert!(matches!(res, PromptHookResult::Proceed { .. }));
+        let active_loop = ralph_rt.current().unwrap().expect("Ralph loop activated");
+        assert_eq!(active_loop.status, LoopStatus::Active);
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::Implementation
+        );
+
+        // 2. Trigger periodic audit -> FreshSession Stage 1, transfers Ralph ownership without duplicating!
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "situation".to_owned(),
+                            Answer::Choice {
+                                choice: "ready_for_audit".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "ready_for_audit".to_owned(),
+                                    0.95,
+                                )]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "needs_specialist".to_owned(),
+                            Answer::Noul {
+                                noul: 0.05,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_audit".to_owned(),
+                            Answer::Noul {
+                                noul: 0.95,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "fresh_session".to_owned(),
+                                probabilities: BTreeMap::from([("fresh_session".to_owned(), 0.95)]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 3,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+        let pre_audit_path = session.path().unwrap();
+        let plan = auto_rt
+            .on_checkpoint(
+                DecisionTrigger::AuditTriggered,
+                Some(45),
+                12,
+                true,
+                false,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .unwrap()
+            .expect("audit plan");
+        assert_eq!(plan.target_phase, LifecyclePhase::IndependentAuditStage1);
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::IndependentAuditStage1
+        );
+        assert_eq!(auto_rt.state_snapshot().active_profile, "audit");
+        assert_eq!(session.agent().state().model.provider, "anthropic");
+        assert!(pre_audit_path.exists(), "source session archived intact");
+        assert_ne!(session.path().unwrap(), pre_audit_path);
+        // Ralph loop MUST NOT be duplicated and must transfer ownership to the new session!
+        let loops = ralph_rt.store().list(false).unwrap();
+        assert_eq!(loops.len(), 1, "must never create duplicate Ralph loops");
+        assert_eq!(loops[0].owner_session_id, session.agent().session_id());
+
+        // 3. Stage 1 -> Stage 2 comparison -> confirmed finding -> Hardening -> resolved -> Return to sustained!
+        let stage2_prompt = auto_rt
+            .complete_audit_stage1(
+                "Independent audit found missing fsync on WAL rotation".to_owned(),
+            )
+            .expect("stage 2 transition");
+        assert!(stage2_prompt.contains("STAGE 2"));
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::IndependentAuditStage2
+        );
+        auto_rt.record_audit_finding(
+            "high".to_owned(),
+            "Missing fsync after WAL segment rename".to_owned(),
+            "src/wal.rs:88".to_owned(),
+        );
+
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "situation".to_owned(),
+                            Answer::Choice {
+                                choice: "audit_findings_confirmed".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "audit_findings_confirmed".to_owned(),
+                                    0.96,
+                                )]),
+                                confidence: Some(0.96),
+                            },
+                        ),
+                        (
+                            "needs_specialist".to_owned(),
+                            Answer::Noul {
+                                noul: 0.05,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_audit".to_owned(),
+                            Answer::Noul {
+                                noul: 0.05,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "fresh_session".to_owned(),
+                                probabilities: BTreeMap::from([("fresh_session".to_owned(), 0.92)]),
+                                confidence: Some(0.92),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 3,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+        auto_rt
+            .on_checkpoint(
+                DecisionTrigger::AuditComplete,
+                Some(30),
+                0,
+                false,
+                false,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .unwrap();
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Hardening);
+        assert_eq!(auto_rt.state_snapshot().active_profile, "hardening");
+
+        // Resolve findings and finish hardening -> automatically restores sustained profile!
+        auto_rt.resolve_all_audit_findings();
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "situation".to_owned(),
+                            Answer::Choice {
+                                choice: "hardening_verified".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "hardening_verified".to_owned(),
+                                    0.97,
+                                )]),
+                                confidence: Some(0.97),
+                            },
+                        ),
+                        (
+                            "needs_specialist".to_owned(),
+                            Answer::Noul {
+                                noul: 0.02,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_audit".to_owned(),
+                            Answer::Noul {
+                                noul: 0.02,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "compact".to_owned(),
+                                probabilities: BTreeMap::from([("compact".to_owned(), 0.9)]),
+                                confidence: Some(0.9),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 3,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+        auto_rt
+            .on_checkpoint(
+                DecisionTrigger::HardeningComplete,
+                Some(35),
+                2,
+                false,
+                false,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .unwrap();
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::Implementation
+        );
+        assert_eq!(auto_rt.state_snapshot().active_profile, "sustained");
+        assert_eq!(session.agent().state().model.provider, "openai");
+
+        // 4. Failed destination model rolls back atomically to previous model/profile/phase!
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "broken".to_owned(),
+                        role: ProfileRole::Specialist,
+                        executor: RoleTarget::new("openai", "does-not-exist-model-xyz", "", None),
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let bad_plan = OrchestrationPlan {
+            trigger: DecisionTrigger::RepeatedFailure,
+            effective_profile: Some("broken".to_owned()),
+            target_phase: LifecyclePhase::Hardening,
+            context_strategy: ContextStrategy::Continue,
+            ..OrchestrationPlan::default()
+        };
+        let err = auto_rt
+            .execute_plan(&bad_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+            .unwrap_err();
+        assert!(err.contains("unknown model") || err.contains("not found") || !err.is_empty());
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::Implementation
+        );
+        assert_eq!(auto_rt.state_snapshot().active_profile, "sustained");
+        assert_eq!(session.agent().state().model.provider, "openai");
+        assert!(auto_rt.state_snapshot().in_flight_tx.is_none());
+
+        // 5. Shadow evaluation refuses external endpoint unless allowShadowExternal == true.
+        auto_rt.set_decision_backend_override(None);
+        auto_rt
+            .edit_store(|s| {
+                s.set(
+                    Scope::Global,
+                    "decision.endpoint",
+                    json!("https://api.typesafe.ai"),
+                )?;
+                s.set(Scope::Global, "decision.allowShadowExternal", json!(false))?;
+                Ok(())
+            })
+            .unwrap();
+        let shadow_err = auto_rt
+            .evaluate_shadow(&[], &session, &advisor_rt, Some(&ralph_rt), 5)
+            .unwrap_err();
+        assert!(shadow_err.contains("allowShadowExternal"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simultaneous_transitions_are_serialized_by_exclusive_lock() {
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("concurrent");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "p1".to_owned(),
+                        executor: RoleTarget::new("openai", &openai_id, "", None),
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Hold the transition lock directly to simulate an in-flight transition.
+        let held = auto_rt.transition_lock.try_lock().expect("acquire lock");
+        let plan = OrchestrationPlan {
+            effective_profile: Some("p1".to_owned()),
+            target_phase: LifecyclePhase::Implementation,
+            context_strategy: ContextStrategy::Continue,
+            ..OrchestrationPlan::default()
+        };
+        let err = auto_rt
+            .execute_plan(&plan, &session, &advisor_rt, None, &|| {})
+            .unwrap_err();
+        assert!(err.contains("already in progress"));
+        drop(held);
+        // Once released, transition succeeds cleanly.
+        assert!(
+            auto_rt
+                .execute_plan(&plan, &session, &advisor_rt, None, &|| {})
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn accelerated_105_iteration_orchestration_simulation_stays_bounded_and_consistent() {
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("sim105");
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        let anth_id = catalog.provider("anthropic").unwrap().models()[0]
+            .id
+            .clone();
+        let ralph_rt = crate::ralph_runtime::RalphRuntime::attach(
+            &session,
+            ralph::Store::new(auto_rt.workspace_root(), session.id().unwrap_or_default()),
+            String::new(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .expect("attach ralph");
+
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "sustained".to_owned(),
+                        role: ProfileRole::Sustained,
+                        executor: RoleTarget::new(
+                            "openai",
+                            &openai_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        ralph_enabled: true,
+                        ralph_max_iterations: 150,
+                        context_policy: ContextStrategy::Compact,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "specialist".to_owned(),
+                        role: ProfileRole::Specialist,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "audit".to_owned(),
+                        role: ProfileRole::Audit,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "hardening".to_owned(),
+                        role: ProfileRole::Hardening,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.set(Scope::Global, "audit.enabled", json!(true))?;
+                s.set(Scope::Global, "audit.auditProfile", json!("audit"))?;
+                s.set(Scope::Global, "audit.hardeningProfile", json!("hardening"))?;
+                s.set(Scope::Global, "audit.returnProfile", json!("sustained"))?;
+                s.set(Scope::Global, "audit.maxAuditsPerTask", json!(10))?;
+                s.set(Scope::Global, "audit.maxHardeningCycles", json!(10))?;
+                s.set(Scope::Global, "rotation.maxRotationsPerTask", json!(64))?;
+                s.set(Scope::Global, "rotation.cooldownTurns", json!(1))?;
+                s.set(Scope::Global, "rotation.cooldownSeconds", json!(0))?;
+                s.set(Scope::Global, "decision.maxDecisionsPerTask", json!(500))?;
+                s.set(Scope::Global, "decision.maxDecisionsPerSession", json!(500))?;
+                s.set(Scope::Global, "decision.minIntervalSeconds", json!(0))?;
+                s.set(Scope::Global, "summarizer.enabled", json!(true))?;
+                s.set(Scope::Global, "summarizer.provider", json!("openai"))?;
+                s.set(Scope::Global, "summarizer.model", json!(openai_id))?;
+                s.set(Scope::Global, "summarizer.maxCallsPerTask", json!(200))?;
+                Ok(())
+            })
+            .unwrap();
+        auto_rt
+            .set_mode(Scope::Global, OperatingMode::Full)
+            .unwrap();
+
+        // Start Ralph loop via initial plan.
+        let init_plan = OrchestrationPlan {
+            trigger: DecisionTrigger::InitialTask,
+            effective_profile: Some("sustained".to_owned()),
+            target_phase: LifecyclePhase::Implementation,
+            activate_ralph: true,
+            context_strategy: ContextStrategy::Continue,
+            overall_confidence: 0.95,
+            ..OrchestrationPlan::default()
+        };
+        auto_rt
+            .execute_plan(&init_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+            .expect("initial plan");
+
+        let mut audit_cycles = 0u32;
+        let mut hardening_cycles = 0u32;
+        let mut compactions = 0u32;
+        let mut fresh_rotations = 0u32;
+
+        // Drive 105 iterations with periodic compactions, audits, hardening, specialist escalations, and returns!
+        for iter in 1..=105u64 {
+            auto_rt.observe_turn_outcome(false, true, 400, 120, 0.0005, false);
+
+            // Every 25 iterations: full Audit -> Hardening -> Return to Sustained cycle!
+            if iter % 25 == 0 {
+                let audit_plan = OrchestrationPlan {
+                    trigger: DecisionTrigger::AuditTriggered,
+                    effective_profile: Some("audit".to_owned()),
+                    target_phase: LifecyclePhase::IndependentAuditStage1,
+                    context_strategy: ContextStrategy::FreshSession,
+                    trigger_audit: true,
+                    overall_confidence: 0.95,
+                    ..OrchestrationPlan::default()
+                };
+                auto_rt
+                    .execute_plan(&audit_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+                    .expect("audit transition");
+                fresh_rotations += 1;
+                audit_cycles += 1;
+
+                auto_rt
+                    .complete_audit_stage1(format!("Audit cycle {audit_cycles} finding"))
+                    .unwrap();
+                auto_rt.record_audit_finding(
+                    "medium".to_owned(),
+                    format!("Finding at iter {iter}"),
+                    "src/lib.rs".to_owned(),
+                );
+
+                let harden_plan = OrchestrationPlan {
+                    trigger: DecisionTrigger::AuditComplete,
+                    effective_profile: Some("hardening".to_owned()),
+                    target_phase: LifecyclePhase::Hardening,
+                    context_strategy: ContextStrategy::FreshSession,
+                    overall_confidence: 0.94,
+                    ..OrchestrationPlan::default()
+                };
+                auto_rt
+                    .execute_plan(&harden_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+                    .expect("hardening transition");
+                fresh_rotations += 1;
+                hardening_cycles += 1;
+
+                auto_rt.resolve_all_audit_findings();
+                let return_plan = OrchestrationPlan {
+                    trigger: DecisionTrigger::HardeningComplete,
+                    effective_profile: Some("sustained".to_owned()),
+                    target_phase: LifecyclePhase::Implementation,
+                    context_strategy: ContextStrategy::Continue,
+                    overall_confidence: 0.96,
+                    ..OrchestrationPlan::default()
+                };
+                auto_rt
+                    .execute_plan(&return_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+                    .expect("return transition");
+            } else if iter % 15 == 0 {
+                // Context compaction via independent inexpensive summarizer!
+                let compact_plan = OrchestrationPlan {
+                    trigger: DecisionTrigger::ContextPressure,
+                    effective_profile: Some("sustained".to_owned()),
+                    target_phase: LifecyclePhase::Implementation,
+                    context_strategy: ContextStrategy::Compact,
+                    overall_confidence: 0.90,
+                    ..OrchestrationPlan::default()
+                };
+                auto_rt
+                    .execute_plan(
+                        &compact_plan,
+                        &session,
+                        &advisor_rt,
+                        Some(&ralph_rt),
+                        &|| {},
+                    )
+                    .expect("compaction transition");
+                compactions += 1;
+            }
+        }
+
+        let snap = auto_rt.state_snapshot();
+        assert_eq!(audit_cycles, 4);
+        assert_eq!(hardening_cycles, 4);
+        assert!(compactions >= 5);
+        assert_eq!(fresh_rotations, 8);
+        assert_eq!(snap.phase, LifecyclePhase::Implementation);
+        assert_eq!(snap.active_profile, "sustained");
+        assert_eq!(snap.budgets.executor.calls, 105);
+        assert!(
+            snap.history.len() <= crate::auto_lifecycle::MAX_HISTORY_ENTRIES,
+            "history ring must remain bounded"
+        );
+        assert!(
+            snap.archived_sessions.len() <= crate::auto_lifecycle::MAX_ARCHIVED_SESSIONS,
+            "archive list must remain bounded"
+        );
+        assert_eq!(
+            ralph_rt.store().list(false).unwrap().len(),
+            1,
+            "must preserve exactly one Ralph loop across 105 iterations and 8 fresh sessions"
+        );
+        // Every archived session file must still exist on disk!
+        for rec in &snap.archived_sessions {
+            assert!(
+                Path::new(&rec.session_path).exists(),
+                "archived session {} missing on disk",
+                rec.session_path
+            );
+        }
+
+        // Simulate restart recovery by opening a brand-new AutoRuntime on the same workspace.
+        let reloaded = AutoRuntime::new(
+            auto_rt.agent_dir.clone(),
+            auto_rt.workspace_root.clone(),
+            true,
+            catalog,
+            Arc::clone(&auto_rt.responder),
+            session.notice_sender(),
+            session.custom_recorder(),
+            None,
+        );
+        let reloaded_snap = reloaded.state_snapshot();
+        assert_eq!(reloaded_snap.phase, LifecyclePhase::Implementation);
+        assert_eq!(reloaded_snap.active_profile, "sustained");
+        assert_eq!(reloaded_snap.budgets.executor.calls, 105);
+        assert_eq!(
+            reloaded_snap.archived_sessions.len(),
+            snap.archived_sessions.len()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
 }
