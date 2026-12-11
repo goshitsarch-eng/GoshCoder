@@ -856,7 +856,7 @@ impl Settings {
     }
 
     /// Brings hand-edited values back into range.
-    fn sanitized(mut self) -> Self {
+    pub(crate) fn sanitized(mut self) -> Self {
         self.provider = self.provider.trim().to_owned();
         self.model = self.model.trim().to_owned();
         self.thinking = self.thinking.trim().to_ascii_lowercase();

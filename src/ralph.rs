@@ -731,6 +731,18 @@ impl Store {
             .collect())
     }
 
+    /// Transfers an active Ralph loop's session ownership to `new_session_id`
+    /// without resetting iteration count, claimed completion, or budgets.
+    pub fn transfer_ownership(&self, name: &str, new_session_id: &str) -> Result<LoopState> {
+        let mut state = self.named(name)?;
+        state.owner_session_id = new_session_id.to_owned();
+        self.save(&mut state, false)?;
+        if state.status == LoopStatus::Active {
+            self.set_current(Some(state.name.clone()));
+        }
+        Ok(state)
+    }
+
     /// Splits `states` into the one whose state file changed last and the
     /// rest. Equal times fall back to name order, so the choice is stable.
     fn most_recent(&self, states: Vec<LoopState>) -> Result<Option<(LoopState, Vec<LoopState>)>> {
@@ -757,7 +769,7 @@ impl Store {
         Ok(Some((chosen, states.collect())))
     }
 
-    fn named(&self, name: &str) -> Result<LoopState> {
+    pub(crate) fn named(&self, name: &str) -> Result<LoopState> {
         let name = checked_name(name)?;
         self.load(&name, false)?.ok_or(RalphError::NotFound(name))
     }

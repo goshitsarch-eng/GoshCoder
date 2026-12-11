@@ -877,6 +877,15 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         supports_oauth: false,
     },
     ProviderDefinition {
+        id: "typesafe",
+        name: "TypeSafe",
+        base_url: "https://api.typesafe.ai",
+        key_name: "TypeSafe API key",
+        env_keys: &["TYPESAFE_API_KEY"],
+        auth_kind: AuthKind::EnvKey,
+        supports_oauth: false,
+    },
+    ProviderDefinition {
         id: "vercel-ai-gateway",
         name: "Vercel AI Gateway",
         base_url: "https://ai-gateway.vercel.sh",

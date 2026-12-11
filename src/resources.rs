@@ -603,6 +603,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "mcp",
     "ralph",
     "advisor",
+    "auto",
     "planner",
     "plannator",
     "plannotator",

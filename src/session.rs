@@ -828,6 +828,61 @@ impl SessionRuntime {
         self.adopt_writer(writer, "imported as", None)
     }
 
+    /// Archives the current session non-destructively (never deleting the
+    /// previous `.jsonl` file) and starts a fresh linked v3 session seeded with
+    /// `handover_message` and an optional destination `(model, thinking_level)`.
+    ///
+    /// Works both in recorded sessions and in `--no-session` in-memory runs.
+    pub fn rotate_to_fresh_session(
+        &self,
+        handover_message: Option<llm::Message>,
+        target_model: Option<(llm::Model, String)>,
+        name: Option<String>,
+    ) -> Result<Option<SessionHandle>> {
+        self.require_idle("wait for the current response to finish before rotating sessions")?;
+        if self.recording() {
+            self.sync()?;
+            let parent_path = self.handle().map(|h| h.path.to_string_lossy().into_owned());
+            // Explicitly mark the source session to be preserved even if it had
+            // no assistant turn yet; fresh-session rotation never deletes logs.
+            let _ = self.recorder.mutate(|writer| {
+                writer.keep();
+                writer.sync()
+            });
+            let writer =
+                self.store
+                    .create_with_id(&self.cwd, parent_path, sessionlog::new_session_id())?;
+            let keep_model = target_model.or_else(|| {
+                let s = self.agent.state();
+                Some((s.model, s.thinking_level))
+            });
+            let handle = self.adopt_writer(writer, "rotated to fresh session", keep_model)?;
+            if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+                let _ = self.set_name(name);
+            }
+            if let Some(msg) = handover_message {
+                self.agent.set_context(vec![msg.clone()], Vec::new());
+                let _ = self.recorder.append(Entry {
+                    kind: sessionlog::TYPE_MESSAGE.to_owned(),
+                    message: serde_json::to_value(&msg).ok(),
+                    ..Entry::default()
+                });
+                let _ = self.sync();
+            }
+            Ok(Some(handle))
+        } else {
+            let new_id = sessionlog::new_session_id();
+            let messages = handover_message.into_iter().collect();
+            self.agent.set_context(messages, Vec::new());
+            self.agent.set_session_id(new_id);
+            if let Some((model, thinking)) = target_model {
+                self.agent.set_model(model);
+                self.agent.set_thinking_level(thinking);
+            }
+            Ok(None)
+        }
+    }
+
     /// Returns the raw JSONL or a readable Markdown rendering of the current
     /// projected branch.
     pub fn export(&self, format: ExportFormat) -> Result<Vec<u8>> {

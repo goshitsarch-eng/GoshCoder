@@ -83,6 +83,11 @@ pub fn is_agent_api(api: &str) -> bool {
     api == API
 }
 
+/// Whether `provider` is one of the official external coding agents GoshCoder drives.
+pub fn is_agent_provider(provider: &str) -> bool {
+    !program(provider).is_empty()
+}
+
 // ---------------------------------------------------------------------------
 // What a driver reports
 

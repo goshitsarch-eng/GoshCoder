@@ -1911,7 +1911,7 @@ pub fn validate_session_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     Uuid::now_v7().to_string()
 }
 

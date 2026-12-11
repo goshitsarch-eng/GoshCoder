@@ -15,6 +15,10 @@ pub mod aperture_cli;
 pub mod aperture_mcp;
 pub mod aperture_tools;
 pub mod attachments;
+pub mod auto_config;
+pub mod auto_lifecycle;
+pub mod auto_runtime;
+pub mod auto_ui;
 pub mod bedrock;
 pub mod btw;
 pub mod btw_runtime;
@@ -22,6 +26,7 @@ pub mod catalog;
 pub mod compaction;
 pub mod computeruse;
 pub mod config;
+pub mod decision;
 pub mod export_html;
 pub mod google_auth;
 mod line_editor;
@@ -54,6 +59,7 @@ pub mod sessionlog;
 pub mod sessions;
 mod state;
 pub mod stream;
+pub mod summarizer;
 pub mod tools;
 mod tui_login;
 pub mod turns;
@@ -95,6 +101,8 @@ const SESSION_FLAGS: &str = r#"Flags:
   -tools[=false]        Built-in file, shell and web tools (on in chat)
   -ralph[=false]        Long-running Ralph loops (on in chat unless -tools=false)
   -advisor[=false]      Use the model advisor for this session, or not (default: as saved)
+  -auto[=manual|assisted|full]
+                        Intelligent Auto Mode powered by TypeSafe Jev (default: manual)
   -agent-permissions <ask|full>
                         Whether a coding agent GoshCoder runs asks before a step (ask,
                         the default) or runs in its own allow-everything mode: every
@@ -121,7 +129,7 @@ fn subcommand_help(args: &[String]) -> Option<String> {
     let asks = |argument: &String| matches!(argument.as_str(), "-h" | "-help" | "--help");
     let asked = args.iter().skip(1).any(asks)
         || (args.get(1).is_some_and(|argument| argument == "help")
-            && matches!(command, "sessions" | "prompts" | "ralph" | "auth"));
+            && matches!(command, "sessions" | "prompts" | "ralph" | "auth" | "auto"));
     // A bare `goshcoder -h` is the top-level usage, handled by `run`.
     if !asked {
         return None;
@@ -167,6 +175,22 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   delete <name>        Delete a loop
 "
         .to_owned(),
+        "auto" => "Usage: goshcoder auto <subcommand>
+
+  status                       Show Auto Mode state, active profile, and budgets
+  on | assisted | full | off   Switch operating mode (Manual is default)
+  profiles [list|add|rm|export|import ...]
+                               Manage reusable engineering profiles
+  rubric [list|add|clear ...]  Inspect or edit classification rubrics
+  test [prompt]                Test Jev & summarizer connectivity, or dry-run a prompt
+  shadow [max-prompts]         Shadow-evaluate recent session prompts (no mutations)
+  history [count]              Show recent Auto Mode decision history
+  explain [id]                 Explain a recorded orchestration decision
+  set <key> <value>            Set a global Auto Mode setting
+  unset <key>                  Remove a global Auto Mode setting
+  reset [state|config]         Reset workspace lifecycle state or global config
+"
+        .to_owned(),
         "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. So do the MCP servers in its .mcp.json, which are programs the\nrepository chose. Trust is kept per repository root in the agent directory.\n".to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
@@ -190,6 +214,7 @@ Usage:
   goshcoder omni <subcommand>        Manage an OmniRoute gateway
   goshcoder aperture <subcommand>    Manage Tailscale Aperture
   goshcoder ralph <subcommand>       Manage Ralph loops
+  goshcoder auto <subcommand>        Configure or inspect Intelligent Auto Mode (Jev)
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
   goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
@@ -569,6 +594,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("trust") => trust_command(&args[1..]),
         Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
+        Some("auto") => auto_command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
         Some(argument) if argument.starts_with('-') => run_interactive(&args),
@@ -588,6 +614,7 @@ fn unknown_command_message(command: &str) -> String {
         "omni",
         "aperture",
         "ralph",
+        "auto",
         "sessions",
         "prompts",
         "trust",
@@ -703,16 +730,60 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let auto_enabled_for_run = prepared.auto.is_active()
+        && (prepared.config.auto_mode.is_some() || prepared.auto.settings().non_interactive);
+    if auto_enabled_for_run {
+        let sync = || {
+            let _ = prepared.sync_extensions();
+        };
+        match prepared.auto.before_user_prompt(
+            &prompt,
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            &sync,
+        ) {
+            auto_runtime::PromptHookResult::Proceed { notices, .. } => {
+                if !quiet {
+                    for notice in notices {
+                        eprintln!("{}", dim(&format!("auto: {notice}"), color));
+                    }
+                }
+            }
+            auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
+                eprintln!(
+                    "{summary}\nAuto Mode is in Assisted mode and requires interactive approval; rerun interactively or with -auto=full / -auto=manual."
+                );
+                return Err(Box::new(AlreadyReported));
+            }
+            auto_runtime::PromptHookResult::Paused { reason, .. } => {
+                eprintln!("auto: paused — {reason}");
+                return Err(Box::new(AlreadyReported));
+            }
+        }
+    }
+
     prepared.sync_extensions()?;
     // Pictures named with `@` in the prompt go with it, as in the chat.
     let images = pictures_for(&prompt, &prepared)?;
-    turns::run_message(
+    let turn_result = turns::run_message(
         &agent,
         attachments::user_message(prompt, images, now_millis()),
         &turns::RetryPolicy::default(),
         Some(&prepared.runtime.notice_sender()),
-    )?;
+    );
+    let turn_failed = turn_result.is_err();
+    turn_result?;
     prepared.runtime.sync()?;
+    if auto_enabled_for_run {
+        let (_, notices) = run_auto_post_turn(&prepared, catalog.as_ref(), turn_failed);
+        if !quiet {
+            for notice in notices {
+                eprintln!("{}", dim(&format!("auto: {notice}"), color));
+            }
+        }
+        prepared.runtime.sync()?;
+    }
     // Notices were printed as they arrived (`live_notices`); only clear them.
     let _ = runtime::drain_session_notices(&prepared.runtime);
     // Nobody is here to decide about paused work, so the run did not finish
@@ -1359,6 +1430,7 @@ fn line_interactive_loop(
         // cancellation: pi-btw's Ctrl+C cancels the side response too.
         let side_threads = prepared.btw.clone();
         let advisor = prepared.advisor.worker();
+        let auto = prepared.auto.clone();
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_millis(50));
@@ -1370,6 +1442,7 @@ fn line_interactive_loop(
                     agent.abort();
                     side_threads.cancel_all();
                     advisor.cancel();
+                    auto.cancel();
                 }
                 if line_editor::take_interrupts() > 0 {
                     eprintln!("\n^C aborting the response");
@@ -1377,6 +1450,7 @@ fn line_interactive_loop(
                     agent.abort();
                     side_threads.cancel_all();
                     advisor.cancel();
+                    auto.cancel();
                 }
             }
         });
@@ -1455,6 +1529,16 @@ fn line_interactive_loop(
                     ),
                 }
             }
+            if let Some(job) = view.auto_job.take() {
+                match job.receiver.recv() {
+                    Ok(result) => finish_auto_job(&mut app, &mut view, prepared, result),
+                    Err(_) => append_view_message(
+                        &mut view,
+                        MessageRole::Error,
+                        "The Auto Mode request stopped without reporting a result.",
+                    ),
+                }
+            }
             if let Some(background) = view.background.take() {
                 match background.receiver.recv() {
                     Ok(Ok(output)) if !output.is_empty() => {
@@ -1501,6 +1585,32 @@ fn line_interactive_loop(
                 eprintln!("error: {NO_MODEL_PROMPT_REFUSED}");
                 continue;
             }
+            if prepared.auto.is_active() {
+                let sync = || {
+                    let _ = prepared.sync_extensions();
+                };
+                match prepared.auto.before_user_prompt(
+                    &input,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                ) {
+                    auto_runtime::PromptHookResult::Proceed { notices, .. } => {
+                        for n in notices {
+                            eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                        }
+                    }
+                    auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
+                        eprintln!("{summary}");
+                        continue;
+                    }
+                    auto_runtime::PromptHookResult::Paused { reason, .. } => {
+                        eprintln!("auto: paused — {reason}");
+                        continue;
+                    }
+                }
+            }
             if let Err(error) = prepared.sync_extensions() {
                 eprintln!("error: {error}");
                 continue;
@@ -1514,13 +1624,23 @@ fn line_interactive_loop(
                     continue;
                 }
             };
-            if let Err(error) = turns::run_message(
+            let turn_failed = match turns::run_message(
                 prepared.runtime.agent(),
                 attachments::user_message(input, images, now_millis()),
                 &turns::RetryPolicy::default(),
                 Some(&prepared.runtime.notice_sender()),
             ) {
-                eprintln!("error: {error}");
+                Ok(_) => false,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    true
+                }
+            };
+            if prepared.auto.is_active() {
+                let (_, notices) = run_auto_post_turn(prepared, catalog, turn_failed);
+                for n in notices {
+                    eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                }
             }
         }
 
@@ -1608,6 +1728,8 @@ struct InteractiveView {
     login: Option<tui_login::LoginFlow>,
     /// A consultation or connection test the user started.
     advisor_job: Option<AdvisorJob>,
+    /// An Auto Mode connection test, dry-run, or shadow evaluation worker.
+    auto_job: Option<AutoJob>,
     /// The composer is asking what to do about paused work.
     advisor_question: bool,
     /// Where driven agents put what they ask, and the prompt now on screen.
@@ -1707,6 +1829,7 @@ impl Default for InteractiveView {
             arbitrator_model_choices: None,
             login: None,
             advisor_job: None,
+            auto_job: None,
             advisor_question: false,
             agent_desk: None,
             agent_prompt: None,
@@ -1799,6 +1922,7 @@ fn event_loop(
         if drain_interactive_events(&mut view, prepared, &agent_events, &turn_results)
             | drain_login_events(&mut app, &mut view, prepared, catalog)
             | drain_advisor_events(&mut app, &mut view, prepared, true)
+            | drain_auto_events(&mut app, &mut view, prepared)
             | drain_agent_prompts(&mut app, &mut view)
         {
             dirty = true;
@@ -1806,7 +1930,8 @@ fn event_loop(
         let animating = app.streaming
             || view.turn_pending
             || view.background.is_some()
-            || view.advisor_job.is_some();
+            || view.advisor_job.is_some()
+            || view.auto_job.is_some();
         // A coding agent nothing has used for a while is stopped, off this
         // thread: closing one can wait on the agent. While idle, also refresh
         // cached allowance snapshots for any already-running agents that
@@ -1948,6 +2073,9 @@ fn event_loop(
                 Action::Advisor(command) => {
                     run_advisor_panel_command(&mut app, &mut view, prepared, command);
                 }
+                Action::Auto(command) => {
+                    run_auto_panel_command(&mut app, &mut view, prepared, command);
+                }
                 Action::Answer(answer) => {
                     answer_composer_prompt(&mut app, &mut view, prepared, catalog, answer)
                 }
@@ -1969,6 +2097,7 @@ fn event_loop(
                         job.cancellation.cancel();
                     }
                     prepared.advisor.cancel();
+                    prepared.auto.cancel();
                     // pi restores queued messages to the editor before the
                     // abort, so nothing queued runs after the interrupted
                     // turn and no text is lost.
@@ -2168,6 +2297,7 @@ fn leave_chat(
         job.cancellation.cancel();
     }
     prepared.advisor.cancel();
+    prepared.auto.cancel();
     prepared.runtime.agent().abort();
     if let Some(planner) = prepared.planner.as_ref() {
         planner.abort_review();
@@ -2317,8 +2447,18 @@ fn drain_interactive_events(
         view.turn_pending = false;
         view.activity = "Ready".to_owned();
         view.activity_since = None;
+        let turn_failed = result.is_err();
         if let Err(error) = result {
             append_view_message(view, MessageRole::Error, error);
+        }
+        if prepared.auto.is_active() {
+            let (rotated, notices) = run_auto_post_turn(prepared, &prepared.catalog, turn_failed);
+            if rotated {
+                reset_view_transcript(view, prepared);
+            }
+            for notice in notices {
+                append_view_message(view, MessageRole::Notice, notice);
+            }
         }
     }
     if let Some(background) = view.background.as_ref() {
@@ -2936,6 +3076,40 @@ fn start_interactive_prompt<'a>(
     input: String,
     images: Vec<llm::ImageContent>,
 ) -> CommandDispatch<'a> {
+    if prepared.auto.is_active() {
+        let prev_sid = prepared.runtime.agent().session_id();
+        let sync = || {
+            let _ = prepared.sync_extensions();
+        };
+        match prepared.auto.before_user_prompt(
+            &input,
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            &sync,
+        ) {
+            auto_runtime::PromptHookResult::Proceed { notices, .. } => {
+                if prepared.runtime.agent().session_id() != prev_sid {
+                    reset_view_transcript(view, prepared);
+                }
+                for notice in notices {
+                    append_view_message(view, MessageRole::Notice, notice);
+                }
+            }
+            auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
+                append_view_message(view, MessageRole::Notice, summary);
+                return CommandDispatch::Handled;
+            }
+            auto_runtime::PromptHookResult::Paused { reason, .. } => {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Auto Mode paused: {reason}"),
+                );
+                return CommandDispatch::Handled;
+            }
+        }
+    }
     if let Err(error) = prepared.sync_extensions() {
         append_view_message(view, MessageRole::Error, error.to_string());
         return CommandDispatch::Handled;
@@ -2981,6 +3155,10 @@ fn echoes_command(input: &str) -> bool {
         "/login" => !rest.trim().is_empty(),
         // The panel and the two pickers show themselves.
         "/advisor" => !matches!(rest.trim(), "" | "settings" | "config" | "model" | "policy"),
+        "/auto" => !matches!(
+            rest.trim(),
+            "" | "settings" | "config" | "profiles" | "rubric" | "history"
+        ),
         _ => true,
     }
 }
@@ -3489,6 +3667,573 @@ fn finish_advisor_job(
                 );
             }
         },
+    }
+}
+
+/// An off-thread Auto Mode diagnostic job (connection test, dry-run, or shadow eval).
+struct AutoJob {
+    receiver: Receiver<AutoJobResult>,
+}
+
+enum AutoJobKind {
+    TestConnections,
+    DryRun {
+        prompt: String,
+        input: Box<auto_lifecycle::ClassificationInput>,
+    },
+    Shadow {
+        items: Vec<(usize, String, auto_lifecycle::ClassificationInput)>,
+    },
+}
+
+enum AutoJobResult {
+    Tested(auto_runtime::ConnectionTestReport),
+    DryRun {
+        prompt: String,
+        result: Result<auto_lifecycle::OrchestrationPlan, String>,
+    },
+    Shadow(Result<Vec<auto_runtime::ShadowEvalItem>, String>),
+}
+
+fn start_auto_job(
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    kind: AutoJobKind,
+) {
+    if view.auto_job.is_some() {
+        append_view_message(
+            view,
+            MessageRole::Error,
+            "An Auto Mode evaluation or connection test is already running; press Esc to cancel it.",
+        );
+        return;
+    }
+    let auto = prepared.auto.clone();
+    let (sender, receiver) = mpsc::channel();
+    let activity = match &kind {
+        AutoJobKind::TestConnections => "Testing Auto Mode decision engine & summarizer",
+        AutoJobKind::DryRun { .. } => "Running Auto Mode dry-run evaluation",
+        AutoJobKind::Shadow { .. } => "Running Auto Mode shadow evaluation",
+    };
+    thread::spawn(move || {
+        let result = match kind {
+            AutoJobKind::TestConnections => AutoJobResult::Tested(auto.test_connections()),
+            AutoJobKind::DryRun { prompt, input } => AutoJobResult::DryRun {
+                prompt,
+                result: auto.evaluate_dry_run_input(&input),
+            },
+            AutoJobKind::Shadow { items } => {
+                AutoJobResult::Shadow(auto.evaluate_shadow_inputs(&items))
+            }
+        };
+        let _ = sender.send(result);
+    });
+    view.auto_job = Some(AutoJob { receiver });
+    view.activity = activity.to_owned();
+    view.activity_since = Some(Instant::now());
+}
+
+fn run_auto_panel_command(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    command: auto_ui::Command,
+) {
+    match command {
+        auto_ui::Command::Close => app.auto_panel = None,
+        auto_ui::Command::Apply { scope, edits } => {
+            let notice = match auto_ui::apply_edits(prepared, scope, &edits) {
+                Ok(()) => Some((
+                    advisor_ui::Tone::Good,
+                    "Saved Auto Mode settings.".to_owned(),
+                )),
+                Err(err) => Some((advisor_ui::Tone::Bad, err)),
+            };
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.refresh(prepared, notice);
+            }
+        }
+        auto_ui::Command::UpsertProfile { scope, profile } => {
+            let name = profile.name.clone();
+            let notice = match prepared
+                .auto
+                .edit_store(|store| store.upsert_profile(scope, *profile))
+            {
+                Ok(_) => Some((
+                    advisor_ui::Tone::Good,
+                    format!("Saved engineering profile {name:?}."),
+                )),
+                Err(err) => Some((advisor_ui::Tone::Bad, err)),
+            };
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.refresh(prepared, notice);
+            }
+        }
+        auto_ui::Command::DeleteProfile { scope, name } => {
+            let notice = match prepared
+                .auto
+                .edit_store(|store| store.remove_profile(scope, &name))
+            {
+                Ok(true) => Some((advisor_ui::Tone::Good, format!("Removed profile {name:?}."))),
+                Ok(false) => Some((
+                    advisor_ui::Tone::Warn,
+                    format!("No profile named {name:?} in that scope."),
+                )),
+                Err(err) => Some((advisor_ui::Tone::Bad, err)),
+            };
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.refresh(prepared, notice);
+            }
+        }
+        auto_ui::Command::TestConnections => {
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.set_test_running();
+            }
+            start_auto_job(view, prepared, AutoJobKind::TestConnections);
+        }
+        auto_ui::Command::ResetState => {
+            prepared.auto.reset_state();
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.refresh(
+                    prepared,
+                    Some((
+                        advisor_ui::Tone::Good,
+                        "Reset workspace Auto Mode lifecycle state.".to_owned(),
+                    )),
+                );
+            }
+        }
+    }
+}
+
+fn finish_auto_outcome(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    outcome: auto_ui::CommandOutcome,
+) {
+    match outcome {
+        auto_ui::CommandOutcome::OpenPanel(tab) => {
+            app.advisor_panel = None;
+            app.auto_panel = Some(auto_ui::Panel::new(prepared, tab));
+        }
+        auto_ui::CommandOutcome::Message(text) => {
+            append_view_message(view, MessageRole::Command, text);
+        }
+        auto_ui::CommandOutcome::Error(err) => {
+            append_view_message(view, MessageRole::Error, err);
+        }
+        auto_ui::CommandOutcome::RunConnectionTest => {
+            start_auto_job(view, prepared, AutoJobKind::TestConnections);
+        }
+        auto_ui::CommandOutcome::RunDryRun(prompt) => {
+            let input = Box::new(prepared.auto.build_input_snapshot(
+                &prompt,
+                auto_lifecycle::DecisionTrigger::DryRunEvaluation,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            ));
+            start_auto_job(view, prepared, AutoJobKind::DryRun { prompt, input });
+        }
+        auto_ui::CommandOutcome::RunShadowEval(limit) => {
+            let messages = prepared.runtime.agent().state().messages;
+            let items = prepared.auto.collect_shadow_inputs(
+                &messages,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                limit,
+            );
+            if items.is_empty() {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    "No eligible user prompts in this session to shadow-evaluate.",
+                );
+                return;
+            }
+            start_auto_job(view, prepared, AutoJobKind::Shadow { items });
+        }
+        auto_ui::CommandOutcome::RunExplicitAudit => {
+            let prev_sid = prepared.runtime.agent().session_id();
+            let sync = || {
+                let _ = prepared.sync_extensions();
+            };
+            match prepared.auto.on_checkpoint(
+                auto_lifecycle::DecisionTrigger::ExplicitUserRequest,
+                None,
+                0,
+                false,
+                true,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            ) {
+                Ok(Some(plan)) => {
+                    if prepared.runtime.agent().session_id() != prev_sid {
+                        reset_view_transcript(view, prepared);
+                    }
+                    append_view_message(
+                        view,
+                        MessageRole::Notice,
+                        format!(
+                            "Auto Mode audit evaluation: phase={} profile={} context={}",
+                            plan.target_phase.title(),
+                            plan.effective_profile.as_deref().unwrap_or("active"),
+                            plan.context_strategy.title()
+                        ),
+                    );
+                }
+                Ok(None) => append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    "Auto Mode is inactive or paused; enable Assisted/Full Auto before triggering an audit.",
+                ),
+                Err(err) => append_view_message(view, MessageRole::Error, err),
+            }
+        }
+        auto_ui::CommandOutcome::ApprovePending => {
+            let prev_sid = prepared.runtime.agent().session_id();
+            let sync = || {
+                let _ = prepared.sync_extensions();
+            };
+            match prepared.auto.approve_pending(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            ) {
+                Ok(notices) => {
+                    if prepared.runtime.agent().session_id() != prev_sid {
+                        reset_view_transcript(view, prepared);
+                    }
+                    for notice in notices {
+                        append_view_message(view, MessageRole::Notice, notice);
+                    }
+                }
+                Err(err) => append_view_message(view, MessageRole::Error, err),
+            }
+        }
+    }
+}
+
+fn drain_auto_events(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+) -> bool {
+    let finished = match view.auto_job.as_ref() {
+        Some(job) => match job.receiver.try_recv() {
+            Ok(result) => Some(Ok(result)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        },
+        None => None,
+    };
+    let Some(result) = finished else {
+        return false;
+    };
+    view.auto_job = None;
+    if !view.turn_pending {
+        view.activity = "Ready".to_owned();
+        view.activity_since = None;
+    }
+    match result {
+        Ok(res) => finish_auto_job(app, view, prepared, res),
+        Err(()) => append_view_message(
+            view,
+            MessageRole::Error,
+            "Auto Mode background request stopped without reporting a result.",
+        ),
+    }
+    true
+}
+
+fn finish_auto_job(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    result: AutoJobResult,
+) {
+    match result {
+        AutoJobResult::Tested(report) => {
+            if let Some(panel) = app.auto_panel.as_mut() {
+                panel.set_test_result(&report);
+            } else {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    auto_ui::format_connection_report(&report),
+                );
+            }
+        }
+        AutoJobResult::DryRun { prompt, result } => match result {
+            Ok(plan) => append_view_message(
+                view,
+                MessageRole::Command,
+                auto_ui::format_dry_run_report(&prompt, &plan),
+            ),
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+        AutoJobResult::Shadow(result) => match result {
+            Ok(items) => {
+                let mut lines = vec![format!(
+                    "Auto Mode shadow evaluation ({} prompt(s); no actions taken):",
+                    items.len()
+                )];
+                for item in items {
+                    lines.push(format!(
+                        "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {:.0}%)",
+                        item.index,
+                        item.prompt_preview,
+                        item.plan.category.as_str(),
+                        item.plan.complexity,
+                        item.plan.effective_profile.as_deref().unwrap_or("current"),
+                        if item.plan.activate_ralph {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                        item.plan.context_strategy.as_str(),
+                        item.plan.overall_confidence * 100.0
+                    ));
+                }
+                append_view_message(view, MessageRole::Command, lines.join("\n"));
+            }
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
+    }
+    if let Some(panel) = app.auto_panel.as_mut() {
+        panel.refresh(prepared, None);
+    }
+}
+
+/// Records completed-turn telemetry in Auto Mode and evaluates meaningful
+/// checkpoint triggers without invoking Jev on routine turns.
+/// Returns `(session_rotated, notices)`.
+fn run_auto_post_turn(
+    prepared: &runtime::PreparedSession,
+    catalog: &catalog::Catalog,
+    turn_failed: bool,
+) -> (bool, Vec<String>) {
+    if !prepared.auto.is_active() {
+        return (false, Vec::new());
+    }
+    let state = prepared.runtime.agent().state();
+    let last_assistant = state.messages.iter().rev().find_map(|m| match m {
+        llm::Message::Assistant(a) => Some(a),
+        _ => None,
+    });
+    let (in_tok, out_tok, cost, assistant_failed) = match last_assistant {
+        Some(a) => (
+            a.usage.input,
+            a.usage.output,
+            a.usage.cost.total,
+            !a.error_message.is_empty() || matches!(a.stop_reason.as_str(), "error" | "aborted"),
+        ),
+        None => (0, 0, 0.0, false),
+    };
+    let failed = turn_failed || assistant_failed;
+    let adv_ov = prepared.advisor.overview();
+    let made_progress = !failed && (adv_ov.snapshot.changes > 0 || out_tok > 0);
+    let billing = primary_billing(catalog, &state.model);
+    let is_agent_or_sub = agents::is_agent_api(&state.model.api)
+        || billing
+            .as_ref()
+            .is_some_and(|b| b.kind == advisor::BillingKind::Subscription);
+
+    prepared.auto.observe_turn_outcome(
+        failed,
+        made_progress,
+        in_tok,
+        out_tok,
+        cost,
+        is_agent_or_sub,
+    );
+
+    let settings = prepared.auto.settings();
+    let st_snap = prepared.auto.state_snapshot();
+    if st_snap.paused {
+        return (false, Vec::new());
+    }
+    let active_ctx_pct = if state.model.context_window > 0 && !state.messages.is_empty() {
+        let llm_tools = state
+            .tools
+            .iter()
+            .map(agent::Tool::llm_tool)
+            .collect::<Vec<_>>();
+        let used =
+            stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &llm_tools)
+                .tokens;
+        Some(((used.saturating_mul(100)) / state.model.context_window).min(100) as u8)
+    } else {
+        None
+    };
+    let ralph_cur = prepared
+        .ralph
+        .as_ref()
+        .and_then(|r| r.current().ok().flatten());
+    let ralph_iter = ralph_cur.as_ref().map_or(0, |l| l.iteration);
+    let audit_due = auto_lifecycle::is_periodic_audit_due(
+        &settings,
+        &st_snap,
+        ralph_iter,
+        adv_ov.snapshot.changes as usize,
+        false,
+        false,
+        now_millis(),
+    );
+
+    // Meaningful checkpoint trigger check (Section 22): do NOT call Jev on
+    // routine turns with no lifecycle signal.
+    let trigger = if audit_due.is_some() {
+        Some(auto_lifecycle::DecisionTrigger::AuditTriggered)
+    } else if matches!(
+        st_snap.phase,
+        auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+            | auto_lifecycle::LifecyclePhase::IndependentAuditStage2
+    ) {
+        Some(auto_lifecycle::DecisionTrigger::AuditComplete)
+    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
+        Some(auto_lifecycle::DecisionTrigger::HardeningComplete)
+    } else if st_snap.consecutive_failures >= settings.escalation.consecutive_failures_threshold
+        || st_snap.unproductive_turns >= settings.escalation.unproductive_turns_threshold
+    {
+        Some(auto_lifecycle::DecisionTrigger::RepeatedFailure)
+    } else if active_ctx_pct.is_some_and(|p| p >= settings.rotation.compact_at_percent) {
+        Some(auto_lifecycle::DecisionTrigger::ContextPressure)
+    } else if ralph_cur
+        .as_ref()
+        .is_some_and(|l| l.status == ralph::LoopStatus::Active)
+    {
+        Some(auto_lifecycle::DecisionTrigger::RalphIterationComplete)
+    } else {
+        None
+    };
+
+    let Some(trigger) = trigger else {
+        return (false, Vec::new());
+    };
+
+    let prev_sid = prepared.runtime.agent().session_id();
+    let sync = || {
+        let _ = prepared.sync_extensions();
+    };
+    let mut notices = Vec::new();
+    if let Err(err) = prepared.auto.on_checkpoint(
+        trigger,
+        active_ctx_pct,
+        adv_ov.snapshot.changes as usize,
+        false,
+        false,
+        &prepared.runtime,
+        &prepared.advisor,
+        prepared.ralph.as_ref(),
+        &sync,
+    ) {
+        notices.push(format!("Auto Mode checkpoint skipped: {err}"));
+    }
+    let rotated = prepared.runtime.agent().session_id() != prev_sid;
+    (rotated, notices)
+}
+
+/// Top-level `goshcoder auto <subcommand>` CLI entry point.
+fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let sub = arguments.join(" ");
+    let trimmed = sub.trim();
+    if trimmed.is_empty() || matches!(trimmed, "help" | "-h" | "--help") {
+        print!(
+            "{}",
+            subcommand_help(&["auto".to_owned(), "--help".to_owned()]).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
+    let responder = providers::assistant_responder_from_catalog(
+        Arc::clone(&catalog),
+        providers::ProviderConfig::default(),
+    )?;
+    let is_shadow = trimmed.starts_with("shadow");
+    let config = runtime::SessionConfig {
+        allow_unselected_model: true,
+        no_session: !is_shadow,
+        continue_session: is_shadow,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        ..runtime::SessionConfig::default()
+    };
+    let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    match auto_ui::dispatch_command(&prepared, trimmed, false) {
+        auto_ui::CommandOutcome::Message(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        auto_ui::CommandOutcome::Error(err) => Err(io::Error::other(err).into()),
+        auto_ui::CommandOutcome::OpenPanel(_) => {
+            println!("{}", auto_ui::format_status(&prepared));
+            Ok(())
+        }
+        auto_ui::CommandOutcome::RunConnectionTest => {
+            let report = prepared.auto.test_connections();
+            println!("{}", auto_ui::format_connection_report(&report));
+            if report.decision_ok {
+                Ok(())
+            } else {
+                Err(Box::new(AlreadyReported))
+            }
+        }
+        auto_ui::CommandOutcome::RunDryRun(prompt) => {
+            let plan = prepared
+                .auto
+                .evaluate_dry_run(
+                    &prompt,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                )
+                .map_err(io::Error::other)?;
+            println!("{}", auto_ui::format_dry_run_report(&prompt, &plan));
+            Ok(())
+        }
+        auto_ui::CommandOutcome::RunShadowEval(limit) => {
+            let messages = prepared.runtime.agent().state().messages;
+            let items = prepared
+                .auto
+                .evaluate_shadow(
+                    &messages,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    limit,
+                )
+                .map_err(io::Error::other)?;
+            println!("Auto Mode shadow evaluation ({} prompt(s)):", items.len());
+            for item in items {
+                println!(
+                    "  #{} {:?} -> {} L{} | profile={} | ralph={} | ctx={} (conf {:.0}%)",
+                    item.index,
+                    item.prompt_preview,
+                    item.plan.category.as_str(),
+                    item.plan.complexity,
+                    item.plan.effective_profile.as_deref().unwrap_or("current"),
+                    if item.plan.activate_ralph {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    item.plan.context_strategy.as_str(),
+                    item.plan.overall_confidence * 100.0
+                );
+            }
+            Ok(())
+        }
+        auto_ui::CommandOutcome::RunExplicitAudit | auto_ui::CommandOutcome::ApprovePending => {
+            println!("Start an interactive chat session to execute live Auto Mode transitions.");
+            Ok(())
+        }
     }
 }
 
@@ -4159,7 +4904,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4173,6 +4918,11 @@ fn dispatch_runtime_slash_command<'a>(
             prepared.advisor.refresh_target();
             let outcome = advisor_ui::command(prepared, rest, fullscreen);
             finish_advisor_outcome(app, view, prepared, turn_sender, outcome)
+        }
+        "/auto" => {
+            let outcome = auto_ui::dispatch_command(prepared, rest, fullscreen);
+            finish_auto_outcome(app, view, prepared, outcome);
+            CommandDispatch::Handled
         }
         "/clear" | "/new" => {
             if btw_blocks_session_change(view) {
@@ -7230,6 +7980,18 @@ fn runtime_sidebar(
     if !arbitrator_lines.is_empty() {
         lines.push(state::SidebarLine::blank());
         lines.extend(arbitrator_lines);
+    }
+    if prepared.auto.is_active() {
+        let auto_overview = prepared.auto.overview(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+        );
+        let auto_lines = auto_ui::sidebar_lines(&auto_overview);
+        if !auto_lines.is_empty() {
+            lines.push(state::SidebarLine::blank());
+            lines.extend(auto_lines);
+        }
     }
     if let Some(planner_state) = planner_state
         && !planner_state.items.is_empty()

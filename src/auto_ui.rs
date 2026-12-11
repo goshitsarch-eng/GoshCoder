@@ -1,0 +1,3155 @@
+//! Auto Mode user interface: interactive configuration/profiles/rubric/history
+//! panel, `/auto` slash-command family, sidebar section, and palette completions.
+//!
+//! Follows the exact pure state-machine pattern established by [`crate::advisor_ui`]:
+//! nothing here blocks or performs network I/O directly; key events yield
+//! [`Command`]s and slash commands yield [`CommandOutcome`]s for the frontend to
+//! dispatch cleanly on or off the UI thread.
+
+use std::{cell::Cell, fmt, fs, path::Path};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+
+use crate::{
+    advisor::{self, Scope},
+    advisor_ui::{PanelView, Tone, ViewRow},
+    auto_config::{
+        ContextStrategy, DecisionFailurePolicy, EngineeringProfile, OperatingMode, ProfileRole,
+        RiskLevel, RoleTarget, RubricRule, SummarizerFailurePolicy, TaskCategory,
+        ValidationSeverity, sanitize_profile_name, validate_settings,
+    },
+    auto_lifecycle::{LifecyclePhase, OrchestrationPlan},
+    auto_runtime::{AutoOverview, ConnectionTestReport},
+    catalog::{AuthMechanism, Catalog},
+    decision::{DecisionProvider, OpenRouterSurface, is_jev_router_model},
+    llm, providers,
+    runtime::PreparedSession,
+    state::{SidebarLine, Suggestion},
+    stream,
+};
+
+// ---------------------------------------------------------------------------
+// Panel Tabs, Edits & Commands
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PanelTab {
+    #[default]
+    Settings,
+    Profiles,
+    Rubric,
+    History,
+}
+
+impl PanelTab {
+    pub const ALL: [Self; 4] = [Self::Settings, Self::Profiles, Self::Rubric, Self::History];
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::Profiles => "Profiles",
+            Self::Rubric => "Rubric",
+            Self::History => "History",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Settings => Self::Profiles,
+            Self::Profiles => Self::Rubric,
+            Self::Rubric => Self::History,
+            Self::History => Self::Settings,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Settings => Self::History,
+            Self::Profiles => Self::Settings,
+            Self::Rubric => Self::Profiles,
+            Self::History => Self::Rubric,
+        }
+    }
+}
+
+/// One configuration mutation emitted by [`Panel`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AutoEdit {
+    Set(String, Value),
+    Unset(String),
+    Clear,
+}
+
+/// Actions requested by [`Panel`] for the TUI event loop to execute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Close,
+    Apply {
+        scope: Scope,
+        edits: Vec<AutoEdit>,
+    },
+    UpsertProfile {
+        scope: Scope,
+        profile: Box<EngineeringProfile>,
+    },
+    DeleteProfile {
+        scope: Scope,
+        name: String,
+    },
+    TestConnections,
+    ResetState,
+}
+
+/// Outcome of executing a `/auto ...` slash command.
+#[derive(Clone, Debug)]
+pub enum CommandOutcome {
+    /// Open interactive Auto Mode panel on a specific tab (fullscreen only).
+    OpenPanel(PanelTab),
+    /// Show formatted informational text in the transcript.
+    Message(String),
+    /// Show an error message in the transcript.
+    Error(String),
+    /// Run live connectivity test off the UI thread.
+    RunConnectionTest,
+    /// Run dry-run evaluation for `prompt` off the UI thread.
+    RunDryRun(String),
+    /// Run shadow evaluation of the current session off the UI thread.
+    RunShadowEval(usize),
+    /// Trigger an explicit independent audit checkpoint.
+    RunExplicitAudit,
+    /// Approve and apply pending Assisted Auto transition (may summarize/rotate).
+    ApprovePending,
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Panel State Machine
+
+#[derive(Clone, Debug)]
+struct Choice {
+    value: String,
+    label: String,
+    detail: String,
+    unavailable: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Control {
+    Static,
+    Toggle(bool),
+    Cycle(Vec<Choice>),
+    Pick(PickKind),
+    Number {
+        value: u64,
+        min: u64,
+        max: u64,
+        step: u64,
+    },
+    Float {
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+    },
+    Text(String),
+    Action(PanelAction),
+}
+
+#[derive(Clone, Debug)]
+enum PickKind {
+    DecisionModel,
+    SummarizerModel,
+    ProfilePick { key: String },
+    NewProfileExecutor,
+    EditProfileExecutor(String),
+    EditProfileAdvisor(String),
+    EditProfileArbitrator(String),
+}
+
+#[derive(Clone, Debug)]
+enum PanelAction {
+    SwitchScope,
+    TestConnections,
+    ResetConfig,
+    ResetState,
+    CreateQuickProfile(ProfileRole),
+    DeleteProfile(String),
+    ToggleProfileRalph(String),
+    CycleProfileContext(String),
+    CycleProfileAdvisorPolicy(String),
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    key: String,
+    section: bool,
+    label: String,
+    value: String,
+    tag: String,
+    tone: Tone,
+    detail: String,
+    control: Control,
+    locked: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Mode {
+    Browse,
+    Choose {
+        title: String,
+        kind: PickKind,
+        choices: Vec<Choice>,
+        filter: String,
+        selected: usize,
+    },
+    Edit {
+        key: String,
+        label: String,
+        buffer: String,
+        numeric: Option<(u64, u64)>,
+        float_range: Option<(f64, f64)>,
+    },
+    ConfirmReset,
+}
+
+/// Pure state-machine interactive configuration panel for GoshCoder Auto Mode.
+pub struct Panel {
+    catalog: Catalog,
+    overview: AutoOverview,
+    history: Vec<crate::auto_lifecycle::DecisionHistoryEntry>,
+    project_trusted: bool,
+    has_project: bool,
+    tab: PanelTab,
+    scope: Scope,
+    rows: Vec<Row>,
+    selected: usize,
+    mode: Mode,
+    notice: Option<(Tone, String)>,
+    test_status: Option<(Tone, String)>,
+    pub first_visible: Cell<usize>,
+}
+
+impl fmt::Debug for Panel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AutoPanel")
+            .field("tab", &self.tab)
+            .field("scope", &self.scope)
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Panel {
+    pub fn new(session: &PreparedSession, initial_tab: PanelTab) -> Self {
+        let overview =
+            session
+                .auto
+                .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+        let history = session.auto.history();
+        let (has_project, project_trusted, has_project_overrides) = session.auto.with_store(|s| {
+            (
+                s.project_path().is_some(),
+                s.project_trusted(),
+                s.has_project_overrides(),
+            )
+        });
+        let scope = if project_trusted && has_project_overrides {
+            Scope::Project
+        } else {
+            Scope::Global
+        };
+        let mut panel = Self {
+            catalog: session.catalog.clone(),
+            overview,
+            history,
+            project_trusted,
+            has_project,
+            tab: initial_tab,
+            scope,
+            rows: Vec::new(),
+            selected: 0,
+            mode: Mode::Browse,
+            notice: None,
+            test_status: None,
+            first_visible: Cell::new(0),
+        };
+        panel.rebuild();
+        panel
+    }
+
+    /// Refreshes panel data after edits or live state updates.
+    pub fn refresh(&mut self, session: &PreparedSession, notice: Option<(Tone, String)>) {
+        self.overview =
+            session
+                .auto
+                .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+        self.history = session.auto.history();
+        if let Some(n) = notice {
+            self.notice = Some(n);
+        }
+        self.rebuild();
+    }
+
+    pub fn set_test_running(&mut self) {
+        self.test_status = Some((
+            Tone::Accent,
+            "Testing decision engine and summarizer…".to_owned(),
+        ));
+        self.rebuild();
+    }
+
+    pub fn set_test_result(&mut self, report: &ConnectionTestReport) {
+        let tone = if report.decision_ok && (!report.summarizer_checked || report.summarizer_ok) {
+            Tone::Good
+        } else {
+            Tone::Bad
+        };
+        let msg = format!(
+            "Jev: {} | Summarizer: {}",
+            report.decision_summary, report.summarizer_summary
+        );
+        self.test_status = Some((tone, msg.clone()));
+        self.notice = Some((tone, msg));
+        self.rebuild();
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let first = text.lines().next().unwrap_or("").trim();
+        if first.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Choose {
+                filter, selected, ..
+            } => {
+                filter.push_str(first);
+                *selected = 0;
+            }
+            Mode::Edit { buffer, .. } => {
+                buffer.push_str(first);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
+        self.notice = None;
+        match &self.mode {
+            Mode::Browse => self.handle_browse_key(key),
+            Mode::Choose { .. } => self.handle_choose_key(key),
+            Mode::Edit { .. } => self.handle_edit_key(key),
+            Mode::ConfirmReset => self.handle_confirm_reset_key(key),
+        }
+    }
+
+    fn handle_browse_key(&mut self, key: KeyEvent) -> Option<Command> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return Some(Command::Close),
+            KeyCode::Char('c' | 'd') if ctrl => return Some(Command::Close),
+            KeyCode::Char('1') => {
+                self.switch_tab(PanelTab::Settings);
+            }
+            KeyCode::Char('2') => {
+                self.switch_tab(PanelTab::Profiles);
+            }
+            KeyCode::Char('3') => {
+                self.switch_tab(PanelTab::Rubric);
+            }
+            KeyCode::Char('4') => {
+                self.switch_tab(PanelTab::History);
+            }
+            KeyCode::Char('[') => {
+                self.switch_tab(self.tab.prev());
+            }
+            KeyCode::Char(']') => {
+                self.switch_tab(self.tab.next());
+            }
+            KeyCode::Char('s') => {
+                self.toggle_scope();
+            }
+            KeyCode::Char('t') => return Some(Command::TestConnections),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-8),
+            KeyCode::PageDown => self.move_selection(8),
+            KeyCode::Home => self.select_first_selectable(),
+            KeyCode::End => self.select_last_selectable(),
+            KeyCode::Tab => self.jump_section(1),
+            KeyCode::BackTab => self.jump_section(-1),
+            KeyCode::Left | KeyCode::Char('h') => return self.step_selected(-1),
+            KeyCode::Right | KeyCode::Char('l') => return self.step_selected(1),
+            KeyCode::Enter | KeyCode::Char(' ') => return self.activate_selected(),
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('r') => {
+                return self.reset_selected_row();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_choose_key(&mut self, key: KeyEvent) -> Option<Command> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Mode::Choose {
+            kind,
+            choices,
+            filter,
+            selected,
+            ..
+        } = &mut self.mode
+        else {
+            return None;
+        };
+        let filtered_indices = filtered_choice_indices(choices, filter);
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Browse;
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.mode = Mode::Browse;
+            }
+            KeyCode::Char('u') if ctrl => {
+                filter.clear();
+                *selected = 0;
+            }
+            KeyCode::Backspace => {
+                filter.pop();
+                *selected = 0;
+            }
+            KeyCode::Up => {
+                if !filtered_indices.is_empty() {
+                    *selected = selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if !filtered_indices.is_empty() {
+                    *selected = (*selected + 1).min(filtered_indices.len() - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                *selected = selected.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                if !filtered_indices.is_empty() {
+                    *selected = (*selected + 8).min(filtered_indices.len() - 1);
+                }
+            }
+            KeyCode::Home => *selected = 0,
+            KeyCode::End => {
+                if !filtered_indices.is_empty() {
+                    *selected = filtered_indices.len() - 1;
+                }
+            }
+            KeyCode::Enter => {
+                let Some(&real_idx) = filtered_indices.get(*selected) else {
+                    self.mode = Mode::Browse;
+                    return None;
+                };
+                let chosen = choices[real_idx].clone();
+                if let Some(reason) = chosen.unavailable {
+                    self.notice = Some((Tone::Warn, reason));
+                    return None;
+                }
+                let kind_cloned = kind.clone();
+                self.mode = Mode::Browse;
+                return self.apply_pick(kind_cloned, chosen.value);
+            }
+            KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                filter.push(ch);
+                *selected = 0;
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_edit_key(&mut self, key: KeyEvent) -> Option<Command> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Mode::Edit {
+            key: setting_key,
+            buffer,
+            numeric,
+            float_range,
+            ..
+        } = &mut self.mode
+        else {
+            return None;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Char('u') if ctrl => buffer.clear(),
+            KeyCode::Backspace => {
+                buffer.pop();
+            }
+            KeyCode::Enter => {
+                let k = setting_key.clone();
+                let raw = buffer.trim().to_owned();
+                let num = *numeric;
+                let flt = *float_range;
+                self.mode = Mode::Browse;
+                if let Some((min, max)) = num {
+                    match raw.parse::<u64>() {
+                        Ok(val) if (min..=max).contains(&val) => {
+                            return Some(Command::Apply {
+                                scope: self.scope,
+                                edits: vec![AutoEdit::Set(k, json!(val))],
+                            });
+                        }
+                        _ => {
+                            self.notice = Some((
+                                Tone::Bad,
+                                format!("Enter a whole number between {min} and {max}."),
+                            ));
+                            return None;
+                        }
+                    }
+                }
+                if let Some((min, max)) = flt {
+                    if raw.is_empty() {
+                        return Some(Command::Apply {
+                            scope: self.scope,
+                            edits: vec![AutoEdit::Unset(k)],
+                        });
+                    }
+                    match raw.parse::<f64>() {
+                        Ok(val) if val.is_finite() && (min..=max).contains(&val) => {
+                            return Some(Command::Apply {
+                                scope: self.scope,
+                                edits: vec![AutoEdit::Set(k, json!(val))],
+                            });
+                        }
+                        _ => {
+                            self.notice = Some((
+                                Tone::Bad,
+                                format!(
+                                    "Enter a number between {min:.2} and {max:.2} (or blank to unset)."
+                                ),
+                            ));
+                            return None;
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    return Some(Command::Apply {
+                        scope: self.scope,
+                        edits: vec![AutoEdit::Unset(k)],
+                    });
+                }
+                return Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Set(k, json!(raw))],
+                });
+            }
+            KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                if numeric.is_some() && !ch.is_ascii_digit() {
+                    return None;
+                }
+                if float_range.is_some() && !ch.is_ascii_digit() && ch != '.' {
+                    return None;
+                }
+                buffer.push(ch);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn handle_confirm_reset_key(&mut self, key: KeyEvent) -> Option<Command> {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                self.mode = Mode::Browse;
+                return Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Clear],
+                });
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.mode = Mode::Browse;
+                self.notice = Some((Tone::Muted, "Reset cancelled.".to_owned()));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn switch_tab(&mut self, tab: PanelTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.selected = 0;
+            self.first_visible.set(0);
+            self.rebuild();
+        }
+    }
+
+    fn toggle_scope(&mut self) {
+        if self.scope == Scope::Global {
+            if !self.has_project {
+                self.notice = Some((Tone::Warn, "No project workspace is open.".to_owned()));
+            } else if !self.project_trusted {
+                self.notice = Some((
+                    Tone::Warn,
+                    "Project is not trusted yet; run /trust first to edit project Auto Mode overrides."
+                        .to_owned(),
+                ));
+            } else {
+                self.scope = Scope::Project;
+                self.rebuild();
+            }
+        } else {
+            self.scope = Scope::Global;
+            self.rebuild();
+        }
+    }
+
+    fn step_selected(&mut self, delta: isize) -> Option<Command> {
+        let row = self.rows.get(self.selected)?.clone();
+        if let Some(reason) = row.locked {
+            self.notice = Some((Tone::Warn, reason));
+            return None;
+        }
+        match row.control {
+            Control::Toggle(cur) => Some(Command::Apply {
+                scope: self.scope,
+                edits: vec![AutoEdit::Set(row.key, json!(!cur))],
+            }),
+            Control::Cycle(choices) if !choices.is_empty() => {
+                let idx = choices
+                    .iter()
+                    .position(|c| c.value == row.value || c.label == row.value)
+                    .unwrap_or(0);
+                let next = (idx as isize + delta).rem_euclid(choices.len() as isize) as usize;
+                let chosen = &choices[next];
+                if let Some(ref reason) = chosen.unavailable {
+                    self.notice = Some((Tone::Warn, reason.clone()));
+                    return None;
+                }
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Set(row.key, json!(chosen.value))],
+                })
+            }
+            Control::Number {
+                value,
+                min,
+                max,
+                step,
+            } => {
+                let next = if delta >= 0 {
+                    value.saturating_add(step).min(max)
+                } else {
+                    value.saturating_sub(step).max(min)
+                };
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Set(row.key, json!(next))],
+                })
+            }
+            Control::Float {
+                value,
+                min,
+                max,
+                step,
+            } => {
+                let next = (value + step * (delta as f64)).clamp(min, max);
+                let rounded = (next * 100.0).round() / 100.0;
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Set(row.key, json!(rounded))],
+                })
+            }
+            Control::Action(PanelAction::SwitchScope) => {
+                self.toggle_scope();
+                None
+            }
+            Control::Action(PanelAction::CycleProfileContext(name)) => {
+                self.mutate_profile(&name, |p| {
+                    let next = match p.context_policy {
+                        ContextStrategy::Continue => ContextStrategy::Compact,
+                        ContextStrategy::Compact => ContextStrategy::FreshSession,
+                        ContextStrategy::FreshSession => ContextStrategy::Continue,
+                    };
+                    p.context_policy = next;
+                })
+            }
+            Control::Action(PanelAction::CycleProfileAdvisorPolicy(name)) => {
+                self.mutate_profile(&name, |p| {
+                    let idx = advisor::Policy::ALL
+                        .iter()
+                        .position(|pol| *pol == p.advisor_policy)
+                        .unwrap_or(2);
+                    p.advisor_policy = advisor::Policy::ALL[(idx + 1) % advisor::Policy::ALL.len()];
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn activate_selected(&mut self) -> Option<Command> {
+        let row = self.rows.get(self.selected)?.clone();
+        if let Some(reason) = row.locked {
+            self.notice = Some((Tone::Warn, reason));
+            return None;
+        }
+        match row.control {
+            Control::Toggle(_) | Control::Cycle(_) => self.step_selected(1),
+            Control::Number {
+                value, min, max, ..
+            } => {
+                self.mode = Mode::Edit {
+                    key: row.key,
+                    label: row.label,
+                    buffer: value.to_string(),
+                    numeric: Some((min, max)),
+                    float_range: None,
+                };
+                None
+            }
+            Control::Float {
+                value, min, max, ..
+            } => {
+                self.mode = Mode::Edit {
+                    key: row.key,
+                    label: row.label,
+                    buffer: format!("{value:.2}"),
+                    numeric: None,
+                    float_range: Some((min, max)),
+                };
+                None
+            }
+            Control::Text(cur) => {
+                self.mode = Mode::Edit {
+                    key: row.key,
+                    label: row.label,
+                    buffer: cur,
+                    numeric: None,
+                    float_range: None,
+                };
+                None
+            }
+            Control::Pick(kind) => {
+                let (title, choices) = self.build_picker_choices(&kind);
+                self.mode = Mode::Choose {
+                    title,
+                    kind,
+                    choices,
+                    filter: String::new(),
+                    selected: 0,
+                };
+                None
+            }
+            Control::Action(action) => match action {
+                PanelAction::SwitchScope => {
+                    self.toggle_scope();
+                    None
+                }
+                PanelAction::TestConnections => Some(Command::TestConnections),
+                PanelAction::ResetConfig => {
+                    self.mode = Mode::ConfirmReset;
+                    None
+                }
+                PanelAction::ResetState => Some(Command::ResetState),
+                PanelAction::CreateQuickProfile(role) => self.create_profile_from_catalog(role),
+                PanelAction::DeleteProfile(name) => Some(Command::DeleteProfile {
+                    scope: self.scope,
+                    name,
+                }),
+                PanelAction::ToggleProfileRalph(name) => {
+                    self.mutate_profile(&name, |p| p.ralph_enabled = !p.ralph_enabled)
+                }
+                PanelAction::CycleProfileContext(name) => self.mutate_profile(&name, |p| {
+                    p.context_policy = match p.context_policy {
+                        ContextStrategy::Continue => ContextStrategy::Compact,
+                        ContextStrategy::Compact => ContextStrategy::FreshSession,
+                        ContextStrategy::FreshSession => ContextStrategy::Continue,
+                    };
+                }),
+                PanelAction::CycleProfileAdvisorPolicy(name) => self.mutate_profile(&name, |p| {
+                    let idx = advisor::Policy::ALL
+                        .iter()
+                        .position(|pol| *pol == p.advisor_policy)
+                        .unwrap_or(2);
+                    p.advisor_policy = advisor::Policy::ALL[(idx + 1) % advisor::Policy::ALL.len()];
+                }),
+            },
+            Control::Static => None,
+        }
+    }
+
+    fn reset_selected_row(&mut self) -> Option<Command> {
+        let row = self.rows.get(self.selected)?.clone();
+        if row.key.is_empty() || matches!(row.control, Control::Static | Control::Action(_)) {
+            return None;
+        }
+        Some(Command::Apply {
+            scope: self.scope,
+            edits: vec![AutoEdit::Unset(row.key)],
+        })
+    }
+
+    fn mutate_profile(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut EngineeringProfile),
+    ) -> Option<Command> {
+        let mut prof = self.overview.settings.profiles.get(name)?.clone();
+        f(&mut prof);
+        Some(Command::UpsertProfile {
+            scope: self.scope,
+            profile: Box::new(prof),
+        })
+    }
+
+    fn create_profile_from_catalog(&mut self, role: ProfileRole) -> Option<Command> {
+        let models = authenticated_models(&self.catalog, false);
+        let Some(first) = models.first() else {
+            self.notice = Some((
+                Tone::Warn,
+                "No authenticated model available in catalog. Run /login first.".to_owned(),
+            ));
+            return None;
+        };
+        let auth = self.catalog.auth_overview(&first.provider).active;
+        let thinking = stream::clamp_thinking_level(
+            first,
+            match role {
+                ProfileRole::Simple => llm::THINKING_LOW,
+                ProfileRole::Architecture | ProfileRole::Audit | ProfileRole::Specialist => {
+                    llm::THINKING_HIGH
+                }
+                _ => llm::THINKING_MEDIUM,
+            },
+        );
+        let (min_c, max_c, cats, ralph, ctx) = match role {
+            ProfileRole::Simple => (
+                1,
+                2,
+                vec![
+                    TaskCategory::GeneralQuestion,
+                    TaskCategory::SimpleModification,
+                    TaskCategory::Documentation,
+                ],
+                false,
+                ContextStrategy::Continue,
+            ),
+            ProfileRole::Sustained => (
+                2,
+                4,
+                vec![
+                    TaskCategory::RoutineImplementation,
+                    TaskCategory::ProjectContinuation,
+                    TaskCategory::NewApplication,
+                    TaskCategory::BugInvestigation,
+                    TaskCategory::TestingVerification,
+                ],
+                true,
+                ContextStrategy::Compact,
+            ),
+            ProfileRole::Architecture => (
+                4,
+                5,
+                vec![
+                    TaskCategory::ArchitecturePlanning,
+                    TaskCategory::NewApplication,
+                ],
+                false,
+                ContextStrategy::FreshSession,
+            ),
+            ProfileRole::Audit => (
+                3,
+                5,
+                vec![TaskCategory::IndependentAudit],
+                false,
+                ContextStrategy::FreshSession,
+            ),
+            ProfileRole::Hardening => (
+                3,
+                5,
+                vec![
+                    TaskCategory::FeatureFreezeHardening,
+                    TaskCategory::PerformanceOptimization,
+                ],
+                true,
+                ContextStrategy::FreshSession,
+            ),
+            ProfileRole::Specialist => (
+                4,
+                5,
+                vec![
+                    TaskCategory::ComplexDebugging,
+                    TaskCategory::PerformanceOptimization,
+                ],
+                false,
+                ContextStrategy::FreshSession,
+            ),
+            ProfileRole::Custom => (1, 5, Vec::new(), false, ContextStrategy::Continue),
+        };
+        let profile = EngineeringProfile {
+            name: role.as_str().to_owned(),
+            description: format!("{} engineering profile", role.as_str()),
+            role,
+            categories: cats,
+            min_complexity: min_c,
+            max_complexity: max_c,
+            executor: RoleTarget::new(&first.provider, &first.id, thinking, auth),
+            ralph_enabled: ralph,
+            context_policy: ctx,
+            ..EngineeringProfile::default()
+        };
+        Some(Command::UpsertProfile {
+            scope: self.scope,
+            profile: Box::new(profile),
+        })
+    }
+
+    fn build_picker_choices(&self, kind: &PickKind) -> (String, Vec<Choice>) {
+        match kind {
+            PickKind::DecisionModel => {
+                let choices = match self.overview.settings.decision.provider {
+                    DecisionProvider::TypeSafe => vec![
+                        Choice {
+                            value: "jev-latest".to_owned(),
+                            label: "jev-latest".to_owned(),
+                            detail: "Alias -> jev-1.14.0 ($0.042/M input, $0 output)".to_owned(),
+                            unavailable: None,
+                        },
+                        Choice {
+                            value: "jev-1.14.0".to_owned(),
+                            label: "jev-1.14.0".to_owned(),
+                            detail: "Pinned Jev 1.14 structured decision model".to_owned(),
+                            unavailable: None,
+                        },
+                        Choice {
+                            value: "jev-1.13.0".to_owned(),
+                            label: "jev-1.13.0".to_owned(),
+                            detail: "Pinned Jev 1.13 structured decision model".to_owned(),
+                            unavailable: None,
+                        },
+                    ],
+                    DecisionProvider::OpenRouter => vec![
+                        Choice {
+                            value: "~typesafe/jev-latest".to_owned(),
+                            label: "~typesafe/jev-latest".to_owned(),
+                            detail: "OpenRouter alias -> latest TypeSafe Jev".to_owned(),
+                            unavailable: None,
+                        },
+                        Choice {
+                            value: "typesafe/jev-1.14".to_owned(),
+                            label: "typesafe/jev-1.14".to_owned(),
+                            detail: "OpenRouter pinned Jev 1.14 ($0.042/M input)".to_owned(),
+                            unavailable: None,
+                        },
+                        Choice {
+                            value: "typesafe/jev-1.13".to_owned(),
+                            label: "typesafe/jev-1.13".to_owned(),
+                            detail: "OpenRouter pinned Jev 1.13".to_owned(),
+                            unavailable: None,
+                        },
+                    ],
+                };
+                ("Choose Jev decision model".to_owned(), choices)
+            }
+            PickKind::SummarizerModel => {
+                let models = authenticated_models(&self.catalog, true);
+                let mut choices: Vec<Choice> = models
+                    .into_iter()
+                    .filter(|m| m.provider != "typesafe" && !m.id.contains("jev"))
+                    .map(|m| {
+                        let billing = model_billing_label(&self.catalog, &m.provider);
+                        Choice {
+                            value: format!("{}/{}", m.provider, m.id),
+                            label: format!("{}/{}", m.provider, m.id),
+                            detail: format!("{} · {}", m.name, billing),
+                            unavailable: None,
+                        }
+                    })
+                    .collect();
+                if choices.is_empty() {
+                    choices.push(Choice {
+                        value: String::new(),
+                        label: "(no authenticated native API models)".to_owned(),
+                        detail: "Run /login <provider> to configure a native API model".to_owned(),
+                        unavailable: Some("No native API credentials configured.".to_owned()),
+                    });
+                }
+                (
+                    "Choose inexpensive context summarizer model (native API)".to_owned(),
+                    choices,
+                )
+            }
+            PickKind::ProfilePick { .. } => {
+                let mut choices = vec![Choice {
+                    value: String::new(),
+                    label: "(none)".to_owned(),
+                    detail: "Clear profile reference".to_owned(),
+                    unavailable: None,
+                }];
+                for p in self.overview.settings.profiles.values() {
+                    choices.push(Choice {
+                        value: p.name.clone(),
+                        label: p.name.clone(),
+                        detail: format!("{} · {}", p.role.as_str(), p.executor.reference()),
+                        unavailable: None,
+                    });
+                }
+                ("Choose engineering profile".to_owned(), choices)
+            }
+            PickKind::NewProfileExecutor
+            | PickKind::EditProfileExecutor(_)
+            | PickKind::EditProfileAdvisor(_)
+            | PickKind::EditProfileArbitrator(_) => {
+                let require_ro = matches!(kind, PickKind::EditProfileArbitrator(_));
+                let models = authenticated_models(&self.catalog, false);
+                let mut choices: Vec<Choice> = Vec::new();
+                if matches!(
+                    kind,
+                    PickKind::EditProfileAdvisor(_) | PickKind::EditProfileArbitrator(_)
+                ) {
+                    choices.push(Choice {
+                        value: String::new(),
+                        label: "(disabled)".to_owned(),
+                        detail: "Disable this role on the profile".to_owned(),
+                        unavailable: None,
+                    });
+                }
+                for m in models {
+                    let unavailable = if require_ro {
+                        advisor::arbitrator_read_only_limitation(&m.provider).map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    let billing = model_billing_label(&self.catalog, &m.provider);
+                    let levels = stream::supported_thinking_levels(&m).join("/");
+                    choices.push(Choice {
+                        value: format!("{}/{}", m.provider, m.id),
+                        label: format!("{}/{}", m.provider, m.id),
+                        detail: format!("{billing} · thinking: {levels}"),
+                        unavailable,
+                    });
+                }
+                (
+                    "Choose model from authenticated catalog".to_owned(),
+                    choices,
+                )
+            }
+        }
+    }
+
+    fn apply_pick(&mut self, kind: PickKind, value: String) -> Option<Command> {
+        match kind {
+            PickKind::DecisionModel => {
+                if is_jev_router_model(&value) {
+                    self.notice = Some((
+                        Tone::Bad,
+                        "Jev Router is not permitted; pick a Jev structured decision model."
+                            .to_owned(),
+                    ));
+                    return None;
+                }
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![AutoEdit::Set("decision.model".to_owned(), json!(value))],
+                })
+            }
+            PickKind::SummarizerModel => {
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let mut edits = vec![
+                    AutoEdit::Set("summarizer.enabled".to_owned(), json!(true)),
+                    AutoEdit::Set("summarizer.provider".to_owned(), json!(prov)),
+                    AutoEdit::Set("summarizer.model".to_owned(), json!(model)),
+                ];
+                if let Some(m) = auth {
+                    edits.push(AutoEdit::Set(
+                        "summarizer.auth".to_owned(),
+                        json!(m.as_str()),
+                    ));
+                }
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits,
+                })
+            }
+            PickKind::ProfilePick { key } => {
+                let edit = if value.is_empty() {
+                    AutoEdit::Unset(key)
+                } else {
+                    AutoEdit::Set(key, json!(value))
+                };
+                Some(Command::Apply {
+                    scope: self.scope,
+                    edits: vec![edit],
+                })
+            }
+            PickKind::EditProfileExecutor(name) => {
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_MEDIUM))
+                    .unwrap_or_default();
+                self.mutate_profile(&name, |p| {
+                    p.executor = RoleTarget::new(prov, model, thinking, auth);
+                })
+            }
+            PickKind::EditProfileAdvisor(name) => {
+                if value.is_empty() {
+                    return self.mutate_profile(&name, |p| {
+                        p.advisor_enabled = false;
+                        p.advisor = None;
+                    });
+                }
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
+                    .unwrap_or_default();
+                self.mutate_profile(&name, |p| {
+                    p.advisor_enabled = true;
+                    p.advisor = Some(RoleTarget::new(prov, model, thinking, auth));
+                })
+            }
+            PickKind::EditProfileArbitrator(name) => {
+                if value.is_empty() {
+                    return self.mutate_profile(&name, |p| {
+                        p.arbitrator_enabled = false;
+                        p.arbitrator = None;
+                    });
+                }
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
+                    .unwrap_or_default();
+                self.mutate_profile(&name, |p| {
+                    p.arbitrator_enabled = true;
+                    p.arbitrator = Some(RoleTarget::new(prov, model, thinking, auth));
+                })
+            }
+            PickKind::NewProfileExecutor => {
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let name = format!("profile-{}", self.overview.settings.profiles.len() + 1);
+                Some(Command::UpsertProfile {
+                    scope: self.scope,
+                    profile: Box::new(EngineeringProfile {
+                        name,
+                        description: "Custom engineering profile".to_owned(),
+                        role: ProfileRole::Custom,
+                        executor: RoleTarget::new(prov, model, llm::THINKING_MEDIUM, auth),
+                        ..EngineeringProfile::default()
+                    }),
+                })
+            }
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let mut rows = Vec::new();
+        let s = &self.overview.settings;
+        match self.tab {
+            PanelTab::Settings => {
+                rows.push(section_row("Mode & Scope"));
+                rows.push(Row {
+                    key: "mode".to_owned(),
+                    section: false,
+                    label: "Operating mode".to_owned(),
+                    value: s.mode.title().to_owned(),
+                    tag: String::new(),
+                    tone: match s.mode {
+                        OperatingMode::Manual => Tone::Muted,
+                        OperatingMode::Assisted => Tone::Accent,
+                        OperatingMode::Full => Tone::Good,
+                    },
+                    detail: "Manual (disabled, default), Assisted Auto (approves consequential transitions), or Full Auto (automatic within configured policy).".to_owned(),
+                    control: Control::Cycle(
+                        OperatingMode::ALL
+                            .into_iter()
+                            .map(|m| Choice {
+                                value: m.as_str().to_owned(),
+                                label: m.title().to_owned(),
+                                detail: String::new(),
+                                unavailable: None,
+                            })
+                            .collect(),
+                    ),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: String::new(),
+                    section: false,
+                    label: "Editing scope".to_owned(),
+                    value: match self.scope {
+                        Scope::Global => "Global (~/.goshcoder/agent/auto.json)".to_owned(),
+                        Scope::Project => "Project (.goshcoder/auto.json)".to_owned(),
+                    },
+                    tag: "[s]".to_owned(),
+                    tone: Tone::Normal,
+                    detail:
+                        "Switch between global defaults and trusted project-specific overrides."
+                            .to_owned(),
+                    control: Control::Action(PanelAction::SwitchScope),
+                    locked: None,
+                });
+
+                rows.push(section_row("Jev Decision Engine"));
+                rows.push(Row {
+                    key: "decision.provider".to_owned(),
+                    section: false,
+                    label: "Decision provider".to_owned(),
+                    value: s.decision.provider.title().to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "TypeSafe direct (POST /v1/systemone) or OpenRouter Decisions API (POST /api/alpha/decisions)."
+                        .to_owned(),
+                    control: Control::Cycle(
+                        DecisionProvider::ALL
+                            .into_iter()
+                            .map(|p| Choice {
+                                value: p.as_str().to_owned(),
+                                label: p.title().to_owned(),
+                                detail: String::new(),
+                                unavailable: None,
+                            })
+                            .collect(),
+                    ),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.model".to_owned(),
+                    section: false,
+                    label: "Decision model".to_owned(),
+                    value: s.decision.model.clone(),
+                    tag: "[Enter]".to_owned(),
+                    tone: if is_jev_router_model(&s.decision.model) {
+                        Tone::Bad
+                    } else {
+                        Tone::Accent
+                    },
+                    detail: "Structured Jev decision model (jev-latest, jev-1.14.0, ~typesafe/jev-latest). Jev Router is rejected.".to_owned(),
+                    control: Control::Pick(PickKind::DecisionModel),
+                    locked: None,
+                });
+                if s.decision.provider == DecisionProvider::OpenRouter {
+                    rows.push(Row {
+                        key: "decision.openrouterSurface".to_owned(),
+                        section: false,
+                        label: "OpenRouter API surface".to_owned(),
+                        value: s.decision.openrouter_surface.as_str().to_owned(),
+                        tag: String::new(),
+                        tone: Tone::Normal,
+                        detail: "decisions (POST /api/alpha/decisions) or system-one (POST /api/v1/systemone)."
+                            .to_owned(),
+                        control: Control::Cycle(
+                            OpenRouterSurface::ALL
+                                .into_iter()
+                                .map(|sf| Choice {
+                                    value: sf.as_str().to_owned(),
+                                    label: sf.as_str().to_owned(),
+                                    detail: String::new(),
+                                    unavailable: None,
+                                })
+                                .collect(),
+                        ),
+                        locked: None,
+                    });
+                }
+                rows.push(Row {
+                    key: "decision.endpoint".to_owned(),
+                    section: false,
+                    label: "Custom API endpoint".to_owned(),
+                    value: s
+                        .decision
+                        .endpoint
+                        .clone()
+                        .unwrap_or_else(|| "(provider default)".to_owned()),
+                    tag: String::new(),
+                    tone: if s.decision.endpoint.is_some() {
+                        Tone::Accent
+                    } else {
+                        Tone::Muted
+                    },
+                    detail: "Optional official endpoint override (leave empty to use the provider default; HTTPS required except loopback).".to_owned(),
+                    control: Control::Text(s.decision.endpoint.clone().unwrap_or_default()),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.confidenceThreshold".to_owned(),
+                    section: false,
+                    label: "Confidence threshold".to_owned(),
+                    value: format!("{:.2}", s.decision.confidence_threshold),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail:
+                        "Minimum Jev calibrated confidence (0.10–0.99) for routine transitions."
+                            .to_owned(),
+                    control: Control::Float {
+                        value: s.decision.confidence_threshold,
+                        min: 0.10,
+                        max: 0.99,
+                        step: 0.05,
+                    },
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.highImpactConfidenceThreshold".to_owned(),
+                    section: false,
+                    label: "High-impact confidence".to_owned(),
+                    value: format!("{:.2}", s.decision.high_impact_confidence_threshold),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Higher confidence bar required for fresh sessions, audits, and specialist escalation."
+                        .to_owned(),
+                    control: Control::Float {
+                        value: s.decision.high_impact_confidence_threshold,
+                        min: 0.20,
+                        max: 0.99,
+                        step: 0.05,
+                    },
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.maxDecisionsPerTask".to_owned(),
+                    section: false,
+                    label: "Max decisions / task".to_owned(),
+                    value: s.decision.max_decisions_per_task.to_string(),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Caps Jev calls per engineering task to bound orchestration overhead."
+                        .to_owned(),
+                    control: Control::Number {
+                        value: u64::from(s.decision.max_decisions_per_task),
+                        min: 1,
+                        max: 500,
+                        step: 4,
+                    },
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.onFailure".to_owned(),
+                    section: false,
+                    label: "On low confidence / failure".to_owned(),
+                    value: s.decision.on_failure.as_str().to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Policy when Jev is uncertain or unreachable: retain-current, conservative-fallback, or pause."
+                        .to_owned(),
+                    control: Control::Cycle(
+                        DecisionFailurePolicy::ALL
+                            .into_iter()
+                            .map(|f| Choice {
+                                value: f.as_str().to_owned(),
+                                label: f.as_str().to_owned(),
+                                detail: String::new(),
+                                unavailable: None,
+                            })
+                            .collect(),
+                    ),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "decision.allowShadowExternal".to_owned(),
+                    section: false,
+                    label: "Allow external shadow eval".to_owned(),
+                    value: bool_label(s.decision.allow_shadow_external),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Explicit opt-in before `/auto shadow` may send historical session prompts to an external provider."
+                        .to_owned(),
+                    control: Control::Toggle(s.decision.allow_shadow_external),
+                    locked: None,
+                });
+
+                rows.push(section_row("Independent Context Summarizer"));
+                rows.push(Row {
+                    key: "summarizer.enabled".to_owned(),
+                    section: false,
+                    label: "Summarizer enabled".to_owned(),
+                    value: bool_label(s.summarizer.enabled),
+                    tag: String::new(),
+                    tone: if s.summarizer.enabled {
+                        Tone::Good
+                    } else {
+                        Tone::Muted
+                    },
+                    detail: "Uses an independently configured inexpensive generative model (never Jev, zero tools) for handovers and compaction."
+                        .to_owned(),
+                    control: Control::Toggle(s.summarizer.enabled),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "summarizer.model".to_owned(),
+                    section: false,
+                    label: "Summarizer model".to_owned(),
+                    value: if s.summarizer.is_configured() {
+                        format!("{}/{}", s.summarizer.provider, s.summarizer.model)
+                    } else {
+                        "(unconfigured)".to_owned()
+                    },
+                    tag: "[Enter]".to_owned(),
+                    tone: Tone::Normal,
+                    detail:
+                        "Select an inexpensive native API model from your authenticated catalog."
+                            .to_owned(),
+                    control: Control::Pick(PickKind::SummarizerModel),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "summarizer.onFailure".to_owned(),
+                    section: false,
+                    label: "Summarizer failure policy".to_owned(),
+                    value: s.summarizer.on_failure.as_str().to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "pause, abort-transition, or authoritative-state-only.".to_owned(),
+                    control: Control::Cycle(
+                        SummarizerFailurePolicy::ALL
+                            .into_iter()
+                            .map(|p| Choice {
+                                value: p.as_str().to_owned(),
+                                label: p.as_str().to_owned(),
+                                detail: String::new(),
+                                unavailable: None,
+                            })
+                            .collect(),
+                    ),
+                    locked: None,
+                });
+
+                rows.push(section_row("Periodic Audits, Rotation & Escalation"));
+                rows.push(Row {
+                    key: "audit.enabled".to_owned(),
+                    section: false,
+                    label: "Independent audits".to_owned(),
+                    value: bool_label(s.audit.enabled),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Periodic fresh-session independent audits followed by hardening and automatic return to development."
+                        .to_owned(),
+                    control: Control::Toggle(s.audit.enabled),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "audit.everyNRalphIterations".to_owned(),
+                    section: false,
+                    label: "Audit every N Ralph iters".to_owned(),
+                    value: s.audit.every_n_ralph_iterations.to_string(),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail:
+                        "Completed Ralph iterations between periodic independent audits (0 = off)."
+                            .to_owned(),
+                    control: Control::Number {
+                        value: s.audit.every_n_ralph_iterations,
+                        min: 0,
+                        max: 200,
+                        step: 2,
+                    },
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "audit.auditProfile".to_owned(),
+                    section: false,
+                    label: "Audit profile".to_owned(),
+                    value: s
+                        .audit
+                        .audit_profile
+                        .clone()
+                        .unwrap_or_else(|| "(auto by role)".to_owned()),
+                    tag: "[Enter]".to_owned(),
+                    tone: Tone::Normal,
+                    detail: "Profile used for independent fresh-context audits.".to_owned(),
+                    control: Control::Pick(PickKind::ProfilePick {
+                        key: "audit.auditProfile".to_owned(),
+                    }),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "audit.hardeningProfile".to_owned(),
+                    section: false,
+                    label: "Hardening profile".to_owned(),
+                    value: s
+                        .audit
+                        .hardening_profile
+                        .clone()
+                        .unwrap_or_else(|| "(auto by role)".to_owned()),
+                    tag: "[Enter]".to_owned(),
+                    tone: Tone::Normal,
+                    detail: "Profile used to fix confirmed audit defects during feature-freeze hardening."
+                        .to_owned(),
+                    control: Control::Pick(PickKind::ProfilePick {
+                        key: "audit.hardeningProfile".to_owned(),
+                    }),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "rotation.compactAtPercent".to_owned(),
+                    section: false,
+                    label: "Auto-compact context %".to_owned(),
+                    value: format!("{}%", s.rotation.compact_at_percent),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Active context occupancy threshold (never cumulative tokens) triggering compaction."
+                        .to_owned(),
+                    control: Control::Number {
+                        value: u64::from(s.rotation.compact_at_percent),
+                        min: 30,
+                        max: 95,
+                        step: 5,
+                    },
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: "escalation.enabled".to_owned(),
+                    section: false,
+                    label: "Specialist escalation".to_owned(),
+                    value: bool_label(s.escalation.enabled),
+                    tag: String::new(),
+                    tone: Tone::Normal,
+                    detail: "Allows bounded escalation to a specialist profile on genuine technical stalls."
+                        .to_owned(),
+                    control: Control::Toggle(s.escalation.enabled),
+                    locked: None,
+                });
+
+                rows.push(section_row("Actions"));
+                rows.push(Row {
+                    key: String::new(),
+                    section: false,
+                    label: "Test Jev & summarizer connectivity".to_owned(),
+                    value: "[t]".to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Accent,
+                    detail: "Sends a single structured smoke decision to Jev and verifies configured summarizer."
+                        .to_owned(),
+                    control: Control::Action(PanelAction::TestConnections),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: String::new(),
+                    section: false,
+                    label: "Reset Auto Mode lifecycle state".to_owned(),
+                    value: "reset state".to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Warn,
+                    detail: "Clears workspace phase, overrides, cache, and history while preserving saved config."
+                        .to_owned(),
+                    control: Control::Action(PanelAction::ResetState),
+                    locked: None,
+                });
+                rows.push(Row {
+                    key: String::new(),
+                    section: false,
+                    label: "Reset settings in active scope".to_owned(),
+                    value: "clear layer".to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Warn,
+                    detail:
+                        "Removes all Auto Mode settings from the selected Global or Project layer."
+                            .to_owned(),
+                    control: Control::Action(PanelAction::ResetConfig),
+                    locked: None,
+                });
+            }
+            PanelTab::Profiles => {
+                rows.push(section_row("Quick Add Profile From Authenticated Catalog"));
+                for role in [
+                    ProfileRole::Simple,
+                    ProfileRole::Sustained,
+                    ProfileRole::Architecture,
+                    ProfileRole::Audit,
+                    ProfileRole::Hardening,
+                    ProfileRole::Specialist,
+                ] {
+                    rows.push(Row {
+                        key: String::new(),
+                        section: false,
+                        label: format!("+ Add/reset `{}` profile", role.as_str()),
+                        value: "[Enter]".to_owned(),
+                        tag: String::new(),
+                        tone: Tone::Accent,
+                        detail: format!(
+                            "Creates a {} profile using your first authenticated catalog model; edit executor/advisor/arbitrator below.",
+                            role.as_str()
+                        ),
+                        control: Control::Action(PanelAction::CreateQuickProfile(role)),
+                        locked: None,
+                    });
+                }
+                rows.push(Row {
+                    key: String::new(),
+                    section: false,
+                    label: "+ Add custom profile from catalog".to_owned(),
+                    value: "[Enter]".to_owned(),
+                    tag: String::new(),
+                    tone: Tone::Accent,
+                    detail: "Pick any native API model or official coding-agent bridge from the catalog as executor for a new custom profile.".to_owned(),
+                    control: Control::Pick(PickKind::NewProfileExecutor),
+                    locked: None,
+                });
+                rows.push(section_row("Configured Engineering Profiles"));
+                if s.profiles.is_empty() {
+                    rows.push(Row {
+                        key: String::new(),
+                        section: false,
+                        label: "(no profiles configured yet)".to_owned(),
+                        value: String::new(),
+                        tag: String::new(),
+                        tone: Tone::Muted,
+                        detail: "Use the quick-add rows above or `/auto profiles add <name> <provider/model>`."
+                            .to_owned(),
+                        control: Control::Static,
+                        locked: None,
+                    });
+                } else {
+                    for profile in s.profiles.values() {
+                        rows.push(section_row(&format!(
+                            "Profile: {} ({})",
+                            profile.name,
+                            profile.role.as_str()
+                        )));
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Executor".to_owned(),
+                            value: profile.executor.reference(),
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: format!(
+                                "Thinking: {} · Auth: {}",
+                                profile.executor.thinking,
+                                profile.executor.auth.map_or("auto", AuthMechanism::as_str)
+                            ),
+                            control: Control::Pick(PickKind::EditProfileExecutor(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Advisor".to_owned(),
+                            value: if profile.advisor_enabled {
+                                profile
+                                    .advisor
+                                    .as_ref()
+                                    .map(RoleTarget::reference)
+                                    .unwrap_or_else(|| "(unset)".to_owned())
+                            } else {
+                                "disabled".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: format!("Advisor policy: {}", profile.advisor_policy.as_str()),
+                            control: Control::Pick(PickKind::EditProfileAdvisor(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Advisor policy".to_owned(),
+                            value: profile.advisor_policy.as_str().to_owned(),
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Cycle advisor oversight policy for this profile (off / light / standard / strict).".to_owned(),
+                            control: Control::Action(PanelAction::CycleProfileAdvisorPolicy(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Arbitrator".to_owned(),
+                            value: if profile.arbitrator_enabled {
+                                profile
+                                    .arbitrator
+                                    .as_ref()
+                                    .map(RoleTarget::reference)
+                                    .unwrap_or_else(|| "(unset)".to_owned())
+                            } else {
+                                "disabled".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Independent read-only deadlock arbitrator.".to_owned(),
+                            control: Control::Pick(PickKind::EditProfileArbitrator(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Ralph loop".to_owned(),
+                            value: if profile.ralph_enabled {
+                                format!("on (max {})", profile.ralph_max_iterations)
+                            } else {
+                                "off".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Toggle automatic Ralph activation for this profile."
+                                .to_owned(),
+                            control: Control::Action(PanelAction::ToggleProfileRalph(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Context policy".to_owned(),
+                            value: profile.context_policy.title().to_owned(),
+                            tag: "[←/→]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Continue, Compact, or Fresh session with handover.".to_owned(),
+                            control: Control::Action(PanelAction::CycleProfileContext(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Delete profile".to_owned(),
+                            value: "remove".to_owned(),
+                            tag: String::new(),
+                            tone: Tone::Warn,
+                            detail: format!("Remove profile {:?} from active scope.", profile.name),
+                            control: Control::Action(PanelAction::DeleteProfile(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                    }
+                }
+            }
+            PanelTab::Rubric => {
+                rows.push(section_row("Complexity Levels (1–5)"));
+                for lvl in &s.rubric.complexity_levels {
+                    rows.push(Row {
+                        key: String::new(),
+                        section: false,
+                        label: format!("Level {} — {}", lvl.level, lvl.name),
+                        value: lvl
+                            .default_profile
+                            .clone()
+                            .unwrap_or_else(|| "auto".to_owned()),
+                        tag: String::new(),
+                        tone: Tone::Normal,
+                        detail: lvl.description.clone(),
+                        control: Control::Static,
+                        locked: None,
+                    });
+                }
+                rows.push(section_row("Custom Mapping Rules"));
+                if s.rubric.rules.is_empty() {
+                    rows.push(Row {
+                        key: String::new(),
+                        section: false,
+                        label: "(using profile category/complexity ranges)".to_owned(),
+                        value: String::new(),
+                        tag: String::new(),
+                        tone: Tone::Muted,
+                        detail: "Add custom rules via `/auto rubric add <name> <category> <min>-<max> <profile>`."
+                            .to_owned(),
+                        control: Control::Static,
+                        locked: None,
+                    });
+                } else {
+                    for rule in &s.rubric.rules {
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: rule.name.clone(),
+                            value: format!("-> {}", rule.target_profile),
+                            tag: format!("L{}-L{}", rule.min_complexity, rule.max_complexity),
+                            tone: Tone::Accent,
+                            detail: format!(
+                                "Categories: {:?} | Risk: {:?}..{:?} | Projects: {:?}",
+                                rule.categories, rule.min_risk, rule.max_risk, rule.project_types
+                            ),
+                            control: Control::Static,
+                            locked: None,
+                        });
+                    }
+                }
+            }
+            PanelTab::History => {
+                rows.push(section_row("Recent Orchestration Decisions & Transitions"));
+                if self.history.is_empty() {
+                    rows.push(Row {
+                        key: String::new(),
+                        section: false,
+                        label: "(no Auto Mode decisions recorded yet)".to_owned(),
+                        value: String::new(),
+                        tag: String::new(),
+                        tone: Tone::Muted,
+                        detail: "Enable Assisted or Full Auto, or run `/auto test <prompt>` to inspect routing."
+                            .to_owned(),
+                        control: Control::Static,
+                        locked: None,
+                    });
+                } else {
+                    for entry in self.history.iter().rev() {
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: format!("#{} {} ({})", entry.id, entry.trigger, entry.category),
+                            value: format!(
+                                "{} -> {} ({:.0}%)",
+                                entry.from_phase,
+                                entry.to_phase,
+                                entry.confidence * 100.0
+                            ),
+                            tag: entry.policy_outcome.clone(),
+                            tone: if entry.succeeded {
+                                Tone::Good
+                            } else {
+                                Tone::Warn
+                            },
+                            detail: format!(
+                                "Profile: {} -> {} | Context: {} | {}",
+                                entry.from_profile,
+                                entry.to_profile,
+                                entry.context_strategy,
+                                entry.rationale
+                            ),
+                            control: Control::Static,
+                            locked: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.rows = rows;
+        if self.selected >= self.rows.len()
+            || self.rows.get(self.selected).is_some_and(|r| r.section)
+        {
+            self.select_first_selectable();
+        }
+    }
+
+    fn select_first_selectable(&mut self) {
+        self.selected = self.rows.iter().position(|r| !r.section).unwrap_or(0);
+    }
+
+    fn select_last_selectable(&mut self) {
+        self.selected = self.rows.iter().rposition(|r| !r.section).unwrap_or(0);
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let mut remaining = delta.unsigned_abs();
+        let mut idx = self.selected;
+        while remaining > 0 {
+            let next = idx as isize + step;
+            if next < 0 || next as usize >= self.rows.len() {
+                break;
+            }
+            idx = next as usize;
+            if !self.rows[idx].section {
+                self.selected = idx;
+                remaining -= 1;
+            }
+        }
+    }
+
+    fn jump_section(&mut self, dir: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut idx = self.selected;
+        loop {
+            let next = idx as isize + dir;
+            if next < 0 || next as usize >= self.rows.len() {
+                break;
+            }
+            idx = next as usize;
+            if self.rows[idx].section {
+                if let Some(target) = self.rows.iter().skip(idx + 1).position(|r| !r.section) {
+                    self.selected = idx + 1 + target;
+                }
+                break;
+            }
+        }
+    }
+
+    /// Produces a [`PanelView`] rendered directly by `src/ui.rs`'s shared
+    /// interactive panel renderer (small-terminal & `NO_COLOR` safe).
+    pub fn view(&self) -> PanelView {
+        let tabs_bar = PanelTab::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if t == self.tab {
+                    format!("[{}:{}]", i + 1, t.title())
+                } else {
+                    format!(" {}:{} ", i + 1, t.title())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let issues = validate_settings(&self.overview.settings, &self.catalog);
+        let err_count = issues
+            .iter()
+            .filter(|i| i.severity == ValidationSeverity::Error)
+            .count();
+
+        let mut header = vec![
+            (Tone::Accent, tabs_bar),
+            (
+                Tone::Normal,
+                format!(
+                    "Mode: {} · Phase: {} · Profile: {} · Jev: {}",
+                    self.overview.mode.title(),
+                    self.overview.phase.title(),
+                    if self.overview.active_profile.is_empty() {
+                        "none"
+                    } else {
+                        &self.overview.active_profile
+                    },
+                    self.overview.decision_engine
+                ),
+            ),
+        ];
+        if err_count > 0 {
+            header.push((
+                Tone::Warn,
+                format!(
+                    "Validation: {err_count} issue(s) — {}",
+                    issues
+                        .iter()
+                        .find(|i| i.severity == ValidationSeverity::Error)
+                        .map(|i| i.to_string())
+                        .unwrap_or_default()
+                ),
+            ));
+        }
+        if let Some((tone, msg)) = self.test_status.as_ref() {
+            header.push((*tone, msg.clone()));
+        }
+
+        match &self.mode {
+            Mode::Choose {
+                title,
+                choices,
+                filter,
+                selected,
+                ..
+            } => {
+                let idxs = filtered_choice_indices(choices, filter);
+                let rows = idxs
+                    .iter()
+                    .map(|&i| {
+                        let c = &choices[i];
+                        ViewRow {
+                            section: false,
+                            label: c.label.clone(),
+                            value: c.detail.clone(),
+                            tag: if c.unavailable.is_some() {
+                                "unavailable".to_owned()
+                            } else {
+                                String::new()
+                            },
+                            tone: if c.unavailable.is_some() {
+                                Tone::Muted
+                            } else {
+                                Tone::Normal
+                            },
+                            adjustable: false,
+                            dim: c.unavailable.is_some(),
+                        }
+                    })
+                    .collect();
+                let mut detail = Vec::new();
+                if let Some((t, msg)) = self.notice.as_ref() {
+                    detail.push((*t, msg.clone()));
+                } else if let Some(&real) = idxs.get(*selected) {
+                    let c = &choices[real];
+                    if let Some(ref reason) = c.unavailable {
+                        detail.push((Tone::Warn, reason.clone()));
+                    } else {
+                        detail.push((Tone::Normal, c.detail.clone()));
+                    }
+                }
+                PanelView {
+                    title: format!("Auto Mode — {title}"),
+                    header,
+                    input: Some(("Filter".to_owned(), filter.clone())),
+                    rows,
+                    selected: (!idxs.is_empty()).then_some(*selected),
+                    detail,
+                    footer: "Type to filter · ↑/↓ select · Enter choose · Esc back".to_owned(),
+                }
+            }
+            Mode::Edit { label, buffer, .. } => {
+                let mut detail = vec![(Tone::Normal, format!("Editing {label}"))];
+                if let Some((t, msg)) = self.notice.as_ref() {
+                    detail.push((*t, msg.clone()));
+                }
+                PanelView {
+                    title: "Auto Mode — Edit Setting".to_owned(),
+                    header,
+                    input: Some((label.clone(), buffer.clone())),
+                    rows: Vec::new(),
+                    selected: None,
+                    detail,
+                    footer: "Enter save · Ctrl-U clear · Esc cancel".to_owned(),
+                }
+            }
+            Mode::ConfirmReset => PanelView {
+                title: "Auto Mode — Confirm Reset".to_owned(),
+                header,
+                input: None,
+                rows: Vec::new(),
+                selected: None,
+                detail: vec![(
+                    Tone::Warn,
+                    format!(
+                        "Clear all Auto Mode settings in {:?} scope? Press Y/Enter to confirm, N/Esc to cancel.",
+                        self.scope
+                    ),
+                )],
+                footer: "Y/Enter confirm · N/Esc cancel".to_owned(),
+            },
+            Mode::Browse => {
+                let rows = self
+                    .rows
+                    .iter()
+                    .map(|r| ViewRow {
+                        section: r.section,
+                        label: r.label.clone(),
+                        value: r.value.clone(),
+                        tag: r.tag.clone(),
+                        tone: r.tone,
+                        adjustable: matches!(
+                            r.control,
+                            Control::Toggle(_)
+                                | Control::Cycle(_)
+                                | Control::Number { .. }
+                                | Control::Float { .. }
+                        ),
+                        dim: r.locked.is_some(),
+                    })
+                    .collect();
+                let mut detail = Vec::new();
+                if let Some((t, msg)) = self.notice.as_ref() {
+                    detail.push((*t, msg.clone()));
+                }
+                if let Some(row) = self.rows.get(self.selected) {
+                    if !row.detail.is_empty() {
+                        detail.push((Tone::Muted, row.detail.clone()));
+                    }
+                    if let Some(ref lock_msg) = row.locked {
+                        detail.push((Tone::Warn, lock_msg.clone()));
+                    }
+                }
+                PanelView {
+                    title: format!("Auto Mode — {}", self.tab.title()),
+                    header,
+                    input: None,
+                    rows,
+                    selected: (!self.rows.is_empty()).then_some(self.selected),
+                    detail,
+                    footer: "1-4 tabs · ↑/↓ move · ←/→ change · Enter open · s scope · t test · q/Esc close"
+                        .to_owned(),
+                }
+            }
+        }
+    }
+}
+
+fn section_row(title: &str) -> Row {
+    Row {
+        key: String::new(),
+        section: true,
+        label: title.to_owned(),
+        value: String::new(),
+        tag: String::new(),
+        tone: Tone::Accent,
+        detail: String::new(),
+        control: Control::Static,
+        locked: None,
+    }
+}
+
+fn bool_label(value: bool) -> String {
+    if value {
+        "on".to_owned()
+    } else {
+        "off".to_owned()
+    }
+}
+
+fn filtered_choice_indices(choices: &[Choice], filter: &str) -> Vec<usize> {
+    let terms: Vec<String> = filter
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    choices
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if terms.is_empty() {
+                return true;
+            }
+            let hay = format!("{} {} {}", c.value, c.label, c.detail).to_ascii_lowercase();
+            terms.iter().all(|t| hay.contains(t))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn authenticated_models(catalog: &Catalog, native_only: bool) -> Vec<llm::Model> {
+    catalog
+        .providers()
+        .into_iter()
+        .filter(|p| catalog.auth_overview(&p.id).active.is_some())
+        .filter(|p| !native_only || !crate::agents::is_agent_provider(&p.id))
+        .flat_map(|p| p.models())
+        .filter(|m| providers::supports_api(&m.api))
+        .collect()
+}
+
+fn model_billing_label(catalog: &Catalog, provider: &str) -> String {
+    let ov = catalog.auth_overview(provider);
+    ov.active
+        .map(|m| {
+            advisor::billing(provider, m, &ov.environment)
+                .kind
+                .short()
+                .to_owned()
+        })
+        .unwrap_or_else(|| "unconfigured".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Apply Panel Edits
+
+pub fn apply_edits(
+    session: &PreparedSession,
+    scope: Scope,
+    edits: &[AutoEdit],
+) -> Result<(), String> {
+    session.auto.edit_store(|store| {
+        for edit in edits {
+            match edit {
+                AutoEdit::Set(k, v) => store.set(scope, k, v.clone())?,
+                AutoEdit::Unset(k) => store.unset(scope, k)?,
+                AutoEdit::Clear => store.clear(scope)?,
+            }
+        }
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Slash Command Family (`/auto ...`) (Section 5)
+
+pub fn subcommand_suggestions() -> Vec<Suggestion> {
+    vec![
+        Suggestion {
+            label: "/auto".to_owned(),
+            description: "Open interactive Auto Mode settings panel".to_owned(),
+            value: "/auto".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto on".to_owned(),
+            description: "Enable Auto Mode (Assisted Auto)".to_owned(),
+            value: "/auto on".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto off".to_owned(),
+            description: "Switch to Manual Mode (disable Auto Mode)".to_owned(),
+            value: "/auto off".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto assisted".to_owned(),
+            description: "Assisted Auto: Jev recommends, you approve transitions".to_owned(),
+            value: "/auto assisted".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto full".to_owned(),
+            description: "Full Auto: automatic transitions within configured policy".to_owned(),
+            value: "/auto full".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto status".to_owned(),
+            description: "Show phase, active profile, Jev, summarizer, and budgets".to_owned(),
+            value: "/auto status".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto settings".to_owned(),
+            description: "Open interactive Auto Mode settings panel".to_owned(),
+            value: "/auto settings".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto profiles".to_owned(),
+            description: "View or edit engineering profiles (or add/rm/export/import)".to_owned(),
+            value: "/auto profiles".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto rubric".to_owned(),
+            description: "View or edit classification rubric and profile mappings".to_owned(),
+            value: "/auto rubric".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto history".to_owned(),
+            description: "Show recent Auto Mode decisions and lifecycle transitions".to_owned(),
+            value: "/auto history".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto explain".to_owned(),
+            description: "Explain the latest (or #id) Auto Mode decision".to_owned(),
+            value: "/auto explain".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto test".to_owned(),
+            description: "Test Jev & summarizer, or dry-run `/auto test <prompt>`".to_owned(),
+            value: "/auto test".to_owned(),
+            execute: false,
+        },
+        Suggestion {
+            label: "/auto shadow".to_owned(),
+            description: "Shadow-evaluate historical session prompts without executing".to_owned(),
+            value: "/auto shadow".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto pause".to_owned(),
+            description: "Pause automatic lifecycle transitions".to_owned(),
+            value: "/auto pause".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto resume".to_owned(),
+            description: "Resume Auto Mode (and approve pending Assisted plan)".to_owned(),
+            value: "/auto resume".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto approve".to_owned(),
+            description: "Approve and apply pending Assisted Auto transition".to_owned(),
+            value: "/auto approve".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto reject".to_owned(),
+            description: "Reject pending Assisted Auto transition".to_owned(),
+            value: "/auto reject".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto override".to_owned(),
+            description: "Pin profile/phase override or `/auto override clear`".to_owned(),
+            value: "/auto override ".to_owned(),
+            execute: false,
+        },
+        Suggestion {
+            label: "/auto audit".to_owned(),
+            description: "Trigger an independent fresh-session audit checkpoint".to_owned(),
+            value: "/auto audit".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto reset".to_owned(),
+            description: "Reset Auto Mode lifecycle state (or `/auto reset config`)".to_owned(),
+            value: "/auto reset".to_owned(),
+            execute: true,
+        },
+    ]
+}
+
+/// Parses and executes `/auto [subcommand ...]` for both fullscreen and line modes.
+pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool) -> CommandOutcome {
+    let trimmed = rest.trim();
+    let (sub, args) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(a, b)| (a, b.trim()));
+
+    match sub.to_ascii_lowercase().as_str() {
+        "" | "settings" => {
+            if fullscreen {
+                CommandOutcome::OpenPanel(PanelTab::Settings)
+            } else {
+                CommandOutcome::Message(format_status(session))
+            }
+        }
+        "on" | "assisted" => {
+            if let Err(err) = session
+                .auto
+                .set_mode(Scope::Global, OperatingMode::Assisted)
+            {
+                return CommandOutcome::Error(err);
+            }
+            session.auto.resume();
+            let warnings = validation_summary(session);
+            CommandOutcome::Message(format!(
+                "Auto Mode set to Assisted Auto (Jev recommends; you approve consequential transitions).{warnings}"
+            ))
+        }
+        "full" => {
+            if let Err(err) = session.auto.set_mode(Scope::Global, OperatingMode::Full) {
+                return CommandOutcome::Error(err);
+            }
+            session.auto.resume();
+            let warnings = validation_summary(session);
+            CommandOutcome::Message(format!(
+                "Auto Mode set to Full Auto (permitted transitions apply automatically within configured policy and budgets).{warnings}"
+            ))
+        }
+        "off" | "manual" => {
+            if let Err(err) = session.auto.set_mode(Scope::Global, OperatingMode::Manual) {
+                return CommandOutcome::Error(err);
+            }
+            CommandOutcome::Message(
+                "Auto Mode set to Manual (disabled). Existing GoshCoder behavior is active."
+                    .to_owned(),
+            )
+        }
+        "status" => CommandOutcome::Message(format_status(session)),
+        "profiles" => dispatch_profiles_subcommand(session, args, fullscreen),
+        "rubric" => dispatch_rubric_subcommand(session, args, fullscreen),
+        "history" => {
+            let limit = args.parse::<usize>().ok().unwrap_or(15).clamp(1, 200);
+            if fullscreen && args.is_empty() {
+                CommandOutcome::OpenPanel(PanelTab::History)
+            } else {
+                CommandOutcome::Message(format_history(session, limit))
+            }
+        }
+        "explain" => {
+            let id = (!args.is_empty())
+                .then(|| args.trim_start_matches('#').parse::<u64>().ok())
+                .flatten();
+            match session.auto.explain_decision(id) {
+                Ok(text) => CommandOutcome::Message(text),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "test" => {
+            if args.is_empty() {
+                CommandOutcome::RunConnectionTest
+            } else {
+                CommandOutcome::RunDryRun(args.to_owned())
+            }
+        }
+        "shadow" => {
+            let limit = args.parse::<usize>().ok().unwrap_or(10).clamp(1, 50);
+            CommandOutcome::RunShadowEval(limit)
+        }
+        "pause" => {
+            let reason = (!args.is_empty()).then(|| args.to_owned());
+            session.auto.pause(reason);
+            CommandOutcome::Message(
+                "Auto Mode paused. Current profile and state preserved; run `/auto resume` to continue."
+                    .to_owned(),
+            )
+        }
+        "resume" => {
+            let has_pending = session.auto.state_snapshot().pending_transition.is_some();
+            session.auto.resume();
+            if has_pending {
+                CommandOutcome::ApprovePending
+            } else {
+                CommandOutcome::Message("Auto Mode resumed.".to_owned())
+            }
+        }
+        "approve" => CommandOutcome::ApprovePending,
+        "reject" => match session.auto.reject_pending() {
+            Ok(msg) => CommandOutcome::Message(msg),
+            Err(err) => CommandOutcome::Error(err),
+        },
+        "override" => dispatch_override_subcommand(session, args),
+        "audit" => CommandOutcome::RunExplicitAudit,
+        "reset" => match args.to_ascii_lowercase().as_str() {
+            "" | "state" => {
+                session.auto.reset_state();
+                CommandOutcome::Message(
+                    "Auto Mode workspace lifecycle state, cache, and counters reset.".to_owned(),
+                )
+            }
+            "config" => match session.auto.edit_store(|s| s.clear(Scope::Global)) {
+                Ok(()) => CommandOutcome::Message(
+                    "Cleared global Auto Mode configuration (returned to Manual default)."
+                        .to_owned(),
+                ),
+                Err(err) => CommandOutcome::Error(err),
+            },
+            _ => CommandOutcome::Error("usage: /auto reset [state|config]".to_owned()),
+        },
+        "set" => {
+            let Some((key, val_raw)) = args.split_once(char::is_whitespace) else {
+                return CommandOutcome::Error(
+                    "usage: /auto set <dotted.key> <json-or-string>".to_owned(),
+                );
+            };
+            let val_raw = val_raw.trim();
+            let val: Value =
+                serde_json::from_str(val_raw).unwrap_or_else(|_| Value::String(val_raw.to_owned()));
+            match session
+                .auto
+                .edit_store(|s| s.set(Scope::Global, key.trim(), val))
+            {
+                Ok(()) => CommandOutcome::Message(format!("Saved Auto Mode setting `{key}`.")),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "unset" => {
+            if args.is_empty() {
+                return CommandOutcome::Error("usage: /auto unset <dotted.key>".to_owned());
+            }
+            match session.auto.edit_store(|s| s.unset(Scope::Global, args)) {
+                Ok(()) => CommandOutcome::Message(format!("Removed Auto Mode setting `{args}`.")),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "help" => CommandOutcome::Message(AUTO_HELP.to_owned()),
+        other => CommandOutcome::Error(format!(
+            "unknown /auto subcommand {other:?}; try `/auto help`, `/auto status`, `/auto settings`, `/auto profiles`, `/auto rubric`, `/auto test`, `/auto history`, `/auto explain`"
+        )),
+    }
+}
+
+fn dispatch_profiles_subcommand(
+    session: &PreparedSession,
+    args: &str,
+    fullscreen: bool,
+) -> CommandOutcome {
+    let (action, rest) = args
+        .split_once(char::is_whitespace)
+        .map_or((args, ""), |(a, b)| (a, b.trim()));
+    match action.to_ascii_lowercase().as_str() {
+        "" | "list" => {
+            if fullscreen && action.is_empty() {
+                return CommandOutcome::OpenPanel(PanelTab::Profiles);
+            }
+            let s = session.auto.settings();
+            if s.profiles.is_empty() {
+                return CommandOutcome::Message(
+                    "No engineering profiles configured yet.\nAdd one with `/auto profiles add <name> <provider/model> [--role sustained] [--ralph]` or open `/auto profiles`."
+                        .to_owned(),
+                );
+            }
+            let mut lines = vec!["Configured engineering profiles:".to_owned()];
+            for p in s.profiles.values() {
+                lines.push(format!(
+                    "  {:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}",
+                    p.name,
+                    p.role.as_str(),
+                    p.min_complexity,
+                    p.max_complexity,
+                    p.executor.reference(),
+                    if p.advisor_enabled {
+                        p.advisor
+                            .as_ref()
+                            .map(RoleTarget::reference)
+                            .unwrap_or_else(|| "unset".to_owned())
+                    } else {
+                        "off".to_owned()
+                    },
+                    if p.arbitrator_enabled {
+                        p.arbitrator
+                            .as_ref()
+                            .map(RoleTarget::reference)
+                            .unwrap_or_else(|| "unset".to_owned())
+                    } else {
+                        "off".to_owned()
+                    },
+                    if p.ralph_enabled { "on" } else { "off" },
+                    p.context_policy.as_str(),
+                ));
+            }
+            CommandOutcome::Message(lines.join("\n"))
+        }
+        "add" | "set" => {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.len() < 2 {
+                return CommandOutcome::Error(
+                    "usage: /auto profiles add <name> <provider/model> [--role simple|sustained|architecture|audit|hardening|specialist] [--thinking <lvl>] [--advisor <provider/model>] [--arbitrator <provider/model>] [--ralph] [--context continue|compact|fresh_session]"
+                        .to_owned(),
+                );
+            }
+            let name = sanitize_profile_name(tokens[0]);
+            let Some((prov, model)) = tokens[1].split_once('/') else {
+                return CommandOutcome::Error("executor model must be `provider/model`".to_owned());
+            };
+            let auth = session.catalog.auth_overview(prov).active;
+            let mut profile = EngineeringProfile {
+                name: name.clone(),
+                description: format!("{name} profile"),
+                executor: RoleTarget::new(prov, model, llm::THINKING_MEDIUM, auth),
+                ..EngineeringProfile::default()
+            };
+            let mut i = 2;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--role" if i + 1 < tokens.len() => {
+                        if let Some(r) = ProfileRole::parse(tokens[i + 1]) {
+                            profile.role = r;
+                        }
+                        i += 2;
+                    }
+                    "--thinking" if i + 1 < tokens.len() => {
+                        profile.executor.thinking = tokens[i + 1].to_owned();
+                        i += 2;
+                    }
+                    "--advisor" if i + 1 < tokens.len() => {
+                        if let Some((ap, am)) = tokens[i + 1].split_once('/') {
+                            let a_auth = session.catalog.auth_overview(ap).active;
+                            profile.advisor_enabled = true;
+                            profile.advisor =
+                                Some(RoleTarget::new(ap, am, llm::THINKING_HIGH, a_auth));
+                        }
+                        i += 2;
+                    }
+                    "--arbitrator" if i + 1 < tokens.len() => {
+                        if let Some((ap, am)) = tokens[i + 1].split_once('/') {
+                            let a_auth = session.catalog.auth_overview(ap).active;
+                            profile.arbitrator_enabled = true;
+                            profile.arbitrator =
+                                Some(RoleTarget::new(ap, am, llm::THINKING_HIGH, a_auth));
+                        }
+                        i += 2;
+                    }
+                    "--ralph" => {
+                        profile.ralph_enabled = true;
+                        i += 1;
+                    }
+                    "--context" if i + 1 < tokens.len() => {
+                        if let Some(c) = ContextStrategy::parse(tokens[i + 1]) {
+                            profile.context_policy = c;
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match session
+                .auto
+                .edit_store(|s| s.upsert_profile(Scope::Global, profile))
+            {
+                Ok(saved) => CommandOutcome::Message(format!(
+                    "Saved engineering profile {:?} (executor {}, role {}, ralph={}, context={}).",
+                    saved.name,
+                    saved.executor.reference(),
+                    saved.role.as_str(),
+                    if saved.ralph_enabled { "on" } else { "off" },
+                    saved.context_policy.as_str()
+                )),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "rm" | "remove" | "delete" => {
+            if rest.is_empty() {
+                return CommandOutcome::Error("usage: /auto profiles rm <name>".to_owned());
+            }
+            match session
+                .auto
+                .edit_store(|s| s.remove_profile(Scope::Global, rest))
+            {
+                Ok(true) => CommandOutcome::Message(format!("Removed profile {rest:?}.")),
+                Ok(false) => CommandOutcome::Error(format!("No profile named {rest:?}.")),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "export" => match session.auto.export_bundle() {
+            Ok(json_text) => {
+                if rest.is_empty() {
+                    CommandOutcome::Message(json_text)
+                } else {
+                    let dest = Path::new(rest);
+                    match fs::write(dest, &json_text) {
+                        Ok(()) => CommandOutcome::Message(format!(
+                            "Exported credential-free Auto Mode bundle to {}.",
+                            dest.display()
+                        )),
+                        Err(err) => {
+                            CommandOutcome::Error(format!("write {}: {err}", dest.display()))
+                        }
+                    }
+                }
+            }
+            Err(err) => CommandOutcome::Error(err),
+        },
+        "import" => {
+            if rest.is_empty() {
+                return CommandOutcome::Error(
+                    "usage: /auto profiles import <path.json>".to_owned(),
+                );
+            }
+            match fs::read_to_string(rest)
+                .map_err(|e| format!("read {rest}: {e}"))
+                .and_then(|raw| session.auto.import_bundle(Scope::Global, &raw))
+            {
+                Ok(count) => CommandOutcome::Message(format!(
+                    "Imported {count} profile(s) and rubric configuration from {rest} (credentials stripped/verified)."
+                )),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        other => CommandOutcome::Error(format!(
+            "unknown `/auto profiles` action {other:?}; try list, add, rm, export, import"
+        )),
+    }
+}
+
+fn dispatch_rubric_subcommand(
+    session: &PreparedSession,
+    args: &str,
+    fullscreen: bool,
+) -> CommandOutcome {
+    let (action, rest) = args
+        .split_once(char::is_whitespace)
+        .map_or((args, ""), |(a, b)| (a, b.trim()));
+    match action.to_ascii_lowercase().as_str() {
+        "" | "list" => {
+            if fullscreen && action.is_empty() {
+                return CommandOutcome::OpenPanel(PanelTab::Rubric);
+            }
+            let s = session.auto.settings();
+            let mut lines = vec!["Classification complexity rubric (1–5):".to_owned()];
+            for lvl in &s.rubric.complexity_levels {
+                lines.push(format!(
+                    "  L{} {} — {}",
+                    lvl.level, lvl.name, lvl.description
+                ));
+            }
+            lines.push(format!(
+                "\nCustom mapping rules ({}):",
+                s.rubric.rules.len()
+            ));
+            for r in &s.rubric.rules {
+                lines.push(format!(
+                    "  {} -> profile={} (L{}-L{}, risk {:?}..{:?})",
+                    r.name,
+                    r.target_profile,
+                    r.min_complexity,
+                    r.max_complexity,
+                    r.min_risk,
+                    r.max_risk
+                ));
+            }
+            CommandOutcome::Message(lines.join("\n"))
+        }
+        "add" => {
+            // /auto rubric add <name> <category> <min>-<max> <profile>
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 4 {
+                return CommandOutcome::Error(
+                    "usage: /auto rubric add <rule-name> <category> <min-max> <profile>".to_owned(),
+                );
+            }
+            let Some(cat) = TaskCategory::parse(parts[1]) else {
+                return CommandOutcome::Error(format!("unknown task category {:?}", parts[1]));
+            };
+            let (min_c, max_c) = parts[2]
+                .split_once('-')
+                .and_then(|(a, b)| Some((a.parse::<u8>().ok()?, b.parse::<u8>().ok()?)))
+                .unwrap_or((1, 5));
+            let target = sanitize_profile_name(parts[3]);
+            let mut settings = session.auto.settings();
+            settings.rubric.rules.push(RubricRule {
+                name: parts[0].to_owned(),
+                categories: vec![cat],
+                min_complexity: min_c.clamp(1, 5),
+                max_complexity: max_c.clamp(min_c.clamp(1, 5), 5),
+                min_risk: RiskLevel::Low,
+                max_risk: RiskLevel::Critical,
+                project_types: Vec::new(),
+                target_profile: target.clone(),
+                require_advisor: None,
+                require_ralph: None,
+                context_strategy: None,
+                require_audit: None,
+                escalation_profile: None,
+            });
+            match session
+                .auto
+                .edit_store(|s| s.save_settings(Scope::Global, &settings))
+            {
+                Ok(()) => CommandOutcome::Message(format!(
+                    "Added rubric rule {:?}: {} (L{}-L{}) -> profile {:?}.",
+                    parts[0],
+                    cat.as_str(),
+                    min_c,
+                    max_c,
+                    target
+                )),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "rm" | "remove" => {
+            if rest.is_empty() {
+                return CommandOutcome::Error("usage: /auto rubric rm <rule-name>".to_owned());
+            }
+            let mut settings = session.auto.settings();
+            let before = settings.rubric.rules.len();
+            settings.rubric.rules.retain(|r| r.name != rest);
+            if settings.rubric.rules.len() == before {
+                return CommandOutcome::Error(format!("No rubric rule named {rest:?}."));
+            }
+            match session
+                .auto
+                .edit_store(|s| s.save_settings(Scope::Global, &settings))
+            {
+                Ok(()) => CommandOutcome::Message(format!("Removed rubric rule {rest:?}.")),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        other => CommandOutcome::Error(format!(
+            "unknown `/auto rubric` action {other:?}; try list, add, rm"
+        )),
+    }
+}
+
+fn dispatch_override_subcommand(session: &PreparedSession, args: &str) -> CommandOutcome {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        let st = session.auto.state_snapshot();
+        return CommandOutcome::Message(format!(
+            "Active overrides: profile={}, phase={}\nUsage: /auto override <profile> | /auto override phase:<phase> | /auto override clear",
+            st.user_override_profile.as_deref().unwrap_or("none"),
+            st.user_override_phase
+                .map_or("none", LifecyclePhase::as_str)
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("clear") || trimmed.eq_ignore_ascii_case("off") {
+        return match session.auto.set_override(None, None) {
+            Ok(msg) => CommandOutcome::Message(msg),
+            Err(err) => CommandOutcome::Error(err),
+        };
+    }
+    if let Some(phase_str) = trimmed.strip_prefix("phase:") {
+        let Some(phase) = LifecyclePhase::parse(phase_str) else {
+            return CommandOutcome::Error(format!("unknown lifecycle phase {phase_str:?}"));
+        };
+        let cur_prof = session.auto.state_snapshot().user_override_profile;
+        return match session.auto.set_override(cur_prof, Some(phase)) {
+            Ok(msg) => CommandOutcome::Message(msg),
+            Err(err) => CommandOutcome::Error(err),
+        };
+    }
+    let cur_phase = session.auto.state_snapshot().user_override_phase;
+    match session
+        .auto
+        .set_override(Some(sanitize_profile_name(trimmed)), cur_phase)
+    {
+        Ok(msg) => CommandOutcome::Message(msg),
+        Err(err) => CommandOutcome::Error(err),
+    }
+}
+
+pub fn format_status(session: &PreparedSession) -> String {
+    let ov = session
+        .auto
+        .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
+    let mut lines = vec![
+        format!(
+            "Auto Mode: {} ({})",
+            ov.mode.title(),
+            if ov.paused { "PAUSED" } else { "active" }
+        ),
+        format!("Lifecycle phase: {}", ov.phase.title()),
+        format!(
+            "Classification: {} (complexity: {})",
+            ov.current_category.as_deref().unwrap_or("none"),
+            ov.current_complexity
+                .map_or_else(|| "n/a".to_owned(), |c| format!("L{c}"))
+        ),
+        format!(
+            "Active profile: {} (configured: {})",
+            if ov.active_profile.is_empty() {
+                "none"
+            } else {
+                &ov.active_profile
+            },
+            ov.settings.profiles.len()
+        ),
+        format!("Executor: {}", ov.active_executor),
+        format!("Advisor: {}", ov.active_advisor),
+        format!("Arbitrator: {}", ov.active_arbitrator),
+        format!("Ralph: {}", ov.ralph_summary),
+        format!("Decision engine: {}", ov.decision_engine),
+        format!("Context summarizer: {}", ov.summarizer),
+        format!(
+            "Counters: decisions={}/{} task/sess · summarizations={} · rotations={} · audits={} (open findings={}) · hardening={} · escalations={} · archived sessions={}",
+            ov.decisions_task,
+            ov.decisions_session,
+            ov.summarizations_task,
+            ov.context_rotations,
+            ov.audits_completed,
+            ov.open_audit_findings,
+            ov.hardening_cycles,
+            ov.escalations,
+            ov.archived_sessions_count
+        ),
+        format!(
+            "Metered orchestration spend: total=${:.5} (Jev=${:.5}, summarizer=${:.5})",
+            ov.total_metered_cost_usd, ov.decision_cost_usd, ov.summarizer_cost_usd
+        ),
+        format!("Next checkpoint: {}", ov.next_checkpoint),
+    ];
+    if let Some(ref reason) = ov.pause_reason {
+        lines.push(format!("Pause reason: {reason}"));
+    }
+    if let Some(ref last) = ov.last_decision {
+        lines.push(format!(
+            "Last decision #{}: {} -> {} ({:.0}% conf, {})",
+            last.id,
+            last.from_phase,
+            last.to_phase,
+            last.confidence * 100.0,
+            last.policy_outcome
+        ));
+    }
+    if let Some(ref pending) = ov.pending_transition {
+        lines.push(format!(
+            "Pending transition (Assisted Auto): profile={:?}, phase={}, context={} — run `/auto approve` or `/auto reject`",
+            pending.plan.effective_profile,
+            pending.plan.target_phase.as_str(),
+            pending.plan.context_strategy.as_str()
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn format_history(session: &PreparedSession, limit: usize) -> String {
+    let entries = session.auto.history();
+    if entries.is_empty() {
+        return "No Auto Mode decisions recorded yet.".to_owned();
+    }
+    let mut lines = vec![format!(
+        "Auto Mode decision history (showing last {} of {}):",
+        entries.len().min(limit),
+        entries.len()
+    )];
+    for e in entries.iter().rev().take(limit) {
+        lines.push(format!(
+            "  #{:<3} [{:<16}] {:<22} L{} conf={:>3.0}%  {}->{}  prof={}->{}  ctx={}  [{}]",
+            e.id,
+            e.trigger,
+            e.category,
+            e.complexity,
+            e.confidence * 100.0,
+            e.from_phase,
+            e.to_phase,
+            if e.from_profile.is_empty() {
+                "-"
+            } else {
+                &e.from_profile
+            },
+            if e.to_profile.is_empty() {
+                "-"
+            } else {
+                &e.to_profile
+            },
+            e.context_strategy,
+            e.policy_outcome
+        ));
+    }
+    lines.push("Run `/auto explain <id>` for structured rationale.".to_owned());
+    lines.join("\n")
+}
+
+pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
+    let mut lines = vec![
+        "Auto Mode Dry-Run Evaluation (non-executing — no state modified):".to_owned(),
+        format!(
+            "  Prompt: {:?}",
+            prompt.chars().take(120).collect::<String>()
+        ),
+        format!(
+            "  Classification: {} (complexity L{}, risk {})",
+            plan.category.title(),
+            plan.complexity,
+            plan.risk.as_str()
+        ),
+        format!(
+            "  Confidence: overall={:.0}% (category={:.0}%, complexity={:.0}%)",
+            plan.overall_confidence * 100.0,
+            plan.category_confidence * 100.0,
+            plan.complexity_confidence * 100.0
+        ),
+        format!(
+            "  Recommended profile: {} -> Effective profile: {}",
+            plan.recommended_profile.as_deref().unwrap_or("(none)"),
+            plan.effective_profile
+                .as_deref()
+                .unwrap_or("(retain current)")
+        ),
+        format!(
+            "  Target phase: {} | Advisor: {} | Ralph: {} | Context: {}",
+            plan.target_phase.title(),
+            if plan.enable_advisor { "yes" } else { "no" },
+            if plan.activate_ralph {
+                "activate"
+            } else {
+                "no"
+            },
+            plan.context_strategy.title()
+        ),
+        format!(
+            "  Policy validation: {} | Model: {} ({}ms, {} in tokens, ${:.6})",
+            if plan.accepted_by_policy {
+                "PASSED"
+            } else {
+                "REJECTED / PAUSED"
+            },
+            plan.jev_model,
+            plan.jev_duration_ms,
+            plan.jev_input_tokens,
+            plan.jev_cost_usd
+        ),
+        format!("  Rationale: {}", plan.rationale),
+    ];
+    for w in &plan.warnings {
+        lines.push(format!("  Warning: {w}"));
+    }
+    for r in &plan.rejections {
+        lines.push(format!("  Rejection: {r}"));
+    }
+    lines.join("\n")
+}
+
+pub fn format_connection_report(report: &ConnectionTestReport) -> String {
+    let mut lines = vec![
+        "Auto Mode Connectivity & Configuration Test:".to_owned(),
+        format!("  Decision engine (Jev): {}", report.decision_summary),
+        format!("  Context summarizer:    {}", report.summarizer_summary),
+    ];
+    if !report.validation_issues.is_empty() {
+        lines.push("  Configuration diagnostics:".to_owned());
+        for issue in &report.validation_issues {
+            lines.push(format!("    {issue}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn validation_summary(session: &PreparedSession) -> String {
+    let issues = validate_settings(&session.auto.settings(), &session.catalog);
+    if issues.is_empty() {
+        return String::new();
+    }
+    let summary = issues
+        .iter()
+        .take(3)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("\nValidation notes ({}): {summary}", issues.len())
+}
+
+// ---------------------------------------------------------------------------
+// Auto Mode Sidebar Section (Section 24)
+
+/// Produces Auto Mode sidebar lines. Returns empty in Manual Mode so existing
+/// Manual sidebar layout stays 100% uncluttered and unchanged.
+pub fn sidebar_lines(overview: &AutoOverview) -> Vec<SidebarLine> {
+    if !overview.mode.is_active() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        SidebarLine::blank(),
+        SidebarLine::section("Auto Mode"),
+        SidebarLine {
+            kind: crate::state::SidebarKind::Active,
+            value: format!(
+                "{} · {}",
+                overview.mode.title(),
+                if overview.paused {
+                    "paused"
+                } else {
+                    overview.phase.title()
+                }
+            ),
+        },
+    ];
+    if !overview.active_profile.is_empty() {
+        lines.push(SidebarLine::accent(format!(
+            "profile: {}",
+            overview.active_profile
+        )));
+    }
+    if let Some(ref cat) = overview.current_category {
+        let lvl = overview
+            .current_complexity
+            .map(|c| format!(" · L{c}"))
+            .unwrap_or_default();
+        lines.push(SidebarLine::meta(format!("{cat}{lvl}")));
+    }
+    lines.push(SidebarLine::meta(format!(
+        "jev: {}",
+        overview.decision_engine
+    )));
+    if overview.summarizer != "disabled" {
+        lines.push(SidebarLine::meta(format!(
+            "sum: {} · rot {}",
+            overview.summarizer, overview.context_rotations
+        )));
+    } else if overview.context_rotations > 0 {
+        lines.push(SidebarLine::meta(format!(
+            "context transitions: {}",
+            overview.context_rotations
+        )));
+    }
+    if let Some(ref last) = overview.last_decision {
+        lines.push(SidebarLine::meta(format!(
+            "last: {} ({:.0}%)",
+            last.policy_outcome,
+            last.confidence * 100.0
+        )));
+    }
+    if overview.audits_completed > 0 || overview.open_audit_findings > 0 {
+        lines.push(SidebarLine::meta(format!(
+            "audits: {} · findings: {}",
+            overview.audits_completed, overview.open_audit_findings
+        )));
+    }
+    if overview.pending_transition.is_some() {
+        lines.push(SidebarLine::accent("pending: /auto approve".to_owned()));
+    } else {
+        lines.push(SidebarLine::meta(format!(
+            "next: {}",
+            overview.next_checkpoint
+        )));
+    }
+    if overview.decision_cost_usd > 0.0 || overview.summarizer_cost_usd > 0.0 {
+        lines.push(SidebarLine::meta(format!(
+            "auto spend: ${:.4} ({} dec)",
+            overview.decision_cost_usd + overview.summarizer_cost_usd,
+            overview.decisions_task
+        )));
+    }
+    lines
+}
+
+const AUTO_HELP: &str = r#"Auto Mode commands:
+  /auto                       Open interactive Auto Mode panel (or status in line mode)
+  /auto on | off | manual     Enable Assisted Auto or return to Manual Mode
+  /auto assisted | full       Switch between Assisted Auto and Full Auto
+  /auto status                Show Auto Mode phase, profile, roles, budgets, and checkpoints
+  /auto settings              Open interactive Auto Mode settings panel
+  /auto profiles [list|add|rm|export|import]
+                              Manage engineering profiles and portable bundles
+  /auto rubric [list|add|rm]  Inspect or customize task classification rubric
+  /auto history [n]           Show recent decision and transition history
+  /auto explain [id]          Explain a structured decision from probabilities and policy
+  /auto test [prompt]         Test Jev & summarizer connectivity, or dry-run a task prompt
+  /auto shadow [n]            Shadow-evaluate historical session prompts without executing
+  /auto pause | resume        Pause or resume automatic transitions
+  /auto approve | reject      Approve or reject a pending Assisted Auto recommendation
+  /auto override <p|phase:X|clear>
+                              Pin explicit user profile/phase override over Jev
+  /auto audit                 Trigger an independent fresh-session audit checkpoint
+  /auto reset [state|config]  Reset workspace lifecycle state or clear saved settings"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto_config::AutoSettings;
+
+    #[test]
+    fn sidebar_is_empty_in_manual_mode_and_concise_in_auto_mode() {
+        let mut ov = AutoOverview {
+            settings: AutoSettings::default(),
+            mode: OperatingMode::Manual,
+            phase: LifecyclePhase::Idle,
+            paused: false,
+            pause_reason: None,
+            active_profile: String::new(),
+            current_category: None,
+            current_complexity: None,
+            active_executor: "openai/gpt-4o".to_owned(),
+            active_advisor: "off".to_owned(),
+            active_arbitrator: "off".to_owned(),
+            ralph_summary: "inactive".to_owned(),
+            decision_engine: "typesafe/jev-latest".to_owned(),
+            summarizer: "disabled".to_owned(),
+            last_decision: None,
+            pending_transition: None,
+            context_rotations: 0,
+            audits_completed: 0,
+            open_audit_findings: 0,
+            hardening_cycles: 0,
+            escalations: 0,
+            decisions_task: 0,
+            decisions_session: 0,
+            summarizations_task: 0,
+            total_metered_cost_usd: 0.0,
+            decision_cost_usd: 0.0,
+            summarizer_cost_usd: 0.0,
+            next_checkpoint: "none".to_owned(),
+            user_override_profile: None,
+            user_override_phase: None,
+            archived_sessions_count: 0,
+        };
+        assert!(
+            sidebar_lines(&ov).is_empty(),
+            "Manual Mode must add zero sidebar clutter"
+        );
+
+        ov.mode = OperatingMode::Full;
+        ov.phase = LifecyclePhase::Implementation;
+        ov.active_profile = "sustained".to_owned();
+        ov.current_category = Some("New application development".to_owned());
+        ov.current_complexity = Some(4);
+        let lines = sidebar_lines(&ov);
+        assert!(!lines.is_empty());
+        assert!(lines.iter().any(|l| l.value.contains("Full Auto")));
+        assert!(lines.iter().any(|l| l.value.contains("sustained")));
+    }
+
+    #[test]
+    fn palette_suggestions_cover_entire_auto_command_family() {
+        let suggestions = subcommand_suggestions();
+        for required in [
+            "/auto",
+            "/auto on",
+            "/auto off",
+            "/auto assisted",
+            "/auto full",
+            "/auto status",
+            "/auto settings",
+            "/auto profiles",
+            "/auto rubric",
+            "/auto history",
+            "/auto explain",
+            "/auto test",
+            "/auto pause",
+            "/auto resume",
+            "/auto override",
+            "/auto reset",
+        ] {
+            assert!(
+                suggestions.iter().any(|s| s.label == required),
+                "missing palette suggestion {required}"
+            );
+        }
+    }
+}

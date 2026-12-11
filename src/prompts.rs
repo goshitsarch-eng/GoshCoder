@@ -53,6 +53,8 @@ const RESERVED_COMMAND_NAMES: &[&str] = &[
     "btw",
     "omni",
     "ralph",
+    "advisor",
+    "auto",
     "planner",
     "planner-review",
     "planner-annotate",

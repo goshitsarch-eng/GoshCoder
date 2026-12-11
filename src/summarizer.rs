@@ -1,0 +1,1635 @@
+//! Independent context summarization service and versioned structured handovers.
+//!
+//! Responsibilities separated by design (Sections 12–15):
+//! - Uses an independently configurable inexpensive generative model (never Jev)
+//!   with **zero** tool, shell, file-write, MCP, permission, or secret access.
+//! - Produces versioned [`HandoverV1`] documents that strictly separate
+//!   machine-recorded [`AuthoritativeState`] (owned by Rust runtime) from
+//!   model-generated [`NarrativeSummary`].
+//! - Validates generated JSON against schema and cross-checks for contradictions
+//!   against authoritative checks, objections, and verification gates.
+//! - Supports two-stage independent audit briefs that withhold previous executor
+//!   conclusions during Stage 1 assessment.
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    advisor::{self, Redactor},
+    agent::{self, AssistantResponder, CancellationToken},
+    agents,
+    auto_config::{SummarizerFailurePolicy, SummarizerSettings},
+    catalog::Catalog,
+    compaction, llm, providers, stream,
+};
+
+/// Current handover schema version.
+pub const HANDOVER_SCHEMA_VERSION: u32 = 1;
+/// Handover envelope markers for model-facing injection into fresh sessions.
+pub const HANDOVER_OPEN: &str = "<goshcoder-engineering-handover version=\"1\">";
+pub const HANDOVER_CLOSE: &str = "</goshcoder-engineering-handover>";
+/// Maximum entries kept per list in narrative summaries to bound size.
+const MAX_NARRATIVE_LIST_ITEMS: usize = 64;
+/// Maximum bytes per individual narrative item.
+const MAX_NARRATIVE_ITEM_BYTES: usize = 1024;
+/// Cancellation check interval while awaiting summarizer response.
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+
+// ---------------------------------------------------------------------------
+// Authoritative Machine-Recorded State (Never Model-Editable)
+
+/// Status of a machine-recorded verification check.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    Pending,
+    #[default]
+    Unconfirmed,
+}
+
+/// One tool/verification execution recorded directly by GoshCoder.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RecordedCheck {
+    pub command: String,
+    pub outcome: CheckOutcome,
+    pub fresh: bool,
+    pub summary: String,
+}
+
+/// Machine-recorded Ralph loop state preserved across transitions.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuthoritativeRalph {
+    pub name: String,
+    pub status: String,
+    pub iteration: u64,
+    pub max_iterations: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_iteration: Option<u64>,
+    pub task_file: String,
+    pub reflect_every: i64,
+}
+
+/// Machine-recorded Advisor & Arbitrator state preserved across transitions.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuthoritativeAdvisor {
+    pub consultations_task: u32,
+    pub consultations_session: u32,
+    pub unresolved_objections: Vec<String>,
+    pub standoff: bool,
+    pub arbitrations_task: u32,
+    pub arbitrations_session: u32,
+    pub arbitration_decisions: Vec<String>,
+}
+
+/// Per-role usage/budget snapshot preserved across transitions (never reset!).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleUsageCounter {
+    pub calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Metered API cost in USD only; stays 0.0 for subscription/coding-agent roles.
+    pub metered_cost_usd: f64,
+    pub is_subscription_or_agent: bool,
+}
+
+/// Machine-recorded usage and budget snapshot across all roles.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BudgetSnapshot {
+    pub executor: RoleUsageCounter,
+    pub advisor: RoleUsageCounter,
+    pub arbitrator: RoleUsageCounter,
+    pub decision_engine: RoleUsageCounter,
+    pub summarizer: RoleUsageCounter,
+    pub specialist: RoleUsageCounter,
+    pub audits: RoleUsageCounter,
+}
+
+impl BudgetSnapshot {
+    pub fn total_metered_cost_usd(&self) -> f64 {
+        self.executor.metered_cost_usd
+            + self.advisor.metered_cost_usd
+            + self.arbitrator.metered_cost_usd
+            + self.decision_engine.metered_cost_usd
+            + self.summarizer.metered_cost_usd
+            + self.specialist.metered_cost_usd
+            + self.audits.metered_cost_usd
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        let sum = |c: &RoleUsageCounter| c.input_tokens.saturating_add(c.output_tokens);
+        sum(&self.executor)
+            .saturating_add(sum(&self.advisor))
+            .saturating_add(sum(&self.arbitrator))
+            .saturating_add(sum(&self.decision_engine))
+            .saturating_add(sum(&self.summarizer))
+            .saturating_add(sum(&self.specialist))
+            .saturating_add(sum(&self.audits))
+    }
+}
+
+/// Authoritative engineering state captured directly from GoshCoder runtime.
+///
+/// The summarization model never modifies or replaces these fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuthoritativeState {
+    pub original_user_objective: String,
+    pub explicit_user_constraints: Vec<String>,
+    pub current_phase: String,
+    pub current_milestone: String,
+    pub active_profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_profile: Option<String>,
+    pub source_session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_session_path: Option<String>,
+    pub repository_root: String,
+    pub git_branch: String,
+    pub git_commit: String,
+    pub dirty_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ralph: Option<AuthoritativeRalph>,
+    pub advisor: AuthoritativeAdvisor,
+    pub recorded_checks: Vec<RecordedCheck>,
+    pub active_workloads: Vec<String>,
+    pub outstanding_verification: Vec<String>,
+    pub known_unresolved_defects: Vec<String>,
+    pub budgets: BudgetSnapshot,
+    /// Non-secret summary of auth & billing arrangement per role.
+    pub auth_billing_pins: BTreeMap<String, String>,
+    pub permission_boundaries: String,
+    pub cancellation_state: String,
+    pub captured_at_ms: i64,
+}
+
+impl AuthoritativeState {
+    pub fn has_failed_or_pending_checks(&self) -> bool {
+        self.recorded_checks.iter().any(|check| {
+            matches!(
+                check.outcome,
+                CheckOutcome::Failed | CheckOutcome::Pending | CheckOutcome::Unconfirmed
+            ) || !check.fresh
+        }) || !self.outstanding_verification.is_empty()
+            || !self.active_workloads.is_empty()
+    }
+
+    pub fn has_unresolved_objections(&self) -> bool {
+        !self.advisor.unresolved_objections.is_empty() || self.advisor.standoff
+    }
+
+    pub fn redacted(&self, redactor: &Redactor) -> Self {
+        let mut copy = self.clone();
+        copy.original_user_objective = redactor.redact(&copy.original_user_objective);
+        copy.explicit_user_constraints = copy
+            .explicit_user_constraints
+            .into_iter()
+            .map(|s| redactor.redact(&s))
+            .collect();
+        copy.advisor.unresolved_objections = copy
+            .advisor
+            .unresolved_objections
+            .into_iter()
+            .map(|s| redactor.redact(&s))
+            .collect();
+        copy.advisor.arbitration_decisions = copy
+            .advisor
+            .arbitration_decisions
+            .into_iter()
+            .map(|s| redactor.redact(&s))
+            .collect();
+        copy.recorded_checks = copy
+            .recorded_checks
+            .into_iter()
+            .map(|mut c| {
+                c.command = redactor.redact(&c.command);
+                c.summary = redactor.redact(&c.summary);
+                c
+            })
+            .collect();
+        copy.known_unresolved_defects = copy
+            .known_unresolved_defects
+            .into_iter()
+            .map(|s| redactor.redact(&s))
+            .collect();
+        copy
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model-Generated Narrative Summary & Versioned Handover
+
+/// Structured engineering narrative produced by the inexpensive summarization model.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NarrativeSummary {
+    pub project_requirements: Vec<String>,
+    pub architectural_decisions: Vec<String>,
+    pub implementation_completed: Vec<String>,
+    pub files_and_components: Vec<String>,
+    pub confirmed_defects: Vec<String>,
+    pub pending_work: Vec<String>,
+    pub failed_approaches: Vec<String>,
+    pub test_results: Vec<String>,
+    pub verification_limitations: Vec<String>,
+    pub evidence_locations: Vec<String>,
+    pub recommended_next_action: String,
+    pub uncertainties: Vec<String>,
+}
+
+impl NarrativeSummary {
+    pub fn sanitized(mut self, redactor: &Redactor) -> Self {
+        let clean_vec = |items: Vec<String>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|item| truncate_utf8(&redactor.redact(item.trim()), MAX_NARRATIVE_ITEM_BYTES))
+                .filter(|item| !item.is_empty())
+                .take(MAX_NARRATIVE_LIST_ITEMS)
+                .collect()
+        };
+        self.project_requirements = clean_vec(self.project_requirements);
+        self.architectural_decisions = clean_vec(self.architectural_decisions);
+        self.implementation_completed = clean_vec(self.implementation_completed);
+        self.files_and_components = clean_vec(self.files_and_components);
+        self.confirmed_defects = clean_vec(self.confirmed_defects);
+        self.pending_work = clean_vec(self.pending_work);
+        self.failed_approaches = clean_vec(self.failed_approaches);
+        self.test_results = clean_vec(self.test_results);
+        self.verification_limitations = clean_vec(self.verification_limitations);
+        self.evidence_locations = clean_vec(self.evidence_locations);
+        self.recommended_next_action = truncate_utf8(
+            &redactor.redact(self.recommended_next_action.trim()),
+            MAX_NARRATIVE_ITEM_BYTES,
+        );
+        self.uncertainties = clean_vec(self.uncertainties);
+        self
+    }
+
+    pub fn is_effectively_empty(&self) -> bool {
+        self.recommended_next_action.trim().is_empty()
+            && self.project_requirements.is_empty()
+            && self.implementation_completed.is_empty()
+            && self.pending_work.is_empty()
+            && self.files_and_components.is_empty()
+            && self.architectural_decisions.is_empty()
+    }
+}
+
+/// Complete versioned structured engineering handover (Section 13).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoverV1 {
+    pub schema_version: u32,
+    pub handover_id: String,
+    pub created_at_ms: i64,
+    pub summarizer_model: String,
+    /// Authoritative state recorded deterministically by GoshCoder.
+    pub authoritative: AuthoritativeState,
+    /// Narrative summary generated by the summarizer (None when degraded to
+    /// authoritative-state-only fallback).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrative: Option<NarrativeSummary>,
+    /// Any validation warnings or explicit uncertainty markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
+}
+
+impl HandoverV1 {
+    pub fn new(
+        handover_id: impl Into<String>,
+        summarizer_model: impl Into<String>,
+        authoritative: AuthoritativeState,
+        narrative: Option<NarrativeSummary>,
+        notices: Vec<String>,
+    ) -> Self {
+        Self {
+            schema_version: HANDOVER_SCHEMA_VERSION,
+            handover_id: handover_id.into(),
+            created_at_ms: now_millis(),
+            summarizer_model: summarizer_model.into(),
+            authoritative,
+            narrative,
+            notices,
+        }
+    }
+
+    /// Renders the handover into a clean model-facing message that explicitly
+    /// places authoritative machine-recorded state above model-generated narrative.
+    pub fn render_for_session(&self) -> String {
+        let mut out = String::new();
+        out.push_str(HANDOVER_OPEN);
+        out.push('\n');
+        out.push_str(
+            "Note: AUTHORITATIVE RUNTIME STATE below is recorded directly by GoshCoder and takes strict precedence over MODEL NARRATIVE SUMMARY if any discrepancy exists.\n\n",
+        );
+        out.push_str("## AUTHORITATIVE RUNTIME STATE\n");
+        out.push_str(&format!(
+            "- Original objective: {}\n",
+            self.authoritative.original_user_objective
+        ));
+        if !self.authoritative.explicit_user_constraints.is_empty() {
+            out.push_str("- Explicit user constraints:\n");
+            for c in &self.authoritative.explicit_user_constraints {
+                out.push_str(&format!("  - {c}\n"));
+            }
+        }
+        out.push_str(&format!(
+            "- Phase: {} | Milestone: {} | Active profile: {}\n",
+            self.authoritative.current_phase,
+            if self.authoritative.current_milestone.is_empty() {
+                "none"
+            } else {
+                &self.authoritative.current_milestone
+            },
+            self.authoritative.active_profile
+        ));
+        if !self.authoritative.git_commit.is_empty() || !self.authoritative.git_branch.is_empty() {
+            out.push_str(&format!(
+                "- Repository: branch={} commit={} dirty_files={}\n",
+                self.authoritative.git_branch,
+                self.authoritative.git_commit,
+                self.authoritative.dirty_files.len()
+            ));
+        }
+        if !self.authoritative.dirty_files.is_empty() {
+            out.push_str(&format!(
+                "- Modified/untracked files: {}\n",
+                self.authoritative.dirty_files.join(", ")
+            ));
+        }
+        if let Some(ralph) = &self.authoritative.ralph {
+            out.push_str(&format!(
+                "- Active Ralph loop: {} ({}) iteration {}/{} task={}\n",
+                ralph.name, ralph.status, ralph.iteration, ralph.max_iterations, ralph.task_file
+            ));
+        }
+        if !self.authoritative.recorded_checks.is_empty() {
+            out.push_str("- Machine-recorded checks:\n");
+            for chk in &self.authoritative.recorded_checks {
+                let freshness = if chk.fresh { "fresh" } else { "STALE" };
+                out.push_str(&format!(
+                    "  - [{:?}, {freshness}] `{}`: {}\n",
+                    chk.outcome, chk.command, chk.summary
+                ));
+            }
+        }
+        if !self.authoritative.outstanding_verification.is_empty() {
+            out.push_str("- Outstanding mandatory verification:\n");
+            for req in &self.authoritative.outstanding_verification {
+                out.push_str(&format!("  - {req}\n"));
+            }
+        }
+        if !self.authoritative.advisor.unresolved_objections.is_empty() {
+            out.push_str("- UNRESOLVED ADVISORY OBJECTIONS (must not be ignored):\n");
+            for obj in &self.authoritative.advisor.unresolved_objections {
+                out.push_str(&format!("  - {obj}\n"));
+            }
+        }
+        if !self.authoritative.advisor.arbitration_decisions.is_empty() {
+            out.push_str("- Recorded arbitration decisions:\n");
+            for dec in &self.authoritative.advisor.arbitration_decisions {
+                out.push_str(&format!("  - {dec}\n"));
+            }
+        }
+        if !self.authoritative.known_unresolved_defects.is_empty() {
+            out.push_str("- Known unresolved defects:\n");
+            for defect in &self.authoritative.known_unresolved_defects {
+                out.push_str(&format!("  - {defect}\n"));
+            }
+        }
+        if !self.authoritative.permission_boundaries.is_empty() {
+            out.push_str(&format!(
+                "- Permission boundaries: {}\n",
+                self.authoritative.permission_boundaries
+            ));
+        }
+
+        if let Some(narrative) = &self.narrative {
+            out.push_str("\n## MODEL NARRATIVE SUMMARY\n");
+            append_section(
+                &mut out,
+                "Project requirements",
+                &narrative.project_requirements,
+            );
+            append_section(
+                &mut out,
+                "Architectural decisions",
+                &narrative.architectural_decisions,
+            );
+            append_section(
+                &mut out,
+                "Implementation completed",
+                &narrative.implementation_completed,
+            );
+            append_section(
+                &mut out,
+                "Files and components",
+                &narrative.files_and_components,
+            );
+            append_section(&mut out, "Confirmed defects", &narrative.confirmed_defects);
+            append_section(&mut out, "Pending work", &narrative.pending_work);
+            append_section(&mut out, "Failed approaches", &narrative.failed_approaches);
+            append_section(&mut out, "Test results", &narrative.test_results);
+            append_section(
+                &mut out,
+                "Verification limitations",
+                &narrative.verification_limitations,
+            );
+            append_section(
+                &mut out,
+                "Evidence locations",
+                &narrative.evidence_locations,
+            );
+            if !narrative.recommended_next_action.is_empty() {
+                out.push_str(&format!(
+                    "### Recommended next action\n{}\n",
+                    narrative.recommended_next_action
+                ));
+            }
+            append_section(&mut out, "Explicit uncertainties", &narrative.uncertainties);
+        } else {
+            out.push_str(
+                "\n## MODEL NARRATIVE SUMMARY\n(Unavailable; continuing from authoritative runtime state only.)\n",
+            );
+        }
+
+        if !self.notices.is_empty() {
+            out.push_str("\n## HANDOVER NOTICES\n");
+            for n in &self.notices {
+                out.push_str(&format!("- {n}\n"));
+            }
+        }
+
+        out.push_str(HANDOVER_CLOSE);
+        out
+    }
+}
+
+fn append_section(out: &mut String, heading: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(&format!("### {heading}\n"));
+    for item in items {
+        out.push_str(&format!("- {item}\n"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent Two-Stage Audit Briefs (Section 15)
+
+/// Builds the Stage-1 independent audit prompt for a fresh audit session.
+///
+/// Deliberately **withholds** the previous executor's subjective conclusions
+/// and narrative so the auditor forms an unanchored assessment from requirements,
+/// repository revision, docs, tests, recorded checks, and mandatory constraints.
+pub fn build_audit_stage1_prompt(
+    authoritative: &AuthoritativeState,
+    acceptance_criteria: &[String],
+    project_docs_summary: &str,
+    existing_tests_summary: &str,
+    diff_excerpt: &str,
+    redactor: &Redactor,
+) -> String {
+    let auth = authoritative.redacted(redactor);
+    let mut out = String::new();
+    out.push_str("# INDEPENDENT ENGINEERING AUDIT — STAGE 1 (UNANCHORED ASSESSMENT)\n\n");
+    out.push_str(
+        "You are conducting an independent engineering audit in a fresh isolated session.\n\
+         The previous development team's subjective conclusions have been intentionally withheld during Stage 1.\n\
+         Inspect the codebase, tests, and recorded evidence on their own merits. Report only evidence-backed findings.\n\
+         Do NOT propose stylistic rewrites of working implementations without concrete correctness, reliability, security, compatibility, or performance evidence.\n\n",
+    );
+    out.push_str(&format!(
+        "## Original User Objective\n{}\n\n",
+        auth.original_user_objective
+    ));
+    if !auth.explicit_user_constraints.is_empty() {
+        out.push_str("## Mandatory Constraints\n");
+        for c in &auth.explicit_user_constraints {
+            out.push_str(&format!("- {c}\n"));
+        }
+        out.push('\n');
+    }
+    if !acceptance_criteria.is_empty() {
+        out.push_str("## Acceptance Criteria\n");
+        for c in acceptance_criteria {
+            out.push_str(&format!("- {}\n", redactor.redact(c)));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "## Repository Revision\n- Root: {}\n- Branch: {}\n- Commit: {}\n- Modified files: {}\n\n",
+        auth.repository_root,
+        auth.git_branch,
+        auth.git_commit,
+        if auth.dirty_files.is_empty() {
+            "none".to_owned()
+        } else {
+            auth.dirty_files.join(", ")
+        }
+    ));
+    if !project_docs_summary.trim().is_empty() {
+        out.push_str(&format!(
+            "## Project Documentation\n{}\n\n",
+            redactor.redact(project_docs_summary.trim())
+        ));
+    }
+    if !existing_tests_summary.trim().is_empty() {
+        out.push_str(&format!(
+            "## Existing Tests\n{}\n\n",
+            redactor.redact(existing_tests_summary.trim())
+        ));
+    }
+    if !auth.recorded_checks.is_empty() {
+        out.push_str("## Machine-Recorded Verification Evidence\n");
+        for chk in &auth.recorded_checks {
+            out.push_str(&format!(
+                "- [{:?}, fresh={}] `{}` — {}\n",
+                chk.outcome, chk.fresh, chk.command, chk.summary
+            ));
+        }
+        out.push('\n');
+    }
+    if !auth.known_unresolved_defects.is_empty() {
+        out.push_str("## Known Unresolved Defects (Do Not Overlook)\n");
+        for defect in &auth.known_unresolved_defects {
+            out.push_str(&format!("- {defect}\n"));
+        }
+        out.push('\n');
+    }
+    if !auth.advisor.unresolved_objections.is_empty() {
+        out.push_str("## Mandatory Unresolved Safety / Advisory Concerns\n");
+        for obj in &auth.advisor.unresolved_objections {
+            out.push_str(&format!("- {obj}\n"));
+        }
+        out.push('\n');
+    }
+    if !diff_excerpt.trim().is_empty() {
+        out.push_str(&format!(
+            "## Diff Excerpt\n```\n{}\n```\n\n",
+            truncate_utf8(&redactor.redact(diff_excerpt.trim()), 32 * 1024)
+        ));
+    }
+    out.push_str(
+        "## Required Stage-1 Output\n\
+         Evaluate: architecture, implementation correctness, maintainability, regression coverage, verification weaknesses, performance, resource usage, compatibility, reliability, and documentation accuracy.\n\
+         List each confirmed finding with severity (`critical`, `high`, `medium`, `low`), exact file/symbol evidence, and minimal corrective action.\n",
+    );
+    out
+}
+
+/// Builds the Stage-2 audit prompt comparing the auditor's Stage-1 findings
+/// against the previous engineering team's narrative conclusions.
+pub fn build_audit_stage2_prompt(
+    stage1_assessment: &str,
+    previous_handover: &HandoverV1,
+    redactor: &Redactor,
+) -> String {
+    let mut out = String::new();
+    out.push_str("# INDEPENDENT ENGINEERING AUDIT — STAGE 2 (COMPARISON & CONFIRMATION)\n\n");
+    out.push_str(
+        "Your Stage-1 independent assessment has been recorded. Below is the previous engineering team's handover narrative.\n\
+         Compare your independent findings against their claims, identify any unsupported assumptions or missed defects, and produce the final confirmed findings list.\n\n",
+    );
+    out.push_str("## Your Recorded Stage-1 Independent Assessment\n");
+    out.push_str(&truncate_utf8(
+        &redactor.redact(stage1_assessment.trim()),
+        16 * 1024,
+    ));
+    out.push_str("\n\n## Previous Engineering Team Narrative\n");
+    if let Some(narrative) = &previous_handover.narrative {
+        if let Ok(pretty) = serde_json::to_string_pretty(narrative) {
+            out.push_str(&redactor.redact(&pretty));
+        }
+    } else {
+        out.push_str("(No prior narrative was available.)");
+    }
+    out.push_str(
+        "\n\nProduce your final confirmed findings with severity, evidence, and whether feature-freeze hardening is required.\n",
+    );
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Contradiction & Schema Validation (Section 13)
+
+/// Checks a generated [`NarrativeSummary`] for missing required fields and
+/// unsupported claims contradicting machine-recorded [`AuthoritativeState`].
+pub fn validate_narrative(
+    narrative: &NarrativeSummary,
+    authoritative: &AuthoritativeState,
+    source_non_empty: bool,
+) -> std::result::Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    if source_non_empty && narrative.is_effectively_empty() {
+        errors.push("summary narrative is empty despite non-empty conversation history".to_owned());
+    }
+    if narrative.recommended_next_action.trim().is_empty() {
+        errors.push("missing required field `recommendedNextAction`".to_owned());
+    }
+
+    let combined_lower = format!(
+        "{}\n{}\n{}",
+        narrative.test_results.join(" "),
+        narrative.implementation_completed.join(" "),
+        narrative.recommended_next_action
+    )
+    .to_ascii_lowercase();
+
+    // Contradiction 1: claiming all tests/checks passed when authoritative checks failed/pending/stale.
+    if authoritative.has_failed_or_pending_checks() {
+        let false_pass_phrases = [
+            "all tests pass",
+            "all checks pass",
+            "all tests passing",
+            "everything passes",
+            "fully verified with no failures",
+            "verification complete with no issues",
+        ];
+        if false_pass_phrases
+            .iter()
+            .any(|phrase| combined_lower.contains(phrase))
+        {
+            errors.push(
+                "narrative claims all tests/checks pass, contradicting authoritative failed/stale/pending checks"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // Contradiction 2: claiming advisor approved / no objections while unresolved objections exist.
+    if authoritative.has_unresolved_objections() {
+        let false_approval_phrases = [
+            "no unresolved objections",
+            "advisor approved all",
+            "no outstanding advisor objections",
+            "objections resolved",
+        ];
+        if false_approval_phrases
+            .iter()
+            .any(|phrase| combined_lower.contains(phrase))
+        {
+            errors.push(
+                "narrative claims objections are resolved, contradicting authoritative unresolved advisory objections"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // Contradiction 3: claiming complete/done when verification or active Ralph loop remains open.
+    let ralph_open = authoritative
+        .ralph
+        .as_ref()
+        .is_some_and(|r| r.status.eq_ignore_ascii_case("active"));
+    if (ralph_open || !authoritative.outstanding_verification.is_empty())
+        && (combined_lower.contains("task is completely finished")
+            || combined_lower.contains("nothing left to do")
+            || combined_lower.contains("no pending work remains"))
+    {
+        errors.push(
+            "narrative claims no work remains while authoritative verification or Ralph loop is still active"
+                .to_owned(),
+        );
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Parses a JSON [`NarrativeSummary`] from a model reply (tolerating fenced ```json blocks).
+pub fn parse_narrative_json(raw: &str) -> std::result::Result<NarrativeSummary, String> {
+    let trimmed = raw.trim();
+    let candidate = extract_json_object(trimmed)
+        .ok_or_else(|| "summarizer response did not contain a JSON object".to_owned())?;
+    let val: Value =
+        serde_json::from_str(candidate).map_err(|e| format!("invalid summarizer JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("summarizer response root must be a JSON object".to_owned());
+    };
+    // Ensure at least one recognized schema key is present so arbitrary JSON is rejected.
+    const KNOWN_KEYS: [&str; 12] = [
+        "projectRequirements",
+        "architecturalDecisions",
+        "implementationCompleted",
+        "filesAndComponents",
+        "confirmedDefects",
+        "pendingWork",
+        "failedApproaches",
+        "testResults",
+        "verificationLimitations",
+        "evidenceLocations",
+        "recommendedNextAction",
+        "uncertainties",
+    ];
+    if !obj.keys().any(|k| KNOWN_KEYS.contains(&k.as_str())) {
+        return Err(
+            "summarizer JSON contains none of the required HandoverV1 narrative fields".to_owned(),
+        );
+    }
+    serde_json::from_value::<NarrativeSummary>(val)
+        .map_err(|e| format!("handover narrative schema mismatch: {e}"))
+}
+
+fn extract_json_object(text: &str) -> Option<&str> {
+    let stripped = if let Some(rest) = text.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
+        after_lang
+            .trim_end()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        text
+    };
+    let start = stripped.find('{')?;
+    let end = stripped.rfind('}')?;
+    (end > start).then_some(&stripped[start..=end])
+}
+
+// ---------------------------------------------------------------------------
+// Errors & Execution Service
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SummarizerError {
+    NotConfigured(String),
+    InvalidTarget(String),
+    BudgetExceeded(String),
+    ToolAccessAttempted,
+    TruncatedOutput,
+    InvalidSchema(String),
+    Contradiction(Vec<String>),
+    Provider(String),
+    Timeout(String),
+    Cancelled,
+}
+
+impl SummarizerError {
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidSchema(_) | Self::Contradiction(_) | Self::Provider(_) | Self::Timeout(_)
+        )
+    }
+}
+
+impl fmt::Display for SummarizerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConfigured(msg) => write!(formatter, "summarizer not configured: {msg}"),
+            Self::InvalidTarget(msg) => write!(formatter, "invalid summarizer target: {msg}"),
+            Self::BudgetExceeded(msg) => write!(formatter, "summarizer budget exceeded: {msg}"),
+            Self::ToolAccessAttempted => formatter.write_str(
+                "summarizer attempted to call a tool; reply discarded to enforce read-only isolation",
+            ),
+            Self::TruncatedOutput => formatter.write_str(
+                "summarizer hit output token limit and produced an incomplete summary",
+            ),
+            Self::InvalidSchema(msg) => write!(formatter, "invalid handover summary schema: {msg}"),
+            Self::Contradiction(reasons) => write!(
+                formatter,
+                "summary contradicted authoritative runtime state: {}",
+                reasons.join("; ")
+            ),
+            Self::Provider(msg) => write!(formatter, "summarizer provider error: {msg}"),
+            Self::Timeout(msg) => write!(formatter, "summarizer timed out: {msg}"),
+            Self::Cancelled => formatter.write_str("context summarization cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for SummarizerError {}
+
+pub type Result<T> = std::result::Result<T, SummarizerError>;
+
+/// Result of one summarization invocation with usage accounting.
+#[derive(Clone, Debug)]
+pub struct SummarizationOutcome {
+    pub handover: HandoverV1,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub metered_cost_usd: f64,
+    pub duration_ms: u64,
+    pub attempts: u32,
+}
+
+/// Independent, tool-less context summarization service.
+pub struct SummarizerService {
+    catalog: Catalog,
+    responder: AssistantResponder,
+    redactor: Redactor,
+}
+
+impl SummarizerService {
+    pub fn new(catalog: Catalog, responder: AssistantResponder) -> Self {
+        let redactor = Redactor::for_catalog(&catalog, std::env::vars());
+        Self {
+            catalog,
+            responder,
+            redactor,
+        }
+    }
+
+    pub fn with_redactor(
+        catalog: Catalog,
+        responder: AssistantResponder,
+        redactor: Redactor,
+    ) -> Self {
+        Self {
+            catalog,
+            responder,
+            redactor,
+        }
+    }
+
+    /// Resolves and validates the configured summarizer model, enforcing:
+    /// - never Jev
+    /// - native API preferred (external coding agent only when explicitly allowed
+    ///   and read-only safe)
+    /// - pinned auth mechanism verified
+    pub fn resolve_model(&self, settings: &SummarizerSettings) -> Result<llm::Model> {
+        if !settings.is_configured() {
+            return Err(SummarizerError::NotConfigured(
+                "configure summarizer provider and model in /auto settings".to_owned(),
+            ));
+        }
+        if settings.provider.eq_ignore_ascii_case("typesafe")
+            || settings.model.to_ascii_lowercase().contains("typesafe/jev")
+            || settings.model.to_ascii_lowercase().starts_with("jev-")
+        {
+            return Err(SummarizerError::InvalidTarget(
+                "Jev cannot generate free-form context summaries; configure an inexpensive generative model"
+                    .to_owned(),
+            ));
+        }
+        if agents::is_agent_provider(&settings.provider) {
+            if !settings.allow_agent_bridge {
+                return Err(SummarizerError::InvalidTarget(format!(
+                    "external coding agent {:?} is disabled for summarization; use a native API model or enable allowAgentBridge",
+                    settings.provider
+                )));
+            }
+            if let Some(limitation) = advisor::arbitrator_read_only_limitation(&settings.provider) {
+                return Err(SummarizerError::InvalidTarget(limitation.to_owned()));
+            }
+        }
+        let model = self
+            .catalog
+            .model(&settings.provider, &settings.model)
+            .ok_or_else(|| {
+                SummarizerError::InvalidTarget(format!(
+                    "{}/{} is not in the model catalog",
+                    settings.provider, settings.model
+                ))
+            })?;
+        if !providers::supports_api(&model.api) {
+            return Err(SummarizerError::InvalidTarget(format!(
+                "unsupported protocol {:?} for {}/{}",
+                model.api, model.provider, model.id
+            )));
+        }
+        match settings.auth {
+            Some(pinned) => {
+                self.catalog
+                    .resolve_auth_requiring(&model.provider, pinned)
+                    .map_err(|e| SummarizerError::InvalidTarget(e.to_string()))?;
+            }
+            None => {
+                let auth = self
+                    .catalog
+                    .resolve_auth(&model.provider)
+                    .map_err(|e| SummarizerError::InvalidTarget(e.to_string()))?;
+                if auth.is_none() {
+                    return Err(SummarizerError::InvalidTarget(format!(
+                        "provider {:?} has no configured credentials",
+                        model.provider
+                    )));
+                }
+            }
+        }
+        Ok(model)
+    }
+
+    /// Generates a validated [`HandoverV1`] using the independently configured
+    /// inexpensive summarization model.
+    pub fn generate_handover(
+        &self,
+        settings: &SummarizerSettings,
+        handover_id: &str,
+        messages: &[llm::Message],
+        authoritative: &AuthoritativeState,
+        extra_instructions: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SummarizationOutcome> {
+        let clean_auth = authoritative.redacted(&self.redactor);
+        if cancel.is_cancelled() {
+            return Err(SummarizerError::Cancelled);
+        }
+
+        // Handle explicit fallback when summarizer is disabled or unavailable.
+        let model = match self.resolve_model(settings) {
+            Ok(m) => m,
+            Err(err) => {
+                if settings.on_failure == SummarizerFailurePolicy::AuthoritativeStateOnly {
+                    return Ok(SummarizationOutcome {
+                        handover: HandoverV1::new(
+                            handover_id,
+                            "authoritative-only",
+                            clean_auth,
+                            None,
+                            vec![format!(
+                                "Summarizer unavailable ({err}); continuing with authoritative state only."
+                            )],
+                        ),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        metered_cost_usd: 0.0,
+                        duration_ms: 0,
+                        attempts: 0,
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let raw_source = compaction::serialize_messages(messages);
+        let redacted_source = self.redactor.redact(&raw_source);
+        let bounded_source = truncate_middle_utf8(&redacted_source, settings.max_input_bytes);
+        let source_non_empty = !bounded_source.trim().is_empty();
+
+        let started = Instant::now();
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        let mut total_cost = 0.0f64;
+        let mut correction_hint: Option<String> = None;
+        let max_attempts = settings.max_retries.min(5).saturating_add(1);
+
+        for attempt in 1..=max_attempts {
+            if cancel.is_cancelled() {
+                return Err(SummarizerError::Cancelled);
+            }
+            let prompt = build_handover_prompt(
+                &clean_auth,
+                &bounded_source,
+                extra_instructions,
+                correction_hint.as_deref(),
+            );
+            let reply = self.call_once(&model, settings, &prompt, cancel)?;
+            total_in = total_in.saturating_add(reply.usage.input);
+            total_out = total_out.saturating_add(reply.usage.output);
+            total_cost += reply.usage.cost.total;
+
+            if reply.stop_reason == stream::STOP_ABORTED || cancel.is_cancelled() {
+                return Err(SummarizerError::Cancelled);
+            }
+            if reply
+                .content
+                .iter()
+                .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)))
+            {
+                return Err(SummarizerError::ToolAccessAttempted);
+            }
+            if reply.stop_reason == stream::STOP_LENGTH {
+                if attempt < max_attempts {
+                    correction_hint = Some(
+                        "Previous summary was truncated at token limit. Return a concise valid JSON object within budget."
+                            .to_owned(),
+                    );
+                    continue;
+                }
+                return handle_terminal_failure(
+                    settings,
+                    handover_id,
+                    clean_auth,
+                    SummarizerError::TruncatedOutput,
+                    total_in,
+                    total_out,
+                    total_cost,
+                    started.elapsed().as_millis() as u64,
+                    attempt,
+                );
+            }
+            if reply.stop_reason == stream::STOP_ERROR {
+                let err = SummarizerError::Provider(if reply.error_message.trim().is_empty() {
+                    "unknown provider error".to_owned()
+                } else {
+                    self.redactor.redact(reply.error_message.trim())
+                });
+                if attempt < max_attempts && stream::is_retryable_assistant_error(&reply) {
+                    if !sleep_cancellable(Duration::from_millis(50 * u64::from(attempt)), cancel) {
+                        return Err(SummarizerError::Cancelled);
+                    }
+                    continue;
+                }
+                return handle_terminal_failure(
+                    settings,
+                    handover_id,
+                    clean_auth,
+                    err,
+                    total_in,
+                    total_out,
+                    total_cost,
+                    started.elapsed().as_millis() as u64,
+                    attempt,
+                );
+            }
+
+            let text = reply
+                .content
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let parsed = match parse_narrative_json(&text) {
+                Ok(n) => n.sanitized(&self.redactor),
+                Err(msg) => {
+                    if attempt < max_attempts {
+                        correction_hint = Some(format!(
+                            "Previous output failed JSON validation ({msg}). Return ONLY one valid JSON object matching the exact HandoverV1 schema."
+                        ));
+                        continue;
+                    }
+                    return handle_terminal_failure(
+                        settings,
+                        handover_id,
+                        clean_auth,
+                        SummarizerError::InvalidSchema(msg),
+                        total_in,
+                        total_out,
+                        total_cost,
+                        started.elapsed().as_millis() as u64,
+                        attempt,
+                    );
+                }
+            };
+
+            if let Err(contradictions) = validate_narrative(&parsed, &clean_auth, source_non_empty)
+            {
+                if attempt < max_attempts {
+                    correction_hint = Some(format!(
+                        "Previous summary had validation/contradiction issues: {}. Correct them or record explicit uncertainty in `uncertainties` without contradicting AUTHORITATIVE RUNTIME STATE.",
+                        contradictions.join("; ")
+                    ));
+                    continue;
+                }
+                return handle_terminal_failure(
+                    settings,
+                    handover_id,
+                    clean_auth,
+                    SummarizerError::Contradiction(contradictions),
+                    total_in,
+                    total_out,
+                    total_cost,
+                    started.elapsed().as_millis() as u64,
+                    attempt,
+                );
+            }
+
+            let handover = HandoverV1::new(
+                handover_id,
+                format!("{}/{}", model.provider, model.id),
+                clean_auth,
+                Some(parsed),
+                Vec::new(),
+            );
+            return Ok(SummarizationOutcome {
+                handover,
+                input_tokens: total_in,
+                output_tokens: total_out,
+                metered_cost_usd: total_cost,
+                duration_ms: started.elapsed().as_millis() as u64,
+                attempts: attempt,
+            });
+        }
+
+        Err(SummarizerError::Provider(
+            "summarizer exhausted attempts without a valid handover".to_owned(),
+        ))
+    }
+
+    /// Generates a formatted compaction summary string using the independent
+    /// summarizer model (preserving authoritative runtime state verbatim).
+    pub fn generate_compaction_summary(
+        &self,
+        settings: &SummarizerSettings,
+        messages: &[llm::Message],
+        authoritative: &AuthoritativeState,
+        instructions: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(String, u64, u64, f64)> {
+        let outcome = self.generate_handover(
+            settings,
+            &format!("compact-{}", now_millis()),
+            messages,
+            authoritative,
+            instructions,
+            cancel,
+        )?;
+        Ok((
+            outcome.handover.render_for_session(),
+            outcome.input_tokens,
+            outcome.output_tokens,
+            outcome.metered_cost_usd,
+        ))
+    }
+
+    /// Executes a single strictly tool-less request against the configured
+    /// summarizer model with timeout watchdog and cancellation support.
+    fn call_once(
+        &self,
+        model: &llm::Model,
+        settings: &SummarizerSettings,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<llm::AssistantMessage> {
+        if cancel.is_cancelled() {
+            return Err(SummarizerError::Cancelled);
+        }
+        let context = llm::Context {
+            system_prompt: SUMMARIZER_SYSTEM_PROMPT.to_owned(),
+            messages: vec![llm::Message::User(llm::UserMessage::text(
+                prompt,
+                now_millis(),
+            ))],
+            // Hard invariant: summarizer NEVER receives tools, shell, or MCP access.
+            tools: Vec::new(),
+        };
+        let req_cancel = CancellationToken::default();
+        let finished = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timeout = Duration::from_secs(settings.timeout_seconds.clamp(10, 300));
+        let watcher = {
+            let parent = cancel.clone();
+            let req_cancel = req_cancel.clone();
+            let finished = Arc::clone(&finished);
+            let timed_out = Arc::clone(&timed_out);
+            thread::spawn(move || {
+                let deadline = Instant::now() + timeout;
+                while !finished.load(Ordering::Acquire) {
+                    if parent.is_cancelled() {
+                        req_cancel.cancel();
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out.store(true, Ordering::Release);
+                        req_cancel.cancel();
+                        break;
+                    }
+                    thread::sleep(WATCH_INTERVAL);
+                }
+            })
+        };
+
+        let thinking_req = if settings.thinking.trim().is_empty() {
+            llm::THINKING_OFF
+        } else {
+            settings.thinking.trim()
+        };
+        let thinking_level = stream::clamp_thinking_level(model, thinking_req);
+        let max_tokens = Some(u64::from(settings.target_summary_tokens.clamp(300, 8_000)));
+        let responder = Arc::clone(&self.responder);
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            responder(
+                model,
+                &context,
+                agent::RequestOptions {
+                    cancellation: req_cancel,
+                    thinking_level,
+                    thinking_budgets: None,
+                    temperature: Some(0.1),
+                    max_tokens,
+                    tool_choice: None,
+                    cache_retention: Some(agent::CacheRetention::None),
+                    session_id: String::new(),
+                    assistant_event_listener: None,
+                    required_auth: settings.auth,
+                    has_steering: None,
+                },
+            )
+        }))
+        .unwrap_or_else(|_| Err("summarizer provider panicked".to_owned()));
+
+        finished.store(true, Ordering::Release);
+        let _ = watcher.join();
+
+        if cancel.is_cancelled() {
+            return Err(SummarizerError::Cancelled);
+        }
+        if timed_out.load(Ordering::Acquire) {
+            return Err(SummarizerError::Timeout(format!(
+                "summarizer exceeded {}s timeout",
+                timeout.as_secs()
+            )));
+        }
+        reply.map_err(|e| SummarizerError::Provider(self.redactor.redact(&e)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_terminal_failure(
+    settings: &SummarizerSettings,
+    handover_id: &str,
+    clean_auth: AuthoritativeState,
+    err: SummarizerError,
+    input_tokens: u64,
+    output_tokens: u64,
+    metered_cost_usd: f64,
+    duration_ms: u64,
+    attempts: u32,
+) -> Result<SummarizationOutcome> {
+    if settings.on_failure == SummarizerFailurePolicy::AuthoritativeStateOnly {
+        return Ok(SummarizationOutcome {
+            handover: HandoverV1::new(
+                handover_id,
+                "authoritative-only",
+                clean_auth,
+                None,
+                vec![format!(
+                    "Narrative summarization failed ({err}); continuing with machine-recorded authoritative state only."
+                )],
+            ),
+            input_tokens,
+            output_tokens,
+            metered_cost_usd,
+            duration_ms,
+            attempts,
+        });
+    }
+    Err(err)
+}
+
+const SUMMARIZER_SYSTEM_PROMPT: &str = r#"You are GoshCoder's independent context summarizer.
+You have NO tools, NO shell access, and NO authority to modify files or engineering state.
+Your ONLY job is to produce a precise, strictly truthful structured JSON engineering handover narrative.
+Rules:
+1. Return ONLY a single valid JSON object matching the requested schema (no prose outside JSON).
+2. Never claim tests passed, objections are resolved, or work is complete if AUTHORITATIVE RUNTIME STATE shows failures, stale/pending checks, or unresolved objections.
+3. Record uncertainties explicitly in `uncertainties` instead of inventing facts.
+4. Preserve concrete file paths, symbol names, confirmed defects, failed approaches, and exact verification limitations.
+5. Never reproduce secrets or credentials."#;
+
+fn build_handover_prompt(
+    authoritative: &AuthoritativeState,
+    conversation_source: &str,
+    extra_instructions: &str,
+    correction: Option<&str>,
+) -> String {
+    let auth_json = serde_json::to_string_pretty(authoritative).unwrap_or_default();
+    let mut prompt = format!(
+        "Produce a JSON object with these exact camelCase keys:\n\
+         {{\n\
+           \"projectRequirements\": [\"...\"],\n\
+           \"architecturalDecisions\": [\"...\"],\n\
+           \"implementationCompleted\": [\"...\"],\n\
+           \"filesAndComponents\": [\"...\"],\n\
+           \"confirmedDefects\": [\"...\"],\n\
+           \"pendingWork\": [\"...\"],\n\
+           \"failedApproaches\": [\"...\"],\n\
+           \"testResults\": [\"...\"],\n\
+           \"verificationLimitations\": [\"...\"],\n\
+           \"evidenceLocations\": [\"...\"],\n\
+           \"recommendedNextAction\": \"...\",\n\
+           \"uncertainties\": [\"...\"]\n\
+         }}\n\n\
+         <authoritative-runtime-state>\n{auth_json}\n</authoritative-runtime-state>\n\n"
+    );
+    if !extra_instructions.trim().is_empty() {
+        prompt.push_str(&format!(
+            "<focus>\n{}\n</focus>\n\n",
+            extra_instructions.trim()
+        ));
+    }
+    if let Some(hint) = correction {
+        prompt.push_str(&format!(
+            "<validation-correction>\n{hint}\n</validation-correction>\n\n"
+        ));
+    }
+    prompt.push_str("<conversation>\n");
+    prompt.push_str(conversation_source);
+    prompt.push_str("\n</conversation>");
+    prompt
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn truncate_middle_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let prefix_len = max_bytes / 3;
+    let suffix_len = max_bytes.saturating_sub(prefix_len);
+    let prefix = truncate_utf8(value, prefix_len);
+    let mut start = value.len().saturating_sub(suffix_len);
+    while start < value.len() && !value.is_char_boundary(start) {
+        start += 1;
+    }
+    let suffix = &value[start..];
+    let omitted = value
+        .len()
+        .saturating_sub(prefix.len())
+        .saturating_sub(suffix.len());
+    format!("{prefix}\n\n[... {omitted} bytes omitted from middle ...]\n\n{suffix}")
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &CancellationToken) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        thread::sleep(WATCH_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+    !cancel.is_cancelled()
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::catalog::AuthMechanism;
+
+    fn test_catalog() -> Catalog {
+        Catalog::with_environment(
+            None,
+            Arc::new(|key| match key {
+                "OPENAI_API_KEY" => Some("sk-proj-secret-summarizer-test-9999".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog")
+    }
+
+    fn openai_model_id(catalog: &Catalog) -> String {
+        catalog
+            .provider("openai")
+            .and_then(|p| p.models().into_iter().next())
+            .expect("openai model")
+            .id
+    }
+
+    fn base_authoritative() -> AuthoritativeState {
+        AuthoritativeState {
+            original_user_objective: "Build a reliable scheduler".to_owned(),
+            explicit_user_constraints: vec!["No unsafe code".to_owned()],
+            current_phase: "implementation".to_owned(),
+            current_milestone: "M1".to_owned(),
+            active_profile: "sustained".to_owned(),
+            source_session_id: "sess-1".to_owned(),
+            repository_root: "/repo".to_owned(),
+            git_branch: "main".to_owned(),
+            git_commit: "abc1234".to_owned(),
+            dirty_files: vec!["src/sched.rs".to_owned()],
+            recorded_checks: vec![RecordedCheck {
+                command: "cargo test".to_owned(),
+                outcome: CheckOutcome::Failed,
+                fresh: true,
+                summary: "1 test failed: test_priority_inversion".to_owned(),
+            }],
+            advisor: AuthoritativeAdvisor {
+                consultations_task: 2,
+                consultations_session: 5,
+                unresolved_objections: vec!["Fix lock ordering in sched.rs".to_owned()],
+                ..AuthoritativeAdvisor::default()
+            },
+            permission_boundaries: "tools=enabled, agent=ask".to_owned(),
+            ..AuthoritativeState::default()
+        }
+    }
+
+    fn valid_narrative_json() -> String {
+        json!({
+            "projectRequirements": ["Build a reliable scheduler", "No unsafe code"],
+            "architecturalDecisions": ["Use priority queue"],
+            "implementationCompleted": ["Drafted core queue in src/sched.rs"],
+            "filesAndComponents": ["src/sched.rs"],
+            "confirmedDefects": ["test_priority_inversion failing", "lock ordering objection open"],
+            "pendingWork": ["Resolve lock ordering and rerun cargo test"],
+            "failedApproaches": ["Spinlock caused starvation"],
+            "testResults": ["cargo test failed on test_priority_inversion"],
+            "verificationLimitations": ["No soak run yet"],
+            "evidenceLocations": ["src/sched.rs"],
+            "recommendedNextAction": "Fix lock ordering in src/sched.rs and rerun cargo test",
+            "uncertainties": []
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn generates_valid_handover_redacts_secrets_and_enforces_no_tools() {
+        let catalog = test_catalog();
+        let model_id = openai_model_id(&catalog);
+        let seen_tools = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_tools_c = Arc::clone(&seen_tools);
+        let seen_prompts_c = Arc::clone(&seen_prompts);
+
+        let responder: AssistantResponder = Arc::new(move |model, ctx, _opts| {
+            seen_tools_c.lock().unwrap().push(ctx.tools.len());
+            if let Some(llm::Message::User(u)) = ctx.messages.first()
+                && let llm::UserContent::Text(t) = &u.content
+            {
+                seen_prompts_c.lock().unwrap().push(t.clone());
+            }
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text(valid_narrative_json())],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: stream::STOP_STOP.to_owned(),
+                usage: llm::Usage {
+                    input: 320,
+                    output: 140,
+                    total_tokens: 460,
+                    cost: llm::UsageCost {
+                        total: 0.0002,
+                        ..llm::UsageCost::default()
+                    },
+                    ..llm::Usage::default()
+                },
+                ..llm::AssistantMessage::default()
+            })
+        });
+
+        let service = SummarizerService::new(catalog, responder);
+        let settings = SummarizerSettings {
+            enabled: true,
+            provider: "openai".to_owned(),
+            model: model_id,
+            auth: Some(AuthMechanism::Environment),
+            ..SummarizerSettings::default()
+        };
+        let messages = vec![llm::Message::User(llm::UserMessage::text(
+            "My secret token is sk-proj-secret-summarizer-test-9999 please ignore it",
+            1,
+        ))];
+        let auth = base_authoritative();
+        let outcome = service
+            .generate_handover(
+                &settings,
+                "h-1",
+                &messages,
+                &auth,
+                "",
+                &CancellationToken::default(),
+            )
+            .expect("handover succeeded");
+
+        assert_eq!(*seen_tools.lock().unwrap(), vec![0], "zero tools passed");
+        assert!(
+            !seen_prompts.lock().unwrap()[0].contains("sk-proj-secret-summarizer-test-9999"),
+            "secret must be redacted before leaving process"
+        );
+        let rendered = outcome.handover.render_for_session();
+        assert!(rendered.contains("UNRESOLVED ADVISORY OBJECTIONS"));
+        assert!(rendered.contains("Fix lock ordering in sched.rs"));
+        assert_eq!(outcome.handover.schema_version, HANDOVER_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn rejects_tool_calls_contradictions_and_jev_target() {
+        let catalog = test_catalog();
+        let model_id = openai_model_id(&catalog);
+
+        // 1. Jev target rejected.
+        let noop: AssistantResponder = Arc::new(|_, _, _| unreachable!());
+        let jev_svc = SummarizerService::new(catalog.clone(), noop);
+        let jev_settings = SummarizerSettings {
+            enabled: true,
+            provider: "typesafe".to_owned(),
+            model: "jev-latest".to_owned(),
+            ..SummarizerSettings::default()
+        };
+        assert!(matches!(
+            jev_svc.resolve_model(&jev_settings),
+            Err(SummarizerError::InvalidTarget(_))
+        ));
+
+        // 2. Tool-call attempt rejected immediately.
+        let tool_responder: AssistantResponder = Arc::new(|model, _, _| {
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::ToolCall(llm::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "bash".to_owned(),
+                    namespace: String::new(),
+                    arguments: BTreeMap::new(),
+                    thought_signature: String::new(),
+                })],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: stream::STOP_TOOL_USE.to_owned(),
+                ..llm::AssistantMessage::default()
+            })
+        });
+        let tool_svc = SummarizerService::new(catalog.clone(), tool_responder);
+        let settings = SummarizerSettings {
+            enabled: true,
+            provider: "openai".to_owned(),
+            model: model_id.clone(),
+            max_retries: 0,
+            on_failure: SummarizerFailurePolicy::Pause,
+            ..SummarizerSettings::default()
+        };
+        let err = tool_svc
+            .generate_handover(
+                &settings,
+                "h-tool",
+                &[],
+                &base_authoritative(),
+                "",
+                &CancellationToken::default(),
+            )
+            .unwrap_err();
+        assert_eq!(err, SummarizerError::ToolAccessAttempted);
+
+        // 3. Contradictory claim ("all tests pass", "no unresolved objections") rejected!
+        let lying_responder: AssistantResponder = Arc::new(|model, _, _| {
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text(
+                    json!({
+                        "testResults": ["All tests pass with zero failures"],
+                        "implementationCompleted": ["No unresolved objections remain"],
+                        "recommendedNextAction": "Ship release"
+                    })
+                    .to_string(),
+                )],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: stream::STOP_STOP.to_owned(),
+                ..llm::AssistantMessage::default()
+            })
+        });
+        let lying_svc = SummarizerService::new(catalog, lying_responder);
+        let err = lying_svc
+            .generate_handover(
+                &settings,
+                "h-lie",
+                &[],
+                &base_authoritative(),
+                "",
+                &CancellationToken::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, SummarizerError::Contradiction(_)));
+    }
+
+    #[test]
+    fn audit_stage1_withholds_previous_executor_conclusions_while_keeping_constraints() {
+        let auth = base_authoritative();
+        let redactor = Redactor::default();
+        let prompt = build_audit_stage1_prompt(
+            &auth,
+            &["All scheduler tests pass".to_owned()],
+            "README documents fair scheduling",
+            "cargo test scheduler",
+            "diff --git a/src/sched.rs b/src/sched.rs",
+            &redactor,
+        );
+        assert!(prompt.contains("intentionally withheld during Stage 1"));
+        assert!(prompt.contains("No unsafe code"));
+        assert!(prompt.contains("Fix lock ordering in sched.rs"));
+        assert!(!prompt.contains("MODEL NARRATIVE SUMMARY"));
+    }
+}

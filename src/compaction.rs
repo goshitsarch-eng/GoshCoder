@@ -154,6 +154,50 @@ pub fn compact_with_summaries(
     })
 }
 
+/// Applies a precomputed summary produced by an external/independent
+/// summarization service (such as Auto Mode's configured inexpensive
+/// summarizer) while retaining the same atomic transcript cut and cumulative
+/// cost preservation as [`compact_with_summaries`].
+pub fn compact_with_precomputed_summary(
+    agent: &agent::Agent,
+    summary: String,
+    summaries: &[agent::CompactionInfo],
+) -> Result<Outcome> {
+    if !agent.can_compact() {
+        return Err(CompactionError::Busy);
+    }
+    if summary.trim().is_empty() {
+        return Err(CompactionError::Summary(
+            "precomputed summary must not be empty".to_owned(),
+        ));
+    }
+    let state = agent.state();
+    let cut = cut_index(&state.messages, state.model.context_window);
+    if cut == 0 {
+        return Err(CompactionError::InsufficientHistory);
+    }
+    let retained = state.messages[cut..].to_vec();
+    let tokens_before = estimate_messages_tokens(&state.messages);
+    let marker = summary_message(&summary, now_millis());
+    agent.compact_if_unchanged(
+        state.messages.len(),
+        marker,
+        retained.clone(),
+        agent::CompactionInfo {
+            summary,
+            tokens_before,
+            cost_before: conversation_cost(&state.messages, summaries),
+            retained_messages: retained.len(),
+            timestamp: now_millis(),
+        },
+    )?;
+    Ok(Outcome {
+        messages_before: state.messages.len(),
+        retained_messages: retained.len(),
+        tokens_before,
+    })
+}
+
 /// Runs compaction only once context use approaches the selected model's limit.
 ///
 /// Usable before a prompt and, from an [`agent::PrepareNextTurn`] hook,

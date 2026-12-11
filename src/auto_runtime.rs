@@ -1,0 +1,2635 @@
+//! Live session runtime for GoshCoder Auto Mode.
+//!
+//! Coordinates the structured Jev [`DecisionEngine`], independent
+//! [`SummarizerService`], persistent [`PersistedAutoState`], and transactional
+//! model/session switching across GoshCoder's existing [`SessionRuntime`],
+//! [`AdvisorRuntime`], [`RalphRuntime`], and [`agents::Bridge`].
+//!
+//! Design guarantees:
+//! - **Zero overhead when Manual:** [`AutoRuntime::is_active`] checks a single
+//!   relaxed atomic mode flag before touching locks, files, or HTTP.
+//! - **Exclusive transactional switching:** a non-blocking `try_lock` mutex
+//!   prevents concurrent transitions or duplicate execution.
+//! - **Strict preservation of authoritative state:** switching profiles or
+//!   rotating sessions never resets usage budgets, Ralph iterations, or
+//!   unresolved advisory objections, and never deletes archived session files.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::json;
+
+use crate::{
+    advisor::{self, Redactor, Scope},
+    advisor_runtime::AdvisorRuntime,
+    agent::{AssistantResponder, CancellationToken},
+    agents,
+    auto_config::{
+        AutoSettings, AutoStore, ContextStrategy, EngineeringProfile, OperatingMode,
+        PortableAutoBundle, RoleTarget, ValidationIssue, validate_settings,
+    },
+    auto_lifecycle::{
+        ArchivedSessionRecord, CUSTOM_TYPE, ClassificationInput, DecisionHistoryEntry,
+        DecisionTrigger, LifecyclePhase, OrchestrationPlan, PendingTransition, PersistedAutoState,
+        RecoveryOutcome, TransitionStage, TransitionTransaction, check_decision_gate,
+        classify_and_plan_checkpoint, classify_and_plan_initial, explain_history_entry,
+        is_periodic_audit_due, load_workspace_state, save_workspace_state,
+    },
+    catalog::Catalog,
+    compaction,
+    decision::{
+        Answer, DecisionBackend, DecisionEngine, DecisionRequest, HttpJevBackend, NoulCriteria,
+        Question,
+    },
+    llm,
+    ralph::{self, LoopStatus},
+    ralph_runtime::RalphRuntime,
+    session::{SessionCustomRecorder, SessionNoticeSender, SessionRuntime},
+    stream,
+    summarizer::{
+        AuthoritativeRalph, AuthoritativeState, HandoverV1, SummarizerService,
+        build_audit_stage1_prompt, build_audit_stage2_prompt,
+    },
+};
+
+/// Notice kind emitted by Auto Mode in the session transcript.
+pub const NOTICE_KIND: &str = "Auto";
+
+/// Snapshot of Auto Mode status for sidebar rendering, `/auto status`, and panels.
+#[derive(Clone, Debug)]
+pub struct AutoOverview {
+    pub settings: AutoSettings,
+    pub mode: OperatingMode,
+    pub phase: LifecyclePhase,
+    pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub active_profile: String,
+    pub current_category: Option<String>,
+    pub current_complexity: Option<u8>,
+    pub active_executor: String,
+    pub active_advisor: String,
+    pub active_arbitrator: String,
+    pub ralph_summary: String,
+    pub decision_engine: String,
+    pub summarizer: String,
+    pub last_decision: Option<DecisionHistoryEntry>,
+    pub pending_transition: Option<PendingTransition>,
+    pub context_rotations: u32,
+    pub audits_completed: u32,
+    pub open_audit_findings: usize,
+    pub hardening_cycles: u32,
+    pub escalations: u32,
+    pub decisions_task: u32,
+    pub decisions_session: u32,
+    pub summarizations_task: u32,
+    pub total_metered_cost_usd: f64,
+    pub decision_cost_usd: f64,
+    pub summarizer_cost_usd: f64,
+    pub next_checkpoint: String,
+    pub user_override_profile: Option<String>,
+    pub user_override_phase: Option<LifecyclePhase>,
+    pub archived_sessions_count: usize,
+}
+
+/// Connectivity test report returned by `/auto test`.
+#[derive(Clone, Debug)]
+pub struct ConnectionTestReport {
+    pub decision_ok: bool,
+    pub decision_summary: String,
+    pub summarizer_checked: bool,
+    pub summarizer_ok: bool,
+    pub summarizer_summary: String,
+    pub validation_issues: Vec<ValidationIssue>,
+}
+
+/// Result of handling a user prompt before submitting to the executor.
+#[derive(Clone, Debug)]
+pub enum PromptHookResult {
+    /// Proceed immediately with user prompt (Manual mode, continuation, or applied Full Auto plan).
+    Proceed {
+        applied_plan: Option<OrchestrationPlan>,
+        notices: Vec<String>,
+    },
+    /// Assisted Auto staged a consequential plan waiting for user approval (`/auto approve` / `/auto resume` / `/auto reject`).
+    AwaitingApproval {
+        plan: OrchestrationPlan,
+        summary: String,
+    },
+    /// Auto Mode paused because policy or low-confidence/budget gate blocked automatic execution.
+    Paused {
+        reason: String,
+        plan: Option<OrchestrationPlan>,
+    },
+}
+
+/// Shadow evaluation result for one historical user prompt.
+#[derive(Clone, Debug)]
+pub struct ShadowEvalItem {
+    pub index: usize,
+    pub prompt_preview: String,
+    pub plan: OrchestrationPlan,
+}
+
+type CachedEngine = Arc<Mutex<Option<(String, Arc<DecisionEngine>)>>>;
+
+/// Session-owned Auto Mode runtime.
+#[derive(Clone)]
+pub struct AutoRuntime {
+    agent_dir: PathBuf,
+    workspace_root: PathBuf,
+    catalog: Catalog,
+    responder: AssistantResponder,
+    notices: SessionNoticeSender,
+    recorder: SessionCustomRecorder,
+    /// Fast-path atomic encoding of `OperatingMode` (0=Manual, 1=Assisted, 2=Full).
+    mode_atomic: Arc<AtomicU8>,
+    store: Arc<Mutex<AutoStore>>,
+    state: Arc<Mutex<PersistedAutoState>>,
+    /// Optional injected backend for deterministic unit/integration tests.
+    backend_override: Arc<Mutex<Option<Arc<dyn DecisionBackend>>>>,
+    /// Cached decision engine rebuilt when decision settings change.
+    engine: CachedEngine,
+    /// Exclusive lock preventing simultaneous overlapping transitions.
+    transition_lock: Arc<Mutex<()>>,
+    /// Active cancellation token for in-flight classification/summarization/transition.
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl AutoRuntime {
+    /// Creates a new `AutoRuntime` for a workspace, loading two-layer settings
+    /// and recovering any interrupted transition deterministically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        agent_dir: PathBuf,
+        workspace_root: PathBuf,
+        project_trusted: bool,
+        catalog: Catalog,
+        responder: AssistantResponder,
+        notices: SessionNoticeSender,
+        recorder: SessionCustomRecorder,
+        mode_override: Option<OperatingMode>,
+    ) -> Self {
+        let store = AutoStore::load(&agent_dir, Some(&workspace_root), project_trusted);
+        for warning in store.warnings() {
+            notices.push(NOTICE_KIND, warning.clone());
+        }
+        let mut settings = store.settings();
+        if let Some(m) = mode_override {
+            settings.mode = m;
+        }
+        let (mut state, load_warning) = load_workspace_state(&agent_dir, &workspace_root);
+        if let Some(warn) = load_warning {
+            notices.push(NOTICE_KIND, warn);
+        }
+        let recovery = state.recover_interrupted_transition();
+        if recovery != RecoveryOutcome::Clean {
+            notices.push(NOTICE_KIND, format!("Recovery: {recovery}"));
+            let _ = save_workspace_state(&agent_dir, &workspace_root, &state);
+        }
+
+        let mode_code = encode_mode(settings.mode);
+        Self {
+            agent_dir,
+            workspace_root,
+            catalog,
+            responder,
+            notices,
+            recorder,
+            mode_atomic: Arc::new(AtomicU8::new(mode_code)),
+            store: Arc::new(Mutex::new(store)),
+            state: Arc::new(Mutex::new(state)),
+            backend_override: Arc::new(Mutex::new(None)),
+            engine: Arc::new(Mutex::new(None)),
+            transition_lock: Arc::new(Mutex::new(())),
+            active_cancel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Ultra-fast check: false in Manual Mode (zero locks, zero allocations).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.mode_atomic.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn mode(&self) -> OperatingMode {
+        decode_mode(self.mode_atomic.load(Ordering::Acquire))
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// Injects a custom [`DecisionBackend`] (used by tests and offline simulations).
+    pub fn set_decision_backend_override(&self, backend: Option<Arc<dyn DecisionBackend>>) {
+        *lock(&self.backend_override) = backend;
+        *lock(&self.engine) = None;
+    }
+
+    /// Cancels any in-flight classification, summarization, or transition.
+    pub fn cancel(&self) -> bool {
+        if let Some(token) = lock(&self.active_cancel).as_ref() {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reloads two-layer config store when project `/trust` changes.
+    pub fn reload_trust(&self, project_trusted: bool) {
+        let store = AutoStore::load(&self.agent_dir, Some(&self.workspace_root), project_trusted);
+        let mode = store.settings().mode;
+        *lock(&self.store) = store;
+        self.mode_atomic.store(encode_mode(mode), Ordering::Release);
+        *lock(&self.engine) = None;
+    }
+
+    /// Returns effective merged [`AutoSettings`].
+    pub fn settings(&self) -> AutoSettings {
+        let mut s = lock(&self.store).settings();
+        s.mode = self.mode();
+        s
+    }
+
+    /// Reads the underlying [`AutoStore`].
+    pub fn with_store<T>(&self, read: impl FnOnce(&AutoStore) -> T) -> T {
+        read(&lock(&self.store))
+    }
+
+    /// Mutates the [`AutoStore`], persists atomically, updates the fast-path
+    /// mode flag, and invalidates cached decision engine state.
+    pub fn edit_store<T>(
+        &self,
+        edit: impl FnOnce(&mut AutoStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut store = lock(&self.store);
+        let result = edit(&mut store);
+        if result.is_ok() {
+            let new_mode = store.settings().mode;
+            self.mode_atomic
+                .store(encode_mode(new_mode), Ordering::Release);
+            *lock(&self.engine) = None;
+        }
+        result
+    }
+
+    /// Switches operating mode (`Manual`, `Assisted`, `Full`) and saves it in `scope`.
+    pub fn set_mode(&self, scope: Scope, mode: OperatingMode) -> Result<(), String> {
+        self.edit_store(|store| store.set(scope, "mode", json!(mode.as_str())))?;
+        if mode == OperatingMode::Manual {
+            self.cancel();
+            let mut st = lock(&self.state);
+            st.pending_transition = None;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.record_session_event("mode_change", json!({ "mode": mode.as_str() }));
+        Ok(())
+    }
+
+    /// Sets mode for this session only without altering saved `auto.json`.
+    pub fn set_session_mode(&self, mode: OperatingMode) {
+        self.mode_atomic.store(encode_mode(mode), Ordering::Release);
+        if mode == OperatingMode::Manual {
+            self.cancel();
+            lock(&self.state).pending_transition = None;
+        }
+    }
+
+    /// Pauses automatic transitions while preserving active state.
+    pub fn pause(&self, reason: Option<String>) {
+        let mut st = lock(&self.state);
+        st.paused = true;
+        st.pause_reason = reason.or_else(|| Some("paused by user".to_owned()));
+        if !st.phase.is_terminal_or_halted() {
+            st.phase = LifecyclePhase::Paused;
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.record_session_event("paused", json!({ "reason": st.pause_reason }));
+    }
+
+    /// Resumes Auto Mode from a paused state.
+    pub fn resume(&self) {
+        let mut st = lock(&self.state);
+        st.paused = false;
+        st.pause_reason = None;
+        if st.phase == LifecyclePhase::Paused {
+            st.phase = if st.original_objective.is_empty() {
+                LifecyclePhase::Idle
+            } else {
+                LifecyclePhase::Implementation
+            };
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.record_session_event("resumed", json!({ "phase": st.phase.as_str() }));
+    }
+
+    /// Sets or clears explicit user profile or phase overrides (Section 7 & 21:
+    /// user overrides ALWAYS take precedence over Jev!).
+    pub fn set_override(
+        &self,
+        profile: Option<String>,
+        phase: Option<LifecyclePhase>,
+    ) -> Result<String, String> {
+        let settings = self.settings();
+        if let Some(ref p) = profile
+            && !settings.profiles.contains_key(p)
+        {
+            return Err(format!("unknown engineering profile {p:?}"));
+        }
+        let mut st = lock(&self.state);
+        st.user_override_profile = profile.clone();
+        st.user_override_phase = phase;
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.invalidate_cache();
+        Ok(match (profile, phase) {
+            (None, None) => "Cleared Auto Mode overrides; Jev classification restored.".to_owned(),
+            (p, ph) => format!(
+                "Pinned override: profile={}, phase={}",
+                p.as_deref().unwrap_or("auto"),
+                ph.map_or("auto", LifecyclePhase::as_str)
+            ),
+        })
+    }
+
+    /// Resets workspace Auto Mode lifecycle state, cache, and counters.
+    pub fn reset_state(&self) {
+        self.cancel();
+        let fresh = PersistedAutoState::default();
+        *lock(&self.state) = fresh.clone();
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &fresh);
+        self.invalidate_cache();
+        self.record_session_event("reset", json!({}));
+    }
+
+    pub fn invalidate_cache(&self) {
+        if let Some((_, engine)) = lock(&self.engine).as_ref() {
+            engine.invalidate_cache();
+        }
+    }
+
+    /// Returns a copy of persisted state for inspection, history, or tests.
+    pub fn state_snapshot(&self) -> PersistedAutoState {
+        lock(&self.state).clone()
+    }
+
+    /// Returns bounded decision history (newest last).
+    pub fn history(&self) -> Vec<DecisionHistoryEntry> {
+        lock(&self.state).history.iter().cloned().collect()
+    }
+
+    /// Returns archived session records (non-destructively preserved).
+    pub fn archived_sessions(&self) -> Vec<ArchivedSessionRecord> {
+        lock(&self.state)
+            .archived_sessions
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Explains the Nth (or latest) decision history entry in plain language.
+    pub fn explain_decision(&self, id: Option<u64>) -> Result<String, String> {
+        let st = lock(&self.state);
+        let entry = match id {
+            Some(target) => st.history.iter().find(|e| e.id == target),
+            None => st.history.back(),
+        };
+        entry
+            .map(explain_history_entry)
+            .ok_or_else(|| "No Auto Mode decisions have been recorded yet.".to_owned())
+    }
+
+    /// Exports portable credential-free JSON bundle of profiles & rubric.
+    pub fn export_bundle(&self) -> Result<String, String> {
+        let settings = self.settings();
+        PortableAutoBundle::from_settings(&settings).to_json_pretty()
+    }
+
+    /// Imports a validated credential-free JSON bundle into `scope`.
+    pub fn import_bundle(&self, scope: Scope, raw_json: &str) -> Result<usize, String> {
+        let bundle = PortableAutoBundle::from_json(raw_json)?;
+        self.edit_store(|store| store.import_bundle(scope, &bundle))
+    }
+
+    /// Produces an [`AutoOverview`] for sidebar and `/auto status`.
+    pub fn overview(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> AutoOverview {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let agent_state = session.agent().state();
+        let adv_ov = advisor.overview();
+        let active_executor = if agent_state.model.provider.is_empty() {
+            "unselected".to_owned()
+        } else {
+            format!("{}/{}", agent_state.model.provider, agent_state.model.id)
+        };
+        let active_advisor = if adv_ov.settings.enabled && adv_ov.settings.target().is_configured()
+        {
+            format!(
+                "{}/{} ({})",
+                adv_ov.settings.provider,
+                adv_ov.settings.model,
+                adv_ov.settings.policy.as_str()
+            )
+        } else {
+            "off".to_owned()
+        };
+        let active_arbitrator = if adv_ov.settings.enabled && adv_ov.settings.arbitrator.is_active()
+        {
+            format!(
+                "{}/{}",
+                adv_ov.settings.arbitrator.provider, adv_ov.settings.arbitrator.model
+            )
+        } else {
+            "off".to_owned()
+        };
+        let ralph_summary = ralph
+            .and_then(|r| r.current().ok().flatten())
+            .map(|loop_state| loop_state.summary())
+            .unwrap_or_else(|| "inactive".to_owned());
+        let decision_engine = format!(
+            "{}/{}",
+            settings.decision.provider.as_str(),
+            settings.decision.model
+        );
+        let summarizer = if settings.summarizer.enabled && settings.summarizer.is_configured() {
+            format!(
+                "{}/{}",
+                settings.summarizer.provider, settings.summarizer.model
+            )
+        } else {
+            "disabled".to_owned()
+        };
+        let next_checkpoint = if st.pending_transition.is_some() {
+            "awaiting approval (/auto approve)".to_owned()
+        } else if st.paused {
+            "paused (/auto resume)".to_owned()
+        } else if settings.audit.enabled && settings.audit.every_n_ralph_iterations > 0 {
+            let next_iter = st
+                .last_audit_ralph_iteration
+                .saturating_add(settings.audit.every_n_ralph_iterations);
+            format!("audit at Ralph iter {next_iter}")
+        } else {
+            "next milestone / turn end".to_owned()
+        };
+
+        let open_audit_findings = st.open_audit_findings_count();
+        let archived_sessions_count = st.archived_sessions.len();
+        let last_decision = st.history.back().cloned();
+        AutoOverview {
+            mode: settings.mode,
+            phase: st.phase,
+            paused: st.paused,
+            pause_reason: st.pause_reason,
+            active_profile: st.active_profile,
+            current_category: st.current_category.map(|c| c.title().to_owned()),
+            current_complexity: st.current_complexity,
+            active_executor,
+            active_advisor,
+            active_arbitrator,
+            ralph_summary,
+            decision_engine,
+            summarizer,
+            last_decision,
+            pending_transition: st.pending_transition,
+            context_rotations: st.rotations_in_task,
+            audits_completed: st.audits_in_task,
+            open_audit_findings,
+            hardening_cycles: st.hardening_cycles_in_task,
+            escalations: st.escalations_in_task,
+            decisions_task: st.decisions_in_task,
+            decisions_session: st.decisions_in_session,
+            summarizations_task: st.summarizations_in_task,
+            total_metered_cost_usd: st.budgets.total_metered_cost_usd(),
+            decision_cost_usd: st.budgets.decision_engine.metered_cost_usd,
+            summarizer_cost_usd: st.budgets.summarizer.metered_cost_usd,
+            next_checkpoint,
+            user_override_profile: st.user_override_profile,
+            user_override_phase: st.user_override_phase,
+            archived_sessions_count,
+            settings,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Decision Engine Construction & Live Connectivity Test
+
+    fn get_or_build_engine(&self, settings: &AutoSettings) -> Result<Arc<DecisionEngine>, String> {
+        if let Some(mock) = lock(&self.backend_override).clone() {
+            let key = format!(
+                "override:{}:{}",
+                mock.provider_label(),
+                settings.decision.cache_enabled
+            );
+            let mut slot = lock(&self.engine);
+            if let Some((cached_key, engine)) = slot.as_ref()
+                && cached_key == &key
+            {
+                return Ok(Arc::clone(engine));
+            }
+            let engine = Arc::new(DecisionEngine::new(mock, settings.decision.cache_enabled));
+            *slot = Some((key, Arc::clone(&engine)));
+            return Ok(engine);
+        }
+
+        let http_cfg = settings.decision.to_http_config();
+        let key = format!(
+            "{:?}:{:?}:{}:{:?}:{:?}:{}:{}:{}:{}",
+            http_cfg.provider,
+            http_cfg.surface,
+            http_cfg.model,
+            http_cfg.endpoint,
+            http_cfg.required_auth,
+            http_cfg.long_context,
+            http_cfg.timeout.as_secs(),
+            http_cfg.max_retries,
+            settings.decision.cache_enabled
+        );
+        let mut slot = lock(&self.engine);
+        if let Some((cached_key, engine)) = slot.as_ref()
+            && cached_key == &key
+        {
+            return Ok(Arc::clone(engine));
+        }
+        let backend =
+            HttpJevBackend::new(http_cfg, self.catalog.clone()).map_err(|e| e.to_string())?;
+        let engine = Arc::new(DecisionEngine::new(
+            Arc::new(backend),
+            settings.decision.cache_enabled,
+        ));
+        *slot = Some((key, Arc::clone(&engine)));
+        Ok(engine)
+    }
+
+    /// Tests live connectivity to the Jev decision engine and (when configured)
+    /// the independent context summarizer.
+    pub fn test_connections(&self) -> ConnectionTestReport {
+        let settings = self.settings();
+        let validation_issues = validate_settings(&settings, &self.catalog);
+        let cancel = self.arm_cancellation();
+
+        let (decision_ok, decision_summary) = match self.get_or_build_engine(&settings) {
+            Err(e) => (false, format!("configuration error: {e}")),
+            Ok(engine) => {
+                let mut qs = BTreeMap::new();
+                qs.insert(
+                    "smoke_check".to_owned(),
+                    Question::noul(
+                        "Is this a software engineering task to fix a typo in README.md?",
+                        Some(NoulCriteria::text(
+                            "Mentions editing a documentation typo",
+                            "Unrelated topic",
+                        )),
+                    ),
+                );
+                let req = DecisionRequest::new(json!("Fix a typo in README.md"), qs);
+                match engine.evaluate(&req, &cancel) {
+                    Ok(resp) => {
+                        let p = resp
+                            .answers
+                            .get("smoke_check")
+                            .and_then(Answer::as_noul)
+                            .unwrap_or(0.0);
+                        (
+                            true,
+                            format!(
+                                "OK — model={}, noul={p:.2}, {}ms, {} input tokens (cost ${:.6})",
+                                resp.model,
+                                resp.duration_ms,
+                                resp.usage.input_tokens,
+                                resp.usage.effective_cost_usd()
+                            ),
+                        )
+                    }
+                    Err(err) => (false, format!("failed ({}): {err}", err.code())),
+                }
+            }
+        };
+
+        let (summarizer_checked, summarizer_ok, summarizer_summary) =
+            if settings.summarizer.enabled || settings.summarizer.is_configured() {
+                let svc = SummarizerService::new(self.catalog.clone(), Arc::clone(&self.responder));
+                match svc.resolve_model(&settings.summarizer) {
+                    Ok(model) => {
+                        let auth = AuthoritativeState {
+                            original_user_objective: "Connectivity smoke test".to_owned(),
+                            current_phase: "implementation".to_owned(),
+                            active_profile: "test".to_owned(),
+                            ..AuthoritativeState::default()
+                        };
+                        let msgs = vec![llm::Message::User(llm::UserMessage::text(
+                            "Ping connectivity test for summarizer.",
+                            now_millis(),
+                        ))];
+                        match svc.generate_handover(
+                            &settings.summarizer,
+                            "smoke-test",
+                            &msgs,
+                            &auth,
+                            "Brief connectivity test",
+                            &cancel,
+                        ) {
+                            Ok(out) => (
+                                true,
+                                true,
+                                format!(
+                                    "OK — {}/{}, {}ms, {} in / {} out tokens",
+                                    model.provider,
+                                    model.id,
+                                    out.duration_ms,
+                                    out.input_tokens,
+                                    out.output_tokens
+                                ),
+                            ),
+                            Err(err) => (true, false, format!("failed: {err}")),
+                        }
+                    }
+                    Err(err) => (true, false, format!("invalid target: {err}")),
+                }
+            } else {
+                (false, true, "not configured (disabled)".to_owned())
+            };
+
+        self.clear_cancellation();
+        ConnectionTestReport {
+            decision_ok,
+            decision_summary,
+            summarizer_checked,
+            summarizer_ok,
+            summarizer_summary,
+            validation_issues,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Dry-Run & Shadow Evaluation (Section 25)
+
+    /// Builds a classification input snapshot on the calling thread so dry-run
+    /// or shadow evaluation can execute off the UI thread.
+    pub fn build_input_snapshot(
+        &self,
+        prompt: &str,
+        trigger: DecisionTrigger,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> ClassificationInput {
+        let st = lock(&self.state).clone();
+        self.build_classification_input(prompt, trigger, &st, session, advisor, ralph)
+    }
+
+    /// Evaluates a pre-captured dry-run [`ClassificationInput`] off-thread.
+    pub fn evaluate_dry_run_input(
+        &self,
+        input: &ClassificationInput,
+    ) -> Result<OrchestrationPlan, String> {
+        let settings = self.settings();
+        let engine = self.get_or_build_engine(&settings)?;
+        let st = lock(&self.state).clone();
+        let cancel = self.arm_cancellation();
+        let res = classify_and_plan_initial(
+            &engine,
+            &settings,
+            &self.catalog,
+            &st,
+            input,
+            DecisionTrigger::DryRunEvaluation,
+            &cancel,
+        )
+        .map_err(|e| e.to_string());
+        self.clear_cancellation();
+        res
+    }
+
+    /// Collects eligible historical user prompts from a session transcript for
+    /// off-thread shadow evaluation without mutating anything.
+    pub fn collect_shadow_inputs(
+        &self,
+        messages: &[llm::Message],
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        max_prompts: usize,
+    ) -> Vec<(usize, String, ClassificationInput)> {
+        let st = lock(&self.state).clone();
+        let limit = max_prompts.clamp(1, 50);
+        let mut items = Vec::new();
+        for (idx, msg) in messages.iter().enumerate() {
+            if items.len() >= limit {
+                break;
+            }
+            let llm::Message::User(user) = msg else {
+                continue;
+            };
+            let text = match &user.content {
+                llm::UserContent::Text(t) => t.clone(),
+                llm::UserContent::Blocks(b) => b
+                    .iter()
+                    .filter_map(llm::ContentBlock::plain_text)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || compaction::is_summary_message(msg)
+                || advisor::gate_message(trimmed).is_some()
+                || trimmed.starts_with(crate::summarizer::HANDOVER_OPEN)
+            {
+                continue;
+            }
+            let input = self.build_classification_input(
+                trimmed,
+                DecisionTrigger::ShadowEvaluation,
+                &st,
+                session,
+                advisor,
+                ralph,
+            );
+            items.push((idx + 1, trimmed.chars().take(80).collect(), input));
+        }
+        items
+    }
+
+    /// Evaluates pre-collected shadow items off-thread, still enforcing the
+    /// external data-sharing policy (`decision.allowShadowExternal`).
+    pub fn evaluate_shadow_inputs(
+        &self,
+        items: &[(usize, String, ClassificationInput)],
+    ) -> Result<Vec<ShadowEvalItem>, String> {
+        let settings = self.settings();
+        let is_local_or_mock = lock(&self.backend_override).is_some()
+            || settings.decision.endpoint.as_deref().is_some_and(|u| {
+                u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+            });
+        if !is_local_or_mock && !settings.decision.allow_shadow_external {
+            return Err(
+                "Shadow evaluation of historical sessions against an external provider requires explicit opt-in: enable `decision.allowShadowExternal` in /auto settings first."
+                    .to_owned(),
+            );
+        }
+        let engine = self.get_or_build_engine(&settings)?;
+        let st = lock(&self.state).clone();
+        let cancel = self.arm_cancellation();
+        let mut results = Vec::new();
+        for (index, prompt_preview, input) in items {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let plan = classify_and_plan_initial(
+                &engine,
+                &settings,
+                &self.catalog,
+                &st,
+                input,
+                DecisionTrigger::ShadowEvaluation,
+                &cancel,
+            )
+            .map_err(|e| e.to_string())?;
+            results.push(ShadowEvalItem {
+                index: *index,
+                prompt_preview: prompt_preview.clone(),
+                plan,
+            });
+        }
+        self.clear_cancellation();
+        Ok(results)
+    }
+
+    /// Evaluates a representative task prompt without mutating session, model,
+    /// files, Ralph, or persisted Auto Mode state.
+    pub fn evaluate_dry_run(
+        &self,
+        prompt: &str,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> Result<OrchestrationPlan, String> {
+        let input = self.build_input_snapshot(
+            prompt,
+            DecisionTrigger::DryRunEvaluation,
+            session,
+            advisor,
+            ralph,
+        );
+        self.evaluate_dry_run_input(&input)
+    }
+
+    /// Runs non-executing shadow evaluation over historical user messages.
+    ///
+    /// Section 25 safeguard: refuses to send historical transcripts to external
+    /// endpoints unless `decision.allowShadowExternal == true` (or a local
+    /// loopback / mock backend is used).
+    pub fn evaluate_shadow(
+        &self,
+        messages: &[llm::Message],
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        max_prompts: usize,
+    ) -> Result<Vec<ShadowEvalItem>, String> {
+        let items = self.collect_shadow_inputs(messages, session, advisor, ralph, max_prompts);
+        self.evaluate_shadow_inputs(&items)
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Lifecycle Hooks: Pre-Prompt & Checkpoint Post-Turn
+
+    /// Evaluates a user prompt before submission to the executor.
+    ///
+    /// Fast-returns immediately in Manual mode with zero overhead.
+    pub fn before_user_prompt(
+        &self,
+        prompt: &str,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> PromptHookResult {
+        if !self.is_active() {
+            return PromptHookResult::Proceed {
+                applied_plan: None,
+                notices: Vec::new(),
+            };
+        }
+        let settings = self.settings();
+        let st_snapshot = lock(&self.state).clone();
+        if st_snapshot.paused {
+            return PromptHookResult::Paused {
+                reason: st_snapshot.pause_reason.unwrap_or_else(|| {
+                    "Auto Mode is paused; run /auto resume to continue.".to_owned()
+                }),
+                plan: None,
+            };
+        }
+        let trigger = if st_snapshot.original_objective.is_empty()
+            || matches!(
+                st_snapshot.phase,
+                LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+            ) {
+            DecisionTrigger::InitialTask
+        } else {
+            DecisionTrigger::FollowUpMessage
+        };
+        if let Err(gate_msg) = check_decision_gate(trigger, &settings, &st_snapshot, now_millis()) {
+            return PromptHookResult::Proceed {
+                applied_plan: None,
+                notices: vec![format!(
+                    "Auto Mode decision skipped ({gate_msg}); retaining current setup."
+                )],
+            };
+        }
+        let engine = match self.get_or_build_engine(&settings) {
+            Ok(e) => e,
+            Err(err) => {
+                return self.handle_decision_error(&settings, &err);
+            }
+        };
+
+        let input =
+            self.build_classification_input(prompt, trigger, &st_snapshot, session, advisor, ralph);
+        let cancel = self.arm_cancellation();
+        let plan = match classify_and_plan_initial(
+            &engine,
+            &settings,
+            &self.catalog,
+            &st_snapshot,
+            &input,
+            trigger,
+            &cancel,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.clear_cancellation();
+                return self.handle_decision_error(&settings, &err.to_string());
+            }
+        };
+        self.clear_cancellation();
+
+        // Update decision counters & budgets.
+        {
+            let mut st = lock(&self.state);
+            if !plan.is_continuation && trigger == DecisionTrigger::InitialTask {
+                st.task_id = st.task_id.saturating_add(1);
+                st.original_objective = prompt.trim().chars().take(4_000).collect();
+                st.task_started_at_ms = now_millis();
+                st.decisions_in_task = 0;
+                st.summarizations_in_task = 0;
+                st.audits_in_task = 0;
+                st.hardening_cycles_in_task = 0;
+                st.escalations_in_task = 0;
+                st.rotations_in_task = 0;
+                st.consecutive_failures = 0;
+                st.unproductive_turns = 0;
+            }
+            if !plan.jev_cached {
+                st.decisions_in_task = st.decisions_in_task.saturating_add(1);
+                st.decisions_in_session = st.decisions_in_session.saturating_add(1);
+                st.budgets.decision_engine.calls =
+                    st.budgets.decision_engine.calls.saturating_add(1);
+                st.budgets.decision_engine.input_tokens = st
+                    .budgets
+                    .decision_engine
+                    .input_tokens
+                    .saturating_add(plan.jev_input_tokens);
+                st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+            }
+            st.last_decision_at_ms = now_millis();
+            st.current_category = Some(plan.category);
+            st.current_complexity = Some(plan.complexity);
+            st.current_risk = Some(plan.risk);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+
+        if plan.pause_required {
+            let reason = if !plan.rejections.is_empty() {
+                plan.rejections.join("; ")
+            } else {
+                plan.rationale.clone()
+            };
+            self.pause(Some(reason.clone()));
+            self.record_history(&plan, false, "paused");
+            return PromptHookResult::Paused {
+                reason,
+                plan: Some(plan),
+            };
+        }
+
+        if plan.requires_user_approval {
+            let summary = format_plan_approval_summary(&plan);
+            let mut st = lock(&self.state);
+            st.pending_transition = Some(PendingTransition {
+                created_at_ms: now_millis(),
+                plan: plan.clone(),
+                prompt_summary: prompt.chars().take(120).collect(),
+            });
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            drop(st);
+            self.record_history(&plan, false, "awaiting-approval");
+            return PromptHookResult::AwaitingApproval { plan, summary };
+        }
+
+        match self.execute_plan(&plan, session, advisor, ralph, sync_advisor) {
+            Ok(notices) => PromptHookResult::Proceed {
+                applied_plan: Some(plan),
+                notices,
+            },
+            Err(err) => {
+                self.notices.push(
+                    NOTICE_KIND,
+                    format!("Transition failed (source state preserved): {err}"),
+                );
+                PromptHookResult::Paused {
+                    reason: err,
+                    plan: Some(plan),
+                }
+            }
+        }
+    }
+
+    /// Approves and executes a staged Assisted Auto [`PendingTransition`].
+    pub fn approve_pending(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<Vec<String>, String> {
+        let pending = lock(&self.state)
+            .pending_transition
+            .take()
+            .ok_or_else(|| "No pending Auto Mode transition awaits approval.".to_owned())?;
+        let mut plan = pending.plan;
+        plan.requires_user_approval = false;
+        let result = self.execute_plan(&plan, session, advisor, ralph, sync_advisor);
+        if result.is_err() {
+            // Preserve state cleanly.
+            let st = lock(&self.state);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        result
+    }
+
+    /// Rejects a staged Assisted Auto [`PendingTransition`], retaining current profile.
+    pub fn reject_pending(&self) -> Result<String, String> {
+        let mut st = lock(&self.state);
+        let Some(pending) = st.pending_transition.take() else {
+            return Err("No pending Auto Mode transition awaits approval.".to_owned());
+        };
+        let entry = DecisionHistoryEntry {
+            id: 0,
+            timestamp_ms: now_millis(),
+            trigger: pending.plan.trigger.as_str().to_owned(),
+            category: pending.plan.category.as_str().to_owned(),
+            complexity: pending.plan.complexity,
+            risk: pending.plan.risk.as_str().to_owned(),
+            selected_profile: pending.plan.effective_profile.clone().unwrap_or_default(),
+            confidence: pending.plan.overall_confidence,
+            policy_outcome: "rejected-by-user".to_owned(),
+            from_phase: st.phase.as_str().to_owned(),
+            to_phase: st.phase.as_str().to_owned(),
+            from_profile: st.active_profile.clone(),
+            to_profile: st.active_profile.clone(),
+            context_strategy: "continue".to_owned(),
+            succeeded: false,
+            rationale: "User rejected Assisted Auto recommendation; retained current profile."
+                .to_owned(),
+            budget_note: String::new(),
+        };
+        st.push_history(entry);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        Ok(
+            "Rejected pending Auto Mode recommendation; continuing with current profile."
+                .to_owned(),
+        )
+    }
+
+    /// Evaluates meaningful post-turn lifecycle checkpoints (periodic audits,
+    /// repeated failures, context pressure, audit/hardening transitions).
+    ///
+    /// Never invokes Jev on every token or minor edit — checks deterministic
+    /// gates first and only queries Jev at meaningful checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_checkpoint(
+        &self,
+        trigger: DecisionTrigger,
+        active_context_percent: Option<u8>,
+        verified_changed_files: usize,
+        milestone_completed: bool,
+        release_readiness: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<Option<OrchestrationPlan>, String> {
+        if !self.is_active() {
+            return Ok(None);
+        }
+        let settings = self.settings();
+        let mut st_snap = {
+            let mut st = lock(&self.state);
+            if st.paused {
+                return Ok(None);
+            }
+            st.turn_counter = st.turn_counter.saturating_add(1);
+            st.clone()
+        };
+
+        // Check deterministic periodic audit trigger first!
+        let ralph_iter = ralph
+            .and_then(|r| r.current().ok().flatten())
+            .map_or(0, |l| l.iteration);
+        let audit_due = is_periodic_audit_due(
+            &settings,
+            &st_snap,
+            ralph_iter,
+            verified_changed_files,
+            milestone_completed,
+            release_readiness,
+            now_millis(),
+        );
+        let effective_trigger = if audit_due.is_some() {
+            DecisionTrigger::AuditTriggered
+        } else {
+            trigger
+        };
+
+        if let Err(_cooldown_or_budget) =
+            check_decision_gate(effective_trigger, &settings, &st_snap, now_millis())
+        {
+            return Ok(None);
+        }
+
+        let engine = self.get_or_build_engine(&settings)?;
+        let mut input = self.build_classification_input(
+            audit_due
+                .as_deref()
+                .unwrap_or("Evaluate checkpoint engineering state"),
+            effective_trigger,
+            &st_snap,
+            session,
+            advisor,
+            ralph,
+        );
+        input.active_context_percent = active_context_percent;
+        input.changed_files_count = verified_changed_files;
+
+        let cancel = self.arm_cancellation();
+        let plan = classify_and_plan_checkpoint(
+            &engine,
+            &settings,
+            &self.catalog,
+            &st_snap,
+            &input,
+            effective_trigger,
+            &cancel,
+        )
+        .map_err(|e| e.to_string())?;
+        self.clear_cancellation();
+
+        // Update decision counters & budgets.
+        {
+            let mut st = lock(&self.state);
+            if !plan.jev_cached {
+                st.decisions_in_task = st.decisions_in_task.saturating_add(1);
+                st.decisions_in_session = st.decisions_in_session.saturating_add(1);
+                st.budgets.decision_engine.calls =
+                    st.budgets.decision_engine.calls.saturating_add(1);
+                st.budgets.decision_engine.input_tokens = st
+                    .budgets
+                    .decision_engine
+                    .input_tokens
+                    .saturating_add(plan.jev_input_tokens);
+                st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+            }
+            st.last_decision_at_ms = now_millis();
+            st_snap = st.clone();
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+
+        if plan.pause_required {
+            self.pause(Some(plan.rationale.clone()));
+            self.record_history(&plan, false, "paused");
+            return Ok(Some(plan));
+        }
+
+        let no_change = plan.target_phase == st_snap.phase
+            && plan
+                .effective_profile
+                .as_deref()
+                .is_none_or(|p| p == st_snap.active_profile)
+            && plan.context_strategy == ContextStrategy::Continue;
+        if no_change {
+            self.record_history(&plan, true, "retained");
+            return Ok(Some(plan));
+        }
+
+        if plan.requires_user_approval {
+            let summary = format_plan_approval_summary(&plan);
+            let mut st = lock(&self.state);
+            st.pending_transition = Some(PendingTransition {
+                created_at_ms: now_millis(),
+                plan: plan.clone(),
+                prompt_summary: effective_trigger.as_str().to_owned(),
+            });
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            drop(st);
+            self.record_history(&plan, false, "awaiting-approval");
+            self.notices.push(NOTICE_KIND, summary);
+            return Ok(Some(plan));
+        }
+
+        let notices = self.execute_plan(&plan, session, advisor, ralph, sync_advisor)?;
+        for n in notices {
+            self.notices.push(NOTICE_KIND, n);
+        }
+        Ok(Some(plan))
+    }
+
+    /// Records failure / productivity progress from a completed turn to feed
+    /// specialist escalation without treating slow productive work as a stall.
+    pub fn observe_turn_outcome(
+        &self,
+        failed: bool,
+        made_file_or_test_progress: bool,
+        executor_input_tokens: u64,
+        executor_output_tokens: u64,
+        executor_cost_usd: f64,
+        is_agent_or_sub: bool,
+    ) {
+        if !self.is_active() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        if failed {
+            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        } else if made_file_or_test_progress {
+            st.consecutive_failures = 0;
+        }
+        if made_file_or_test_progress {
+            st.unproductive_turns = 0;
+        } else {
+            st.unproductive_turns = st.unproductive_turns.saturating_add(1);
+        }
+        st.budgets.executor.calls = st.budgets.executor.calls.saturating_add(1);
+        st.budgets.executor.input_tokens = st
+            .budgets
+            .executor
+            .input_tokens
+            .saturating_add(executor_input_tokens);
+        st.budgets.executor.output_tokens = st
+            .budgets
+            .executor
+            .output_tokens
+            .saturating_add(executor_output_tokens);
+        st.budgets.executor.is_subscription_or_agent = is_agent_or_sub;
+        if !is_agent_or_sub {
+            st.budgets.executor.metered_cost_usd += executor_cost_usd;
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Records Stage-1 independent audit output and advances to Stage-2 comparison
+    /// (Section 15 two-stage audit).
+    pub fn complete_audit_stage1(&self, stage1_assessment: String) -> Result<String, String> {
+        let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+        let mut st = lock(&self.state);
+        if st.phase != LifecyclePhase::IndependentAuditStage1 {
+            return Err(format!(
+                "cannot advance audit stage 1 from phase {}",
+                st.phase.as_str()
+            ));
+        }
+        st.audit_stage1_report = Some(stage1_assessment.clone());
+        st.phase = LifecyclePhase::IndependentAuditStage2;
+        let handover = st.last_handover.clone().unwrap_or_else(|| {
+            HandoverV1::new(
+                "audit-prev",
+                "authoritative-only",
+                AuthoritativeState {
+                    original_user_objective: st.original_objective.clone(),
+                    ..AuthoritativeState::default()
+                },
+                None,
+                Vec::new(),
+            )
+        });
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        Ok(build_audit_stage2_prompt(
+            &stage1_assessment,
+            &handover,
+            &redactor,
+        ))
+    }
+
+    /// Records a confirmed audit finding to drive feature-freeze hardening.
+    pub fn record_audit_finding(&self, severity: String, summary: String, evidence: String) {
+        let mut st = lock(&self.state);
+        st.push_audit_finding(severity, summary, evidence);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Marks all open audit findings resolved after hardening verification passes.
+    pub fn resolve_all_audit_findings(&self) {
+        let mut st = lock(&self.state);
+        for finding in &mut st.audit_findings {
+            finding.resolved = true;
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    // -----------------------------------------------------------------------
+    // 13-Stage Transactional Profile & Session Switching (Section 17)
+
+    /// Executes a validated [`OrchestrationPlan`] transactionally with
+    /// write-ahead journaling, rollback on failure, and non-destructive archival.
+    pub fn execute_plan(
+        &self,
+        plan: &OrchestrationPlan,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> Result<Vec<String>, String> {
+        // Exclusive lock prevents simultaneous overlapping transitions (Section 17 & 29).
+        let _guard = self.transition_lock.try_lock().map_err(|_| {
+            "Another Auto Mode transition is already in progress; refusing simultaneous execution."
+                .to_owned()
+        })?;
+
+        // Stage 1: Confirm safe transition point (agent idle, active tools settled).
+        if session.agent().state().is_streaming {
+            return Err("Agent is currently streaming; wait for safe transition point.".to_owned());
+        }
+
+        let settings = self.settings();
+        let cancel = self.arm_cancellation();
+        let source_session_id = session.agent().session_id();
+        let source_session_path = session.path().map(|p| p.to_string_lossy().into_owned());
+        let current_model = session.agent().state().model;
+        let current_thinking = session.agent().state().thinking_level;
+        let active_ralph = ralph.and_then(|r| r.current().ok().flatten());
+
+        let (from_phase, from_profile) = {
+            let st = lock(&self.state);
+            (st.phase, st.active_profile.clone())
+        };
+        let to_profile_name = plan
+            .effective_profile
+            .clone()
+            .unwrap_or_else(|| from_profile.clone());
+        let to_phase = plan.target_phase;
+        let tx_id = format!("tx-{}-{}", now_millis(), from_phase.as_str());
+
+        // Write-ahead journal Stage 1: Prepared.
+        let mut tx = TransitionTransaction {
+            tx_id: tx_id.clone(),
+            started_at_ms: now_millis(),
+            stage: TransitionStage::Prepared,
+            from_phase,
+            to_phase,
+            from_profile: from_profile.clone(),
+            to_profile: to_profile_name.clone(),
+            context_strategy: plan.context_strategy,
+            source_session_id: source_session_id.clone(),
+            source_session_path: source_session_path.clone(),
+            destination_session_id: None,
+            handover: None,
+            ralph_loop_name: active_ralph.as_ref().map(|r| r.name.clone()),
+            ralph_iteration: active_ralph.as_ref().map(|r| r.iteration),
+            failure_reason: None,
+        };
+        self.persist_tx(&tx)?;
+
+        let run_result = (|| -> Result<Vec<String>, String> {
+            let mut notices = Vec::new();
+            if cancel.is_cancelled() {
+                return Err("Transition cancelled before state capture.".to_owned());
+            }
+
+            // Stage 2: Capture authoritative engineering state directly from runtime.
+            let authoritative = self.capture_authoritative_state(
+                session,
+                advisor,
+                ralph,
+                to_phase,
+                &to_profile_name,
+            );
+            tx.stage = TransitionStage::StateCaptured;
+            self.persist_tx(&tx)?;
+
+            // Stage 3: Produce & validate handover when rotating or compacting.
+            let mut handover_opt: Option<HandoverV1> = None;
+            let mut audit_stage1_prompt: Option<String> = None;
+            if plan.context_strategy != ContextStrategy::Continue {
+                if to_phase == LifecyclePhase::IndependentAuditStage1
+                    && settings.audit.two_stage_independent
+                {
+                    let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
+                    let diff_excerpt = git_diff_stat(&self.workspace_root);
+                    let prompt = build_audit_stage1_prompt(
+                        &authoritative,
+                        &[],
+                        "",
+                        "",
+                        &diff_excerpt,
+                        &redactor,
+                    );
+                    audit_stage1_prompt = Some(prompt);
+                    // Preserve previous handover for Stage 2 comparison without exposing it in Stage 1!
+                    handover_opt = Some(HandoverV1::new(
+                        format!("ho-{tx_id}"),
+                        "audit-stage1-isolated",
+                        authoritative.clone(),
+                        None,
+                        vec!["Stage 1 audit isolation: prior narrative withheld.".to_owned()],
+                    ));
+                } else {
+                    // Check summarizer call budget before invoking.
+                    let st_snap = lock(&self.state).clone();
+                    if st_snap.summarizations_in_task >= settings.summarizer.max_calls_per_task {
+                        return Err(format!(
+                            "summarizer task call budget exhausted ({}/{})",
+                            st_snap.summarizations_in_task, settings.summarizer.max_calls_per_task
+                        ));
+                    }
+                    let svc =
+                        SummarizerService::new(self.catalog.clone(), Arc::clone(&self.responder));
+                    let msgs = session.agent().state().messages;
+                    match svc.generate_handover(
+                        &settings.summarizer,
+                        &format!("ho-{tx_id}"),
+                        &msgs,
+                        &authoritative,
+                        &plan.rationale,
+                        &cancel,
+                    ) {
+                        Ok(out) => {
+                            let mut st = lock(&self.state);
+                            st.summarizations_in_task = st.summarizations_in_task.saturating_add(1);
+                            st.summarizations_in_session =
+                                st.summarizations_in_session.saturating_add(1);
+                            st.budgets.summarizer.calls =
+                                st.budgets.summarizer.calls.saturating_add(1);
+                            st.budgets.summarizer.input_tokens = st
+                                .budgets
+                                .summarizer
+                                .input_tokens
+                                .saturating_add(out.input_tokens);
+                            st.budgets.summarizer.output_tokens = st
+                                .budgets
+                                .summarizer
+                                .output_tokens
+                                .saturating_add(out.output_tokens);
+                            st.budgets.summarizer.metered_cost_usd += out.metered_cost_usd;
+                            handover_opt = Some(out.handover);
+                        }
+                        Err(err) => {
+                            if !settings.summarizer.enabled {
+                                // Summarizer disabled -> preserve authoritative state only without failing simple switches.
+                                handover_opt = Some(HandoverV1::new(
+                                    format!("ho-{tx_id}"),
+                                    "authoritative-only",
+                                    authoritative.clone(),
+                                    None,
+                                    vec![
+                                        "Independent summarizer is disabled; handover contains authoritative state only."
+                                            .to_owned(),
+                                    ],
+                                ));
+                            } else {
+                                if settings.summarizer.on_failure
+                                    == crate::auto_config::SummarizerFailurePolicy::Pause
+                                {
+                                    self.pause(Some(format!(
+                                        "Context summarization failed ({err}); paused per policy."
+                                    )));
+                                }
+                                return Err(format!("Handover summarization failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                tx.handover = handover_opt.clone();
+                tx.stage = TransitionStage::HandoverValidated;
+                self.persist_tx(&tx)?;
+            }
+
+            // Stage 4: Resolve & validate destination engineering profile, models, auth & capabilities.
+            let target_profile = settings.profiles.get(&to_profile_name).cloned();
+            let resolved_executor: Option<(llm::Model, String)> =
+                if let Some(ref prof) = target_profile {
+                    Some(self.resolve_executor_model(&prof.executor)?)
+                } else {
+                    None
+                };
+            tx.stage = TransitionStage::DestinationValidated;
+            self.persist_tx(&tx)?;
+
+            if cancel.is_cancelled() {
+                return Err("Transition cancelled prior to session mutation.".to_owned());
+            }
+
+            // Stage 5 & 6: Apply context strategy & switch session/models atomically.
+            match plan.context_strategy {
+                ContextStrategy::Continue => {
+                    if let Some((model, thinking)) = resolved_executor.clone() {
+                        session.agent().set_model(model);
+                        session.agent().set_thinking_level(thinking);
+                    }
+                }
+                ContextStrategy::Compact => {
+                    let is_agent = agents::is_agent_api(&current_model.api);
+                    if is_agent {
+                        // External coding agent manages its own context: use official bridge
+                        // compaction when available, else rotate cleanly into a fresh agent session
+                        // with GoshCoder handover (Section 14).
+                        let bridge_res = agents::bridge().map(|b| {
+                            b.compact(
+                                &current_model.provider,
+                                &source_session_id,
+                                &plan.rationale,
+                                &|| cancel.is_cancelled(),
+                            )
+                        });
+                        match bridge_res {
+                            Some(Ok(msg)) => {
+                                notices.push(format!("External agent compacted context: {msg}"));
+                                if let Some((model, thinking)) = resolved_executor.clone() {
+                                    session.agent().set_model(model);
+                                    session.agent().set_thinking_level(thinking);
+                                }
+                            }
+                            _ => {
+                                // Fallback to fresh supported session with handover!
+                                notices.push(
+                                    "External bridge could not compact in-place; rotating to fresh session with structured handover."
+                                        .to_owned(),
+                                );
+                                self.archive_and_rotate(
+                                    &mut tx,
+                                    session,
+                                    handover_opt.as_ref(),
+                                    audit_stage1_prompt.as_deref(),
+                                    resolved_executor.clone(),
+                                    to_phase,
+                                    &to_profile_name,
+                                    ralph,
+                                )?;
+                            }
+                        }
+                    } else if let Some(ref ho) = handover_opt {
+                        let summaries = session.agent().state().compactions;
+                        match compaction::compact_with_precomputed_summary(
+                            session.agent(),
+                            ho.render_for_session(),
+                            &summaries,
+                        ) {
+                            Ok(_) => notices
+                                .push("Compacted context using independent summarizer.".to_owned()),
+                            Err(compaction::CompactionError::InsufficientHistory) => {
+                                notices.push(
+                                    "Skipped compaction: conversation history too short."
+                                        .to_owned(),
+                                );
+                            }
+                            Err(err) => return Err(format!("Compaction failed: {err}")),
+                        }
+                        if let Some((model, thinking)) = resolved_executor.clone() {
+                            session.agent().set_model(model);
+                            session.agent().set_thinking_level(thinking);
+                        }
+                    }
+                }
+                ContextStrategy::FreshSession => {
+                    self.archive_and_rotate(
+                        &mut tx,
+                        session,
+                        handover_opt.as_ref(),
+                        audit_stage1_prompt.as_deref(),
+                        resolved_executor.clone(),
+                        to_phase,
+                        &to_profile_name,
+                        ralph,
+                    )?;
+                    notices.push(format!(
+                        "Archived session {} and opened fresh session with structured handover.",
+                        crate::sessionlog::short_id(&source_session_id)
+                    ));
+                }
+            }
+
+            // Apply Advisor & Arbitrator overrides for destination profile WITHOUT losing counters/objections!
+            if let Some(ref prof) = target_profile {
+                advisor.apply_profile_override(prof);
+                sync_advisor();
+            }
+
+            // Automatic Ralph activation / continuation WITHOUT duplicating loops or resetting iteration count!
+            if plan.activate_ralph
+                && let Some(ralph_rt) = ralph
+                && let Some(ref prof) = target_profile
+            {
+                self.ensure_ralph_loop(
+                    ralph_rt,
+                    prof,
+                    &authoritative.original_user_objective,
+                    &mut notices,
+                )?;
+            }
+
+            // Stage 7: Commit transaction & persist authoritative lifecycle state.
+            tx.stage = TransitionStage::Committed;
+            let mut st = lock(&self.state);
+            if (to_phase.is_audit()
+                || plan.escalate_specialist
+                || to_phase == LifecyclePhase::Hardening)
+                && !from_profile.is_empty()
+                && !from_phase.is_audit()
+                && from_phase != LifecyclePhase::Hardening
+                && st.return_profile.is_none()
+            {
+                st.return_profile = Some(from_profile.clone());
+            }
+            if to_phase == LifecyclePhase::Implementation
+                && (from_phase.is_audit() || from_phase == LifecyclePhase::Hardening)
+            {
+                st.return_profile = None;
+            }
+            if to_phase == LifecyclePhase::IndependentAuditStage1 {
+                st.audits_in_task = st.audits_in_task.saturating_add(1);
+                st.last_audit_at_ms = now_millis();
+                if let Some(ref r) = active_ralph {
+                    st.last_audit_ralph_iteration = r.iteration;
+                }
+                st.budgets.audits.calls = st.budgets.audits.calls.saturating_add(1);
+            }
+            if to_phase == LifecyclePhase::Hardening && from_phase != LifecyclePhase::Hardening {
+                st.hardening_cycles_in_task = st.hardening_cycles_in_task.saturating_add(1);
+            }
+            if plan.escalate_specialist {
+                st.escalations_in_task = st.escalations_in_task.saturating_add(1);
+                st.last_escalation_turn = st.turn_counter;
+                st.budgets.specialist.calls = st.budgets.specialist.calls.saturating_add(1);
+            }
+            if plan.context_strategy != ContextStrategy::Continue {
+                st.rotations_in_task = st.rotations_in_task.saturating_add(1);
+                st.last_rotation_turn = st.turn_counter;
+                st.last_rotation_at_ms = now_millis();
+            }
+            st.previous_profile = (!from_profile.is_empty()).then_some(from_profile.clone());
+            st.active_profile = to_profile_name.clone();
+            st.phase = to_phase;
+            st.pending_transition = None;
+            st.in_flight_tx = None;
+            if let Some(ho) = handover_opt {
+                st.last_handover = Some(ho);
+            }
+            let entry = DecisionHistoryEntry {
+                id: 0,
+                timestamp_ms: now_millis(),
+                trigger: plan.trigger.as_str().to_owned(),
+                category: plan.category.as_str().to_owned(),
+                complexity: plan.complexity,
+                risk: plan.risk.as_str().to_owned(),
+                selected_profile: to_profile_name.clone(),
+                confidence: plan.overall_confidence,
+                policy_outcome: "accepted".to_owned(),
+                from_phase: from_phase.as_str().to_owned(),
+                to_phase: to_phase.as_str().to_owned(),
+                from_profile: from_profile.clone(),
+                to_profile: to_profile_name.clone(),
+                context_strategy: plan.context_strategy.as_str().to_owned(),
+                succeeded: true,
+                rationale: plan.rationale.clone(),
+                budget_note: format!(
+                    "decisions={}/{}, metered=${:.4}",
+                    st.decisions_in_task,
+                    settings.decision.max_decisions_per_task,
+                    st.budgets.total_metered_cost_usd()
+                ),
+            };
+            st.push_history(entry);
+            save_workspace_state(&self.agent_dir, &self.workspace_root, &st)?;
+            drop(st);
+
+            self.record_session_event(
+                "transition",
+                json!({
+                    "txId": tx_id,
+                    "fromPhase": from_phase.as_str(),
+                    "toPhase": to_phase.as_str(),
+                    "fromProfile": from_profile,
+                    "toProfile": to_profile_name,
+                    "contextStrategy": plan.context_strategy.as_str(),
+                    "confidence": plan.overall_confidence,
+                    "rationale": plan.rationale
+                }),
+            );
+
+            notices.push(format!(
+                "Auto Mode: {} -> {} | profile {} | context {} (conf {:.0}%)",
+                from_phase.title(),
+                to_phase.title(),
+                if to_profile_name.is_empty() {
+                    "active"
+                } else {
+                    &to_profile_name
+                },
+                plan.context_strategy.title(),
+                plan.overall_confidence * 100.0
+            ));
+            Ok(notices)
+        })();
+
+        self.clear_cancellation();
+        if let Err(ref err) = run_result {
+            // Deterministic rollback on failure!
+            session.agent().set_model(current_model);
+            session.agent().set_thinking_level(current_thinking);
+            let mut st = lock(&self.state);
+            tx.stage = TransitionStage::RolledBack;
+            tx.failure_reason = Some(err.clone());
+            st.in_flight_tx = None;
+            st.phase = from_phase;
+            st.active_profile = from_profile;
+            let entry = DecisionHistoryEntry {
+                id: 0,
+                timestamp_ms: now_millis(),
+                trigger: plan.trigger.as_str().to_owned(),
+                category: plan.category.as_str().to_owned(),
+                complexity: plan.complexity,
+                risk: plan.risk.as_str().to_owned(),
+                selected_profile: plan.effective_profile.clone().unwrap_or_default(),
+                confidence: plan.overall_confidence,
+                policy_outcome: "rolled-back".to_owned(),
+                from_phase: from_phase.as_str().to_owned(),
+                to_phase: from_phase.as_str().to_owned(),
+                from_profile: st.active_profile.clone(),
+                to_profile: st.active_profile.clone(),
+                context_strategy: plan.context_strategy.as_str().to_owned(),
+                succeeded: false,
+                rationale: format!("Transition rolled back: {err}"),
+                budget_note: String::new(),
+            };
+            st.push_history(entry);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        run_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn archive_and_rotate(
+        &self,
+        tx: &mut TransitionTransaction,
+        session: &SessionRuntime,
+        handover: Option<&HandoverV1>,
+        audit_stage1_prompt: Option<&str>,
+        target_model: Option<(llm::Model, String)>,
+        to_phase: LifecyclePhase,
+        to_profile_name: &str,
+        ralph: Option<&RalphRuntime>,
+    ) -> Result<(), String> {
+        let source_id = tx.source_session_id.clone();
+        let source_path = tx.source_session_path.clone().unwrap_or_default();
+        let handover_id = handover.map_or_else(|| tx.tx_id.clone(), |h| h.handover_id.clone());
+
+        tx.stage = TransitionStage::SourceArchived;
+        self.persist_tx(tx)?;
+
+        let seed_text = if let Some(stage1) = audit_stage1_prompt {
+            stage1.to_owned()
+        } else if let Some(ho) = handover {
+            ho.render_for_session()
+        } else {
+            String::new()
+        };
+        let seed_msg = (!seed_text.is_empty())
+            .then(|| llm::Message::User(llm::UserMessage::text(seed_text, now_millis())));
+        let session_label = format!(
+            "Auto: {} ({})",
+            to_phase.title(),
+            if to_profile_name.is_empty() {
+                "active"
+            } else {
+                to_profile_name
+            }
+        );
+
+        let handle = session
+            .rotate_to_fresh_session(seed_msg, target_model, Some(session_label))
+            .map_err(|e| format!("failed initializing fresh session: {e}"))?;
+        let new_session_id = handle
+            .as_ref()
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| session.agent().session_id());
+
+        tx.destination_session_id = Some(new_session_id.clone());
+        tx.stage = TransitionStage::DestinationInitialized;
+        self.persist_tx(tx)?;
+
+        // Transfer active Ralph loop ownership cleanly to the new session ID so
+        // iterations and budgets continue without duplication!
+        if let (Some(ralph_rt), Some(loop_name)) = (ralph, tx.ralph_loop_name.as_deref()) {
+            let _ = ralph_rt
+                .store()
+                .transfer_ownership(loop_name, &new_session_id);
+            ralph_rt.sync_agent_reporting();
+        }
+
+        // Record archived source session non-destructively (bounded ring).
+        let mut st = lock(&self.state);
+        st.push_archived_session(ArchivedSessionRecord {
+            session_id: source_id,
+            session_path: source_path,
+            archived_at_ms: now_millis(),
+            reason: format!("{} -> {}", tx.from_phase.as_str(), to_phase.as_str()),
+            phase_at_archive: tx.from_phase.as_str().to_owned(),
+            profile_at_archive: tx.from_profile.clone(),
+            handover_id,
+            successor_session_id: Some(new_session_id),
+        });
+        Ok(())
+    }
+
+    fn resolve_executor_model(&self, target: &RoleTarget) -> Result<(llm::Model, String), String> {
+        if !target.is_configured() {
+            return Err("profile executor provider/model is empty".to_owned());
+        }
+        let reference = target.reference();
+        let resolved = match target.auth {
+            Some(mech) => self
+                .catalog
+                .resolve_model_requiring(&reference, mech)
+                .map_err(|e| format!("executor {reference} auth pin failed: {e}"))?,
+            None => self
+                .catalog
+                .resolve_model(&reference)
+                .map_err(|e| format!("executor {reference} unavailable: {e}"))?,
+        };
+        let requested_thinking = if target.thinking.trim().is_empty() {
+            llm::THINKING_MEDIUM
+        } else {
+            target.thinking.trim()
+        };
+        let thinking = stream::clamp_thinking_level(&resolved.model, requested_thinking);
+        Ok((resolved.model, thinking))
+    }
+
+    fn ensure_ralph_loop(
+        &self,
+        ralph_rt: &RalphRuntime,
+        profile: &EngineeringProfile,
+        objective: &str,
+        notices: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // Section 10: NEVER create duplicate Ralph loops for the same task,
+        // and NEVER reset existing progress or budgets on profile change!
+        if let Ok(Some(existing)) = ralph_rt.current()
+            && existing.status == LoopStatus::Active
+        {
+            return Ok(());
+        }
+        let loop_name = format!("auto-task-{}", lock(&self.state).task_id.max(1));
+        // If a paused loop with this name exists, resume it rather than creating a duplicate.
+        if let Ok(existing) = ralph_rt.store().named(&loop_name) {
+            if existing.status == LoopStatus::Paused {
+                let _ = ralph_rt.execute(ralph::RalphCommand::Resume {
+                    name: loop_name.clone(),
+                });
+                notices.push(format!("Resumed existing Ralph loop {loop_name:?}."));
+            }
+            return Ok(());
+        }
+        let task_doc = format!(
+            "# Auto Mode Engineering Task\n\n\
+             ## Original User Objective\n{}\n\n\
+             ## Acceptance Criteria\n- Preserve all user constraints and backward compatibility\n- Verify changes with fresh, rerunnable tests\n\n\
+             ## Checklist\n- [ ] Complete architecture / plan\n- [ ] Implement changes\n- [ ] Run verification and resolve all defects\n",
+            if objective.trim().is_empty() {
+                "Complete the requested engineering task."
+            } else {
+                objective.trim()
+            }
+        );
+        let cmd = ralph::RalphCommand::Start {
+            name: loop_name.clone(),
+            task_content: task_doc,
+            options: ralph::LoopOptions {
+                max_iterations: profile.ralph_max_iterations.max(1),
+                items_per_iteration: profile.ralph_items_per_iteration.max(1),
+                reflect_every: profile.ralph_reflect_every.max(0),
+            },
+        };
+        ralph_rt
+            .execute(cmd)
+            .map_err(|e| format!("failed activating Ralph loop: {e}"))?;
+        notices.push(format!(
+            "Activated Ralph loop {loop_name:?} (max {} iterations, reflect every {}).",
+            profile.ralph_max_iterations.max(1),
+            profile.ralph_reflect_every.max(0)
+        ));
+        Ok(())
+    }
+
+    fn capture_authoritative_state(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        target_phase: LifecyclePhase,
+        target_profile: &str,
+    ) -> AuthoritativeState {
+        let st = lock(&self.state).clone();
+        let adv_snapshot = advisor.authoritative_snapshot();
+        let ralph_auth =
+            ralph
+                .and_then(|r| r.current().ok().flatten())
+                .map(|l| AuthoritativeRalph {
+                    name: l.name,
+                    status: format!("{:?}", l.status).to_lowercase(),
+                    iteration: l.iteration,
+                    max_iterations: l.max_iterations,
+                    claimed_iteration: l.claimed_iteration,
+                    task_file: l.task_file,
+                    reflect_every: l.reflect_every,
+                });
+        let (git_branch, git_commit, dirty_files) = read_git_snapshot(&self.workspace_root);
+        let (_, _, recorded_checks, outstanding_verification) = advisor.verification_signals();
+
+        let mut auth_billing_pins = BTreeMap::new();
+        let agent_model = session.agent().state().model;
+        if !agent_model.provider.is_empty() {
+            let ov = self.catalog.auth_overview(&agent_model.provider);
+            if let Some(m) = ov.active {
+                let b = advisor::billing(&agent_model.provider, m, &ov.environment);
+                auth_billing_pins.insert(
+                    "executor".to_owned(),
+                    format!(
+                        "{} ({}, {})",
+                        agent_model.provider,
+                        m.as_str(),
+                        b.kind.short()
+                    ),
+                );
+            }
+        }
+
+        let perms = agents::bridge()
+            .map(|b| b.permissions().as_str().to_owned())
+            .unwrap_or_else(|| "ask".to_owned());
+
+        AuthoritativeState {
+            original_user_objective: st.original_objective.clone(),
+            explicit_user_constraints: st.explicit_constraints.clone(),
+            current_phase: target_phase.as_str().to_owned(),
+            current_milestone: format!("task-{}", st.task_id),
+            active_profile: target_profile.to_owned(),
+            previous_profile: (!st.active_profile.is_empty()).then_some(st.active_profile),
+            source_session_id: session.agent().session_id(),
+            source_session_path: session.path().map(|p| p.to_string_lossy().into_owned()),
+            repository_root: self.workspace_root.to_string_lossy().into_owned(),
+            git_branch,
+            git_commit,
+            dirty_files,
+            ralph: ralph_auth,
+            advisor: adv_snapshot,
+            recorded_checks,
+            active_workloads: Vec::new(),
+            outstanding_verification,
+            known_unresolved_defects: st
+                .audit_findings
+                .iter()
+                .filter(|f| !f.resolved)
+                .map(|f| format!("[{}] {}: {}", f.severity, f.summary, f.evidence))
+                .collect(),
+            budgets: st.budgets,
+            auth_billing_pins,
+            permission_boundaries: format!(
+                "agent_permissions={perms}, project_trusted={}",
+                lock(&self.store).project_trusted()
+            ),
+            cancellation_state: "settled".to_owned(),
+            captured_at_ms: now_millis(),
+        }
+    }
+
+    fn build_classification_input(
+        &self,
+        user_message: &str,
+        trigger: DecisionTrigger,
+        st: &PersistedAutoState,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> ClassificationInput {
+        let ralph_cur = ralph.and_then(|r| r.current().ok().flatten());
+        let adv_ov = advisor.overview();
+        let (has_failed_checks, bg_pending, _, _) = advisor.verification_signals();
+        let project_type = detect_project_type(&self.workspace_root);
+        let (_, _, dirty) = read_git_snapshot(&self.workspace_root);
+        let elapsed_minutes = if st.task_started_at_ms > 0 {
+            now_millis().saturating_sub(st.task_started_at_ms).max(0) as u64 / 60_000
+        } else {
+            0
+        };
+        let agent_state = session.agent().state();
+        let active_ctx_pct = (agent_state.model.context_window > 0).then(|| {
+            let llm_tools = agent_state
+                .tools
+                .iter()
+                .map(crate::agent::Tool::llm_tool)
+                .collect::<Vec<_>>();
+            let used = stream::estimate_context_tokens_from(
+                &agent_state.system_prompt,
+                &agent_state.messages,
+                &llm_tools,
+            )
+            .tokens;
+            used.saturating_mul(100)
+                .checked_div(agent_state.model.context_window)
+                .unwrap_or(0)
+                .min(100) as u8
+        });
+
+        ClassificationInput {
+            trigger: trigger.as_str().to_owned(),
+            user_message: user_message.to_owned(),
+            has_active_task: !st.original_objective.is_empty()
+                && !matches!(
+                    st.phase,
+                    LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+                ),
+            active_objective: st.original_objective.clone(),
+            current_phase: st.phase.as_str().to_owned(),
+            active_profile: st.active_profile.clone(),
+            project_type,
+            project_summary: format!(
+                "workspace={}, model={}/{}",
+                self.workspace_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                agent_state.model.provider,
+                agent_state.model.id
+            ),
+            changed_files_count: dirty.len(),
+            ralph_active: ralph_cur
+                .as_ref()
+                .is_some_and(|r| r.status == LoopStatus::Active),
+            ralph_iteration: ralph_cur.as_ref().map_or(0, |r| r.iteration),
+            consecutive_failures: st.consecutive_failures,
+            unproductive_turns: st.unproductive_turns,
+            active_context_percent: active_ctx_pct,
+            has_unresolved_objections: adv_ov.snapshot.objection.is_some()
+                || adv_ov.snapshot.standoff,
+            has_failed_checks,
+            has_pending_background_checks: bg_pending,
+            waiting_on_external_process: bg_pending,
+            provider_unavailable: false,
+            elapsed_minutes,
+            explicit_user_constraints: st.explicit_constraints.clone(),
+            state_version: format!(
+                "t{}:p{}:r{}:f{}:u{}",
+                st.task_id,
+                st.phase.as_str(),
+                ralph_cur.as_ref().map_or(0, |r| r.iteration),
+                st.consecutive_failures,
+                st.unproductive_turns
+            ),
+        }
+    }
+
+    fn handle_decision_error(&self, settings: &AutoSettings, error: &str) -> PromptHookResult {
+        match settings.decision.on_failure {
+            crate::auto_config::DecisionFailurePolicy::Pause => {
+                let reason = format!("Decision engine unavailable ({error}); pausing per policy.");
+                self.pause(Some(reason.clone()));
+                PromptHookResult::Paused { reason, plan: None }
+            }
+            crate::auto_config::DecisionFailurePolicy::RetainCurrent
+            | crate::auto_config::DecisionFailurePolicy::ConservativeFallback => {
+                PromptHookResult::Proceed {
+                    applied_plan: None,
+                    notices: vec![format!(
+                        "Auto Mode decision engine failed ({error}); retaining current safe profile."
+                    )],
+                }
+            }
+        }
+    }
+
+    fn persist_tx(&self, tx: &TransitionTransaction) -> Result<(), String> {
+        let mut st = lock(&self.state);
+        st.in_flight_tx = Some(tx.clone());
+        save_workspace_state(&self.agent_dir, &self.workspace_root, &st)
+    }
+
+    fn record_history(&self, plan: &OrchestrationPlan, succeeded: bool, outcome: &str) {
+        let mut st = lock(&self.state);
+        let entry = DecisionHistoryEntry {
+            id: 0,
+            timestamp_ms: now_millis(),
+            trigger: plan.trigger.as_str().to_owned(),
+            category: plan.category.as_str().to_owned(),
+            complexity: plan.complexity,
+            risk: plan.risk.as_str().to_owned(),
+            selected_profile: plan.effective_profile.clone().unwrap_or_default(),
+            confidence: plan.overall_confidence,
+            policy_outcome: outcome.to_owned(),
+            from_phase: st.phase.as_str().to_owned(),
+            to_phase: plan.target_phase.as_str().to_owned(),
+            from_profile: st.active_profile.clone(),
+            to_profile: plan
+                .effective_profile
+                .clone()
+                .unwrap_or_else(|| st.active_profile.clone()),
+            context_strategy: plan.context_strategy.as_str().to_owned(),
+            succeeded,
+            rationale: plan.rationale.clone(),
+            budget_note: String::new(),
+        };
+        st.push_history(entry);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    fn record_session_event(&self, kind: &str, payload: serde_json::Value) {
+        if self.recorder.recording() {
+            let _ = self.recorder.record(
+                CUSTOM_TYPE,
+                json!({
+                    "kind": kind,
+                    "at": now_millis(),
+                    "data": payload
+                }),
+            );
+        }
+    }
+
+    fn arm_cancellation(&self) -> CancellationToken {
+        let token = CancellationToken::default();
+        *lock(&self.active_cancel) = Some(token.clone());
+        token
+    }
+
+    fn clear_cancellation(&self) {
+        *lock(&self.active_cancel) = None;
+    }
+}
+
+fn format_plan_approval_summary(plan: &OrchestrationPlan) -> String {
+    format!(
+        "Assisted Auto recommendation:\n\
+         - Classification: {} (complexity L{}, risk {}, confidence {:.0}%)\n\
+         - Profile: {}\n\
+         - Phase: {}\n\
+         - Ralph: {} | Context: {}\n\
+         - Rationale: {}\n\
+         Run `/auto approve` (or `/auto resume`) to apply, or `/auto reject` to keep your current setup.",
+        plan.category.title(),
+        plan.complexity,
+        plan.risk.as_str(),
+        plan.overall_confidence * 100.0,
+        plan.effective_profile
+            .as_deref()
+            .unwrap_or("(retain current)"),
+        plan.target_phase.title(),
+        if plan.activate_ralph {
+            "activate"
+        } else {
+            "off"
+        },
+        plan.context_strategy.title(),
+        plan.rationale
+    )
+}
+
+fn detect_project_type(root: &Path) -> String {
+    if root.join("Cargo.toml").is_file() {
+        "rust".to_owned()
+    } else if root.join("package.json").is_file() {
+        "javascript".to_owned()
+    } else if root.join("pyproject.toml").is_file() || root.join("setup.py").is_file() {
+        "python".to_owned()
+    } else if root.join("go.mod").is_file() {
+        "go".to_owned()
+    } else if root.join("CMakeLists.txt").is_file() || root.join("Makefile").is_file() {
+        "systems".to_owned()
+    } else {
+        "general".to_owned()
+    }
+}
+
+fn read_git_snapshot(root: &Path) -> (String, String, Vec<String>) {
+    let run_git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let commit = run_git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let dirty = run_git(&["status", "--porcelain"])
+        .map(|s| {
+            s.lines()
+                .filter_map(|line| line.get(3..).map(str::trim))
+                .filter(|p| !p.is_empty())
+                .take(40)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (branch, commit, dirty)
+}
+
+fn git_diff_stat(root: &Path) -> String {
+    Command::new("git")
+        .args(["diff", "--stat"])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn encode_mode(mode: OperatingMode) -> u8 {
+    match mode {
+        OperatingMode::Manual => 0,
+        OperatingMode::Assisted => 1,
+        OperatingMode::Full => 2,
+    }
+}
+
+fn decode_mode(code: u8) -> OperatingMode {
+    match code {
+        1 => OperatingMode::Assisted,
+        2 => OperatingMode::Full,
+        _ => OperatingMode::Manual,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{
+        advisor_runtime::{AdvisorUse, Setup},
+        auto_config::{EngineeringProfile, ProfileRole, RoleTarget, TaskCategory},
+        catalog::AuthMechanism,
+        decision::{Answer, DecisionResponse, DecisionUsage, MockDecisionBackend},
+        session::{SessionOptions, SessionSelection},
+    };
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "goshcoder-auto-rt-{label}-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn build_fixture(
+        label: &str,
+    ) -> (
+        PathBuf,
+        Catalog,
+        SessionRuntime,
+        AdvisorRuntime,
+        AutoRuntime,
+    ) {
+        let root = temp_dir(label);
+        let agent_dir = root.join("agent");
+        let work = root.join("work");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|key| match key {
+                "OPENAI_API_KEY" => Some("sk-test-openai-key-123456".to_owned()),
+                "ANTHROPIC_API_KEY" => Some("sk-ant-test-key-123456".to_owned()),
+                _ => None,
+            }),
+        )
+        .expect("catalog");
+        let openai_model = catalog
+            .provider("openai")
+            .unwrap()
+            .models()
+            .into_iter()
+            .next()
+            .unwrap();
+        let responder: AssistantResponder = Arc::new(|model, _, _| {
+            Ok(llm::AssistantMessage {
+                content: vec![llm::ContentBlock::text(
+                    json!({
+                        "projectRequirements": ["Build kernel"],
+                        "architecturalDecisions": ["Modular scheduler"],
+                        "implementationCompleted": ["Initial module"],
+                        "filesAndComponents": ["src/lib.rs"],
+                        "confirmedDefects": [],
+                        "pendingWork": ["Add tests"],
+                        "failedApproaches": [],
+                        "testResults": ["Not yet run"],
+                        "verificationLimitations": [],
+                        "evidenceLocations": ["src/lib.rs"],
+                        "recommendedNextAction": "Continue implementation in src/lib.rs",
+                        "uncertainties": []
+                    })
+                    .to_string(),
+                )],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                stop_reason: stream::STOP_STOP.to_owned(),
+                ..llm::AssistantMessage::default()
+            })
+        });
+
+        let session = SessionRuntime::open(SessionOptions {
+            cwd: work.clone(),
+            sessions_dir: Some(agent_dir.join("sessions")),
+            selection: SessionSelection::New,
+            model: openai_model.clone(),
+            responder: Some(Arc::clone(&responder)),
+            ..SessionOptions::default()
+        })
+        .expect("session");
+        let adv_store = advisor::Store::load(&agent_dir, Some(&work), true);
+        let mut advisor_rt = AdvisorRuntime::new(Setup {
+            catalog: catalog.clone(),
+            store: adv_store,
+            usage: AdvisorUse::Settings,
+            cwd: work.clone(),
+            workspace: None,
+        });
+        advisor_rt.attach(&session);
+
+        let auto_rt = AutoRuntime::new(
+            agent_dir,
+            work,
+            true,
+            catalog.clone(),
+            responder,
+            session.notice_sender(),
+            session.custom_recorder(),
+            None,
+        );
+        (root, catalog, session, advisor_rt, auto_rt)
+    }
+
+    #[test]
+    fn manual_mode_is_zero_overhead_and_assisted_stages_pending_transition() {
+        let (root, catalog, session, advisor_rt, auto_rt) = build_fixture("assisted");
+        assert!(!auto_rt.is_active());
+        let res = auto_rt.before_user_prompt("Build a new OS", &session, &advisor_rt, None, &|| {});
+        assert!(matches!(
+            res,
+            PromptHookResult::Proceed {
+                applied_plan: None,
+                ..
+            }
+        ));
+
+        let openai_id = catalog.provider("openai").unwrap().models()[0].id.clone();
+        let anth_id = catalog.provider("anthropic").unwrap().models()[0]
+            .id
+            .clone();
+        auto_rt
+            .edit_store(|s| {
+                s.upsert_profile(
+                    Scope::Global,
+                    EngineeringProfile {
+                        name: "arch".to_owned(),
+                        role: ProfileRole::Architecture,
+                        categories: vec![TaskCategory::NewApplication],
+                        min_complexity: 3,
+                        max_complexity: 5,
+                        executor: RoleTarget::new(
+                            "anthropic",
+                            &anth_id,
+                            "",
+                            Some(AuthMechanism::Environment),
+                        ),
+                        context_policy: ContextStrategy::FreshSession,
+                        ..EngineeringProfile::default()
+                    },
+                )?;
+                s.set(Scope::Global, "summarizer.enabled", json!(true))?;
+                s.set(Scope::Global, "summarizer.provider", json!("openai"))?;
+                s.set(Scope::Global, "summarizer.model", json!(openai_id))?;
+                Ok(())
+            })
+            .unwrap();
+        auto_rt
+            .set_mode(Scope::Global, OperatingMode::Assisted)
+            .unwrap();
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "is_substantive".to_owned(),
+                            Answer::Noul {
+                                noul: 0.96,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "task_category".to_owned(),
+                            Answer::Choice {
+                                choice: "new_application".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "new_application".to_owned(),
+                                    0.95,
+                                )]),
+                                confidence: Some(0.95),
+                            },
+                        ),
+                        (
+                            "category_fits".to_owned(),
+                            Answer::Noul {
+                                noul: 0.96,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "complexity".to_owned(),
+                            Answer::Score {
+                                score: 3.1,
+                                probabilities: BTreeMap::from([
+                                    ("3".to_owned(), 0.92),
+                                    ("4".to_owned(), 0.08),
+                                ]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(0.92),
+                            },
+                        ),
+                        (
+                            "risk".to_owned(),
+                            Answer::Score {
+                                score: 2.0,
+                                probabilities: BTreeMap::from([("2".to_owned(), 0.9)]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(0.9),
+                            },
+                        ),
+                        (
+                            "needs_planning".to_owned(),
+                            Answer::Noul {
+                                noul: 0.92,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_oversight".to_owned(),
+                            Answer::Noul {
+                                noul: 0.9,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_ralph".to_owned(),
+                            Answer::Noul {
+                                noul: 0.9,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "fresh_session".to_owned(),
+                                probabilities: BTreeMap::from([("fresh_session".to_owned(), 0.92)]),
+                                confidence: Some(0.92),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage {
+                        input_tokens: 300,
+                        output_tokens: 30,
+                        cached_tokens: 0,
+                        reported_cost_usd: Some(0.000013),
+                        estimated_cost_usd: None,
+                    },
+                    duration_ms: 8,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+
+        let old_session_path = session.path().unwrap();
+        let res = auto_rt.before_user_prompt("Build a new OS", &session, &advisor_rt, None, &|| {});
+        assert!(matches!(res, PromptHookResult::AwaitingApproval { .. }));
+        assert!(auto_rt.state_snapshot().pending_transition.is_some());
+
+        // Approve pending transition -> rotates to fresh session while archiving old file intact!
+        let notices = auto_rt
+            .approve_pending(&session, &advisor_rt, None, &|| {})
+            .expect("approved transition");
+        assert!(!notices.is_empty());
+        assert_eq!(session.agent().state().model.provider, "anthropic");
+        assert!(
+            old_session_path.exists(),
+            "archived source session file must never be deleted"
+        );
+        assert_ne!(session.path().unwrap(), old_session_path);
+        assert_eq!(auto_rt.archived_sessions().len(), 1);
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Planning);
+        assert_eq!(auto_rt.state_snapshot().active_profile, "arch");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dry_run_does_not_mutate_session_or_persisted_state() {
+        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("dryrun");
+        auto_rt.set_decision_backend_override(Some(Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(|_| {
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([
+                        (
+                            "is_substantive".to_owned(),
+                            Answer::Noul {
+                                noul: 0.1,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "task_category".to_owned(),
+                            Answer::Choice {
+                                choice: "general_question".to_owned(),
+                                probabilities: BTreeMap::from([(
+                                    "general_question".to_owned(),
+                                    0.98,
+                                )]),
+                                confidence: Some(0.98),
+                            },
+                        ),
+                        (
+                            "category_fits".to_owned(),
+                            Answer::Noul {
+                                noul: 0.99,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "complexity".to_owned(),
+                            Answer::Score {
+                                score: 0.0,
+                                probabilities: BTreeMap::from([("0".to_owned(), 1.0)]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(1.0),
+                            },
+                        ),
+                        (
+                            "risk".to_owned(),
+                            Answer::Score {
+                                score: 0.0,
+                                probabilities: BTreeMap::from([("0".to_owned(), 1.0)]),
+                                legend: BTreeMap::new(),
+                                confidence: Some(1.0),
+                            },
+                        ),
+                        (
+                            "needs_planning".to_owned(),
+                            Answer::Noul {
+                                noul: 0.01,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_oversight".to_owned(),
+                            Answer::Noul {
+                                noul: 0.01,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "needs_ralph".to_owned(),
+                            Answer::Noul {
+                                noul: 0.01,
+                                confidence: None,
+                            },
+                        ),
+                        (
+                            "context_strategy".to_owned(),
+                            Answer::Choice {
+                                choice: "continue".to_owned(),
+                                probabilities: BTreeMap::from([("continue".to_owned(), 1.0)]),
+                                confidence: Some(1.0),
+                            },
+                        ),
+                    ]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 4,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ))));
+
+        let before = auto_rt.state_snapshot();
+        let plan = auto_rt
+            .evaluate_dry_run("Explain slices in Rust", &session, &advisor_rt, None)
+            .expect("dry run");
+        let after = auto_rt.state_snapshot();
+        assert_eq!(plan.category, TaskCategory::GeneralQuestion);
+        assert_eq!(
+            before, after,
+            "dry run must not mutate persisted Auto Mode state"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}

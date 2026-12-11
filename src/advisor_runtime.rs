@@ -985,6 +985,138 @@ impl AdvisorRuntime {
             .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
     }
 
+    /// Applies an Auto Mode engineering profile's advisor and arbitrator target
+    /// configuration in memory without overwriting saved `advisor.json` and
+    /// without resetting consultation/arbitration counters or unresolved objections.
+    pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) {
+        let mut state = lock(&self.core.state);
+        state.settings.enabled = profile.advisor_enabled;
+        if profile.advisor_enabled {
+            state.usage = AdvisorUse::On;
+            state.settings.policy = profile.advisor_policy;
+            if let Some(target) = profile.advisor.as_ref() {
+                state.settings.provider = target.provider.clone();
+                state.settings.model = target.model.clone();
+                state.settings.auth = target.auth;
+                if !target.thinking.trim().is_empty() {
+                    state.settings.thinking = target.thinking.clone();
+                }
+            }
+            if let Some(limit) = profile.advisor_max_per_task {
+                state.settings.max_per_task = limit;
+            }
+        }
+        state.settings.arbitrator.enabled = profile.arbitrator_enabled;
+        if profile.arbitrator_enabled {
+            if let Some(arb) = profile.arbitrator.as_ref() {
+                state.settings.arbitrator.provider = arb.provider.clone();
+                state.settings.arbitrator.model = arb.model.clone();
+                state.settings.arbitrator.auth = arb.auth;
+                if !arb.thinking.trim().is_empty() {
+                    state.settings.arbitrator.thinking = arb.thinking.clone();
+                }
+            }
+            if let Some(limit) = profile.arbitrator_max_per_task {
+                state.settings.arbitrator.max_per_task = limit;
+            }
+        }
+        state.settings = state.settings.clone().sanitized();
+        let target = state.settings.target();
+        state.target = target
+            .is_configured()
+            .then(|| advisor::target_status(&self.core.catalog, &target));
+        let arb = state.settings.arbitrator.target();
+        state.arbitrator_target = arb
+            .is_configured()
+            .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
+        drop(state);
+        self.apply_prompt();
+    }
+
+    /// Captures machine-recorded advisor & arbitrator state for Auto Mode
+    /// structured handovers (never editable by the summarizer LLM).
+    pub fn authoritative_snapshot(&self) -> crate::summarizer::AuthoritativeAdvisor {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let mut unresolved_objections = Vec::new();
+        if let Some(obj) = snap.objection.as_ref() {
+            unresolved_objections.push(format!("[{}] {}", obj.status.as_str(), obj.summary.trim()));
+        }
+        let arbitration_decisions = state
+            .arbitrations
+            .iter()
+            .rev()
+            .take(5)
+            .map(|rec| format!("#{} ({}): {}", rec.id, rec.outcome, rec.summary))
+            .collect();
+        crate::summarizer::AuthoritativeAdvisor {
+            consultations_task: snap.task_requests,
+            consultations_session: snap.session_requests,
+            unresolved_objections,
+            standoff: snap.standoff,
+            arbitrations_task: snap.arbitrations_task,
+            arbitrations_session: snap.arbitrations_session,
+            arbitration_decisions,
+        }
+    }
+
+    /// Captures deterministic check/background verification signals from the
+    /// policy tracker for Auto Mode handovers and stall vs active-work checks.
+    pub fn verification_signals(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        Vec<crate::summarizer::RecordedCheck>,
+        Vec<String>,
+    ) {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let has_failed = state.tracker.has_failed_checks();
+        let bg_pending = state.tracker.background_pending();
+        let (confirmed, failed_or_pending) = state.tracker.check_split();
+
+        let mut recorded = Vec::new();
+        for line in confirmed {
+            recorded.push(crate::summarizer::RecordedCheck {
+                command: line.clone(),
+                outcome: crate::summarizer::CheckOutcome::Passed,
+                fresh: true,
+                summary: line,
+            });
+        }
+        for line in failed_or_pending {
+            let outcome = if line.contains("still running") || line.contains("left running") {
+                crate::summarizer::CheckOutcome::Pending
+            } else if line.contains("FAILED") {
+                crate::summarizer::CheckOutcome::Failed
+            } else if line.contains("passed earlier") {
+                crate::summarizer::CheckOutcome::Passed
+            } else {
+                crate::summarizer::CheckOutcome::Unconfirmed
+            };
+            let fresh = !line.contains("STALE");
+            recorded.push(crate::summarizer::RecordedCheck {
+                command: line.clone(),
+                outcome,
+                fresh,
+                summary: line,
+            });
+        }
+
+        let mut outstanding = Vec::new();
+        if snap.final_review_due {
+            outstanding.push("Final advisor verification review owed".to_owned());
+        }
+        if snap.checks_stale {
+            outstanding.push("Previously passing checks are stale after recent edits".to_owned());
+        }
+        if bg_pending {
+            outstanding.push("Background verification check is still running".to_owned());
+        }
+        (has_failed, bg_pending, recorded, outstanding)
+    }
+
     pub fn catalog(&self) -> &Catalog {
         &self.core.catalog
     }

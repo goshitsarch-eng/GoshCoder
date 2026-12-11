@@ -77,7 +77,7 @@ pub struct Suggestion {
 
 /// The action requested by a key press. Runtime code owns side effects; this
 /// state machine only owns editor and presentation behavior.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     None,
     Quit,
@@ -96,6 +96,8 @@ pub enum Action {
     CancelPrompt,
     /// What the advisor settings panel asked for.
     Advisor(crate::advisor_ui::Command),
+    /// What the Auto Mode configuration panel asked for.
+    Auto(crate::auto_ui::Command),
 }
 
 /// A question the runtime asked through the composer (an OAuth paste, an API
@@ -162,6 +164,8 @@ pub struct App {
     pub prompt: Option<ComposerPrompt>,
     /// The advisor settings panel, which takes the keyboard while open.
     pub advisor_panel: Option<crate::advisor_ui::Panel>,
+    /// The Auto Mode configuration/profiles/rubric/history panel.
+    pub auto_panel: Option<crate::auto_ui::Panel>,
     /// Context use for the status line when the sidebar is hidden.
     pub context_hint: String,
     /// Large pastes, which the transcript shows as "[pasted N lines]"
@@ -270,6 +274,7 @@ impl App {
             queued: Vec::new(),
             prompt: None,
             advisor_panel: None,
+            auto_panel: None,
             context_hint: String::new(),
             pasted_blocks: Vec::new(),
             last_max_scroll: Cell::new(0),
@@ -414,6 +419,10 @@ impl App {
             || !modifiers.contains(KeyModifiers::CONTROL)
         {
             self.clear_quit_arm();
+        }
+
+        if let Some(panel) = self.auto_panel.as_mut() {
+            return panel.handle_key(key).map_or(Action::None, Action::Auto);
         }
 
         if let Some(panel) = self.advisor_panel.as_mut() {
@@ -662,6 +671,10 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if let Some(panel) = self.auto_panel.as_mut() {
+            panel.paste(&crate::markdown::sanitize_terminal_text(text));
+            return;
+        }
         if let Some(panel) = self.advisor_panel.as_mut() {
             panel.paste(&crate::markdown::sanitize_terminal_text(text));
             return;
@@ -1140,6 +1153,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         "Set up a second model that reviews the work",
         true,
     ),
+    (
+        "/auto",
+        "Configure or inspect Intelligent Auto Mode (Jev)",
+        true,
+    ),
     ("/system", "Show or replace system prompt", false),
     ("/exit", "Exit GoshCoder", true),
     ("/quit", "Exit GoshCoder", true),
@@ -1248,6 +1266,24 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
         ),
     ];
     let lowered = input.to_lowercase();
+    if let Some(rest) = lowered.strip_prefix("/auto ") {
+        let typed = rest.trim_start();
+        if typed.contains(char::is_whitespace) {
+            return Some(Vec::new());
+        }
+        return Some(
+            crate::auto_ui::subcommand_suggestions()
+                .into_iter()
+                .filter_map(|mut s| {
+                    let word = s.label.strip_prefix("/auto ")?.to_owned();
+                    word.starts_with(typed).then(|| {
+                        s.label = word;
+                        s
+                    })
+                })
+                .collect(),
+        );
+    }
     let (prefix, words) = GATEWAYS
         .iter()
         .find(|(prefix, _)| lowered.starts_with(prefix))?;

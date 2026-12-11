@@ -20,7 +20,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    advisor_ui::{Panel, Tone},
+    advisor_ui::{PanelView, Tone},
     markdown::{MarkdownRenderer, MarkdownRole},
     state::{App, FileStatus, Message, MessageRole, SidebarKind, SidebarLine, TranscriptLayout},
 };
@@ -126,7 +126,14 @@ pub fn sidebar_width(total: u16) -> u16 {
 }
 
 fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
-    if let Some(panel) = app.advisor_panel.as_ref() {
+    let active_panel = if let Some(panel) = app.auto_panel.as_ref() {
+        Some((panel.view(), &panel.first_visible))
+    } else {
+        app.advisor_panel
+            .as_ref()
+            .map(|panel| (panel.view(), &panel.first_visible))
+    };
+    if let Some((view, first_visible)) = active_panel {
         // The settings take the place of the transcript and the composer;
         // the header and one status row stay, so a response still running
         // behind the panel is not out of sight.
@@ -139,7 +146,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             ])
             .split(area);
         frame.render_widget(header(app, area.width), chunks[0]);
-        render_advisor_panel(frame, chunks[1], panel);
+        render_panel_view(frame, chunks[1], &view, first_visible);
         let (dot, style) = if app.streaming {
             (ACCENT, Style::default().fg(TEXT))
         } else {
@@ -247,11 +254,15 @@ fn tone_color(tone: Tone) -> Color {
     }
 }
 
-/// The advisor settings: what is in force at the top, the settings as a
-/// list of label and value, and the selected row's explanation beneath.
-/// Opening a setting replaces the list with its choices.
-fn render_advisor_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
-    let view = panel.view();
+/// Renders an interactive settings/configuration panel (Advisor or Auto Mode):
+/// what is in force at the top, the settings/items as a scrollable list of
+/// label and value, and the selected row's explanation beneath.
+fn render_panel_view(
+    frame: &mut Frame,
+    area: Rect,
+    view: &PanelView,
+    first_visible: &std::cell::Cell<usize>,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(VIOLET))
@@ -411,7 +422,7 @@ fn render_advisor_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
         lines.push(line);
     }
     let list_height = usize::from(chunks[3].height);
-    let mut first = panel.first_visible.get().min(lines.len().saturating_sub(1));
+    let mut first = first_visible.get().min(lines.len().saturating_sub(1));
     if let Some(selected) = selected_line {
         // The heading of the selected row's section stays in view when the
         // selection is its first row.
@@ -447,7 +458,7 @@ fn render_advisor_panel(frame: &mut Frame, area: Rect, panel: &Panel) {
         }
     }
     first = first.min(lines.len().saturating_sub(list_height.min(lines.len())));
-    panel.first_visible.set(first);
+    first_visible.set(first);
     let total = lines.len();
     let mut visible = lines
         .into_iter()

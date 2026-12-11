@@ -97,6 +97,9 @@ pub struct SessionConfig {
     /// for this session, it stands; unsaid, what the user saved in the
     /// interface (`/permissions … always`) applies.
     pub permissions_from_flag: bool,
+    /// Optional session override for Auto Mode (`-auto`, `-auto=assisted`, `-auto=full`, `-auto=manual`).
+    /// Default `None` respects saved configuration (which defaults to `Manual`).
+    pub auto_mode: Option<crate::auto_config::OperatingMode>,
 }
 
 impl Default for SessionConfig {
@@ -128,6 +131,7 @@ impl Default for SessionConfig {
             agent_permissions: crate::agents::Permissions::Ask,
             tools_from_flag: false,
             permissions_from_flag: false,
+            auto_mode: None,
         }
     }
 }
@@ -143,6 +147,8 @@ pub struct Invocation {
 
 /// An initialized session plus the objects whose lifetime must outlast tools.
 pub struct PreparedSession {
+    /// Optional Auto Mode intelligent orchestration runtime (Manual / off by default).
+    pub auto: crate::auto_runtime::AutoRuntime,
     /// The model advisor: gates, the `consult_advisor` tool and the
     /// session's advisory history. Declared before the agent runtime so its
     /// event subscription and prompt applier are released first.
@@ -369,6 +375,7 @@ impl PreparedSession {
             Some(&root),
             trusted,
         ));
+        self.auto.reload_trust(trusted);
         let resources = self.reload_resources()?;
         self.sync_advisor();
         // A project's `.mcp.json` is read only while it is trusted: its
@@ -1302,7 +1309,18 @@ pub fn prepare_session_with_advisor(
             Arc::new(move |text| notices.push(mcp::NOTICE_KIND, text)),
         )
     });
+    let auto = crate::auto_runtime::AutoRuntime::new(
+        config::agent_dir(),
+        cwd.clone(),
+        resource_paths.trust_project,
+        catalog.clone(),
+        runtime.agent().responder(),
+        runtime.notice_sender(),
+        runtime.custom_recorder(),
+        config.auto_mode,
+    );
     let prepared = PreparedSession {
+        auto,
         advisor,
         btw,
         ralph,
@@ -2059,6 +2077,23 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                 } else {
                     AdvisorUse::Off
                 };
+            }
+            "auto" => {
+                config.auto_mode = Some(match inline_value {
+                    None => crate::auto_config::OperatingMode::Assisted,
+                    Some("false" | "0" | "off" | "manual") => {
+                        crate::auto_config::OperatingMode::Manual
+                    }
+                    Some("true" | "1" | "on" | "assisted") => {
+                        crate::auto_config::OperatingMode::Assisted
+                    }
+                    Some("full") => crate::auto_config::OperatingMode::Full,
+                    Some(other) => {
+                        return Err(RuntimeError::Usage(format!(
+                            "-auto takes manual, assisted, or full (got {other:?})"
+                        )));
+                    }
+                });
             }
             "agent-permissions" => {
                 let value = next_value()?;
