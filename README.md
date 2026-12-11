@@ -11,13 +11,14 @@ Use your API keys or drive the coding agents you already pay for, all in one ter
 
 </div>
 
-GoshCoder is a single-binary terminal coding agent for Linux, macOS, and Windows. It speaks the same session and credential formats as [pi](https://github.com/earendil-works/pi), works with 42 API providers and gateways, and can run eleven installed coding agents (Claude Code, Codex, Muse Code, Copilot CLI, Grok Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, and Antigravity) using the sign-ins you already have.
+GoshCoder is a single-binary terminal coding agent for Linux, macOS, and Windows. It speaks the same session and credential formats as [pi](https://github.com/earendil-works/pi), works with 43 API providers and gateways (including TypeSafe Jev), and can run eleven installed coding agents (Claude Code, Codex, Muse Code, Copilot CLI, Grok Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, and Antigravity) using the sign-ins you already have.
 
 ## What it does
 
 - **Use any model or coding agent you have.** Plug in an API key, point it at OmniRoute or Tailscale Aperture, or run a vendor's CLI directly without handing GoshCoder your subscription credentials.
 - **Edit code and run tools safely.** Reads, searches, edits, creates files, runs shell commands inside your project folder, and connects your MCP servers (`goshcoder mcp add`).
 - **Second opinion and deadlock arbitration.** Pair your primary model with an **Advisor** (`/advisor`) to review plans, risky steps, and finished work, plus an optional read-only **Independent Arbitrator** that only steps in when the two models genuinely deadlock.
+- **Intelligent Auto Mode (optional, off by default).** Powered by TypeSafe's structured **Jev** decision engine (`/auto`), Auto Mode classifies tasks against your rubric, switches configured engineering profiles (executors, advisors, arbitrators, and coding-agent bridges), starts Ralph loops when appropriate, rotates context via an independent inexpensive summarizer, and runs periodic fresh-session independent audits and hardening while Rust deterministically enforces every policy, permission, and budget gate.
 - **Built for long unattended runs.** Run multi-iteration **Ralph** loops (`/ralph`) that wait on background tests, keep evidence fresh, and survive compaction and restarts (`-continue`, `-resume`).
 - **Honest usage and context sidebar.** Keeps active context occupancy, cumulative session tokens, official subscription allowances, rate limits, and API spend separate, and shows `unavailable` whenever an agent doesn't expose quota data.
 - **Plan before touching code.** `/planner` drafts a plan you can review and annotate in your browser before edits begin, and `/btw` answers quick side questions without cluttering your thread.
@@ -47,6 +48,7 @@ Run `goshcoder` in any project folder:
 goshcoder                              # open the terminal UI (picks a provider on first run)
 goshcoder providers                    # see which APIs and coding agents are ready
 goshcoder -m claude-code/default       # start directly with an installed coding agent
+goshcoder auto status                  # inspect Intelligent Auto Mode (Manual by default)
 goshcoder run -tools "fix the tests"   # one-shot run for scripts
 ```
 
@@ -57,12 +59,13 @@ Handy commands and shortcuts inside chat:
 | `/` | Open the command palette |
 | `Ctrl+L` or `/model` | Switch model or coding agent |
 | `/login` | Add an API key |
+| `/auto` | Configure Intelligent Auto Mode (Jev, profiles, rubrics, summarizer, audits) |
 | `/advisor` | Configure the Advisor and optional Independent Arbitrator |
 | `/ralph` | Start or manage an autonomous multi-iteration loop |
 | `/planner` | Draft and review a plan in the browser |
 | `/resume` or `-continue` | Pick up an earlier session |
 | `/compact` | Compact conversation context |
-| `Esc` | Stop the current reply, consultation, or arbitration |
+| `Esc` | Stop the current reply, classification, summarization, consultation, or arbitration |
 
 ## In action
 
@@ -82,10 +85,10 @@ Handy commands and shortcuts inside chat:
 
 The README stays short on purpose. Deeper docs live here:
 
-- **[User Guide](docs/guide.md):** Using the 11 coding agents, upgrading from 1.x, Advisor & Independent Arbitrator workflow, overnight Ralph config, and the usage/allowance matrix.
-- **[Reference](docs/reference.md):** Every CLI flag, setting key, provider, policy rule, MCP option, and security boundary.
+- **[User Guide](docs/guide.md):** Using the 11 coding agents, **Intelligent Auto Mode (TypeSafe Jev)** with architecture/lifecycle diagrams and 8 worked examples, Advisor & Independent Arbitrator workflow, overnight Ralph config, and the usage/allowance matrix.
+- **[Reference](docs/reference.md):** Every CLI flag, `/auto` command, `auto.json` setting, Jev API detail, provider, policy rule, MCP option, and security boundary.
 - **[Illustrated Handbook](docs/handbook/index.html):** Full searchable manual with screenshots and architecture notes (open in a browser).
-- **[Changelog](CHANGELOG.md):** Release notes for 2.2.0 and earlier versions.
+- **[Changelog](CHANGELOG.md):** Release notes for 2.3.0 and earlier versions.
 - **[CONTINUE.md](CONTINUE.md):** Maintainer and contributor notes.
 
 ## Credits & License

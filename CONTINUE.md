@@ -29,24 +29,22 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.2.0 (2026-12-10): see **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.3.0 (2026-12-11): see **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.2.0 adds an optional read-only **Independent Arbitrator**
-(dormant during normal work; steps in only on genuine unresolved
-executor–advisor technical deadlocks), fixes confirmed unattended
-long-running reliability defects (false disagreement, session-restart budget
-wiping, Ralph held completion claims, cancellation gaps, Muse read-only
-resume enforcement, memory bounds), and adds official-interface coding agent
-subscription allowance, rate-limit, and separated context/session-token
-reporting across all eleven external agent bridges and native HTTP providers.
-Neither arbitration nor usage reporting adds unofficial endpoints or weakens
-2.0.0's authentication and billing boundaries. The entries below are a record
-of each release as it stood: where an older one says no real agent had been
-run, that was so then. The handbook (`docs/handbook/index.html`) includes the
-2.2.0 Independent Arbitrator unit, updated Advisor/Ralph/Agents/Usage sections,
-new screenshots (`arbitrator-settings.png`, `usage-sidebar.png`,
-`arbitration-lifecycle.png`), and updated troubleshooting entries. Its **Audit
-findings** chapter ends every finding with its resolution.
+overhaul** below. 2.3.0 adds optional **GoshCoder Auto Mode** (disabled /
+`Manual` by default, zero overhead when off), powered by the actual **TypeSafe
+Jev** structured decision model (`POST /v1/systemone` direct and OpenRouter
+`POST /api/alpha/decisions` / `/api/v1/systemone`, explicitly rejecting
+`typesafe/jev-router`). Auto Mode adds six new modules (`src/decision.rs`,
+`src/auto_config.rs`, `src/summarizer.rs`, `src/auto_lifecycle.rs`,
+`src/auto_runtime.rs`, `src/auto_ui.rs`) wired cleanly into the existing
+catalog, native providers, all eleven official coding-agent bridges, Advisor,
+Independent Arbitrator, Ralph, compaction, and v3 session persistence without
+duplicating those subsystems or weakening any 2.0.0–2.2.0 security, permission,
+or billing boundaries. The handbook (`docs/handbook/index.html`),
+`docs/guide.md` (with Mermaid diagrams and 8 worked examples), and
+`docs/reference.md` all cover 2.3.0. Its **Audit findings** chapter ends every
+finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -429,6 +427,90 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.3.0, 2026-12: Intelligent Auto Mode, TypeSafe Jev decision engine and adaptive engineering orchestration
+
+Optional, off-by-default (`Manual`) adaptive engineering orchestration system
+built cleanly on top of GoshCoder's existing providers, coding-agent bridges,
+Advisor, Independent Arbitrator, Ralph loops, compaction, and v3 session
+persistence.
+
+**Architecture & module map (6 new modules):**
+
+- **`src/decision.rs`:** Dedicated structured decision-engine abstraction
+  (`DecisionBackend`, `HttpJevBackend`, `MockDecisionBackend`, `DecisionCache`)
+  supporting **TypeSafe Direct** (`POST https://api.typesafe.ai/v1/systemone`,
+  `GET /v1/models`) and **OpenRouter Decisions / System One**
+  (`POST https://openrouter.ai/api/alpha/decisions`,
+  `POST https://openrouter.ai/api/v1/systemone`, `~typesafe/jev-latest`).
+  Supports `choice`, `score`, and `noul` batched primitives, calibrated
+  confidence formulas, optional opt-in `x-typesafe-long-context: true`,
+  `MAX_DECISION_CACHE_ENTRIES = 64`, bounded retries on 429/529/5xx, strict
+  HTTP redirect refusal (no bearer leaks), `Redactor` sanitization, and hard
+  rejection of `typesafe/jev-router`.
+- **`src/auto_config.rs`:** Two-layer store (`~/.goshcoder/agent/auto.json`
+  `0o600` + `/trust`-gated `.goshcoder/auto.json`), `OperatingMode`
+  (`Manual` default, `Assisted`, `Full`), `EngineeringProfile`,
+  `ClassificationRubric` (15 categories, L1–L5 complexity, 4 risks, ordered
+  rules), `SummarizerSettings`, `ContextRotationPolicy`, `AuditPolicy`,
+  `EscalationPolicy`, `BudgetPolicy` (8 independent budgets), and
+  credential-free `PortableAutoBundle` import/export with embedded-secret
+  rejection.
+- **`src/summarizer.rs`:** Independent inexpensive context summarization role
+  strictly separated from executor/advisor/arbitrator/Jev. Hard invariants:
+  `tools: Vec::new()`, rejects tool-call outputs, rejects Jev models, redacts
+  both input transcripts and output narratives via `Redactor`, truncates large
+  histories keeping head+tail, validates `HandoverV1` narratives against
+  verbatim machine-recorded `AuthoritativeState`, and enforces
+  `SummarizerFailurePolicy` (`AuthoritativeStateOnly`, `Pause`,
+  `AbortTransition`) with bounded retries and immediate cancellation.
+- **`src/auto_lifecycle.rs`:** Persistent 16-state lifecycle machine
+  (`~/.goshcoder/agent/auto/state-<hash>.json`, `MAX_DECISION_HISTORY = 128`,
+  `MAX_ARCHIVED_SESSIONS = 64`), deterministic transition validation,
+  follow-up continuity detection, active-occupancy context rotation with
+  hysteresis/cooldowns, periodic audit trigger evaluation, anti-false-escalation
+  checks, 8-budget & subscription-vs-metered billing-change enforcement, and
+  write-ahead `TransitionJournal` recovery.
+- **`src/auto_runtime.rs`:** Exclusive-locked 13-stage transactional profile &
+  session switcher (`execute_plan`), non-destructive session archival
+  (`SessionRuntime::rotate_to_fresh_session`), Ralph non-duplication &
+  ownership transfer (`ralph::Store::transfer_ownership`), two-stage isolated
+  audit progression (`complete_audit_stage1` +
+  `SessionRuntime::append_context_message`), dry-run and `allowShadowExternal`-gated
+  shadow evaluation, and restart recovery.
+- **`src/auto_ui.rs` + wiring (`src/main.rs`, `src/state.rs`, `src/ui.rs`, `src/runtime.rs`):**
+  4-tab interactive TUI panel (`Settings`, `Profiles`, `Rubric`, `History`)
+  sharing `ui::render_panel_view`, full `/auto` slash command suite, `goshcoder
+  auto` CLI subcommands, `-auto[=manual|assisted|full]` flag, concise Auto Mode
+  sidebar (hidden in Manual Mode), and `nonInteractive` safety gating on
+  `goshcoder run`.
+
+**Defects discovered and fixed during 2.3.0 testing:**
+
+1. `src/summarizer.rs`: `call_once` returning `Provider`/`Timeout` bypassed
+   retries and `SummarizerFailurePolicy::AuthoritativeStateOnly` degradation
+   via `?`; fixed to retry boundedly and delegate terminal failures through
+   `handle_terminal_failure` while keeping `Cancelled` immediate.
+2. `src/auto_lifecycle.rs`: `is_periodic_audit_due` checked
+   `state.task_started_at_ms > 0` instead of `base_ms > 0`, missing elapsed-time
+   audits when only `last_audit_at_ms` was populated; fixed.
+3. `src/decision.rs`: `DecisionProvider` derived `rename_all = "kebab-case"`,
+   serializing `TypeSafe`/`OpenRouter` as `"type-safe"`/`"open-router"` instead
+   of canonical `"typesafe"`/`"openrouter"`; fixed with explicit `#[serde(rename)]`
+   preserving legacy aliases plus regression test.
+4. `src/main.rs` + `src/session.rs`: `run_auto_post_turn` fired
+   `DecisionTrigger::AuditComplete` directly from `IndependentAuditStage1`
+   instead of recording Stage 1 and advancing to `IndependentAuditStage2` via
+   `complete_audit_stage1`; added `SessionRuntime::append_context_message` and
+   fixed two-stage progression.
+
+**Verification honesty:** All 1,204 automated tests (standard + hermetic),
+the 106-iteration compiled-binary simulation, before-and-after benchmarks, and
+the 60+ minute compiled release-binary soak test ran against deterministic
+loopback HTTP servers speaking exact TypeSafe `/v1/systemone`, OpenRouter
+`/api/alpha/decisions`, and OpenAI SSE wire formats plus GoshCoder's stand-in
+`muse` coding-agent bridge. No live third-party provider keys or external CLIs
+were present in the build VM; live-account runs remain user-verified.
 
 ### 2.2.0, 2026-12: independent arbitration, unattended reliability and official-interface usage reporting
 

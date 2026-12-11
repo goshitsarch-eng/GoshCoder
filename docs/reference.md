@@ -444,7 +444,8 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{plannotator,planner_runtime}.rs` | Planner mode, browser review, tool gating, and checklist progress |
 | `src/{ralph,ralph_runtime,ralph_cli}.rs` | Durable iterative development loops |
 | `src/{btw,btw_runtime}.rs` | Ephemeral context-aware side threads and settings |
-| `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
+| `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor and independent arbitrator: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
+| `src/{decision,auto_config,summarizer,auto_lifecycle,auto_runtime,auto_ui}.rs` | Intelligent Auto Mode (2.3.0): TypeSafe Jev structured decision client (`POST /v1/systemone` and OpenRouter `/api/alpha/decisions`), layered `auto.json` profiles & rubrics, independent tool-less `HandoverV1` context summarizer, 16-state lifecycle & policy validator, 13-stage transactional switching & crash recovery, 4-tab TUI panel & `/auto` commands |
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (with the rest it gives a session nothing is using, and the wait for a command an agent left running), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
@@ -456,7 +457,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 
 ## Provider coverage
 
-The built-in catalog has 53 providers and 1,657 bundled models: 42 providers
+The built-in catalog has 54 providers (including `typesafe` for the Jev structured decision engine) and 1,657 bundled generative models: 43 API/gateway providers
 reached with an API key, through a gateway or with cloud credentials, and
 eleven [coding agents GoshCoder runs for you](#coding-agents-goshcoder-runs-for-you).
 1,598 of the models use one of eight wire protocols the live responder
@@ -2992,6 +2993,136 @@ assumes the answer.
   it applies to.
 - External coding agents that cannot enforce read-only execution from outside
   (`antigravity`, `kiro-cli`, `opencode-cli`) are refused as arbitrators.
+
+## Intelligent Auto Mode (TypeSafe Jev)
+
+**GoshCoder Auto Mode** (added in `2.3.0`, disabled by default) is an optional
+engineering lifecycle orchestration system backed by the actual **TypeSafe Jev**
+structured decision model (`src/decision.rs`, `src/auto_config.rs`,
+`src/summarizer.rs`, `src/auto_lifecycle.rs`, `src/auto_runtime.rs`,
+`src/auto_ui.rs`).
+
+### Responsibilities and boundaries
+
+- **Jev classifies and recommends:** Jev receives compact, redacted structured
+  engineering state and batched questions (`choice`, `score`, `noul`). It
+  returns discrete selections, scores, probabilities, and confidence metrics —
+  never prose, never free-form context summaries, and never `typesafe/jev-router`.
+- **Rust enforces policy:** `auto_lifecycle.rs` validates every Jev answer
+  against allowed lifecycle state transitions, configured profiles, rubric
+  rules, live catalog model capabilities, auth/billing pins, eight independent
+  budgets, unresolved advisory objections, verification gates, and active
+  background checks. Malformed, invented, or unauthorized decisions are
+  rejected safely.
+- **Independent inexpensive summarizer:** `summarizer.rs` generates
+  schema-validated `HandoverV1` narratives using a separately configurable
+  generative model with **zero tools** (`tools: []`), zero shell/MCP access,
+  secret redaction on both inputs and outputs, and contradiction checking
+  against Rust's verbatim `AuthoritativeState`.
+- **Existing subsystems reused:** Auto Mode configures and drives the existing
+  native providers, all 11 official coding-agent bridges, Advisor, Independent
+  Arbitrator, and Ralph loop runtimes without duplicating implementations.
+- **Human authority:** Default mode is `manual` (zero Jev calls, zero Auto Mode
+  sidebar rows, zero overhead). `/auto off`, `/auto pause`, `/auto override`,
+  and `Esc` take immediate precedence over automation.
+
+### Verified TypeSafe Jev API interfaces
+
+Auto Mode integrates with the documented structured decision surfaces and
+rejects `typesafe/jev-router` (the LLM proxy router) both in configuration
+validation and at request construction:
+
+| Provider | Endpoint | Model IDs | Headers / Notes |
+| --- | --- | --- | --- |
+| **TypeSafe Direct** (`"typesafe"`) | `POST https://api.typesafe.ai/v1/systemone` (models list: `GET /v1/models`) | `jev-latest`, `jev-1.14.0`, `jev-1.14.0-2026-04-06`, etc. | `Authorization: Bearer <TYPESAFE_API_KEY>`, optional `x-typesafe-long-context: true` (`>= 128k` up to `512k` token beta, requires explicit opt-in `decision.longContext`) |
+| **OpenRouter Decisions** (`"openrouter"`, `openrouterSurface: "decisions"`) | `POST https://openrouter.ai/api/alpha/decisions` | `~typesafe/jev-latest` (or `~typesafe/jev-*`) | `Authorization: Bearer <OPENROUTER_API_KEY>`; note the `~` prefix for OpenRouter Decisions |
+| **OpenRouter System One Compat** (`"openrouter"`, `openrouterSurface: "system-one"`) | `POST https://openrouter.ai/api/v1/systemone` | `~typesafe/jev-latest` | TypeSafe SDK compatibility surface on OpenRouter |
+
+Supported structured decision primitives:
+- **`choice`:** Closed key-to-description map (`options`), returning selected key, normalized option `probabilities`, and `confidence` (when absent, derived via TypeSafe's documented top-1 minus top-2 margin / calibrated formula).
+- **`score`:** Ordered scale of `2..=10` criteria descriptions (`0..N-1` or `1..N`), returning numeric `score`, per-level `probabilities`, optional `legend`, and `confidence`.
+- **`noul`:** Yes/No probability in `[0.0, 1.0]` with optional positive/negative criteria.
+
+Unsupported primitives (`box`, free-form generation, tool calling) are never
+requested and are rejected if returned. HTTP redirects (`3xx`) are never
+followed (preventing bearer token leakage). Transient HTTP `429` (honoring
+`Retry-After`), `529`, and `5xx` responses retry boundedly up to
+`decision.maxRetries` (capped at `5`); `401`/`403` authentication failures and
+`400`/`422` validation errors fail immediately without retry.
+
+### Configuration files and trust boundary
+
+- **Global configuration:** `~/.goshcoder/agent/auto.json` (`0o600`, atomic write).
+- **Project override:** `<workspace>/.goshcoder/auto.json`, loaded **only after `/trust`**. Untrusted project overrides are ignored completely (identical to `.goshcoder/advisor.json` and `.mcp.json`).
+- **Workspace lifecycle state:** `~/.goshcoder/agent/auto/state-<workspace-hash>.json` (`0o600`, atomic write, bounded decision history `MAX_DECISION_HISTORY = 128`, bounded archive index `MAX_ARCHIVED_SESSIONS = 64`, corrupted files backed up and recovered cleanly).
+- **Portable import/export:** `/auto export <path>` and `/auto import <path>` (`goshcoder auto export|import`) export/import profiles, rubric, rotation, audit, and escalation policies with pinned auth stripped and strict embedded-secret rejection (never exports API keys or credentials).
+
+### Key `auto.json` configuration blocks
+
+- **`mode`:** `"manual"` (default), `"assisted"`, or `"full"`.
+- **`nonInteractive`:** `bool` (default `false`). `goshcoder run` only activates Auto Mode when `-auto=...` is explicitly passed or `nonInteractive: true`, preventing unexpected orchestration in unattended scripts.
+- **`decision`:** `provider` (`"typesafe"` | `"openrouter"`), `openrouterSurface` (`"decisions"` | `"system-one"`), `model`, optional `auth`, optional custom `endpoint`, `longContext`, `timeoutSeconds` (5–120, default 15), `maxRetries` (0–5, default 2), `confidenceThreshold` (default 0.65), `highImpactConfidenceThreshold` (default 0.80), `noulYesThreshold` (0.70), `noulNoThreshold` (0.30), `maxDecisionsPerTask` (24), `maxDecisionsPerSession` (64), `maxDecisionSpendUsd`, `minIntervalSeconds` (5), `maxInputBytes` (16384), `onFailure` (`"retain-current"` | `"conservative-fallback"` | `"pause"`), `conservativeFallbackProfile`, `cacheEnabled` (true; bounded LRU `MAX_DECISION_CACHE_ENTRIES = 64`), `allowShadowExternal` (default `false`; required before `/auto shadow` sends historical session turns to non-loopback endpoints).
+- **`summarizer`:** `enabled`, `provider`, `model`, optional `auth`, `thinking`, `maxInputBytes`, `targetSummaryTokens` (300–8000), `timeoutSeconds` (10–300), `maxRetries` (0–5), `onFailure` (`"pause"` | `"abort-transition"` | `"authoritative-state-only"`). Rejects Jev models (`typesafe` / `jev-*`) and unsupported external coding-agent bridges that cannot enforce tool-less summarization.
+- **`profiles`:** Named reusable `EngineeringProfile` map. Each profile configures `role` (`simple`, `sustained`, `architecture`, `specialist`, `audit`, `hardening`, `custom`), `categories` (15 task categories), `minComplexity`/`maxComplexity` (1–5), `executor` (`RoleTarget`), `advisorEnabled`/`advisor`/`advisorPolicy`/`advisorMaxPerTask`, `arbitratorEnabled`/`arbitrator`/`arbitratorMaxPerTask`, `ralphEnabled`/`ralphMaxIterations`/`ralphReflectEvery`/`ralphItemsPerIteration`, `contextPolicy` (`continue` | `compact` | `fresh_session`), `completionPolicy` (`standard` | `verified-evidence` | `audit-required`), `fallbackProfiles`, `allowBillingChangeOnFallback` (default `false`), and `requireAuditBeforeComplete`. Only capabilities actually supported by the resolved catalog model or bridge are permitted.
+- **`rubric`:** Customizable descriptions for all 15 `TaskCategory` values, L1–L5 `ComplexityRubricLevel` entries, 4 `RiskLevel` entries (`low`, `moderate`, `high`, `critical`), and ordered `RubricRule` rows matching category, complexity range, risk range, and project types (`rust`, `web`, `os`, `cli`, etc.) with optional `requireAdvisor`, `requireRalph`, `forceContextPolicy`, and `requireAudit` overrides.
+- **`rotation`:** `enabled`, `compactAtPercent` (default 72), `freshSessionAtPercent` (default 88), `hysteresisPercent` (default 10), `cooldownTurns` (default 4), `cooldownSeconds` (default 120), `maxRotationsPerTask` (default 12). Driven by **active context occupancy** — never triggered solely by high cumulative processed tokens.
+- **`audit`:** `enabled`, `auditProfile`, `hardeningProfile`, `returnProfile`, `everyNRalphIterations` (default 10), `everyNMinutes`, `minVerifiedChangedFiles`, `onMajorMilestone`, `onReleaseReadiness`, `maxAuditsPerTask` (default 6). Supports two-stage independent audit isolation (`IndependentAuditStage1` withholds prior executor conclusions -> `IndependentAuditStage2` compares against prior narrative -> `Hardening` -> `FinalVerification` -> automatic return to `returnProfile`).
+- **`escalation`:** `enabled`, `specialistProfile`, `consecutiveFailuresThreshold` (default 3), `unproductiveTurnsThreshold` (default 4), `maxEscalationsPerTask` (default 3), `cooldownTurns` (default 5), `returnAfterResolved` (default `true`). Distinguishes genuine repeated stalls from productive edits, active background tests, missing permissions, or provider outages.
+- **`budgets`:** Eight independent `RoleBudget` objects (`executor`, `advisor`, `arbitrator`, `decisionEngine`, `summarizer`, `specialist`, `audits`, `totalTask`) each supporting `maxCalls`, `maxTokens`, and `maxSpendUsd`, plus `onExhausted` (`"pause"` | `"apply-authorized-fallback"`). Metered USD spend limits are strictly skipped for subscription/coding-agent sessions (`is_subscription_or_agent = true`), and fallback never silently switches billing arrangements unless `allowBillingChangeOnFallback: true`.
+
+### Structured handovers (`HandoverV1`) and transactional switching
+
+Every `Compact` or `FreshSession` transition runs a 13-stage transactional
+pipeline protected by an exclusive `transition_lock` and a persisted
+write-ahead `TransitionJournal`:
+
+1. Establish safe transition point & verify active tools/checks are settled.
+2. Capture verbatim `AuthoritativeState` directly from runtime state (original user objective, git HEAD commit & dirty files, lifecycle phase, active Ralph loop name/iteration/max, advisor consultation & arbitration counts, unresolved advisory objections, confirmed audit findings, budget ledger, auth/billing pins, permission boundaries, verification status).
+3. Invoke the independent tool-less summarizer (when configured) to produce `HandoverNarrative` JSON; redact secrets on input and output; validate required fields and reject contradictions with `AuthoritativeState`.
+4. Resolve and validate destination profile capabilities, auth pins, billing continuity, and budgets.
+5. Persist write-ahead transition journal.
+6. Non-destructively archive the previous `.jsonl` session (never deleted; inspectable via `/resume`).
+7. Initialize the destination session (`rotate_to_fresh_session`), inject the validated `HandoverV1` (or Stage-1 conclusion-withheld audit brief), apply executor/advisor/arbitrator profile overrides, and transfer Ralph loop ownership (`transfer_ownership`) without resetting iteration counts or budgets.
+8. Commit persisted state and clear the journal. If any stage fails before commit, roll back cleanly to the prior session/model/advisor state; if interrupted by SIGTERM/crash, `recover_interrupted_transition()` deterministically rolls back early failures or completes post-archive recovery on restart (`-continue`).
+
+### Commands and CLI
+
+| Slash Command | CLI Equivalent | Purpose |
+| --- | --- | --- |
+| `/auto` | — | Open the 4-tab interactive Auto Mode panel (`Settings`, `Profiles`, `Rubric`, `History`) |
+| `/auto on` / `/auto full` | `goshcoder auto full` | Switch to Full Auto |
+| `/auto assisted` | `goshcoder auto assisted` | Switch to Assisted Auto |
+| `/auto off` / `/auto manual` | `goshcoder auto off` | Switch back to Manual Mode (disabled) |
+| `/auto status` | `goshcoder auto status` | Show mode, phase, classification, profile, roles, budgets, and next checkpoint |
+| `/auto settings` | `goshcoder auto settings` | Open Settings tab / print active settings summary |
+| `/auto profiles` | `goshcoder auto profiles` | Open Profiles tab / list configured profiles |
+| `/auto rubric` | `goshcoder auto rubric` | Open Rubric tab / print classification rubric |
+| `/auto history [n]` | `goshcoder auto history [n]` | Show recent Auto Mode decisions |
+| `/auto explain [id]` | `goshcoder auto explain [id]` | Show structured rationale, confidence, policy checks, and budget note for a decision |
+| `/auto test [prompt]` | `goshcoder auto test [prompt]` | Connectivity smoke check (no prompt) or non-executing dry-run classification |
+| `/auto shadow [n]` | `goshcoder auto shadow [n]` | Shadow-evaluate recent historical session prompts without mutating state |
+| `/auto approve` / `/auto reject` | — | Approve or reject a staged Assisted Auto transition |
+| `/auto pause [reason]` / `/auto resume` | `goshcoder auto pause` / `resume` | Pause or resume Auto Mode transitions without losing state |
+| `/auto override <profile\|phase>` | `goshcoder auto override ...` | Pin a profile or phase explicitly (takes precedence over Jev) |
+| `/auto reset` | `goshcoder auto reset` | Clear workspace Auto Mode runtime state and overrides |
+| `/auto export <path>` / `/auto import <path>` | `goshcoder auto export\|import <path>` | Export or import credential-free portable profile/rubric bundles |
+
+Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assisted`, `-auto=full` on `goshcoder` / `goshcoder chat` / `goshcoder run`.
+
+### Troubleshooting Auto Mode
+
+- **Decision engine HTTP 401/403:** Verify `TYPESAFE_API_KEY` (for `provider: "typesafe"`) or `OPENROUTER_API_KEY` (for `provider: "openrouter"`), then run `goshcoder auto test`.
+- **Profile rejected during classification:** Run `/auto explain` to see which validation gate failed (unknown catalog model, missing auth pin, billing change blocked without `allowBillingChangeOnFallback`, exhausted budget, or unresolved advisory objection preventing a switch to an advisor-disabled profile).
+- **Shadow evaluation refused on external endpoint:** Enable `decision.allowShadowExternal: true` in `/auto settings` if you intentionally want historical session prompts sent to a remote Jev endpoint.
+- **Project `.goshcoder/auto.json` not applied:** Run `/trust` in the workspace first; untrusted project files are ignored by design.
+- **Summarizer timeout or unavailable:** Set `summarizer.onFailure` to `"authoritative-state-only"` to fall back gracefully to verbatim runtime state during rotations, or `"pause"` to require human review.
+
+### Auto Mode verification and known limitations
+
+- **Automated & compiled-binary verification:** Verified via 42 new unit, security, concurrency, and full-binary integration tests (`tests/auto_mode.rs`), a 105+ iteration compiled-binary end-to-end orchestration simulation, and a continuous 60+ minute compiled release-binary soak test against deterministic loopback servers speaking exact TypeSafe `/v1/systemone`, OpenRouter `/api/alpha/decisions`, and OpenAI SSE wire formats plus GoshCoder's stand-in `muse` coding-agent bridge.
+- **Live third-party credentials:** Release validation in the build VM did not have live TypeSafe, OpenRouter, or paid model API keys or vendor coding-agent CLIs installed; therefore live-account Jev billing/latency and real external CLI logins remain **user-verified on machines with active credentials** (documented transparently rather than fabricated).
+- **External coding-agent context clearing:** Where a vendor CLI manages its own internal context without an official export/compact primitive, Auto Mode opens a fresh supported agent session seeded with GoshCoder's `HandoverV1` rather than claiming to have compacted opaque vendor-managed history.
+- **Confidence calibration:** Raw Jev probabilities are not assumed perfectly calibrated; use `/auto test <prompt>` and `/auto shadow` to tune `confidenceThreshold` and `highImpactConfidenceThreshold` for your own rubrics before enabling Full Auto.
 
 ## MCP servers
 

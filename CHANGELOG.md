@@ -3,6 +3,36 @@
 All notable changes to GoshCoder are documented in this file.
 For detailed technical handoff notes and earlier release history back to `0.7.0`, see [`CONTINUE.md`](CONTINUE.md) and [`docs/reference.md`](docs/reference.md).
 
+## [2.3.0] - 2026-12-11
+
+### Intelligent Auto Mode & TypeSafe Jev Decision Engine (Optional, Disabled by Default)
+
+- **Dedicated Structured Decision Engine (`src/decision.rs`, `src/catalog.rs`):**
+  - Integrates the actual **TypeSafe Jev** structured decision model via `POST https://api.typesafe.ai/v1/systemone` (`GET /v1/models`) and OpenRouter `POST https://openrouter.ai/api/alpha/decisions` (`~typesafe/jev-latest`) / `POST /api/v1/systemone`.
+  - Uses batched structured decision primitives (`choice`, `score`, `noul`) with calibrated probability/confidence handling, bounded LRU caching (`MAX_DECISION_CACHE_ENTRIES = 64`), optional opt-in `x-typesafe-long-context: true`, bounded retries on HTTP `429`/`529`/`5xx`, no retries on `401`/`403`/`400`/`422`, strict HTTP redirect refusal (preventing bearer token leakage), and secret redaction via `Redactor`.
+  - Explicitly rejects `typesafe/jev-router` (proxy router) and never uses Jev for free-form context summarization or tool execution.
+- **Operating Modes & Layered Configuration (`src/auto_config.rs`):**
+  - Three operating modes: **Manual** (default — zero Jev calls, zero Auto Mode overhead, hidden sidebar block, 100% backward compatible), **Assisted Auto** (stages consequential transitions for `/auto approve` / `/auto reject`), and **Full Auto** (applies permitted transitions automatically within configured policy, permissions, billing pins, and budgets).
+  - Global `~/.goshcoder/agent/auto.json` (`0o600`, atomic write) with `/trust`-gated project overrides in `.goshcoder/auto.json`, reusable `EngineeringProfile` definitions (supporting both native API models and all 11 official coding-agent bridges), customizable 15-category / L1–L5 complexity / 4-risk classification rubrics, and credential-free portable export/import (`/auto export`, `/auto import`) with strict embedded-secret rejection.
+- **Independent Inexpensive Context Summarizer & `HandoverV1` (`src/summarizer.rs`):**
+  - Independently selectable generative model strictly separated from executor, advisor, arbitrator, and Jev (rejects Jev models and unsupported bridges).
+  - Enforces **zero tools** (`tools: []`), zero shell/MCP access, input & output secret redaction, large-history middle truncation, schema validation, and contradiction detection against Rust's verbatim `AuthoritativeState`.
+  - Configurable failure policies (`authoritative-state-only`, `pause`, `abort-transition`) with bounded retries and immediate cancellation.
+- **Engineering Lifecycle Orchestration & Transactional Transitions (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/session.rs`, `src/ralph.rs`, `src/advisor_runtime.rs`, `src/compaction.rs`):**
+  - Persistent 16-state lifecycle machine (`~/.goshcoder/agent/auto/state-<hash>.json`, bounded history and archive indexes, corrupted-state recovery) supporting initial task classification, follow-up continuity detection, automatic non-duplicating Ralph activation & ownership transfer (`transfer_ownership`), three context strategies (`continue`, `compact`, `fresh_session`) driven by active context occupancy with hysteresis and cooldowns, two-stage isolated independent audits (`IndependentAuditStage1` withholding prior executor conclusions -> `IndependentAuditStage2` comparison via `SessionRuntime::append_context_message`), feature-freeze hardening -> automatic return to sustained development, and bounded specialist escalation distinguishing genuine stalls from productive work, active background checks, or outages.
+  - 13-stage transactional model & session switching serialized by an exclusive lock with a write-ahead `TransitionJournal`, non-destructive session archival (previous `.jsonl` files are never deleted), atomic rollback on destination failure, and deterministic restart recovery on `-continue`.
+  - Eight independent role/task budgets (`executor`, `advisor`, `arbitrator`, `decisionEngine`, `summarizer`, `specialist`, `audits`, `totalTask`) strictly separating metered API spend from subscription/agent-login usage and blocking unauthorized billing-arrangement changes on fallback unless `allowBillingChangeOnFallback: true`.
+- **Commands, CLI, Interactive TUI & Evaluation (`src/auto_ui.rs`, `src/state.rs`, `src/ui.rs`, `src/main.rs`, `src/runtime.rs`):**
+  - Full `/auto` slash command family (`/auto`, `on`, `off`, `manual`, `assisted`, `full`, `status`, `settings`, `profiles`, `rubric`, `history`, `explain`, `test`, `shadow`, `approve`, `reject`, `pause`, `resume`, `override`, `reset`, `export`, `import`), top-level `goshcoder auto <subcommand>` CLI, `-auto[=manual|assisted|full]` flag, 4-tab interactive configuration panel (`Settings`, `Profiles`, `Rubric`, `History`) usable down to `80×24`, and concise Auto Mode sidebar (hidden in Manual Mode).
+  - Non-executing dry-run evaluation (`/auto test <prompt>`) and shadow evaluation (`/auto shadow [n]`, gated by `decision.allowShadowExternal` for remote endpoints).
+
+### Verification, Benchmarks & Documentation
+
+- Expanded automated coverage to **1,204 passing tests** across standard and hermetic runs (1,140 unit tests + 30 Aperture + 7 full-binary Auto Mode CLI/chat/OpenRouter/Muse bridge tests in `tests/auto_mode.rs` + 25 driven-agent + 2 MCP tests), fixing four genuine defects discovered during testing (summarizer `call_once` degradation bypass, elapsed-time audit trigger guard, `DecisionProvider` canonical serde serialization, and `IndependentAuditStage1` -> `IndependentAuditStage2` post-turn progression).
+- Executed a full compiled-binary 105+ iteration orchestration simulation (`106` completed Ralph iterations, `258` Jev calls with 15 injected 429/529 retries, `15` tool-less cheap summarizer calls with injected 503 degradation, `4` two-stage audit cycles + `4` hardening cycles + automatic return, `9` advisor consultations, `4` independent arbitration verdicts, stand-in `muse-code` bridge switch, `2` `SIGTERM` + `-continue` recoveries, budget exhaustion enforcement, `0` orphans, `~31 MB` flat RSS) and a continuous 60+ minute compiled release-binary soak test (verified against deterministic loopback servers and stand-in agents; no live third-party credentials consumed).
+- Measured before-and-after release benchmarks vs `2.2.0`: zero startup or Manual Mode latency regression (`goshcoder version`: `2.96 ms` vs `3.31 ms`; `providers`: `34.76 ms` vs `38.57 ms`; `models openai`: `25.67 ms` vs `26.75 ms`; `sessions list`: `2.96 ms` vs `3.36 ms`; Manual vs 7-profile Auto startup: `65.39 ms` vs `65.57 ms`; idle chat RSS `25.3 MB`; cached TUI frame draw `2.41 ms`).
+- Updated `README.md`, `docs/guide.md` (architecture/lifecycle Mermaid diagrams + 8 worked examples), `docs/reference.md`, `CONTINUE.md`, and the illustrated handbook (`docs/handbook/index.html`).
+
 ## [2.2.0] - 2026-12-10
 
 ### Independent Arbitrator (Third Model Role)
