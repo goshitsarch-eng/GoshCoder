@@ -100,6 +100,9 @@ pub struct SessionConfig {
     /// Optional session override for Auto Mode (`-auto`, `-auto=assisted`, `-auto=full`, `-auto=manual`).
     /// Default `None` respects saved configuration (which defaults to `Manual`).
     pub auto_mode: Option<crate::auto_config::OperatingMode>,
+    /// Optional isolated agent configuration directory override (used by tests to
+    /// guarantee hermeticity without reading or writing `~/.goshcoder/agent`).
+    pub agent_dir: Option<PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -132,6 +135,7 @@ impl Default for SessionConfig {
             tools_from_flag: false,
             permissions_from_flag: false,
             auto_mode: None,
+            agent_dir: None,
         }
     }
 }
@@ -1039,7 +1043,8 @@ pub fn prepare_session_with_advisor(
         config.enable_tools = true;
     }
     let cwd = absolute_workdir(&config.workdir)?;
-    let mut resource_paths = ResourcePaths::new(&cwd, config::agent_dir())
+    let agent_dir = config.agent_dir.clone().unwrap_or_else(config::agent_dir);
+    let mut resource_paths = ResourcePaths::new(&cwd, agent_dir.clone())
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
     resource_paths.trust_project = config::is_project_trusted(&resource_paths.project_root());
     let resources = resources::discover(&resource_paths)
@@ -1110,7 +1115,7 @@ pub fn prepare_session_with_advisor(
     // system prompt already carries the advisor's instructions.
     let advisor_store = advisor_store.unwrap_or_else(|| {
         advisor::Store::load(
-            &config::agent_dir(),
+            &agent_dir,
             Some(&resource_paths.project_root()),
             resource_paths.trust_project,
         )
@@ -1310,7 +1315,7 @@ pub fn prepare_session_with_advisor(
         )
     });
     let auto = crate::auto_runtime::AutoRuntime::new(
-        config::agent_dir(),
+        agent_dir,
         cwd.clone(),
         resource_paths.trust_project,
         catalog.clone(),

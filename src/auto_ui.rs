@@ -1323,7 +1323,7 @@ impl Panel {
                         .to_owned(),
                     control: Control::Number {
                         value: u64::from(s.decision.max_decisions_per_task),
-                        min: 1,
+                        min: 0,
                         max: 500,
                         step: 4,
                     },
@@ -1607,8 +1607,15 @@ impl Panel {
                     });
                 } else {
                     for profile in s.profiles.values() {
+                        let active_badge = if !self.overview.active_profile.is_empty()
+                            && profile.name == self.overview.active_profile
+                        {
+                            " [ACTIVE]"
+                        } else {
+                            ""
+                        };
                         rows.push(section_row(&format!(
-                            "Profile: {} ({})",
+                            "Profile: {} ({}){active_badge}",
                             profile.name,
                             profile.role.as_str()
                         )));
@@ -2455,10 +2462,16 @@ fn dispatch_profiles_subcommand(
                         .to_owned(),
                 );
             }
+            let active_profile = session.auto.state_snapshot().active_profile;
             let mut lines = vec!["Configured engineering profiles:".to_owned()];
             for p in s.profiles.values() {
+                let marker = if !active_profile.is_empty() && p.name == active_profile {
+                    "[ACTIVE] "
+                } else {
+                    "         "
+                };
                 lines.push(format!(
-                    "  {:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}",
+                    "  {marker}{:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}",
                     p.name,
                     p.role.as_str(),
                     p.min_complexity,
@@ -3158,7 +3171,9 @@ mod tests {
                 .as_nanos()
         ));
         let ws = root.join("ws");
+        let agent_dir = root.join("agent");
         std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
         let catalog = Catalog::with_environment(
             None,
             std::sync::Arc::new(|k| match k {
@@ -3170,6 +3185,7 @@ mod tests {
         .unwrap();
         let cfg = crate::runtime::SessionConfig {
             workdir: ws.clone(),
+            agent_dir: Some(agent_dir.clone()),
             allow_unselected_model: true,
             no_session: true,
             enable_tools: false,
@@ -3215,25 +3231,197 @@ mod tests {
             CommandOutcome::Message(_)
         ));
         assert_eq!(prepared.auto.mode(), OperatingMode::Manual);
+        // Confirm hermeticity: settings were written strictly inside isolated agent_dir.
+        assert!(agent_dir.join("auto.json").is_file());
 
-        // Exercise panel tab switching & keyboard navigation across all 4 tabs and render on 80x24 terminal.
+        // Exercise genuine tab switching across ALL 4 tabs using '1'-'4' and '[' / ']'.
         let mut panel = Panel::new(&prepared, PanelTab::Settings);
-        for tab_idx in 0..4 {
+        let expected_tabs = [
+            ('1', PanelTab::Settings),
+            ('2', PanelTab::Profiles),
+            ('3', PanelTab::Rubric),
+            ('4', PanelTab::History),
+        ];
+        for (key_ch, expected_tab) in expected_tabs {
+            let _ = panel.handle_key(KeyEvent::new(KeyCode::Char(key_ch), KeyModifiers::NONE));
+            assert_eq!(panel.tab, expected_tab);
             let view = panel.view();
-            assert!(!view.rows.is_empty(), "tab {tab_idx} must render rows");
-            // Move down & up safely without panic.
+            assert!(
+                !view.rows.is_empty(),
+                "tab {expected_tab:?} must render rows"
+            );
+            assert!(view.title.contains(expected_tab.title()));
             let _ = panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             let _ = panel.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
             let _ = panel.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         }
+        // Verify '[' and ']' cycle tabs cleanly.
+        let _ = panel.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        assert_eq!(panel.tab, PanelTab::Settings);
+        let _ = panel.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert_eq!(panel.tab, PanelTab::History);
 
+        // Render across narrow (60x20), standard (80x24), large (160x50), and resize transitions.
         let mut app = crate::state::App::new();
         app.auto_panel = Some(panel);
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &app))
-            .expect("80x24 small terminal render must succeed");
+        for (w, h) in [(60, 20), (80, 24), (160, 50), (80, 24), (50, 16)] {
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &app))
+                .unwrap_or_else(|e| panic!("render at {w}x{h} failed: {e}"));
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tui_distinguishes_active_profile_handles_long_names_invalid_config_and_export_import() {
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-autoui-usability-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws = root.join("ws");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let catalog = Catalog::with_environment(
+            None,
+            std::sync::Arc::new(|k| match k {
+                "OPENAI_API_KEY" => Some("sk-test-openai-key-123456".to_owned()),
+                "TYPESAFE_API_KEY" => Some("ts-test-key-123456".to_owned()),
+                _ => None,
+            }),
+        )
+        .unwrap();
+        let cfg = crate::runtime::SessionConfig {
+            workdir: ws.clone(),
+            agent_dir: Some(agent_dir.clone()),
+            allow_unselected_model: true,
+            no_session: true,
+            enable_tools: false,
+            enable_ralph: false,
+            quiet: true,
+            ..crate::runtime::SessionConfig::default()
+        };
+        let prepared = crate::runtime::prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+
+        // Add two profiles (one with very long model name) and activate one.
+        let long_profile = EngineeringProfile {
+            name: "very-long-profile-name-for-stress-layout".to_owned(),
+            role: ProfileRole::Sustained,
+            executor: RoleTarget::new(
+                "openai",
+                "gpt-4o-mini",
+                "medium",
+                Some(AuthMechanism::Environment),
+            ),
+            ..EngineeringProfile::default()
+        };
+        let bad_profile = EngineeringProfile {
+            name: "invalid-provider-profile".to_owned(),
+            role: ProfileRole::Audit,
+            executor: RoleTarget::new(
+                "nonexistent-very-long-provider-identifier-name",
+                "nonexistent-very-long-model-identifier-v99-preview-2026",
+                "high",
+                None,
+            ),
+            ..EngineeringProfile::default()
+        };
+        prepared
+            .auto
+            .edit_store(|s| {
+                s.upsert_profile(Scope::Global, long_profile)?;
+                s.upsert_profile(Scope::Global, bad_profile)?;
+                s.set(Scope::Global, "mode", json!("full"))?;
+                Ok(())
+            })
+            .unwrap();
+        // Apply plan so the sustained profile becomes active.
+        let plan = crate::auto_lifecycle::OrchestrationPlan {
+            effective_profile: Some("very-long-profile-name-for-stress-layout".to_owned()),
+            target_phase: LifecyclePhase::Implementation,
+            rationale: "Selected sustained profile for multi-file build".to_owned(),
+            ..crate::auto_lifecycle::OrchestrationPlan::default()
+        };
+        prepared
+            .auto
+            .execute_plan(&plan, &prepared.runtime, &prepared.advisor, None, &|| {})
+            .unwrap();
+
+        // CLI `/auto profiles list` must clearly mark the active profile.
+        match dispatch_command(&prepared, "profiles list", false) {
+            CommandOutcome::Message(msg) => {
+                assert!(msg.contains("[ACTIVE] very-long-profile-name-for-stress-layout"));
+                assert!(!msg.contains("[ACTIVE] invalid-provider-profile"));
+            }
+            other => panic!("expected profiles list message, got {other:?}"),
+        }
+
+        // Profiles tab must show `[ACTIVE]` badge AND validation warning banner for invalid profile!
+        let mut panel = Panel::new(&prepared, PanelTab::Profiles);
+        let view = panel.view();
+        assert!(
+            view.rows.iter().any(|r| r.section
+                && r.label.contains("very-long-profile-name-for-stress-layout")
+                && r.label.contains("[ACTIVE]")),
+            "Profiles tab must clearly distinguish active profile"
+        );
+        assert!(
+            view.header
+                .iter()
+                .any(|(_, line)| line.contains("Validation:")),
+            "Invalid profile must surface validation banner in panel header"
+        );
+
+        // History tab must explain why the transition occurred!
+        let _ = panel.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        let hist_view = panel.view();
+        assert!(
+            hist_view
+                .rows
+                .iter()
+                .any(|r| r.value.contains("idle -> implementation")),
+            "History tab must display recorded transition"
+        );
+
+        // Export and re-import round-trip via slash command.
+        let export_path = root.join("bundle.json");
+        assert!(matches!(
+            dispatch_command(
+                &prepared,
+                &format!("profiles export {}", export_path.display()),
+                false
+            ),
+            CommandOutcome::Message(_)
+        ));
+        assert!(export_path.is_file());
+        assert!(matches!(
+            dispatch_command(
+                &prepared,
+                &format!("profiles import {}", export_path.display()),
+                false
+            ),
+            CommandOutcome::Message(_)
+        ));
+
+        // Render all 4 tabs with active + invalid + long names on 80x24 without panic.
+        let mut app = crate::state::App::new();
+        for ch in ['1', '2', '3', '4'] {
+            let _ = panel.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            app.auto_panel = Some(panel);
+            let backend = ratatui::backend::TestBackend::new(80, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &app))
+                .expect("render with long names & warnings must succeed");
+            panel = app.auto_panel.take().unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(root);
     }

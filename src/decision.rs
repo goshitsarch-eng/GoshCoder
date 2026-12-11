@@ -3347,4 +3347,351 @@ mod tests {
             "response whose cache epoch was invalidated in-flight must not be cached"
         );
     }
+
+    #[test]
+    fn decision_engine_robustness_matrix_27_scenarios() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let catalog = Catalog::with_environment(
+            None,
+            Arc::new(|k| match k {
+                "TYPESAFE_API_KEY" => Some("ts-test-robustness-key-1234".to_owned()),
+                _ => None,
+            }),
+        )
+        .unwrap();
+
+        let make_questions = || {
+            let mut qs = BTreeMap::new();
+            qs.insert(
+                "cat".to_owned(),
+                Question::choice(
+                    "Category?",
+                    [
+                        ("simple".to_owned(), "Simple".to_owned()),
+                        ("complex".to_owned(), "Complex".to_owned()),
+                    ],
+                ),
+            );
+            qs.insert(
+                "lvl".to_owned(),
+                Question::score(
+                    "Complexity?",
+                    vec!["L1".to_owned(), "L2".to_owned(), "L3".to_owned()],
+                ),
+            );
+            qs.insert("flag".to_owned(), Question::noul("Flag?", None));
+            qs
+        };
+        let req = DecisionRequest::new(json!({"task": "robustness"}), make_questions());
+
+        // Helper spawning a single-shot or multi-shot raw TCP server.
+        let serve_raw = |raw_response: Vec<u8>, max_conns: usize, delay_ms: u64| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let handle = std::thread::spawn(move || {
+                for _ in 0..max_conns {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        if !raw_response.is_empty() {
+                            let _ = stream.write_all(&raw_response);
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+            });
+            (format!("http://{addr}/v1/systemone"), hits, handle)
+        };
+
+        let eval_against =
+            |endpoint: String, timeout_ms: u64, max_retries: u32, cancel: &CancellationToken| {
+                let cfg = HttpJevConfig {
+                    provider: DecisionProvider::TypeSafe,
+                    surface: OpenRouterSurface::Decisions,
+                    model: "jev-1.14.0".to_owned(),
+                    endpoint: Some(endpoint),
+                    required_auth: None,
+                    long_context: false,
+                    timeout: Duration::from_millis(timeout_ms),
+                    max_retries,
+                    max_input_bytes: 128 * 1024,
+                };
+                let backend = HttpJevBackend::new(cfg, catalog.clone()).unwrap();
+                backend.evaluate(&req, cancel)
+            };
+
+        let ok_json = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .into_bytes()
+        };
+
+        let no_cancel = CancellationToken::default();
+
+        // 1. Empty body
+        let (ep, _, h) = serve_raw(ok_json(""), 1, 0);
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 2. Missing decision ("flag" omitted)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"lvl":{"type":"score","score":1.0,"probabilities":{"0":0.1,"1":0.8,"2":0.1}}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 3. Duplicate decision identifier in JSON
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"cat":{"type":"choice","choice":"complex","probabilities":{"simple":0.1,"complex":0.9}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.5}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 4. Unexpected extra decision identifier
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.5},"injected":{"type":"noul","noul":0.99}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 5. Invalid choice label (not in requested choices)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"invented_option","probabilities":{"invented_option":0.99}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.5}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 6. Invalid score range (> max level index 2)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"lvl":{"type":"score","score":9.5,"probabilities":{"9":1.0}},"flag":{"type":"noul","noul":0.5}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 7. Invalid probability (> 1.0)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":1.5,"complex":-0.5}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.5}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 8. Invalid noul probability (< 0.0 or > 1.0)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":1.42}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 9. Missing probabilities map (valid minimal response -> conservative confidence derivation)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple"},"lvl":{"type":"score","score":1.0},"flag":{"type":"noul","noul":0.8}}}"#,
+            ),
+            1,
+            0,
+        );
+        let parsed = eval_against(ep, 2000, 0, &no_cancel)
+            .expect("missing probabilities should still parse cleanly");
+        assert!(parsed.answers["cat"].effective_confidence() <= 1.0);
+        let _ = h.join();
+
+        // 10. Contradictory choice vs probabilities (choice key absent from non-empty probabilities map)
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"complex":1.0}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.5}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 11. Truncated JSON
+        let (ep, _, h) = serve_raw(ok_json(r#"{"model":"jev-1.14.0","answers":{"cat":"#), 1, 0);
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 12. Oversized response (> MAX_RESPONSE_BYTES)
+        let huge = format!(
+            r#"{{"model":"jev-1.14.0","pad":"{}"}}"#,
+            "x".repeat(MAX_RESPONSE_BYTES + 1024)
+        );
+        let (ep, _, h) = serve_raw(ok_json(&huge), 1, 0);
+        assert!(matches!(
+            eval_against(ep, 3000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 13. Unexpected extra top-level metadata fields tolerated safely
+        let (ep, _, h) = serve_raw(
+            ok_json(
+                r#"{"model":"jev-1.14.0","extra_vendor_field":{"a":1},"answers":{"cat":{"type":"choice","choice":"simple","probabilities":{"simple":0.9,"complex":0.1}},"lvl":{"type":"score","score":1.0,"probabilities":{"1":1.0}},"flag":{"type":"noul","noul":0.8}}}"#,
+            ),
+            1,
+            0,
+        );
+        assert!(eval_against(ep, 2000, 0, &no_cancel).is_ok());
+        let _ = h.join();
+
+        // 14. Invalid Content-Type (text/html on HTTP 200)
+        let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<html>ok</html>".as_bytes().to_vec();
+        let (ep, _, h) = serve_raw(html, 1, 0);
+        assert!(matches!(
+            eval_against(ep, 2000, 0, &no_cancel),
+            Err(DecisionError::MalformedResponse(_))
+        ));
+        let _ = h.join();
+
+        // 15. Connection termination (immediate EOF without response)
+        let (ep, _, h) = serve_raw(Vec::new(), 1, 0);
+        assert!(eval_against(ep, 2000, 0, &no_cancel).is_err());
+        let _ = h.join();
+
+        // 16-22. HTTP 401, 403, 429, 500, 503, 529, 302 redirect refusal (strictly non-retryable on 401/403/302!)
+        for (status, text, expect_non_retry_single_hit) in [
+            (401, "Unauthorized", true),
+            (403, "Forbidden", true),
+            (302, "Found", true),
+            (429, "Too Many Requests", false),
+            (500, "Internal Server Error", false),
+            (503, "Service Unavailable", false),
+            (529, "Overloaded", false),
+        ] {
+            let extra_hdr = if status == 302 {
+                "Location: https://attacker.example/steal\r\n"
+            } else {
+                ""
+            };
+            let raw = format!(
+                "HTTP/1.1 {status} {text}\r\n{extra_hdr}Content-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{\"error\":\"{status}\"}}"
+            )
+            .into_bytes();
+            let (max_c, retries, expected_hits) = if expect_non_retry_single_hit {
+                (1, 2, 1)
+            } else {
+                (2, 1, 2)
+            };
+            let (ep, hits, h) = serve_raw(raw, max_c, 0);
+            let res = eval_against(ep, 2000, retries, &no_cancel);
+            assert!(res.is_err(), "HTTP {status} must return Err");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                expected_hits,
+                "HTTP {status} hit count mismatch"
+            );
+            let _ = h.join();
+        }
+
+        // 23. TLS failure (HTTPS request against plain HTTP loopback socket)
+        let (http_ep, _, h) = serve_raw(ok_json("{}"), 1, 0);
+        let https_ep = http_ep.replacen("http://", "https://", 1);
+        assert!(eval_against(https_ep, 2000, 0, &no_cancel).is_err());
+        let _ = h.join();
+
+        // 24. DNS failure (RFC 2606 reserved .invalid domain)
+        assert!(
+            eval_against(
+                "https://nonexistent-jev-host.invalid/v1/systemone".to_owned(),
+                2000,
+                0,
+                &no_cancel
+            )
+            .is_err()
+        );
+
+        // 25. Slow response timeout
+        let (ep, _, h) = serve_raw(ok_json("{}"), 1, 600);
+        let err = eval_against(ep, 150, 0, &no_cancel).unwrap_err();
+        assert!(
+            matches!(err, DecisionError::Timeout(_) | DecisionError::Transport(_)),
+            "slow server must time out, got {err:?}"
+        );
+        let _ = h.join();
+
+        // 26. Mid-request cancellation
+        let (ep, _, h) = serve_raw(ok_json("{}"), 1, 800);
+        let cancel = CancellationToken::default();
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.cancel();
+        });
+        assert!(matches!(
+            eval_against(ep, 5000, 0, &cancel),
+            Err(DecisionError::Cancelled)
+        ));
+        let _ = h.join();
+    }
 }

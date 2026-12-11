@@ -1336,6 +1336,9 @@ impl Agent {
         let steering_mode = self.inner.steering_mode;
         let follow_up_mode = self.inner.follow_up_mode;
         loop {
+            if self.should_yield_before_follow_up() {
+                return Ok(());
+            }
             let started = self.run_with(|state| {
                 if state.steering.is_empty() && state.follow_ups.is_empty() {
                     return Ok(None);
@@ -3302,5 +3305,37 @@ mod tests {
             *seen.lock().expect("seen"),
             vec![Some(CacheRetention::None)]
         );
+    }
+
+    #[test]
+    fn yield_before_follow_up_pauses_prompt_messages_without_draining_follow_ups() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls_ref = Arc::clone(&calls);
+        let agent = Agent::new(AgentOptions {
+            responder: Some(Arc::new(move |model, _, _| {
+                *calls_ref.lock().expect("calls") += 1;
+                Ok(llm::AssistantMessage {
+                    content: vec![llm::ContentBlock::text("done")],
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    stop_reason: "stop".to_owned(),
+                    timestamp: 2,
+                    ..llm::AssistantMessage::default()
+                })
+            })),
+            ..AgentOptions::default()
+        });
+        agent.set_yield_before_follow_up(Some(Arc::new(|_| true)));
+        agent.follow_up(user("queued-ralph-iteration"));
+
+        agent.prompt("iteration-1").expect("prompt");
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            1,
+            "run_queued_messages MUST yield before draining follow-ups"
+        );
+        let taken = agent.take_follow_ups();
+        assert_eq!(taken.len(), 1, "queued follow-up must remain for caller");
     }
 }

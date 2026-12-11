@@ -4223,11 +4223,10 @@ fn run_auto_post_turn(
     // routine turns with no lifecycle signal.
     let trigger = if audit_due.is_some() {
         Some(auto_lifecycle::DecisionTrigger::AuditTriggered)
-    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage2 && !failed {
-        Some(auto_lifecycle::DecisionTrigger::AuditComplete)
-    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-        && !settings.audit.two_stage_independent
-        && !failed
+    } else if !failed
+        && (st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage2
+            || (st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+                && !settings.audit.two_stage_independent))
     {
         Some(auto_lifecycle::DecisionTrigger::AuditComplete)
     } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
