@@ -506,11 +506,15 @@ persistence.
 
 **Verification honesty:** All 1,204 automated tests (standard + hermetic),
 the 106-iteration compiled-binary simulation, before-and-after benchmarks, and
-the 60+ minute compiled release-binary soak test ran against deterministic
-loopback HTTP servers speaking exact TypeSafe `/v1/systemone`, OpenRouter
-`/api/alpha/decisions`, and OpenAI SSE wire formats plus GoshCoder's stand-in
-`muse` coding-agent bridge. No live third-party provider keys or external CLIs
-were present in the build VM; live-account runs remain user-verified.
+the continuous 60.76-minute (`3,645.5 s`, `1,112` steps, `1,819` Jev calls,
+`5,420` chat calls, `47` tool-less summarizer calls, `93` advisor consultations,
+`62` arbitrations, `4` `SIGTERM` + `-continue` recoveries, `0` errors, `0`
+corruptions, `0` orphans, `14` median open FDs, `36.3 MB` median RSS) compiled
+release-binary soak test ran against deterministic loopback HTTP servers
+speaking exact TypeSafe `/v1/systemone`, OpenRouter `/api/alpha/decisions`, and
+OpenAI SSE wire formats plus GoshCoder's stand-in `muse` coding-agent bridge.
+No live third-party provider keys or external CLIs were present in the build VM;
+live-account runs remain user-verified.
 
 ### 2.2.0, 2026-12: independent arbitration, unattended reliability and official-interface usage reporting
 
