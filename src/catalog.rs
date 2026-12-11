@@ -4419,7 +4419,6 @@ mod tests {
     };
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    #[cfg(unix)]
     static COMMAND_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_environment(values: &[(&str, &str)]) -> EnvironmentLookup {
