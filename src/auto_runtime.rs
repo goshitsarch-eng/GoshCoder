@@ -1737,46 +1737,79 @@ impl AutoRuntime {
                         None,
                         vec!["Stage 1 audit isolation: prior narrative withheld.".to_owned()],
                     ));
+                } else if !settings.summarizer.enabled {
+                    handover_opt = Some(HandoverV1::new(
+                        format!("ho-{tx_id}"),
+                        "authoritative-only",
+                        authoritative.clone(),
+                        None,
+                        vec![
+                            "Independent summarizer is disabled; handover contains authoritative state only."
+                                .to_owned(),
+                        ],
+                    ));
                 } else {
                     // Enforce all 5 summarizer budget gates before invoking summarizer.
-                    if settings.summarizer.enabled {
-                        self.check_summarizer_budgets(&settings)?;
-                    }
-                    let svc =
-                        SummarizerService::new(self.catalog.clone(), Arc::clone(&self.responder));
-                    match svc.generate_handover(
-                        &settings.summarizer,
-                        &format!("ho-{tx_id}"),
-                        &source_messages,
-                        &authoritative,
-                        &plan.rationale,
-                        &cancel,
-                    ) {
-                        Ok(out) => {
-                            self.record_summarizer_usage(&out);
-                            handover_opt = Some(out.handover);
+                    match self.check_summarizer_budgets(&settings) {
+                        Ok(()) => {
+                            let svc = SummarizerService::new(
+                                self.catalog.clone(),
+                                Arc::clone(&self.responder),
+                            );
+                            match svc.generate_handover(
+                                &settings.summarizer,
+                                &format!("ho-{tx_id}"),
+                                &source_messages,
+                                &authoritative,
+                                &plan.rationale,
+                                &cancel,
+                            ) {
+                                Ok(out) => {
+                                    self.record_summarizer_usage(&out);
+                                    handover_opt = Some(out.handover);
+                                }
+                                Err(err) => {
+                                    if settings.summarizer.on_failure
+                                        == crate::auto_config::SummarizerFailurePolicy::Pause
+                                    {
+                                        self.pause(Some(format!(
+                                            "Context summarization failed ({err}); paused per policy."
+                                        )));
+                                    }
+                                    return Err(format!("Handover summarization failed: {err}"));
+                                }
+                            }
                         }
-                        Err(err) => {
-                            if !settings.summarizer.enabled {
+                        Err(budget_err) => {
+                            // Never invoke the summarizer over budget.
+                            if settings.budgets.on_exhausted
+                                == crate::auto_config::BudgetExhaustedAction::ApplyAuthorizedFallback
+                                && settings.summarizer.on_failure
+                                    == crate::auto_config::SummarizerFailurePolicy::AuthoritativeStateOnly
+                            {
+                                notices.push(format!(
+                                    "Summarizer budget exhausted ({budget_err}); continuing with authoritative state only per policy."
+                                ));
                                 handover_opt = Some(HandoverV1::new(
                                     format!("ho-{tx_id}"),
                                     "authoritative-only",
                                     authoritative.clone(),
                                     None,
-                                    vec![
-                                        "Independent summarizer is disabled; handover contains authoritative state only."
-                                            .to_owned(),
-                                    ],
+                                    vec![format!(
+                                        "Summarizer budget exhausted ({budget_err}); handover contains authoritative state only."
+                                    )],
                                 ));
                             } else {
-                                if settings.summarizer.on_failure
-                                    == crate::auto_config::SummarizerFailurePolicy::Pause
+                                if settings.budgets.on_exhausted
+                                    == crate::auto_config::BudgetExhaustedAction::Pause
+                                    || settings.summarizer.on_failure
+                                        == crate::auto_config::SummarizerFailurePolicy::Pause
                                 {
                                     self.pause(Some(format!(
-                                        "Context summarization failed ({err}); paused per policy."
+                                        "Summarizer budget exhausted ({budget_err}); paused per policy."
                                     )));
                                 }
-                                return Err(format!("Handover summarization failed: {err}"));
+                                return Err(budget_err);
                             }
                         }
                     }
@@ -2086,7 +2119,9 @@ impl AutoRuntime {
             tx.stage = TransitionStage::RolledBack;
             tx.failure_reason = Some(err.clone());
             st.in_flight_tx = None;
-            st.phase = from_phase;
+            if !st.paused {
+                st.phase = from_phase;
+            }
             st.active_profile = from_profile;
             let entry = DecisionHistoryEntry {
                 id: 0,
@@ -2099,7 +2134,7 @@ impl AutoRuntime {
                 confidence: plan.overall_confidence,
                 policy_outcome: "rolled-back".to_owned(),
                 from_phase: from_phase.as_str().to_owned(),
-                to_phase: from_phase.as_str().to_owned(),
+                to_phase: st.phase.as_str().to_owned(),
                 from_profile: st.active_profile.clone(),
                 to_profile: st.active_profile.clone(),
                 context_strategy: plan.context_strategy.as_str().to_owned(),
@@ -4366,6 +4401,101 @@ mod tests {
         assert_eq!(snap.budgets.audits.calls, 1);
         assert_eq!(snap.budgets.audits.input_tokens, 500);
         assert_eq!(snap.budgets.executor.calls, 0);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn summarizer_budget_exhaustion_enforces_pause_and_authorized_fallback_without_overbudget_calls()
+     {
+        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("sum-budget-exhaust");
+
+        // Configure summarizer enabled with maxCallsPerTask = 1 and Pause on exhausted budget.
+        auto_rt
+            .edit_store(|s| {
+                s.set(Scope::Global, "summarizer.enabled", json!(true))?;
+                s.set(Scope::Global, "summarizer.provider", json!("openai"))?;
+                s.set(Scope::Global, "summarizer.model", json!("gpt-4o-mini"))?;
+                s.set(Scope::Global, "summarizer.maxCallsPerTask", json!(1))?;
+                s.set(
+                    Scope::Global,
+                    "summarizer.onFailure",
+                    json!("authoritative-state-only"),
+                )?;
+                s.set(Scope::Global, "budgets.onExhausted", json!("pause"))?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Simulate 1 summarizer call already consumed (1/1 exhausted).
+        {
+            let mut st = lock(&auto_rt.state);
+            st.phase = LifecyclePhase::Implementation;
+            st.active_profile = "sustained".to_owned();
+            st.summarizations_in_task = 1;
+            st.budgets.summarizer.calls = 1;
+        }
+
+        let plan = OrchestrationPlan {
+            trigger: DecisionTrigger::FollowUpMessage,
+            effective_profile: Some("sustained".to_owned()),
+            target_phase: LifecyclePhase::Implementation,
+            context_strategy: ContextStrategy::FreshSession,
+            overall_confidence: 0.95,
+            ..OrchestrationPlan::default()
+        };
+
+        // 1) Under budgets.onExhausted = "pause", transition fails AND persists paused=true with 0 extra summarizer calls!
+        let err = auto_rt
+            .execute_plan(&plan, &session, &advisor_rt, None, &|| {})
+            .expect_err("must enforce exhausted summarizer budget");
+        assert!(err.contains("summarizer task call budget exhausted"));
+        let snap = auto_rt.state_snapshot();
+        assert!(
+            snap.paused,
+            "persisted state must record paused=true on budget exhaustion pause"
+        );
+        assert_eq!(snap.phase, LifecyclePhase::Paused);
+        assert_eq!(
+            snap.budgets.summarizer.calls, 1,
+            "zero over-budget summarizer calls permitted"
+        );
+
+        // 2) Resume and switch budgets.onExhausted = "apply-authorized-fallback" with summarizer.onFailure = "authoritative-state-only".
+        auto_rt.resume();
+        auto_rt
+            .edit_store(|s| {
+                s.set(
+                    Scope::Global,
+                    "budgets.onExhausted",
+                    json!("apply-authorized-fallback"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let notices = auto_rt
+            .execute_plan(&plan, &session, &advisor_rt, None, &|| {})
+            .expect("apply-authorized-fallback + authoritative-state-only should rotate safely without calling summarizer");
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("authoritative state only")),
+            "expected authoritative-state-only notice, got {notices:?}"
+        );
+        let snap2 = auto_rt.state_snapshot();
+        assert!(!snap2.paused);
+        assert_eq!(
+            snap2.budgets.summarizer.calls, 1,
+            "still zero over-budget summarizer calls"
+        );
+        assert!(
+            snap2
+                .last_handover
+                .as_ref()
+                .is_some_and(|h| h.narrative.is_none()),
+            "degraded handover must contain authoritative state only"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

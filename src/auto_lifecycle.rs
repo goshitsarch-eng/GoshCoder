@@ -2010,6 +2010,22 @@ pub fn validate_initial_response(
         }
     }
 
+    // Enforce configured context rotation disablement and per-task rotation cap
+    // consistently across initial/follow-up decisions (not only checkpoint ticks).
+    // Independent audits remain exempt because Stage 1 isolation requires a fresh session.
+    if !target_phase.is_audit() && context_strategy != ContextStrategy::Continue {
+        if !settings.rotation.enabled {
+            warnings.push("automatic context rotation is disabled; retaining context".to_owned());
+            context_strategy = ContextStrategy::Continue;
+        } else if state.rotations_in_task >= settings.rotation.max_rotations_per_task {
+            warnings.push(format!(
+                "rotation cap reached ({}/{}); retaining context",
+                state.rotations_in_task, settings.rotation.max_rotations_per_task
+            ));
+            context_strategy = ContextStrategy::Continue;
+        }
+    }
+
     let profile_changes = effective_profile
         .as_deref()
         .is_some_and(|p| !p.is_empty() && p != state.active_profile);
@@ -5015,5 +5031,177 @@ mod tests {
             LifecyclePhase::parse("independent-audit-stage2"),
             Some(LifecyclePhase::IndependentAuditStage2)
         );
+    }
+
+    #[test]
+    fn validate_initial_response_enforces_rotation_cap_and_disablement_except_audits() {
+        let catalog = test_catalog();
+        let mut settings = configured_settings(&catalog);
+        settings.rotation.enabled = true;
+        settings.rotation.max_rotations_per_task = 2;
+
+        // Build a valid Jev response recommending Compact/FreshSession for implementation.
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "is_substantive".to_owned(),
+            Answer::Noul {
+                noul: 0.96,
+                confidence: Some(0.96),
+            },
+        );
+        answers.insert(
+            "task_category".to_owned(),
+            Answer::Choice {
+                choice: "routine_implementation".to_owned(),
+                probabilities: BTreeMap::from([("routine_implementation".to_owned(), 0.95)]),
+                confidence: Some(0.95),
+            },
+        );
+        answers.insert(
+            "category_fits".to_owned(),
+            Answer::Noul {
+                noul: 0.95,
+                confidence: Some(0.95),
+            },
+        );
+        answers.insert(
+            "complexity".to_owned(),
+            Answer::Score {
+                score: 3.0,
+                probabilities: BTreeMap::from([("3".to_owned(), 0.95)]),
+                confidence: Some(0.95),
+                legend: BTreeMap::new(),
+            },
+        );
+        answers.insert(
+            "risk".to_owned(),
+            Answer::Score {
+                score: 1.0,
+                probabilities: BTreeMap::from([("1".to_owned(), 0.95)]),
+                confidence: Some(0.95),
+                legend: BTreeMap::new(),
+            },
+        );
+        answers.insert(
+            "needs_planning".to_owned(),
+            Answer::Noul {
+                noul: 0.1,
+                confidence: Some(0.9),
+            },
+        );
+        answers.insert(
+            "needs_oversight".to_owned(),
+            Answer::Noul {
+                noul: 0.2,
+                confidence: Some(0.8),
+            },
+        );
+        answers.insert(
+            "needs_ralph".to_owned(),
+            Answer::Noul {
+                noul: 0.1,
+                confidence: Some(0.9),
+            },
+        );
+        answers.insert(
+            "context_strategy".to_owned(),
+            Answer::Choice {
+                choice: "fresh_session".to_owned(),
+                probabilities: BTreeMap::from([("fresh_session".to_owned(), 0.95)]),
+                confidence: Some(0.95),
+            },
+        );
+        let resp = DecisionResponse {
+            id: Some("rot-cap".to_owned()),
+            provider: Some("typesafe".to_owned()),
+            model: "jev-1.14.0".to_owned(),
+            answers,
+            usage: crate::decision::DecisionUsage::default(),
+            cached: false,
+            duration_ms: 5,
+            attempts: 1,
+        };
+        let input = ClassificationInput::default();
+
+        // Below cap: fresh_session allowed.
+        let mut state = PersistedAutoState {
+            rotations_in_task: 1,
+            ..PersistedAutoState::default()
+        };
+        let plan_under = validate_initial_response(
+            &resp,
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::FollowUpMessage,
+        );
+        assert_eq!(plan_under.context_strategy, ContextStrategy::FreshSession);
+
+        // At cap (2/2): downgraded to Continue with clear warning!
+        state.rotations_in_task = 2;
+        let plan_at_cap = validate_initial_response(
+            &resp,
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::FollowUpMessage,
+        );
+        assert_eq!(plan_at_cap.context_strategy, ContextStrategy::Continue);
+        assert!(
+            plan_at_cap
+                .warnings
+                .iter()
+                .any(|w| w.contains("rotation cap reached")),
+            "expected rotation cap warning, got {:?}",
+            plan_at_cap.warnings
+        );
+
+        // Rotation disabled: also downgraded to Continue!
+        state.rotations_in_task = 0;
+        settings.rotation.enabled = false;
+        let plan_disabled = validate_initial_response(
+            &resp,
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::FollowUpMessage,
+        );
+        assert_eq!(plan_disabled.context_strategy, ContextStrategy::Continue);
+        assert!(
+            plan_disabled
+                .warnings
+                .iter()
+                .any(|w| w.contains("rotation is disabled")),
+            "expected disabled rotation warning, got {:?}",
+            plan_disabled.warnings
+        );
+
+        // Independent audits remain exempt so Stage 1 isolation always gets FreshSession.
+        let mut audit_resp = resp.clone();
+        audit_resp.answers.insert(
+            "task_category".to_owned(),
+            Answer::Choice {
+                choice: "independent_audit".to_owned(),
+                probabilities: BTreeMap::from([("independent_audit".to_owned(), 0.96)]),
+                confidence: Some(0.96),
+            },
+        );
+        state.rotations_in_task = 2;
+        let plan_audit = validate_initial_response(
+            &audit_resp,
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::InitialTask,
+        );
+        assert_eq!(
+            plan_audit.target_phase,
+            LifecyclePhase::IndependentAuditStage1
+        );
+        assert_eq!(plan_audit.context_strategy, ContextStrategy::FreshSession);
     }
 }

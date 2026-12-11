@@ -1091,6 +1091,17 @@ impl Agent {
         self.drain_follow_ups()
     }
 
+    /// Pops only the next queued follow-up message, leaving any subsequent
+    /// queued follow-ups intact for later turns.
+    pub fn pop_next_follow_up(&self) -> Option<llm::Message> {
+        let mut state = lock(&self.inner.state);
+        if state.follow_ups.is_empty() {
+            None
+        } else {
+            Some(state.follow_ups.remove(0))
+        }
+    }
+
     pub fn clear_all_queues(&self) {
         let mut state = lock(&self.inner.state);
         state.steering.clear();
@@ -3327,7 +3338,8 @@ mod tests {
             ..AgentOptions::default()
         });
         agent.set_yield_before_follow_up(Some(Arc::new(|_| true)));
-        agent.follow_up(user("queued-ralph-iteration"));
+        agent.follow_up(user("queued-ralph-iteration-1"));
+        agent.follow_up(user("queued-ralph-iteration-2"));
 
         agent.prompt("iteration-1").expect("prompt");
         assert_eq!(
@@ -3335,7 +3347,12 @@ mod tests {
             1,
             "run_queued_messages MUST yield before draining follow-ups"
         );
-        let taken = agent.take_follow_ups();
-        assert_eq!(taken.len(), 1, "queued follow-up must remain for caller");
+        let first = agent.pop_next_follow_up().expect("first follow-up");
+        assert!(matches!(first, llm::Message::User(_)));
+        let second = agent
+            .pop_next_follow_up()
+            .expect("second queued follow-up must not be dropped");
+        assert!(matches!(second, llm::Message::User(_)));
+        assert!(agent.pop_next_follow_up().is_none());
     }
 }

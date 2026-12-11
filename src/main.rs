@@ -181,11 +181,13 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   on | assisted | full | off   Switch operating mode (Manual is default)
   profiles [list|add|rm|export|import ...]
                                Manage reusable engineering profiles
-  rubric [list|add|clear ...]  Inspect or edit classification rubrics
+  rubric [list|add|rm ...]     Inspect or edit classification rubrics
   test [prompt]                Test Jev & summarizer connectivity, or dry-run a prompt
   shadow [max-prompts]         Shadow-evaluate recent session prompts (no mutations)
   history [count]              Show recent Auto Mode decision history
   explain [id]                 Explain a recorded orchestration decision
+  pause [reason] | resume      Pause or resume automatic transitions
+  override <p|phase:X|clear>   Pin explicit profile/phase override over Jev
   set <key> <value>            Set a global Auto Mode setting
   unset <key>                  Remove a global Auto Mode setting
   reset [state|config]         Reset workspace lifecycle state or global config
@@ -805,12 +807,11 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 prompt_text,
                 now_millis(),
             )));
-        } else if !st_after.phase.is_audit() {
-            let mut queued = agent.take_follow_ups();
-            if let Some(first) = queued.drain(..).next() {
-                prepared.sync_extensions()?;
-                next_message = Some(first);
-            }
+        } else if !st_after.phase.is_audit()
+            && let Some(first) = agent.pop_next_follow_up()
+        {
+            prepared.sync_extensions()?;
+            next_message = Some(first);
         }
     }
     // Notices were printed as they arrived (`live_notices`); only clear them.
@@ -1698,12 +1699,11 @@ fn line_interactive_loop(
                         prompt_text,
                         now_millis(),
                     )));
-                } else if !st_after.phase.is_audit() {
-                    let mut queued = prepared.runtime.agent().take_follow_ups();
-                    if let Some(first) = queued.drain(..).next() {
-                        let _ = prepared.sync_extensions();
-                        next_message = Some(first);
-                    }
+                } else if !st_after.phase.is_audit()
+                    && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
+                {
+                    let _ = prepared.sync_extensions();
+                    next_message = Some(first);
                 }
             }
         }
@@ -2542,19 +2542,18 @@ fn drain_interactive_events(
                             llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
                             "Auto Mode continuing lifecycle step",
                         );
-                    } else if !st_after.phase.is_audit() {
-                        let mut queued = prepared.runtime.agent().take_follow_ups();
-                        if let Some(first) = queued.drain(..).next() {
-                            let _ = prepared.sync_extensions();
-                            begin_interactive_message(
-                                view,
-                                prepared.runtime.agent().clone(),
-                                prepared.runtime.notice_sender(),
-                                turn_sender.clone(),
-                                first,
-                                "Continuing Ralph iteration",
-                            );
-                        }
+                    } else if !st_after.phase.is_audit()
+                        && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
+                    {
+                        let _ = prepared.sync_extensions();
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            first,
+                            "Continuing Ralph iteration",
+                        );
                     }
                 }
             }

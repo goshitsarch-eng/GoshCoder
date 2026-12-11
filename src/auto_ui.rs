@@ -3074,6 +3074,8 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
   /auto override <p|phase:X|clear>
                               Pin explicit user profile/phase override over Jev
   /auto audit                 Trigger an independent fresh-session audit checkpoint
+  /auto set <key> <value>     Set a global Auto Mode dotted setting
+  /auto unset <key>           Remove a global Auto Mode dotted setting
   /auto reset [state|config]  Reset workspace lifecycle state or clear saved settings"#;
 
 #[cfg(test)]
