@@ -6622,23 +6622,26 @@ mod tests {
         }
 
         // Produced by a command: known once a request has run the command.
-        let command = format!(
-            "!echo sk-ant-oat01-from-a-command-{}",
-            TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        );
-        let store = Arc::new(CredentialStore::in_memory());
-        store
-            .put("anthropic", Credential::api_key(command))
-            .expect("store");
-        let catalog = catalog_with_store(store, environment);
-        assert!(catalog.retired_login("anthropic").is_none(), "not run yet");
-        assert!(
-            catalog
-                .resolve_auth("anthropic")
-                .expect("resolve")
-                .is_none()
-        );
-        assert_eq!(assert_blocked(&catalog, "anthropic"), stored_key);
+        {
+            let _test_lock = lock_unpoisoned(&COMMAND_TEST_LOCK);
+            let command = format!(
+                "!echo sk-ant-oat01-from-a-command-{}",
+                TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let store = Arc::new(CredentialStore::in_memory());
+            store
+                .put("anthropic", Credential::api_key(command))
+                .expect("store");
+            let catalog = catalog_with_store(store, environment);
+            assert!(catalog.retired_login("anthropic").is_none(), "not run yet");
+            assert!(
+                catalog
+                    .resolve_auth("anthropic")
+                    .expect("resolve")
+                    .is_none()
+            );
+            assert_eq!(assert_blocked(&catalog, "anthropic"), stored_key);
+        }
 
         // Handed over directly it is refused the same way.
         let plain = catalog_with_store(Arc::new(CredentialStore::in_memory()), environment);

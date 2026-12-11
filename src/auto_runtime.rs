@@ -2762,38 +2762,73 @@ fn detect_project_type(root: &Path) -> String {
 }
 
 fn read_git_snapshot(root: &Path) -> (String, String, Vec<String>) {
-    let run_git = |args: &[&str]| -> Option<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let output = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return (String::new(), String::new(), Vec::new());
     };
-    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-    let commit = run_git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
-    let dirty = run_git(&["status", "--porcelain"])
-        .map(|s| {
-            s.lines()
-                .filter_map(|line| line.get(3..).map(str::trim))
-                .filter(|p| !p.is_empty())
-                .take(40)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    if !output.status.success() {
+        return (String::new(), String::new(), Vec::new());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branch = String::new();
+    let mut commit = String::new();
+    let mut dirty = Vec::new();
+    for line in text.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            let trimmed = head.trim();
+            branch = if trimmed == "(detached)" {
+                "HEAD".to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+        } else if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            let trimmed = oid.trim();
+            if trimmed != "(initial)" && !trimmed.is_empty() {
+                commit = trimmed.chars().take(7).collect();
+            }
+        } else if dirty.len() < 40 {
+            let path = if let Some(rest) = line.strip_prefix("? ") {
+                Some(rest.trim())
+            } else if line.starts_with("1 ") {
+                // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+                line.splitn(9, ' ').nth(8).map(str::trim)
+            } else if line.starts_with("2 ") {
+                // `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>`
+                line.splitn(10, ' ')
+                    .nth(9)
+                    .map(|p| p.split('\t').next().unwrap_or(p).trim())
+            } else if line.starts_with("u ") {
+                // `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+                line.splitn(11, ' ').nth(10).map(str::trim)
+            } else {
+                None
+            };
+            if let Some(p) = path
+                && !p.is_empty()
+            {
+                dirty.push(p.to_owned());
+            }
+        }
+    }
     (branch, commit, dirty)
 }
 
 fn git_diff_stat(root: &Path) -> String {
     Command::new("git")
-        .args(["diff", "--stat"])
+        .args(["--no-optional-locks", "diff", "--stat"])
         .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
