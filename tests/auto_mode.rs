@@ -289,9 +289,10 @@ impl MockApiServer {
                                 tel_bg.summarizer_saw_tools.store(true, Ordering::SeqCst);
                             }
                             let narrative = json!({
+                            "projectRequirements": ["Build requested system cleanly"],
                             "architecturalDecisions": ["Separated WAL segment writer from index"],
                             "implementationCompleted": ["Initial project layout created"],
-                            "filesInvolved": ["Cargo.toml"],
+                            "filesAndComponents": ["Cargo.toml"],
                             "confirmedDefects": [],
                             "pendingWork": ["Continue implementation on destination profile"],
                             "failedApproaches": [],
@@ -619,7 +620,10 @@ fn cli_assisted_auto_dry_run_and_non_interactive_approval_gate() {
                 0.92,
                 0.95,
                 "fresh_session",
-                Some("arch"),
+                body["questions"]
+                    .get("recommended_profile")
+                    .is_some()
+                    .then_some("arch"),
                 body["questions"].get("is_continuation").is_some(),
             )
             .to_string(),
@@ -747,7 +751,10 @@ fn cli_full_auto_end_to_end_classification_profile_switch_ralph_summarizer_and_f
                     0.05,
                     0.8,
                     "continue",
-                    Some("sustained"),
+                    req["questions"]
+                        .get("recommended_profile")
+                        .is_some()
+                        .then_some("sustained"),
                     true,
                 )
                 .to_string(),
@@ -764,7 +771,10 @@ fn cli_full_auto_end_to_end_classification_profile_switch_ralph_summarizer_and_f
                     0.15,
                     0.96,
                     "fresh_session",
-                    Some("sustained"),
+                    req["questions"]
+                        .get("recommended_profile")
+                        .is_some()
+                        .then_some("sustained"),
                     false,
                 )
                 .to_string(),
@@ -930,7 +940,7 @@ fn cli_full_auto_openrouter_decisions_retry_429_and_coding_agent_bridge_switch()
     let muse_log_str = muse_log.to_string_lossy().into_owned();
 
     // First OpenRouter Decisions call returns 429 Retry-After: 0; second succeeds and selects muse-code profile!
-    let server = MockApiServer::start(|call_n, _path, _req| {
+    let server = MockApiServer::start(|call_n, _path, req| {
         if call_n == 1 {
             (
                 429,
@@ -948,7 +958,10 @@ fn cli_full_auto_openrouter_decisions_retry_429_and_coding_agent_bridge_switch()
                     0.1,
                     0.2,
                     "fresh_session",
-                    Some("muse-dev"),
+                    req["questions"]
+                        .get("recommended_profile")
+                        .is_some()
+                        .then_some("muse-dev"),
                     false,
                 )
                 .to_string(),
@@ -1087,7 +1100,10 @@ fn cli_auto_interactive_line_mode_slash_commands_and_shadow_eval() {
                 0.0,
                 0.0,
                 "continue",
-                Some("simple"),
+                body["questions"]
+                    .get("recommended_profile")
+                    .is_some()
+                    .then_some("simple"),
                 body["questions"].get("is_continuation").is_some(),
             )
             .to_string(),

@@ -211,31 +211,40 @@ pub fn normalize_model_id(
     }
     match provider {
         DecisionProvider::TypeSafe => {
-            // Strip OpenRouter namespace if the user switched providers cleanly.
+            // Strip OpenRouter namespace if the user switched providers cleanly,
+            // and map short OpenRouter tags to documented TypeSafe semver IDs.
             let bare = trimmed
                 .strip_prefix("~typesafe/")
                 .or_else(|| trimmed.strip_prefix("typesafe/"))
                 .unwrap_or(trimmed);
-            Ok(bare.to_owned())
+            match bare {
+                "jev-1.14" => Ok("jev-1.14.0".to_owned()),
+                "jev-1.13" => Ok("jev-1.13.0".to_owned()),
+                other => Ok(other.to_owned()),
+            }
         }
         DecisionProvider::OpenRouter => match surface {
-            OpenRouterSurface::Decisions => {
-                if trimmed.contains('/') {
-                    Ok(trimmed.to_owned())
-                } else {
-                    match trimmed {
-                        "jev-latest" => Ok("~typesafe/jev-latest".to_owned()),
-                        "jev-1.14.0" | "jev-1.14" => Ok("typesafe/jev-1.14".to_owned()),
-                        "jev-1.13.0" | "jev-1.13" => Ok("typesafe/jev-1.13".to_owned()),
-                        other => Ok(format!("typesafe/{other}")),
-                    }
+            OpenRouterSurface::Decisions => match trimmed {
+                "jev-latest" | "typesafe/jev-latest" | "~typesafe/jev-latest" => {
+                    Ok("~typesafe/jev-latest".to_owned())
                 }
-            }
-            OpenRouterSurface::SystemOne => {
-                // OpenRouter's /api/v1/systemone accepts both bare and prefixed IDs,
-                // mapping jev-latest -> ~typesafe/jev-latest server-side.
-                Ok(trimmed.to_owned())
-            }
+                "jev-1.14.0" | "jev-1.14" | "typesafe/jev-1.14.0" | "typesafe/jev-1.14" => {
+                    Ok("typesafe/jev-1.14".to_owned())
+                }
+                "jev-1.13.0" | "jev-1.13" | "typesafe/jev-1.13.0" | "typesafe/jev-1.13" => {
+                    Ok("typesafe/jev-1.13".to_owned())
+                }
+                other if other.contains('/') => Ok(other.to_owned()),
+                other => Ok(format!("typesafe/{other}")),
+            },
+            OpenRouterSurface::SystemOne => match trimmed {
+                // OpenRouter's /api/v1/systemone accepts bare `jev-latest` and
+                // `~typesafe/jev-latest`, while rejecting unprefixed `typesafe/jev-latest`.
+                "typesafe/jev-latest" => Ok("~typesafe/jev-latest".to_owned()),
+                "jev-1.14.0" | "typesafe/jev-1.14.0" => Ok("typesafe/jev-1.14".to_owned()),
+                "jev-1.13.0" | "typesafe/jev-1.13.0" => Ok("typesafe/jev-1.13".to_owned()),
+                other => Ok(other.to_owned()),
+            },
         },
     }
 }
@@ -586,12 +595,30 @@ pub fn choice_confidence(probabilities: impl IntoIterator<Item = f64>) -> f64 {
         .filter(|value| value.is_finite() && *value >= 0.0)
         .collect();
     let n = values.len();
-    if n < 2 {
+    choice_confidence_for_count(values, n)
+}
+
+/// Computes Choice confidence using the actual requested option count `option_count`.
+pub fn choice_confidence_for_count(
+    probabilities: impl IntoIterator<Item = f64>,
+    option_count: usize,
+) -> f64 {
+    if option_count < 2 {
         return 0.0;
     }
-    let p_max = values.into_iter().fold(0.0_f64, f64::max).clamp(0.0, 1.0);
-    let uniform = 1.0 / (n as f64);
-    ((p_max - uniform) / (1.0 - uniform)).clamp(0.0, 1.0)
+    let mut p_max = 0.0_f64;
+    let mut seen = false;
+    for value in probabilities {
+        if value.is_finite() && value >= 0.0 {
+            p_max = p_max.max(value);
+            seen = true;
+        }
+    }
+    if !seen {
+        return 0.0;
+    }
+    let uniform = 1.0 / (option_count as f64);
+    ((p_max.clamp(0.0, 1.0) - uniform) / (1.0 - uniform)).clamp(0.0, 1.0)
 }
 
 /// TypeSafe's documented Score confidence formula using `MAD_unif`.
@@ -696,6 +723,8 @@ pub enum DecisionError {
     Configuration(String),
     UnsupportedModel(String),
     Authentication(String),
+    BillingOrQuota(String),
+    RedirectRefused(String),
     InvalidRequest(String),
     ContextLimitExceeded(String),
     RateLimited {
@@ -722,6 +751,8 @@ impl DecisionError {
             Self::Configuration(_) => "configuration",
             Self::UnsupportedModel(_) => "unsupported-model",
             Self::Authentication(_) => "authentication",
+            Self::BillingOrQuota(_) => "billing-or-quota",
+            Self::RedirectRefused(_) => "redirect-refused",
             Self::InvalidRequest(_) => "invalid-request",
             Self::ContextLimitExceeded(_) => "context-limit-exceeded",
             Self::RateLimited { .. } => "rate-limited",
@@ -740,6 +771,10 @@ impl fmt::Display for DecisionError {
             Self::Configuration(msg) => write!(formatter, "decision engine configuration: {msg}"),
             Self::UnsupportedModel(msg) => write!(formatter, "unsupported decision model: {msg}"),
             Self::Authentication(msg) => write!(formatter, "decision engine authentication: {msg}"),
+            Self::BillingOrQuota(msg) => write!(formatter, "decision engine billing/quota: {msg}"),
+            Self::RedirectRefused(msg) => {
+                write!(formatter, "decision engine redirect refused: {msg}")
+            }
             Self::InvalidRequest(msg) => write!(formatter, "invalid decision request: {msg}"),
             Self::ContextLimitExceeded(msg) => {
                 write!(formatter, "decision request exceeded context limit: {msg}")
@@ -969,6 +1004,108 @@ pub fn validate_request(request: &DecisionRequest, max_input_bytes: usize) -> Re
 // ---------------------------------------------------------------------------
 // Response Parsing & Validation
 
+/// Parses JSON bytes into a [`serde_json::Value`] while strictly rejecting
+/// duplicate keys in any JSON object (e.g. duplicate decision identifiers or
+/// duplicate probability entries) and trailing non-whitespace tokens.
+fn parse_json_unique_keys(raw_body: &[u8]) -> std::result::Result<Value, String> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct UniqueSeed;
+
+    impl<'de> DeserializeSeed<'de> for UniqueSeed {
+        type Value = Value;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct UniqueVisitor;
+
+            impl<'de> Visitor<'de> for UniqueVisitor {
+                type Value = Value;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("any valid JSON value with unique object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                    Ok(Value::Bool(v))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(Value::Number)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+
+                fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                    Ok(Value::String(v.to_owned()))
+                }
+
+                fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+                    Ok(Value::String(v))
+                }
+
+                fn visit_none<E>(self) -> std::result::Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut out = Vec::new();
+                    while let Some(elem) = seq.next_element_seed(UniqueSeed)? {
+                        out.push(elem);
+                    }
+                    Ok(Value::Array(out))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut out = Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if out.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON object key {key:?}"
+                            )));
+                        }
+                        let value = map.next_value_seed(UniqueSeed)?;
+                        out.insert(key, value);
+                    }
+                    Ok(Value::Object(out))
+                }
+            }
+
+            deserializer.deserialize_any(UniqueVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(raw_body);
+    let value = UniqueSeed
+        .deserialize(&mut de)
+        .map_err(|error| error.to_string())?;
+    de.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
 /// Parses and strictly validates a raw Jev / OpenRouter Decisions JSON response
 /// against the requested questions.
 pub fn parse_and_validate_response(
@@ -978,7 +1115,12 @@ pub fn parse_and_validate_response(
     duration_ms: u64,
     attempts: u32,
 ) -> Result<DecisionResponse> {
-    let root: Value = serde_json::from_slice(raw_body).map_err(|error| {
+    if raw_body.is_empty() {
+        return Err(DecisionError::MalformedResponse(
+            "empty response body".to_owned(),
+        ));
+    }
+    let root: Value = parse_json_unique_keys(raw_body).map_err(|error| {
         DecisionError::MalformedResponse(format!("invalid JSON response: {error}"))
     })?;
     let Some(obj) = root.as_object() else {
@@ -1014,6 +1156,14 @@ pub fn parse_and_validate_response(
         ));
     };
 
+    for key in answers_obj.keys() {
+        if !requested.contains_key(key) {
+            return Err(DecisionError::MalformedResponse(format!(
+                "response included unexpected decision identifier {key:?}"
+            )));
+        }
+    }
+
     let mut answers = BTreeMap::new();
     for (key, question) in requested {
         let Some(raw_answer) = answers_obj.get(key) else {
@@ -1037,6 +1187,157 @@ pub fn parse_and_validate_response(
         attempts,
         cached: false,
     })
+}
+
+fn validate_answer_against_question(key: &str, question: &Question, answer: &Answer) -> Result<()> {
+    match (question, answer) {
+        (_, Answer::Refusal) => Ok(()),
+        (
+            Question::Choice { criteria, .. },
+            Answer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            },
+        ) => {
+            if !criteria.contains_key(choice) {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "choice answer {key:?} selected unknown option {choice:?}"
+                )));
+            }
+            if let Some(conf) = confidence
+                && (!conf.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(conf))
+            {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "choice answer {key:?} confidence {conf} is outside [0, 1]"
+                )));
+            }
+            for (prob_key, prob_val) in probabilities {
+                if !criteria.contains_key(prob_key) {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "choice answer {key:?} returned probability for unknown option {prob_key:?}"
+                    )));
+                }
+                if !prob_val.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(prob_val) {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "choice answer {key:?} probability {prob_val} for {prob_key:?} is outside [0, 1]"
+                    )));
+                }
+            }
+            if !probabilities.is_empty() {
+                let sum: f64 = probabilities.values().sum();
+                let is_complete_map = probabilities.len() == criteria.len();
+                if sum > 1.05 || (is_complete_map && sum < 0.95) || sum <= 0.0 {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "choice answer {key:?} probabilities sum to {sum:.4} (expected ~1.0)"
+                    )));
+                }
+                if let Some(&chosen_p) = probabilities.get(choice) {
+                    let max_p = probabilities.values().copied().fold(0.0_f64, f64::max);
+                    if chosen_p + 1e-6 < max_p {
+                        return Err(DecisionError::MalformedResponse(format!(
+                            "choice answer {key:?} selected {choice:?} (p={chosen_p:.4}) which contradicts higher-probability option (max={max_p:.4})"
+                        )));
+                    }
+                } else {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "choice answer {key:?} omitted selected option {choice:?} from probabilities map"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        (
+            Question::Score { criteria, .. },
+            Answer::Score {
+                score,
+                probabilities,
+                confidence,
+                ..
+            },
+        ) => {
+            let max_level = (criteria.len().saturating_sub(1)) as f64;
+            if !score.is_finite() || *score < -1e-6 || *score > max_level + 1e-6 {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "score answer {key:?} value {score} is out of range [0, {max_level}]"
+                )));
+            }
+            if let Some(conf) = confidence
+                && (!conf.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(conf))
+            {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "score answer {key:?} confidence {conf} is outside [0, 1]"
+                )));
+            }
+            if !probabilities.is_empty() {
+                let mut sum = 0.0_f64;
+                let mut expected = 0.0_f64;
+                let mut peak_idx = 0usize;
+                let mut peak_p = -1.0_f64;
+                for (level_key, &prob_val) in probabilities {
+                    let Ok(idx) = level_key.parse::<usize>() else {
+                        return Err(DecisionError::MalformedResponse(format!(
+                            "score answer {key:?} returned non-integer probability key {level_key:?}"
+                        )));
+                    };
+                    if idx >= criteria.len() {
+                        return Err(DecisionError::MalformedResponse(format!(
+                            "score answer {key:?} probability index {idx} is out of range [0, {})",
+                            criteria.len()
+                        )));
+                    }
+                    if !prob_val.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(&prob_val) {
+                        return Err(DecisionError::MalformedResponse(format!(
+                            "score answer {key:?} probability {prob_val} for {level_key:?} is outside [0, 1]"
+                        )));
+                    }
+                    sum += prob_val;
+                    expected += (idx as f64) * prob_val;
+                    if prob_val > peak_p {
+                        peak_p = prob_val;
+                        peak_idx = idx;
+                    }
+                }
+                let is_complete_map = probabilities.len() == criteria.len();
+                if sum > 1.05 || (is_complete_map && sum < 0.95) || sum <= 0.0 {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "score answer {key:?} probabilities sum to {sum:.4} (expected ~1.0)"
+                    )));
+                }
+                // Guard against contradictory score vs probability distribution:
+                // TypeSafe returns expected value sum(i * p_i), while some fixtures
+                // report argmax index. Reject scores far from both.
+                let expected_norm = expected / sum;
+                if (*score - expected_norm).abs() > 0.75 && (*score - peak_idx as f64).abs() > 0.75
+                {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "score answer {key:?} score {score:.3} contradicts probability distribution (expected={expected_norm:.3}, peak={peak_idx})"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        (Question::Noul { .. }, Answer::Noul { noul, confidence }) => {
+            if !noul.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(noul) {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "noul answer {key:?} value {noul} is outside [0.0, 1.0]"
+                )));
+            }
+            if let Some(conf) = confidence
+                && (!conf.is_finite() || !(-1e-6..=1.0 + 1e-6).contains(conf))
+            {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "noul answer {key:?} confidence {conf} is outside [0, 1]"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(DecisionError::MalformedResponse(format!(
+            "answer {key:?} returned type {:?}, expected {:?}",
+            answer.kind_name(),
+            question.kind_name()
+        ))),
+    }
 }
 
 fn parse_one_answer(key: &str, question: &Question, raw: &Value) -> Result<Answer> {
@@ -1066,25 +1367,21 @@ fn parse_one_answer(key: &str, question: &Question, raw: &Value) -> Result<Answe
                     "choice answer {key:?} missing string `choice`"
                 )));
             };
-            if !criteria.contains_key(choice) {
-                return Err(DecisionError::MalformedResponse(format!(
-                    "choice answer {key:?} selected unknown option {choice:?}"
-                )));
-            }
             let probabilities = parse_probability_map(key, obj.get("probabilities"))?;
-            for prob_key in probabilities.keys() {
-                if !criteria.contains_key(prob_key) {
-                    return Err(DecisionError::MalformedResponse(format!(
-                        "choice answer {key:?} returned probability for unknown option {prob_key:?}"
-                    )));
-                }
-            }
-            let confidence = parse_optional_unit_float(key, "confidence", obj.get("confidence"))?;
-            Ok(Answer::Choice {
+            let explicit_confidence =
+                parse_optional_unit_float(key, "confidence", obj.get("confidence"))?;
+            let confidence = explicit_confidence.or_else(|| {
+                (!probabilities.is_empty() && probabilities.len() < criteria.len()).then(|| {
+                    choice_confidence_for_count(probabilities.values().copied(), criteria.len())
+                })
+            });
+            let answer = Answer::Choice {
                 choice: choice.to_owned(),
                 probabilities,
                 confidence,
-            })
+            };
+            validate_answer_against_question(key, question, &answer)?;
+            Ok(answer)
         }
         (Question::Score { criteria, .. }, "score") => {
             let Some(score) = obj.get("score").and_then(Value::as_f64) else {
@@ -1104,13 +1401,29 @@ fn parse_one_answer(key: &str, question: &Question, raw: &Value) -> Result<Answe
                 .and_then(Value::as_object)
                 .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            let confidence = parse_optional_unit_float(key, "confidence", obj.get("confidence"))?;
-            Ok(Answer::Score {
+            let explicit_confidence =
+                parse_optional_unit_float(key, "confidence", obj.get("confidence"))?;
+            let confidence = explicit_confidence.or_else(|| {
+                (!probabilities.is_empty()).then(|| {
+                    let mut dense = vec![0.0_f64; criteria.len()];
+                    for (k, &v) in &probabilities {
+                        if let Ok(idx) = k.parse::<usize>()
+                            && idx < dense.len()
+                        {
+                            dense[idx] = v;
+                        }
+                    }
+                    score_confidence(&dense)
+                })
+            });
+            let answer = Answer::Score {
                 score: score.clamp(0.0, max_level),
                 probabilities,
                 legend,
                 confidence,
-            })
+            };
+            validate_answer_against_question(key, question, &answer)?;
+            Ok(answer)
         }
         (Question::Noul { .. }, "noul") => {
             let Some(noul) = obj.get("noul").and_then(Value::as_f64) else {
@@ -1124,10 +1437,12 @@ fn parse_one_answer(key: &str, question: &Question, raw: &Value) -> Result<Answe
                 )));
             }
             let confidence = parse_optional_unit_float(key, "confidence", obj.get("confidence"))?;
-            Ok(Answer::Noul {
+            let answer = Answer::Noul {
                 noul: noul.clamp(0.0, 1.0),
                 confidence,
-            })
+            };
+            validate_answer_against_question(key, question, &answer)?;
+            Ok(answer)
         }
         _ => Err(DecisionError::MalformedResponse(format!(
             "unsupported answer type {kind:?} for {key:?}"
@@ -1483,7 +1798,8 @@ impl DecisionBackend for HttpJevBackend {
             attempt += 1;
             let outcome = self.send_once(&endpoint, &headers, body_bytes.clone(), cancel);
             match outcome {
-                Ok((status, _resp_headers, resp_body)) if (200..300).contains(&status) => {
+                Ok((status, resp_headers, resp_body)) if (200..300).contains(&status) => {
+                    validate_json_content_type(&resp_headers)?;
                     let elapsed = started.elapsed().as_millis() as u64;
                     return parse_and_validate_response(
                         &resp_body,
@@ -1566,6 +1882,11 @@ impl DecisionBackend for HttpJevBackend {
                     .map_err(|error| {
                         DecisionError::Transport(format!("failed reading models list: {error}"))
                     })?;
+                if buf.len() > MAX_RESPONSE_BYTES {
+                    return Err(DecisionError::MalformedResponse(format!(
+                        "models response body exceeded {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
                 Ok((status, resp_headers, buf))
             })();
             let _ = tx.send(outcome);
@@ -1596,6 +1917,7 @@ impl DecisionBackend for HttpJevBackend {
                 &self.redactor,
             ));
         }
+        validate_json_content_type(&resp_headers)?;
         #[derive(Deserialize)]
         struct ModelsReply {
             models: Vec<DecisionModelInfo>,
@@ -1615,11 +1937,34 @@ impl DecisionBackend for HttpJevBackend {
     }
 }
 
+fn validate_json_content_type(headers: &HeaderMap) -> Result<()> {
+    let Some(raw) = headers.get(CONTENT_TYPE) else {
+        return Ok(());
+    };
+    let text = raw.to_str().unwrap_or("").trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let media_type = text
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type == "application/json" || media_type.ends_with("+json") {
+        Ok(())
+    } else {
+        Err(DecisionError::MalformedResponse(format!(
+            "unexpected Content-Type {text:?} (expected application/json)"
+        )))
+    }
+}
+
 fn classify_transport_error(error: reqwest::Error) -> DecisionError {
     if error.is_timeout() {
         DecisionError::Timeout(error.to_string())
     } else if error.is_redirect() {
-        DecisionError::Transport(
+        DecisionError::RedirectRefused(
             "refused HTTP redirect while carrying decision engine credentials".to_owned(),
         )
     } else {
@@ -1645,20 +1990,29 @@ fn classify_http_error(
                 snippet
             }
         )),
+        // Per official OpenRouter documentation, HTTP 402 with
+        // `openrouter_in_flight_budget` is a transient concurrency hold,
+        // whereas all other 402 responses indicate permanent credit/quota exhaustion.
+        402 if lower.contains("openrouter_in_flight_budget") => DecisionError::RateLimited {
+            message: format!("HTTP 402 (in-flight budget hold): {snippet}"),
+            retry_after_ms: parse_retry_after_ms(headers),
+        },
+        402 => DecisionError::BillingOrQuota(format!("HTTP 402: {snippet}")),
         400 if lower.contains("max_tokens_exceeded") || lower.contains("context length") => {
             DecisionError::ContextLimitExceeded(format!("HTTP 400: {snippet}"))
         }
-        400 | 413 | 415 | 422 => DecisionError::InvalidRequest(format!("HTTP {status}: {snippet}")),
+        408 | 524 => DecisionError::Timeout(format!("HTTP {status}: {snippet}")),
         429 => DecisionError::RateLimited {
             message: format!("HTTP 429: {snippet}"),
             retry_after_ms: parse_retry_after_ms(headers),
         },
+        400..=499 => DecisionError::InvalidRequest(format!("HTTP {status}: {snippet}")),
         529 => DecisionError::Overloaded(format!("HTTP 529: {snippet}")),
         500..=599 => DecisionError::Overloaded(format!("HTTP {status}: {snippet}")),
-        300..=399 => DecisionError::Transport(format!(
+        300..=399 => DecisionError::RedirectRefused(format!(
             "HTTP {status} redirect refused to protect decision engine credentials"
         )),
-        other => DecisionError::Transport(format!("HTTP {other}: {snippet}")),
+        other => DecisionError::MalformedResponse(format!("HTTP {other}: {snippet}")),
     }
 }
 
@@ -1793,32 +2147,32 @@ impl DecisionEngine {
         request: &DecisionRequest,
         cancel: &CancellationToken,
     ) -> Result<DecisionResponse> {
-        let cache_key = if self.cache_enabled {
-            let epoch = self
+        let cache_lookup = if self.cache_enabled {
+            let guard = self
                 .cache
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .epoch;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let epoch = guard.epoch;
             let key = compute_cache_key(epoch, &self.backend.provider_label(), request);
-            if let Some(hit) = self
-                .cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&key)
-            {
+            if let Some(hit) = guard.get(&key) {
                 return Ok(hit);
             }
-            Some(key)
+            Some((epoch, key))
         } else {
             None
         };
 
         let response = self.backend.evaluate(request, cancel)?;
-        if let Some(key) = cache_key {
-            self.cache
+        if let Some((captured_epoch, key)) = cache_lookup {
+            let mut guard = self
+                .cache
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, response.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Do not insert stale responses if the cache was invalidated while
+            // this evaluation was in flight.
+            if guard.epoch == captured_epoch {
+                guard.insert(key, response.clone());
+            }
         }
         Ok(response)
     }
@@ -1892,7 +2246,25 @@ impl DecisionBackend for MockDecisionBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request.clone());
-        (self.handler)(request)
+        let response = (self.handler)(request)?;
+        // Enforce the same answer schema contract on mock responses so tests
+        // cannot silently hide invalid option labels or missing answers.
+        for key in response.answers.keys() {
+            if !request.questions.contains_key(key) {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "mock response included unexpected decision identifier {key:?}"
+                )));
+            }
+        }
+        for (key, question) in &request.questions {
+            let Some(answer) = response.answers.get(key) else {
+                return Err(DecisionError::MalformedResponse(format!(
+                    "mock response omitted answer for requested question {key:?}"
+                )));
+            };
+            validate_answer_against_question(key, question, answer)?;
+        }
+        Ok(response)
     }
 
     fn list_models(&self, cancel: &CancellationToken) -> Result<Vec<DecisionModelInfo>> {
@@ -2565,7 +2937,8 @@ mod tests {
             .evaluate(&req, &CancellationToken::default())
             .unwrap_err();
         handle.join().unwrap();
-        assert_eq!(err.code(), "transport");
+        assert_eq!(err.code(), "redirect-refused");
+        assert!(!err.is_retryable());
         assert_eq!(captured.lock().unwrap().len(), 1);
 
         // 2. HTTP 529 Overloaded retries boundedly up to 1 + max_retries and then succeeds.
@@ -2673,5 +3046,305 @@ mod tests {
             engine.evaluate(&req, &cancel).unwrap();
         }
         assert!(engine.cache_len() <= MAX_DECISION_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn rejects_malformed_duplicate_unexpected_and_contradictory_decision_payloads() {
+        let qs = sample_questions();
+
+        // 1. Empty response body
+        assert_eq!(
+            parse_and_validate_response(b"", &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err()
+                .code(),
+            "malformed-response"
+        );
+
+        // 2. Truncated JSON
+        assert_eq!(
+            parse_and_validate_response(
+                br#"{"model":"jev-1.14.0","answers":{"category":{"type":"choi"#,
+                &qs,
+                DecisionProvider::TypeSafe,
+                1,
+                1,
+            )
+            .unwrap_err()
+            .code(),
+            "malformed-response"
+        );
+
+        // 3. Duplicate decision identifier inside raw JSON `answers`
+        let dup_raw = br#"{
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.9,"new_app":0.1}},
+                "category": {"type":"choice","choice":"new_app","probabilities":{"simple":0.1,"new_app":0.9}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.9,"1":0.05,"2":0.05}},
+                "needs_ralph": {"type":"noul","noul":0.1}
+            }
+        }"#;
+        let dup_err = parse_and_validate_response(dup_raw, &qs, DecisionProvider::TypeSafe, 1, 1)
+            .unwrap_err();
+        assert!(
+            dup_err.to_string().contains("duplicate JSON object key"),
+            "expected duplicate key rejection, got: {dup_err}"
+        );
+
+        // 4. Unexpected extra decision identifier
+        let extra_raw = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.9,"new_app":0.1}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.9,"1":0.05,"2":0.05}},
+                "needs_ralph": {"type":"noul","noul":0.1},
+                "injected_override": {"type":"noul","noul":0.99}
+            }
+        }))
+        .unwrap();
+        let extra_err =
+            parse_and_validate_response(&extra_raw, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err();
+        assert!(
+            extra_err
+                .to_string()
+                .contains("unexpected decision identifier"),
+            "expected unexpected ID rejection, got: {extra_err}"
+        );
+
+        // 5. Contradictory choice (selected label has lower probability than rival)
+        let contra_choice = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.1,"new_app":0.9}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.9,"1":0.05,"2":0.05}},
+                "needs_ralph": {"type":"noul","noul":0.1}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_response(&contra_choice, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err()
+                .code(),
+            "malformed-response"
+        );
+
+        // 6. Invalid probability sum (> 1.05 or complete map < 0.95)
+        let bad_sum = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.9,"new_app":0.8}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.9,"1":0.05,"2":0.05}},
+                "needs_ralph": {"type":"noul","noul":0.1}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_response(&bad_sum, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err()
+                .code(),
+            "malformed-response"
+        );
+
+        // 7. Invalid Score probability key and contradictory score vs distribution
+        let bad_score_key = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.9,"new_app":0.1}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.9,"99":0.1}},
+                "needs_ralph": {"type":"noul","noul":0.1}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_response(&bad_score_key, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err()
+                .code(),
+            "malformed-response"
+        );
+        let contra_score = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple","probabilities":{"simple":0.9,"new_app":0.1}},
+                "complexity": {"type":"score","score":0,"probabilities":{"0":0.01,"1":0.04,"2":0.95}},
+                "needs_ralph": {"type":"noul","noul":0.1}
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_and_validate_response(&contra_score, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .unwrap_err()
+                .code(),
+            "malformed-response"
+        );
+
+        // 8. Missing probabilities falls back safely to 0.0 confidence
+        let missing_probs = serde_json::to_vec(&json!({
+            "model": "jev-1.14.0",
+            "answers": {
+                "category": {"type":"choice","choice":"simple"},
+                "complexity": {"type":"score","score":1},
+                "needs_ralph": {"type":"noul","noul":0.5}
+            }
+        }))
+        .unwrap();
+        let parsed =
+            parse_and_validate_response(&missing_probs, &qs, DecisionProvider::TypeSafe, 1, 1)
+                .expect("missing optional probabilities accepted conservatively");
+        assert_eq!(parsed.answers["category"].effective_confidence(), 0.0);
+        assert_eq!(parsed.answers["complexity"].effective_confidence(), 0.0);
+        assert_eq!(parsed.answers["needs_ralph"].effective_confidence(), 0.0);
+    }
+
+    #[test]
+    fn http_status_matrix_content_type_normalization_and_cache_epoch_safety() {
+        // Model ID normalization edge cases across surfaces
+        assert_eq!(
+            normalize_model_id(
+                DecisionProvider::OpenRouter,
+                OpenRouterSurface::Decisions,
+                "typesafe/jev-latest"
+            )
+            .unwrap(),
+            "~typesafe/jev-latest"
+        );
+        assert_eq!(
+            normalize_model_id(
+                DecisionProvider::TypeSafe,
+                OpenRouterSurface::Decisions,
+                "typesafe/jev-1.14"
+            )
+            .unwrap(),
+            "jev-1.14.0"
+        );
+        assert_eq!(
+            normalize_model_id(
+                DecisionProvider::OpenRouter,
+                OpenRouterSurface::SystemOne,
+                "jev-1.14.0"
+            )
+            .unwrap(),
+            "typesafe/jev-1.14"
+        );
+
+        let catalog = test_catalog_with_env(vec![("TYPESAFE_API_KEY", "ts-secret-matrix-key")]);
+        let req = DecisionRequest::new(json!("matrix"), sample_questions());
+
+        // Non-JSON 200 Content-Type (e.g. proxy HTML) must fail cleanly without retry
+        let (base_url, captured, handle) = spawn_http_server(vec![(
+            200,
+            vec![(
+                "Content-Type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            )],
+            "<html>bad gateway</html>".to_owned(),
+        )]);
+        let backend = HttpJevBackend::new(
+            HttpJevConfig {
+                provider: DecisionProvider::TypeSafe,
+                model: "jev-latest".to_owned(),
+                endpoint: Some(base_url),
+                required_auth: Some(AuthMechanism::Environment),
+                max_retries: 2,
+                ..HttpJevConfig::default()
+            },
+            catalog.clone(),
+        )
+        .unwrap();
+        let err = backend
+            .evaluate(&req, &CancellationToken::default())
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(err.code(), "malformed-response");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // Non-retryable HTTP statuses (401, 403, 402 permanent, 404) must NEVER retry
+        for (status, expected_code, body) in [
+            (401, "authentication", r#"{"error":"unauthorized"}"#),
+            (403, "authentication", r#"{"error":"forbidden"}"#),
+            (
+                402,
+                "billing-or-quota",
+                r#"{"error":"insufficient_credits"}"#,
+            ),
+            (404, "invalid-request", r#"{"error":"not_found"}"#),
+        ] {
+            let (url, cap, h) = spawn_http_server(vec![(status, Vec::new(), body.to_owned())]);
+            let b = HttpJevBackend::new(
+                HttpJevConfig {
+                    provider: DecisionProvider::TypeSafe,
+                    model: "jev-latest".to_owned(),
+                    endpoint: Some(url),
+                    required_auth: Some(AuthMechanism::Environment),
+                    max_retries: 3,
+                    ..HttpJevConfig::default()
+                },
+                catalog.clone(),
+            )
+            .unwrap();
+            let err = b.evaluate(&req, &CancellationToken::default()).unwrap_err();
+            h.join().unwrap();
+            assert_eq!(err.code(), expected_code, "status {status}");
+            assert!(!err.is_retryable(), "status {status} must not be retryable");
+            assert_eq!(cap.lock().unwrap().len(), 1, "status {status} retried!");
+        }
+
+        // Transient OpenRouter 402 in-flight budget hold IS retryable
+        let redactor = Redactor::for_catalog(&catalog, std::iter::empty::<(String, String)>());
+        let transient_402 = classify_http_error(
+            402,
+            &HeaderMap::new(),
+            br#"{"error":{"metadata":{"limit_source":"openrouter_in_flight_budget"}}}"#,
+            &redactor,
+        );
+        assert!(transient_402.is_retryable());
+        assert_eq!(transient_402.code(), "rate-limited");
+
+        // HTTP 500, 503, 408, 524 ARE retryable
+        for status in [408_u16, 500, 503, 524] {
+            let e = classify_http_error(status, &HeaderMap::new(), b"transient", &redactor);
+            assert!(e.is_retryable(), "status {status} should be retryable");
+        }
+
+        // Cache epoch invalidation during in-flight evaluation must NOT cache stale response
+        let engine_slot: Arc<Mutex<Option<Arc<DecisionEngine>>>> = Arc::new(Mutex::new(None));
+        let engine_slot_cb = Arc::clone(&engine_slot);
+        let mock = Arc::new(MockDecisionBackend::new(
+            "mock/jev",
+            Arc::new(move |_| {
+                if let Some(eng) = engine_slot_cb.lock().unwrap().as_ref() {
+                    eng.invalidate_cache();
+                }
+                Ok(DecisionResponse {
+                    id: None,
+                    model: "jev-mock".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    answers: BTreeMap::from([(
+                        "needs_ralph".to_owned(),
+                        Answer::Noul {
+                            noul: 0.2,
+                            confidence: None,
+                        },
+                    )]),
+                    usage: DecisionUsage::default(),
+                    duration_ms: 1,
+                    attempts: 1,
+                    cached: false,
+                })
+            }),
+        ));
+        let engine = Arc::new(DecisionEngine::new(mock, true));
+        *engine_slot.lock().unwrap() = Some(Arc::clone(&engine));
+        let mut qs = BTreeMap::new();
+        qs.insert("needs_ralph".to_owned(), Question::noul("Use Ralph?", None));
+        let single_req = DecisionRequest::new(json!({"turn": 1}), qs);
+        engine
+            .evaluate(&single_req, &CancellationToken::default())
+            .unwrap();
+        assert_eq!(
+            engine.cache_len(),
+            0,
+            "response whose cache epoch was invalidated in-flight must not be cached"
+        );
     }
 }

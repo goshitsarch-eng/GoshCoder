@@ -2869,9 +2869,9 @@ mod tests {
                         (
                             "situation".to_owned(),
                             Answer::Choice {
-                                choice: "ready_for_audit".to_owned(),
+                                choice: "milestone_ready".to_owned(),
                                 probabilities: BTreeMap::from([(
-                                    "ready_for_audit".to_owned(),
+                                    "milestone_ready".to_owned(),
                                     0.95,
                                 )]),
                                 confidence: Some(0.95),
