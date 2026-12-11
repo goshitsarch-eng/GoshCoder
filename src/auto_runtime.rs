@@ -1871,17 +1871,26 @@ impl AutoRuntime {
             name: loop_name.clone(),
             task_content: task_doc,
             options: ralph::LoopOptions {
-                max_iterations: profile.ralph_max_iterations.max(1),
-                items_per_iteration: profile.ralph_items_per_iteration.max(1),
+                max_iterations: profile.ralph_max_iterations.max(0),
+                items_per_iteration: profile.ralph_items_per_iteration.max(0),
                 reflect_every: profile.ralph_reflect_every.max(0),
             },
         };
-        ralph_rt
+        let started = ralph_rt
             .execute(cmd)
             .map_err(|e| format!("failed activating Ralph loop: {e}"))?;
+        let effective_max = match started {
+            ralph::CommandResult::Started(state) => state.max_iterations,
+            _ => {
+                if profile.ralph_max_iterations <= 0 {
+                    ralph::DEFAULT_MAX_ITERATIONS
+                } else {
+                    profile.ralph_max_iterations
+                }
+            }
+        };
         notices.push(format!(
-            "Activated Ralph loop {loop_name:?} (max {} iterations, reflect every {}).",
-            profile.ralph_max_iterations.max(1),
+            "Activated Ralph loop {loop_name:?} (max {effective_max} iterations, reflect every {}).",
             profile.ralph_reflect_every.max(0)
         ));
         Ok(())

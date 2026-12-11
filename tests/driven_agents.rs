@@ -2548,6 +2548,7 @@ fn native_models_end_to_end_arbitration_and_ralph_completion() {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];

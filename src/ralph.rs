@@ -853,17 +853,18 @@ impl Store {
         }
 
         state.claimed_iteration = None;
-        state.iteration = state
+        let next = state
             .iteration
             .checked_add(1)
             .ok_or(RalphError::IterationOverflow)?;
-        if state.max_iterations > 0 && state.iteration > state.max_iterations as u64 {
+        if state.max_iterations > 0 && next > state.max_iterations as u64 {
             self.complete(state)?;
             return Ok(Advance {
                 done: true,
                 reflection: false,
             });
         }
+        state.iteration = next;
 
         let reflection = is_reflection_iteration(state);
         if reflection {
@@ -3345,5 +3346,153 @@ mod tests {
             }),
             Err(RalphError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn iteration_limits_enforce_exact_substantive_count_and_persisted_ceiling() {
+        let (store, _root, _config, _workspace) = test_store("exact-limits");
+        for limit in [1_i64, 2, 5, 50, 100, 500] {
+            let name = format!("limit-{limit}");
+            let mut state = store
+                .start(
+                    &name,
+                    "# Task\n- [ ] work",
+                    LoopOptions {
+                        max_iterations: limit,
+                        ..LoopOptions::default()
+                    },
+                )
+                .expect("start");
+            assert_eq!(state.iteration, 1);
+
+            let mut executed = 0_u64;
+            loop {
+                // Substantive iteration `state.iteration` executes here.
+                executed += 1;
+                assert!(
+                    state.iteration <= limit as u64,
+                    "active iteration {} exceeded limit {limit}",
+                    state.iteration
+                );
+                let adv = store.advance(&mut state).expect("advance");
+                if adv.done {
+                    break;
+                }
+            }
+            assert_eq!(
+                executed, limit as u64,
+                "substantive iterations executed must equal max_iterations={limit}"
+            );
+            assert_eq!(state.status, LoopStatus::Completed);
+            assert_eq!(
+                state.iteration, limit as u64,
+                "completed state.iteration must stay at {limit}, never {limit}+1"
+            );
+
+            let reloaded = store
+                .load(&name, false)
+                .expect("reload")
+                .expect("persisted state");
+            assert_eq!(reloaded.status, LoopStatus::Completed);
+            assert_eq!(reloaded.iteration, limit as u64);
+            assert_eq!(reloaded.max_iterations, limit);
+        }
+    }
+
+    #[test]
+    fn iteration_limits_hold_across_restart_ownership_transfer_and_interrupted_completion() {
+        let (store, _root, _config, workspace) = test_store("limits-lifecycle");
+        let mut state = store
+            .start(
+                "continuity",
+                "# Task\n- [ ] work",
+                LoopOptions {
+                    max_iterations: 5,
+                    ..LoopOptions::default()
+                },
+            )
+            .expect("start");
+        assert_eq!(state.iteration, 1);
+
+        // Execute iteration 1 -> advance to 2.
+        assert!(!store.advance(&mut state).expect("adv 1->2").done);
+        assert_eq!(state.iteration, 2);
+
+        // Context rotation / ownership transfer to a new session preserves exact iteration 2.
+        let store_s2 = Store::new(workspace.clone(), "session-rotated");
+        let state = store_s2
+            .transfer_ownership("continuity", "session-rotated")
+            .expect("transfer");
+        assert_eq!(state.iteration, 2);
+        assert_eq!(state.status, LoopStatus::Active);
+
+        // Simulate crash/restart: reload fresh Store for the same session -> still iteration 2!
+        let restarted = Store::new(workspace.clone(), "session-rotated");
+        let mut state = restarted.current().expect("current").expect("active");
+        assert_eq!(state.iteration, 2);
+
+        // Advance through 3, 4, 5.
+        assert!(!restarted.advance(&mut state).expect("2->3").done);
+        assert!(!restarted.advance(&mut state).expect("3->4").done);
+        assert!(!restarted.advance(&mut state).expect("4->5").done);
+        assert_eq!(state.iteration, 5);
+
+        // Interrupted completion claim at iteration 5: pause and resume must not push past 5.
+        restarted
+            .set_claimed_iteration(&mut state, Some(5))
+            .expect("claim 5");
+        restarted.pause(&mut state).expect("pause at 5");
+        let mut resumed = restarted.resume("continuity").expect("resume at 5");
+        assert_eq!(
+            resumed.iteration, 5,
+            "resuming at final iteration must re-run 5, never jump to 6"
+        );
+        assert_eq!(resumed.claimed_iteration, None);
+
+        // Final advance completes at exact iteration 5 (never 6).
+        let done = restarted.advance(&mut resumed).expect("5->done");
+        assert!(done.done);
+        assert_eq!(resumed.status, LoopStatus::Completed);
+        assert_eq!(resumed.iteration, 5);
+    }
+
+    #[test]
+    fn ralph_done_tool_terminates_at_exact_max_iterations_without_overshoot() {
+        let (store, _root, _config, _workspace) = test_store("done-tool-exact");
+        let queue = Arc::new(TestQueue::default());
+        let queue_handle: SharedQueue = queue.clone();
+        store
+            .start(
+                "exact-5",
+                "# Task\n- [ ] work",
+                LoopOptions {
+                    max_iterations: 5,
+                    ..LoopOptions::default()
+                },
+            )
+            .expect("start");
+
+        let mut terminated_on = None;
+        for iter in 1..=5 {
+            let result = execute_agent_tool(
+                ralph_done(store.clone(), Some(queue_handle.clone())),
+                BTreeMap::new(),
+            )
+            .expect("ralph_done");
+            if result.terminate {
+                terminated_on = Some(iter);
+                break;
+            }
+        }
+        assert_eq!(terminated_on, Some(5));
+        assert_eq!(
+            queue.prompts().len(),
+            4,
+            "iterations 2..=5 queued (4 follow-ups after initial iteration 1)"
+        );
+        let persisted = store.load("exact-5", false).expect("load").expect("state");
+        assert_eq!(persisted.status, LoopStatus::Completed);
+        assert_eq!(persisted.iteration, 5);
+        assert_eq!(persisted.max_iterations, 5);
     }
 }
