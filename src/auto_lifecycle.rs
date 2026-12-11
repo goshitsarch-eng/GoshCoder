@@ -13,7 +13,7 @@
 //!   histories strictly bounded to prevent unbounded memory growth.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt, fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -167,22 +167,34 @@ pub fn is_transition_allowed(from: LifecyclePhase, to: LifecyclePhase) -> bool {
     if from == to {
         return true;
     }
-    // Any state can pause, block, cancel, or reset to Idle/Classifying on explicit user action.
+    // Any non-terminal state can pause, block, or cancel.
     if matches!(
         to,
         LifecyclePhase::Paused | LifecyclePhase::Blocked | LifecyclePhase::Cancelled
-    ) {
+    ) && !matches!(from, LifecyclePhase::Completed | LifecyclePhase::Cancelled)
+    {
         return true;
     }
     match from {
-        LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled => matches!(
+        LifecyclePhase::Idle => matches!(
             to,
             LifecyclePhase::Classifying
                 | LifecyclePhase::Planning
+                | LifecyclePhase::ArchitectureReview
                 | LifecyclePhase::Implementation
+                | LifecyclePhase::Verification
                 | LifecyclePhase::IndependentAuditStage1
-                | LifecyclePhase::Idle
+                | LifecyclePhase::Hardening
+                | LifecyclePhase::Optimization
+                | LifecyclePhase::FinalVerification
         ),
+        // Completed tasks must not restart directly into implementation/hardening;
+        // starting a new task transitions through Idle or Classifying.
+        LifecyclePhase::Completed => {
+            matches!(to, LifecyclePhase::Idle | LifecyclePhase::Classifying)
+        }
+        // Cancelled tasks remain cancelled until explicitly reset/resumed to Idle.
+        LifecyclePhase::Cancelled => matches!(to, LifecyclePhase::Idle),
         LifecyclePhase::Classifying => matches!(
             to,
             LifecyclePhase::Planning
@@ -195,16 +207,19 @@ pub fn is_transition_allowed(from: LifecyclePhase, to: LifecyclePhase) -> bool {
                 | LifecyclePhase::FinalVerification
                 | LifecyclePhase::Idle
         ),
+        // Planning and ArchitectureReview cannot jump straight to Completed
+        // without implementation/verification checkpoints.
         LifecyclePhase::Planning => matches!(
             to,
             LifecyclePhase::ArchitectureReview
                 | LifecyclePhase::Implementation
                 | LifecyclePhase::Verification
-                | LifecyclePhase::Completed
         ),
         LifecyclePhase::ArchitectureReview => matches!(
             to,
-            LifecyclePhase::Planning | LifecyclePhase::Implementation | LifecyclePhase::Completed
+            LifecyclePhase::Planning
+                | LifecyclePhase::Implementation
+                | LifecyclePhase::Verification
         ),
         LifecyclePhase::Implementation => matches!(
             to,
@@ -235,13 +250,11 @@ pub fn is_transition_allowed(from: LifecyclePhase, to: LifecyclePhase) -> bool {
                 | LifecyclePhase::FinalVerification
                 | LifecyclePhase::Completed
         ),
-        LifecyclePhase::IndependentAuditStage1 => matches!(
-            to,
-            LifecyclePhase::IndependentAuditStage2
-                | LifecyclePhase::Hardening
-                | LifecyclePhase::Implementation
-                | LifecyclePhase::FinalVerification
-        ),
+        // Two-stage independent audit strictly requires Stage 1 -> Stage 2
+        // before concluding into Hardening, Implementation, or FinalVerification.
+        LifecyclePhase::IndependentAuditStage1 => {
+            matches!(to, LifecyclePhase::IndependentAuditStage2)
+        }
         LifecyclePhase::IndependentAuditStage2 => matches!(
             to,
             LifecyclePhase::Hardening
@@ -367,6 +380,8 @@ pub struct ClassificationInput {
     pub active_context_percent: Option<u8>,
     pub has_unresolved_objections: bool,
     pub has_failed_checks: bool,
+    #[serde(default)]
+    pub has_fresh_passing_checks: bool,
     pub has_pending_background_checks: bool,
     pub waiting_on_external_process: bool,
     pub provider_unavailable: bool,
@@ -404,6 +419,7 @@ impl ClassificationInput {
                 "activeContextPercent": self.active_context_percent,
                 "hasUnresolvedObjections": self.has_unresolved_objections,
                 "hasFailedChecks": self.has_failed_checks,
+                "hasFreshPassingChecks": self.has_fresh_passing_checks,
                 "hasPendingBackgroundChecks": self.has_pending_background_checks,
                 "waitingOnExternalProcess": self.waiting_on_external_process,
                 "providerUnavailable": self.provider_unavailable
@@ -630,6 +646,8 @@ pub struct PersistedAutoState {
     pub schema_version: u32,
     pub task_id: u64,
     pub phase: LifecyclePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_pause_phase: Option<LifecyclePhase>,
     pub paused: bool,
     pub pause_reason: Option<String>,
     pub original_objective: String,
@@ -666,6 +684,10 @@ pub struct PersistedAutoState {
     pub pending_transition: Option<PendingTransition>,
     pub in_flight_tx: Option<TransitionTransaction>,
     pub last_handover: Option<HandoverV1>,
+    /// Pre-audit handover preserved out-of-band during Stage 1 isolation so Stage 2
+    /// can compare the auditor's independent findings against prior engineering conclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_prior_handover: Option<HandoverV1>,
     pub audit_stage1_report: Option<String>,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
@@ -680,6 +702,7 @@ impl Default for PersistedAutoState {
             schema_version: 1,
             task_id: 0,
             phase: LifecyclePhase::Idle,
+            pre_pause_phase: None,
             paused: false,
             pause_reason: None,
             original_objective: String::new(),
@@ -715,6 +738,7 @@ impl Default for PersistedAutoState {
             pending_transition: None,
             in_flight_tx: None,
             last_handover: None,
+            audit_prior_handover: None,
             audit_stage1_report: None,
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
@@ -877,6 +901,16 @@ pub fn load_workspace_state(
     };
     match serde_json::from_slice::<PersistedAutoState>(&bytes) {
         Ok(mut state) => {
+            if state.schema_version > 1 {
+                return (
+                    PersistedAutoState::default(),
+                    Some(format!(
+                        "Unsupported Auto Mode state schema version {} in {}; started fresh in Idle",
+                        state.schema_version,
+                        path.display()
+                    )),
+                );
+            }
             // Enforce bounds even if file was edited manually.
             while state.history.len() > MAX_HISTORY_ENTRIES {
                 state.history.pop_front();
@@ -899,17 +933,31 @@ pub fn load_workspace_state(
     }
 }
 
-/// Atomically persists workspace Auto Mode state (`0o600`).
+/// Atomically persists workspace Auto Mode state (`0o600` file in `0o700` dir on Unix).
 pub fn save_workspace_state(
     agent_dir: &Path,
     workspace_root: &Path,
     state: &PersistedAutoState,
 ) -> Result<(), String> {
     let path = workspace_state_path(agent_dir, workspace_root);
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize Auto Mode state: {e}"))?;
     config::atomic_write(&path, &bytes, 0o600)
         .map_err(|e| format!("persist Auto Mode state {}: {e}", path.display()))
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("create Auto Mode state dir {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,6 +1278,14 @@ pub fn check_budget(
 
 /// Checks task-wide total budget across all roles.
 pub fn check_total_budget(snapshot: &BudgetSnapshot, budget: &RoleBudget) -> Option<String> {
+    if let Some(max_calls) = budget.max_calls {
+        let used = snapshot.total_calls();
+        if used >= max_calls {
+            return Some(format!(
+                "total task call budget exhausted ({used}/{max_calls})"
+            ));
+        }
+    }
     if let Some(max_tokens) = budget.max_tokens {
         let used = snapshot.total_tokens();
         if used >= max_tokens {
@@ -1308,36 +1364,6 @@ pub fn evaluate_context_rotation(
     let in_cooldown = state.rotations_in_task > 0
         && (turns_since < policy.cooldown_turns || secs_since < policy.cooldown_seconds);
 
-    // 1. Deterministic active context occupancy check (with hysteresis).
-    // Note: `inputs.cumulative_session_tokens` is deliberately ignored here!
-    if let Some(occ) = inputs.active_occupancy_pct {
-        let hysteresis_blocked = state.last_rotation_occupancy_pct.is_some_and(|prev| {
-            // If occupancy has not moved meaningfully above the hysteresis floor
-            // while inside cooldown, do not rotate again immediately.
-            in_cooldown && occ <= prev.saturating_sub(policy.hysteresis_percent)
-        });
-        if !hysteresis_blocked {
-            if occ >= policy.fresh_session_at_percent && !in_cooldown {
-                return (
-                    ContextStrategy::FreshSession,
-                    format!(
-                        "active context occupancy {occ}% >= fresh-session threshold {}%",
-                        policy.fresh_session_at_percent
-                    ),
-                );
-            }
-            if occ >= policy.compact_at_percent && !in_cooldown {
-                return (
-                    ContextStrategy::Compact,
-                    format!(
-                        "active context occupancy {occ}% >= compaction threshold {}%",
-                        policy.compact_at_percent
-                    ),
-                );
-            }
-        }
-    }
-
     if in_cooldown {
         return (
             ContextStrategy::Continue,
@@ -1346,6 +1372,44 @@ pub fn evaluate_context_rotation(
                 policy.cooldown_turns, policy.cooldown_seconds
             ),
         );
+    }
+
+    // 1. Deterministic active context occupancy check (with real hysteresis).
+    // Note: `inputs.cumulative_session_tokens` is deliberately ignored here!
+    if let Some(occ) = inputs.active_occupancy_pct {
+        if occ >= policy.fresh_session_at_percent {
+            return (
+                ContextStrategy::FreshSession,
+                format!(
+                    "active context occupancy {occ}% >= fresh-session threshold {}%",
+                    policy.fresh_session_at_percent
+                ),
+            );
+        }
+        if occ >= policy.compact_at_percent {
+            // Outside cooldown, prevent repeated compaction churn if post-rotation
+            // occupancy has not grown by at least `hysteresis_percent`.
+            if state.rotations_in_task > 0
+                && policy.hysteresis_percent > 0
+                && let Some(prev) = state.last_rotation_occupancy_pct
+                && occ < prev.saturating_add(policy.hysteresis_percent)
+            {
+                return (
+                    ContextStrategy::Continue,
+                    format!(
+                        "compaction held by hysteresis: active occupancy {occ}% < prior {prev}% + {}%",
+                        policy.hysteresis_percent
+                    ),
+                );
+            }
+            return (
+                ContextStrategy::Compact,
+                format!(
+                    "active context occupancy {occ}% >= compaction threshold {}%",
+                    policy.compact_at_percent
+                ),
+            );
+        }
     }
 
     // 2. Engineering checkpoint triggers.
@@ -1502,6 +1566,9 @@ pub fn check_decision_gate(
         &state.budgets.decision_engine,
         &settings.budgets.decision_engine,
     ) {
+        return Err(err);
+    }
+    if let Some(err) = check_total_budget(&state.budgets, &settings.budgets.total_task) {
         return Err(err);
     }
     if !trigger.bypasses_cooldown() && state.last_decision_at_ms > 0 {
@@ -1764,7 +1831,36 @@ pub fn validate_initial_response(
     let mut pause_required = false;
     let mut effective_profile = recommended_profile.clone();
 
-    if state.phase != LifecyclePhase::Idle && !is_transition_allowed(state.phase, target_phase) {
+    let is_eval_only = matches!(
+        trigger,
+        DecisionTrigger::DryRunEvaluation | DecisionTrigger::ShadowEvaluation
+    );
+    // Blocked or Cancelled tasks must not silently reactivate without explicit resume/reset.
+    if !is_eval_only
+        && matches!(
+            state.phase,
+            LifecyclePhase::Blocked | LifecyclePhase::Cancelled
+        )
+    {
+        rejections.push(format!(
+            "task is {}; explicit /auto resume or /auto reset is required before continuing",
+            state.phase.as_str()
+        ));
+        target_phase = state.phase;
+        pause_required = true;
+    }
+
+    // Completed tasks starting a brand-new user prompt (InitialTask) begin fresh from Idle;
+    // any other transition from a non-Idle phase must satisfy the lifecycle matrix.
+    let effective_from_phase =
+        if state.phase == LifecyclePhase::Completed && trigger == DecisionTrigger::InitialTask {
+            LifecyclePhase::Idle
+        } else {
+            state.phase
+        };
+    if effective_from_phase != LifecyclePhase::Idle
+        && !is_transition_allowed(effective_from_phase, target_phase)
+    {
         rejections.push(format!(
             "lifecycle transition {} -> {} is prohibited by policy",
             state.phase.as_str(),
@@ -1773,7 +1869,7 @@ pub fn validate_initial_response(
         target_phase = state.phase;
     }
 
-    // Never allow bypassing unresolved mandatory advisory objections (Section 20).
+    // Never allow bypassing unresolved mandatory advisory objections or failed/pending verification (Section 20).
     if input.has_unresolved_objections
         && matches!(
             target_phase,
@@ -1786,14 +1882,34 @@ pub fn validate_initial_response(
         );
         target_phase = state.phase;
     }
+    if target_phase == LifecyclePhase::Completed
+        && (input.has_failed_checks
+            || input.has_pending_background_checks
+            || input.waiting_on_external_process)
+    {
+        rejections.push(
+            "cannot transition to completed while verification checks are failing or running"
+                .to_owned(),
+        );
+        target_phase = state.phase;
+    }
 
-    // Handle low-confidence policy (Section 21).
+    // Handle low-confidence policy (Section 21): never trigger high-impact phase jumps on low confidence.
     if low_confidence && state.user_override_profile.is_none() {
+        let safe_phase = if matches!(
+            state.phase,
+            LifecyclePhase::Idle | LifecyclePhase::Completed
+        ) {
+            LifecyclePhase::Implementation
+        } else {
+            state.phase
+        };
         match settings.decision.on_failure {
             DecisionFailurePolicy::RetainCurrent => {
                 effective_profile = (!state.active_profile.is_empty())
                     .then(|| state.active_profile.clone())
                     .or_else(|| settings.default_profile.clone());
+                target_phase = safe_phase;
                 context_strategy = ContextStrategy::Continue;
                 activate_ralph = input.ralph_active;
                 rationale_parts.push("low confidence: retained current safe profile".to_owned());
@@ -1807,11 +1923,16 @@ pub fn validate_initial_response(
                     .or_else(|| {
                         (!state.active_profile.is_empty()).then(|| state.active_profile.clone())
                     });
+                target_phase = safe_phase;
                 context_strategy = ContextStrategy::Continue;
+                activate_ralph = input.ralph_active;
                 rationale_parts
                     .push("low confidence: applied conservative fallback profile".to_owned());
             }
             DecisionFailurePolicy::Pause => {
+                target_phase = safe_phase;
+                context_strategy = ContextStrategy::Continue;
+                activate_ralph = input.ralph_active;
                 pause_required = true;
                 rationale_parts.push("low confidence: pausing for user confirmation".to_owned());
             }
@@ -1830,23 +1951,45 @@ pub fn validate_initial_response(
         ) {
             Some(resolved_name) => {
                 if let Some(prof) = settings.profiles.get(&resolved_name) {
-                    // Profile-level policy overrides apply cleanly.
-                    if prof.ralph_enabled
-                        && category.is_substantive_engineering()
-                        && complexity >= 3
-                    {
-                        activate_ralph = true;
+                    // Section 17/20: Never switch to an advisor-disabled profile while a
+                    // mandatory advisory objection remains unresolved.
+                    if input.has_unresolved_objections && !prof.advisor_enabled {
+                        rejections.push(format!(
+                            "cannot switch to profile {resolved_name:?} (advisor disabled) while an advisory objection remains unresolved"
+                        ));
+                        effective_profile = (!state.active_profile.is_empty())
+                            .then(|| state.active_profile.clone());
+                        pause_required = true;
+                    } else {
+                        // Profile-level policy overrides apply cleanly (both enabling and disabling!).
+                        if !prof.ralph_enabled {
+                            activate_ralph = false;
+                        } else if !low_confidence
+                            && category.is_substantive_engineering()
+                            && !matches!(
+                                category,
+                                TaskCategory::GeneralQuestion | TaskCategory::SimpleModification
+                            )
+                            && complexity >= 3
+                        {
+                            activate_ralph = true;
+                        }
+                        if !prof.advisor_enabled {
+                            enable_advisor = false;
+                        } else {
+                            enable_advisor = true;
+                        }
+                        if (prof.context_policy == ContextStrategy::FreshSession
+                            || target_phase.is_audit())
+                            && !low_confidence
+                        {
+                            context_strategy = ContextStrategy::FreshSession;
+                        }
+                        effective_profile = Some(resolved_name);
                     }
-                    if prof.advisor_enabled {
-                        enable_advisor = true;
-                    }
-                    if prof.context_policy == ContextStrategy::FreshSession
-                        || target_phase.is_audit()
-                    {
-                        context_strategy = ContextStrategy::FreshSession;
-                    }
+                } else {
+                    effective_profile = Some(resolved_name);
                 }
-                effective_profile = Some(resolved_name);
             }
             None => {
                 effective_profile =
@@ -1978,16 +2121,92 @@ pub fn validate_checkpoint_response(
     let mut escalate_specialist = false;
     let mut pause_required = false;
 
-    // 1. Hard distinction (Section 19): NEVER escalate during productive work,
-    //    active background tests, waiting on external processes, or provider outage!
-    let blocked_from_escalation = input.has_pending_background_checks
-        || input.waiting_on_external_process
+    // 0. Terminal / halted states must NEVER reactivate via background/post-turn checkpoints.
+    if state.phase.is_terminal_or_halted() {
+        rejections.push(format!(
+            "checkpoint ignored: task is {}; explicit user action is required",
+            state.phase.as_str()
+        ));
+        return OrchestrationPlan {
+            trigger,
+            is_continuation: true,
+            is_substantive: true,
+            category: state
+                .current_category
+                .unwrap_or(TaskCategory::ProjectContinuation),
+            complexity: state.current_complexity.unwrap_or(3),
+            risk: state.current_risk.unwrap_or(RiskLevel::Moderate),
+            overall_confidence: sit_conf,
+            category_confidence: sit_conf,
+            complexity_confidence: sit_conf,
+            recommended_profile: target_profile.clone(),
+            effective_profile: target_profile,
+            target_phase: state.phase,
+            activate_ralph: false,
+            enable_advisor: false,
+            context_strategy: ContextStrategy::Continue,
+            trigger_audit: false,
+            escalate_specialist: false,
+            requires_user_approval: false,
+            pause_required: true,
+            accepted_by_policy: false,
+            warnings,
+            rejections,
+            rationale: format!(
+                "Task is {}; no automatic transition allowed.",
+                state.phase.as_str()
+            ),
+            jev_model: response.model.clone(),
+            jev_cached: response.cached,
+            jev_duration_ms: response.duration_ms,
+            jev_input_tokens: response.usage.input_tokens,
+            jev_cost_usd: response.usage.effective_cost_usd(),
+        };
+    }
+
+    // 1. Hard distinction (Sections 18 & 19): NEVER escalate, switch teams, trigger audits,
+    //    or rotate sessions while active background tests or external processes are running!
+    let active_workload_busy =
+        input.has_pending_background_checks || input.waiting_on_external_process;
+    let blocked_from_escalation = active_workload_busy
         || input.provider_unavailable
         || situation == "productive_work"
         || situation == "waiting_external";
 
-    // 2. Audit completion -> Hardening (if confirmed findings) or return to dev.
-    if trigger == DecisionTrigger::AuditComplete || state.phase.is_audit() {
+    // 2. Audit progression & completion (Section 13: Stage 1 cannot be silently skipped,
+    //    and Stage 2 cannot be mistaken for complete before it executes!).
+    if active_workload_busy {
+        warnings.push(
+            "active background check or external process in progress; deferring profile/phase/context transitions"
+                .to_owned(),
+        );
+        rationale_parts.push(
+            "active background workload in progress; retaining current profile and session"
+                .to_owned(),
+        );
+    } else if state.phase == LifecyclePhase::IndependentAuditStage1
+        && settings.audit.two_stage_independent
+    {
+        if trigger == DecisionTrigger::AuditStage1Complete {
+            target_phase = LifecyclePhase::IndependentAuditStage2;
+            rationale_parts.push(
+                "Stage 1 independent audit recorded; advancing to Stage 2 comparison".to_owned(),
+            );
+        } else {
+            rejections.push(
+                "cannot conclude independent audit from Stage 1 before Stage 2 comparison executes"
+                    .to_owned(),
+            );
+            target_phase = LifecyclePhase::IndependentAuditStage1;
+            rationale_parts.push(
+                "retained Independent Audit Stage 1 until Stage 2 comparison executes".to_owned(),
+            );
+        }
+    } else if trigger == DecisionTrigger::AuditComplete
+        || state.phase == LifecyclePhase::IndependentAuditStage2
+        || (state.phase == LifecyclePhase::IndependentAuditStage1
+            && !settings.audit.two_stage_independent)
+    {
         let confirmed_findings =
             state.open_audit_findings_count() > 0 || situation == "audit_findings_confirmed";
         if confirmed_findings {
@@ -2019,9 +2238,23 @@ pub fn validate_checkpoint_response(
     } else if trigger == DecisionTrigger::HardeningComplete
         || (state.phase == LifecyclePhase::Hardening && situation == "hardening_verified")
     {
-        if input.has_failed_checks || input.has_unresolved_objections {
+        let verification_required = settings
+            .profiles
+            .get(&state.active_profile)
+            .is_none_or(|p| p.verification_required);
+        if state.open_audit_findings_count() > 0 {
+            rejections.push(format!(
+                "hardening cannot conclude while {} open audit finding(s) remain unresolved",
+                state.open_audit_findings_count()
+            ));
+        } else if input.has_failed_checks || input.has_unresolved_objections {
             rejections.push(
                 "hardening cannot conclude while verification checks fail or advisory objections remain unresolved"
+                    .to_owned(),
+            );
+        } else if verification_required && !input.has_fresh_passing_checks {
+            rejections.push(
+                "hardening cannot conclude until fresh passing verification checks are recorded"
                     .to_owned(),
             );
         } else {
@@ -2083,17 +2316,30 @@ pub fn validate_checkpoint_response(
     }
 
     // Explicit user overrides take precedence over Jev checkpoint recommendations (Section 7 & 20).
-    if let Some(ref pinned_phase) = state.user_override_phase {
-        target_phase = *pinned_phase;
-        rationale_parts.push(format!("user phase override -> {}", pinned_phase.as_str()));
-    }
-    if let Some(ref pinned_profile) = state.user_override_profile {
-        target_profile = Some(pinned_profile.clone());
-        rationale_parts.push(format!("user profile override -> {pinned_profile}"));
+    if !active_workload_busy {
+        if let Some(ref pinned_phase) = state.user_override_phase {
+            target_phase = *pinned_phase;
+            rationale_parts.push(format!("user phase override -> {}", pinned_phase.as_str()));
+        }
+        if let Some(ref pinned_profile) = state.user_override_profile {
+            target_profile = Some(pinned_profile.clone());
+            rationale_parts.push(format!("user profile override -> {pinned_profile}"));
+        }
     }
 
     // Enforce deterministic lifecycle transition table (Section 11 & 21).
-    if target_phase != state.phase && !is_transition_allowed(state.phase, target_phase) {
+    let single_stage_audit_exit = !settings.audit.two_stage_independent
+        && state.phase == LifecyclePhase::IndependentAuditStage1
+        && matches!(
+            target_phase,
+            LifecyclePhase::Hardening
+                | LifecyclePhase::Implementation
+                | LifecyclePhase::FinalVerification
+        );
+    if target_phase != state.phase
+        && !single_stage_audit_exit
+        && !is_transition_allowed(state.phase, target_phase)
+    {
         rejections.push(format!(
             "transition {} -> {} is forbidden by the lifecycle state machine",
             state.phase.as_str(),
@@ -2139,24 +2385,32 @@ pub fn validate_checkpoint_response(
         }
     }
 
-    // Deterministic context rotation with hysteresis & cooldowns.
-    let (context_strategy, rot_reason) = evaluate_context_rotation(
-        ContextRotationInputs {
-            active_occupancy_pct: input.active_context_percent,
-            cumulative_session_tokens: state.budgets.total_tokens(),
-            current_turn: state.turn_counter,
-            now_ms: now_millis(),
-            phase_changed: target_phase != state.phase,
-            profile_changed: effective_profile
-                .as_deref()
-                .is_some_and(|p| p != state.active_profile),
-            entering_audit: trigger_audit || target_phase.is_audit(),
-            stale_debugging_turns: input.unproductive_turns,
-            jev_recommendation: jev_ctx,
-        },
-        state,
-        &settings.rotation,
-    );
+    // Deterministic context rotation with hysteresis & cooldowns (deferred if workload is active).
+    let (context_strategy, rot_reason) = if active_workload_busy {
+        (
+            ContextStrategy::Continue,
+            "deferred context rotation while active background workload runs".to_owned(),
+        )
+    } else {
+        evaluate_context_rotation(
+            ContextRotationInputs {
+                active_occupancy_pct: input.active_context_percent,
+                cumulative_session_tokens: state.budgets.total_tokens(),
+                current_turn: state.turn_counter,
+                now_ms: now_millis(),
+                phase_changed: target_phase != state.phase,
+                profile_changed: effective_profile
+                    .as_deref()
+                    .is_some_and(|p| p != state.active_profile),
+                entering_audit: trigger_audit
+                    || target_phase == LifecyclePhase::IndependentAuditStage1,
+                stale_debugging_turns: input.unproductive_turns,
+                jev_recommendation: jev_ctx,
+            },
+            state,
+            &settings.rotation,
+        )
+    };
     if context_strategy != ContextStrategy::Continue {
         rationale_parts.push(rot_reason);
     }
@@ -2203,7 +2457,8 @@ pub fn validate_checkpoint_response(
 }
 
 /// Validates a target profile (catalog capabilities, pinned auth, budgets, billing
-/// boundaries) and walks explicitly authorized `fallback_profiles` when needed.
+/// boundaries) and walks explicitly authorized transitive `fallback_profiles`
+/// safely with cycle protection.
 pub fn resolve_authorized_profile_with_fallback(
     candidate_name: &str,
     settings: &AutoSettings,
@@ -2224,17 +2479,29 @@ pub fn resolve_authorized_profile_with_fallback(
     };
 
     let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(primary.name.clone());
     queue.push_back((primary, false));
-    for fb_name in &primary.fallback_profiles {
-        if let Some(fb) = settings.profiles.get(fb_name) {
-            queue.push_back((fb, true));
-        }
-    }
 
     let current_target = settings
         .profiles
         .get(&state.active_profile)
         .map(|p| &p.executor);
+
+    fn enqueue_fallbacks<'a>(
+        profile: &'a EngineeringProfile,
+        settings: &'a AutoSettings,
+        q: &mut VecDeque<(&'a EngineeringProfile, bool)>,
+        vis: &mut BTreeSet<String>,
+    ) {
+        for fb_name in &profile.fallback_profiles {
+            if vis.insert(fb_name.clone())
+                && let Some(fb) = settings.profiles.get(fb_name)
+            {
+                q.push_back((fb, true));
+            }
+        }
+    }
 
     while let Some((profile, is_fallback)) = queue.pop_front() {
         // Section 23: Never silently switch billing arrangements on fallback unless explicitly authorized.
@@ -2246,6 +2513,7 @@ pub fn resolve_authorized_profile_with_fallback(
                 "skipped fallback profile {:?}: would change billing arrangement without allowBillingChangeOnFallback",
                 profile.name
             ));
+            enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
             continue;
         }
         if is_fallback
@@ -2257,31 +2525,49 @@ pub fn resolve_authorized_profile_with_fallback(
                 "skipped fallback profile {:?}: differs from active billing arrangement",
                 profile.name
             ));
+            enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
             continue;
         }
 
-        // Validate role-specific budget.
-        let role_budget_err = match profile.role {
-            ProfileRole::Audit => {
-                check_budget("audits", &state.budgets.audits, &settings.budgets.audits)
-            }
-            ProfileRole::Specialist => check_budget(
+        // Validate role-specific budget, per-profile budget, and advisor/arbitrator budgets.
+        let (role_label, role_counter, role_budget) = match profile.role {
+            ProfileRole::Audit => ("audits", &state.budgets.audits, &settings.budgets.audits),
+            ProfileRole::Specialist => (
                 "specialist",
                 &state.budgets.specialist,
                 &settings.budgets.specialist,
             ),
-            _ => check_budget(
+            _ => (
                 "executor",
                 &state.budgets.executor,
                 &settings.budgets.executor,
             ),
         };
-        if let Some(err) = role_budget_err {
+        let mut budget_err = check_budget(role_label, role_counter, role_budget);
+        if budget_err.is_none() {
+            budget_err = check_budget(
+                &format!("profile:{}", profile.name),
+                role_counter,
+                &profile.budget,
+            );
+        }
+        if budget_err.is_none() && profile.advisor_enabled {
+            budget_err = check_budget("advisor", &state.budgets.advisor, &settings.budgets.advisor);
+        }
+        if budget_err.is_none() && profile.arbitrator_enabled {
+            budget_err = check_budget(
+                "arbitrator",
+                &state.budgets.arbitrator,
+                &settings.budgets.arbitrator,
+            );
+        }
+        if let Some(err) = budget_err {
             warnings.push(format!("profile {:?}: {err}", profile.name));
             if settings.budgets.on_exhausted != BudgetExhaustedAction::ApplyAuthorizedFallback {
                 rejections.push(err);
                 return None;
             }
+            enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
             continue;
         }
 
@@ -2338,6 +2624,7 @@ pub fn resolve_authorized_profile_with_fallback(
             profile.name,
             errors.join("; ")
         ));
+        enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
     }
 
     rejections.push(format!(
@@ -3584,7 +3871,7 @@ mod tests {
                     },
                 ),
                 (
-                    "profile".to_owned(),
+                    "recommended_profile".to_owned(),
                     Answer::Choice {
                         choice: "root_admin_unrestricted".to_owned(),
                         probabilities: BTreeMap::from([(

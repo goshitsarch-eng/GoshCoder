@@ -733,6 +733,8 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let auto_enabled_for_run = prepared.auto.is_active()
         && (prepared.config.auto_mode.is_some() || prepared.auto.settings().non_interactive);
     if auto_enabled_for_run {
+        let auto_yield = prepared.auto.clone();
+        agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
         let sync = || {
             let _ = prepared.sync_extensions();
         };
@@ -766,23 +768,50 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     prepared.sync_extensions()?;
     // Pictures named with `@` in the prompt go with it, as in the chat.
     let images = pictures_for(&prompt, &prepared)?;
-    let turn_result = turns::run_message(
-        &agent,
-        attachments::user_message(prompt, images, now_millis()),
-        &turns::RetryPolicy::default(),
-        Some(&prepared.runtime.notice_sender()),
-    );
-    let turn_failed = turn_result.is_err();
-    turn_result?;
-    prepared.runtime.sync()?;
-    if auto_enabled_for_run {
-        let (_, notices) = run_auto_post_turn(&prepared, catalog.as_ref(), turn_failed);
-        if !quiet {
-            for notice in notices {
-                eprintln!("{}", dim(&format!("auto: {notice}"), color));
+    let mut next_message = Some(attachments::user_message(prompt, images, now_millis()));
+    while let Some(message) = next_message.take() {
+        let turn_result = turns::run_message(
+            &agent,
+            message,
+            &turns::RetryPolicy::default(),
+            Some(&prepared.runtime.notice_sender()),
+        );
+        let turn_failed = turn_result.is_err();
+        let mut post_outcome = AutoPostTurnOutcome::default();
+        if auto_enabled_for_run {
+            post_outcome = run_auto_post_turn(&prepared, catalog.as_ref(), turn_failed);
+            if !quiet {
+                for notice in post_outcome.notices {
+                    eprintln!("{}", dim(&format!("auto: {notice}"), color));
+                }
+            }
+            let _ = prepared.runtime.sync();
+        }
+        turn_result?;
+        prepared.runtime.sync()?;
+        if !auto_enabled_for_run
+            || termination::requested().is_some()
+            || prepared.advisor.paused().is_some()
+        {
+            break;
+        }
+        let st_after = prepared.auto.state_snapshot();
+        if st_after.paused || st_after.phase.is_terminal_or_halted() {
+            break;
+        }
+        if let Some(prompt_text) = post_outcome.follow_up_prompt {
+            prepared.sync_extensions()?;
+            next_message = Some(llm::Message::User(llm::UserMessage::text(
+                prompt_text,
+                now_millis(),
+            )));
+        } else if !st_after.phase.is_audit() {
+            let mut queued = agent.take_follow_ups();
+            if let Some(first) = queued.drain(..).next() {
+                prepared.sync_extensions()?;
+                next_message = Some(first);
             }
         }
-        prepared.runtime.sync()?;
     }
     // Notices were printed as they arrived (`live_notices`); only clear them.
     let _ = runtime::drain_session_notices(&prepared.runtime);
@@ -1073,6 +1102,10 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Vec::new(),
     )?;
     let agent = prepared.runtime.agent().clone();
+    {
+        let auto_yield = prepared.auto.clone();
+        agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
+    }
     // Unbounded on purpose: `emit` never runs under the agent's state lock,
     // and dropping the last events of a burst (a tool's end, the turn's end)
     // would leave the status line stuck on stale activity.
@@ -1349,6 +1382,10 @@ fn run_line_interactive(invocation: runtime::Invocation) -> Result<(), Box<dyn E
         Vec::new(),
     )?;
     let agent = prepared.runtime.agent().clone();
+    {
+        let auto_yield = prepared.auto.clone();
+        agent.set_yield_before_follow_up(Some(Arc::new(move |_| auto_yield.is_active())));
+    }
     let render_lock = Arc::new(Mutex::new(()));
     let color = color_enabled();
     let sanitize_stdout = io::stdout().is_terminal();
@@ -1624,22 +1661,49 @@ fn line_interactive_loop(
                     continue;
                 }
             };
-            let turn_failed = match turns::run_message(
-                prepared.runtime.agent(),
-                attachments::user_message(input, images, now_millis()),
-                &turns::RetryPolicy::default(),
-                Some(&prepared.runtime.notice_sender()),
-            ) {
-                Ok(_) => false,
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    true
+            let mut next_message = Some(attachments::user_message(input, images, now_millis()));
+            while let Some(message) = next_message.take() {
+                let turn_failed = match turns::run_message(
+                    prepared.runtime.agent(),
+                    message,
+                    &turns::RetryPolicy::default(),
+                    Some(&prepared.runtime.notice_sender()),
+                ) {
+                    Ok(_) => false,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        true
+                    }
+                };
+                if !prepared.auto.is_active() {
+                    break;
                 }
-            };
-            if prepared.auto.is_active() {
-                let (_, notices) = run_auto_post_turn(prepared, catalog, turn_failed);
-                for n in notices {
+                let post_outcome = run_auto_post_turn(prepared, catalog, turn_failed);
+                for n in post_outcome.notices {
                     eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                }
+                if turn_failed
+                    || termination::requested().is_some()
+                    || prepared.advisor.paused().is_some()
+                {
+                    break;
+                }
+                let st_after = prepared.auto.state_snapshot();
+                if st_after.paused || st_after.phase.is_terminal_or_halted() {
+                    break;
+                }
+                if let Some(prompt_text) = post_outcome.follow_up_prompt {
+                    let _ = prepared.sync_extensions();
+                    next_message = Some(llm::Message::User(llm::UserMessage::text(
+                        prompt_text,
+                        now_millis(),
+                    )));
+                } else if !st_after.phase.is_audit() {
+                    let mut queued = prepared.runtime.agent().take_follow_ups();
+                    if let Some(first) = queued.drain(..).next() {
+                        let _ = prepared.sync_extensions();
+                        next_message = Some(first);
+                    }
                 }
             }
         }
@@ -1919,8 +1983,13 @@ fn event_loop(
             }
             dirty = true;
         }
-        if drain_interactive_events(&mut view, prepared, &agent_events, &turn_results)
-            | drain_login_events(&mut app, &mut view, prepared, catalog)
+        if drain_interactive_events(
+            &mut view,
+            prepared,
+            &agent_events,
+            &turn_sender,
+            &turn_results,
+        ) | drain_login_events(&mut app, &mut view, prepared, catalog)
             | drain_advisor_events(&mut app, &mut view, prepared, true)
             | drain_auto_events(&mut app, &mut view, prepared)
             | drain_agent_prompts(&mut app, &mut view)
@@ -2318,6 +2387,7 @@ fn drain_interactive_events(
     view: &mut InteractiveView,
     prepared: &runtime::PreparedSession,
     agent_events: &Receiver<agent::Event>,
+    turn_sender: &Sender<Result<(), String>>,
     turn_results: &Receiver<Result<(), String>>,
 ) -> bool {
     let mut changed = false;
@@ -2452,12 +2522,41 @@ fn drain_interactive_events(
             append_view_message(view, MessageRole::Error, error);
         }
         if prepared.auto.is_active() {
-            let (rotated, notices) = run_auto_post_turn(prepared, &prepared.catalog, turn_failed);
-            if rotated {
+            let post_outcome = run_auto_post_turn(prepared, &prepared.catalog, turn_failed);
+            if post_outcome.rotated {
                 reset_view_transcript(view, prepared);
             }
-            for notice in notices {
+            for notice in post_outcome.notices {
                 append_view_message(view, MessageRole::Notice, notice);
+            }
+            if !turn_failed && prepared.advisor.paused().is_none() {
+                let st_after = prepared.auto.state_snapshot();
+                if !st_after.paused && !st_after.phase.is_terminal_or_halted() {
+                    if let Some(prompt_text) = post_outcome.follow_up_prompt {
+                        let _ = prepared.sync_extensions();
+                        begin_interactive_message(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                            "Auto Mode continuing lifecycle step",
+                        );
+                    } else if !st_after.phase.is_audit() {
+                        let mut queued = prepared.runtime.agent().take_follow_ups();
+                        if let Some(first) = queued.drain(..).next() {
+                            let _ = prepared.sync_extensions();
+                            begin_interactive_message(
+                                view,
+                                prepared.runtime.agent().clone(),
+                                prepared.runtime.notice_sender(),
+                                turn_sender.clone(),
+                                first,
+                                "Continuing Ralph iteration",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -4010,17 +4109,29 @@ fn finish_auto_job(
     }
 }
 
+/// Outcome of [`run_auto_post_turn`], including an optional follow-up prompt
+/// that the outer loop should execute immediately (such as Independent Audit
+/// Stage 1 kickoff or Stage 2 comparison against the preserved prior handover).
+#[derive(Default)]
+struct AutoPostTurnOutcome {
+    rotated: bool,
+    notices: Vec<String>,
+    follow_up_prompt: Option<String>,
+}
+
 /// Records completed-turn telemetry in Auto Mode and evaluates meaningful
 /// checkpoint triggers without invoking Jev on routine turns.
-/// Returns `(session_rotated, notices)`.
 fn run_auto_post_turn(
     prepared: &runtime::PreparedSession,
     catalog: &catalog::Catalog,
     turn_failed: bool,
-) -> (bool, Vec<String>) {
+) -> AutoPostTurnOutcome {
     if !prepared.auto.is_active() {
-        return (false, Vec::new());
+        return AutoPostTurnOutcome::default();
     }
+    prepared
+        .auto
+        .sync_advisor_usage(&prepared.advisor, &prepared.runtime.agent().session_id());
     let state = prepared.runtime.agent().state();
     let last_assistant = state.messages.iter().rev().find_map(|m| match m {
         llm::Message::Assistant(a) => Some(a),
@@ -4055,22 +4166,12 @@ fn run_auto_post_turn(
 
     let settings = prepared.auto.settings();
     let st_snap = prepared.auto.state_snapshot();
-    if st_snap.paused {
-        return (false, Vec::new());
+    if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
+        return AutoPostTurnOutcome::default();
     }
-    let active_ctx_pct = if state.model.context_window > 0 && !state.messages.is_empty() {
-        let llm_tools = state
-            .tools
-            .iter()
-            .map(agent::Tool::llm_tool)
-            .collect::<Vec<_>>();
-        let used =
-            stream::estimate_context_tokens_from(&state.system_prompt, &state.messages, &llm_tools)
-                .tokens;
-        Some(((used.saturating_mul(100)) / state.model.context_window).min(100) as u8)
-    } else {
-        None
-    };
+    let active_ctx_pct = prepared
+        .auto
+        .compute_active_context_percent(&prepared.runtime);
     let ralph_cur = prepared
         .ralph
         .as_ref()
@@ -4086,11 +4187,15 @@ fn run_auto_post_turn(
         now_millis(),
     );
 
-    // Two-stage independent audit progression (Section 15):
+    // Two-stage independent audit progression (Section 13/15):
     // When Stage 1 completes cleanly, record the auditor's independent
-    // assessment, advance to Stage 2, and inject the prior engineering
-    // handover narrative for comparison before concluding the audit.
-    if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1 && !failed {
+    // assessment, advance to Stage 2, and return the Stage 2 comparison prompt
+    // so the outer runner executes Stage 2 immediately (never leaving an
+    // unanswered context message!).
+    if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+        && settings.audit.two_stage_independent
+        && !failed
+    {
         let stage1_text = last_assistant
             .map(|a| {
                 a.content
@@ -4103,16 +4208,14 @@ fn run_auto_post_turn(
         if !stage1_text.trim().is_empty()
             && let Ok(stage2_prompt) = prepared.auto.complete_audit_stage1(stage1_text)
         {
-            let _ = prepared.runtime.append_context_message(llm::Message::User(
-                llm::UserMessage::text(stage2_prompt, now_millis()),
-            ));
-            return (
-                false,
-                vec![
-                    "Independent Audit Stage 1 recorded; advancing to Stage 2 comparison against prior handover."
+            return AutoPostTurnOutcome {
+                rotated: false,
+                notices: vec![
+                    "Independent Audit Stage 1 recorded; executing Stage 2 comparison against prior handover."
                         .to_owned(),
                 ],
-            );
+                follow_up_prompt: Some(stage2_prompt),
+            };
         }
     }
 
@@ -4121,6 +4224,11 @@ fn run_auto_post_turn(
     let trigger = if audit_due.is_some() {
         Some(auto_lifecycle::DecisionTrigger::AuditTriggered)
     } else if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage2 && !failed {
+        Some(auto_lifecycle::DecisionTrigger::AuditComplete)
+    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+        && !settings.audit.two_stage_independent
+        && !failed
+    {
         Some(auto_lifecycle::DecisionTrigger::AuditComplete)
     } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
         Some(auto_lifecycle::DecisionTrigger::HardeningComplete)
@@ -4140,10 +4248,11 @@ fn run_auto_post_turn(
     };
 
     let Some(trigger) = trigger else {
-        return (false, Vec::new());
+        return AutoPostTurnOutcome::default();
     };
 
     let prev_sid = prepared.runtime.agent().session_id();
+    let prev_phase = st_snap.phase;
     let sync = || {
         let _ = prepared.sync_extensions();
     };
@@ -4162,7 +4271,29 @@ fn run_auto_post_turn(
         notices.push(format!("Auto Mode checkpoint skipped: {err}"));
     }
     let rotated = prepared.runtime.agent().session_id() != prev_sid;
-    (rotated, notices)
+    let new_phase = prepared.auto.state_snapshot().phase;
+    let follow_up_prompt = if new_phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+        && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
+    {
+        Some(
+            "Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository."
+                .to_owned(),
+        )
+    } else if new_phase == auto_lifecycle::LifecyclePhase::Hardening
+        && prev_phase != auto_lifecycle::LifecyclePhase::Hardening
+    {
+        Some(
+            "Enter feature-freeze hardening now: resolve the confirmed audit findings without adding unrelated scope, and run fresh verification checks."
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    AutoPostTurnOutcome {
+        rotated,
+        notices,
+        follow_up_prompt,
+    }
 }
 
 /// Top-level `goshcoder auto <subcommand>` CLI entry point.

@@ -20,7 +20,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -34,14 +34,14 @@ use crate::{
     agents,
     auto_config::{
         AutoSettings, AutoStore, ContextStrategy, EngineeringProfile, OperatingMode,
-        PortableAutoBundle, RoleTarget, ValidationIssue, validate_settings,
+        PortableAutoBundle, ProfileRole, RoleTarget, ValidationIssue, validate_settings,
     },
     auto_lifecycle::{
         ArchivedSessionRecord, CUSTOM_TYPE, ClassificationInput, DecisionHistoryEntry,
         DecisionTrigger, LifecyclePhase, OrchestrationPlan, PendingTransition, PersistedAutoState,
-        RecoveryOutcome, TransitionStage, TransitionTransaction, check_decision_gate,
-        classify_and_plan_checkpoint, classify_and_plan_initial, explain_history_entry,
-        is_periodic_audit_due, load_workspace_state, save_workspace_state,
+        RecoveryOutcome, TransitionStage, TransitionTransaction, check_budget, check_decision_gate,
+        check_total_budget, classify_and_plan_checkpoint, classify_and_plan_initial,
+        explain_history_entry, is_periodic_audit_due, load_workspace_state, save_workspace_state,
     },
     catalog::Catalog,
     compaction,
@@ -140,6 +140,30 @@ pub struct ShadowEvalItem {
 
 type CachedEngine = Arc<Mutex<Option<(String, Arc<DecisionEngine>)>>>;
 
+/// Tracks the last-synced AdvisorRuntime session totals so Auto Mode adds only
+/// newly incurred advisor/arbitrator calls and tokens to `PersistedAutoState.budgets`.
+#[derive(Clone, Debug, Default)]
+struct AdvisorSyncWatermark {
+    session_id: String,
+    advisor_calls: u32,
+    advisor_in: u64,
+    advisor_out: u64,
+    arbitrator_calls: u32,
+    arbitrator_in: u64,
+    arbitrator_out: u64,
+}
+
+/// RAII guard that always clears `active_cancel` when a fallible operation returns.
+struct CancelGuard<'a> {
+    slot: &'a Mutex<Option<CancellationToken>>,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        *lock(self.slot) = None;
+    }
+}
+
 /// Session-owned Auto Mode runtime.
 #[derive(Clone)]
 pub struct AutoRuntime {
@@ -161,6 +185,13 @@ pub struct AutoRuntime {
     transition_lock: Arc<Mutex<()>>,
     /// Active cancellation token for in-flight classification/summarization/transition.
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    /// Monotonic sequence number ensuring unique `tx_id`s within the same millisecond.
+    tx_seq: Arc<AtomicU64>,
+    /// Watermark preventing duplicate accounting of AdvisorRuntime session totals.
+    advisor_sync_watermark: Arc<Mutex<AdvisorSyncWatermark>>,
+    /// Test-only fault injection point for verifying transactional rollback at every stage.
+    #[cfg(test)]
+    inject_tx_failure: Arc<Mutex<Option<(TransitionStage, String)>>>,
 }
 
 impl AutoRuntime {
@@ -210,7 +241,34 @@ impl AutoRuntime {
             engine: Arc::new(Mutex::new(None)),
             transition_lock: Arc::new(Mutex::new(())),
             active_cancel: Arc::new(Mutex::new(None)),
+            tx_seq: Arc::new(AtomicU64::new(1)),
+            advisor_sync_watermark: Arc::new(Mutex::new(AdvisorSyncWatermark::default())),
+            #[cfg(test)]
+            inject_tx_failure: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_tx_failure_injection(&self, target: Option<(TransitionStage, String)>) {
+        *lock(&self.inject_tx_failure) = target;
+    }
+
+    #[cfg(test)]
+    fn check_tx_failure_injection(&self, stage: TransitionStage) -> Result<(), String> {
+        let mut slot = lock(&self.inject_tx_failure);
+        if let Some((target_stage, _)) = slot.as_ref()
+            && *target_stage == stage
+        {
+            let (_, msg) = slot.take().expect("just checked");
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn check_tx_failure_injection(&self, _stage: TransitionStage) -> Result<(), String> {
+        Ok(())
     }
 
     /// Ultra-fast check: false in Manual Mode (zero locks, zero allocations).
@@ -308,29 +366,66 @@ impl AutoRuntime {
         }
     }
 
-    /// Pauses automatic transitions while preserving active state.
+    /// Pauses automatic transitions while preserving active state and pre-pause phase.
     pub fn pause(&self, reason: Option<String>) {
         let mut st = lock(&self.state);
         st.paused = true;
         st.pause_reason = reason.or_else(|| Some("paused by user".to_owned()));
         if !st.phase.is_terminal_or_halted() {
+            st.pre_pause_phase = Some(st.phase);
             st.phase = LifecyclePhase::Paused;
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("paused", json!({ "reason": st.pause_reason }));
     }
 
-    /// Resumes Auto Mode from a paused state.
+    /// Marks the active task as explicitly Blocked (will not silently resume).
+    pub fn block(&self, reason: String) {
+        let mut st = lock(&self.state);
+        st.paused = true;
+        st.pause_reason = Some(reason.clone());
+        if !st.phase.is_terminal_or_halted() {
+            st.pre_pause_phase = Some(st.phase);
+            st.phase = LifecyclePhase::Blocked;
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.record_session_event("blocked", json!({ "reason": reason }));
+    }
+
+    /// Cancels the active Auto Mode task cleanly; cancelled tasks stay cancelled
+    /// until explicitly resumed/reset.
+    pub fn cancel_task(&self, reason: Option<String>) {
+        self.cancel();
+        let mut st = lock(&self.state);
+        st.paused = false;
+        st.pause_reason = reason.or_else(|| Some("cancelled by user".to_owned()));
+        st.pre_pause_phase = None;
+        st.pending_transition = None;
+        st.phase = LifecyclePhase::Cancelled;
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        self.record_session_event("cancelled", json!({ "reason": st.pause_reason }));
+    }
+
+    /// Resumes Auto Mode from a paused, blocked, or cancelled state.
     pub fn resume(&self) {
         let mut st = lock(&self.state);
         st.paused = false;
         st.pause_reason = None;
-        if st.phase == LifecyclePhase::Paused {
-            st.phase = if st.original_objective.is_empty() {
-                LifecyclePhase::Idle
-            } else {
-                LifecyclePhase::Implementation
-            };
+        match st.phase {
+            LifecyclePhase::Paused | LifecyclePhase::Blocked => {
+                st.phase = st.pre_pause_phase.take().unwrap_or_else(|| {
+                    if st.original_objective.is_empty() {
+                        LifecyclePhase::Idle
+                    } else {
+                        LifecyclePhase::Implementation
+                    }
+                });
+            }
+            LifecyclePhase::Cancelled => {
+                st.pre_pause_phase = None;
+                st.phase = LifecyclePhase::Idle;
+            }
+            _ => {}
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         self.record_session_event("resumed", json!({ "phase": st.phase.as_str() }));
@@ -582,7 +677,7 @@ impl AutoRuntime {
     pub fn test_connections(&self) -> ConnectionTestReport {
         let settings = self.settings();
         let validation_issues = validate_settings(&settings, &self.catalog);
-        let cancel = self.arm_cancellation();
+        let (cancel, _cancel_guard) = self.arm_cancellation();
 
         let (decision_ok, decision_summary) = match self.get_or_build_engine(&settings) {
             Err(e) => (false, format!("configuration error: {e}")),
@@ -666,7 +761,6 @@ impl AutoRuntime {
                 (false, true, "not configured (disabled)".to_owned())
             };
 
-        self.clear_cancellation();
         ConnectionTestReport {
             decision_ok,
             decision_summary,
@@ -691,7 +785,7 @@ impl AutoRuntime {
         ralph: Option<&RalphRuntime>,
     ) -> ClassificationInput {
         let st = lock(&self.state).clone();
-        self.build_classification_input(prompt, trigger, &st, session, advisor, ralph)
+        self.build_classification_input(prompt, trigger, &st, session, advisor, ralph, None)
     }
 
     /// Evaluates a pre-captured dry-run [`ClassificationInput`] off-thread.
@@ -702,8 +796,8 @@ impl AutoRuntime {
         let settings = self.settings();
         let engine = self.get_or_build_engine(&settings)?;
         let st = lock(&self.state).clone();
-        let cancel = self.arm_cancellation();
-        let res = classify_and_plan_initial(
+        let (cancel, _cancel_guard) = self.arm_cancellation();
+        classify_and_plan_initial(
             &engine,
             &settings,
             &self.catalog,
@@ -712,9 +806,7 @@ impl AutoRuntime {
             DecisionTrigger::DryRunEvaluation,
             &cancel,
         )
-        .map_err(|e| e.to_string());
-        self.clear_cancellation();
-        res
+        .map_err(|e| e.to_string())
     }
 
     /// Collects eligible historical user prompts from a session transcript for
@@ -729,6 +821,10 @@ impl AutoRuntime {
     ) -> Vec<(usize, String, ClassificationInput)> {
         let st = lock(&self.state).clone();
         let limit = max_prompts.clamp(1, 50);
+        // Capture git dirty-file count once for the entire shadow batch instead of
+        // spawning git subprocesses per historical message.
+        let (_, _, dirty) = read_git_snapshot(&self.workspace_root);
+        let cached_changed_files = Some(dirty.len());
         let mut items = Vec::new();
         for (idx, msg) in messages.iter().enumerate() {
             if items.len() >= limit {
@@ -760,6 +856,7 @@ impl AutoRuntime {
                 session,
                 advisor,
                 ralph,
+                cached_changed_files,
             );
             items.push((idx + 1, trimmed.chars().take(80).collect(), input));
         }
@@ -774,9 +871,11 @@ impl AutoRuntime {
     ) -> Result<Vec<ShadowEvalItem>, String> {
         let settings = self.settings();
         let is_local_or_mock = lock(&self.backend_override).is_some()
-            || settings.decision.endpoint.as_deref().is_some_and(|u| {
-                u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
-            });
+            || settings
+                .decision
+                .endpoint
+                .as_deref()
+                .is_some_and(is_loopback_http_url);
         if !is_local_or_mock && !settings.decision.allow_shadow_external {
             return Err(
                 "Shadow evaluation of historical sessions against an external provider requires explicit opt-in: enable `decision.allowShadowExternal` in /auto settings first."
@@ -785,7 +884,7 @@ impl AutoRuntime {
         }
         let engine = self.get_or_build_engine(&settings)?;
         let st = lock(&self.state).clone();
-        let cancel = self.arm_cancellation();
+        let (cancel, _cancel_guard) = self.arm_cancellation();
         let mut results = Vec::new();
         for (index, prompt_preview, input) in items {
             if cancel.is_cancelled() {
@@ -807,7 +906,6 @@ impl AutoRuntime {
                 plan,
             });
         }
-        self.clear_cancellation();
         Ok(results)
     }
 
@@ -867,9 +965,10 @@ impl AutoRuntime {
                 notices: Vec::new(),
             };
         }
+        self.sync_advisor_usage(advisor, &session.agent().session_id());
         let settings = self.settings();
         let st_snapshot = lock(&self.state).clone();
-        if st_snapshot.paused {
+        if st_snapshot.paused || st_snapshot.phase == LifecyclePhase::Paused {
             return PromptHookResult::Paused {
                 reason: st_snapshot.pause_reason.unwrap_or_else(|| {
                     "Auto Mode is paused; run /auto resume to continue.".to_owned()
@@ -877,10 +976,28 @@ impl AutoRuntime {
                 plan: None,
             };
         }
+        if st_snapshot.phase == LifecyclePhase::Blocked {
+            return PromptHookResult::Paused {
+                reason: st_snapshot.pause_reason.unwrap_or_else(|| {
+                    "Auto Mode task is blocked; run /auto resume or /auto reset before continuing."
+                        .to_owned()
+                }),
+                plan: None,
+            };
+        }
+        if st_snapshot.phase == LifecyclePhase::Cancelled {
+            return PromptHookResult::Paused {
+                reason: st_snapshot.pause_reason.unwrap_or_else(|| {
+                    "Auto Mode task was cancelled; run /auto resume or /auto reset to start a new task."
+                        .to_owned()
+                }),
+                plan: None,
+            };
+        }
         let trigger = if st_snapshot.original_objective.is_empty()
             || matches!(
                 st_snapshot.phase,
-                LifecyclePhase::Idle | LifecyclePhase::Completed | LifecyclePhase::Cancelled
+                LifecyclePhase::Idle | LifecyclePhase::Completed
             ) {
             DecisionTrigger::InitialTask
         } else {
@@ -897,29 +1014,51 @@ impl AutoRuntime {
         let engine = match self.get_or_build_engine(&settings) {
             Ok(e) => e,
             Err(err) => {
-                return self.handle_decision_error(&settings, &err);
+                return self.handle_decision_error(
+                    &settings,
+                    &err,
+                    session,
+                    advisor,
+                    ralph,
+                    sync_advisor,
+                );
             }
         };
 
-        let input =
-            self.build_classification_input(prompt, trigger, &st_snapshot, session, advisor, ralph);
-        let cancel = self.arm_cancellation();
-        let plan = match classify_and_plan_initial(
-            &engine,
-            &settings,
-            &self.catalog,
-            &st_snapshot,
-            &input,
+        let input = self.build_classification_input(
+            prompt,
             trigger,
-            &cancel,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                self.clear_cancellation();
-                return self.handle_decision_error(&settings, &err.to_string());
+            &st_snapshot,
+            session,
+            advisor,
+            ralph,
+            None,
+        );
+        let plan = {
+            let (cancel, _cancel_guard) = self.arm_cancellation();
+            match classify_and_plan_initial(
+                &engine,
+                &settings,
+                &self.catalog,
+                &st_snapshot,
+                &input,
+                trigger,
+                &cancel,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    drop(_cancel_guard);
+                    return self.handle_decision_error(
+                        &settings,
+                        &err.to_string(),
+                        session,
+                        advisor,
+                        ralph,
+                        sync_advisor,
+                    );
+                }
             }
         };
-        self.clear_cancellation();
 
         // Update decision counters & budgets.
         {
@@ -947,7 +1086,9 @@ impl AutoRuntime {
                     .decision_engine
                     .input_tokens
                     .saturating_add(plan.jev_input_tokens);
-                st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+                if plan.jev_cost_usd.is_finite() && plan.jev_cost_usd > 0.0 {
+                    st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+                }
             }
             st.last_decision_at_ms = now_millis();
             st.current_category = Some(plan.category);
@@ -1080,10 +1221,11 @@ impl AutoRuntime {
         if !self.is_active() {
             return Ok(None);
         }
+        self.sync_advisor_usage(advisor, &session.agent().session_id());
         let settings = self.settings();
         let mut st_snap = {
             let mut st = lock(&self.state);
-            if st.paused {
+            if st.paused || st.phase.is_terminal_or_halted() {
                 return Ok(None);
             }
             st.turn_counter = st.turn_counter.saturating_add(1);
@@ -1125,22 +1267,37 @@ impl AutoRuntime {
             session,
             advisor,
             ralph,
+            None,
         );
         input.active_context_percent = active_context_percent;
         input.changed_files_count = verified_changed_files;
 
-        let cancel = self.arm_cancellation();
-        let plan = classify_and_plan_checkpoint(
-            &engine,
-            &settings,
-            &self.catalog,
-            &st_snap,
-            &input,
-            effective_trigger,
-            &cancel,
-        )
-        .map_err(|e| e.to_string())?;
-        self.clear_cancellation();
+        let plan = {
+            let (cancel, _cancel_guard) = self.arm_cancellation();
+            match classify_and_plan_checkpoint(
+                &engine,
+                &settings,
+                &self.catalog,
+                &st_snap,
+                &input,
+                effective_trigger,
+                &cancel,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    drop(_cancel_guard);
+                    let msg = err.to_string();
+                    if settings.decision.on_failure
+                        == crate::auto_config::DecisionFailurePolicy::Pause
+                    {
+                        self.pause(Some(format!(
+                            "Checkpoint decision engine failure ({msg}); paused per policy."
+                        )));
+                    }
+                    return Err(msg);
+                }
+            }
+        };
 
         // Update decision counters & budgets.
         {
@@ -1155,7 +1312,9 @@ impl AutoRuntime {
                     .decision_engine
                     .input_tokens
                     .saturating_add(plan.jev_input_tokens);
-                st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+                if plan.jev_cost_usd.is_finite() && plan.jev_cost_usd > 0.0 {
+                    st.budgets.decision_engine.metered_cost_usd += plan.jev_cost_usd;
+                }
             }
             st.last_decision_at_ms = now_millis();
             st_snap = st.clone();
@@ -1163,8 +1322,25 @@ impl AutoRuntime {
         }
 
         if plan.pause_required {
-            self.pause(Some(plan.rationale.clone()));
+            let reason = if !plan.rejections.is_empty() {
+                plan.rejections.join("; ")
+            } else {
+                plan.rationale.clone()
+            };
+            self.pause(Some(reason));
             self.record_history(&plan, false, "paused");
+            return Ok(Some(plan));
+        }
+
+        if !plan.rejections.is_empty() {
+            self.record_history(&plan, false, "rejected");
+            self.notices.push(
+                NOTICE_KIND,
+                format!(
+                    "Checkpoint rejected by policy: {}",
+                    plan.rejections.join("; ")
+                ),
+            );
             return Ok(Some(plan));
         }
 
@@ -1201,8 +1377,98 @@ impl AutoRuntime {
         Ok(Some(plan))
     }
 
-    /// Records failure / productivity progress from a completed turn to feed
-    /// specialist escalation without treating slow productive work as a stall.
+    /// Synchronizes newly incurred advisor and arbitrator usage from
+    /// [`AdvisorRuntime`] into `PersistedAutoState.budgets` without double-counting
+    /// across rotations or restarts.
+    pub fn sync_advisor_usage(&self, advisor: &AdvisorRuntime, session_id: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let ov = advisor.overview();
+        let mut wm = lock(&self.advisor_sync_watermark);
+        if wm.session_id != session_id {
+            // New session (or freshly attached runtime): anchor baseline on restored
+            // session totals if this is the very first sync on a resumed session, or
+            // zero if totals are already fresh for a rotated session.
+            wm.session_id = session_id.to_owned();
+            wm.advisor_calls = 0;
+            wm.advisor_in = 0;
+            wm.advisor_out = 0;
+            wm.arbitrator_calls = 0;
+            wm.arbitrator_in = 0;
+            wm.arbitrator_out = 0;
+        }
+        let d_adv_calls = ov.totals.consultations.saturating_sub(wm.advisor_calls);
+        let d_adv_in = ov.totals.input_tokens.saturating_sub(wm.advisor_in);
+        let d_adv_out = ov.totals.output_tokens.saturating_sub(wm.advisor_out);
+        let d_arb_calls = ov
+            .arbitration_totals
+            .arbitrations
+            .saturating_sub(wm.arbitrator_calls);
+        let d_arb_in = ov
+            .arbitration_totals
+            .input_tokens
+            .saturating_sub(wm.arbitrator_in);
+        let d_arb_out = ov
+            .arbitration_totals
+            .output_tokens
+            .saturating_sub(wm.arbitrator_out);
+
+        if d_adv_calls == 0
+            && d_adv_in == 0
+            && d_adv_out == 0
+            && d_arb_calls == 0
+            && d_arb_in == 0
+            && d_arb_out == 0
+        {
+            return;
+        }
+        wm.advisor_calls = ov.totals.consultations;
+        wm.advisor_in = ov.totals.input_tokens;
+        wm.advisor_out = ov.totals.output_tokens;
+        wm.arbitrator_calls = ov.arbitration_totals.arbitrations;
+        wm.arbitrator_in = ov.arbitration_totals.input_tokens;
+        wm.arbitrator_out = ov.arbitration_totals.output_tokens;
+        drop(wm);
+
+        let adv_sub = ov.target.as_ref().is_some_and(|t| {
+            t.billing
+                .as_ref()
+                .is_some_and(|b| b.kind == advisor::BillingKind::Subscription)
+                || agents::is_agent_provider(&ov.settings.provider)
+        });
+        let arb_sub = ov.arbitrator_target.as_ref().is_some_and(|t| {
+            t.billing
+                .as_ref()
+                .is_some_and(|b| b.kind == advisor::BillingKind::Subscription)
+                || agents::is_agent_provider(&ov.settings.arbitrator.provider)
+        });
+
+        let mut st = lock(&self.state);
+        if d_adv_calls > 0 || d_adv_in > 0 || d_adv_out > 0 {
+            st.budgets.advisor.calls = st.budgets.advisor.calls.saturating_add(d_adv_calls);
+            st.budgets.advisor.input_tokens =
+                st.budgets.advisor.input_tokens.saturating_add(d_adv_in);
+            st.budgets.advisor.output_tokens =
+                st.budgets.advisor.output_tokens.saturating_add(d_adv_out);
+            st.budgets.advisor.is_subscription_or_agent = adv_sub;
+        }
+        if d_arb_calls > 0 || d_arb_in > 0 || d_arb_out > 0 {
+            st.budgets.arbitrator.calls = st.budgets.arbitrator.calls.saturating_add(d_arb_calls);
+            st.budgets.arbitrator.input_tokens =
+                st.budgets.arbitrator.input_tokens.saturating_add(d_arb_in);
+            st.budgets.arbitrator.output_tokens = st
+                .budgets
+                .arbitrator
+                .output_tokens
+                .saturating_add(d_arb_out);
+            st.budgets.arbitrator.is_subscription_or_agent = arb_sub;
+        }
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Records failure / productivity progress and routes token/cost usage into
+    /// the appropriate role budget (`audits`, `specialist`, or `executor`).
     pub fn observe_turn_outcome(
         &self,
         failed: bool,
@@ -1215,6 +1481,7 @@ impl AutoRuntime {
         if !self.is_active() {
             return;
         }
+        let settings = self.settings();
         let mut st = lock(&self.state);
         if failed {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -1226,26 +1493,27 @@ impl AutoRuntime {
         } else {
             st.unproductive_turns = st.unproductive_turns.saturating_add(1);
         }
-        st.budgets.executor.calls = st.budgets.executor.calls.saturating_add(1);
-        st.budgets.executor.input_tokens = st
-            .budgets
-            .executor
-            .input_tokens
-            .saturating_add(executor_input_tokens);
-        st.budgets.executor.output_tokens = st
-            .budgets
-            .executor
-            .output_tokens
-            .saturating_add(executor_output_tokens);
-        st.budgets.executor.is_subscription_or_agent = is_agent_or_sub;
-        if !is_agent_or_sub {
-            st.budgets.executor.metered_cost_usd += executor_cost_usd;
+        let active_role = settings.profiles.get(&st.active_profile).map(|p| p.role);
+        let counter = if st.phase.is_audit() || active_role == Some(ProfileRole::Audit) {
+            &mut st.budgets.audits
+        } else if active_role == Some(ProfileRole::Specialist) {
+            &mut st.budgets.specialist
+        } else {
+            &mut st.budgets.executor
+        };
+        counter.calls = counter.calls.saturating_add(1);
+        counter.input_tokens = counter.input_tokens.saturating_add(executor_input_tokens);
+        counter.output_tokens = counter.output_tokens.saturating_add(executor_output_tokens);
+        counter.is_subscription_or_agent = is_agent_or_sub;
+        if !is_agent_or_sub && executor_cost_usd.is_finite() && executor_cost_usd > 0.0 {
+            counter.metered_cost_usd += executor_cost_usd;
         }
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
     }
 
     /// Records Stage-1 independent audit output and advances to Stage-2 comparison
-    /// (Section 15 two-stage audit).
+    /// (Section 13/15 two-stage audit), restoring the pre-audit handover that was
+    /// withheld during Stage 1 isolation.
     pub fn complete_audit_stage1(&self, stage1_assessment: String) -> Result<String, String> {
         let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
         let mut st = lock(&self.state);
@@ -1257,18 +1525,22 @@ impl AutoRuntime {
         }
         st.audit_stage1_report = Some(stage1_assessment.clone());
         st.phase = LifecyclePhase::IndependentAuditStage2;
-        let handover = st.last_handover.clone().unwrap_or_else(|| {
-            HandoverV1::new(
-                "audit-prev",
-                "authoritative-only",
-                AuthoritativeState {
-                    original_user_objective: st.original_objective.clone(),
-                    ..AuthoritativeState::default()
-                },
-                None,
-                Vec::new(),
-            )
-        });
+        let handover = st
+            .audit_prior_handover
+            .take()
+            .or_else(|| st.last_handover.clone())
+            .unwrap_or_else(|| {
+                HandoverV1::new(
+                    "audit-prev",
+                    "authoritative-only",
+                    AuthoritativeState {
+                        original_user_objective: st.original_objective.clone(),
+                        ..AuthoritativeState::default()
+                    },
+                    None,
+                    Vec::new(),
+                )
+            });
         let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
         Ok(build_audit_stage2_prompt(
             &stage1_assessment,
@@ -1318,11 +1590,16 @@ impl AutoRuntime {
         }
 
         let settings = self.settings();
-        let cancel = self.arm_cancellation();
+        let (cancel, _cancel_guard) = self.arm_cancellation();
         let source_session_id = session.agent().session_id();
         let source_session_path = session.path().map(|p| p.to_string_lossy().into_owned());
-        let current_model = session.agent().state().model;
-        let current_thinking = session.agent().state().thinking_level;
+        let was_recording = session.recording();
+        let agent_snapshot = session.agent().state();
+        let current_model = agent_snapshot.model;
+        let current_thinking = agent_snapshot.thinking_level;
+        let source_messages = agent_snapshot.messages;
+        let source_compactions = agent_snapshot.compactions;
+        let advisor_snapshot = advisor.snapshot_override_config();
         let active_ralph = ralph.and_then(|r| r.current().ok().flatten());
 
         let (from_phase, from_profile) = {
@@ -1334,7 +1611,8 @@ impl AutoRuntime {
             .clone()
             .unwrap_or_else(|| from_profile.clone());
         let to_phase = plan.target_phase;
-        let tx_id = format!("tx-{}-{}", now_millis(), from_phase.as_str());
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let tx_id = format!("tx-{}-{seq}-{}", now_millis(), from_phase.as_str());
 
         // Write-ahead journal Stage 1: Prepared.
         let mut tx = TransitionTransaction {
@@ -1356,7 +1634,14 @@ impl AutoRuntime {
         };
         self.persist_tx(&tx)?;
 
+        // Mutation tracking flags for complete transactional rollback.
+        let mut rotated_session = false;
+        let mut compacted_in_place = false;
+        let mut transferred_ralph_loop: Option<String> = None;
+        let mut created_ralph_loop: Option<String> = None;
+
         let run_result = (|| -> Result<Vec<String>, String> {
+            self.check_tx_failure_injection(TransitionStage::Prepared)?;
             let mut notices = Vec::new();
             if cancel.is_cancelled() {
                 return Err("Transition cancelled before state capture.".to_owned());
@@ -1372,10 +1657,12 @@ impl AutoRuntime {
             );
             tx.stage = TransitionStage::StateCaptured;
             self.persist_tx(&tx)?;
+            self.check_tx_failure_injection(TransitionStage::StateCaptured)?;
 
             // Stage 3: Produce & validate handover when rotating or compacting.
             let mut handover_opt: Option<HandoverV1> = None;
             let mut audit_stage1_prompt: Option<String> = None;
+            let mut preserved_prior_for_audit_stage2: Option<HandoverV1> = None;
             if plan.context_strategy != ContextStrategy::Continue {
                 if to_phase == LifecyclePhase::IndependentAuditStage1
                     && settings.audit.two_stage_independent
@@ -1391,7 +1678,58 @@ impl AutoRuntime {
                         &redactor,
                     );
                     audit_stage1_prompt = Some(prompt);
-                    // Preserve previous handover for Stage 2 comparison without exposing it in Stage 1!
+
+                    // Section 13: Capture/preserve prior handover narrative out-of-band
+                    // for Stage 2 comparison WITHOUT exposing it to Stage 1's session!
+                    let existing_prior = lock(&self.state).last_handover.clone();
+                    let prior_handover = if existing_prior
+                        .as_ref()
+                        .is_some_and(|h| h.narrative.is_some())
+                    {
+                        existing_prior.expect("checked")
+                    } else if settings.summarizer.enabled
+                        && !source_messages.is_empty()
+                        && self.check_summarizer_budgets(&settings).is_ok()
+                    {
+                        let svc = SummarizerService::new(
+                            self.catalog.clone(),
+                            Arc::clone(&self.responder),
+                        );
+                        match svc.generate_handover(
+                            &settings.summarizer,
+                            &format!("ho-preaudit-{tx_id}"),
+                            &source_messages,
+                            &authoritative,
+                            "Pre-audit engineering handover preserved for Stage 2 comparison",
+                            &cancel,
+                        ) {
+                            Ok(out) => {
+                                self.record_summarizer_usage(&out);
+                                out.handover
+                            }
+                            Err(_) => existing_prior.unwrap_or_else(|| {
+                                HandoverV1::new(
+                                    format!("ho-preaudit-{tx_id}"),
+                                    "authoritative-only",
+                                    authoritative.clone(),
+                                    None,
+                                    Vec::new(),
+                                )
+                            }),
+                        }
+                    } else {
+                        existing_prior.unwrap_or_else(|| {
+                            HandoverV1::new(
+                                format!("ho-preaudit-{tx_id}"),
+                                "authoritative-only",
+                                authoritative.clone(),
+                                None,
+                                Vec::new(),
+                            )
+                        })
+                    };
+                    preserved_prior_for_audit_stage2 = Some(prior_handover);
+
                     handover_opt = Some(HandoverV1::new(
                         format!("ho-{tx_id}"),
                         "audit-stage1-isolated",
@@ -1400,48 +1738,26 @@ impl AutoRuntime {
                         vec!["Stage 1 audit isolation: prior narrative withheld.".to_owned()],
                     ));
                 } else {
-                    // Check summarizer call budget before invoking.
-                    let st_snap = lock(&self.state).clone();
-                    if st_snap.summarizations_in_task >= settings.summarizer.max_calls_per_task {
-                        return Err(format!(
-                            "summarizer task call budget exhausted ({}/{})",
-                            st_snap.summarizations_in_task, settings.summarizer.max_calls_per_task
-                        ));
+                    // Enforce all 5 summarizer budget gates before invoking summarizer.
+                    if settings.summarizer.enabled {
+                        self.check_summarizer_budgets(&settings)?;
                     }
                     let svc =
                         SummarizerService::new(self.catalog.clone(), Arc::clone(&self.responder));
-                    let msgs = session.agent().state().messages;
                     match svc.generate_handover(
                         &settings.summarizer,
                         &format!("ho-{tx_id}"),
-                        &msgs,
+                        &source_messages,
                         &authoritative,
                         &plan.rationale,
                         &cancel,
                     ) {
                         Ok(out) => {
-                            let mut st = lock(&self.state);
-                            st.summarizations_in_task = st.summarizations_in_task.saturating_add(1);
-                            st.summarizations_in_session =
-                                st.summarizations_in_session.saturating_add(1);
-                            st.budgets.summarizer.calls =
-                                st.budgets.summarizer.calls.saturating_add(1);
-                            st.budgets.summarizer.input_tokens = st
-                                .budgets
-                                .summarizer
-                                .input_tokens
-                                .saturating_add(out.input_tokens);
-                            st.budgets.summarizer.output_tokens = st
-                                .budgets
-                                .summarizer
-                                .output_tokens
-                                .saturating_add(out.output_tokens);
-                            st.budgets.summarizer.metered_cost_usd += out.metered_cost_usd;
+                            self.record_summarizer_usage(&out);
                             handover_opt = Some(out.handover);
                         }
                         Err(err) => {
                             if !settings.summarizer.enabled {
-                                // Summarizer disabled -> preserve authoritative state only without failing simple switches.
                                 handover_opt = Some(HandoverV1::new(
                                     format!("ho-{tx_id}"),
                                     "authoritative-only",
@@ -1468,6 +1784,7 @@ impl AutoRuntime {
                 tx.handover = handover_opt.clone();
                 tx.stage = TransitionStage::HandoverValidated;
                 self.persist_tx(&tx)?;
+                self.check_tx_failure_injection(TransitionStage::HandoverValidated)?;
             }
 
             // Stage 4: Resolve & validate destination engineering profile, models, auth & capabilities.
@@ -1480,12 +1797,14 @@ impl AutoRuntime {
                 };
             tx.stage = TransitionStage::DestinationValidated;
             self.persist_tx(&tx)?;
+            self.check_tx_failure_injection(TransitionStage::DestinationValidated)?;
 
             if cancel.is_cancelled() {
                 return Err("Transition cancelled prior to session mutation.".to_owned());
             }
 
             // Stage 5 & 6: Apply context strategy & switch session/models atomically.
+            let mut pending_archive_record: Option<ArchivedSessionRecord> = None;
             match plan.context_strategy {
                 ContextStrategy::Continue => {
                     if let Some((model, thinking)) = resolved_executor.clone() {
@@ -1496,9 +1815,6 @@ impl AutoRuntime {
                 ContextStrategy::Compact => {
                     let is_agent = agents::is_agent_api(&current_model.api);
                     if is_agent {
-                        // External coding agent manages its own context: use official bridge
-                        // compaction when available, else rotate cleanly into a fresh agent session
-                        // with GoshCoder handover (Section 14).
                         let bridge_res = agents::bridge().map(|b| {
                             b.compact(
                                 &current_model.provider,
@@ -1516,12 +1832,11 @@ impl AutoRuntime {
                                 }
                             }
                             _ => {
-                                // Fallback to fresh supported session with handover!
                                 notices.push(
                                     "External bridge could not compact in-place; rotating to fresh session with structured handover."
                                         .to_owned(),
                                 );
-                                self.archive_and_rotate(
+                                let rec = self.archive_and_rotate(
                                     &mut tx,
                                     session,
                                     handover_opt.as_ref(),
@@ -1530,7 +1845,10 @@ impl AutoRuntime {
                                     to_phase,
                                     &to_profile_name,
                                     ralph,
+                                    &mut rotated_session,
+                                    &mut transferred_ralph_loop,
                                 )?;
+                                pending_archive_record = Some(rec);
                             }
                         }
                     } else if let Some(ref ho) = handover_opt {
@@ -1540,8 +1858,12 @@ impl AutoRuntime {
                             ho.render_for_session(),
                             &summaries,
                         ) {
-                            Ok(_) => notices
-                                .push("Compacted context using independent summarizer.".to_owned()),
+                            Ok(_) => {
+                                compacted_in_place = true;
+                                notices.push(
+                                    "Compacted context using independent summarizer.".to_owned(),
+                                );
+                            }
                             Err(compaction::CompactionError::InsufficientHistory) => {
                                 notices.push(
                                     "Skipped compaction: conversation history too short."
@@ -1557,7 +1879,7 @@ impl AutoRuntime {
                     }
                 }
                 ContextStrategy::FreshSession => {
-                    self.archive_and_rotate(
+                    let rec = self.archive_and_rotate(
                         &mut tx,
                         session,
                         handover_opt.as_ref(),
@@ -1566,7 +1888,10 @@ impl AutoRuntime {
                         to_phase,
                         &to_profile_name,
                         ralph,
+                        &mut rotated_session,
+                        &mut transferred_ralph_loop,
                     )?;
+                    pending_archive_record = Some(rec);
                     notices.push(format!(
                         "Archived session {} and opened fresh session with structured handover.",
                         crate::sessionlog::short_id(&source_session_id)
@@ -1576,7 +1901,13 @@ impl AutoRuntime {
 
             // Apply Advisor & Arbitrator overrides for destination profile WITHOUT losing counters/objections!
             if let Some(ref prof) = target_profile {
-                advisor.apply_profile_override(prof);
+                let applied = advisor.apply_profile_override(prof);
+                if !applied {
+                    notices.push(
+                        "Retained active advisor oversight because a mandatory review or objection remains unresolved."
+                            .to_owned(),
+                    );
+                }
                 sync_advisor();
             }
 
@@ -1585,7 +1916,7 @@ impl AutoRuntime {
                 && let Some(ralph_rt) = ralph
                 && let Some(ref prof) = target_profile
             {
-                self.ensure_ralph_loop(
+                created_ralph_loop = self.ensure_ralph_loop(
                     ralph_rt,
                     prof,
                     &authoritative.original_user_objective,
@@ -1593,8 +1924,16 @@ impl AutoRuntime {
                 )?;
             }
 
+            // Test fault injection immediately prior to Stage 7 commit.
+            self.check_tx_failure_injection(TransitionStage::Committed)?;
+
             // Stage 7: Commit transaction & persist authoritative lifecycle state.
             tx.stage = TransitionStage::Committed;
+            let post_rotation_occ = if plan.context_strategy != ContextStrategy::Continue {
+                self.compute_active_context_percent(session)
+            } else {
+                None
+            };
             let mut st = lock(&self.state);
             if (to_phase.is_audit()
                 || plan.escalate_specialist
@@ -1617,7 +1956,9 @@ impl AutoRuntime {
                 if let Some(ref r) = active_ralph {
                     st.last_audit_ralph_iteration = r.iteration;
                 }
-                st.budgets.audits.calls = st.budgets.audits.calls.saturating_add(1);
+                if let Some(prior) = preserved_prior_for_audit_stage2 {
+                    st.audit_prior_handover = Some(prior);
+                }
             }
             if to_phase == LifecyclePhase::Hardening && from_phase != LifecyclePhase::Hardening {
                 st.hardening_cycles_in_task = st.hardening_cycles_in_task.saturating_add(1);
@@ -1625,19 +1966,31 @@ impl AutoRuntime {
             if plan.escalate_specialist {
                 st.escalations_in_task = st.escalations_in_task.saturating_add(1);
                 st.last_escalation_turn = st.turn_counter;
-                st.budgets.specialist.calls = st.budgets.specialist.calls.saturating_add(1);
             }
             if plan.context_strategy != ContextStrategy::Continue {
                 st.rotations_in_task = st.rotations_in_task.saturating_add(1);
                 st.last_rotation_turn = st.turn_counter;
                 st.last_rotation_at_ms = now_millis();
+                st.last_rotation_occupancy_pct = post_rotation_occ;
+            }
+            if rotated_session {
+                // Reset ONLY per-session call counters on a brand-new session;
+                // task counters and all 8 budget snapshots remain strictly monotonic!
+                st.decisions_in_session = 0;
+                st.summarizations_in_session = 0;
+            }
+            if let Some(rec) = pending_archive_record {
+                st.push_archived_session(rec);
             }
             st.previous_profile = (!from_profile.is_empty()).then_some(from_profile.clone());
             st.active_profile = to_profile_name.clone();
             st.phase = to_phase;
             st.pending_transition = None;
             st.in_flight_tx = None;
-            if let Some(ho) = handover_opt {
+            // Never clobber an existing narrative handover with an Audit Stage 1 isolated placeholder.
+            if let Some(ho) = handover_opt
+                && to_phase != LifecyclePhase::IndependentAuditStage1
+            {
                 st.last_handover = Some(ho);
             }
             let entry = DecisionHistoryEntry {
@@ -1697,11 +2050,38 @@ impl AutoRuntime {
             Ok(notices)
         })();
 
-        self.clear_cancellation();
         if let Err(ref err) = run_result {
-            // Deterministic rollback on failure!
+            // Complete deterministic rollback across session, context, model, advisor, and Ralph!
+            if rotated_session {
+                if was_recording {
+                    let _ = session.switch_to(&source_session_id);
+                } else {
+                    session
+                        .agent()
+                        .set_context(source_messages, source_compactions);
+                    session.agent().set_session_id(source_session_id.clone());
+                }
+            } else if compacted_in_place {
+                session
+                    .agent()
+                    .set_context(source_messages, source_compactions);
+            }
             session.agent().set_model(current_model);
             session.agent().set_thinking_level(current_thinking);
+            advisor.restore_override_config(advisor_snapshot.0, advisor_snapshot.1);
+            sync_advisor();
+            if let Some(ralph_rt) = ralph {
+                if let Some(loop_name) = transferred_ralph_loop {
+                    let _ = ralph_rt
+                        .store()
+                        .transfer_ownership(&loop_name, &source_session_id);
+                    ralph_rt.sync_agent_reporting();
+                }
+                if let Some(loop_name) = created_ralph_loop {
+                    let _ = ralph_rt.execute(ralph::RalphCommand::Delete { name: loop_name });
+                }
+            }
+
             let mut st = lock(&self.state);
             tx.stage = TransitionStage::RolledBack;
             tx.failure_reason = Some(err.clone());
@@ -1733,6 +2113,61 @@ impl AutoRuntime {
         run_result
     }
 
+    fn check_summarizer_budgets(&self, settings: &AutoSettings) -> Result<(), String> {
+        let st_snap = lock(&self.state).clone();
+        if st_snap.summarizations_in_task >= settings.summarizer.max_calls_per_task {
+            return Err(format!(
+                "summarizer task call budget exhausted ({}/{})",
+                st_snap.summarizations_in_task, settings.summarizer.max_calls_per_task
+            ));
+        }
+        if st_snap.summarizations_in_session >= settings.summarizer.max_calls_per_session {
+            return Err(format!(
+                "summarizer session call budget exhausted ({}/{})",
+                st_snap.summarizations_in_session, settings.summarizer.max_calls_per_session
+            ));
+        }
+        if let Some(max_spend) = settings.summarizer.max_spend_usd
+            && st_snap.budgets.summarizer.metered_cost_usd >= max_spend
+        {
+            return Err(format!(
+                "summarizer spend budget exhausted (${:.4}/${max_spend:.4})",
+                st_snap.budgets.summarizer.metered_cost_usd
+            ));
+        }
+        if let Some(err) = check_budget(
+            "summarizer",
+            &st_snap.budgets.summarizer,
+            &settings.budgets.summarizer,
+        ) {
+            return Err(err);
+        }
+        if let Some(err) = check_total_budget(&st_snap.budgets, &settings.budgets.total_task) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn record_summarizer_usage(&self, out: &crate::summarizer::SummarizationOutcome) {
+        let mut st = lock(&self.state);
+        st.summarizations_in_task = st.summarizations_in_task.saturating_add(1);
+        st.summarizations_in_session = st.summarizations_in_session.saturating_add(1);
+        st.budgets.summarizer.calls = st.budgets.summarizer.calls.saturating_add(1);
+        st.budgets.summarizer.input_tokens = st
+            .budgets
+            .summarizer
+            .input_tokens
+            .saturating_add(out.input_tokens);
+        st.budgets.summarizer.output_tokens = st
+            .budgets
+            .summarizer
+            .output_tokens
+            .saturating_add(out.output_tokens);
+        if out.metered_cost_usd.is_finite() && out.metered_cost_usd > 0.0 {
+            st.budgets.summarizer.metered_cost_usd += out.metered_cost_usd;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn archive_and_rotate(
         &self,
@@ -1744,13 +2179,16 @@ impl AutoRuntime {
         to_phase: LifecyclePhase,
         to_profile_name: &str,
         ralph: Option<&RalphRuntime>,
-    ) -> Result<(), String> {
+        rotated_session: &mut bool,
+        transferred_ralph_loop: &mut Option<String>,
+    ) -> Result<ArchivedSessionRecord, String> {
         let source_id = tx.source_session_id.clone();
         let source_path = tx.source_session_path.clone().unwrap_or_default();
         let handover_id = handover.map_or_else(|| tx.tx_id.clone(), |h| h.handover_id.clone());
 
         tx.stage = TransitionStage::SourceArchived;
         self.persist_tx(tx)?;
+        self.check_tx_failure_injection(TransitionStage::SourceArchived)?;
 
         let seed_text = if let Some(stage1) = audit_stage1_prompt {
             stage1.to_owned()
@@ -1774,6 +2212,9 @@ impl AutoRuntime {
         let handle = session
             .rotate_to_fresh_session(seed_msg, target_model, Some(session_label))
             .map_err(|e| format!("failed initializing fresh session: {e}"))?;
+        // Record session rotation immediately so any subsequent error (journal write,
+        // Ralph transfer, etc.) triggers full rollback back to source_session_id!
+        *rotated_session = true;
         let new_session_id = handle
             .as_ref()
             .map(|h| h.id.clone())
@@ -1782,19 +2223,21 @@ impl AutoRuntime {
         tx.destination_session_id = Some(new_session_id.clone());
         tx.stage = TransitionStage::DestinationInitialized;
         self.persist_tx(tx)?;
+        self.check_tx_failure_injection(TransitionStage::DestinationInitialized)?;
 
         // Transfer active Ralph loop ownership cleanly to the new session ID so
         // iterations and budgets continue without duplication!
         if let (Some(ralph_rt), Some(loop_name)) = (ralph, tx.ralph_loop_name.as_deref()) {
-            let _ = ralph_rt
+            ralph_rt
                 .store()
-                .transfer_ownership(loop_name, &new_session_id);
+                .transfer_ownership(loop_name, &new_session_id)
+                .map_err(|e| format!("failed transferring Ralph loop {loop_name:?}: {e}"))?;
+            *transferred_ralph_loop = Some(loop_name.to_owned());
             ralph_rt.sync_agent_reporting();
         }
 
-        // Record archived source session non-destructively (bounded ring).
-        let mut st = lock(&self.state);
-        st.push_archived_session(ArchivedSessionRecord {
+        // Return archive record so it is pushed strictly at Stage 7 commit (never on rollback).
+        let archive_record = ArchivedSessionRecord {
             session_id: source_id,
             session_path: source_path,
             archived_at_ms: now_millis(),
@@ -1803,8 +2246,8 @@ impl AutoRuntime {
             profile_at_archive: tx.from_profile.clone(),
             handover_id,
             successor_session_id: Some(new_session_id),
-        });
-        Ok(())
+        };
+        Ok(archive_record)
     }
 
     fn resolve_executor_model(&self, target: &RoleTarget) -> Result<(llm::Model, String), String> {
@@ -1831,19 +2274,21 @@ impl AutoRuntime {
         Ok((resolved.model, thinking))
     }
 
+    /// Ensures a Ralph loop is active for this task without creating duplicates.
+    /// Returns `Some(loop_name)` if a brand-new loop was started (for rollback).
     fn ensure_ralph_loop(
         &self,
         ralph_rt: &RalphRuntime,
         profile: &EngineeringProfile,
         objective: &str,
         notices: &mut Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         // Section 10: NEVER create duplicate Ralph loops for the same task,
         // and NEVER reset existing progress or budgets on profile change!
         if let Ok(Some(existing)) = ralph_rt.current()
             && existing.status == LoopStatus::Active
         {
-            return Ok(());
+            return Ok(None);
         }
         let loop_name = format!("auto-task-{}", lock(&self.state).task_id.max(1));
         // If a paused loop with this name exists, resume it rather than creating a duplicate.
@@ -1854,7 +2299,7 @@ impl AutoRuntime {
                 });
                 notices.push(format!("Resumed existing Ralph loop {loop_name:?}."));
             }
-            return Ok(());
+            return Ok(None);
         }
         let task_doc = format!(
             "# Auto Mode Engineering Task\n\n\
@@ -1893,7 +2338,7 @@ impl AutoRuntime {
             "Activated Ralph loop {loop_name:?} (max {effective_max} iterations, reflect every {}).",
             profile.ralph_reflect_every.max(0)
         ));
-        Ok(())
+        Ok(Some(loop_name))
     }
 
     fn capture_authoritative_state(
@@ -1959,7 +2404,7 @@ impl AutoRuntime {
             ralph: ralph_auth,
             advisor: adv_snapshot,
             recorded_checks,
-            active_workloads: Vec::new(),
+            active_workloads: advisor.active_background_descriptions(),
             outstanding_verification,
             known_unresolved_defects: st
                 .audit_findings
@@ -1978,6 +2423,59 @@ impl AutoRuntime {
         }
     }
 
+    /// Computes active context occupancy percentage (`0..=100`), cleanly distinguishing
+    /// provider-managed external coding agents (queried via `agents::bridge()`) from
+    /// GoshCoder-managed native contexts.
+    pub fn compute_active_context_percent(&self, session: &SessionRuntime) -> Option<u8> {
+        let agent_state = session.agent().state();
+        if agents::is_agent_api(&agent_state.model.api) {
+            let bridge = agents::bridge()?;
+            let sid = session.agent().session_id();
+            let usage =
+                bridge.context_usage(&agent_state.model.provider, &agent_state.model.id, &sid)?;
+            let used = match usage.occupancy {
+                agents::ContextOccupancy::Measured(t) => t,
+                agents::ContextOccupancy::Unreported
+                | agents::ContextOccupancy::UnknownAfterCompaction => {
+                    return None;
+                }
+            };
+            let window = usage
+                .window
+                .or_else(|| bridge.window(&agent_state.model.provider, &agent_state.model.id))?;
+            if window == 0 {
+                return None;
+            }
+            return Some(
+                used.saturating_mul(100)
+                    .checked_div(window)
+                    .unwrap_or(0)
+                    .min(100) as u8,
+            );
+        }
+        if agent_state.model.context_window == 0 || agent_state.messages.is_empty() {
+            return None;
+        }
+        let llm_tools = agent_state
+            .tools
+            .iter()
+            .map(crate::agent::Tool::llm_tool)
+            .collect::<Vec<_>>();
+        let used = stream::estimate_context_tokens_from(
+            &agent_state.system_prompt,
+            &agent_state.messages,
+            &llm_tools,
+        )
+        .tokens;
+        Some(
+            used.saturating_mul(100)
+                .checked_div(agent_state.model.context_window)
+                .unwrap_or(0)
+                .min(100) as u8,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_classification_input(
         &self,
         user_message: &str,
@@ -1986,35 +2484,24 @@ impl AutoRuntime {
         session: &SessionRuntime,
         advisor: &AdvisorRuntime,
         ralph: Option<&RalphRuntime>,
+        cached_changed_files: Option<usize>,
     ) -> ClassificationInput {
         let ralph_cur = ralph.and_then(|r| r.current().ok().flatten());
         let adv_ov = advisor.overview();
         let (has_failed_checks, bg_pending, _, _) = advisor.verification_signals();
+        let has_fresh_passing_checks = advisor.has_fresh_passing_checks();
         let project_type = detect_project_type(&self.workspace_root);
-        let (_, _, dirty) = read_git_snapshot(&self.workspace_root);
+        let changed_files_count = cached_changed_files.unwrap_or_else(|| {
+            let (_, _, dirty) = read_git_snapshot(&self.workspace_root);
+            dirty.len()
+        });
         let elapsed_minutes = if st.task_started_at_ms > 0 {
             now_millis().saturating_sub(st.task_started_at_ms).max(0) as u64 / 60_000
         } else {
             0
         };
         let agent_state = session.agent().state();
-        let active_ctx_pct = (agent_state.model.context_window > 0).then(|| {
-            let llm_tools = agent_state
-                .tools
-                .iter()
-                .map(crate::agent::Tool::llm_tool)
-                .collect::<Vec<_>>();
-            let used = stream::estimate_context_tokens_from(
-                &agent_state.system_prompt,
-                &agent_state.messages,
-                &llm_tools,
-            )
-            .tokens;
-            used.saturating_mul(100)
-                .checked_div(agent_state.model.context_window)
-                .unwrap_or(0)
-                .min(100) as u8
-        });
+        let active_ctx_pct = self.compute_active_context_percent(session);
 
         ClassificationInput {
             trigger: trigger.as_str().to_owned(),
@@ -2037,7 +2524,7 @@ impl AutoRuntime {
                 agent_state.model.provider,
                 agent_state.model.id
             ),
-            changed_files_count: dirty.len(),
+            changed_files_count,
             ralph_active: ralph_cur
                 .as_ref()
                 .is_some_and(|r| r.status == LoopStatus::Active),
@@ -2048,6 +2535,7 @@ impl AutoRuntime {
             has_unresolved_objections: adv_ov.snapshot.objection.is_some()
                 || adv_ov.snapshot.standoff,
             has_failed_checks,
+            has_fresh_passing_checks,
             has_pending_background_checks: bg_pending,
             waiting_on_external_process: bg_pending,
             provider_unavailable: false,
@@ -2064,22 +2552,92 @@ impl AutoRuntime {
         }
     }
 
-    fn handle_decision_error(&self, settings: &AutoSettings, error: &str) -> PromptHookResult {
+    fn handle_decision_error(
+        &self,
+        settings: &AutoSettings,
+        error: &str,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_advisor: &dyn Fn(),
+    ) -> PromptHookResult {
         match settings.decision.on_failure {
             crate::auto_config::DecisionFailurePolicy::Pause => {
                 let reason = format!("Decision engine unavailable ({error}); pausing per policy.");
                 self.pause(Some(reason.clone()));
                 PromptHookResult::Paused { reason, plan: None }
             }
-            crate::auto_config::DecisionFailurePolicy::RetainCurrent
-            | crate::auto_config::DecisionFailurePolicy::ConservativeFallback => {
+            crate::auto_config::DecisionFailurePolicy::ConservativeFallback => {
+                let st_snap = lock(&self.state).clone();
+                let candidate = settings
+                    .decision
+                    .conservative_fallback_profile
+                    .clone()
+                    .or_else(|| settings.default_profile.clone());
+                if let Some(ref fb_name) = candidate
+                    && fb_name != &st_snap.active_profile
+                {
+                    let mut warnings = Vec::new();
+                    let mut rejections = Vec::new();
+                    if let Some(resolved) =
+                        crate::auto_lifecycle::resolve_authorized_profile_with_fallback(
+                            fb_name,
+                            settings,
+                            &self.catalog,
+                            &st_snap,
+                            &mut warnings,
+                            &mut rejections,
+                        )
+                    {
+                        let safe_phase = if matches!(
+                            st_snap.phase,
+                            LifecyclePhase::Idle | LifecyclePhase::Completed
+                        ) {
+                            LifecyclePhase::Implementation
+                        } else {
+                            st_snap.phase
+                        };
+                        let fb_plan = OrchestrationPlan {
+                            trigger: DecisionTrigger::InitialTask,
+                            effective_profile: Some(resolved.clone()),
+                            recommended_profile: Some(fb_name.clone()),
+                            target_phase: safe_phase,
+                            context_strategy: ContextStrategy::Continue,
+                            overall_confidence: 0.0,
+                            rationale: format!(
+                                "Decision engine failed ({error}); applied conservative fallback profile {resolved:?}."
+                            ),
+                            ..OrchestrationPlan::default()
+                        };
+                        if let Ok(mut notices) =
+                            self.execute_plan(&fb_plan, session, advisor, ralph, sync_advisor)
+                        {
+                            notices.insert(
+                                0,
+                                format!(
+                                    "Auto Mode decision engine failed ({error}); applied conservative fallback profile {resolved:?}."
+                                ),
+                            );
+                            return PromptHookResult::Proceed {
+                                applied_plan: Some(fb_plan),
+                                notices,
+                            };
+                        }
+                    }
+                }
                 PromptHookResult::Proceed {
                     applied_plan: None,
                     notices: vec![format!(
-                        "Auto Mode decision engine failed ({error}); retaining current safe profile."
+                        "Auto Mode decision engine failed ({error}); conservative fallback unavailable, retaining current safe profile."
                     )],
                 }
             }
+            crate::auto_config::DecisionFailurePolicy::RetainCurrent => PromptHookResult::Proceed {
+                applied_plan: None,
+                notices: vec![format!(
+                    "Auto Mode decision engine failed ({error}); retaining current safe profile."
+                )],
+            },
         }
     }
 
@@ -2130,14 +2688,33 @@ impl AutoRuntime {
         }
     }
 
-    fn arm_cancellation(&self) -> CancellationToken {
+    fn arm_cancellation(&self) -> (CancellationToken, CancelGuard<'_>) {
         let token = CancellationToken::default();
         *lock(&self.active_cancel) = Some(token.clone());
-        token
+        (
+            token,
+            CancelGuard {
+                slot: &self.active_cancel,
+            },
+        )
     }
+}
 
-    fn clear_cancellation(&self) {
-        *lock(&self.active_cancel) = None;
+/// Strictly validates whether an HTTP endpoint URL targets local loopback (`localhost`,
+/// `127.0.0.1`, or `[::1]`) using RFC 3986 host parsing — rejecting spoofed hostnames
+/// such as `http://localhost.evil.com`.
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -3069,6 +3646,32 @@ mod tests {
                 })
             }),
         ))));
+        // Negative control: HardeningComplete without fresh passing checks MUST be rejected!
+        let rejected_plan = auto_rt
+            .on_checkpoint(
+                DecisionTrigger::HardeningComplete,
+                Some(35),
+                2,
+                false,
+                false,
+                &session,
+                &advisor_rt,
+                Some(&ralph_rt),
+                &|| {},
+            )
+            .unwrap()
+            .expect("checkpoint plan");
+        assert!(
+            !rejected_plan.rejections.is_empty(),
+            "hardening return without fresh verification checks must be rejected"
+        );
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Hardening);
+
+        // Observe a fresh passing verifying check through Advisor Policy Tracker, then conclude hardening!
+        let check_args = BTreeMap::from([("command".to_owned(), json!("cargo test"))]);
+        advisor_rt.observe_tool_for_test("bash", &check_args, false, "test result: ok. 42 passed");
+        assert!(advisor_rt.has_fresh_passing_checks());
+
         auto_rt
             .on_checkpoint(
                 DecisionTrigger::HardeningComplete,
@@ -3433,6 +4036,301 @@ mod tests {
             reloaded_snap.archived_sessions.len(),
             snap.archived_sessions.len()
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn transactional_rollback_at_every_stage_preserves_session_model_advisor_ralph_and_archive() {
+        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("tx-every-stage");
+        let ralph_rt = RalphRuntime::attach(
+            &session,
+            ralph::Store::new(root.join("work"), session.agent().session_id()),
+            "base".to_owned(),
+            Arc::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        ralph_rt
+            .execute(ralph::RalphCommand::Start {
+                name: "tx-loop".to_owned(),
+                task_content: "# Task\n- [ ] Step 1\n".to_owned(),
+                options: ralph::LoopOptions {
+                    max_iterations: 20,
+                    items_per_iteration: 1,
+                    reflect_every: 5,
+                },
+            })
+            .unwrap();
+
+        let orig_session_id = session.agent().session_id();
+        let orig_model = session.agent().state().model.clone();
+        let orig_thinking = session.agent().state().thinking_level.clone();
+        let orig_advisor = advisor_rt.overview().settings.clone();
+
+        // Enter initial Implementation state on "sustained".
+        let init_plan = OrchestrationPlan {
+            trigger: DecisionTrigger::InitialTask,
+            effective_profile: Some("sustained".to_owned()),
+            target_phase: LifecyclePhase::Implementation,
+            context_strategy: ContextStrategy::Continue,
+            overall_confidence: 0.95,
+            ..OrchestrationPlan::default()
+        };
+        auto_rt
+            .execute_plan(&init_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+            .unwrap();
+        let base_model = session.agent().state().model.clone();
+        let base_advisor = advisor_rt.overview().settings.clone();
+        let base_archives = auto_rt.archived_sessions().len();
+        assert_eq!(base_archives, 0);
+        let _ = (orig_model, orig_thinking, orig_advisor);
+
+        // Inject failure at EVERY single transactional stage on a FreshSession switch to "audit"!
+        let stages = [
+            TransitionStage::Prepared,
+            TransitionStage::StateCaptured,
+            TransitionStage::HandoverValidated,
+            TransitionStage::DestinationValidated,
+            TransitionStage::SourceArchived,
+            TransitionStage::DestinationInitialized,
+            TransitionStage::Committed,
+        ];
+        for stage in stages {
+            auto_rt.set_tx_failure_injection(Some((
+                stage,
+                format!("injected fault at stage {stage:?}"),
+            )));
+            let switch_plan = OrchestrationPlan {
+                trigger: DecisionTrigger::AuditTriggered,
+                effective_profile: Some("audit".to_owned()),
+                target_phase: LifecyclePhase::IndependentAuditStage1,
+                context_strategy: ContextStrategy::FreshSession,
+                trigger_audit: true,
+                overall_confidence: 0.96,
+                ..OrchestrationPlan::default()
+            };
+            let err = auto_rt
+                .execute_plan(&switch_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+                .expect_err("injected fault must fail transition");
+            assert!(err.contains("injected fault"), "unexpected error: {err}");
+
+            // Complete rollback assertions: session, model, advisor, Ralph ownership,
+            // archive count, and persisted lifecycle state MUST all be intact!
+            assert_eq!(
+                session.agent().session_id(),
+                orig_session_id,
+                "session ID must roll back after fault at {stage:?}"
+            );
+            assert_eq!(
+                session.agent().state().model.provider,
+                base_model.provider,
+                "model provider must roll back after fault at {stage:?}"
+            );
+            assert_eq!(
+                advisor_rt.overview().settings.enabled,
+                base_advisor.enabled,
+                "advisor override must roll back after fault at {stage:?}"
+            );
+            let loop_after = ralph_rt
+                .current()
+                .unwrap()
+                .expect("Ralph loop must remain owned by original session");
+            assert_eq!(loop_after.name, "tx-loop");
+            assert_eq!(
+                auto_rt.archived_sessions().len(),
+                base_archives,
+                "archive list must NOT grow when transaction rolls back at {stage:?}"
+            );
+            let st = auto_rt.state_snapshot();
+            assert_eq!(st.phase, LifecyclePhase::Implementation);
+            assert_eq!(st.active_profile, "sustained");
+            assert!(st.in_flight_tx.is_none());
+        }
+
+        // Now run cleanly without fault injection and verify commit succeeds cleanly!
+        let clean_plan = OrchestrationPlan {
+            trigger: DecisionTrigger::AuditTriggered,
+            effective_profile: Some("audit".to_owned()),
+            target_phase: LifecyclePhase::IndependentAuditStage1,
+            context_strategy: ContextStrategy::FreshSession,
+            trigger_audit: true,
+            overall_confidence: 0.96,
+            ..OrchestrationPlan::default()
+        };
+        auto_rt
+            .execute_plan(&clean_plan, &session, &advisor_rt, Some(&ralph_rt), &|| {})
+            .expect("clean transition must commit");
+        assert_ne!(session.agent().session_id(), orig_session_id);
+        assert_eq!(auto_rt.archived_sessions().len(), 1);
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::IndependentAuditStage1
+        );
+        assert!(
+            auto_rt
+                .state_snapshot()
+                .last_rotation_occupancy_pct
+                .is_some(),
+            "post-rotation occupancy must be recorded for hysteresis"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audit_stage1_withholds_prior_narrative_and_stage2_restores_it() {
+        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("audit-isolation");
+        // Seed a realistic prior handover narrative in AutoRuntime state.
+        let prior_marker = "PRIOR_EXECUTOR_CONCLUSION_XYZ_9876";
+        {
+            let mut st = lock(&auto_rt.state);
+            st.phase = LifecyclePhase::Implementation;
+            st.active_profile = "sustained".to_owned();
+            st.original_objective = "Build a crash-safe WAL".to_owned();
+            st.last_handover = Some(HandoverV1::new(
+                "ho-prior-1",
+                "openai/gpt-4o-mini",
+                AuthoritativeState {
+                    original_user_objective: "Build a crash-safe WAL".to_owned(),
+                    ..AuthoritativeState::default()
+                },
+                Some(crate::summarizer::NarrativeSummary {
+                    project_requirements: vec!["Crash-safe WAL".to_owned()],
+                    implementation_completed: vec![prior_marker.to_owned()],
+                    ..crate::summarizer::NarrativeSummary::default()
+                }),
+                Vec::new(),
+            ));
+        }
+
+        // Enter Independent Audit Stage 1 -> fresh session must NOT see prior_marker!
+        let audit_plan = OrchestrationPlan {
+            trigger: DecisionTrigger::AuditTriggered,
+            effective_profile: Some("audit".to_owned()),
+            target_phase: LifecyclePhase::IndependentAuditStage1,
+            context_strategy: ContextStrategy::FreshSession,
+            trigger_audit: true,
+            overall_confidence: 0.95,
+            ..OrchestrationPlan::default()
+        };
+        auto_rt
+            .execute_plan(&audit_plan, &session, &advisor_rt, None, &|| {})
+            .expect("enter stage 1");
+
+        let stage1_msgs_text: String = session
+            .agent()
+            .state()
+            .messages
+            .iter()
+            .map(|m| format!("{m:?}"))
+            .collect();
+        assert!(
+            !stage1_msgs_text.contains(prior_marker),
+            "Stage 1 isolated session MUST NOT contain prior executor narrative!"
+        );
+        assert!(
+            auto_rt.state_snapshot().audit_prior_handover.is_some(),
+            "prior handover must be preserved out-of-band for Stage 2"
+        );
+
+        // Complete Stage 1 -> Stage 2 comparison prompt MUST restore prior_marker!
+        let stage2_prompt = auto_rt
+            .complete_audit_stage1("Stage 1 independent finding: missing fsync on dir.".to_owned())
+            .expect("advance to stage 2");
+        assert!(
+            stage2_prompt.contains(prior_marker),
+            "Stage 2 prompt MUST include the preserved prior handover narrative!"
+        );
+        assert!(
+            stage2_prompt.contains("missing fsync on dir"),
+            "Stage 2 prompt must include Stage 1 independent findings"
+        );
+        assert_eq!(
+            auto_rt.state_snapshot().phase,
+            LifecyclePhase::IndependentAuditStage2
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pause_block_cancel_loopback_validation_and_role_budget_routing() {
+        // Strict RFC 3986 loopback validation rejects spoofed hostnames (F-06).
+        assert!(is_loopback_http_url("http://127.0.0.1:8080/v1/systemone"));
+        assert!(is_loopback_http_url("http://localhost:8080/v1/systemone"));
+        assert!(is_loopback_http_url("http://[::1]:8080/v1/systemone"));
+        assert!(!is_loopback_http_url(
+            "http://localhost.evil.com/v1/systemone"
+        ));
+        assert!(!is_loopback_http_url(
+            "http://127.0.0.1.evil.com/v1/systemone"
+        ));
+        assert!(!is_loopback_http_url("https://localhost/v1/systemone"));
+
+        let (root, _catalog, session, advisor_rt, auto_rt) = build_fixture("halted-and-budgets");
+        auto_rt
+            .set_mode(Scope::Global, OperatingMode::Full)
+            .unwrap();
+        // Pause during Hardening -> resume MUST restore Hardening (not Implementation!).
+        {
+            let mut st = lock(&auto_rt.state);
+            st.phase = LifecyclePhase::Hardening;
+            st.active_profile = "hardening".to_owned();
+            st.original_objective = "Harden parser".to_owned();
+        }
+        auto_rt.pause(Some("user review".to_owned()));
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Paused);
+        auto_rt.resume();
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Hardening);
+
+        // Blocked task does not silently reactivate via prompt or checkpoint.
+        auto_rt.block("awaiting credentials".to_owned());
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Blocked);
+        assert!(matches!(
+            auto_rt.before_user_prompt("continue", &session, &advisor_rt, None, &|| {}),
+            PromptHookResult::Paused { .. }
+        ));
+        assert!(
+            auto_rt
+                .on_checkpoint(
+                    DecisionTrigger::RalphIterationComplete,
+                    Some(20),
+                    0,
+                    false,
+                    false,
+                    &session,
+                    &advisor_rt,
+                    None,
+                    &|| {},
+                )
+                .unwrap()
+                .is_none()
+        );
+        auto_rt.resume();
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Hardening);
+
+        // Cancelled task stays cancelled until explicit resume/reset.
+        auto_rt.cancel_task(Some("aborted".to_owned()));
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Cancelled);
+        assert!(matches!(
+            auto_rt.before_user_prompt("do something", &session, &advisor_rt, None, &|| {}),
+            PromptHookResult::Paused { .. }
+        ));
+        auto_rt.resume();
+        assert_eq!(auto_rt.state_snapshot().phase, LifecyclePhase::Idle);
+
+        // Role budget routing: audit turns bill budgets.audits, not budgets.executor!
+        {
+            let mut st = lock(&auto_rt.state);
+            st.phase = LifecyclePhase::IndependentAuditStage1;
+            st.active_profile = "audit".to_owned();
+        }
+        auto_rt.observe_turn_outcome(false, true, 500, 120, 0.015, false);
+        let snap = auto_rt.state_snapshot();
+        assert_eq!(snap.budgets.audits.calls, 1);
+        assert_eq!(snap.budgets.audits.input_tokens, 500);
+        assert_eq!(snap.budgets.executor.calls, 0);
 
         let _ = fs::remove_dir_all(root);
     }

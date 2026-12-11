@@ -4519,6 +4519,15 @@ impl Tracker {
         !self.task.pending.is_empty()
     }
 
+    /// Descriptions of currently running background verification workloads.
+    pub fn pending_check_descriptions(&self) -> Vec<String> {
+        self.task
+            .pending
+            .values()
+            .map(|p| format!("background check running: {}", p.signature))
+            .collect()
+    }
+
     fn record_check(
         &mut self,
         signature: String,

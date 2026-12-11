@@ -263,8 +263,10 @@ fn finish_run(
         }
 
         // Anything queued by a listener after the loop drained its queues
-        // needs a continuation, as pi's post-run loop provides.
-        if agent.has_queued_messages() {
+        // needs a continuation, as pi's post-run loop provides — unless a
+        // caller-installed yield hook (e.g. Auto Mode mid-Ralph checkpoints)
+        // asked to inspect queued follow-ups while the agent is idle.
+        if agent.has_queued_messages() && !agent.should_yield_before_follow_up() {
             agent.continue_run().map_err(|error| error.to_string())?;
             continue;
         }

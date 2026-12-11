@@ -145,6 +145,17 @@ impl BudgetSnapshot {
             .saturating_add(sum(&self.specialist))
             .saturating_add(sum(&self.audits))
     }
+
+    pub fn total_calls(&self) -> u32 {
+        self.executor
+            .calls
+            .saturating_add(self.advisor.calls)
+            .saturating_add(self.arbitrator.calls)
+            .saturating_add(self.decision_engine.calls)
+            .saturating_add(self.summarizer.calls)
+            .saturating_add(self.specialist.calls)
+            .saturating_add(self.audits.calls)
+    }
 }
 
 /// Authoritative engineering state captured directly from GoshCoder runtime.

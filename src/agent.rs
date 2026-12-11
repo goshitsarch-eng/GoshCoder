@@ -382,6 +382,13 @@ pub type PrepareNextTurn = Arc<dyn Fn(&Agent, &CompletedTurn<'_>) + Send + Sync 
 /// [`Agent::set_before_request`].
 pub type BeforeRequest = Arc<dyn Fn(&llm::Model, &CancellationToken) + Send + Sync + 'static>;
 
+/// Optional predicate consulted before draining queued follow-ups at the end
+/// of a turn. When it returns `true` and steering is empty, the loop stops
+/// cleanly without draining `follow_ups` so the caller (e.g. Auto Mode) can
+/// inspect checkpoints and execute transactional transitions while the agent
+/// is completely idle.
+pub type YieldBeforeFollowUp = Arc<dyn Fn(&Agent) -> bool + Send + Sync + 'static>;
+
 #[derive(Clone)]
 pub struct InitialState {
     pub system_prompt: String,
@@ -645,6 +652,7 @@ struct AgentInner {
     responder: AssistantResponder,
     prepare_next_turn: Mutex<Option<PrepareNextTurn>>,
     before_request: Mutex<Option<BeforeRequest>>,
+    yield_before_follow_up: Mutex<Option<YieldBeforeFollowUp>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
     tool_execution: ToolExecutionMode,
@@ -804,6 +812,7 @@ impl Agent {
                 responder,
                 prepare_next_turn: Mutex::new(None),
                 before_request: Mutex::new(None),
+                yield_before_follow_up: Mutex::new(None),
                 steering_mode: options.steering_mode,
                 follow_up_mode: options.follow_up_mode,
                 tool_execution: options.tool_execution,
@@ -976,6 +985,26 @@ impl Agent {
         *lock(&self.inner.before_request) = hook;
     }
 
+    /// Installs or removes the hook consulted before draining queued
+    /// follow-ups at turn end; see [`YieldBeforeFollowUp`].
+    pub fn set_yield_before_follow_up(&self, hook: Option<YieldBeforeFollowUp>) {
+        *lock(&self.inner.yield_before_follow_up) = hook;
+    }
+
+    /// Returns true when steering is empty, at least one follow-up is queued,
+    /// and the installed [`YieldBeforeFollowUp`] hook asks to pause before
+    /// draining follow-ups.
+    pub fn should_yield_before_follow_up(&self) -> bool {
+        let Some(hook) = lock(&self.inner.yield_before_follow_up).clone() else {
+            return false;
+        };
+        let has_only_follow_ups = {
+            let state = lock(&self.inner.state);
+            state.steering.is_empty() && !state.follow_ups.is_empty()
+        };
+        has_only_follow_ups && hook(self)
+    }
+
     /// Replaces both context messages and their retained compaction metadata.
     ///
     /// This is intentionally event-free because it is used while restoring a
@@ -1055,6 +1084,11 @@ impl Agent {
 
     pub fn clear_follow_up_queue(&self) {
         lock(&self.inner.state).follow_ups.clear();
+    }
+
+    /// Removes and returns queued follow-up messages respecting `follow_up_mode`.
+    pub fn take_follow_ups(&self) -> Vec<llm::Message> {
+        self.drain_follow_ups()
     }
 
     pub fn clear_all_queues(&self) {
@@ -1474,7 +1508,12 @@ impl Agent {
                 pending = self.drain_steering();
             }
 
-            // The agent would stop here; follow-ups reopen the inner loop.
+            // The agent would stop here; follow-ups reopen the inner loop unless
+            // a caller-installed yield hook (e.g. Auto Mode mid-Ralph checkpoints)
+            // asks to inspect them while the agent is idle.
+            if self.should_yield_before_follow_up() {
+                break;
+            }
             let follow_ups = self.drain_follow_ups();
             if follow_ups.is_empty() {
                 break;

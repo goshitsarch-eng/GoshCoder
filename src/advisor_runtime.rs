@@ -985,13 +985,45 @@ impl AdvisorRuntime {
             .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
     }
 
+    /// Snapshots the in-memory advisor/arbitrator override state so transactional
+    /// Auto Mode profile switches can roll back cleanly on failure.
+    pub fn snapshot_override_config(&self) -> (Settings, AdvisorUse) {
+        let state = lock(&self.core.state);
+        (state.settings.clone(), state.usage)
+    }
+
+    /// Restores a previously snapshotted in-memory advisor/arbitrator override state.
+    pub fn restore_override_config(&self, settings: Settings, usage: AdvisorUse) {
+        let mut state = lock(&self.core.state);
+        state.settings = settings.sanitized();
+        state.usage = usage;
+        let target = state.settings.target();
+        state.target = target
+            .is_configured()
+            .then(|| advisor::target_status(&self.core.catalog, &target));
+        let arb = state.settings.arbitrator.target();
+        state.arbitrator_target = arb
+            .is_configured()
+            .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
+        drop(state);
+        self.apply_prompt();
+    }
+
     /// Applies an Auto Mode engineering profile's advisor and arbitrator target
     /// configuration in memory without overwriting saved `advisor.json` and
     /// without resetting consultation/arbitration counters or unresolved objections.
-    pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) {
+    ///
+    /// Returns `false` if disabling the advisor was suppressed because an
+    /// unresolved mandatory advisory objection, standoff, or final review is owed.
+    pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) -> bool {
         let mut state = lock(&self.core.state);
-        state.settings.enabled = profile.advisor_enabled;
+        let snap = state.tracker.snapshot();
+        let mandatory_review_pending =
+            snap.objection.is_some() || snap.standoff || snap.final_review_due;
+        let mut suppressed_disable = false;
+
         if profile.advisor_enabled {
+            state.settings.enabled = true;
             state.usage = AdvisorUse::On;
             state.settings.policy = profile.advisor_policy;
             if let Some(target) = profile.advisor.as_ref() {
@@ -1005,9 +1037,17 @@ impl AdvisorRuntime {
             if let Some(limit) = profile.advisor_max_per_task {
                 state.settings.max_per_task = limit;
             }
+        } else if mandatory_review_pending && state.settings.enabled {
+            // Section 17/20: Switching profiles must NEVER silently erase or
+            // disable unresolved mandatory advisory review requirements.
+            suppressed_disable = true;
+        } else {
+            state.settings.enabled = false;
+            state.usage = AdvisorUse::Off;
         }
-        state.settings.arbitrator.enabled = profile.arbitrator_enabled;
+
         if profile.arbitrator_enabled {
+            state.settings.arbitrator.enabled = true;
             if let Some(arb) = profile.arbitrator.as_ref() {
                 state.settings.arbitrator.provider = arb.provider.clone();
                 state.settings.arbitrator.model = arb.model.clone();
@@ -1019,6 +1059,8 @@ impl AdvisorRuntime {
             if let Some(limit) = profile.arbitrator_max_per_task {
                 state.settings.arbitrator.max_per_task = limit;
             }
+        } else if !snap.standoff {
+            state.settings.arbitrator.enabled = false;
         }
         state.settings = state.settings.clone().sanitized();
         let target = state.settings.target();
@@ -1031,6 +1073,37 @@ impl AdvisorRuntime {
             .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
         drop(state);
         self.apply_prompt();
+        !suppressed_disable
+    }
+
+    /// Whether at least one fresh, reliable, passing verifying check has been
+    /// recorded since the latest file change and no checks are failing or pending.
+    pub fn has_fresh_passing_checks(&self) -> bool {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let (confirmed, _) = state.tracker.check_split();
+        !confirmed.is_empty()
+            && !state.tracker.has_failed_checks()
+            && !state.tracker.background_pending()
+            && !snap.checks_stale
+    }
+
+    /// Active background verification workload descriptions currently tracked.
+    pub fn active_background_descriptions(&self) -> Vec<String> {
+        lock(&self.core.state).tracker.pending_check_descriptions()
+    }
+
+    #[cfg(test)]
+    pub fn observe_tool_for_test(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, Value>,
+        is_error: bool,
+        output: &str,
+    ) {
+        let mut state = lock(&self.core.state);
+        let _ = state.tracker.before_tool(name, arguments);
+        state.tracker.after_tool(name, arguments, is_error, output);
     }
 
     /// Captures machine-recorded advisor & arbitrator state for Auto Mode
