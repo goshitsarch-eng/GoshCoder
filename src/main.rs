@@ -4086,15 +4086,41 @@ fn run_auto_post_turn(
         now_millis(),
     );
 
+    // Two-stage independent audit progression (Section 15):
+    // When Stage 1 completes cleanly, record the auditor's independent
+    // assessment, advance to Stage 2, and inject the prior engineering
+    // handover narrative for comparison before concluding the audit.
+    if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage1 && !failed {
+        let stage1_text = last_assistant
+            .map(|a| {
+                a.content
+                    .iter()
+                    .filter_map(llm::ContentBlock::plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if !stage1_text.trim().is_empty()
+            && let Ok(stage2_prompt) = prepared.auto.complete_audit_stage1(stage1_text)
+        {
+            let _ = prepared.runtime.append_context_message(llm::Message::User(
+                llm::UserMessage::text(stage2_prompt, now_millis()),
+            ));
+            return (
+                false,
+                vec![
+                    "Independent Audit Stage 1 recorded; advancing to Stage 2 comparison against prior handover."
+                        .to_owned(),
+                ],
+            );
+        }
+    }
+
     // Meaningful checkpoint trigger check (Section 22): do NOT call Jev on
     // routine turns with no lifecycle signal.
     let trigger = if audit_due.is_some() {
         Some(auto_lifecycle::DecisionTrigger::AuditTriggered)
-    } else if matches!(
-        st_snap.phase,
-        auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-            | auto_lifecycle::LifecyclePhase::IndependentAuditStage2
-    ) {
+    } else if st_snap.phase == auto_lifecycle::LifecyclePhase::IndependentAuditStage2 && !failed {
         Some(auto_lifecycle::DecisionTrigger::AuditComplete)
     } else if st_snap.phase == auto_lifecycle::LifecyclePhase::Hardening && !failed {
         Some(auto_lifecycle::DecisionTrigger::HardeningComplete)

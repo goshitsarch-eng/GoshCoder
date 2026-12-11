@@ -883,6 +883,25 @@ impl SessionRuntime {
         }
     }
 
+    /// Appends a single context message (such as an Auto Mode Stage-2 audit
+    /// comparison brief) to both the live agent context and the recorded v3
+    /// session log without rotating sessions.
+    pub fn append_context_message(&self, message: llm::Message) -> Result<()> {
+        self.require_idle("wait for the current response to finish before appending context")?;
+        let mut messages = self.agent.state().messages;
+        messages.push(message.clone());
+        self.agent.set_context(messages, Vec::new());
+        if self.recording() {
+            let _ = self.recorder.append(Entry {
+                kind: sessionlog::TYPE_MESSAGE.to_owned(),
+                message: serde_json::to_value(&message).ok(),
+                ..Entry::default()
+            });
+            let _ = self.sync();
+        }
+        Ok(())
+    }
+
     /// Returns the raw JSONL or a readable Markdown rendering of the current
     /// projected branch.
     pub fn export(&self, format: ExportFormat) -> Result<Vec<u8>> {
@@ -3244,6 +3263,40 @@ mod tests {
         let restored = runtime.restored();
         assert_eq!(restored.messages.len(), retained.len() + 1);
         assert_eq!(&restored.messages[1..], retained.as_slice());
+        close(&mut runtime);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_context_message_updates_context_and_records_in_session_log() {
+        let root = temp_root("append-ctx");
+        let cwd = root.join("workspace");
+        let mut runtime = SessionRuntime::open(options(&root, &cwd)).expect("open");
+        let before = runtime.agent().state().messages.len();
+        let stage2 = llm::Message::User(llm::UserMessage::text(
+            "INDEPENDENT AUDIT STAGE 2 COMPARISON",
+            42,
+        ));
+        runtime
+            .append_context_message(stage2)
+            .expect("append context message");
+        let after = runtime.agent().state().messages;
+        assert_eq!(after.len(), before + 1);
+        assert!(
+            after
+                .last()
+                .is_some_and(|m| m.text_preview().contains("STAGE 2 COMPARISON")),
+            "expected appended Stage-2 message in agent context"
+        );
+        let recorded = runtime
+            .with_tree(|tree| {
+                tree.all()
+                    .iter()
+                    .filter(|e| e.kind == sessionlog::TYPE_MESSAGE)
+                    .count()
+            })
+            .expect("tree");
+        assert!(recorded >= 1, "expected appended message persisted in log");
         close(&mut runtime);
         let _ = fs::remove_dir_all(root);
     }
