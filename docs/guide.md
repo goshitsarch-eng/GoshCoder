@@ -179,7 +179,9 @@ labeled `(stale)`, and subscription/agent sessions never display a misleading
 
 ## Intelligent Auto Mode (TypeSafe Jev)
 
-**Auto Mode** is GoshCoder 2.3.0's optional adaptive engineering orchestration system. It is **disabled (`Manual`) by default** so existing workflows, subscriptions, commands, and latency remain completely unchanged unless you opt in.
+**Auto Mode** is GoshCoder's optional adaptive engineering orchestration system (introduced in `2.3.0`, independently audited and hardened in `2.3.1`). It is **disabled (`Manual`) by default** so existing workflows, subscriptions, commands, and latency remain completely unchanged unless you opt in.
+
+For the full step-by-step setup walkthrough, Tiered AI Engineering methodology, troubleshooting matrix, live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
 
 Rather than routing prompts blindly to random models, Auto Mode separates responsibilities cleanly:
 
@@ -194,7 +196,7 @@ Rather than routing prompts blindly to random models, Auto Mode separates respon
 | Mode | Command | Behavior |
 | --- | --- | --- |
 | **Manual** (default) | `/auto off` or `/auto manual` | Zero Jev calls, zero Auto Mode overhead, identical to pre-2.3.0 GoshCoder. |
-| **Assisted Auto** | `/auto assisted` | Jev evaluates tasks and checkpoints; GoshCoder stages consequential profile/phase/context transitions for explicit approval (`/auto approve` / `/auto reject`). |
+| **Assisted Auto** | `/auto on` or `/auto assisted` | Jev evaluates tasks and checkpoints; GoshCoder stages consequential profile/phase/context transitions for explicit approval (`/auto approve` / `/auto reject`). |
 | **Full Auto** | `/auto full` | Permitted transitions apply automatically within your configured profiles, rubric, permissions, billing pins, and budgets. |
 
 ### Architecture
@@ -379,11 +381,11 @@ Note: These provider/model pairings are illustrative examples; Auto Mode imposes
 
 #### 5. Independent premium-model audits
 
-When a periodic audit triggers (every `N` Ralph iterations, every `M` elapsed minutes, verified changed-file threshold, major milestone, release readiness, or `/auto override audit`):
+When a periodic audit triggers (every `N` Ralph iterations, every `M` elapsed minutes, verified changed-file threshold, major milestone, release readiness, or `/auto audit`):
 
 1. **Fresh isolated session:** GoshCoder archives the active session intact (never deleting it) and opens a fresh audit session.
 2. **Stage 1 (`IndependentAuditStage1`):** The audit profile receives original user requirements, current git revision, acceptance criteria, test/verification evidence, and mandatory constraints — **withholding the prior executor's subjective conclusions** so the auditor forms an independent assessment first.
-3. **Stage 2 (`IndependentAuditStage2`):** Once Stage 1 is recorded, GoshCoder reveals the prior team's handover narrative so the auditor can compare claims against evidence and record confirmed defects with severity and file locations.
+3. **Stage 2 (`IndependentAuditStage2`):** Once Stage 1 is recorded, GoshCoder automatically restores the prior team's handover narrative out-of-band so the auditor compares claims against independent evidence and records confirmed defects with severity and file locations.
 
 #### 6. Automatic feature-freeze hardening
 
@@ -391,13 +393,13 @@ If the audit confirms actionable defects:
 
 - Auto Mode transitions to `Hardening` with your configured `hardeningProfile` (`FreshSession`), suspending new feature development.
 - Confirmed findings, unresolved advisory objections, and verification requirements stay attached in `AuthoritativeState`.
-- Regression fixes and fresh verification checks must pass before exiting `Hardening` into `FinalVerification`.
+- Regression fixes and fresh passing verification checks (real test/build checks — non-verification shell commands are rejected) must pass before exiting `Hardening` into `FinalVerification`.
 
 #### 7. Returning to affordable sustained development
 
 Once hardening fixes and verification pass:
 
-- At the `HardeningComplete` checkpoint, Jev evaluates `hardening_verified` and the Rust policy engine validates that no open blocking findings or mandatory advisory objections remain.
+- At the `HardeningComplete` checkpoint, Jev evaluates `hardening_verified` and the Rust policy engine validates that fresh passing verification checks exist and no open blocking findings or mandatory advisory objections remain.
 - Auto Mode transactionally switches back to `audit.returnProfile` (e.g., `sustained`), transfers Ralph ownership cleanly to the new session without resetting iteration counts or budgets, and resumes ordinary development automatically.
 
 #### 8. Context rotation using a cheap summarization model
@@ -407,6 +409,8 @@ Auto Mode tracks **active context occupancy** separately from cumulative process
 - **`Continue`:** Keeps the current session untouched when context is clean.
 - **`Compact`:** Calls your configured inexpensive summarizer model (e.g., `gpt-4.1-mini`, `claude-haiku-4-5`, or a local/OmniRoute fast model) with **no tools** to generate a validated `HandoverV1` narrative, merges it with Rust's verbatim `AuthoritativeState`, and compacts older history in place.
 - **`FreshSession`:** Archives the prior `.jsonl` session non-destructively (still inspectable via `/resume`), creates a fresh session seeded with the validated `HandoverV1`, and transfers active Ralph ownership. If the summarizer fails or times out, `onFailure` deterministically applies `authoritative-state-only` (continuing safely with verbatim machine state), `pause`, or `abort-transition`.
+
+For how these building blocks fit together under **Tiered AI Engineering** (cost per verified engineering outcome, vendor neutrality, human governance) plus the 13-item live-provider acceptance checklist and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
 
 ---
 
@@ -418,7 +422,7 @@ Auto Mode tracks **active context occupancy** separately from cumulative process
   `.mcp.json` only load after you run `/trust`.
 - **Where data lives.** Settings, stored keys, `auto.json`, `auto/state-*.json`, and saved sessions live in
   `~/.goshcoder/agent`.
-- **Testing honesty.** Automated suites, 100+ iteration simulations, 60-minute soak tests, and screenshots exercise the real
+- **Testing honesty.** Automated suites (`1,226` passing tests in `2.3.1`), `1,000+` iteration compiled-binary stress campaigns, an uninterrupted `122`-minute continuous soak test (`4,060` Ralph iterations, `0` errors), memory profiling, and screenshots exercise the real
   `goshcoder` binary against deterministic protocol stand-ins and local mock
-  HTTP servers speaking exact TypeSafe Jev, OpenRouter Decisions, and OpenAI SSE wire formats. See [How the advisor is tested](reference.md#how-the-advisor-is-tested) and [Auto Mode verification boundaries](reference.md#auto-mode-verification-and-known-limitations)
+  HTTP servers speaking exact TypeSafe Jev, OpenRouter Decisions, and OpenAI SSE wire formats. See [How the advisor is tested](reference.md#how-the-advisor-is-tested), [Auto Mode verification boundaries](reference.md#auto-mode-verification-and-known-limitations), and the [Live-Provider Acceptance Checklist](auto-mode-guide.md#6-reproducible-live-evaluation--acceptance-checklist)
   for what has been verified against live third-party accounts versus stand-ins.
