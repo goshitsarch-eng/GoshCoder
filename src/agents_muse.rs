@@ -2027,8 +2027,12 @@ impl Session for MuseSession {
             "sessionId": self.shared.session,
             "input": input,
         });
-        if !effort.is_empty() {
-            params["reasoningEffort"] = json!(effort);
+        let trimmed_effort = effort.trim();
+        if !trimmed_effort.is_empty()
+            && !trimmed_effort.eq_ignore_ascii_case("off")
+            && !trimmed_effort.eq_ignore_ascii_case("none")
+        {
+            params["reasoningEffort"] = json!(trimmed_effort);
         }
         let started = match self.host.request("turn/start", params, REQUEST_TIMEOUT) {
             Ok(started) => started,

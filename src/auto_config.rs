@@ -815,6 +815,26 @@ pub struct EngineeringProfile {
     pub advisor_policy: advisor::Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_max_per_task: Option<u32>,
+    /// Optional explicit fallback advisor used if the primary advisor is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_fallback: Option<RoleTarget>,
+    /// Explicit opt-in permitting the configured arbitrator to act as a temporary
+    /// substitute advisor on primary advisor unavailability (barred from
+    /// self-arbitrating its own disputed verdicts). Default: `false`.
+    #[serde(default)]
+    pub allow_arbitrator_as_substitute_advisor: bool,
+    /// Optional per-profile advisor timeout in seconds (10..=1800).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_timeout_seconds: Option<u32>,
+    /// Optional per-profile bounded retry count on retryable advisor failures (0..=5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_retries: Option<u32>,
+    /// Explicit opt-in allowing bounded retries on advisor request timeouts.
+    #[serde(default)]
+    pub advisor_retry_on_timeout: bool,
+    /// Optional per-profile behavior when the advisor is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_on_unavailable: Option<advisor::Unavailable>,
     pub arbitrator_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arbitrator: Option<RoleTarget>,
@@ -850,6 +870,12 @@ impl Default for EngineeringProfile {
             advisor: None,
             advisor_policy: advisor::Policy::Balanced,
             advisor_max_per_task: None,
+            advisor_fallback: None,
+            allow_arbitrator_as_substitute_advisor: false,
+            advisor_timeout_seconds: None,
+            advisor_retries: None,
+            advisor_retry_on_timeout: false,
+            advisor_on_unavailable: None,
             arbitrator_enabled: false,
             arbitrator: None,
             arbitrator_max_per_task: None,
@@ -874,6 +900,8 @@ impl EngineeringProfile {
         self.description = self.description.trim().to_owned();
         self.min_complexity = self.min_complexity.clamp(1, 5);
         self.max_complexity = self.max_complexity.clamp(self.min_complexity, 5);
+        self.advisor_timeout_seconds = self.advisor_timeout_seconds.map(|s| s.clamp(10, 1_800));
+        self.advisor_retries = self.advisor_retries.map(|r| r.min(5));
         self.ralph_max_iterations = self.ralph_max_iterations.clamp(0, 10_000);
         self.ralph_reflect_every = self.ralph_reflect_every.clamp(0, 500);
         self.ralph_items_per_iteration = self.ralph_items_per_iteration.clamp(0, 100);
@@ -891,6 +919,7 @@ impl EngineeringProfile {
         let mut copy = self.clone();
         copy.executor = copy.executor.portable();
         copy.advisor = copy.advisor.as_ref().map(RoleTarget::portable);
+        copy.advisor_fallback = copy.advisor_fallback.as_ref().map(RoleTarget::portable);
         copy.arbitrator = copy.arbitrator.as_ref().map(RoleTarget::portable);
         copy
     }
@@ -1906,6 +1935,16 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
                             .to_owned(),
                 }),
             }
+            if let Some(fb) = profile.advisor_fallback.as_ref() {
+                validate_role_target(
+                    catalog,
+                    &format!("{prefix}.advisorFallback"),
+                    fb,
+                    false,
+                    true,
+                    &mut issues,
+                );
+            }
         }
         if profile.arbitrator_enabled {
             match profile.arbitrator.as_ref() {
@@ -1923,6 +1962,30 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
                     message: "arbitration is enabled on this profile but no arbitrator model is configured".to_owned(),
                 }),
             }
+        }
+        if profile.advisor_enabled
+            && profile.arbitrator_enabled
+            && let (Some(adv), Some(arb)) = (profile.advisor.as_ref(), profile.arbitrator.as_ref())
+            && adv.provider == arb.provider
+            && adv.model == arb.model
+        {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Warning,
+                path: format!("{prefix}.arbitrator"),
+                message: format!(
+                    "advisor and arbitrator use the same model ({}); configure an independent arbitrator model so arbitration remains impartial",
+                    arb.reference()
+                ),
+            });
+        }
+        if profile.allow_arbitrator_as_substitute_advisor
+            && (!profile.arbitrator_enabled || profile.arbitrator.is_none())
+        {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Warning,
+                path: format!("{prefix}.allowArbitratorAsSubstituteAdvisor"),
+                message: "arbitrator-as-substitute-advisor is enabled but no arbitrator is configured on this profile".to_owned(),
+            });
         }
         for fb in &profile.fallback_profiles {
             if fb == name {

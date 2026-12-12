@@ -1780,6 +1780,8 @@ pub struct Bridge {
     /// helper it consults the advisor through; and that helper, as the MCP
     /// server it is to the agent, once it has been needed.
     advises: AtomicBool,
+    /// Whether Auto Mode structured audit/hardening tools are active for coding agents.
+    auto_tools: AtomicBool,
     advisor_helper: Mutex<Option<McpServer>>,
     windows: Windows,
     /// How long an interrupted agent is given to end its turn.
@@ -1817,6 +1819,7 @@ impl Bridge {
             mcp_servers: Mutex::new(Vec::new()),
             told_of_mcp: Mutex::new(BTreeSet::new()),
             advises: AtomicBool::new(false),
+            auto_tools: AtomicBool::new(false),
             advisor_helper: Mutex::new(None),
             windows: Arc::default(),
             interrupt_grace: INTERRUPT_GRACE,
@@ -1934,30 +1937,45 @@ impl Bridge {
         self.advises.store(advises, Ordering::Release);
     }
 
+    /// Says whether Auto Mode structured audit/hardening tools (`submit_audit_result`,
+    /// `resolve_audit_findings`) should be offered to coding agents over the MCP helper.
+    pub fn set_auto_tools(&self, enabled: bool) {
+        self.auto_tools.store(enabled, Ordering::Release);
+    }
+
     /// The helper as a server to give an agent: this program started as
-    /// `agent-relay`, told where GoshCoder listens and to offer the advisor
-    /// and nothing else. `None` when it cannot be set up, in which case the
-    /// agent works without it.
-    fn advisor_helper(&self) -> Option<McpServer> {
-        let mut helper = lock(&self.advisor_helper);
-        if helper.is_none() {
-            let relay = crate::agents_relay::Relay::shared().ok()?;
-            let program = std::env::current_exe().ok()?;
-            *helper = Some(McpServer {
-                name: crate::agents_relay::SERVER.to_owned(),
-                transport: crate::mcp_config::Transport::Stdio {
-                    command: program.to_string_lossy().into_owned(),
-                    args: vec![crate::agents_relay::SUBCOMMAND.to_owned()],
-                    env: relay
-                        .environment_offering("advisor", &[crate::agents_relay::ADVISOR_TOOL]),
-                    cwd: None,
-                },
-                start_timeout: Duration::from_secs(30),
-                // As long as a consultation may take.
-                call_timeout: Duration::from_secs(900),
-            });
+    /// `agent-relay`, told where GoshCoder listens and which relay tools to offer.
+    /// `None` when it cannot be set up, in which case the agent works without it.
+    fn relay_helper(&self, include_advisor: bool, include_auto_tools: bool) -> Option<McpServer> {
+        if !include_advisor && !include_auto_tools {
+            return None;
         }
-        helper.clone()
+        // Preserve test-injected advisor helper override if explicitly set.
+        if let Some(custom) = lock(&self.advisor_helper).clone() {
+            return Some(custom);
+        }
+        let relay = crate::agents_relay::Relay::shared().ok()?;
+        let program = std::env::current_exe().ok()?;
+        let mut offered: Vec<&str> = Vec::new();
+        if include_advisor {
+            offered.push(crate::agents_relay::ADVISOR_TOOL);
+        }
+        if include_auto_tools {
+            offered.push(crate::agents_relay::AUDIT_RESULT_TOOL);
+            offered.push(crate::agents_relay::HARDENING_RESOLUTION_TOOL);
+        }
+        Some(McpServer {
+            name: crate::agents_relay::SERVER.to_owned(),
+            transport: crate::mcp_config::Transport::Stdio {
+                command: program.to_string_lossy().into_owned(),
+                args: vec![crate::agents_relay::SUBCOMMAND.to_owned()],
+                env: relay.environment_offering("advisor", &offered),
+                cwd: None,
+            },
+            start_timeout: Duration::from_secs(30),
+            // As long as a consultation may take.
+            call_timeout: Duration::from_secs(900),
+        })
     }
 
     /// Uses `helper` as the server an agent consults the advisor through,
@@ -2813,15 +2831,18 @@ impl Bridge {
         } else {
             Vec::new()
         };
-        // With the advisor on, the helper it is consulted through goes with
-        // the work as one more server.
-        let advised = acts
-            && driver.takes_mcp_servers()
-            && self.advises.load(Ordering::Acquire)
-            && self.advisor_helper().is_some_and(|helper| {
-                servers.push(helper);
-                true
-            });
+        // With the advisor or Auto Mode structured audit/hardening tools on,
+        // the GoshCoder MCP helper goes with coding turns (including read-only
+        // audits for structured result submission, never for advisor consultations).
+        let include_advisor = acts && self.advises.load(Ordering::Acquire);
+        let include_auto_tools = role == Role::Coding && self.auto_tools.load(Ordering::Acquire);
+        let advised = driver.takes_mcp_servers()
+            && self
+                .relay_helper(include_advisor, include_auto_tools)
+                .is_some_and(|helper| {
+                    servers.push(helper);
+                    include_advisor
+                });
         // What the session may do without asking changed (the user's
         // choice, or planning began or ended), or the servers that go with
         // it did: the agent is told, or, where it cannot change a session
@@ -3032,19 +3053,45 @@ impl Bridge {
             text = format!("{text}\n\n{ADVISOR_NOTE}");
         }
         // An agent has no plan-submission tool: it is told to answer with
-        // the plan, which GoshCoder then puts up for review.
-        if role == Role::Coding && permissions == Permissions::ReadOnly {
+        // the plan, which GoshCoder then puts up for review (except during internal
+        // Auto Mode audit prompts, which use their own structured audit contract).
+        if role == Role::Coding
+            && permissions == Permissions::ReadOnly
+            && !crate::auto_lifecycle::is_internal_auto_prompt(&text)
+        {
             text = format!("{}\n\n{text}", crate::plannotator::AGENT_PLANNING_NOTE);
         }
-        let effort = if options.thinking_level == llm::THINKING_OFF {
-            ""
+        let mut about_servers = Vec::new();
+        let effort_owned: String = if options.thinking_level.is_empty()
+            || options.thinking_level == llm::THINKING_OFF
+        {
+            String::new()
+        } else if model.reasoning || !model.thinking_level_map.is_empty() {
+            let effective = crate::stream::clamp_thinking_level(model, &options.thinking_level);
+            if effective != options.thinking_level {
+                let supported = crate::stream::supported_thinking_levels(model).join(", ");
+                about_servers.push(format!(
+                    "Requested thinking effort {:?} is not supported by {}/{}; using effective level {:?} (supported: {}).",
+                    options.thinking_level, model.provider, model.id, effective, supported
+                ));
+            }
+            if effective == llm::THINKING_OFF {
+                String::new()
+            } else {
+                model
+                    .thinking_level_map
+                    .get(&effective)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or(&effective)
+                    .to_owned()
+            }
         } else {
-            options.thinking_level.as_str()
+            options.thinking_level.clone()
         };
+        let effort = effort_owned.as_str();
         let session = live.session.as_mut().expect("session opened above");
         // What the user should hear about their MCP servers and this
         // agent, each thing once for a session.
-        let mut about_servers = Vec::new();
         if acts && !configured.is_empty() && !driver.takes_mcp_servers() {
             about_servers.push(format!(
                 "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it.",

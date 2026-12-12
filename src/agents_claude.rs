@@ -1373,11 +1373,26 @@ impl ClaudeSession {
             entries.insert(server.name.clone(), entry);
         }
         // Last, so that nothing takes the helper's name.
+        let mut extra_relay_tools: Vec<String> = Vec::new();
+        if let Some(server) = advised
+            && let Transport::Stdio { env, .. } = &server.transport
+            && let Some(offered) = env.get(agents_relay::TOOLS_ENVIRONMENT)
+        {
+            for tool in offered.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if tool != agents_relay::TOOL && !extra_relay_tools.iter().any(|t| t == tool) {
+                    extra_relay_tools.push(tool.to_owned());
+                }
+            }
+        }
+        if advised.is_some() && extra_relay_tools.is_empty() {
+            extra_relay_tools.push(agents_relay::ADVISOR_TOOL.to_owned());
+        }
         if let Some(helper) = &self.helper {
             let mut helper = helper.clone();
-            if advised.is_some() {
-                helper["env"][agents_relay::TOOLS_ENVIRONMENT] =
-                    json!([agents_relay::TOOL, agents_relay::ADVISOR_TOOL].join(","));
+            if !extra_relay_tools.is_empty() {
+                let mut offered = vec![agents_relay::TOOL.to_owned()];
+                offered.extend(extra_relay_tools.iter().cloned());
+                helper["env"][agents_relay::TOOLS_ENVIRONMENT] = json!(offered.join(","));
             }
             entries.insert(agents_relay::SERVER.to_owned(), helper);
         }
@@ -1396,16 +1411,12 @@ impl ClaudeSession {
                 format!("mcp__{}__{}", agents_relay::SERVER, agents_relay::TOOL),
             ]);
         }
-        // Consulting the advisor changes nothing, and the user turned the
-        // advisor on: it is not a step to ask them about each time.
-        if advised.is_some() {
+        // Consulting the advisor or submitting structured audit/hardening results
+        // does not mutate repo files and is authorized by GoshCoder itself.
+        for tool in &extra_relay_tools {
             asking.extend([
                 "--allowedTools".to_owned(),
-                format!(
-                    "mcp__{}__{}",
-                    agents_relay::SERVER,
-                    agents_relay::ADVISOR_TOOL
-                ),
+                format!("mcp__{}__{tool}", agents_relay::SERVER),
             ]);
         }
         self.asking = asking;

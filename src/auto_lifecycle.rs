@@ -48,8 +48,56 @@ pub const MAX_HISTORY_ENTRIES: usize = 200;
 pub const MAX_ARCHIVED_SESSIONS: usize = 200;
 /// Maximum confirmed audit findings tracked per task.
 pub const MAX_AUDIT_FINDINGS: usize = 100;
+/// Maximum bounded clarification attempts when an auditor returns narrative-only output.
+pub const MAX_AUDIT_CLARIFICATION_ATTEMPTS: u32 = 2;
+/// Native and external-relay tool name for submitting validated independent audit results.
+pub const AUDIT_RESULT_TOOL_NAME: &str = "submit_audit_result";
+/// Native and external-relay tool name for recording verified hardening finding resolutions.
+pub const HARDENING_RESOLUTION_TOOL_NAME: &str = "resolve_audit_findings";
+/// Fenced Markdown code-block info string accepted as a fallback structured audit submission.
+pub const AUDIT_RESULT_FENCE: &str = "goshcoder-audit-result-v1";
+/// Fenced Markdown code-block info string accepted as a fallback hardening resolution submission.
+pub const HARDENING_RESOLUTION_FENCE: &str = "goshcoder-hardening-resolution-v1";
+/// Prefix marking synthetic orchestration prompts injected by Auto Mode so
+/// AdvisorRuntime treats them as internal continuations rather than human replies.
+pub const AUTO_INTERNAL_PROMPT_PREFIX: &str = "[GoshCoder Auto Mode]";
 /// Maximum state file size accepted on load (4 MiB).
 const MAX_STATE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns whether a user-role message is an internal Auto Mode lifecycle prompt
+/// (Stage 1 kickoff, Stage 2 comparison, structured-result clarification, or
+/// hardening directive) rather than a human user reply.
+pub fn is_internal_auto_prompt(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with(AUTO_INTERNAL_PROMPT_PREFIX)
+        || trimmed.starts_with("# INDEPENDENT ENGINEERING AUDIT — STAGE 1")
+        || trimmed.starts_with("# INDEPENDENT ENGINEERING AUDIT — STAGE 2")
+        || trimmed.starts_with(crate::summarizer::HANDOVER_OPEN)
+}
+
+/// Formats the canonical live session label for the active Auto Mode lifecycle
+/// phase and profile so headers, sidebars, and logs never display stale phases.
+pub fn format_active_session_label(
+    phase: LifecyclePhase,
+    profile: &str,
+    paused: bool,
+    pre_pause_phase: Option<LifecyclePhase>,
+) -> String {
+    let prof = if profile.trim().is_empty() {
+        "active"
+    } else {
+        profile.trim()
+    };
+    if paused {
+        if let Some(prev) = pre_pause_phase.filter(|p| *p != LifecyclePhase::Paused) {
+            format!("Auto: Paused [{}] ({prof})", prev.title())
+        } else {
+            format!("Auto: Paused ({prof})")
+        }
+    } else {
+        format!("Auto: {} ({prof})", phase.title())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Lifecycle State Machine (Section 11)
@@ -371,6 +419,808 @@ impl DecisionTrigger {
     }
 }
 
+/// Authoritative governance source that produced an [`OrchestrationPlan`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecisionAuthority {
+    /// Jev recommendation met configured confidence thresholds and passed Rust policy.
+    #[default]
+    JevValidated,
+    /// Mandatory deterministic Rust policy rule acted independently of Jev confidence
+    /// (for example: unresolved blocking audit findings forcing Hardening).
+    DeterministicPolicy,
+    /// Jev recommendation was rejected (low confidence or failure) and a deterministic
+    /// safe fallback was applied.
+    DeterministicFallback,
+    /// Explicit user profile/phase override governed the transition.
+    UserOverride,
+}
+
+impl DecisionAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JevValidated => "jev-validated",
+            Self::DeterministicPolicy => "deterministic-policy",
+            Self::DeterministicFallback => "deterministic-fallback",
+            Self::UserOverride => "user-override",
+        }
+    }
+}
+
+/// Authoritative lifecycle status of an independent engineering audit.
+///
+/// An empty findings list is NEVER automatically interpreted as [`Self::CompletedClean`]:
+/// only an explicitly validated clean submission may reach `CompletedClean`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuditCompletionStatus {
+    #[default]
+    InProgress,
+    Incomplete,
+    Interrupted,
+    ResultUnavailable,
+    ResultMalformed,
+    CompletedWithConfirmedFindings,
+    CompletedClean,
+    CompletedWithSuspectedFindings,
+    AwaitingReview,
+}
+
+impl AuditCompletionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in-progress",
+            Self::Incomplete => "incomplete",
+            Self::Interrupted => "interrupted",
+            Self::ResultUnavailable => "result-unavailable",
+            Self::ResultMalformed => "result-malformed",
+            Self::CompletedWithConfirmedFindings => "completed-with-confirmed-findings",
+            Self::CompletedClean => "completed-clean",
+            Self::CompletedWithSuspectedFindings => "completed-with-suspected-findings",
+            Self::AwaitingReview => "awaiting-review",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::InProgress => "Audit in progress",
+            Self::Incomplete => "Audit incomplete",
+            Self::Interrupted => "Audit interrupted",
+            Self::ResultUnavailable => "Audit result unavailable",
+            Self::ResultMalformed => "Audit result malformed",
+            Self::CompletedWithConfirmedFindings => "Completed with confirmed findings",
+            Self::CompletedClean => "Completed clean (no confirmed findings)",
+            Self::CompletedWithSuspectedFindings => "Completed with unresolved suspected findings",
+            Self::AwaitingReview => "Awaiting mandatory independent review",
+        }
+    }
+
+    pub fn parse_submission(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+        match norm.as_str() {
+            "completed-clean" | "clean" | "no-confirmed-findings" => Some(Self::CompletedClean),
+            "completed-with-confirmed-findings" | "confirmed-findings" | "findings-confirmed" => {
+                Some(Self::CompletedWithConfirmedFindings)
+            }
+            "completed-with-suspected-findings" | "suspected-findings" => {
+                Some(Self::CompletedWithSuspectedFindings)
+            }
+            "incomplete" => Some(Self::Incomplete),
+            "interrupted" => Some(Self::Interrupted),
+            "awaiting-review" => Some(Self::AwaitingReview),
+            _ => None,
+        }
+    }
+
+    pub const fn is_valid_submitted_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::CompletedClean
+                | Self::CompletedWithConfirmedFindings
+                | Self::CompletedWithSuspectedFindings
+        )
+    }
+}
+
+/// Severity classification for structured independent audit findings.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum FindingSeverity {
+    Info,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl FindingSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "critical" | "blocker" | "sev0" | "p0" => Some(Self::Critical),
+            "high" | "severe" | "sev1" | "p1" => Some(Self::High),
+            "medium" | "moderate" | "sev2" | "p2" => Some(Self::Medium),
+            "low" | "minor" | "sev3" | "p3" => Some(Self::Low),
+            "info" | "informational" | "note" => Some(Self::Info),
+            _ => None,
+        }
+    }
+
+    /// Critical, high, and medium confirmed defects block ordinary feature development
+    /// and require feature-freeze hardening.
+    pub const fn is_blocking(self) -> bool {
+        matches!(self, Self::Critical | Self::High | Self::Medium)
+    }
+}
+
+/// One structured finding submitted as part of an [`AuditResultRecord`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StructuredAuditFinding {
+    pub finding_id: String,
+    pub severity: FindingSeverity,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_components: Vec<String>,
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub required_corrective_work: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_requirements: Vec<String>,
+    #[serde(default = "default_true")]
+    pub confirmed: bool,
+    #[serde(default = "default_true")]
+    pub blocking: bool,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution_evidence: String,
+}
+
+/// Authoritative persisted record of an independent engineering audit cycle.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuditResultRecord {
+    pub audit_id: String,
+    pub stage: u8,
+    pub source_revision: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_reviewed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_findings: Vec<StructuredAuditFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspected_findings: Vec<StructuredAuditFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roadmap_recommendations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_corrective_work: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outstanding_review_requirements: Vec<String>,
+    pub requires_hardening: bool,
+    pub status: AuditCompletionStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submitted_via: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_errors: Vec<String>,
+    pub advisor_review_completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_review_consultation_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_narrative_excerpt: String,
+    pub clarification_attempts: u32,
+    pub submitted_at_ms: i64,
+}
+
+impl AuditResultRecord {
+    pub fn new_in_progress(audit_id: String, stage: u8, source_revision: String) -> Self {
+        Self {
+            audit_id,
+            stage,
+            source_revision,
+            status: AuditCompletionStatus::InProgress,
+            ..Self::default()
+        }
+    }
+
+    pub fn open_blocking_count(&self) -> usize {
+        self.confirmed_findings
+            .iter()
+            .filter(|f| f.confirmed && f.blocking && !f.resolved)
+            .count()
+    }
+
+    pub fn open_confirmed_count(&self) -> usize {
+        self.confirmed_findings
+            .iter()
+            .filter(|f| f.confirmed && !f.resolved)
+            .count()
+    }
+
+    pub fn open_suspected_count(&self) -> usize {
+        self.suspected_findings
+            .iter()
+            .filter(|f| !f.resolved)
+            .count()
+    }
+
+    pub fn has_blocking_findings(&self) -> bool {
+        self.open_blocking_count() > 0
+            || (self.requires_hardening && self.open_confirmed_count() > 0)
+    }
+
+    /// Compact structured summary safe for sending to Jev and displaying in UI.
+    pub fn compact_summary(&self) -> String {
+        let mut parts = vec![format!(
+            "auditId={}, stage={}, status={}, rev={}",
+            self.audit_id,
+            self.stage,
+            self.status.as_str(),
+            if self.source_revision.is_empty() {
+                "unknown"
+            } else {
+                &self.source_revision
+            }
+        )];
+        if !self.confirmed_findings.is_empty() {
+            let ids: Vec<String> = self
+                .confirmed_findings
+                .iter()
+                .take(12)
+                .map(|f| {
+                    format!(
+                        "{}({}{})",
+                        f.finding_id,
+                        f.severity.as_str(),
+                        if f.resolved { ",resolved" } else { "" }
+                    )
+                })
+                .collect();
+            parts.push(format!("confirmed=[{}]", ids.join(", ")));
+        }
+        if !self.suspected_findings.is_empty() {
+            let ids: Vec<String> = self
+                .suspected_findings
+                .iter()
+                .take(8)
+                .map(|f| format!("{}({})", f.finding_id, f.severity.as_str()))
+                .collect();
+            parts.push(format!("suspected=[{}]", ids.join(", ")));
+        }
+        if !self.roadmap_recommendations.is_empty() {
+            parts.push(format!(
+                "roadmapItems={}",
+                self.roadmap_recommendations.len()
+            ));
+        }
+        if self.requires_hardening {
+            parts.push("requiresHardening=true".to_owned());
+        }
+        if !self.outstanding_review_requirements.is_empty() {
+            parts.push(format!(
+                "outstandingReviews={}",
+                self.outstanding_review_requirements.len()
+            ));
+        }
+        if !self.validation_errors.is_empty() {
+            parts.push(format!(
+                "validationErrors={}",
+                self.validation_errors.join("; ")
+            ));
+        }
+        parts.join(" | ")
+    }
+}
+
+/// Wire payload for one finding inside [`AuditResultSubmission`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuditFindingSubmission {
+    #[serde(alias = "id", alias = "finding_id")]
+    pub finding_id: String,
+    pub severity: String,
+    #[serde(alias = "title", alias = "description")]
+    pub summary: String,
+    #[serde(default, alias = "affected_components", alias = "components")]
+    pub affected_components: Vec<String>,
+    pub evidence: String,
+    #[serde(default, alias = "required_corrective_work", alias = "correctiveWork")]
+    pub required_corrective_work: String,
+    #[serde(default, alias = "verification_requirements")]
+    pub verification_requirements: Vec<String>,
+    #[serde(default)]
+    pub blocking: Option<bool>,
+}
+
+/// Wire payload submitted via `submit_audit_result`, fenced JSON block, or CLI recovery.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuditResultSubmission {
+    #[serde(default, alias = "audit_id")]
+    pub audit_id: Option<String>,
+    #[serde(default)]
+    pub stage: Option<u8>,
+    #[serde(default, alias = "source_revision", alias = "revision")]
+    pub source_revision: Option<String>,
+    #[serde(default, alias = "scope_reviewed", alias = "scope")]
+    pub scope_reviewed: Vec<String>,
+    #[serde(default, alias = "confirmed_findings")]
+    pub confirmed_findings: Vec<AuditFindingSubmission>,
+    #[serde(default, alias = "suspected_findings")]
+    pub suspected_findings: Vec<AuditFindingSubmission>,
+    #[serde(
+        default,
+        alias = "roadmap_recommendations",
+        alias = "nonDefectRecommendations"
+    )]
+    pub roadmap_recommendations: Vec<String>,
+    #[serde(default, alias = "required_corrective_work")]
+    pub required_corrective_work: Vec<String>,
+    #[serde(default, alias = "verification_requirements", alias = "exitCriteria")]
+    pub verification_requirements: Vec<String>,
+    #[serde(default, alias = "outstanding_review_requirements")]
+    pub outstanding_review_requirements: Vec<String>,
+    #[serde(default, alias = "requires_hardening")]
+    pub requires_hardening: Option<bool>,
+    #[serde(default, alias = "completion_status", alias = "status")]
+    pub completion_status: String,
+}
+
+/// Wire payload submitted via `resolve_audit_findings` during feature-freeze hardening.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HardeningResolutionSubmission {
+    #[serde(default, alias = "resolved_finding_ids", alias = "findingIds")]
+    pub resolved_finding_ids: Vec<String>,
+    #[serde(default, alias = "resolution_evidence", alias = "evidence")]
+    pub resolution_evidence: String,
+    #[serde(default, alias = "verification_summary")]
+    pub verification_summary: String,
+    #[serde(default, alias = "resolve_all")]
+    pub resolve_all: bool,
+}
+
+/// Deterministically validates a structured [`AuditResultSubmission`] and turns
+/// it into an authoritative [`AuditResultRecord`].
+///
+/// Never assumes an empty findings list implies a clean audit; rejects missing
+/// status, contradictory clean claims, malformed severities, duplicate finding
+/// IDs, and findings lacking concrete evidence.
+pub fn validate_audit_result_submission(
+    submission: &AuditResultSubmission,
+    default_audit_id: &str,
+    default_stage: u8,
+    actual_source_revision: &str,
+    submitted_via: &str,
+    prior_record: Option<&AuditResultRecord>,
+) -> std::result::Result<AuditResultRecord, Vec<String>> {
+    let mut errors = Vec::new();
+    let raw_status = submission.completion_status.trim();
+    if raw_status.is_empty() {
+        errors.push(
+            "missing required explicit `completionStatus` (must be one of: completed-clean, completed-with-confirmed-findings, completed-with-suspected-findings, incomplete)"
+                .to_owned(),
+        );
+    }
+    let parsed_status = AuditCompletionStatus::parse_submission(raw_status);
+    if !raw_status.is_empty() && parsed_status.is_none() {
+        errors.push(format!(
+            "unrecognized `completionStatus` {raw_status:?}; expected completed-clean, completed-with-confirmed-findings, completed-with-suspected-findings, or incomplete"
+        ));
+    }
+
+    let scope_reviewed: Vec<String> = submission
+        .scope_reviewed
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if scope_reviewed.is_empty() {
+        errors.push(
+            "`scopeReviewed` must list at least one concrete file, subsystem, or artifact reviewed"
+                .to_owned(),
+        );
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut confirmed_findings = Vec::new();
+    for (idx, item) in submission.confirmed_findings.iter().enumerate() {
+        let Some(sev) = FindingSeverity::parse(&item.severity) else {
+            errors.push(format!(
+                "confirmedFindings[{idx}] has invalid severity {:?} (expected critical, high, medium, low, or info)",
+                item.severity
+            ));
+            continue;
+        };
+        let fid = if item.finding_id.trim().is_empty() {
+            format!("F-{:02}", idx + 1)
+        } else {
+            item.finding_id.trim().to_owned()
+        };
+        let norm_id = fid.to_ascii_lowercase();
+        if !seen_ids.insert(norm_id) {
+            errors.push(format!(
+                "duplicate finding identifier {fid:?} across audit findings"
+            ));
+            continue;
+        }
+        let summary = item.summary.trim().to_owned();
+        if summary.is_empty() {
+            errors.push(format!("confirmed finding {fid:?} is missing `summary`"));
+        }
+        let evidence = item.evidence.trim().to_owned();
+        let components: Vec<String> = item
+            .affected_components
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if evidence.is_empty() && components.is_empty() {
+            errors.push(format!(
+                "confirmed finding {fid:?} must include concrete `evidence` or `affectedComponents`"
+            ));
+        }
+        // Deterministic safety invariant: Critical and High confirmed defects are ALWAYS blocking,
+        // even if a model attempts to mark blocking=false. Medium defaults to blocking.
+        let blocking = match sev {
+            FindingSeverity::Critical | FindingSeverity::High => true,
+            FindingSeverity::Medium => item.blocking.unwrap_or(true),
+            FindingSeverity::Low | FindingSeverity::Info => item.blocking.unwrap_or(false),
+        };
+        confirmed_findings.push(StructuredAuditFinding {
+            finding_id: fid,
+            severity: sev,
+            summary,
+            affected_components: components,
+            evidence,
+            required_corrective_work: item.required_corrective_work.trim().to_owned(),
+            verification_requirements: item
+                .verification_requirements
+                .iter()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            confirmed: true,
+            blocking,
+            resolved: false,
+            resolution_evidence: String::new(),
+        });
+    }
+
+    let mut suspected_findings = Vec::new();
+    for (idx, item) in submission.suspected_findings.iter().enumerate() {
+        let Some(sev) = FindingSeverity::parse(&item.severity) else {
+            errors.push(format!(
+                "suspectedFindings[{idx}] has invalid severity {:?}",
+                item.severity
+            ));
+            continue;
+        };
+        let fid = if item.finding_id.trim().is_empty() {
+            format!("S-{:02}", idx + 1)
+        } else {
+            item.finding_id.trim().to_owned()
+        };
+        let norm_id = fid.to_ascii_lowercase();
+        if !seen_ids.insert(norm_id) {
+            errors.push(format!(
+                "duplicate finding identifier {fid:?} across audit findings"
+            ));
+            continue;
+        }
+        let summary = item.summary.trim().to_owned();
+        if summary.is_empty() {
+            errors.push(format!("suspected finding {fid:?} is missing `summary`"));
+        }
+        suspected_findings.push(StructuredAuditFinding {
+            finding_id: fid,
+            severity: sev,
+            summary,
+            affected_components: item
+                .affected_components
+                .iter()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .collect(),
+            evidence: item.evidence.trim().to_owned(),
+            required_corrective_work: item.required_corrective_work.trim().to_owned(),
+            verification_requirements: item
+                .verification_requirements
+                .iter()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            confirmed: false,
+            blocking: false,
+            resolved: false,
+            resolution_evidence: String::new(),
+        });
+    }
+
+    let has_blocking = confirmed_findings.iter().any(|f| f.blocking);
+    let declared_hardening = submission.requires_hardening.unwrap_or(false);
+
+    if let Some(status) = parsed_status {
+        match status {
+            AuditCompletionStatus::CompletedClean => {
+                if !confirmed_findings.is_empty() {
+                    errors.push(format!(
+                        "contradictory audit result: declared `completed-clean` while {} confirmed finding(s) are present",
+                        confirmed_findings.len()
+                    ));
+                }
+                if !suspected_findings.is_empty() {
+                    errors.push(format!(
+                        "contradictory audit result: declared `completed-clean` while {} unresolved suspected finding(s) are present",
+                        suspected_findings.len()
+                    ));
+                }
+                if declared_hardening {
+                    errors.push(
+                        "contradictory audit result: declared `completed-clean` while `requiresHardening` is true"
+                            .to_owned(),
+                    );
+                }
+            }
+            AuditCompletionStatus::CompletedWithConfirmedFindings
+                if confirmed_findings.is_empty() =>
+            {
+                errors.push(
+                    "declared `completed-with-confirmed-findings` with an empty `confirmedFindings` list"
+                        .to_owned(),
+                );
+            }
+            AuditCompletionStatus::CompletedWithSuspectedFindings
+                if suspected_findings.is_empty() && confirmed_findings.is_empty() =>
+            {
+                errors.push(
+                    "declared `completed-with-suspected-findings` with no suspected findings listed"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let requested_status = parsed_status.expect("validated non-empty");
+    let effective_requires_hardening = has_blocking || declared_hardening;
+    let effective_status = if requested_status == AuditCompletionStatus::Incomplete {
+        AuditCompletionStatus::Incomplete
+    } else if !confirmed_findings.is_empty() {
+        AuditCompletionStatus::CompletedWithConfirmedFindings
+    } else if !suspected_findings.is_empty() {
+        AuditCompletionStatus::CompletedWithSuspectedFindings
+    } else {
+        requested_status
+    };
+
+    let audit_id = submission
+        .audit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_audit_id.to_owned());
+    let stage = submission
+        .stage
+        .filter(|s| matches!(s, 1 | 2))
+        .unwrap_or(default_stage);
+    let source_revision = submission
+        .source_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| actual_source_revision.to_owned());
+
+    Ok(AuditResultRecord {
+        audit_id,
+        stage,
+        source_revision,
+        scope_reviewed,
+        confirmed_findings,
+        suspected_findings,
+        roadmap_recommendations: submission
+            .roadmap_recommendations
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        required_corrective_work: submission
+            .required_corrective_work
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        verification_requirements: submission
+            .verification_requirements
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        outstanding_review_requirements: submission
+            .outstanding_review_requirements
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        requires_hardening: effective_requires_hardening,
+        status: effective_status,
+        submitted_via: submitted_via.to_owned(),
+        validation_errors: Vec::new(),
+        advisor_review_completed: prior_record.is_some_and(|p| p.advisor_review_completed),
+        advisor_review_consultation_id: prior_record.and_then(|p| p.advisor_review_consultation_id),
+        raw_narrative_excerpt: prior_record
+            .map(|p| p.raw_narrative_excerpt.clone())
+            .unwrap_or_default(),
+        clarification_attempts: prior_record.map_or(0, |p| p.clarification_attempts),
+        submitted_at_ms: now_millis(),
+    })
+}
+
+/// Extracts the last fenced structured JSON payload with the given fence tag
+/// (e.g., ```` ```goshcoder-audit-result-v1 ... ``` ````) from model text.
+pub fn extract_fenced_block<'a>(text: &'a str, fence_tag: &str) -> Option<&'a str> {
+    let mut offset = 0usize;
+    let bytes = text.as_bytes();
+    let mut matched = None;
+    while offset < text.len() {
+        let line_end = text[offset..]
+            .find('\n')
+            .map(|i| offset + i)
+            .unwrap_or(text.len());
+        let line = text[offset..line_end].trim();
+        let next_offset = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            text.len()
+        };
+        if let Some(rest) = line.strip_prefix("```") {
+            let tag = rest.split_whitespace().next().unwrap_or("");
+            if tag.eq_ignore_ascii_case(fence_tag) {
+                let body_start = next_offset;
+                let mut scan = body_start;
+                while scan < text.len() {
+                    let end = text[scan..]
+                        .find('\n')
+                        .map(|i| scan + i)
+                        .unwrap_or(text.len());
+                    if text[scan..end].trim() == "```" {
+                        matched = Some(text[body_start..scan].trim());
+                        offset = if end < bytes.len() {
+                            end + 1
+                        } else {
+                            text.len()
+                        };
+                        break;
+                    }
+                    scan = if end < bytes.len() {
+                        end + 1
+                    } else {
+                        text.len()
+                    };
+                }
+                if scan >= text.len() {
+                    break;
+                }
+                continue;
+            }
+        }
+        offset = next_offset;
+    }
+    matched
+}
+
+pub fn extract_fenced_audit_result(text: &str) -> Option<&str> {
+    extract_fenced_block(text, AUDIT_RESULT_FENCE)
+        .or_else(|| extract_fenced_block(text, "goshcoder-audit-result"))
+}
+
+pub fn extract_fenced_hardening_resolution(text: &str) -> Option<&str> {
+    extract_fenced_block(text, HARDENING_RESOLUTION_FENCE)
+        .or_else(|| extract_fenced_block(text, "goshcoder-hardening-resolution"))
+}
+
+/// JSON Schema for the `submit_audit_result` native and MCP-relay tool.
+pub fn audit_result_tool_parameters() -> Value {
+    let finding_schema = json!({
+        "type": "object",
+        "properties": {
+            "findingId": {"type": "string", "description": "Unique finding identifier such as F-01"},
+            "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+            "summary": {"type": "string", "description": "Concise defect description"},
+            "affectedComponents": {"type": "array", "items": {"type": "string"}},
+            "evidence": {"type": "string", "description": "Concrete file, symbol, line, or test evidence"},
+            "requiredCorrectiveWork": {"type": "string"},
+            "verificationRequirements": {"type": "array", "items": {"type": "string"}},
+            "blocking": {"type": "boolean"}
+        },
+        "required": ["findingId", "severity", "summary", "evidence"]
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "auditId": {"type": "string"},
+            "stage": {"type": "integer", "enum": [1, 2]},
+            "sourceRevision": {"type": "string"},
+            "scopeReviewed": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Concrete files, subsystems, or tests reviewed"
+            },
+            "confirmedFindings": {"type": "array", "items": finding_schema},
+            "suspectedFindings": {"type": "array", "items": finding_schema},
+            "roadmapRecommendations": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Non-defect strategic or roadmap recommendations"
+            },
+            "requiredCorrectiveWork": {"type": "array", "items": {"type": "string"}},
+            "verificationRequirements": {"type": "array", "items": {"type": "string"}},
+            "outstandingReviewRequirements": {"type": "array", "items": {"type": "string"}},
+            "requiresHardening": {"type": "boolean"},
+            "completionStatus": {
+                "type": "string",
+                "enum": [
+                    "completed-clean",
+                    "completed-with-confirmed-findings",
+                    "completed-with-suspected-findings",
+                    "incomplete"
+                ]
+            }
+        },
+        "required": ["scopeReviewed", "completionStatus"]
+    })
+}
+
+/// JSON Schema for the `resolve_audit_findings` native and MCP-relay tool.
+pub fn hardening_resolution_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "resolvedFindingIds": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of confirmed finding IDs (e.g. F-01, F-02) resolved with fresh verification"
+            },
+            "resolveAll": {
+                "type": "boolean",
+                "description": "Mark all open confirmed findings resolved when all verification exit criteria pass"
+            },
+            "resolutionEvidence": {
+                "type": "string",
+                "description": "Concrete summary of commits, diffs, and fixes addressing the findings"
+            },
+            "verificationSummary": {
+                "type": "string",
+                "description": "Concrete summary of fresh passing tests/checks run after fixes"
+            }
+        },
+        "required": ["resolutionEvidence"]
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Compact, minimal, non-secret engineering state sent to Jev (Sections 7, 22, 28).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -390,6 +1240,10 @@ pub struct ClassificationInput {
     pub unproductive_turns: u32,
     pub active_context_percent: Option<u8>,
     pub has_unresolved_objections: bool,
+    #[serde(default)]
+    pub advisor_review_pending: bool,
+    #[serde(default)]
+    pub advisor_paused: bool,
     pub has_failed_checks: bool,
     #[serde(default)]
     pub has_fresh_passing_checks: bool,
@@ -397,6 +1251,20 @@ pub struct ClassificationInput {
     pub waiting_on_external_process: bool,
     pub provider_unavailable: bool,
     pub elapsed_minutes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_status: Option<String>,
+    #[serde(default)]
+    pub open_audit_findings_count: usize,
+    #[serde(default)]
+    pub blocking_audit_findings_count: usize,
+    #[serde(default)]
+    pub suspected_audit_findings_count: usize,
+    #[serde(default)]
+    pub audit_requires_hardening: bool,
+    #[serde(default)]
+    pub audit_advisor_review_completed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audit_summary: String,
     pub explicit_user_constraints: Vec<String>,
     pub state_version: String,
 }
@@ -407,6 +1275,7 @@ impl ClassificationInput {
         let msg: String = self.user_message.chars().take(6_000).collect();
         let obj: String = self.active_objective.chars().take(1_000).collect();
         let proj: String = self.project_summary.chars().take(1_500).collect();
+        let audit_sum: String = self.audit_summary.chars().take(2_500).collect();
         json!({
             "trigger": self.trigger,
             "userMessage": msg,
@@ -424,11 +1293,22 @@ impl ClassificationInput {
                 "summary": proj,
                 "changedFilesCount": self.changed_files_count
             },
+            "audit": {
+                "status": self.audit_status,
+                "openFindingsCount": self.open_audit_findings_count,
+                "blockingFindingsCount": self.blocking_audit_findings_count,
+                "suspectedFindingsCount": self.suspected_audit_findings_count,
+                "requiresHardening": self.audit_requires_hardening,
+                "advisorReviewCompleted": self.audit_advisor_review_completed,
+                "summary": audit_sum
+            },
             "runtimeHealth": {
                 "consecutiveFailures": self.consecutive_failures,
                 "unproductiveTurns": self.unproductive_turns,
                 "activeContextPercent": self.active_context_percent,
                 "hasUnresolvedObjections": self.has_unresolved_objections,
+                "advisorReviewPending": self.advisor_review_pending,
+                "advisorPaused": self.advisor_paused,
                 "hasFailedChecks": self.has_failed_checks,
                 "hasFreshPassingChecks": self.has_fresh_passing_checks,
                 "hasPendingBackgroundChecks": self.has_pending_background_checks,
@@ -442,7 +1322,7 @@ impl ClassificationInput {
 
 /// Classification + policy-validated orchestration recommendation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct OrchestrationPlan {
     pub trigger: DecisionTrigger,
     pub is_continuation: bool,
@@ -453,6 +1333,18 @@ pub struct OrchestrationPlan {
     pub overall_confidence: f64,
     pub category_confidence: f64,
     pub complexity_confidence: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_confidence: Option<f64>,
+    #[serde(default)]
+    pub decision_authority: DecisionAuthority,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jev_recommendation_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confidence_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_threshold: Option<f64>,
     pub recommended_profile: Option<String>,
     pub effective_profile: Option<String>,
     pub target_phase: LifecyclePhase,
@@ -486,6 +1378,12 @@ impl Default for OrchestrationPlan {
             overall_confidence: 1.0,
             category_confidence: 1.0,
             complexity_confidence: 1.0,
+            profile_confidence: None,
+            context_confidence: None,
+            decision_authority: DecisionAuthority::JevValidated,
+            jev_recommendation_status: "accepted".to_owned(),
+            confidence_kind: "initial-classification".to_owned(),
+            applied_threshold: None,
             recommended_profile: None,
             effective_profile: None,
             target_phase: LifecyclePhase::Implementation,
@@ -509,6 +1407,36 @@ impl Default for OrchestrationPlan {
     }
 }
 
+impl OrchestrationPlan {
+    /// Returns the canonical policy outcome label recorded in decision history,
+    /// accurately distinguishing accepted Jev decisions from deterministic policy
+    /// actions and rejected low-confidence fallbacks.
+    pub fn canonical_policy_outcome(&self) -> &'static str {
+        if self.pause_required {
+            if self.jev_recommendation_status == "rejected-low-confidence" {
+                "paused-low-confidence"
+            } else {
+                "paused"
+            }
+        } else if !self.rejections.is_empty() {
+            "rejected"
+        } else {
+            match self.decision_authority {
+                DecisionAuthority::DeterministicPolicy => "deterministic-policy",
+                DecisionAuthority::DeterministicFallback => {
+                    if self.jev_recommendation_status == "rejected-low-confidence" {
+                        "fallback-low-confidence"
+                    } else {
+                        "deterministic-fallback"
+                    }
+                }
+                DecisionAuthority::UserOverride => "user-override",
+                DecisionAuthority::JevValidated => "accepted",
+            }
+        }
+    }
+}
+
 /// One recorded entry in the bounded decision & transition history (Section 24).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -521,6 +1449,14 @@ pub struct DecisionHistoryEntry {
     pub risk: String,
     pub selected_profile: String,
     pub confidence: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confidence_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_threshold: Option<f64>,
+    #[serde(default)]
+    pub decision_authority: DecisionAuthority,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jev_recommendation_status: String,
     pub policy_outcome: String,
     pub from_phase: String,
     pub to_phase: String,
@@ -543,6 +1479,10 @@ impl Default for DecisionHistoryEntry {
             risk: "low".to_owned(),
             selected_profile: String::new(),
             confidence: 0.0,
+            confidence_kind: String::new(),
+            applied_threshold: None,
+            decision_authority: DecisionAuthority::JevValidated,
+            jev_recommendation_status: String::new(),
             policy_outcome: String::new(),
             from_phase: String::new(),
             to_phase: String::new(),
@@ -571,14 +1511,47 @@ pub struct ArchivedSessionRecord {
 }
 
 /// Confirmed finding recorded during an independent audit.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AuditFinding {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub finding_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub audit_id: String,
     pub severity: String,
     pub summary: String,
     pub evidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub required_corrective_work: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_requirements: Vec<String>,
+    #[serde(default = "default_true")]
+    pub blocking: bool,
     pub resolved: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution_evidence: String,
+}
+
+impl Default for AuditFinding {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            finding_id: String::new(),
+            audit_id: String::new(),
+            severity: "medium".to_owned(),
+            summary: String::new(),
+            evidence: String::new(),
+            affected_components: Vec::new(),
+            required_corrective_work: String::new(),
+            verification_requirements: Vec::new(),
+            blocking: true,
+            resolved: false,
+            resolution_evidence: String::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +1673,29 @@ pub struct PersistedAutoState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_prior_handover: Option<HandoverV1>,
     pub audit_stage1_report: Option<String>,
+    /// Authoritative structured state of the current independent audit cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_audit: Option<AuditResultRecord>,
+    /// Last completed validated audit result preserved for reporting & recovery diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_audit_result: Option<AuditResultRecord>,
+    /// Advisor consultation count watermark when the current audit entered Stage 1/2
+    /// so we can deterministically verify that mandatory audit review actually occurred.
+    #[serde(default)]
+    pub audit_start_advisor_consultations: u32,
+    /// Name of an existing Ralph loop temporarily suspended while an audit, hardening,
+    /// or other non-Ralph phase executes so iteration counts and objectives are preserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_ralph_loop: Option<String>,
+    /// Remembers that the overarching engineering mission authorizes Ralph loop execution
+    /// once sustained implementation begins (for example, when a mission starts with an
+    /// initial independent audit whose audit profile has `ralphEnabled: false`).
+    #[serde(default)]
+    pub ralph_mission_authorized: bool,
+    /// Diagnostic note set when loading a legacy 2.3.1 state showing an unvalidated
+    /// `audit-complete -> implementation` transition with no structured audit result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inconsistent_audit_notice: Option<String>,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
     pub history: VecDeque<DecisionHistoryEntry>,
@@ -751,6 +1747,12 @@ impl Default for PersistedAutoState {
             last_handover: None,
             audit_prior_handover: None,
             audit_stage1_report: None,
+            active_audit: None,
+            last_audit_result: None,
+            audit_start_advisor_consultations: 0,
+            suspended_ralph_loop: None,
+            ralph_mission_authorized: false,
+            inconsistent_audit_notice: None,
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
             history: VecDeque::new(),
@@ -788,17 +1790,103 @@ impl PersistedAutoState {
         }
         let id = self.next_finding_id;
         self.next_finding_id = self.next_finding_id.saturating_add(1);
+        let blocking = FindingSeverity::parse(&severity)
+            .map(FindingSeverity::is_blocking)
+            .unwrap_or(true);
         self.audit_findings.push(AuditFinding {
             id,
+            finding_id: format!("F-{id:02}"),
+            audit_id: self
+                .active_audit
+                .as_ref()
+                .map(|a| a.audit_id.clone())
+                .unwrap_or_default(),
             severity,
             summary,
             evidence,
+            affected_components: Vec::new(),
+            required_corrective_work: String::new(),
+            verification_requirements: Vec::new(),
+            blocking,
             resolved: false,
+            resolution_evidence: String::new(),
         });
+    }
+
+    /// Synchronizes validated confirmed findings from an [`AuditResultRecord`]
+    /// into `self.audit_findings` without duplicating existing finding IDs for
+    /// the same audit cycle.
+    pub fn sync_audit_findings_from_result(&mut self, result: &AuditResultRecord) {
+        // Remove prior unresolved entries from the same audit_id on resubmission
+        // so resubmitting a revised Stage 2 audit replaces cleanly without duplicates.
+        if !result.audit_id.is_empty() {
+            self.audit_findings
+                .retain(|existing| existing.audit_id != result.audit_id || existing.resolved);
+        }
+        for finding in &result.confirmed_findings {
+            if self.audit_findings.len() >= MAX_AUDIT_FINDINGS {
+                if let Some(idx) = self.audit_findings.iter().position(|f| f.resolved) {
+                    self.audit_findings.remove(idx);
+                } else {
+                    self.audit_findings.remove(0);
+                }
+            }
+            let id = self.next_finding_id;
+            self.next_finding_id = self.next_finding_id.saturating_add(1);
+            self.audit_findings.push(AuditFinding {
+                id,
+                finding_id: finding.finding_id.clone(),
+                audit_id: result.audit_id.clone(),
+                severity: finding.severity.as_str().to_owned(),
+                summary: finding.summary.clone(),
+                evidence: finding.evidence.clone(),
+                affected_components: finding.affected_components.clone(),
+                required_corrective_work: finding.required_corrective_work.clone(),
+                verification_requirements: finding.verification_requirements.clone(),
+                blocking: finding.blocking,
+                resolved: finding.resolved,
+                resolution_evidence: finding.resolution_evidence.clone(),
+            });
+        }
     }
 
     pub fn open_audit_findings_count(&self) -> usize {
         self.audit_findings.iter().filter(|f| !f.resolved).count()
+    }
+
+    pub fn open_blocking_findings_count(&self) -> usize {
+        self.audit_findings
+            .iter()
+            .filter(|f| !f.resolved && f.blocking)
+            .count()
+    }
+
+    /// Detects whether a persisted state (for example from GoshCoder 2.3.1) shows
+    /// an unvalidated `audit-complete -> implementation` transition that declared
+    /// the audit clean with zero structured audit result recorded.
+    pub fn detect_inconsistent_231_audit(&self) -> Option<String> {
+        if self.last_audit_result.is_some()
+            || self
+                .active_audit
+                .as_ref()
+                .is_some_and(|a| a.status.is_valid_submitted_outcome())
+        {
+            return None;
+        }
+        let suspect = self.history.iter().rev().find(|entry| {
+            entry.trigger == DecisionTrigger::AuditComplete.as_str()
+                && entry.to_phase == LifecyclePhase::Implementation.as_str()
+                && entry.rationale.to_ascii_lowercase().contains("audit clean")
+        })?;
+        Some(format!(
+            "Detected unvalidated audit-complete transition #{} ({} -> {}, profile {} -> {}, conf {:.0}%) from a prior session with no structured audit result recorded. Original audit transcript and Stage-1 report were preserved; run `/auto audit recover` to re-enter Independent Audit Stage 2 and submit a validated audit result before resuming feature work.",
+            suspect.id,
+            suspect.from_phase,
+            suspect.to_phase,
+            suspect.from_profile,
+            suspect.to_profile,
+            suspect.confidence * 100.0
+        ))
     }
 
     /// Deterministically recovers any interrupted transactional switch on restart.
@@ -931,6 +2019,9 @@ pub fn load_workspace_state(
             }
             if state.audit_findings.len() > MAX_AUDIT_FINDINGS {
                 state.audit_findings.truncate(MAX_AUDIT_FINDINGS);
+            }
+            if state.inconsistent_audit_notice.is_none() {
+                state.inconsistent_audit_notice = state.detect_inconsistent_231_audit();
             }
             (state, None)
         }
@@ -1674,6 +2765,14 @@ pub fn validate_initial_response(
     };
 
     let overall_confidence = category_conf.min(complexity_conf);
+    let profile_confidence = response
+        .answers
+        .get("recommended_profile")
+        .map(Answer::effective_confidence);
+    let context_confidence = response
+        .answers
+        .get("context_strategy")
+        .map(Answer::effective_confidence);
     let mut low_confidence = category_refused
         || category_fits_p < settings.decision.noul_no_threshold
         || overall_confidence < settings.decision.confidence_threshold;
@@ -1702,6 +2801,12 @@ pub fn validate_initial_response(
             overall_confidence,
             category_confidence: category_conf,
             complexity_confidence: complexity_conf,
+            profile_confidence,
+            context_confidence,
+            decision_authority: DecisionAuthority::JevValidated,
+            jev_recommendation_status: "accepted".to_owned(),
+            confidence_kind: "initial-classification".to_owned(),
+            applied_threshold: Some(settings.decision.confidence_threshold),
             recommended_profile: current_profile.clone(),
             effective_profile: current_profile,
             target_phase: if state.phase == LifecyclePhase::Idle {
@@ -1784,6 +2889,11 @@ pub fn validate_initial_response(
         LifecyclePhase::IndependentAuditStage1 | LifecyclePhase::Hardening
     ) || context_strategy == ContextStrategy::FreshSession
         || complexity >= 5;
+    let applied_threshold = if is_high_impact {
+        settings.decision.high_impact_confidence_threshold
+    } else {
+        settings.decision.confidence_threshold
+    };
     if is_high_impact && overall_confidence < settings.decision.high_impact_confidence_threshold {
         low_confidence = true;
         warnings.push(format!(
@@ -1815,7 +2925,11 @@ pub fn validate_initial_response(
         rationale_parts.push(format!("matched rubric rule {:?}", rule.name));
     }
 
+    let mut decision_authority = DecisionAuthority::JevValidated;
+    let mut jev_recommendation_status = "accepted".to_owned();
+
     let recommended_profile = if let Some(override_name) = state.user_override_profile.clone() {
+        decision_authority = DecisionAuthority::UserOverride;
         rationale_parts.push(format!("explicit user override profile {override_name:?}"));
         Some(override_name)
     } else if let Some(rule) = rubric_rule.filter(|r| !r.target_profile.is_empty()) {
@@ -1831,6 +2945,7 @@ pub fn validate_initial_response(
     };
 
     if let Some(phase_override) = state.user_override_phase {
+        decision_authority = DecisionAuthority::UserOverride;
         target_phase = phase_override;
         rationale_parts.push(format!(
             "explicit user phase override {}",
@@ -1853,6 +2968,7 @@ pub fn validate_initial_response(
             LifecyclePhase::Blocked | LifecyclePhase::Cancelled
         )
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
         rejections.push(format!(
             "task is {}; explicit /auto resume or /auto reset is required before continuing",
             state.phase.as_str()
@@ -1872,6 +2988,7 @@ pub fn validate_initial_response(
     if effective_from_phase != LifecyclePhase::Idle
         && !is_transition_allowed(effective_from_phase, target_phase)
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
         rejections.push(format!(
             "lifecycle transition {} -> {} is prohibited by policy",
             state.phase.as_str(),
@@ -1880,15 +2997,35 @@ pub fn validate_initial_response(
         target_phase = state.phase;
     }
 
-    // Never allow bypassing unresolved mandatory advisory objections or failed/pending verification (Section 20).
-    if input.has_unresolved_objections
+    // Never allow bypassing unresolved blocking audit findings, mandatory advisory objections,
+    // pending mandatory reviews, or failed/pending verification (Sections 7, 9, 20).
+    let has_blocking_audit = state.open_blocking_findings_count() > 0
+        || state
+            .active_audit
+            .as_ref()
+            .is_some_and(AuditResultRecord::has_blocking_findings);
+    if has_blocking_audit
+        && matches!(
+            target_phase,
+            LifecyclePhase::Implementation | LifecyclePhase::Completed
+        )
+    {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
+        rejections.push(
+            "cannot transition to ordinary implementation or completion while unresolved blocking audit findings exist"
+                .to_owned(),
+        );
+        target_phase = state.phase;
+    }
+    if (input.has_unresolved_objections || input.advisor_review_pending || input.advisor_paused)
         && matches!(
             target_phase,
             LifecyclePhase::Completed | LifecyclePhase::FinalVerification
         )
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
         rejections.push(
-            "cannot transition to verification/completion while unresolved mandatory advisory objections exist"
+            "cannot transition to verification/completion while unresolved mandatory advisory objections or reviews exist"
                 .to_owned(),
         );
         target_phase = state.phase;
@@ -1898,6 +3035,7 @@ pub fn validate_initial_response(
             || input.has_pending_background_checks
             || input.waiting_on_external_process)
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
         rejections.push(
             "cannot transition to completed while verification checks are failing or running"
                 .to_owned(),
@@ -1905,8 +3043,10 @@ pub fn validate_initial_response(
         target_phase = state.phase;
     }
 
-    // Handle low-confidence policy (Section 21): never trigger high-impact phase jumps on low confidence.
+    // Handle low-confidence policy (Section 8 / 21): never trigger high-impact phase jumps on low confidence.
     if low_confidence && state.user_override_profile.is_none() {
+        decision_authority = DecisionAuthority::DeterministicFallback;
+        jev_recommendation_status = "rejected-low-confidence".to_owned();
         let safe_phase = if matches!(
             state.phase,
             LifecyclePhase::Idle | LifecyclePhase::Completed
@@ -1923,50 +3063,74 @@ pub fn validate_initial_response(
                 target_phase = safe_phase;
                 context_strategy = ContextStrategy::Continue;
                 activate_ralph = input.ralph_active;
-                rationale_parts.push("low confidence: retained current safe profile".to_owned());
+                rationale_parts.push(format!(
+                    "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% threshold); deterministic fallback: retained current safe profile",
+                    overall_confidence * 100.0,
+                    applied_threshold * 100.0
+                ));
             }
             DecisionFailurePolicy::ConservativeFallback => {
-                effective_profile = settings
-                    .decision
-                    .conservative_fallback_profile
-                    .clone()
-                    .or_else(|| settings.default_profile.clone())
-                    .or_else(|| {
-                        (!state.active_profile.is_empty()).then(|| state.active_profile.clone())
-                    });
+                // Never allow a conservative fallback to exit an active audit or hardening phase.
+                effective_profile = if state.phase.is_audit()
+                    || state.phase == LifecyclePhase::Hardening
+                {
+                    (!state.active_profile.is_empty()).then(|| state.active_profile.clone())
+                } else {
+                    settings
+                        .decision
+                        .conservative_fallback_profile
+                        .clone()
+                        .or_else(|| settings.default_profile.clone())
+                        .or_else(|| {
+                            (!state.active_profile.is_empty()).then(|| state.active_profile.clone())
+                        })
+                };
                 target_phase = safe_phase;
                 context_strategy = ContextStrategy::Continue;
                 activate_ralph = input.ralph_active;
-                rationale_parts
-                    .push("low confidence: applied conservative fallback profile".to_owned());
+                rationale_parts.push(format!(
+                    "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% threshold); deterministic fallback: applied conservative fallback profile",
+                    overall_confidence * 100.0,
+                    applied_threshold * 100.0
+                ));
             }
             DecisionFailurePolicy::Pause => {
                 target_phase = safe_phase;
                 context_strategy = ContextStrategy::Continue;
                 activate_ralph = input.ralph_active;
                 pause_required = true;
-                rationale_parts.push("low confidence: pausing for user confirmation".to_owned());
+                rationale_parts.push(format!(
+                    "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% threshold); deterministic fallback: pausing for user confirmation",
+                    overall_confidence * 100.0,
+                    applied_threshold * 100.0
+                ));
             }
         }
     }
 
     // Validate candidate profile availability, capabilities, auth pins, billing & budgets.
     if let Some(ref candidate_name) = effective_profile.clone() {
-        match resolve_authorized_profile_with_fallback(
+        let require_hardening_compat = target_phase == LifecyclePhase::Hardening;
+        match resolve_authorized_profile_with_fallback_opts(
             candidate_name,
             settings,
             catalog,
             state,
+            require_hardening_compat,
             &mut warnings,
             &mut rejections,
         ) {
             Some(resolved_name) => {
                 if let Some(prof) = settings.profiles.get(&resolved_name) {
-                    // Section 17/20: Never switch to an advisor-disabled profile while a
-                    // mandatory advisory objection remains unresolved.
-                    if input.has_unresolved_objections && !prof.advisor_enabled {
+                    // Section 9/17/20: Never switch to an advisor-disabled profile while a
+                    // mandatory advisory objection, pause, or review remains unresolved.
+                    if (input.has_unresolved_objections
+                        || input.advisor_review_pending
+                        || input.advisor_paused)
+                        && !prof.advisor_enabled
+                    {
                         rejections.push(format!(
-                            "cannot switch to profile {resolved_name:?} (advisor disabled) while an advisory objection remains unresolved"
+                            "cannot switch to profile {resolved_name:?} (advisor disabled) while an advisory objection or mandatory review remains unresolved"
                         ));
                         effective_profile = (!state.active_profile.is_empty())
                             .then(|| state.active_profile.clone());
@@ -2001,6 +3165,9 @@ pub fn validate_initial_response(
             None => {
                 effective_profile =
                     (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+                if target_phase == LifecyclePhase::Hardening {
+                    target_phase = state.phase;
+                }
                 if settings.budgets.on_exhausted == BudgetExhaustedAction::Pause
                     || !rejections.is_empty()
                 {
@@ -2061,6 +3228,12 @@ pub fn validate_initial_response(
         overall_confidence,
         category_confidence: category_conf,
         complexity_confidence: complexity_conf,
+        profile_confidence,
+        context_confidence,
+        decision_authority,
+        jev_recommendation_status,
+        confidence_kind: "initial-classification".to_owned(),
+        applied_threshold: Some(applied_threshold),
         recommended_profile,
         effective_profile,
         target_phase,
@@ -2071,7 +3244,9 @@ pub fn validate_initial_response(
         escalate_specialist: false,
         requires_user_approval,
         pause_required,
-        accepted_by_policy: rejections.is_empty() && !pause_required,
+        accepted_by_policy: rejections.is_empty()
+            && !pause_required
+            && decision_authority != DecisionAuthority::DeterministicFallback,
         warnings,
         rejections,
         rationale: rationale_parts.join("; "),
@@ -2131,11 +3306,20 @@ pub fn validate_checkpoint_response(
         .get("needs_audit")
         .and_then(Answer::as_noul)
         .unwrap_or(0.0);
-    let jev_ctx = response
+    let context_confidence = response
+        .answers
+        .get("context_strategy")
+        .map(Answer::effective_confidence);
+    let mut jev_ctx = response
         .answers
         .get("context_strategy")
         .and_then(Answer::as_choice)
         .and_then(ContextStrategy::parse);
+    if let Some(cc) = context_confidence
+        && cc < settings.decision.confidence_threshold
+    {
+        jev_ctx = None;
+    }
 
     let mut target_phase = state.phase;
     let mut target_profile =
@@ -2143,6 +3327,10 @@ pub fn validate_checkpoint_response(
     let mut trigger_audit = false;
     let mut escalate_specialist = false;
     let mut pause_required = false;
+    let mut decision_authority = DecisionAuthority::JevValidated;
+    let mut jev_recommendation_status = "accepted".to_owned();
+    let confidence_kind = "checkpoint-situation".to_owned();
+    let mut applied_threshold: Option<f64> = Some(settings.decision.confidence_threshold);
 
     // 0. Terminal / halted states must NEVER reactivate via background/post-turn checkpoints.
     if state.phase.is_terminal_or_halted() {
@@ -2162,6 +3350,12 @@ pub fn validate_checkpoint_response(
             overall_confidence: sit_conf,
             category_confidence: sit_conf,
             complexity_confidence: sit_conf,
+            profile_confidence: None,
+            context_confidence,
+            decision_authority: DecisionAuthority::DeterministicPolicy,
+            jev_recommendation_status: "ignored-terminal-phase".to_owned(),
+            confidence_kind,
+            applied_threshold: None,
             recommended_profile: target_profile.clone(),
             effective_profile: target_profile,
             target_phase: state.phase,
@@ -2195,10 +3389,13 @@ pub fn validate_checkpoint_response(
         || input.provider_unavailable
         || situation == "productive_work"
         || situation == "waiting_external";
+    let advisor_gate_blocking =
+        input.advisor_paused || input.has_unresolved_objections || input.advisor_review_pending;
 
-    // 2. Audit progression & completion (Section 13: Stage 1 cannot be silently skipped,
-    //    and Stage 2 cannot be mistaken for complete before it executes!).
+    // 2. Audit progression, validated audit result contract, & deterministic hardening gate.
     if active_workload_busy {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
+        jev_recommendation_status = "deferred-active-workload".to_owned();
         warnings.push(
             "active background check or external process in progress; deferring profile/phase/context transitions"
                 .to_owned(),
@@ -2210,12 +3407,31 @@ pub fn validate_checkpoint_response(
     } else if state.phase == LifecyclePhase::IndependentAuditStage1
         && settings.audit.two_stage_independent
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
+        applied_threshold = None;
         if trigger == DecisionTrigger::AuditStage1Complete {
-            target_phase = LifecyclePhase::IndependentAuditStage2;
-            rationale_parts.push(
-                "Stage 1 independent audit recorded; advancing to Stage 2 comparison".to_owned(),
-            );
+            if advisor_gate_blocking {
+                jev_recommendation_status = "blocked-mandatory-review".to_owned();
+                rejections.push(
+                    "cannot advance from Independent Audit Stage 1 while an advisory pause, objection, or mandatory review is pending"
+                        .to_owned(),
+                );
+                pause_required = input.advisor_paused;
+                target_phase = LifecyclePhase::IndependentAuditStage1;
+                rationale_parts.push(
+                    "deterministic policy: retained Independent Audit Stage 1 pending advisor gate"
+                        .to_owned(),
+                );
+            } else {
+                jev_recommendation_status = "deterministic-stage-progression".to_owned();
+                target_phase = LifecyclePhase::IndependentAuditStage2;
+                rationale_parts.push(
+                    "Stage 1 independent audit recorded; advancing to Stage 2 comparison"
+                        .to_owned(),
+                );
+            }
         } else {
+            jev_recommendation_status = "rejected-premature-audit-exit".to_owned();
             rejections.push(
                 "cannot conclude independent audit from Stage 1 before Stage 2 comparison executes"
                     .to_owned(),
@@ -2230,57 +3446,309 @@ pub fn validate_checkpoint_response(
         || (state.phase == LifecyclePhase::IndependentAuditStage1
             && !settings.audit.two_stage_independent)
     {
-        let confirmed_findings =
-            state.open_audit_findings_count() > 0 || situation == "audit_findings_confirmed";
-        if confirmed_findings {
-            if state.hardening_cycles_in_task < settings.audit.max_hardening_cycles {
-                target_phase = LifecyclePhase::Hardening;
-                target_profile = settings
-                    .resolved_hardening_profile()
-                    .map(str::to_owned)
-                    .or(target_profile);
-                rationale_parts
-                    .push("audit confirmed findings; transitioning to hardening phase".to_owned());
+        let hi_thresh = settings.decision.high_impact_confidence_threshold;
+        applied_threshold = Some(hi_thresh);
+        let audit = state.active_audit.as_ref();
+        let audit_profile_requires_advisor = settings
+            .profiles
+            .get(&state.active_profile)
+            .is_some_and(|p| p.advisor_enabled);
+
+        let outstanding_audit_reviews = audit.is_some_and(|a| {
+            !a.outstanding_review_requirements.is_empty()
+                || a.status == AuditCompletionStatus::AwaitingReview
+                || (audit_profile_requires_advisor && !a.advisor_review_completed)
+        });
+        let blocking_findings_count = state
+            .open_blocking_findings_count()
+            .max(audit.map_or(0, AuditResultRecord::open_blocking_count));
+        let audit_has_blocking = blocking_findings_count > 0
+            || audit.is_some_and(AuditResultRecord::has_blocking_findings);
+
+        if advisor_gate_blocking || outstanding_audit_reviews {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "blocked-mandatory-review".to_owned();
+            target_phase = state.phase;
+            pause_required = input.advisor_paused;
+            rejections.push(
+                "cannot exit independent audit phase before mandatory advisor review and all outstanding review requirements are satisfied"
+                    .to_owned(),
+            );
+            rationale_parts.push(
+                "deterministic policy: retaining independent audit phase until mandatory advisor review completes"
+                    .to_owned(),
+            );
+        } else if let Some(rec) = audit
+            && matches!(
+                rec.status,
+                AuditCompletionStatus::InProgress
+                    | AuditCompletionStatus::Incomplete
+                    | AuditCompletionStatus::Interrupted
+                    | AuditCompletionStatus::ResultUnavailable
+                    | AuditCompletionStatus::ResultMalformed
+            )
+        {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "rejected-unvalidated-audit-result".to_owned();
+            target_phase = state.phase;
+            pause_required = true;
+            let detail = if rec.validation_errors.is_empty() {
+                format!("audit status is {}", rec.status.as_str())
             } else {
+                format!(
+                    "audit status is {} ({})",
+                    rec.status.as_str(),
+                    rec.validation_errors.join("; ")
+                )
+            };
+            rejections.push(format!(
+                "cannot declare independent audit clean or resume feature development: {detail}; explicit validated audit result is required"
+            ));
+            rationale_parts.push(format!(
+                "deterministic policy: paused because audit result is not validly completed ({})",
+                rec.status.as_str()
+            ));
+        } else if audit_has_blocking {
+            // Section 7 & 8: Unresolved blocking findings DETERMINISTICALLY mandate hardening.
+            // Jev cannot override this obligation regardless of its confidence or choice.
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            if sit_conf < hi_thresh {
+                jev_recommendation_status = "rejected-low-confidence".to_owned();
+                rationale_parts.push(format!(
+                    "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% high-impact threshold)",
+                    sit_conf * 100.0,
+                    hi_thresh * 100.0
+                ));
+            } else if situation != "audit_findings_confirmed" {
+                jev_recommendation_status = "overridden-by-policy".to_owned();
+                rationale_parts.push(format!(
+                    "Jev recommendation ({situation}) overridden by deterministic hardening policy"
+                ));
+            } else {
+                jev_recommendation_status = "aligned-with-policy".to_owned();
+            }
+
+            if state.hardening_cycles_in_task < settings.audit.max_hardening_cycles {
+                if let Some(hp) = settings.resolved_hardening_profile() {
+                    target_phase = LifecyclePhase::Hardening;
+                    target_profile = Some(hp.to_owned());
+                    rationale_parts.push(format!(
+                        "deterministic policy action: enter mandatory hardening ({blocking_findings_count} unresolved blocking audit finding(s))"
+                    ));
+                } else {
+                    target_phase = state.phase;
+                    pause_required = true;
+                    rejections.push(
+                        "mandatory hardening required for unresolved blocking audit findings, but no hardening profile is configured; refusing to fall back to ordinary feature development"
+                            .to_owned(),
+                    );
+                    rationale_parts.push(
+                        "deterministic policy action: paused because hardening profile is unavailable"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                target_phase = state.phase;
                 pause_required = true;
                 warnings.push(format!(
                     "max hardening cycles reached ({}/{})",
                     state.hardening_cycles_in_task, settings.audit.max_hardening_cycles
                 ));
+                rejections.push(format!(
+                    "max hardening cycles reached ({}/{}) while {blocking_findings_count} blocking audit finding(s) remain unresolved; pausing instead of returning to feature development",
+                    state.hardening_cycles_in_task, settings.audit.max_hardening_cycles
+                ));
+                rationale_parts.push(
+                    "deterministic policy action: paused at max hardening cycles with unresolved blocking findings"
+                        .to_owned(),
+                );
+            }
+        } else if let Some(rec) = audit {
+            match rec.status {
+                AuditCompletionStatus::CompletedWithSuspectedFindings => {
+                    decision_authority = DecisionAuthority::DeterministicPolicy;
+                    jev_recommendation_status = "paused-suspected-findings".to_owned();
+                    target_phase = state.phase;
+                    pause_required = true;
+                    rejections.push(format!(
+                        "audit recorded {} unresolved suspected finding(s); cannot declare audit clean until suspected findings are confirmed or refuted",
+                        rec.open_suspected_count()
+                    ));
+                    rationale_parts.push(
+                        "deterministic policy: paused with unresolved suspected findings (not clean)"
+                            .to_owned(),
+                    );
+                }
+                AuditCompletionStatus::CompletedWithConfirmedFindings => {
+                    // Confirmed findings exist, all explicitly non-blocking and requiresHardening=false.
+                    if rec.open_suspected_count() > 0 {
+                        decision_authority = DecisionAuthority::DeterministicPolicy;
+                        jev_recommendation_status = "paused-suspected-findings".to_owned();
+                        target_phase = state.phase;
+                        pause_required = true;
+                        rejections.push(format!(
+                            "audit still has {} unresolved suspected finding(s)",
+                            rec.open_suspected_count()
+                        ));
+                    } else if sit_conf < hi_thresh {
+                        decision_authority = DecisionAuthority::DeterministicFallback;
+                        jev_recommendation_status = "rejected-low-confidence".to_owned();
+                        target_phase = state.phase;
+                        pause_required = true;
+                        rationale_parts.push(format!(
+                            "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% high-impact threshold); pausing before returning to sustained development",
+                            sit_conf * 100.0,
+                            hi_thresh * 100.0
+                        ));
+                    } else {
+                        decision_authority = DecisionAuthority::JevValidated;
+                        jev_recommendation_status = "accepted".to_owned();
+                        target_phase = LifecyclePhase::Implementation;
+                        target_profile = state
+                            .return_profile
+                            .clone()
+                            .or_else(|| settings.resolved_return_profile().map(str::to_owned))
+                            .or(target_profile);
+                        warnings.push(format!(
+                            "audit completed with {} non-blocking finding(s) preserved in state",
+                            rec.open_confirmed_count()
+                        ));
+                        rationale_parts.push(
+                            "audit completed with non-blocking findings only; returning to sustained development profile"
+                                .to_owned(),
+                        );
+                    }
+                }
+                AuditCompletionStatus::CompletedClean => {
+                    // Defense in depth: verify clean record really has zero open findings.
+                    if rec.open_confirmed_count() > 0
+                        || rec.open_suspected_count() > 0
+                        || rec.requires_hardening
+                    {
+                        decision_authority = DecisionAuthority::DeterministicPolicy;
+                        jev_recommendation_status =
+                            "rejected-contradictory-audit-result".to_owned();
+                        target_phase = state.phase;
+                        pause_required = true;
+                        rejections.push(
+                            "contradictory audit record: status is completed-clean while open findings or requiresHardening remain"
+                                .to_owned(),
+                        );
+                    } else if sit_conf < hi_thresh {
+                        // Section 8: Low confidence must NEVER authorize returning to implementation
+                        // or accepting a consequential audit-exit decision.
+                        decision_authority = DecisionAuthority::DeterministicFallback;
+                        jev_recommendation_status = "rejected-low-confidence".to_owned();
+                        target_phase = state.phase;
+                        pause_required = true;
+                        rationale_parts.push(format!(
+                            "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% high-impact threshold); pausing before exiting audit phase",
+                            sit_conf * 100.0,
+                            hi_thresh * 100.0
+                        ));
+                    } else if situation == "audit_findings_confirmed" {
+                        decision_authority = DecisionAuthority::DeterministicPolicy;
+                        jev_recommendation_status = "contradicts-clean-result".to_owned();
+                        target_phase = state.phase;
+                        pause_required = true;
+                        rejections.push(
+                            "Jev checkpoint reported confirmed findings while structured audit result declared completed-clean; pausing for review"
+                                .to_owned(),
+                        );
+                    } else {
+                        decision_authority = DecisionAuthority::JevValidated;
+                        jev_recommendation_status = "accepted".to_owned();
+                        target_phase = LifecyclePhase::Implementation;
+                        target_profile = state
+                            .return_profile
+                            .clone()
+                            .or_else(|| settings.resolved_return_profile().map(str::to_owned))
+                            .or(target_profile);
+                        rationale_parts.push(
+                            "explicit validated clean audit result; returning to sustained development profile"
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => {
+                    decision_authority = DecisionAuthority::DeterministicPolicy;
+                    jev_recommendation_status = "rejected-unvalidated-audit-result".to_owned();
+                    target_phase = state.phase;
+                    pause_required = true;
+                    rejections.push(format!(
+                        "audit result status {:?} does not authorize exiting audit phase",
+                        rec.status.as_str()
+                    ));
+                }
             }
         } else {
-            target_phase = LifecyclePhase::Implementation;
-            target_profile = state
-                .return_profile
-                .clone()
-                .or_else(|| settings.resolved_return_profile().map(str::to_owned))
-                .or(target_profile);
-            rationale_parts
-                .push("audit clean; returning to sustained development profile".to_owned());
+            // Section 5: Absence of registered findings / missing AuditResultRecord is NEVER
+            // evidence of a clean audit. Pause safely until an explicit validated result exists.
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = if sit_conf < hi_thresh {
+                "rejected-low-confidence-and-missing-result".to_owned()
+            } else {
+                "rejected-missing-audit-result".to_owned()
+            };
+            target_phase = state.phase;
+            pause_required = true;
+            rejections.push(
+                "missing validated audit completion result: empty findings cannot be treated as a clean audit; submit structured audit result before exiting audit phase"
+                    .to_owned(),
+            );
+            rationale_parts.push(
+                "deterministic policy: paused because no validated audit result was submitted (empty findings never imply a clean audit)"
+                    .to_owned(),
+            );
         }
     } else if trigger == DecisionTrigger::HardeningComplete
         || (state.phase == LifecyclePhase::Hardening && situation == "hardening_verified")
     {
+        let hi_thresh = settings.decision.high_impact_confidence_threshold;
+        applied_threshold = Some(hi_thresh);
         let verification_required = settings
             .profiles
             .get(&state.active_profile)
             .is_none_or(|p| p.verification_required);
-        if state.open_audit_findings_count() > 0 {
+        let open_blocking = state.open_blocking_findings_count().max(
+            state
+                .active_audit
+                .as_ref()
+                .map_or(0, AuditResultRecord::open_blocking_count),
+        );
+        if open_blocking > 0 {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "rejected-unresolved-findings".to_owned();
             rejections.push(format!(
-                "hardening cannot conclude while {} open audit finding(s) remain unresolved",
-                state.open_audit_findings_count()
+                "hardening cannot conclude while {open_blocking} open blocking audit finding(s) remain unresolved"
             ));
-        } else if input.has_failed_checks || input.has_unresolved_objections {
+        } else if input.has_failed_checks || advisor_gate_blocking {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "rejected-unresolved-gates".to_owned();
+            pause_required = input.advisor_paused;
             rejections.push(
-                "hardening cannot conclude while verification checks fail or advisory objections remain unresolved"
+                "hardening cannot conclude while verification checks fail or mandatory advisory objections/reviews remain unresolved"
                     .to_owned(),
             );
         } else if verification_required && !input.has_fresh_passing_checks {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "rejected-unverified".to_owned();
             rejections.push(
                 "hardening cannot conclude until fresh passing verification checks are recorded"
                     .to_owned(),
             );
+        } else if sit_conf < hi_thresh {
+            decision_authority = DecisionAuthority::DeterministicFallback;
+            jev_recommendation_status = "rejected-low-confidence".to_owned();
+            pause_required = true;
+            rationale_parts.push(format!(
+                "Jev recommendation rejected: insufficient confidence ({:.0}% < {:.0}% high-impact threshold); retaining hardening phase for confirmation",
+                sit_conf * 100.0,
+                hi_thresh * 100.0
+            ));
         } else {
+            decision_authority = DecisionAuthority::JevValidated;
+            jev_recommendation_status = "accepted".to_owned();
             target_phase = LifecyclePhase::Implementation;
             target_profile = state
                 .return_profile
@@ -2296,8 +3764,18 @@ pub fn validate_checkpoint_response(
             && sit_conf >= settings.decision.high_impact_confidence_threshold))
         && settings.audit.enabled
         && state.audits_in_task < settings.audit.max_audits_per_task
+        && !advisor_gate_blocking
         && let Some(audit_prof) = settings.resolved_audit_profile()
     {
+        if trigger == DecisionTrigger::AuditTriggered {
+            decision_authority = DecisionAuthority::DeterministicPolicy;
+            jev_recommendation_status = "deterministic-periodic-audit".to_owned();
+            applied_threshold = None;
+        } else {
+            decision_authority = DecisionAuthority::JevValidated;
+            jev_recommendation_status = "accepted".to_owned();
+            applied_threshold = Some(settings.decision.high_impact_confidence_threshold);
+        }
         target_phase = LifecyclePhase::IndependentAuditStage1;
         target_profile = Some(audit_prof.to_owned());
         trigger_audit = true;
@@ -2305,6 +3783,7 @@ pub fn validate_checkpoint_response(
             "triggering independent audit with profile {audit_prof:?}"
         ));
     } else if !blocked_from_escalation
+        && !advisor_gate_blocking
         && settings.escalation.enabled
         && (situation == "stalled_difficulty"
             || needs_specialist_p >= settings.decision.noul_yes_threshold)
@@ -2312,6 +3791,7 @@ pub fn validate_checkpoint_response(
         && (input.consecutive_failures >= settings.escalation.consecutive_failures_threshold
             || input.unproductive_turns >= settings.escalation.unproductive_turns_threshold)
     {
+        applied_threshold = Some(settings.decision.high_impact_confidence_threshold);
         let turns_since_esc = state
             .turn_counter
             .saturating_sub(state.last_escalation_turn);
@@ -2332,7 +3812,25 @@ pub fn validate_checkpoint_response(
                 input.consecutive_failures, input.unproductive_turns
             ));
         }
+    } else if sit_conf < settings.decision.confidence_threshold {
+        decision_authority = DecisionAuthority::DeterministicFallback;
+        jev_recommendation_status = "rejected-low-confidence".to_owned();
+        rationale_parts.push(format!(
+            "Jev recommendation ({situation}) rejected: insufficient confidence ({:.0}% < {:.0}% threshold); deterministic fallback: retaining active profile and phase",
+            sit_conf * 100.0,
+            settings.decision.confidence_threshold * 100.0
+        ));
     } else {
+        if situation == "stalled_difficulty"
+            && sit_conf < settings.decision.high_impact_confidence_threshold
+        {
+            jev_recommendation_status = "rejected-low-confidence".to_owned();
+            warnings.push(format!(
+                "specialist escalation suggestion rejected: confidence {:.0}% < high-impact threshold {:.0}%",
+                sit_conf * 100.0,
+                settings.decision.high_impact_confidence_threshold * 100.0
+            ));
+        }
         rationale_parts.push(format!(
             "checkpoint situation={situation} (conf={sit_conf:.2}); continuing active profile"
         ));
@@ -2341,10 +3839,12 @@ pub fn validate_checkpoint_response(
     // Explicit user overrides take precedence over Jev checkpoint recommendations (Section 7 & 20).
     if !active_workload_busy {
         if let Some(ref pinned_phase) = state.user_override_phase {
+            decision_authority = DecisionAuthority::UserOverride;
             target_phase = *pinned_phase;
             rationale_parts.push(format!("user phase override -> {}", pinned_phase.as_str()));
         }
         if let Some(ref pinned_profile) = state.user_override_profile {
+            decision_authority = DecisionAuthority::UserOverride;
             target_profile = Some(pinned_profile.clone());
             rationale_parts.push(format!("user profile override -> {pinned_profile}"));
         }
@@ -2363,6 +3863,7 @@ pub fn validate_checkpoint_response(
         && !single_stage_audit_exit
         && !is_transition_allowed(state.phase, target_phase)
     {
+        decision_authority = DecisionAuthority::DeterministicPolicy;
         rejections.push(format!(
             "transition {} -> {} is forbidden by the lifecycle state machine",
             state.phase.as_str(),
@@ -2371,31 +3872,36 @@ pub fn validate_checkpoint_response(
         target_phase = state.phase;
     }
 
-    // Validate destination profile + fallback + budgets.
+    // Validate destination profile + hardening-safe fallback + budgets.
+    let require_hardening_compat = target_phase == LifecyclePhase::Hardening;
     let mut effective_profile = target_profile.clone();
     if let Some(ref candidate) = target_profile {
-        match resolve_authorized_profile_with_fallback(
+        match resolve_authorized_profile_with_fallback_opts(
             candidate,
             settings,
             catalog,
             state,
+            require_hardening_compat,
             &mut warnings,
             &mut rejections,
         ) {
             Some(resolved) => {
-                // Section 20: Jev must NEVER disable advisor oversight while a mandatory
-                // advisory objection or standoff remains unresolved.
-                if input.has_unresolved_objections
+                // Section 9 & 20: Never disable advisor oversight while a mandatory
+                // advisory objection, review, or pause remains unresolved.
+                if advisor_gate_blocking
                     && settings
                         .profiles
                         .get(&resolved)
                         .is_some_and(|p| !p.advisor_enabled)
                 {
+                    decision_authority = DecisionAuthority::DeterministicPolicy;
                     rejections.push(format!(
-                        "cannot switch to profile {resolved:?} (advisor disabled) while an advisory objection remains unresolved"
+                        "cannot switch to profile {resolved:?} (advisor disabled) while an advisory objection, pause, or mandatory review remains unresolved"
                     ));
                     effective_profile =
                         (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+                    target_phase = state.phase;
+                    pause_required = true;
                 } else {
                     effective_profile = Some(resolved);
                 }
@@ -2403,16 +3909,30 @@ pub fn validate_checkpoint_response(
             None => {
                 effective_profile =
                     (!state.active_profile.is_empty()).then(|| state.active_profile.clone());
+                if require_hardening_compat {
+                    decision_authority = DecisionAuthority::DeterministicPolicy;
+                    jev_recommendation_status = "paused-hardening-unavailable".to_owned();
+                    target_phase = state.phase;
+                    rationale_parts.push(
+                        "deterministic policy: paused because hardening profile and fallbacks failed validation/budget checks (refusing to fall back to ordinary feature development)"
+                            .to_owned(),
+                    );
+                }
                 pause_required = true;
             }
         }
     }
 
-    // Deterministic context rotation with hysteresis & cooldowns (deferred if workload is active).
-    let (context_strategy, rot_reason) = if active_workload_busy {
+    // Deterministic context rotation with hysteresis & cooldowns (deferred if workload is active
+    // or if the transition is paused/rejected).
+    let (context_strategy, rot_reason) = if active_workload_busy || pause_required {
         (
             ContextStrategy::Continue,
-            "deferred context rotation while active background workload runs".to_owned(),
+            if pause_required {
+                "deferred context rotation while task is paused".to_owned()
+            } else {
+                "deferred context rotation while active background workload runs".to_owned()
+            },
         )
     } else {
         evaluate_context_rotation(
@@ -2438,6 +3958,19 @@ pub fn validate_checkpoint_response(
         rationale_parts.push(rot_reason);
     }
 
+    let resolved_prof = effective_profile
+        .as_deref()
+        .and_then(|name| settings.profiles.get(name));
+    let enable_advisor = resolved_prof.is_some_and(|p| p.advisor_enabled);
+    let dest_ralph_enabled = resolved_prof.is_some_and(|p| p.ralph_enabled);
+    let activate_ralph = if !dest_ralph_enabled || pause_required || !rejections.is_empty() {
+        false
+    } else if target_phase == LifecyclePhase::Implementation {
+        input.ralph_active || state.suspended_ralph_loop.is_some() || state.ralph_mission_authorized
+    } else {
+        input.ralph_active
+    };
+
     let consequential = target_phase != state.phase
         || effective_profile
             .as_deref()
@@ -2457,17 +3990,25 @@ pub fn validate_checkpoint_response(
         overall_confidence: sit_conf,
         category_confidence: sit_conf,
         complexity_confidence: sit_conf,
+        profile_confidence: None,
+        context_confidence,
+        decision_authority,
+        jev_recommendation_status,
+        confidence_kind,
+        applied_threshold,
         recommended_profile: target_profile,
         effective_profile,
         target_phase,
-        activate_ralph: input.ralph_active,
-        enable_advisor: false,
+        activate_ralph,
+        enable_advisor,
         context_strategy,
         trigger_audit,
         escalate_specialist,
         requires_user_approval,
         pause_required,
-        accepted_by_policy: rejections.is_empty() && !pause_required,
+        accepted_by_policy: rejections.is_empty()
+            && !pause_required
+            && decision_authority != DecisionAuthority::DeterministicFallback,
         warnings,
         rejections,
         rationale: rationale_parts.join("; "),
@@ -2487,6 +4028,30 @@ pub fn resolve_authorized_profile_with_fallback(
     settings: &AutoSettings,
     catalog: &Catalog,
     state: &PersistedAutoState,
+    warnings: &mut Vec<String>,
+    rejections: &mut Vec<String>,
+) -> Option<String> {
+    resolve_authorized_profile_with_fallback_opts(
+        candidate_name,
+        settings,
+        catalog,
+        state,
+        false,
+        warnings,
+        rejections,
+    )
+}
+
+/// Extended profile resolution supporting hardening-compatibility enforcement:
+/// when `require_hardening_compat` is `true`, fallback profiles must preserve
+/// mandatory verification and advisor requirements and may never fall back to
+/// ordinary feature development (`Sustained`) or `Simple` profiles.
+pub fn resolve_authorized_profile_with_fallback_opts(
+    candidate_name: &str,
+    settings: &AutoSettings,
+    catalog: &Catalog,
+    state: &PersistedAutoState,
+    require_hardening_compat: bool,
     warnings: &mut Vec<String>,
     rejections: &mut Vec<String>,
 ) -> Option<String> {
@@ -2527,6 +4092,28 @@ pub fn resolve_authorized_profile_with_fallback(
     }
 
     while let Some((profile, is_fallback)) = queue.pop_front() {
+        // Section 7: Mandatory hardening must never fall back to ordinary feature development
+        // or weaken verification / advisor obligations.
+        if require_hardening_compat && is_fallback {
+            let role_ok = matches!(
+                profile.role,
+                ProfileRole::Hardening | ProfileRole::Specialist | ProfileRole::Architecture
+            );
+            let verify_ok = !primary.verification_required || profile.verification_required;
+            let advisor_ok = !primary.advisor_enabled || profile.advisor_enabled;
+            if !role_ok || !verify_ok || !advisor_ok {
+                warnings.push(format!(
+                    "skipped fallback profile {:?}: does not preserve mandatory hardening requirements (role={}, verificationRequired={}, advisorEnabled={})",
+                    profile.name,
+                    profile.role.as_str(),
+                    profile.verification_required,
+                    profile.advisor_enabled
+                ));
+                enqueue_fallbacks(profile, settings, &mut queue, &mut visited);
+                continue;
+            }
+        }
+
         // Section 23: Never silently switch billing arrangements on fallback unless explicitly authorized.
         if is_fallback
             && !primary.allow_billing_change_on_fallback
@@ -2702,9 +4289,33 @@ fn select_best_configured_profile(
 /// Formats a concise human-readable explanation of a [`DecisionHistoryEntry`]
 /// derived strictly from structured probabilities and policy rules.
 pub fn explain_history_entry(entry: &DecisionHistoryEntry) -> String {
+    let conf_meta = match (entry.confidence_kind.as_str(), entry.applied_threshold) {
+        ("", None) => format!("confidence {:.0}%", entry.confidence * 100.0),
+        (kind, None) => format!("{kind} confidence {:.0}%", entry.confidence * 100.0),
+        ("", Some(th)) => format!(
+            "confidence {:.0}% (threshold {:.0}%)",
+            entry.confidence * 100.0,
+            th * 100.0
+        ),
+        (kind, Some(th)) => format!(
+            "{kind} confidence {:.0}% (threshold {:.0}%)",
+            entry.confidence * 100.0,
+            th * 100.0
+        ),
+    };
+    let authority_line = if entry.jev_recommendation_status.is_empty() {
+        format!("Decision authority: {}", entry.decision_authority.as_str())
+    } else {
+        format!(
+            "Decision authority: {} (Jev recommendation: {})",
+            entry.decision_authority.as_str(),
+            entry.jev_recommendation_status
+        )
+    };
     format!(
         "Decision #{} (trigger: {})\n\
-         - Classification: {} (complexity L{}, risk {}, confidence {:.0}%)\n\
+         - Classification: {} (complexity L{}, risk {}, {conf_meta})\n\
+         - {authority_line}\n\
          - Profile: {} -> {} (selected: {})\n\
          - Lifecycle phase: {} -> {}\n\
          - Context strategy: {}\n\
@@ -2719,7 +4330,6 @@ pub fn explain_history_entry(entry: &DecisionHistoryEntry) -> String {
         },
         entry.complexity,
         entry.risk,
-        entry.confidence * 100.0,
         if entry.from_profile.is_empty() {
             "none"
         } else {

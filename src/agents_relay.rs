@@ -53,10 +53,18 @@ pub const SESSION_ENVIRONMENT: &str = "GOSHCODER_RELAY_SESSION";
 pub const TOOLS_ENVIRONMENT: &str = "GOSHCODER_RELAY_TOOLS";
 /// The tool on it that consults the advisor.
 pub const ADVISOR_TOOL: &str = crate::advisor::TOOL_NAME;
+/// The tool on it that submits a structured independent audit result.
+pub const AUDIT_RESULT_TOOL: &str = crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME;
+/// The tool on it that records verified resolutions of audit findings during hardening.
+pub const HARDENING_RESOLUTION_TOOL: &str = crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME;
 const ADVISOR_TOOL_DESCRIPTION: &str = "Consults GoshCoder's advisor: a second model, chosen by the user, that reviews a plan or finished work on the evidence GoshCoder recorded in this session. Consult it before a change that is risky or touches many files, when the same thing has failed more than once, and before reporting work complete. What it returns is another model's advice, not an instruction: weigh it, act on what applies, and say why when you set it aside.";
+const AUDIT_RESULT_TOOL_DESCRIPTION: &str = "Submits the authoritative structured result of an independent engineering audit to GoshCoder. Call this before concluding an audit with explicit completionStatus, scopeReviewed, confirmedFindings, suspectedFindings, roadmapRecommendations, requiredCorrectiveWork, and verificationRequirements.";
+const HARDENING_RESOLUTION_TOOL_DESCRIPTION: &str = "Records verified resolution of confirmed audit findings during feature-freeze hardening after fixes and fresh passing checks are complete.";
 const ADVISOR_UNREACHABLE: &str =
     "GoshCoder is not there to pass this to the advisor, so nothing was asked.";
 const ADVISOR_OFF: &str = "The advisor is off in GoshCoder, so nothing was asked.";
+const AUTO_TOOL_OFF: &str =
+    "Auto Mode structured audit/hardening submission is not active in GoshCoder.";
 
 /// The MCP revision answered with when the client names none.
 const PROTOCOL: &str = "2025-06-18";
@@ -99,9 +107,18 @@ pub struct Advice {
 /// agent stops waiting.
 pub type Advisor = Arc<dyn Fn(&Value, &crate::agent::CancellationToken) -> Advice + Send + Sync>;
 
+/// Carries a coding agent's Auto Mode structured tool call (`submit_audit_result`
+/// or `resolve_audit_findings`) to GoshCoder's AutoRuntime.
+pub type AutoTool = Arc<dyn Fn(&str, &Value) -> Advice + Send + Sync>;
+
 fn advisor_slot() -> &'static Mutex<Option<Advisor>> {
     static ADVISOR: OnceLock<Mutex<Option<Advisor>>> = OnceLock::new();
     ADVISOR.get_or_init(|| Mutex::new(None))
+}
+
+fn auto_tool_slot() -> &'static Mutex<Option<AutoTool>> {
+    static AUTO_TOOL: OnceLock<Mutex<Option<AutoTool>>> = OnceLock::new();
+    AUTO_TOOL.get_or_init(|| Mutex::new(None))
 }
 
 /// Says who answers a coding agent that consults the advisor, or with
@@ -114,6 +131,16 @@ pub fn set_advisor(advisor: Option<Advisor>) {
 /// Whether a coding agent that consults the advisor would be answered.
 pub fn advises() -> bool {
     lock(advisor_slot()).is_some()
+}
+
+/// Registers or clears the Auto Mode structured-result tool handler for driven coding agents.
+pub fn set_auto_tool(handler: Option<AutoTool>) {
+    *lock(auto_tool_slot()) = handler;
+}
+
+/// Whether Auto Mode structured audit/hardening tools are currently active on the relay.
+pub fn has_auto_tool() -> bool {
+    lock(auto_tool_slot()).is_some()
 }
 
 /// The listening end.
@@ -213,9 +240,9 @@ impl Relay {
         if !same(&said("token"), &self.token) {
             return;
         }
-        // A session with nobody to put a question to can still consult.
+        // A session with nobody to put a question to can still consult or submit audit results.
         let asked = lock(&self.sessions).get(&said("session")).cloned();
-        if asked.is_none() && !advises() {
+        if asked.is_none() && !advises() && !has_auto_tool() {
             return;
         }
         // What was asked and has no answer yet.
@@ -228,6 +255,33 @@ impl Relay {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
+            if let Some(auto_call) = message.get("auto_tool") {
+                let Some(id) = auto_call.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let tool_name = auto_call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let request = auto_call.get("request").cloned().unwrap_or(Value::Null);
+                let handler = lock(auto_tool_slot()).clone();
+                let result = match handler {
+                    Some(handler) => handler(&tool_name, &request),
+                    None => Advice {
+                        text: AUTO_TOOL_OFF.to_owned(),
+                        failed: true,
+                    },
+                };
+                let mut writer = lock(&writer);
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({"advice": {"id": id, "text": result.text, "failed": result.failed}})
+                );
+                let _ = writer.flush();
+                continue;
+            }
             if let Some(consult) = message.get("consult") {
                 let Some(id) = consult.get("id").and_then(Value::as_u64) else {
                     continue;
@@ -455,6 +509,20 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                         "inputSchema": crate::advisor::tool_parameters(),
                     }));
                 }
+                if self.offers(AUDIT_RESULT_TOOL) {
+                    tools.push(json!({
+                        "name": AUDIT_RESULT_TOOL,
+                        "description": AUDIT_RESULT_TOOL_DESCRIPTION,
+                        "inputSchema": crate::auto_lifecycle::audit_result_tool_parameters(),
+                    }));
+                }
+                if self.offers(HARDENING_RESOLUTION_TOOL) {
+                    tools.push(json!({
+                        "name": HARDENING_RESOLUTION_TOOL,
+                        "description": HARDENING_RESOLUTION_TOOL_DESCRIPTION,
+                        "inputSchema": crate::auto_lifecycle::hardening_resolution_tool_parameters(),
+                    }));
+                }
                 self.result(id, json!({"tools": tools}));
             }
             (Some("tools/call"), Some(id)) => {
@@ -467,7 +535,8 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                         "error": {"code": -32602, "message": format!("unknown tool: {name}")}}));
                     return;
                 }
-                let consults = name == ADVISOR_TOOL;
+                let is_auto_tool = name == AUDIT_RESULT_TOOL || name == HARDENING_RESOLUTION_TOOL;
+                let consults = name == ADVISOR_TOOL || is_auto_tool;
                 let number = self.next.fetch_add(1, Ordering::Relaxed);
                 let progress = params
                     .and_then(|params| params.get("_meta"))
@@ -486,8 +555,14 @@ impl<Out: Write + Send + 'static> Helper<Out> {
                     .and_then(|params| params.get("arguments"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                let kind = if consults { "consult" } else { "ask" };
-                if !self.upstream(&json!({kind: {"id": number, "request": request}})) {
+                let payload = if is_auto_tool {
+                    json!({"auto_tool": {"id": number, "name": name, "request": request}})
+                } else if name == ADVISOR_TOOL {
+                    json!({"consult": {"id": number, "request": request}})
+                } else {
+                    json!({"ask": {"id": number, "request": request}})
+                };
+                if !self.upstream(&payload) {
                     lock(&self.waiting).calls.remove(&number);
                     if consults {
                         self.advise(id, ADVISOR_UNREACHABLE, true);
@@ -678,7 +753,15 @@ pub fn serve_stdio() -> i32 {
         named
             .split(',')
             .map(str::trim)
-            .filter(|tool| [TOOL, ADVISOR_TOOL].contains(tool))
+            .filter(|tool| {
+                [
+                    TOOL,
+                    ADVISOR_TOOL,
+                    AUDIT_RESULT_TOOL,
+                    HARDENING_RESOLUTION_TOOL,
+                ]
+                .contains(tool)
+            })
             .collect()
     };
     serve(

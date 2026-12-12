@@ -117,6 +117,10 @@ pub enum CommandOutcome {
     RunShadowEval(usize),
     /// Trigger an explicit independent audit checkpoint.
     RunExplicitAudit,
+    /// Recover an inconsistent 2.3.1 audit transition without losing transcripts or budgets.
+    RecoverAudit,
+    /// Submit a validated structured audit result from inline JSON or a file path.
+    SubmitAuditResult(String),
     /// Approve and apply pending Assisted Auto transition (may summarize/rotate).
     ApprovePending,
 }
@@ -158,11 +162,17 @@ enum Control {
 enum PickKind {
     DecisionModel,
     SummarizerModel,
+    EditSummarizerThinking,
     ProfilePick { key: String },
     NewProfileExecutor,
     EditProfileExecutor(String),
+    EditProfileExecutorThinking(String),
     EditProfileAdvisor(String),
+    EditProfileAdvisorThinking(String),
+    EditProfileAdvisorFallback(String),
+    EditProfileAdvisorFallbackThinking(String),
     EditProfileArbitrator(String),
+    EditProfileArbitratorThinking(String),
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +184,7 @@ enum PanelAction {
     CreateQuickProfile(ProfileRole),
     DeleteProfile(String),
     ToggleProfileRalph(String),
+    ToggleProfileArbitratorSubstitute(String),
     CycleProfileContext(String),
     CycleProfileAdvisorPolicy(String),
 }
@@ -288,6 +299,11 @@ impl Panel {
             self.notice = Some(n);
         }
         self.rebuild();
+    }
+
+    /// True when the panel is in Browse mode (safe to refresh on background state changes).
+    pub fn is_browsing(&self) -> bool {
+        matches!(self.mode, Mode::Browse)
     }
 
     pub fn set_test_running(&mut self) {
@@ -680,6 +696,14 @@ impl Panel {
                     p.advisor_policy = advisor::Policy::ALL[(idx + 1) % advisor::Policy::ALL.len()];
                 })
             }
+            Control::Action(PanelAction::ToggleProfileRalph(name)) => {
+                self.mutate_profile(&name, |p| p.ralph_enabled = !p.ralph_enabled)
+            }
+            Control::Action(PanelAction::ToggleProfileArbitratorSubstitute(name)) => self
+                .mutate_profile(&name, |p| {
+                    p.allow_arbitrator_as_substitute_advisor =
+                        !p.allow_arbitrator_as_substitute_advisor;
+                }),
             _ => None,
         }
     }
@@ -755,6 +779,12 @@ impl Panel {
                 }),
                 PanelAction::ToggleProfileRalph(name) => {
                     self.mutate_profile(&name, |p| p.ralph_enabled = !p.ralph_enabled)
+                }
+                PanelAction::ToggleProfileArbitratorSubstitute(name) => {
+                    self.mutate_profile(&name, |p| {
+                        p.allow_arbitrator_as_substitute_advisor =
+                            !p.allow_arbitrator_as_substitute_advisor;
+                    })
                 }
                 PanelAction::CycleProfileContext(name) => self.mutate_profile(&name, |p| {
                     p.context_policy = match p.context_policy {
@@ -996,18 +1026,21 @@ impl Panel {
             PickKind::NewProfileExecutor
             | PickKind::EditProfileExecutor(_)
             | PickKind::EditProfileAdvisor(_)
+            | PickKind::EditProfileAdvisorFallback(_)
             | PickKind::EditProfileArbitrator(_) => {
                 let require_ro = matches!(kind, PickKind::EditProfileArbitrator(_));
                 let models = authenticated_models(&self.catalog, false);
                 let mut choices: Vec<Choice> = Vec::new();
                 if matches!(
                     kind,
-                    PickKind::EditProfileAdvisor(_) | PickKind::EditProfileArbitrator(_)
+                    PickKind::EditProfileAdvisor(_)
+                        | PickKind::EditProfileAdvisorFallback(_)
+                        | PickKind::EditProfileArbitrator(_)
                 ) {
                     choices.push(Choice {
                         value: String::new(),
                         label: "(disabled)".to_owned(),
-                        detail: "Disable this role on the profile".to_owned(),
+                        detail: "Disable / clear this role on the profile".to_owned(),
                         unavailable: None,
                     });
                 }
@@ -1031,6 +1064,139 @@ impl Panel {
                     choices,
                 )
             }
+            PickKind::EditSummarizerThinking => {
+                let s = &self.overview.settings.summarizer;
+                self.build_thinking_picker_choices("Summarizer", &s.provider, &s.model)
+            }
+            PickKind::EditProfileExecutorThinking(name) => {
+                let target = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(name)
+                    .map(|p| (&p.executor.provider[..], &p.executor.model[..]))
+                    .unwrap_or(("", ""));
+                self.build_thinking_picker_choices(&format!("{name} executor"), target.0, target.1)
+            }
+            PickKind::EditProfileAdvisorThinking(name) => {
+                let target = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(name)
+                    .and_then(|p| p.advisor.as_ref())
+                    .map(|t| (&t.provider[..], &t.model[..]))
+                    .unwrap_or(("", ""));
+                self.build_thinking_picker_choices(&format!("{name} advisor"), target.0, target.1)
+            }
+            PickKind::EditProfileAdvisorFallbackThinking(name) => {
+                let target = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(name)
+                    .and_then(|p| p.advisor_fallback.as_ref())
+                    .map(|t| (&t.provider[..], &t.model[..]))
+                    .unwrap_or(("", ""));
+                self.build_thinking_picker_choices(
+                    &format!("{name} advisor fallback"),
+                    target.0,
+                    target.1,
+                )
+            }
+            PickKind::EditProfileArbitratorThinking(name) => {
+                let target = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(name)
+                    .and_then(|p| p.arbitrator.as_ref())
+                    .map(|t| (&t.provider[..], &t.model[..]))
+                    .unwrap_or(("", ""));
+                self.build_thinking_picker_choices(
+                    &format!("{name} arbitrator"),
+                    target.0,
+                    target.1,
+                )
+            }
+        }
+    }
+
+    fn build_thinking_picker_choices(
+        &self,
+        role_label: &str,
+        provider: &str,
+        model_id: &str,
+    ) -> (String, Vec<Choice>) {
+        if provider.trim().is_empty() || model_id.trim().is_empty() {
+            return (
+                format!("Thinking effort for {role_label}"),
+                vec![Choice {
+                    value: String::new(),
+                    label: "(configure model first)".to_owned(),
+                    detail: "Select a provider/model before configuring thinking effort."
+                        .to_owned(),
+                    unavailable: Some("No model configured for this role yet.".to_owned()),
+                }],
+            );
+        }
+        if let Some(model) = self.catalog.model(provider, model_id) {
+            let levels = stream::supported_thinking_levels(&model);
+            let choices = levels
+                .into_iter()
+                .map(|lvl| {
+                    let mapped = model
+                        .thinking_level_map
+                        .get(&lvl)
+                        .and_then(|opt| opt.as_deref());
+                    let detail = match mapped {
+                        Some(wire) if wire != lvl => format!(
+                            "Supported by {provider}/{model_id} (provider effort: `{wire}`)"
+                        ),
+                        Some(wire) => format!(
+                            "Supported by {provider}/{model_id} (provider effort: `{wire}`)"
+                        ),
+                        None if lvl == llm::THINKING_OFF => {
+                            format!("Reasoning disabled for {provider}/{model_id}")
+                        }
+                        None => format!("Supported by {provider}/{model_id}"),
+                    };
+                    Choice {
+                        value: lvl.clone(),
+                        label: lvl,
+                        detail,
+                        unavailable: None,
+                    }
+                })
+                .collect();
+            (
+                format!("Thinking effort for {role_label} ({provider}/{model_id})"),
+                choices,
+            )
+        } else {
+            (
+                format!("Thinking effort for {role_label} ({provider}/{model_id})"),
+                vec![
+                    Choice {
+                        value: String::new(),
+                        label: "(provider default)".to_owned(),
+                        detail: format!(
+                            "Capability metadata unavailable for {provider}/{model_id}; omit explicit effort so the provider uses its default."
+                        ),
+                        unavailable: None,
+                    },
+                    Choice {
+                        value: String::new(),
+                        label: "(capabilities unavailable in catalog)".to_owned(),
+                        detail: format!(
+                            "Model {provider}/{model_id} is not in the catalog; unsupported generic thinking levels are withheld."
+                        ),
+                        unavailable: Some(format!(
+                            "No capability metadata for {provider}/{model_id}; configure a catalog model or use provider default."
+                        )),
+                    },
+                ],
+            )
         }
     }
 
@@ -1053,10 +1219,22 @@ impl Panel {
             PickKind::SummarizerModel => {
                 let (prov, model) = value.split_once('/')?;
                 let auth = self.catalog.auth_overview(prov).active;
+                let current_thinking = self.overview.settings.summarizer.thinking.clone();
+                let desired = if current_thinking.trim().is_empty() {
+                    llm::THINKING_OFF
+                } else {
+                    current_thinking.trim()
+                };
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, desired))
+                    .unwrap_or_default();
                 let mut edits = vec![
                     AutoEdit::Set("summarizer.enabled".to_owned(), json!(true)),
                     AutoEdit::Set("summarizer.provider".to_owned(), json!(prov)),
                     AutoEdit::Set("summarizer.model".to_owned(), json!(model)),
+                    AutoEdit::Set("summarizer.thinking".to_owned(), json!(thinking)),
                 ];
                 if let Some(m) = auth {
                     edits.push(AutoEdit::Set(
@@ -1069,6 +1247,13 @@ impl Panel {
                     edits,
                 })
             }
+            PickKind::EditSummarizerThinking => Some(Command::Apply {
+                scope: self.scope,
+                edits: vec![AutoEdit::Set(
+                    "summarizer.thinking".to_owned(),
+                    json!(value),
+                )],
+            }),
             PickKind::ProfilePick { key } => {
                 let edit = if value.is_empty() {
                     AutoEdit::Unset(key)
@@ -1083,15 +1268,30 @@ impl Panel {
             PickKind::EditProfileExecutor(name) => {
                 let (prov, model) = value.split_once('/')?;
                 let auth = self.catalog.auth_overview(prov).active;
+                let existing = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(&name)
+                    .map(|p| p.executor.thinking.clone())
+                    .unwrap_or_default();
+                let desired = if existing.trim().is_empty() {
+                    llm::THINKING_MEDIUM
+                } else {
+                    existing.trim()
+                };
                 let thinking = self
                     .catalog
                     .model(prov, model)
-                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_MEDIUM))
-                    .unwrap_or_default();
+                    .map(|m| stream::clamp_thinking_level(&m, desired))
+                    .unwrap_or_else(|| existing);
                 self.mutate_profile(&name, |p| {
                     p.executor = RoleTarget::new(prov, model, thinking, auth);
                 })
             }
+            PickKind::EditProfileExecutorThinking(name) => self.mutate_profile(&name, |p| {
+                p.executor.thinking = value;
+            }),
             PickKind::EditProfileAdvisor(name) => {
                 if value.is_empty() {
                     return self.mutate_profile(&name, |p| {
@@ -1101,16 +1301,69 @@ impl Panel {
                 }
                 let (prov, model) = value.split_once('/')?;
                 let auth = self.catalog.auth_overview(prov).active;
+                let existing = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(&name)
+                    .and_then(|p| p.advisor.as_ref())
+                    .map(|a| a.thinking.clone())
+                    .unwrap_or_default();
+                let desired = if existing.trim().is_empty() {
+                    llm::THINKING_HIGH
+                } else {
+                    existing.trim()
+                };
                 let thinking = self
                     .catalog
                     .model(prov, model)
-                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
-                    .unwrap_or_default();
+                    .map(|m| stream::clamp_thinking_level(&m, desired))
+                    .unwrap_or_else(|| existing);
                 self.mutate_profile(&name, |p| {
                     p.advisor_enabled = true;
                     p.advisor = Some(RoleTarget::new(prov, model, thinking, auth));
                 })
             }
+            PickKind::EditProfileAdvisorThinking(name) => self.mutate_profile(&name, |p| {
+                if let Some(adv) = p.advisor.as_mut() {
+                    adv.thinking = value;
+                }
+            }),
+            PickKind::EditProfileAdvisorFallback(name) => {
+                if value.is_empty() {
+                    return self.mutate_profile(&name, |p| {
+                        p.advisor_fallback = None;
+                    });
+                }
+                let (prov, model) = value.split_once('/')?;
+                let auth = self.catalog.auth_overview(prov).active;
+                let existing = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(&name)
+                    .and_then(|p| p.advisor_fallback.as_ref())
+                    .map(|a| a.thinking.clone())
+                    .unwrap_or_default();
+                let desired = if existing.trim().is_empty() {
+                    llm::THINKING_HIGH
+                } else {
+                    existing.trim()
+                };
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, desired))
+                    .unwrap_or_else(|| existing);
+                self.mutate_profile(&name, |p| {
+                    p.advisor_fallback = Some(RoleTarget::new(prov, model, thinking, auth));
+                })
+            }
+            PickKind::EditProfileAdvisorFallbackThinking(name) => self.mutate_profile(&name, |p| {
+                if let Some(fb) = p.advisor_fallback.as_mut() {
+                    fb.thinking = value;
+                }
+            }),
             PickKind::EditProfileArbitrator(name) => {
                 if value.is_empty() {
                     return self.mutate_profile(&name, |p| {
@@ -1120,19 +1373,42 @@ impl Panel {
                 }
                 let (prov, model) = value.split_once('/')?;
                 let auth = self.catalog.auth_overview(prov).active;
+                let existing = self
+                    .overview
+                    .settings
+                    .profiles
+                    .get(&name)
+                    .and_then(|p| p.arbitrator.as_ref())
+                    .map(|a| a.thinking.clone())
+                    .unwrap_or_default();
+                let desired = if existing.trim().is_empty() {
+                    llm::THINKING_HIGH
+                } else {
+                    existing.trim()
+                };
                 let thinking = self
                     .catalog
                     .model(prov, model)
-                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
-                    .unwrap_or_default();
+                    .map(|m| stream::clamp_thinking_level(&m, desired))
+                    .unwrap_or_else(|| existing);
                 self.mutate_profile(&name, |p| {
                     p.arbitrator_enabled = true;
                     p.arbitrator = Some(RoleTarget::new(prov, model, thinking, auth));
                 })
             }
+            PickKind::EditProfileArbitratorThinking(name) => self.mutate_profile(&name, |p| {
+                if let Some(arb) = p.arbitrator.as_mut() {
+                    arb.thinking = value;
+                }
+            }),
             PickKind::NewProfileExecutor => {
                 let (prov, model) = value.split_once('/')?;
                 let auth = self.catalog.auth_overview(prov).active;
+                let thinking = self
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_MEDIUM))
+                    .unwrap_or_default();
                 let name = format!("profile-{}", self.overview.settings.profiles.len() + 1);
                 Some(Command::UpsertProfile {
                     scope: self.scope,
@@ -1140,7 +1416,7 @@ impl Panel {
                         name,
                         description: "Custom engineering profile".to_owned(),
                         role: ProfileRole::Custom,
-                        executor: RoleTarget::new(prov, model, llm::THINKING_MEDIUM, auth),
+                        executor: RoleTarget::new(prov, model, thinking, auth),
                         ..EngineeringProfile::default()
                     }),
                 })
@@ -1399,6 +1675,28 @@ impl Panel {
                     locked: None,
                 });
                 rows.push(Row {
+                    key: "summarizer.thinking".to_owned(),
+                    section: false,
+                    label: "Summarizer thinking".to_owned(),
+                    value: thinking_value_label(
+                        &self.catalog,
+                        &s.summarizer.provider,
+                        &s.summarizer.model,
+                        &s.summarizer.thinking,
+                    ),
+                    tag: "[Enter]".to_owned(),
+                    tone: Tone::Normal,
+                    detail: thinking_detail_label(
+                        &self.catalog,
+                        &s.summarizer.provider,
+                        &s.summarizer.model,
+                        &s.summarizer.thinking,
+                    ),
+                    control: Control::Pick(PickKind::EditSummarizerThinking),
+                    locked: (!s.summarizer.is_configured())
+                        .then(|| "Configure a summarizer model first.".to_owned()),
+                });
+                rows.push(Row {
                     key: "summarizer.onFailure".to_owned(),
                     section: false,
                     label: "Summarizer failure policy".to_owned(),
@@ -1628,10 +1926,38 @@ impl Panel {
                             tone: Tone::Normal,
                             detail: format!(
                                 "Thinking: {} · Auth: {}",
-                                profile.executor.thinking,
+                                thinking_value_label(
+                                    &self.catalog,
+                                    &profile.executor.provider,
+                                    &profile.executor.model,
+                                    &profile.executor.thinking,
+                                ),
                                 profile.executor.auth.map_or("auto", AuthMechanism::as_str)
                             ),
                             control: Control::Pick(PickKind::EditProfileExecutor(
+                                profile.name.clone(),
+                            )),
+                            locked: None,
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Executor thinking".to_owned(),
+                            value: thinking_value_label(
+                                &self.catalog,
+                                &profile.executor.provider,
+                                &profile.executor.model,
+                                &profile.executor.thinking,
+                            ),
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: thinking_detail_label(
+                                &self.catalog,
+                                &profile.executor.provider,
+                                &profile.executor.model,
+                                &profile.executor.thinking,
+                            ),
+                            control: Control::Pick(PickKind::EditProfileExecutorThinking(
                                 profile.name.clone(),
                             )),
                             locked: None,
@@ -1657,6 +1983,43 @@ impl Panel {
                             )),
                             locked: None,
                         });
+                        let adv_target = profile.advisor.as_ref();
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Advisor thinking".to_owned(),
+                            value: if let Some(adv) = adv_target.filter(|_| profile.advisor_enabled)
+                            {
+                                thinking_value_label(
+                                    &self.catalog,
+                                    &adv.provider,
+                                    &adv.model,
+                                    &adv.thinking,
+                                )
+                            } else {
+                                "disabled".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: if let Some(adv) =
+                                adv_target.filter(|_| profile.advisor_enabled)
+                            {
+                                thinking_detail_label(
+                                    &self.catalog,
+                                    &adv.provider,
+                                    &adv.model,
+                                    &adv.thinking,
+                                )
+                            } else {
+                                "Configure an advisor model first to set advisor thinking effort."
+                                    .to_owned()
+                            },
+                            control: Control::Pick(PickKind::EditProfileAdvisorThinking(
+                                profile.name.clone(),
+                            )),
+                            locked: (!profile.advisor_enabled || adv_target.is_none())
+                                .then(|| "Enable and select an advisor model first.".to_owned()),
+                        });
                         rows.push(Row {
                             key: String::new(),
                             section: false,
@@ -1670,6 +2033,51 @@ impl Panel {
                             )),
                             locked: None,
                         });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Advisor fallback".to_owned(),
+                            value: profile
+                                .advisor_fallback
+                                .as_ref()
+                                .map(RoleTarget::reference)
+                                .unwrap_or_else(|| "none".to_owned()),
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Optional explicit substitute advisor when primary advisor is unavailable.".to_owned(),
+                            control: Control::Pick(PickKind::EditProfileAdvisorFallback(
+                                profile.name.clone(),
+                            )),
+                            locked: (!profile.advisor_enabled)
+                                .then(|| "Enable advisor first.".to_owned()),
+                        });
+                        if let Some(fb) = profile.advisor_fallback.as_ref() {
+                            rows.push(Row {
+                                key: String::new(),
+                                section: false,
+                                label: "  Fallback thinking".to_owned(),
+                                value: thinking_value_label(
+                                    &self.catalog,
+                                    &fb.provider,
+                                    &fb.model,
+                                    &fb.thinking,
+                                ),
+                                tag: "[Enter]".to_owned(),
+                                tone: Tone::Normal,
+                                detail: thinking_detail_label(
+                                    &self.catalog,
+                                    &fb.provider,
+                                    &fb.model,
+                                    &fb.thinking,
+                                ),
+                                control: Control::Pick(
+                                    PickKind::EditProfileAdvisorFallbackThinking(
+                                        profile.name.clone(),
+                                    ),
+                                ),
+                                locked: None,
+                            });
+                        }
                         rows.push(Row {
                             key: String::new(),
                             section: false,
@@ -1690,6 +2098,64 @@ impl Panel {
                                 profile.name.clone(),
                             )),
                             locked: None,
+                        });
+                        let arb_target = profile.arbitrator.as_ref();
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Arbitrator thinking".to_owned(),
+                            value: if let Some(arb) =
+                                arb_target.filter(|_| profile.arbitrator_enabled)
+                            {
+                                thinking_value_label(
+                                    &self.catalog,
+                                    &arb.provider,
+                                    &arb.model,
+                                    &arb.thinking,
+                                )
+                            } else {
+                                "disabled".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: if let Some(arb) =
+                                arb_target.filter(|_| profile.arbitrator_enabled)
+                            {
+                                thinking_detail_label(
+                                    &self.catalog,
+                                    &arb.provider,
+                                    &arb.model,
+                                    &arb.thinking,
+                                )
+                            } else {
+                                "Configure an arbitrator model first to set arbitrator thinking effort."
+                                    .to_owned()
+                            },
+                            control: Control::Pick(PickKind::EditProfileArbitratorThinking(
+                                profile.name.clone(),
+                            )),
+                            locked: (!profile.arbitrator_enabled || arb_target.is_none())
+                                .then(|| "Enable and select an arbitrator model first.".to_owned()),
+                        });
+                        rows.push(Row {
+                            key: String::new(),
+                            section: false,
+                            label: "  Arbitrator as substitute".to_owned(),
+                            value: if profile.allow_arbitrator_as_substitute_advisor {
+                                "on (opt-in)".to_owned()
+                            } else {
+                                "off".to_owned()
+                            },
+                            tag: "[Enter]".to_owned(),
+                            tone: Tone::Normal,
+                            detail: "Allow the arbitrator to act as a temporary substitute advisor if the primary advisor is unavailable (never arbitrates its own disputed verdict).".to_owned(),
+                            control: Control::Action(
+                                PanelAction::ToggleProfileArbitratorSubstitute(
+                                    profile.name.clone(),
+                                ),
+                            ),
+                            locked: (!profile.arbitrator_enabled || arb_target.is_none())
+                                .then(|| "Configure an arbitrator model first.".to_owned()),
                         });
                         rows.push(Row {
                             key: String::new(),
@@ -1806,15 +2272,20 @@ impl Panel {
                     });
                 } else {
                     for entry in self.history.iter().rev() {
+                        let threshold_note = entry
+                            .applied_threshold
+                            .map(|t| format!(", req >= {:.0}%", t * 100.0))
+                            .unwrap_or_default();
                         rows.push(Row {
                             key: String::new(),
                             section: false,
                             label: format!("#{} {} ({})", entry.id, entry.trigger, entry.category),
                             value: format!(
-                                "{} -> {} ({:.0}%)",
+                                "{} -> {} ({:.0}%{})",
                                 entry.from_phase,
                                 entry.to_phase,
-                                entry.confidence * 100.0
+                                entry.confidence * 100.0,
+                                threshold_note,
                             ),
                             tag: entry.policy_outcome.clone(),
                             tone: if entry.succeeded {
@@ -1823,7 +2294,13 @@ impl Panel {
                                 Tone::Warn
                             },
                             detail: format!(
-                                "Profile: {} -> {} | Context: {} | {}",
+                                "Authority: {} (Jev: {}) | Profile: {} -> {} | Context: {} | {}",
+                                entry.decision_authority.as_str(),
+                                if entry.jev_recommendation_status.is_empty() {
+                                    "n/a"
+                                } else {
+                                    &entry.jev_recommendation_status
+                                },
                                 entry.from_profile,
                                 entry.to_profile,
                                 entry.context_strategy,
@@ -2101,6 +2578,135 @@ fn bool_label(value: bool) -> String {
     }
 }
 
+/// Formats the current thinking effort for display, explicitly surfacing any
+/// requested-vs-effective translation or missing catalog capability metadata.
+fn thinking_value_label(
+    catalog: &Catalog,
+    provider: &str,
+    model_id: &str,
+    requested: &str,
+) -> String {
+    let req = requested.trim();
+    if provider.trim().is_empty() || model_id.trim().is_empty() {
+        return if req.is_empty() {
+            "(provider default)".to_owned()
+        } else {
+            req.to_owned()
+        };
+    }
+    let Some(model) = catalog.model(provider, model_id) else {
+        return if req.is_empty() {
+            "provider default (capabilities unavailable)".to_owned()
+        } else {
+            format!("{req} (capabilities unavailable)")
+        };
+    };
+    if req.is_empty() {
+        let supported = stream::supported_thinking_levels(&model);
+        return format!("provider default ({})", supported.join("/"));
+    }
+    let supported = stream::supported_thinking_levels(&model);
+    if supported.iter().any(|l| l == req) {
+        req.to_owned()
+    } else {
+        let effective = stream::clamp_thinking_level(&model, req);
+        format!("{req} -> effective {effective} (unsupported)")
+    }
+}
+
+fn thinking_detail_label(
+    catalog: &Catalog,
+    provider: &str,
+    model_id: &str,
+    requested: &str,
+) -> String {
+    if provider.trim().is_empty() || model_id.trim().is_empty() {
+        return "Select a model first to view provider-specific reasoning effort options."
+            .to_owned();
+    }
+    let Some(model) = catalog.model(provider, model_id) else {
+        return format!(
+            "Model {provider}/{model_id} is not in the bundled catalog; capability metadata is unavailable."
+        );
+    };
+    let supported = stream::supported_thinking_levels(&model);
+    let req = requested.trim();
+    if req.is_empty() {
+        format!(
+            "Supported levels for {provider}/{model_id}: {}. Leave blank for provider default.",
+            supported.join(", ")
+        )
+    } else if supported.iter().any(|l| l == req) {
+        let wire = model
+            .thinking_level_map
+            .get(req)
+            .and_then(|o| o.as_deref())
+            .unwrap_or(req);
+        if wire == req {
+            format!(
+                "Requested `{req}` (effective `{wire}`). Supported for {provider}/{model_id}: {}.",
+                supported.join(", ")
+            )
+        } else {
+            format!(
+                "Requested `{req}` -> provider wire effort `{wire}`. Supported for {provider}/{model_id}: {}.",
+                supported.join(", ")
+            )
+        }
+    } else {
+        let effective = stream::clamp_thinking_level(&model, req);
+        format!(
+            "Requested `{req}` is NOT supported by {provider}/{model_id} (effective fallback `{effective}`). Supported: {}.",
+            supported.join(", ")
+        )
+    }
+}
+
+/// Validates a CLI-supplied thinking level against the model catalog.
+/// Returns `Ok(Some(warning))` when capability metadata is unavailable for an
+/// uncatalogued model, or `Err(msg)` when a catalogued model rejects the level.
+fn validate_cli_thinking(
+    catalog: &Catalog,
+    role_label: &str,
+    provider: &str,
+    model_id: &str,
+    requested: &str,
+) -> Result<Option<String>, String> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return Ok(None);
+    }
+    if let Some(model) = catalog.model(provider, model_id) {
+        let supported = stream::supported_thinking_levels(&model);
+        if !supported.iter().any(|lvl| lvl == req) {
+            return Err(format!(
+                "{role_label} reasoning effort {req:?} is not supported by {provider}/{model_id} (supported: {})",
+                supported.join(", ")
+            ));
+        }
+        Ok(None)
+    } else {
+        let canonical = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+        if !canonical.contains(&req) {
+            return Err(format!(
+                "{role_label} reasoning effort {req:?} is not a recognized thinking level (expected one of: {})",
+                canonical.join(", ")
+            ));
+        }
+        Ok(Some(format!(
+            "note: capability metadata unavailable for {provider}/{model_id}; {role_label} thinking `{req}` was not catalog-verified"
+        )))
+    }
+}
+
+fn parse_optional_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn filtered_choice_indices(choices: &[Choice], filter: &str) -> Vec<usize> {
     let terms: Vec<String> = filter
         .split_whitespace()
@@ -2278,9 +2884,22 @@ pub fn subcommand_suggestions() -> Vec<Suggestion> {
         },
         Suggestion {
             label: "/auto audit".to_owned(),
-            description: "Trigger an independent fresh-session audit checkpoint".to_owned(),
+            description: "Trigger an independent audit, or status / recover / submit".to_owned(),
             value: "/auto audit".to_owned(),
             execute: true,
+        },
+        Suggestion {
+            label: "/auto audit recover".to_owned(),
+            description: "Recover an unvalidated 2.3.1 audit transition back to Audit Stage 2"
+                .to_owned(),
+            value: "/auto audit recover".to_owned(),
+            execute: true,
+        },
+        Suggestion {
+            label: "/auto audit submit".to_owned(),
+            description: "Submit a validated structured audit result JSON or file".to_owned(),
+            value: "/auto audit submit ".to_owned(),
+            execute: false,
         },
         Suggestion {
             label: "/auto reset".to_owned(),
@@ -2372,6 +2991,7 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
         "pause" => {
             let reason = (!args.is_empty()).then(|| args.to_owned());
             session.auto.pause(reason);
+            session.auto.sync_session_label(&session.runtime);
             CommandOutcome::Message(
                 "Auto Mode paused. Current profile and state preserved; run `/auto resume` to continue."
                     .to_owned(),
@@ -2380,6 +3000,7 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
         "resume" => {
             let has_pending = session.auto.state_snapshot().pending_transition.is_some();
             session.auto.resume();
+            session.auto.sync_session_label(&session.runtime);
             if has_pending {
                 CommandOutcome::ApprovePending
             } else {
@@ -2392,7 +3013,7 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             Err(err) => CommandOutcome::Error(err),
         },
         "override" => dispatch_override_subcommand(session, args),
-        "audit" => CommandOutcome::RunExplicitAudit,
+        "audit" => dispatch_audit_subcommand(session, args),
         "reset" => match args.to_ascii_lowercase().as_str() {
             "" | "state" => {
                 session.auto.reset_state();
@@ -2442,6 +3063,78 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
     }
 }
 
+fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOutcome {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return CommandOutcome::RunExplicitAudit;
+    }
+    let (sub, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(a, b)| (a, b.trim()));
+    match sub.to_ascii_lowercase().as_str() {
+        "run" | "now" | "start" => CommandOutcome::RunExplicitAudit,
+        "recover" => CommandOutcome::RecoverAudit,
+        "submit" => {
+            if rest.is_empty() {
+                CommandOutcome::Error(
+                    "usage: /auto audit submit <path/to/audit_result.json | inline-json>"
+                        .to_owned(),
+                )
+            } else {
+                CommandOutcome::SubmitAuditResult(rest.to_owned())
+            }
+        }
+        "status" => {
+            let st = session.auto.state_snapshot();
+            let mut lines = vec![format!(
+                "Audit status: phase={} · audits in task={} · open findings={} (blocking={})",
+                st.phase.title(),
+                st.audits_in_task,
+                st.open_audit_findings_count(),
+                st.open_blocking_findings_count()
+            )];
+            if let Some(ref rec) = st.active_audit {
+                lines.push(format!(
+                    "  Active audit: id={} stage={} status={} confirmed={} suspected={} advisor_reviewed={}",
+                    rec.audit_id,
+                    rec.stage,
+                    rec.status.as_str(),
+                    rec.confirmed_findings.len(),
+                    rec.suspected_findings.len(),
+                    rec.advisor_review_completed
+                ));
+                if !rec.validation_errors.is_empty() {
+                    lines.push(format!(
+                        "  Validation errors: {}",
+                        rec.validation_errors.join("; ")
+                    ));
+                }
+            }
+            if let Some(ref last) = st.last_audit_result {
+                lines.push(format!(
+                    "  Last audit: id={} status={} confirmed={} suspected={} via={}",
+                    last.audit_id,
+                    last.status.as_str(),
+                    last.confirmed_findings.len(),
+                    last.suspected_findings.len(),
+                    last.submitted_via
+                ));
+            }
+            if let Some(ref notice) = st.inconsistent_audit_notice {
+                lines.push(format!("  WARNING: {notice}"));
+                lines.push(
+                    "  Recovery: run `/auto audit recover` or `/auto audit submit <audit_result.json>`."
+                        .to_owned(),
+                );
+            }
+            CommandOutcome::Message(lines.join("\n"))
+        }
+        other => CommandOutcome::Error(format!(
+            "unknown `/auto audit` action {other:?}; try `/auto audit`, `/auto audit status`, `/auto audit recover`, or `/auto audit submit <file.json>`"
+        )),
+    }
+}
+
 fn dispatch_profiles_subcommand(
     session: &PreparedSession,
     args: &str,
@@ -2458,7 +3151,7 @@ fn dispatch_profiles_subcommand(
             let s = session.auto.settings();
             if s.profiles.is_empty() {
                 return CommandOutcome::Message(
-                    "No engineering profiles configured yet.\nAdd one with `/auto profiles add <name> <provider/model> [--role sustained] [--ralph]` or open `/auto profiles`."
+                    "No engineering profiles configured yet.\nAdd one with `/auto profiles add <name> <provider/model> [--role sustained] [--thinking max] [--ralph]` or open `/auto profiles`."
                         .to_owned(),
                 );
             }
@@ -2470,29 +3163,53 @@ fn dispatch_profiles_subcommand(
                 } else {
                     "         "
                 };
+                let exec_disp = if p.executor.thinking.is_empty() {
+                    p.executor.reference()
+                } else {
+                    format!("{}({})", p.executor.reference(), p.executor.thinking)
+                };
+                let adv_disp = if p.advisor_enabled {
+                    p.advisor
+                        .as_ref()
+                        .map(|a| {
+                            if a.thinking.is_empty() {
+                                a.reference()
+                            } else {
+                                format!("{}({})", a.reference(), a.thinking)
+                            }
+                        })
+                        .unwrap_or_else(|| "unset".to_owned())
+                } else {
+                    "off".to_owned()
+                };
+                let arb_disp = if p.arbitrator_enabled {
+                    p.arbitrator
+                        .as_ref()
+                        .map(|a| {
+                            let base = if a.thinking.is_empty() {
+                                a.reference()
+                            } else {
+                                format!("{}({})", a.reference(), a.thinking)
+                            };
+                            if p.allow_arbitrator_as_substitute_advisor {
+                                format!("{base}[sub]")
+                            } else {
+                                base
+                            }
+                        })
+                        .unwrap_or_else(|| "unset".to_owned())
+                } else {
+                    "off".to_owned()
+                };
                 lines.push(format!(
                     "  {marker}{:<16} role={:<12} L{}-L{}  exec={}  advisor={}  arb={}  ralph={}  ctx={}",
                     p.name,
                     p.role.as_str(),
                     p.min_complexity,
                     p.max_complexity,
-                    p.executor.reference(),
-                    if p.advisor_enabled {
-                        p.advisor
-                            .as_ref()
-                            .map(RoleTarget::reference)
-                            .unwrap_or_else(|| "unset".to_owned())
-                    } else {
-                        "off".to_owned()
-                    },
-                    if p.arbitrator_enabled {
-                        p.arbitrator
-                            .as_ref()
-                            .map(RoleTarget::reference)
-                            .unwrap_or_else(|| "unset".to_owned())
-                    } else {
-                        "off".to_owned()
-                    },
+                    exec_disp,
+                    adv_disp,
+                    arb_disp,
                     if p.ralph_enabled { "on" } else { "off" },
                     p.context_policy.as_str(),
                 ));
@@ -2503,11 +3220,16 @@ fn dispatch_profiles_subcommand(
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.len() < 2 {
                 return CommandOutcome::Error(
-                    "usage: /auto profiles add <name> <provider/model> [--role simple|sustained|architecture|audit|hardening|specialist] [--thinking <lvl>] [--advisor <provider/model>] [--arbitrator <provider/model>] [--ralph] [--context continue|compact|fresh_session]"
+                    "usage: /auto profiles add <name> <provider/model> [--role simple|sustained|architecture|audit|hardening|specialist] [--thinking <lvl>] [--advisor <provider/model>] [--advisor-thinking <lvl>] [--advisor-policy off|light|standard|strict] [--advisor-fallback <provider/model>] [--advisor-fallback-thinking <lvl>] [--allow-arbitrator-substitute[=true|false]] [--advisor-timeout <secs>] [--advisor-retries <n>] [--advisor-retry-timeout[=true|false]] [--arbitrator <provider/model>] [--arbitrator-thinking <lvl>] [--ralph] [--ralph-max <n>] [--ralph-reflect <n>] [--min-complexity <1-5>] [--max-complexity <1-5>] [--context continue|compact|fresh_session]"
                         .to_owned(),
                 );
             }
             let name = sanitize_profile_name(tokens[0]);
+            if name.is_empty() {
+                return CommandOutcome::Error(
+                    "profile name must contain alphanumeric characters".to_owned(),
+                );
+            }
             let Some((prov, model)) = tokens[1].split_once('/') else {
                 return CommandOutcome::Error("executor model must be `provider/model`".to_owned());
             };
@@ -2515,65 +3237,437 @@ fn dispatch_profiles_subcommand(
             let mut profile = EngineeringProfile {
                 name: name.clone(),
                 description: format!("{name} profile"),
-                executor: RoleTarget::new(prov, model, llm::THINKING_MEDIUM, auth),
+                executor: RoleTarget::new(prov, model, "", auth),
                 ..EngineeringProfile::default()
             };
+            let mut explicit_exec_thinking: Option<String> = None;
+            let mut explicit_advisor_thinking: Option<String> = None;
+            let mut explicit_fallback_thinking: Option<String> = None;
+            let mut explicit_arbitrator_thinking: Option<String> = None;
             let mut i = 2;
             while i < tokens.len() {
-                match tokens[i] {
-                    "--role" if i + 1 < tokens.len() => {
-                        if let Some(r) = ProfileRole::parse(tokens[i + 1]) {
-                            profile.role = r;
-                        }
+                let tok = tokens[i];
+                if let Some(raw_val) = tok.strip_prefix("--allow-arbitrator-substitute=") {
+                    let Some(val) = parse_optional_bool_flag(raw_val) else {
+                        return CommandOutcome::Error(format!(
+                            "invalid boolean for --allow-arbitrator-substitute: {raw_val:?}"
+                        ));
+                    };
+                    profile.allow_arbitrator_as_substitute_advisor = val;
+                    i += 1;
+                    continue;
+                }
+                if let Some(raw_val) = tok.strip_prefix("--advisor-retry-timeout=") {
+                    let Some(val) = parse_optional_bool_flag(raw_val) else {
+                        return CommandOutcome::Error(format!(
+                            "invalid boolean for --advisor-retry-timeout: {raw_val:?}"
+                        ));
+                    };
+                    profile.advisor_retry_on_timeout = val;
+                    i += 1;
+                    continue;
+                }
+                match tok {
+                    "--role" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error("--role requires a value".to_owned());
+                        };
+                        let Some(r) = ProfileRole::parse(val) else {
+                            return CommandOutcome::Error(format!(
+                                "unknown --role {val:?} (expected simple|sustained|architecture|audit|hardening|specialist|custom)"
+                            ));
+                        };
+                        profile.role = r;
                         i += 2;
                     }
-                    "--thinking" if i + 1 < tokens.len() => {
-                        profile.executor.thinking = tokens[i + 1].to_owned();
+                    "--thinking" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error("--thinking requires a value".to_owned());
+                        };
+                        explicit_exec_thinking = Some(val.to_owned());
                         i += 2;
                     }
-                    "--advisor" if i + 1 < tokens.len() => {
-                        if let Some((ap, am)) = tokens[i + 1].split_once('/') {
-                            let a_auth = session.catalog.auth_overview(ap).active;
-                            profile.advisor_enabled = true;
-                            profile.advisor =
-                                Some(RoleTarget::new(ap, am, llm::THINKING_HIGH, a_auth));
-                        }
+                    "--advisor" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor requires `provider/model`".to_owned(),
+                            );
+                        };
+                        let Some((ap, am)) = val.split_once('/') else {
+                            return CommandOutcome::Error(format!(
+                                "--advisor must be `provider/model` (got {val:?})"
+                            ));
+                        };
+                        let a_auth = session.catalog.auth_overview(ap).active;
+                        profile.advisor_enabled = true;
+                        profile.advisor = Some(RoleTarget::new(ap, am, "", a_auth));
                         i += 2;
                     }
-                    "--arbitrator" if i + 1 < tokens.len() => {
-                        if let Some((ap, am)) = tokens[i + 1].split_once('/') {
-                            let a_auth = session.catalog.auth_overview(ap).active;
-                            profile.arbitrator_enabled = true;
-                            profile.arbitrator =
-                                Some(RoleTarget::new(ap, am, llm::THINKING_HIGH, a_auth));
-                        }
+                    "--advisor-thinking" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-thinking requires a value".to_owned(),
+                            );
+                        };
+                        explicit_advisor_thinking = Some(val.to_owned());
+                        i += 2;
+                    }
+                    "--advisor-policy" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-policy requires a value".to_owned(),
+                            );
+                        };
+                        let Some(pol) = advisor::Policy::parse(val) else {
+                            return CommandOutcome::Error(format!(
+                                "unknown --advisor-policy {val:?} (expected off|light|standard|strict)"
+                            ));
+                        };
+                        profile.advisor_policy = pol;
+                        i += 2;
+                    }
+                    "--advisor-fallback" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-fallback requires `provider/model`".to_owned(),
+                            );
+                        };
+                        let Some((fp, fm)) = val.split_once('/') else {
+                            return CommandOutcome::Error(format!(
+                                "--advisor-fallback must be `provider/model` (got {val:?})"
+                            ));
+                        };
+                        let f_auth = session.catalog.auth_overview(fp).active;
+                        profile.advisor_fallback = Some(RoleTarget::new(fp, fm, "", f_auth));
+                        i += 2;
+                    }
+                    "--advisor-fallback-thinking" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-fallback-thinking requires a value".to_owned(),
+                            );
+                        };
+                        explicit_fallback_thinking = Some(val.to_owned());
+                        i += 2;
+                    }
+                    "--allow-arbitrator-substitute" => {
+                        profile.allow_arbitrator_as_substitute_advisor = true;
+                        i += 1;
+                    }
+                    "--advisor-timeout" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-timeout requires seconds".to_owned(),
+                            );
+                        };
+                        let Ok(secs) = val.parse::<u32>() else {
+                            return CommandOutcome::Error(format!(
+                                "invalid --advisor-timeout {val:?} (expected positive integer seconds)"
+                            ));
+                        };
+                        profile.advisor_timeout_seconds = Some(secs);
+                        i += 2;
+                    }
+                    "--advisor-retries" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--advisor-retries requires a count (0-5)".to_owned(),
+                            );
+                        };
+                        let Ok(retries) = val.parse::<u32>() else {
+                            return CommandOutcome::Error(format!(
+                                "invalid --advisor-retries {val:?} (expected integer 0-5)"
+                            ));
+                        };
+                        profile.advisor_retries = Some(retries);
+                        i += 2;
+                    }
+                    "--advisor-retry-timeout" => {
+                        profile.advisor_retry_on_timeout = true;
+                        i += 1;
+                    }
+                    "--arbitrator" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--arbitrator requires `provider/model`".to_owned(),
+                            );
+                        };
+                        let Some((ap, am)) = val.split_once('/') else {
+                            return CommandOutcome::Error(format!(
+                                "--arbitrator must be `provider/model` (got {val:?})"
+                            ));
+                        };
+                        let a_auth = session.catalog.auth_overview(ap).active;
+                        profile.arbitrator_enabled = true;
+                        profile.arbitrator = Some(RoleTarget::new(ap, am, "", a_auth));
+                        i += 2;
+                    }
+                    "--arbitrator-thinking" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--arbitrator-thinking requires a value".to_owned(),
+                            );
+                        };
+                        explicit_arbitrator_thinking = Some(val.to_owned());
                         i += 2;
                     }
                     "--ralph" => {
                         profile.ralph_enabled = true;
                         i += 1;
                     }
-                    "--context" if i + 1 < tokens.len() => {
-                        if let Some(c) = ContextStrategy::parse(tokens[i + 1]) {
-                            profile.context_policy = c;
-                        }
+                    "--no-ralph" => {
+                        profile.ralph_enabled = false;
+                        i += 1;
+                    }
+                    "--ralph-max" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--ralph-max requires an integer".to_owned(),
+                            );
+                        };
+                        let Ok(max_it) = val.parse::<i64>() else {
+                            return CommandOutcome::Error(format!("invalid --ralph-max {val:?}"));
+                        };
+                        profile.ralph_max_iterations = max_it;
                         i += 2;
                     }
-                    _ => i += 1,
+                    "--ralph-reflect" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--ralph-reflect requires an integer".to_owned(),
+                            );
+                        };
+                        let Ok(reflect) = val.parse::<i64>() else {
+                            return CommandOutcome::Error(format!(
+                                "invalid --ralph-reflect {val:?}"
+                            ));
+                        };
+                        profile.ralph_reflect_every = reflect;
+                        i += 2;
+                    }
+                    "--min-complexity" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--min-complexity requires 1-5".to_owned(),
+                            );
+                        };
+                        let Ok(min_c) = val.parse::<u8>() else {
+                            return CommandOutcome::Error(format!(
+                                "invalid --min-complexity {val:?}"
+                            ));
+                        };
+                        profile.min_complexity = min_c;
+                        i += 2;
+                    }
+                    "--max-complexity" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--max-complexity requires 1-5".to_owned(),
+                            );
+                        };
+                        let Ok(max_c) = val.parse::<u8>() else {
+                            return CommandOutcome::Error(format!(
+                                "invalid --max-complexity {val:?}"
+                            ));
+                        };
+                        profile.max_complexity = max_c;
+                        i += 2;
+                    }
+                    "--context" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--context requires continue|compact|fresh_session".to_owned(),
+                            );
+                        };
+                        let Some(c) = ContextStrategy::parse(val) else {
+                            return CommandOutcome::Error(format!(
+                                "unknown --context {val:?} (expected continue|compact|fresh_session)"
+                            ));
+                        };
+                        profile.context_policy = c;
+                        i += 2;
+                    }
+                    "--description" => {
+                        let Some(&val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--description requires a value".to_owned(),
+                            );
+                        };
+                        profile.description = val.to_owned();
+                        i += 2;
+                    }
+                    unknown => {
+                        return CommandOutcome::Error(format!(
+                            "unknown option {unknown:?} for `auto profiles add`; run `goshcoder auto --help` for supported flags"
+                        ));
+                    }
                 }
             }
+
+            let mut notes = Vec::new();
+            // Resolve & validate executor thinking
+            if let Some(req) = explicit_exec_thinking {
+                match validate_cli_thinking(&session.catalog, "executor", prov, model, &req) {
+                    Ok(Some(note)) => notes.push(note),
+                    Ok(None) => {}
+                    Err(err) => return CommandOutcome::Error(err),
+                }
+                profile.executor.thinking = req;
+            } else {
+                let default_lvl = match profile.role {
+                    ProfileRole::Simple => llm::THINKING_LOW,
+                    ProfileRole::Architecture
+                    | ProfileRole::Audit
+                    | ProfileRole::Hardening
+                    | ProfileRole::Specialist => llm::THINKING_HIGH,
+                    _ => llm::THINKING_MEDIUM,
+                };
+                profile.executor.thinking = session
+                    .catalog
+                    .model(prov, model)
+                    .map(|m| stream::clamp_thinking_level(&m, default_lvl))
+                    .unwrap_or_else(|| default_lvl.to_owned());
+            }
+
+            // Resolve & validate advisor thinking
+            if let Some(adv) = profile.advisor.as_mut() {
+                if let Some(req) = explicit_advisor_thinking {
+                    match validate_cli_thinking(
+                        &session.catalog,
+                        "advisor",
+                        &adv.provider,
+                        &adv.model,
+                        &req,
+                    ) {
+                        Ok(Some(note)) => notes.push(note),
+                        Ok(None) => {}
+                        Err(err) => return CommandOutcome::Error(err),
+                    }
+                    adv.thinking = req;
+                } else {
+                    adv.thinking = session
+                        .catalog
+                        .model(&adv.provider, &adv.model)
+                        .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
+                        .unwrap_or_else(|| llm::THINKING_HIGH.to_owned());
+                }
+            } else if explicit_advisor_thinking.is_some() {
+                return CommandOutcome::Error(
+                    "--advisor-thinking requires --advisor <provider/model>".to_owned(),
+                );
+            }
+
+            // Resolve & validate advisor fallback thinking
+            if let Some(fb) = profile.advisor_fallback.as_mut() {
+                if let Some(req) = explicit_fallback_thinking {
+                    match validate_cli_thinking(
+                        &session.catalog,
+                        "advisor fallback",
+                        &fb.provider,
+                        &fb.model,
+                        &req,
+                    ) {
+                        Ok(Some(note)) => notes.push(note),
+                        Ok(None) => {}
+                        Err(err) => return CommandOutcome::Error(err),
+                    }
+                    fb.thinking = req;
+                } else {
+                    fb.thinking = session
+                        .catalog
+                        .model(&fb.provider, &fb.model)
+                        .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
+                        .unwrap_or_else(|| llm::THINKING_HIGH.to_owned());
+                }
+            } else if explicit_fallback_thinking.is_some() {
+                return CommandOutcome::Error(
+                    "--advisor-fallback-thinking requires --advisor-fallback <provider/model>"
+                        .to_owned(),
+                );
+            }
+
+            // Resolve & validate arbitrator thinking
+            if let Some(arb) = profile.arbitrator.as_mut() {
+                if let Some(req) = explicit_arbitrator_thinking {
+                    match validate_cli_thinking(
+                        &session.catalog,
+                        "arbitrator",
+                        &arb.provider,
+                        &arb.model,
+                        &req,
+                    ) {
+                        Ok(Some(note)) => notes.push(note),
+                        Ok(None) => {}
+                        Err(err) => return CommandOutcome::Error(err),
+                    }
+                    arb.thinking = req;
+                } else {
+                    arb.thinking = session
+                        .catalog
+                        .model(&arb.provider, &arb.model)
+                        .map(|m| stream::clamp_thinking_level(&m, llm::THINKING_HIGH))
+                        .unwrap_or_else(|| llm::THINKING_HIGH.to_owned());
+                }
+            } else if explicit_arbitrator_thinking.is_some() {
+                return CommandOutcome::Error(
+                    "--arbitrator-thinking requires --arbitrator <provider/model>".to_owned(),
+                );
+            }
+
             match session
                 .auto
                 .edit_store(|s| s.upsert_profile(Scope::Global, profile))
             {
-                Ok(saved) => CommandOutcome::Message(format!(
-                    "Saved engineering profile {:?} (executor {}, role {}, ralph={}, context={}).",
-                    saved.name,
-                    saved.executor.reference(),
-                    saved.role.as_str(),
-                    if saved.ralph_enabled { "on" } else { "off" },
-                    saved.context_policy.as_str()
-                )),
+                Ok(saved) => {
+                    let mut summary = format!(
+                        "Saved engineering profile {:?} (executor {} [{}], role {}, ralph={}, context={}",
+                        saved.name,
+                        saved.executor.reference(),
+                        if saved.executor.thinking.is_empty() {
+                            "default"
+                        } else {
+                            &saved.executor.thinking
+                        },
+                        saved.role.as_str(),
+                        if saved.ralph_enabled { "on" } else { "off" },
+                        saved.context_policy.as_str()
+                    );
+                    if let Some(adv) = saved.advisor.as_ref().filter(|_| saved.advisor_enabled) {
+                        summary.push_str(&format!(
+                            ", advisor {} [{}]",
+                            adv.reference(),
+                            if adv.thinking.is_empty() {
+                                "default"
+                            } else {
+                                &adv.thinking
+                            }
+                        ));
+                    }
+                    if let Some(arb) = saved
+                        .arbitrator
+                        .as_ref()
+                        .filter(|_| saved.arbitrator_enabled)
+                    {
+                        summary.push_str(&format!(
+                            ", arbitrator {} [{}]",
+                            arb.reference(),
+                            if arb.thinking.is_empty() {
+                                "default"
+                            } else {
+                                &arb.thinking
+                            }
+                        ));
+                        if saved.allow_arbitrator_as_substitute_advisor {
+                            summary.push_str(" [substitute-opt-in]");
+                        }
+                    }
+                    summary.push_str(").");
+                    if !notes.is_empty() {
+                        summary.push('\n');
+                        summary.push_str(&notes.join("\n"));
+                    }
+                    CommandOutcome::Message(summary)
+                }
                 Err(err) => CommandOutcome::Error(err),
             }
         }
@@ -2821,16 +3915,35 @@ pub fn format_status(session: &PreparedSession) -> String {
         ),
         format!("Next checkpoint: {}", ov.next_checkpoint),
     ];
+    if let Some(ref audit_status) = ov.active_audit_status {
+        lines.push(format!("Active audit: {audit_status}"));
+    }
+    if let Some(ref warn) = ov.inconsistent_audit_notice {
+        lines.push(format!(
+            "Audit recovery warning: {warn} (run `/auto audit recover` or `/auto audit submit <file.json>`)"
+        ));
+    }
     if let Some(ref reason) = ov.pause_reason {
         lines.push(format!("Pause reason: {reason}"));
     }
     if let Some(ref last) = ov.last_decision {
+        let thresh = last
+            .applied_threshold
+            .map(|t| format!("/{:.0}%", t * 100.0))
+            .unwrap_or_default();
         lines.push(format!(
-            "Last decision #{}: {} -> {} ({:.0}% conf, {})",
+            "Last decision #{}: {} -> {} ({:.0}%{} {}, authority={}, {})",
             last.id,
             last.from_phase,
             last.to_phase,
             last.confidence * 100.0,
+            thresh,
+            if last.confidence_kind.is_empty() {
+                "conf"
+            } else {
+                &last.confidence_kind
+            },
+            last.decision_authority.as_str(),
             last.policy_outcome
         ));
     }
@@ -2856,13 +3969,18 @@ pub fn format_history(session: &PreparedSession, limit: usize) -> String {
         entries.len()
     )];
     for e in entries.iter().rev().take(limit) {
+        let thresh = e
+            .applied_threshold
+            .map(|t| format!("/{:.0}%", t * 100.0))
+            .unwrap_or_default();
         lines.push(format!(
-            "  #{:<3} [{:<16}] {:<22} L{} conf={:>3.0}%  {}->{}  prof={}->{}  ctx={}  [{}]",
+            "  #{:<3} [{:<16}] {:<22} L{} conf={:>3.0}%{}  {}->{}  prof={}->{}  ctx={}  [{} | {}]",
             e.id,
             e.trigger,
             e.category,
             e.complexity,
             e.confidence * 100.0,
+            thresh,
             e.from_phase,
             e.to_phase,
             if e.from_profile.is_empty() {
@@ -2876,7 +3994,8 @@ pub fn format_history(session: &PreparedSession, limit: usize) -> String {
                 &e.to_profile
             },
             e.context_strategy,
-            e.policy_outcome
+            e.policy_outcome,
+            e.decision_authority.as_str(),
         ));
     }
     lines.push("Run `/auto explain <id>` for structured rationale.".to_owned());
@@ -2884,6 +4003,10 @@ pub fn format_history(session: &PreparedSession, limit: usize) -> String {
 }
 
 pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
+    let thresh = plan
+        .applied_threshold
+        .map(|t| format!(", threshold={:.0}%", t * 100.0))
+        .unwrap_or_default();
     let mut lines = vec![
         "Auto Mode Dry-Run Evaluation (non-executing — no state modified):".to_owned(),
         format!(
@@ -2897,10 +4020,17 @@ pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
             plan.risk.as_str()
         ),
         format!(
-            "  Confidence: overall={:.0}% (category={:.0}%, complexity={:.0}%)",
+            "  Confidence ({}): overall={:.0}%{} (category={:.0}%, complexity={:.0}%)",
+            plan.confidence_kind,
             plan.overall_confidence * 100.0,
+            thresh,
             plan.category_confidence * 100.0,
             plan.complexity_confidence * 100.0
+        ),
+        format!(
+            "  Decision authority: {} (Jev status: {})",
+            plan.decision_authority.as_str(),
+            plan.jev_recommendation_status
         ),
         format!(
             "  Recommended profile: {} -> Effective profile: {}",
@@ -2921,12 +4051,13 @@ pub fn format_dry_run_report(prompt: &str, plan: &OrchestrationPlan) -> String {
             plan.context_strategy.title()
         ),
         format!(
-            "  Policy validation: {} | Model: {} ({}ms, {} in tokens, ${:.6})",
+            "  Policy validation: {} ({}) | Model: {} ({}ms, {} in tokens, ${:.6})",
             if plan.accepted_by_policy {
                 "PASSED"
             } else {
                 "REJECTED / PAUSED"
             },
+            plan.canonical_policy_outcome(),
             plan.jev_model,
             plan.jev_duration_ms,
             plan.jev_input_tokens,
@@ -3038,6 +4169,14 @@ pub fn sidebar_lines(overview: &AutoOverview) -> Vec<SidebarLine> {
             overview.audits_completed, overview.open_audit_findings
         )));
     }
+    if let Some(ref status) = overview.active_audit_status {
+        lines.push(SidebarLine::meta(format!("audit: {status}")));
+    }
+    if overview.inconsistent_audit_notice.is_some() {
+        lines.push(SidebarLine::accent(
+            "recovery: /auto audit recover".to_owned(),
+        ));
+    }
     if overview.pending_transition.is_some() {
         lines.push(SidebarLine::accent("pending: /auto approve".to_owned()));
     } else {
@@ -3063,7 +4202,8 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
   /auto status                Show Auto Mode phase, profile, roles, budgets, and checkpoints
   /auto settings              Open interactive Auto Mode settings panel
   /auto profiles [list|add|rm|export|import]
-                              Manage engineering profiles and portable bundles
+                              Manage engineering profiles (supports --thinking, --advisor-thinking,
+                              --arbitrator-thinking, --advisor-fallback, --allow-arbitrator-substitute)
   /auto rubric [list|add|rm]  Inspect or customize task classification rubric
   /auto history [n]           Show recent decision and transition history
   /auto explain [id]          Explain a structured decision from probabilities and policy
@@ -3073,7 +4213,8 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
   /auto approve | reject      Approve or reject a pending Assisted Auto recommendation
   /auto override <p|phase:X|clear>
                               Pin explicit user profile/phase override over Jev
-  /auto audit                 Trigger an independent fresh-session audit checkpoint
+  /auto audit [status|recover|submit <file.json>]
+                              Trigger an audit, inspect audit status, recover 2.3.1 state, or submit results
   /auto set <key> <value>     Set a global Auto Mode dotted setting
   /auto unset <key>           Remove a global Auto Mode dotted setting
   /auto reset [state|config]  Reset workspace lifecycle state or clear saved settings"#;
@@ -3105,6 +4246,8 @@ mod tests {
             context_rotations: 0,
             audits_completed: 0,
             open_audit_findings: 0,
+            active_audit_status: None,
+            inconsistent_audit_notice: None,
             hardening_cycles: 0,
             escalations: 0,
             decisions_task: 0,

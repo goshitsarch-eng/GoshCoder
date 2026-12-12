@@ -272,6 +272,45 @@ impl PreparedSession {
         wanted
     }
 
+    /// Synchronizes Auto Mode's structured audit/hardening tools (`submit_audit_result`,
+    /// `resolve_audit_findings`) with both the native agent tool set and the MCP relay
+    /// for driven coding agents.
+    pub fn sync_auto_tools(&self) {
+        let wanted = self.auto.wants_auto_tools();
+        crate::agents_relay::set_auto_tool(wanted.then(|| self.auto.agent_auto_tool()));
+        if let Some(bridge) = crate::agents::bridge() {
+            bridge.set_auto_tools(wanted);
+        }
+        const AUTO_TOOL_NAMES: [&str; 2] = [
+            crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME,
+            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME,
+        ];
+        // Remove stale Auto Mode tools first so phase changes (Audit <-> Hardening <-> Implementation)
+        // always expose the exact set required for the current lifecycle phase.
+        match self.planner.as_ref() {
+            Some(planner) => planner.remove_normal_tools(&AUTO_TOOL_NAMES),
+            None => {
+                let mut tools = self.runtime.agent().state().tools;
+                tools.retain(|tool| !AUTO_TOOL_NAMES.contains(&tool.name.as_str()));
+                self.runtime.agent().set_tools(tools);
+            }
+        }
+        if wanted {
+            let tools = self.auto.tools();
+            if !tools.is_empty() {
+                self.register_tools(tools);
+            }
+        }
+    }
+
+    /// Synchronizes advisor settings/tools, Auto Mode audit/hardening tools, and
+    /// extensions after any Auto Mode profile or lifecycle phase transition.
+    pub fn sync_auto_runtime(&self) {
+        self.sync_advisor();
+        self.sync_auto_tools();
+        let _ = self.sync_extensions();
+    }
+
     /// The session id this session's provider requests carry. It follows
     /// `/resume`, `/fork` and `/import`; empty without a session log.
     pub fn request_session_id(&self) -> String {
@@ -1344,7 +1383,21 @@ pub fn prepare_session_with_advisor(
     prepared.aperture_session_start();
     prepared.omni_session_start();
     prepared.mcp_session_start();
-    prepared.sync_advisor();
+    if prepared.auto.is_active() {
+        let st = prepared.auto.state_snapshot();
+        if !st.active_profile.is_empty()
+            && let Some(prof) = prepared.auto.settings().profiles.get(&st.active_profile)
+        {
+            let _ = prepared.advisor.apply_profile_override(prof);
+        }
+        if let Some(notice) = st.inconsistent_audit_notice {
+            prepared
+                .runtime
+                .notice_sender()
+                .push(crate::auto_runtime::NOTICE_KIND, notice);
+        }
+    }
+    prepared.sync_auto_runtime();
     Ok(prepared)
 }
 
@@ -1964,7 +2017,22 @@ pub fn set_model(
         .resolve_model(reference)
         .map_err(|error| RuntimeError::Catalog(error.to_string()))?;
     let (model, _) = resolved.into_parts();
+    let cur_thinking = runtime.agent().state().thinking_level;
     runtime.agent().set_model(model.clone());
+    if !cur_thinking.is_empty() {
+        let clamped = stream::clamp_thinking_level(&model, &cur_thinking);
+        if clamped != cur_thinking {
+            runtime.agent().set_thinking_level(clamped.clone());
+            let supported = stream::supported_thinking_levels(&model).join(", ");
+            runtime.notice_sender().push(
+                "Model",
+                format!(
+                    "Requested thinking effort {cur_thinking:?} is not supported by {}/{}; using effective level {clamped:?} (supported: {supported}).",
+                    model.provider, model.id
+                ),
+            );
+        }
+    }
     let _ = config::write_default_model(&format!("{}/{}", model.provider, model.id));
     Ok(model)
 }

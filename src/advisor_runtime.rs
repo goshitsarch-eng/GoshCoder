@@ -160,6 +160,31 @@ pub struct Record {
     /// its that was discarded for what it did with a tool.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// True when the configured arbitrator answered this consultation as an
+    /// explicitly authorized temporary substitute advisor (barred from
+    /// arbitrating any dispute arising from this verdict).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub substituted_by_arbitrator: bool,
+}
+
+/// Outcome of mandatory audit-phase advisor review executed before exiting
+/// an Independent Audit phase (Section 9).
+#[derive(Clone, Debug)]
+pub enum AuditAdvisorReviewOutcome {
+    /// Advisor reviewed and approved the structured audit result (`proceed`).
+    Approved {
+        consultation_id: u64,
+        summary: String,
+    },
+    /// Advisor returned `revise`; stay in audit phase and pass the gate prompt
+    /// back to the audit executor to address the advisor's objections.
+    Revise {
+        consultation_id: u64,
+        prompt: String,
+        summary: String,
+    },
+    /// Advisor escalated to the user, hit standoff, or was unavailable and paused.
+    Paused { reason: String },
 }
 
 impl Record {
@@ -585,6 +610,7 @@ struct State {
     /// The commit the current task started from, and that task's number.
     task_base: Option<(u64, Option<String>)>,
     standoff: Option<String>,
+    was_substituted: bool,
 }
 
 struct Links {
@@ -732,6 +758,7 @@ impl AdvisorRuntime {
                     tree: None,
                     task_base: None,
                     standoff: None,
+                    was_substituted: false,
                 }),
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
@@ -997,6 +1024,19 @@ impl AdvisorRuntime {
         let mut state = lock(&self.core.state);
         state.settings = settings.sanitized();
         state.usage = usage;
+        match usage {
+            AdvisorUse::Off => state.settings.enabled = false,
+            AdvisorUse::On => state.settings.enabled = true,
+            AdvisorUse::Settings => {}
+            AdvisorUse::NonInteractive => {
+                state.settings.enabled = state.settings.enabled && state.settings.non_interactive;
+            }
+        }
+        let rules = state.settings.rules();
+        let lim = limits(&state.settings);
+        let arb_lim = arbitration_limits(&state.settings);
+        state.tracker.configure(rules, lim);
+        state.tracker.set_arbitration_limits(arb_lim);
         let target = state.settings.target();
         state.target = target
             .is_configured()
@@ -1013,34 +1053,97 @@ impl AdvisorRuntime {
     /// configuration in memory without overwriting saved `advisor.json` and
     /// without resetting consultation/arbitration counters or unresolved objections.
     ///
-    /// Returns `false` if disabling the advisor was suppressed because an
-    /// unresolved mandatory advisory objection, standoff, or final review is owed.
+    /// Returns `false` if disabling or weakening the advisor was suppressed because an
+    /// unresolved mandatory advisory objection, standoff, waiting gate, pause, or final
+    /// review is still owed.
     pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) -> bool {
+        fn policy_rank(policy: advisor::Policy) -> u8 {
+            match policy {
+                advisor::Policy::Disabled => 0,
+                advisor::Policy::OnDemand => 1,
+                advisor::Policy::Balanced | advisor::Policy::Custom => 2,
+                advisor::Policy::Strict => 3,
+            }
+        }
         let mut state = lock(&self.core.state);
         let snap = state.tracker.snapshot();
-        let mandatory_review_pending =
-            snap.objection.is_some() || snap.standoff || snap.final_review_due;
-        let mut suppressed_disable = false;
+        let mandatory_review_pending = snap.objection.is_some()
+            || snap.standoff
+            || snap.final_review_due
+            || !snap.waiting.is_empty()
+            || snap.paused.is_some();
+        let mut suppressed_weakening = false;
 
         if profile.advisor_enabled {
-            state.settings.enabled = true;
-            state.usage = AdvisorUse::On;
-            state.settings.policy = profile.advisor_policy;
-            if let Some(target) = profile.advisor.as_ref() {
-                state.settings.provider = target.provider.clone();
-                state.settings.model = target.model.clone();
-                state.settings.auth = target.auth;
-                if !target.thinking.trim().is_empty() {
+            if mandatory_review_pending && state.settings.enabled {
+                // Section 9: Never downgrade advisor policy or swap the advisor model
+                // away mid-objection / pending review.
+                if policy_rank(profile.advisor_policy) < policy_rank(state.settings.policy) {
+                    suppressed_weakening = true;
+                } else {
+                    state.settings.policy = profile.advisor_policy;
+                }
+                if let Some(target) = profile.advisor.as_ref()
+                    && target
+                        .reference()
+                        .eq_ignore_ascii_case(&state.settings.target().reference())
+                    && !target.thinking.trim().is_empty()
+                {
                     state.settings.thinking = target.thinking.clone();
+                } else if profile.advisor.is_some()
+                    && profile.advisor.as_ref().is_some_and(|t| {
+                        !t.reference()
+                            .eq_ignore_ascii_case(&state.settings.target().reference())
+                    })
+                {
+                    suppressed_weakening = true;
+                }
+            } else {
+                state.settings.enabled = true;
+                state.usage = AdvisorUse::On;
+                state.settings.policy = profile.advisor_policy;
+                if let Some(target) = profile.advisor.as_ref() {
+                    state.settings.provider = target.provider.clone();
+                    state.settings.model = target.model.clone();
+                    state.settings.auth = target.auth;
+                    if !target.thinking.trim().is_empty() {
+                        state.settings.thinking = target.thinking.clone();
+                    }
                 }
             }
             if let Some(limit) = profile.advisor_max_per_task {
                 state.settings.max_per_task = limit;
             }
+            if let Some(fb) = profile.advisor_fallback.as_ref() {
+                state.settings.fallback = Some(AdvisorRef {
+                    provider: fb.provider.clone(),
+                    model: fb.model.clone(),
+                    auth: fb.auth,
+                    thinking: fb.thinking.clone(),
+                });
+                if profile.advisor_on_unavailable.is_none() {
+                    state.settings.on_unavailable = Unavailable::Fallback;
+                }
+            }
+            if let Some(on_unavail) = profile.advisor_on_unavailable {
+                state.settings.on_unavailable = on_unavail;
+            }
+            if let Some(timeout) = profile.advisor_timeout_seconds {
+                state.settings.timeout_seconds = timeout;
+            }
+            if let Some(retries) = profile.advisor_retries {
+                state.settings.retries = retries;
+            }
+            if profile.advisor_retry_on_timeout {
+                state.settings.retry_on_timeout = true;
+            }
+            if profile.allow_arbitrator_as_substitute_advisor {
+                state.settings.allow_arbitrator_as_substitute = true;
+            }
         } else if mandatory_review_pending && state.settings.enabled {
-            // Section 17/20: Switching profiles must NEVER silently erase or
+            // Section 9/17/20: Switching profiles must NEVER silently erase or
             // disable unresolved mandatory advisory review requirements.
-            suppressed_disable = true;
+            suppressed_weakening = true;
         } else {
             state.settings.enabled = false;
             state.usage = AdvisorUse::Off;
@@ -1059,10 +1162,15 @@ impl AdvisorRuntime {
             if let Some(limit) = profile.arbitrator_max_per_task {
                 state.settings.arbitrator.max_per_task = limit;
             }
-        } else if !snap.standoff {
+        } else if !snap.standoff && snap.objection.is_none() {
             state.settings.arbitrator.enabled = false;
         }
         state.settings = state.settings.clone().sanitized();
+        let rules = state.settings.rules();
+        let lim = limits(&state.settings);
+        let arb_lim = arbitration_limits(&state.settings);
+        state.tracker.configure(rules, lim);
+        state.tracker.set_arbitration_limits(arb_lim);
         let target = state.settings.target();
         state.target = target
             .is_configured()
@@ -1073,7 +1181,117 @@ impl AdvisorRuntime {
             .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
         drop(state);
         self.apply_prompt();
-        !suppressed_disable
+        !suppressed_weakening
+    }
+
+    /// Returns true if any mandatory advisor obligation (open objection, standoff,
+    /// final review due, waiting gate, or advisor pause) is currently unresolved.
+    pub fn has_pending_review(&self) -> bool {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        snap.objection.is_some()
+            || snap.standoff
+            || snap.final_review_due
+            || !snap.waiting.is_empty()
+            || snap.paused.is_some()
+    }
+
+    /// Total completed advisor consultations in this session.
+    pub fn consultation_count(&self) -> u32 {
+        lock(&self.core.state).totals.consultations
+    }
+
+    /// Executes mandatory independent advisor review of a validated structured
+    /// audit result BEFORE exiting the Independent Audit phase (Section 9).
+    ///
+    /// Runs through the full [`Core::consult`] pipeline (preserving retries,
+    /// timeouts, authorized fallback/substitute advisor recovery, auth pinning,
+    /// budget accounting, and history persistence).
+    pub fn review_audit_phase(
+        &self,
+        audit: &crate::auto_lifecycle::AuditResultRecord,
+        stage_narrative: &str,
+        cancellation: &agent::CancellationToken,
+    ) -> AuditAdvisorReviewOutcome {
+        let audit_json =
+            serde_json::to_string_pretty(audit).unwrap_or_else(|_| audit.compact_summary());
+        let excerpt: String = stage_narrative.trim().chars().take(4_000).collect();
+        let proposed = if excerpt.is_empty() {
+            format!("Structured audit result:\n{audit_json}")
+        } else {
+            format!("Structured audit result:\n{audit_json}\n\nAudit report excerpt:\n{excerpt}")
+        };
+        let request = Request {
+            category: Some(Category::CodeReview),
+            reason: format!(
+                "Mandatory audit-phase independent advisor review of audit `{}` (status={}, blockingFindings={}) before exiting Independent Audit.",
+                audit.audit_id,
+                audit.status.as_str(),
+                audit.open_blocking_count()
+            ),
+            objective: format!(
+                "Verify independent audit `{}` completeness, severity classification, evidence quality, and hardening/clean verdict before leaving the audit phase.",
+                audit.audit_id
+            ),
+            proposed_approach: proposed,
+            questions: vec![
+                "Are all confirmed findings accurately classified with concrete evidence, and are roadmap items cleanly separated from defects?".to_owned(),
+                "Is the audit completion status (clean vs hardening required) substantiated, or should the auditor revise the audit result before exiting the audit phase?".to_owned(),
+            ],
+            ..Request::default()
+        };
+        match self
+            .core
+            .consult(request, Origin::Primary, cancellation, &|_| {})
+        {
+            Ok(consulted) => {
+                self.core.apply_prompt(false);
+                if let Some(standoff) = consulted.standoff {
+                    return AuditAdvisorReviewOutcome::Paused {
+                        reason: format!("Audit advisor review reached standoff: {standoff}"),
+                    };
+                }
+                match consulted.record.status.trim().to_ascii_lowercase().as_str() {
+                    "proceed" => AuditAdvisorReviewOutcome::Approved {
+                        consultation_id: consulted.record.id,
+                        summary: consulted.record.summary,
+                    },
+                    "revise" => {
+                        let prompt = format!(
+                            "Advisor gate: Mandatory audit-phase advisor review (#{}) returned `revise`: {}\n\n\
+                             Address the audit advisor's concerns in this audit phase and submit an updated structured audit result via `submit_audit_result` (or a ```{} JSON block).",
+                            consulted.record.id,
+                            consulted.record.summary,
+                            crate::auto_lifecycle::AUDIT_RESULT_FENCE
+                        );
+                        AuditAdvisorReviewOutcome::Revise {
+                            consultation_id: consulted.record.id,
+                            prompt,
+                            summary: consulted.record.summary,
+                        }
+                    }
+                    "escalate" => AuditAdvisorReviewOutcome::Paused {
+                        reason: format!(
+                            "Audit-phase advisor review (#{}) escalated to user: {}",
+                            consulted.record.id, consulted.record.summary
+                        ),
+                    },
+                    _ => AuditAdvisorReviewOutcome::Paused {
+                        reason: format!(
+                            "Audit-phase advisor review (#{}) returned unclear verdict ({:?}): {}",
+                            consulted.record.id, consulted.record.status, consulted.record.summary
+                        ),
+                    },
+                }
+            }
+            Err(refused) => AuditAdvisorReviewOutcome::Paused {
+                reason: format!(
+                    "Mandatory audit-phase advisor review failed ({}): {}",
+                    refused.failure.kind.as_str(),
+                    refused.failure.message
+                ),
+            },
+        }
     }
 
     /// Whether at least one fresh, reliable, passing verifying check has been
@@ -2014,8 +2232,10 @@ impl Core {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let mut state = lock(&self.state);
-                    // The application's own nudges are not the user's words.
-                    let ours = advisor::gate_message(&text).is_some();
+                    // The application's own nudges and Auto Mode internal orchestration
+                    // prompts (Stage 1/2 audit, clarification, hardening) are not human replies.
+                    let ours = advisor::gate_message(&text).is_some()
+                        || crate::auto_lifecycle::is_internal_auto_prompt(&text);
                     if std::mem::take(&mut state.awaiting_prompt) {
                         if ours {
                             // A run that begins with a message of the
@@ -3310,7 +3530,9 @@ impl Core {
         match outcome {
             Ok(outcome) => {
                 let status = outcome.advice.status;
-                let (record, resolution, standoff) = {
+                let substituted_by_arb =
+                    outcome.substitute_kind == advisor::SubstituteKind::AuthorizedArbitrator;
+                let (record, resolution, standoff, returned_to_primary) = {
                     let mut state = lock(&self.state);
                     state.tracker.set_planning(planner.planning);
                     let id = state.next_id;
@@ -3322,9 +3544,23 @@ impl Core {
                         summary: outcome.advice.summary.clone(),
                         by_user: origin == Origin::User,
                     });
+                    state.tracker.note_verdict_participant(
+                        status,
+                        &outcome.target.reference(),
+                        substituted_by_arb,
+                    );
                     if origin == Origin::Primary {
                         state.tracker.remember(decision.clone(), evidence, id);
                     }
+                    let returned_to_primary = if outcome.fallback_reason.is_some() {
+                        state.was_substituted = true;
+                        false
+                    } else if state.was_substituted {
+                        state.was_substituted = false;
+                        true
+                    } else {
+                        false
+                    };
                     let record = Record {
                         id,
                         at: advisor::now_millis(),
@@ -3367,6 +3603,7 @@ impl Core {
                         requests: outcome.requests,
                         workspace: context.workspace.clone(),
                         notes: outcome.notes.clone(),
+                        substituted_by_arbitrator: substituted_by_arb,
                     };
                     state.totals.consultations += 1;
                     state.totals.input_tokens += record.input_tokens;
@@ -3379,7 +3616,7 @@ impl Core {
                         state.standoff = Some(brief.clone());
                         (rounds, brief)
                     });
-                    (record, resolution, standoff)
+                    (record, resolution, standoff, returned_to_primary)
                 };
                 self.persist(&Entry::Consultation(Box::new(record.clone())));
                 // What a coding agent read of the project itself while it
@@ -3390,10 +3627,21 @@ impl Core {
                 }
                 if let Some(reason) = &outcome.fallback_reason {
                     // A different advisor answered. That is allowed only
-                    // because the user configured it, and it is never quiet.
+                    // because the user explicitly configured or authorized it.
+                    let role_desc = match outcome.substitute_kind {
+                        advisor::SubstituteKind::AuthorizedArbitrator => {
+                            "authorized substitute advisor (arbitrator role)"
+                        }
+                        _ => "fallback advisor",
+                    };
                     self.notify(format!(
-                        "the configured advisor did not answer ({}); the fallback advisor {} did.",
+                        "the configured advisor did not answer ({}); the {role_desc} {} did.",
                         reason.kind.as_str(),
+                        record.target
+                    ));
+                } else if returned_to_primary {
+                    self.notify(format!(
+                        "returned to primary advisor {} after temporary substitution.",
                         record.target
                     ));
                 }
@@ -3459,6 +3707,9 @@ impl Core {
             }
             Err(failure) => {
                 let cancelled = failure.kind == FailureKind::Cancelled;
+                if cancelled {
+                    lock(&self.state).tracker.refund_failed_request();
+                }
                 // A required consultation that cannot be had stops gated
                 // work for the user, whatever the setting; an optional one
                 // does only if the user asked for that.
@@ -3527,11 +3778,14 @@ impl Core {
     ) -> Result<(Option<String>, Option<ArbitrationDecision>), Failure> {
         let dispute_key =
             advisor::digest(&[decision, &last_record.objective, &last_record.summary]);
+        let arb_ref = settings.arbitrator.target().reference();
         let eligibility = {
             let state = lock(&self.state);
-            state
-                .tracker
-                .evaluate_arbitration(settings.arbitrator.enabled, &dispute_key)
+            state.tracker.evaluate_arbitration_for_target(
+                settings.arbitrator.enabled,
+                &dispute_key,
+                &arb_ref,
+            )
         };
         let dispute_kind = match eligibility {
             Ok(kind) => dispute_kind_hint.unwrap_or(kind),

@@ -991,18 +991,34 @@ impl Agent {
         *lock(&self.inner.yield_before_follow_up) = hook;
     }
 
-    /// Returns true when steering is empty, at least one follow-up is queued,
-    /// and the installed [`YieldBeforeFollowUp`] hook asks to pause before
-    /// draining follow-ups.
+    /// Returns true when steering is empty, at least one non-advisor-gate
+    /// follow-up is queued, and the installed [`YieldBeforeFollowUp`] hook asks
+    /// to pause before draining follow-ups.
     pub fn should_yield_before_follow_up(&self) -> bool {
         let Some(hook) = lock(&self.inner.yield_before_follow_up).clone() else {
             return false;
         };
-        let has_only_follow_ups = {
+        let can_yield = {
             let state = lock(&self.inner.state);
-            state.steering.is_empty() && !state.follow_ups.is_empty()
+            if !state.steering.is_empty() || state.follow_ups.is_empty() {
+                false
+            } else {
+                let next_is_advisor_gate = match state.follow_ups.first() {
+                    Some(llm::Message::User(user)) => match &user.content {
+                        llm::UserContent::Text(text) => {
+                            crate::advisor::gate_message(text).is_some()
+                        }
+                        llm::UserContent::Blocks(blocks) => blocks.iter().any(|b| {
+                            b.plain_text()
+                                .is_some_and(|t| crate::advisor::gate_message(t).is_some())
+                        }),
+                    },
+                    _ => false,
+                };
+                !next_is_advisor_gate
+            }
         };
-        has_only_follow_ups && hook(self)
+        can_yield && hook(self)
     }
 
     /// Replaces both context messages and their retained compaction metadata.

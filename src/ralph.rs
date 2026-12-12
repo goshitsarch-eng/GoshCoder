@@ -743,6 +743,44 @@ impl Store {
         Ok(state)
     }
 
+    /// Suspends an active Ralph loop while entering a non-Ralph engineering
+    /// phase (such as an independent audit or feature-freeze hardening) without
+    /// altering its iteration count, max iterations, reflection cadence, or task.
+    pub fn suspend_for_phase(&self, name: &str) -> Result<LoopState> {
+        let mut state = self.named(name)?;
+        if state.status == LoopStatus::Active {
+            self.pause(&mut state)?;
+        }
+        Ok(state)
+    }
+
+    /// Resumes a suspended Ralph loop on `new_session_id` while preserving its
+    /// exact iteration count, max iterations, reflection cadence, and task file
+    /// (unlike manual [`Self::resume`], which advances the interrupted iteration
+    /// by +1).
+    pub fn resume_preserving_iteration(
+        &self,
+        name: &str,
+        new_session_id: &str,
+    ) -> Result<LoopState> {
+        let mut state = self.named(name)?;
+        if state.status == LoopStatus::Completed {
+            return Err(RalphError::CompletedLoop(state.name));
+        }
+        if self.read_task(&state)?.trim().is_empty() {
+            return Err(RalphError::InvalidState(format!(
+                "task file {} is empty",
+                state.task_file
+            )));
+        }
+        state.status = LoopStatus::Active;
+        state.owner_session_id = new_session_id.to_owned();
+        self.save(&mut state, false)?;
+        self.pause_others_owned_here(&state.name)?;
+        self.set_current(Some(state.name.clone()));
+        Ok(state)
+    }
+
     /// Splits `states` into the one whose state file changed last and the
     /// rest. Equal times fall back to name order, so the choice is stable.
     fn most_recent(&self, states: Vec<LoopState>) -> Result<Option<(LoopState, Vec<LoopState>)>> {

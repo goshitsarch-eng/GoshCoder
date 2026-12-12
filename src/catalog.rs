@@ -4284,6 +4284,13 @@ fn agent_models(data: &BuiltinData, paths: &DynamicPaths) -> BTreeMap<String, Ve
                         context_window: sized
                             .map_or(default.context_window, |sized| sized.context_window),
                         max_tokens: sized.map_or(default.max_tokens, |sized| sized.max_tokens),
+                        reasoning: sized.map_or(default.reasoning, |sized| sized.reasoning),
+                        thinking_level_map: sized
+                            .filter(|sized| !sized.thinking_level_map.is_empty())
+                            .map_or_else(
+                                || default.thinking_level_map.clone(),
+                                |sized| sized.thinking_level_map.clone(),
+                            ),
                         id,
                         name,
                         ..default.clone()

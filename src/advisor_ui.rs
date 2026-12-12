@@ -1172,6 +1172,20 @@ impl Panel {
             Control::Pick(Pick::Fallback),
         )
         .help("A second advisor to ask when the first cannot answer. It is used only when \"Then\" above is set to the fallback, only for this, and every use is announced. GoshCoder never picks another provider on its own.")));
+        rows.push(tag(Row::new(
+            "retryOnTimeout",
+            "Retry on timeout",
+            on_off(settings.retry_on_timeout),
+            Control::Toggle(settings.retry_on_timeout),
+        )
+        .help("When on, bounded retries also apply when an advisor request times out (preserving Step 1 if Step 2 timed out). Default: off.")));
+        rows.push(tag(Row::new(
+            "allowArbitratorAsSubstitute",
+            "Arbitrator as substitute advisor",
+            on_off(settings.allow_arbitrator_as_substitute),
+            Control::Toggle(settings.allow_arbitrator_as_substitute),
+        )
+        .help("Explicit opt-in allowing the configured read-only arbitrator to act as a temporary substitute advisor if the primary advisor is unavailable. A substitute advisor is strictly barred from arbitrating its own disputed verdict, and subsequent consultations return to the primary advisor. Default: off.")));
 
         let arb = &settings.arbitrator;
         let arb_target = arb.target();
@@ -2469,8 +2483,10 @@ const ORIGIN_KEYS: &[&str] = &[
     "maxResponseTokens",
     "timeoutSeconds",
     "retries",
+    "retryOnTimeout",
     "onUnavailable",
     "fallback",
+    "allowArbitratorAsSubstitute",
     "arbitrator",
     "arbitrator.enabled",
     "arbitrator.provider",
@@ -3275,6 +3291,8 @@ fn setting_kinds() -> Vec<(String, Kind)> {
         ("nonInteractive".to_owned(), Kind::Bool),
         ("onUnavailable".to_owned(), Kind::Unavailable),
         ("fallback".to_owned(), Kind::Fallback),
+        ("retryOnTimeout".to_owned(), Kind::Bool),
+        ("allowArbitratorAsSubstitute".to_owned(), Kind::Bool),
         ("display".to_owned(), Kind::Display),
     ];
     for (key, _, min, max, _) in LIMITS {

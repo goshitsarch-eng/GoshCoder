@@ -840,6 +840,7 @@ impl SessionRuntime {
         name: Option<String>,
     ) -> Result<Option<SessionHandle>> {
         self.require_idle("wait for the current response to finish before rotating sessions")?;
+        self.agent.clear_follow_up_queue();
         if self.recording() {
             self.sync()?;
             let parent_path = self.handle().map(|h| h.path.to_string_lossy().into_owned());

@@ -718,9 +718,23 @@ pub struct Settings {
     pub max_response_tokens: u32,
     pub timeout_seconds: u32,
     pub retries: u32,
+    /// Explicit opt-in permitting bounded retries on advisor request timeouts
+    /// (default: `false` to preserve legacy timeout behavior unless configured).
+    #[serde(default)]
+    pub retry_on_timeout: bool,
     pub on_unavailable: Unavailable,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<AdvisorRef>,
+    /// Additional ordered fallback advisors tried after `fallback` when
+    /// `on_unavailable == Unavailable::Fallback`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_advisors: Vec<AdvisorRef>,
+    /// Explicit opt-in authorizing the configured read-only arbitrator to act
+    /// as a temporary substitute advisor if the primary advisor (and any
+    /// configured fallbacks) fail. A substitute advisor is strictly barred from
+    /// subsequently arbitrating its own disputed verdict. Default: `false`.
+    #[serde(default)]
+    pub allow_arbitrator_as_substitute: bool,
     pub arbitrator: ArbitratorSettings,
     pub display: Display,
     pub independent_review: Independence,
@@ -751,8 +765,11 @@ impl Default for Settings {
             max_response_tokens: 2_000,
             timeout_seconds: 180,
             retries: 2,
+            retry_on_timeout: false,
             on_unavailable: Unavailable::Continue,
             fallback: None,
+            fallback_advisors: Vec::new(),
+            allow_arbitrator_as_substitute: false,
             arbitrator: ArbitratorSettings::default(),
             display: Display::Summary,
             independent_review: Independence::Significant,
@@ -887,6 +904,8 @@ impl Settings {
         {
             self.fallback = None;
         }
+        self.fallback_advisors.retain(AdvisorRef::is_configured);
+        self.fallback_advisors.truncate(8);
         self.arbitrator = self.arbitrator.sanitized();
         self
     }
@@ -4312,6 +4331,18 @@ fn contains_status(text: &str, code: &str) -> bool {
 // ---------------------------------------------------------------------------
 // The consultation service
 
+/// Whether a consultation was answered by the primary advisor, an explicit
+/// fallback advisor, or an explicitly authorized arbitrator acting as a
+/// temporary substitute advisor (never permitted to arbitrate its own verdict).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubstituteKind {
+    #[default]
+    None,
+    ExplicitFallback,
+    AuthorizedArbitrator,
+}
+
 /// A consultation that produced advice.
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -4324,9 +4355,11 @@ pub struct Outcome {
     pub target: AdvisorRef,
     pub mechanism: AuthMechanism,
     pub billing: Billing,
-    /// Set when the configured fallback answered, with why the first choice
-    /// did not.
+    /// Set when the configured fallback or authorized substitute advisor answered,
+    /// with why the primary advisor did not.
     pub fallback_reason: Option<Failure>,
+    /// Distinguishes primary vs explicit fallback vs authorized arbitrator substitute.
+    pub substitute_kind: SubstituteKind,
     /// The response stopped at its output limit.
     pub truncated: bool,
     /// The assessment the advisor gave before it was shown the proposal, in
@@ -4458,55 +4491,144 @@ impl Service {
         first_step: &dyn Fn(&AdvisorRef, &str),
     ) -> Result<Outcome, Failure> {
         let primary = settings.target();
-        let ask = |target: &AdvisorRef| {
-            self.converse(
-                target,
+        let first_err = match self.converse(
+            &primary,
+            settings,
+            brief,
+            session_id,
+            None,
+            cancellation,
+            progress,
+            first_step,
+        ) {
+            Ok(reply) => return Ok(reply.into_outcome(None, SubstituteKind::None)),
+            Err(err) => err,
+        };
+        let first = first_err.failure;
+        if first.kind == FailureKind::Cancelled {
+            return Err(first);
+        }
+
+        // Build ordered, deduplicated list of explicitly authorized substitute candidates.
+        let mut candidates: Vec<(AdvisorRef, SubstituteKind)> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        seen.insert(primary.reference().to_ascii_lowercase());
+
+        if settings.on_unavailable == Unavailable::Fallback {
+            if let Some(fb) = settings.fallback.as_ref()
+                && fb.is_configured()
+                && seen.insert(fb.reference().to_ascii_lowercase())
+            {
+                candidates.push((fb.clone(), SubstituteKind::ExplicitFallback));
+            }
+            for fb in &settings.fallback_advisors {
+                if fb.is_configured() && seen.insert(fb.reference().to_ascii_lowercase()) {
+                    candidates.push((fb.clone(), SubstituteKind::ExplicitFallback));
+                }
+            }
+        }
+        if settings.allow_arbitrator_as_substitute && settings.arbitrator.is_active() {
+            let arb = settings.arbitrator.target();
+            if arb.is_configured() && seen.insert(arb.reference().to_ascii_lowercase()) {
+                candidates.push((arb, SubstituteKind::AuthorizedArbitrator));
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(first);
+        }
+
+        let prior_first_step = first_err.prior_first_step;
+        let mut failures: Vec<String> = Vec::new();
+        for (candidate, sub_kind) in candidates {
+            if cancellation.is_cancelled() {
+                return Err(cancelled_for(ConsultRole::Advisor));
+            }
+            // Enforce full auth-pinning and read-only safety preflight when
+            // invoking the arbitrator as an authorized temporary substitute advisor.
+            if sub_kind == SubstituteKind::AuthorizedArbitrator
+                && let Err(preflight_err) = arbitrator_preflight(&self.catalog, &candidate)
+            {
+                failures.push(format!(
+                    "authorized substitute advisor {} failed preflight: {}",
+                    candidate.reference(),
+                    preflight_err.message
+                ));
+                continue;
+            }
+            let role_desc = match sub_kind {
+                SubstituteKind::AuthorizedArbitrator => {
+                    "authorized substitute advisor (arbitrator role)"
+                }
+                _ => "configured fallback advisor",
+            };
+            progress(format!(
+                "{} is unavailable ({}); trying the {role_desc} {}{}",
+                primary.reference(),
+                first.kind.as_str(),
+                candidate.reference(),
+                if prior_first_step.is_some() {
+                    " (preserving Step-1 independent assessment)"
+                } else {
+                    ""
+                }
+            ));
+            match self.converse(
+                &candidate,
                 settings,
                 brief,
                 session_id,
+                prior_first_step.as_deref(),
                 cancellation,
                 progress,
                 first_step,
-            )
-        };
-        let first = match ask(&primary) {
-            Ok(reply) => return Ok(reply.into_outcome(None)),
-            Err(failure) => failure,
-        };
-        let fallback = settings
-            .fallback
-            .as_ref()
-            .filter(|fallback| fallback.is_configured() && **fallback != primary);
-        match fallback {
-            Some(fallback)
-                if settings.on_unavailable == Unavailable::Fallback
-                    && first.kind != FailureKind::Cancelled =>
-            {
-                progress(format!(
-                    "{} is unavailable ({}); trying the configured fallback advisor {}",
-                    primary.reference(),
-                    first.kind.as_str(),
-                    fallback.reference()
-                ));
-                match ask(fallback) {
-                    Ok(reply) => Ok(reply.into_outcome(Some(first))),
-                    Err(second) => Err(Failure::new(
-                        first.kind,
-                        format!(
-                            "{} The fallback advisor {} also failed: {}",
-                            first.message,
-                            fallback.reference(),
-                            second.message
-                        ),
-                    )),
+            ) {
+                Ok(mut reply) => {
+                    if prior_first_step.is_some() {
+                        reply.notes.push(format!(
+                            "Two-step consultation recovery: {} completed Step 1 independent assessment before {} on Step 2; {} completed Step 2 proposal evaluation.",
+                            primary.reference(),
+                            first.kind.as_str(),
+                            candidate.reference()
+                        ));
+                    }
+                    if sub_kind == SubstituteKind::AuthorizedArbitrator {
+                        reply.notes.push(format!(
+                            "Temporary substitute advisor {} answered under explicit authorization; it is barred from arbitrating any dispute arising from this verdict, and future consultations will return to primary advisor {}.",
+                            candidate.reference(),
+                            primary.reference()
+                        ));
+                    }
+                    return Ok(reply.into_outcome(Some(first), sub_kind));
+                }
+                Err(next_err) => {
+                    if next_err.failure.kind == FailureKind::Cancelled {
+                        return Err(next_err.failure);
+                    }
+                    let label = match sub_kind {
+                        SubstituteKind::AuthorizedArbitrator => "The authorized substitute advisor",
+                        _ => "The fallback advisor",
+                    };
+                    failures.push(format!(
+                        "{label} {} also failed: {}",
+                        candidate.reference(),
+                        next_err.failure.message
+                    ));
                 }
             }
-            _ => Err(first),
         }
+
+        Err(Failure::new(
+            first.kind,
+            format!("{} {}", first.message, failures.join(" ")),
+        ))
     }
 
     /// One consultation with one advisor: a single request, or two when the
     /// advisor is to assess the evidence before it sees the proposal.
+    /// When `preserved_step1` is supplied, resumes directly at Step 2 using
+    /// the recorded Step-1 independent assessment so prior independent analysis
+    /// is never discarded on a Step-2 timeout.
     #[allow(clippy::too_many_arguments)]
     fn converse(
         &self,
@@ -4514,36 +4636,72 @@ impl Service {
         settings: &Settings,
         brief: &Brief,
         session_id: &str,
+        preserved_step1: Option<&Reply>,
         cancellation: &agent::CancellationToken,
         progress: &dyn Fn(String),
         first_step: &dyn Fn(&AdvisorRef, &str),
-    ) -> Result<Reply, Failure> {
+    ) -> Result<Reply, ConverseError> {
         let budget = settings.max_response_tokens;
-        let request = |turns, response_tokens| AdvisoryRequest {
-            role: ConsultRole::Advisor,
-            system_prompt: ADVISOR_SYSTEM_PROMPT,
-            turns,
-            response_tokens,
-            timeout: Duration::from_secs(u64::from(settings.timeout_seconds)),
-            retries: settings.retries,
-            session_id,
-        };
+        fn make_request<'a>(
+            turns: &'a [Turn<'a>],
+            response_tokens: u32,
+            settings: &Settings,
+            session_id: &'a str,
+        ) -> AdvisoryRequest<'a> {
+            AdvisoryRequest {
+                role: ConsultRole::Advisor,
+                system_prompt: ADVISOR_SYSTEM_PROMPT,
+                turns,
+                response_tokens,
+                timeout: Duration::from_secs(u64::from(settings.timeout_seconds)),
+                retries: settings.retries,
+                retry_on_timeout: settings.retry_on_timeout,
+                session_id,
+            }
+        }
         if !brief.two_step {
             let message = brief.single_message(budget);
             let turns = [Turn::User(&message)];
-            return self.send(target, &request(&turns, budget), cancellation, progress);
+            let req = make_request(&turns, budget, settings, session_id);
+            return self
+                .send(target, &req, cancellation, progress)
+                .map_err(|failure| ConverseError {
+                    failure,
+                    prior_first_step: None,
+                });
         }
         let first_budget = first_step_tokens(budget);
         let opening = brief.first_message(first_budget);
-        progress("step 1 of 2: independent assessment, before the proposal is shown".to_owned());
-        let turns = [Turn::User(&opening)];
-        let first = self.send(
-            target,
-            &request(&turns, first_budget),
-            cancellation,
-            progress,
-        )?;
-        first_step(target, &first.text);
+        let first = if let Some(existing) = preserved_step1 {
+            Reply {
+                text: existing.text.clone(),
+                usage: existing.usage.clone(),
+                duration: existing.duration,
+                attempts: existing.attempts,
+                target: existing.target.clone(),
+                model_name: existing.model_name.clone(),
+                mechanism: existing.mechanism,
+                billing: existing.billing.clone(),
+                truncated: existing.truncated,
+                independent: existing.independent.clone(),
+                requests: existing.requests,
+                notes: existing.notes.clone(),
+            }
+        } else {
+            progress(
+                "step 1 of 2: independent assessment, before the proposal is shown".to_owned(),
+            );
+            let turns = [Turn::User(&opening)];
+            let req = make_request(&turns, first_budget, settings, session_id);
+            let step1 = self
+                .send(target, &req, cancellation, progress)
+                .map_err(|failure| ConverseError {
+                    failure,
+                    prior_first_step: None,
+                })?;
+            first_step(target, &step1.text);
+            step1
+        };
         progress("step 2 of 2: evaluating the proposal".to_owned());
         let closing = brief.second_message(budget);
         let turns = [
@@ -4551,16 +4709,21 @@ impl Service {
             Turn::Advisor(&first.text),
             Turn::User(&closing),
         ];
-        let mut reply = self
-            .send(target, &request(&turns, budget), cancellation, progress)
-            .map_err(|mut failure| {
+        let req = make_request(&turns, budget, settings, session_id);
+        let mut reply = match self.send(target, &req, cancellation, progress) {
+            Ok(reply) => reply,
+            Err(mut failure) => {
                 if failure.kind != FailureKind::Cancelled {
                     failure.message.push_str(
                         " The advisor's independent assessment had arrived; its evaluation of the proposal did not.",
                     );
                 }
-                failure
-            })?;
+                return Err(ConverseError {
+                    failure,
+                    prior_first_step: Some(Box::new(first)),
+                });
+            }
+        };
         reply.usage = sum_usage(&first.usage, &reply.usage);
         reply.duration += first.duration;
         reply.attempts += first.attempts;
@@ -4699,6 +4862,7 @@ impl Service {
             response_tokens,
             timeout,
             retries: 0,
+            retry_on_timeout: false,
             session_id,
         };
         if !brief.two_step {
@@ -4767,6 +4931,7 @@ impl Service {
             response_tokens: 64,
             timeout,
             retries: 0,
+            retry_on_timeout: false,
             session_id,
         };
         // The cheapest effort the model accepts: this checks the route, not
@@ -4805,6 +4970,7 @@ impl Service {
             response_tokens: 64,
             timeout,
             retries: 0,
+            retry_on_timeout: false,
             session_id,
         };
         let target = AdvisorRef {
@@ -4869,7 +5035,11 @@ impl Service {
                     ));
                     discarded.push(misuse);
                 }
-                Err(Stopped::Failed(failure)) if failure.retryable && retried < request.retries => {
+                Err(Stopped::Failed(failure))
+                    if (failure.retryable
+                        || (request.retry_on_timeout && failure.kind == FailureKind::Timeout))
+                        && retried < request.retries =>
+                {
                     retried += 1;
                     let delay = self
                         .backoff
@@ -5500,7 +5670,13 @@ struct AdvisoryRequest<'a> {
     response_tokens: u32,
     timeout: Duration,
     retries: u32,
+    retry_on_timeout: bool,
     session_id: &'a str,
+}
+
+struct ConverseError {
+    failure: Failure,
+    prior_first_step: Option<Box<Reply>>,
 }
 
 struct Reply {
@@ -5519,7 +5695,11 @@ struct Reply {
 }
 
 impl Reply {
-    fn into_outcome(self, fallback_reason: Option<Failure>) -> Outcome {
+    fn into_outcome(
+        self,
+        fallback_reason: Option<Failure>,
+        substitute_kind: SubstituteKind,
+    ) -> Outcome {
         Outcome {
             advice: parse_advice(&self.text),
             usage: self.usage,
@@ -5529,6 +5709,7 @@ impl Reply {
             mechanism: self.mechanism,
             billing: self.billing,
             fallback_reason,
+            substitute_kind,
             truncated: self.truncated,
             independent: self.independent,
             requests: self.requests,

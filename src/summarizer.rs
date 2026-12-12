@@ -653,13 +653,65 @@ pub fn build_audit_stage1_prompt(
     out.push_str(
         "## Required Stage-1 Output\n\
          Evaluate: architecture, implementation correctness, maintainability, regression coverage, verification weaknesses, performance, resource usage, compatibility, reliability, and documentation accuracy.\n\
-         List each confirmed finding with severity (`critical`, `high`, `medium`, `low`), exact file/symbol evidence, and minimal corrective action.\n",
+         List each confirmed finding with severity (`critical`, `high`, `medium`, `low`), exact file/symbol evidence, and minimal corrective action.\n\
+         Clearly separate confirmed defects from suspected issues needing verification and non-defect strategic roadmap recommendations.\n",
     );
     out
 }
 
+/// Shared structured audit-result contract instructions provided to both native
+/// API models and external coding-agent bridges.
+pub fn audit_result_contract_instructions(
+    audit_id: &str,
+    stage: u8,
+    source_revision: &str,
+) -> String {
+    format!(
+        "## Mandatory Structured Audit Result Contract\n\
+         Narrative prose alone cannot complete an independent audit. Before finishing your turn, you MUST submit the authoritative structured audit result by calling the `{tool}` tool.\n\
+         If tool calling is unavailable in your environment, emit a fenced JSON block tagged ```` ```{fence} ```` at the end of your response.\n\
+         Rules:\n\
+         - `completionStatus` is REQUIRED and MUST be one of: `\"completed-clean\"`, `\"completed-with-confirmed-findings\"`, `\"completed-with-suspected-findings\"`, or `\"incomplete\"`.\n\
+         - An empty findings list NEVER implies a clean audit; only set `completionStatus: \"completed-clean\"` when you have verified zero confirmed findings, zero suspected findings, and `requiresHardening: false`.\n\
+         - `scopeReviewed` MUST list concrete files, modules, or subsystems actually inspected.\n\
+         - Each entry in `confirmedFindings` MUST have a unique `findingId` (e.g. `\"F-01\"`), `severity` (`\"critical\"`, `\"high\"`, `\"medium\"`, `\"low\"`, or `\"info\"`), `summary`, `affectedComponents`, `evidence`, `requiredCorrectiveWork`, and `verificationRequirements`.\n\
+         - Place unconfirmed hypotheses in `suspectedFindings` and non-defect architectural/roadmap suggestions in `roadmapRecommendations` (do NOT mix roadmap items into `confirmedFindings`).\n\
+         - Set `requiresHardening: true` whenever confirmed defects require feature-freeze remediation (Critical/High/Medium confirmed defects always enforce hardening deterministically).\n\n\
+         Expected JSON schema:\n\
+         ```{fence}\n\
+         {{\n\
+           \"auditId\": \"{audit_id}\",\n\
+           \"stage\": {stage},\n\
+           \"sourceRevision\": \"{source_revision}\",\n\
+           \"scopeReviewed\": [\"path/or/subsystem\"],\n\
+           \"confirmedFindings\": [\n\
+             {{\n\
+               \"findingId\": \"F-01\",\n\
+               \"severity\": \"critical\",\n\
+               \"summary\": \"Concise defect description\",\n\
+               \"affectedComponents\": [\"path/to/file.rs\"],\n\
+               \"evidence\": \"Exact symbol/line/test evidence\",\n\
+               \"requiredCorrectiveWork\": \"Minimal targeted fix\",\n\
+               \"verificationRequirements\": [\"Exact test command or assertion\"]\n\
+             }}\n\
+           ],\n\
+           \"suspectedFindings\": [],\n\
+           \"roadmapRecommendations\": [],\n\
+           \"requiredCorrectiveWork\": [],\n\
+           \"verificationRequirements\": [],\n\
+           \"outstandingReviewRequirements\": [],\n\
+           \"requiresHardening\": true,\n\
+           \"completionStatus\": \"completed-with-confirmed-findings\"\n\
+         }}\n\
+         ```\n",
+        tool = crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME,
+        fence = crate::auto_lifecycle::AUDIT_RESULT_FENCE,
+    )
+}
+
 /// Builds the Stage-2 audit prompt comparing the auditor's Stage-1 findings
-/// against the previous engineering team's narrative conclusions.
+/// against the previous engineering team's narrative conclusions, including the
+/// mandatory structured audit-result submission contract.
 pub fn build_audit_stage2_prompt(
     stage1_assessment: &str,
     previous_handover: &HandoverV1,
@@ -684,9 +736,107 @@ pub fn build_audit_stage2_prompt(
     } else {
         out.push_str("(No prior narrative was available.)");
     }
-    out.push_str(
-        "\n\nProduce your final confirmed findings with severity, evidence, and whether feature-freeze hardening is required.\n",
+    out.push_str("\n\n");
+    out.push_str(&audit_result_contract_instructions(
+        "audit-current",
+        2,
+        previous_handover.authoritative.git_commit.trim(),
+    ));
+    out
+}
+
+/// Builds a bounded follow-up prompt requesting structured audit-result
+/// submission when a generative model returned narrative prose or a malformed
+/// structured payload. Preserves all narrative findings rather than discarding them.
+pub fn build_audit_clarification_prompt(
+    audit_id: &str,
+    stage: u8,
+    source_revision: &str,
+    attempt: u32,
+    max_attempts: u32,
+    validation_errors: &[String],
+    redactor: &Redactor,
+) -> String {
+    let mut out = format!(
+        "{prefix} Structured audit result required (attempt {attempt}/{max_attempts}).\n\n\
+         Your previous audit response has been preserved, but GoshCoder cannot accept or complete an independent audit from prose alone or an invalid payload.\n\
+         Do NOT discard or downgrade any findings from your report.\n",
+        prefix = crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
     );
+    if !validation_errors.is_empty() {
+        out.push_str("\nValidation errors to correct:\n");
+        for err in validation_errors {
+            out.push_str(&format!("- {}\n", redactor.redact(err)));
+        }
+        out.push('\n');
+    }
+    out.push_str(&audit_result_contract_instructions(
+        audit_id,
+        stage,
+        source_revision,
+    ));
+    out
+}
+
+/// Builds the structured hardening kickoff prompt listing all confirmed blocking
+/// findings and verification exit criteria so the hardening team works strictly
+/// from authoritative audit findings.
+pub fn build_hardening_kickoff_prompt(
+    audit: &crate::auto_lifecycle::AuditResultRecord,
+    redactor: &Redactor,
+) -> String {
+    let prefix = crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX;
+    let mut out = format!(
+        "{prefix} Mandatory Feature-Freeze Hardening\n\n\
+         Independent audit `{}` (revision `{}`) confirmed {} blocking finding(s). Feature development is suspended until all blocking findings are resolved and fresh verification passes.\n\n\
+         ## Confirmed Findings Requiring Resolution\n",
+        audit.audit_id,
+        if audit.source_revision.is_empty() {
+            "unknown"
+        } else {
+            &audit.source_revision
+        },
+        audit.open_blocking_count()
+    );
+    for f in &audit.confirmed_findings {
+        if f.resolved {
+            continue;
+        }
+        out.push_str(&format!(
+            "- **{} [{}]{}**: {}\n",
+            f.finding_id,
+            f.severity.as_str(),
+            if f.blocking { " (blocking)" } else { "" },
+            redactor.redact(&f.summary)
+        ));
+        if !f.affected_components.is_empty() {
+            out.push_str(&format!(
+                "  - Components: {}\n",
+                redactor.redact(&f.affected_components.join(", "))
+            ));
+        }
+        if !f.evidence.is_empty() {
+            out.push_str(&format!("  - Evidence: {}\n", redactor.redact(&f.evidence)));
+        }
+        if !f.required_corrective_work.is_empty() {
+            out.push_str(&format!(
+                "  - Required fix: {}\n",
+                redactor.redact(&f.required_corrective_work)
+            ));
+        }
+    }
+    if !audit.verification_requirements.is_empty() {
+        out.push_str("\n## Verification Exit Criteria\n");
+        for req in &audit.verification_requirements {
+            out.push_str(&format!("- {}\n", redactor.redact(req)));
+        }
+    }
+    out.push_str(&format!(
+        "\n## Recording Verified Resolutions\n\
+         After implementing targeted fixes and running fresh verification checks, call `{tool}` (or emit a ```` ```{fence} ```` JSON block) with `{{\"resolvedFindingIds\": [...], \"resolutionEvidence\": \"...\", \"verificationSummary\": \"...\"}}`.\n",
+        tool = crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME,
+        fence = crate::auto_lifecycle::HARDENING_RESOLUTION_FENCE,
+    ));
     out
 }
 

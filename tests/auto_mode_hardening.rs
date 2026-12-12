@@ -611,7 +611,7 @@ fn cli_two_stage_independent_audit_executes_stage1_isolated_then_stage2_comparis
                     "text/event-stream".to_owned(),
                     sse_text_reply(
                         model,
-                        "Stage 2 comparison complete: prior conclusion reconciled with Stage 1 independent inspection; no open defects.",
+                        "Stage 2 comparison complete: prior conclusion reconciled with Stage 1 independent inspection; no open defects.\n\n```goshcoder-audit-result\n{\"stage\":2,\"scopeReviewed\":[\"Cargo.toml\"],\"completionStatus\":\"completed-clean\",\"confirmedFindings\":[],\"suspectedFindings\":[],\"verificationRequirements\":[\"cargo test\"],\"outstandingReviewRequirements\":[],\"summary\":\"Stage 2 comparison reconciled prior conclusion with clean independent inspection; no confirmed defects.\"}\n```",
                     ),
                 );
             }

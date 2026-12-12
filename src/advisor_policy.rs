@@ -246,6 +246,7 @@ pub enum NonArbitrableReason {
     BudgetPerTask(u32),
     BudgetPerSession(u32),
     DuplicateDispute(u64),
+    SubstituteAdvisorConflict(String),
 }
 
 impl NonArbitrableReason {
@@ -271,6 +272,9 @@ impl NonArbitrableReason {
             }
             Self::DuplicateDispute(prior) => format!(
                 "this identical dispute on unchanged evidence was already arbitrated in #{prior}"
+            ),
+            Self::SubstituteAdvisorConflict(target) => format!(
+                "cannot invoke arbitrator {target} because it acted as a substitute advisor for this disputed verdict (a substitute advisor may not arbitrate its own verdict)"
             ),
         }
     }
@@ -3609,6 +3613,12 @@ struct Task {
     last_response_stance: Option<Stance>,
     last_dispute_kind: Option<DisputeKind>,
     standoff: bool,
+    /// Normalized target references of advisors that issued `revise` verdicts
+    /// during the current unresolved revision streak (blocks self-arbitration).
+    streak_advisors: BTreeSet<String>,
+    /// True if an arbitrator acted as a substitute advisor and issued a `revise`
+    /// verdict during the current unresolved streak.
+    streak_substituted_by_arbitrator: bool,
     arbitrations: u32,
     disputes: BTreeMap<String, DisputeRecord>,
     reviewed_by: Option<u64>,
@@ -3855,6 +3865,8 @@ impl Tracker {
         self.task.requirements += 1;
         self.task.rounds = 0;
         self.task.revise_total = 0;
+        self.task.streak_advisors.clear();
+        self.task.streak_substituted_by_arbitrator = false;
         self.task.last_revise_epoch = None;
         self.task.last_revise_checks = None;
         self.task.last_revise_summary = None;
@@ -4989,6 +5001,41 @@ impl Tracker {
         Ok(())
     }
 
+    /// Refunds a previously admitted consultation slot when the advisor request
+    /// failed before producing a verdict (e.g. network error or timeout), so
+    /// transient availability failures do not permanently exhaust consultation budgets.
+    pub fn refund_failed_request(&mut self) {
+        self.task.requests = self.task.requests.saturating_sub(1);
+        self.session_requests = self.session_requests.saturating_sub(1);
+    }
+
+    /// Records which advisor model produced the latest verdict so that a
+    /// substitute advisor (or an arbitrator acting as substitute advisor) can
+    /// never subsequently arbitrate its own disputed `revise` verdict.
+    pub fn note_verdict_participant(
+        &mut self,
+        status: Status,
+        target_reference: &str,
+        substituted_by_arbitrator: bool,
+    ) {
+        match status {
+            Status::Revise => {
+                let norm = target_reference.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    self.task.streak_advisors.insert(norm);
+                }
+                if substituted_by_arbitrator {
+                    self.task.streak_substituted_by_arbitrator = true;
+                }
+            }
+            Status::Proceed => {
+                self.task.streak_advisors.clear();
+                self.task.streak_substituted_by_arbitrator = false;
+            }
+            Status::Escalate | Status::Unclear => {}
+        }
+    }
+
     /// The consultation that already answered this decision on this
     /// evidence, if one did in this task.
     ///
@@ -5376,8 +5423,31 @@ impl Tracker {
         enabled: bool,
         dispute_key: &str,
     ) -> Result<DisputeKind, NonArbitrableReason> {
+        self.evaluate_arbitration_for_target(enabled, dispute_key, "")
+    }
+
+    /// Variant of [`Self::evaluate_arbitration`] that also verifies the
+    /// configured `arbitrator_ref` did not act as a substitute advisor for the
+    /// disputed verdict currently in standoff (Section 10 self-arbitration ban).
+    pub fn evaluate_arbitration_for_target(
+        &self,
+        enabled: bool,
+        dispute_key: &str,
+        arbitrator_ref: &str,
+    ) -> Result<DisputeKind, NonArbitrableReason> {
         if !enabled {
             return Err(NonArbitrableReason::Disabled);
+        }
+        let norm_arb = arbitrator_ref.trim().to_ascii_lowercase();
+        if self.task.streak_substituted_by_arbitrator
+            || (!norm_arb.is_empty() && self.task.streak_advisors.contains(&norm_arb))
+        {
+            let label = if arbitrator_ref.trim().is_empty() {
+                "configured arbitrator".to_owned()
+            } else {
+                arbitrator_ref.trim().to_owned()
+            };
+            return Err(NonArbitrableReason::SubstituteAdvisorConflict(label));
         }
         if let Some(pending) = self.task.pending.values().next() {
             return Err(NonArbitrableReason::BackgroundPending(
@@ -5522,6 +5592,8 @@ impl Tracker {
         self.paused = None;
         self.task.rounds = 0;
         self.task.revise_total = 0;
+        self.task.streak_advisors.clear();
+        self.task.streak_substituted_by_arbitrator = false;
         self.task.blocks_in_a_row = 0;
         self.task.last_revise_epoch = None;
         self.task.last_revise_checks = None;
