@@ -3,6 +3,45 @@
 All notable changes to GoshCoder are documented in this file.
 For detailed technical handoff notes and earlier release history back to `0.7.0`, see [`CONTINUE.md`](CONTINUE.md) and [`docs/reference.md`](docs/reference.md).
 
+## [2.3.1] - 2026-12-12
+
+Independent engineering audit, comprehensive reliability hardening, security strengthening, performance optimization, and complete documentation update under strict feature freeze (21 confirmed defects resolved across 17 source/test files and documentation).
+
+### Defect Corrections & Reliability Hardening
+
+- **Exact Ralph Iteration-Limit Enforcement (`src/ralph.rs`, `src/auto_runtime.rs`):**
+  - Fixed the `501/500` and `106/105` off-by-one discrepancy: `Store::advance` now completes at exact `iteration == max_iterations` without incrementing past the ceiling, and `AutoRuntime::ensure_ralph_loop` preserves `ralphMaxIterations: 0` (unlimited) instead of clamping to `1`. Verified across `1, 2, 5, 50, 100, 500`, restarts, ownership transfers, and `5,078` combined stress + soak iterations with zero overshoots.
+- **TypeSafe Jev Client & Validation Hardening (`src/decision.rs`):**
+  - Corrected optional TypeSafe long-context header to `TypeSafe-Danger-Zone-Long-Context: true`; marked `RedirectRefused` (`3xx`) and permanent `402`/`404` non-retryable (preventing bearer token re-transmission on hostile redirects); added HTTP `200` JSON `Content-Type` validation and `MAX_RESPONSE_BYTES` (`4 MiB`) bounds on `list_models`; rejected duplicate JSON keys, unexpected decision IDs, and inconsistent `choice`/`score` probabilities; fixed cache generation-epoch invalidation race and OpenRouter/TypeSafe model ID normalization.
+- **Configuration, Trust Boundaries & Secret Scanning (`src/auto_config.rs`, `src/auto_ui.rs`):**
+  - Implemented recursive deep merging for `/trust`-gated project overrides (preventing sibling budget caps from being clobbered), pre-mutation validation in `AutoStore::set`, safe fallback to `Manual` on unsupported future `version > 1`, explicit zero (`0`) budget preservation, DFS cycle detection for `fallbackProfiles`, scope isolation on `import_bundle` and rubric edits, `0o700` agent directory permissions, Jev executor rejection, and expanded secret-pattern scanning on portable export/import.
+- **Independent Context Summarizer Hardening (`src/summarizer.rs`):**
+  - Added 128 KiB raw response cap before JSON parsing, complete `AuthoritativeState::redacted` coverage, handover envelope tag-breakout neutralization, strict 12-key narrative schema rejection of unexpected keys, and stronger contradiction checks (missing objectives, conflicting git SHAs, fabricated passing tests even with zero recorded checks, false completion claims, altered Ralph/budget/permission claims).
+- **Lifecycle State Machine, Two-Stage Audit Isolation & Transactional Rollback (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/advisor_policy.rs`, `src/advisor_runtime.rs`, `src/agent.rs`, `src/turns.rs`, `src/main.rs`):**
+  - Enforced strict 16-state lifecycle transitions (including preserving pre-pause phase on pause/resume, guarding `Paused`/`Blocked`/`Cancelled`/`Completed` re-entry, requiring fresh passing verification checks on `HardeningComplete`, deferring switches during active background checks, and enforcing `rotation.enabled` and `rotation.max_rotations_per_task` on follow-up decisions).
+  - Fixed two-stage independent audit isolation: Stage 1 captures and preserves prior engineering handover out-of-band without exposing subjective conclusions to the Stage 1 session, cannot be skipped directly to `Hardening`/`Implementation`, and automatically executes Stage 2 comparison immediately after Stage 1 completes.
+  - Aligned `LifecyclePhase` canonical serde (`independent-audit-stage-1`/`-2`) with legacy `2.3.0` deserialization aliases (`independent-audit-stage1`/`2`).
+  - Completed transactional rollback across session, model, advisor overrides, archive list, and Ralph ownership (preserving `LifecyclePhase::Paused` when failure policy intentionally paused), and aligned summarizer budget exhaustion with `budgets.onExhausted` (`pause` vs `apply-authorized-fallback` + `authoritative-state-only`) with zero over-budget calls.
+  - Completed 8-role + per-profile budget accounting (`audits`, `specialist`, `advisor`, `arbitrator`, `executor`, `decisionEngine`, `summarizer`, `totalTask`).
+  - Fixed `Agent::run_queued_messages()` to honor `should_yield_before_follow_up()` (enabling mid-Ralph Auto Mode checkpoints without affecting Manual Mode) and added `Agent::pop_next_follow_up()` so queued follow-ups are dequeued FIFO without dropping subsequent items.
+  - Hardened shadow evaluation loopback host validation against prefix-match spoofing (`http://localhost.evil.com`), wired context rotation hysteresis & live external agent occupancy, and marked the `[ACTIVE]` profile in `/auto profiles` and the TUI.
+- **Performance & Cross-Platform CI (`src/auto_runtime.rs`, `src/catalog.rs`, `tests/driven_agents.rs`):**
+  - Consolidated `read_git_snapshot` from 3 sequential `git` forks into 1 lock-free `git --no-optional-locks status --porcelain=v2 --branch` with `GIT_TERMINAL_PROMPT=0` (delivering a 7–10% Auto Mode latency improvement with zero Manual Mode regression).
+  - Fixed macOS `O_NONBLOCK` socket inheritance in `tests/driven_agents.rs` and guarded a parallel `COMMAND_TEST_LOCK` test race in `src/catalog.rs` across Unix and Windows.
+  - Updated `Cargo.toml`, `Cargo.lock`, `Makefile`, `install.sh`, and `install.ps1` consistently to `2.3.1`.
+
+### Verification, Stress, Memory & 2-Hour Soak Campaign
+
+- **Automated & Cross-Platform CI:** **1,226 passing tests** (`1,159` unit + `30` Aperture + `7` `auto_mode` + `3` `auto_mode_hardening` + `25` `driven_agents` + `2` `mcp_servers`; `0` failures; `2` ignored perf benchmarks that also pass when run explicitly), `rustfmt`, `clippy -D warnings`, `cargo audit` (`0` vulnerabilities across 341 crates in CI), installer checks, and Linux/macOS/Windows CI builds & release archives.
+- **Extended Compiled-Binary Stress (`160.29 s`, exit `0`):** `1,018` exact-limit Ralph iterations (`1/2/5/50/100/500/180/180`, 100% exact match), `142` profile transitions, `116` context transitions (`32` compact + `84` fresh), `26` two-stage audits (`0` Stage-1 leaks, `26/26` Stage-2 restored), `26` verified hardening cycles, `78` advisor consultations, `26` arbitrations, `54` injected provider failures, `27` injected summarizer failures, `64` tool-less summarizer calls (`0` tools leaked), `27` restart recoveries, `26` mid-request cancellations, `0` orphans, `0` corruptions, `0` unexplained errors.
+- **Memory Growth Profiler:** Single long-lived release process across `245` turns and `142` archived rotations plateaued at `28.89 MB` RSS (`VmHWM = 29.36 MB`, `0.00 MB` growth over final 40 turns, flat `5` threads, flat `11` FDs, `history` capped at `200`).
+- **Continuous 2-Hour Uninterrupted Compiled-Binary Soak (`122.02 min` / `7,321.26 s`, exit `0`):** `925` orchestration cycles, `1,850` interactive turns, `10` controlled `-continue` restarts (alternating TypeSafe Direct & OpenRouter Decisions), `4,060` exact Ralph iterations (`232` loops), `2,543` profile transitions, `1,233` context transitions, `231` two-stage audits (`0` leaks), `231` hardening cycles, `693` advisor consultations, `231` arbitrations, `3,006` Jev decisions, `1,079` tool-less summarizer calls (`0` tools), `308` injected provider + `308` injected summarizer faults, `231` budget exhaustion checks, `231` crash recoveries, `27.17 MB` median / `28.12 MB` max / `26.86 MB` final RSS, `0.40%` median CPU, `8–12` FDs, `4–7` threads, `0` duplicates, `0` corruptions, `0` orphans, `0` unexplained failures (verified against deterministic loopback servers and stand-in agents; live third-party provider acceptance remains user-executed via `docs/auto-mode-guide.md`).
+
+### Documentation
+
+- Created **[docs/auto-mode-guide.md](docs/auto-mode-guide.md)**: complete Practical Auto Mode User Guide (setup, safe evaluation, Full Auto operation, troubleshooting), Tiered AI Engineering methodology, 13-item live-provider acceptance checklist + live Jev evaluation procedure, and GoshDOS orchestration readiness assessment.
+- Audited and corrected `README.md`, `docs/reference.md`, `docs/guide.md`, `docs/handbook/index.html`, `CONTINUE.md`, and in-app `/auto` / `goshcoder auto --help` text (all 113 internal links and worked `auto.json` examples validated).
+
 ## [2.3.0] - 2026-12-11
 
 ### Intelligent Auto Mode & TypeSafe Jev Decision Engine (Optional, Disabled by Default)

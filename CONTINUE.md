@@ -29,22 +29,22 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.3.0 (2026-12-11): see **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.3.1 (2026-12-12): see **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.3.0 adds optional **GoshCoder Auto Mode** (disabled /
-`Manual` by default, zero overhead when off), powered by the actual **TypeSafe
-Jev** structured decision model (`POST /v1/systemone` direct and OpenRouter
-`POST /api/alpha/decisions` / `/api/v1/systemone`, explicitly rejecting
-`typesafe/jev-router`). Auto Mode adds six new modules (`src/decision.rs`,
+overhaul** below. 2.3.1 is an independent engineering audit, defect-remediation,
+and reliability-hardening release for 2.3.0's optional **GoshCoder Auto Mode**
+(disabled / `Manual` by default, zero overhead when off) under strict feature
+freeze, resolving 21 confirmed defects across `src/ralph.rs`, `src/decision.rs`,
 `src/auto_config.rs`, `src/summarizer.rs`, `src/auto_lifecycle.rs`,
-`src/auto_runtime.rs`, `src/auto_ui.rs`) wired cleanly into the existing
-catalog, native providers, all eleven official coding-agent bridges, Advisor,
-Independent Arbitrator, Ralph, compaction, and v3 session persistence without
-duplicating those subsystems or weakening any 2.0.0–2.2.0 security, permission,
-or billing boundaries. The handbook (`docs/handbook/index.html`),
-`docs/guide.md` (with Mermaid diagrams and 8 worked examples), and
-`docs/reference.md` all cover 2.3.0. Its **Audit findings** chapter ends every
-finding with its resolution.
+`src/auto_runtime.rs`, `src/auto_ui.rs`, `src/agent.rs`, `src/turns.rs`,
+`src/advisor_policy.rs`, `src/advisor_runtime.rs`, `src/catalog.rs`,
+`src/main.rs`, installers, and documentation, verified through 1,226 passing
+tests, cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`,
+`cargo audit`), 1,018-iteration compiled-binary stress testing, memory growth
+profiling, and a 122.02-minute uninterrupted compiled-binary soak campaign.
+`docs/auto-mode-guide.md`, `docs/guide.md`, `docs/reference.md`, and the
+handbook (`docs/handbook/index.html`) all cover 2.3.1. Its **Audit findings**
+chapter ends every finding with its resolution.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -427,6 +427,85 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.3.1, 2026-12: Independent Engineering Audit, Exhaustive Hardening and Reliability Release
+
+Independent audit and hardening release under strict feature freeze starting
+from `2.3.0` (`b1f8dfbda2c1c1be49fd326304ae78b6e8dfc141`), resolving **21
+confirmed defects** without adding unrelated scope:
+
+- **Ralph off-by-one (`62bc83c`):** `src/ralph.rs` `Store::advance` now stops at
+  exact `iteration == max_iterations` (fixing `501/500` and `106/105`);
+  `AutoRuntime::ensure_ralph_loop` preserves `0` (unlimited); macOS `O_NONBLOCK`
+  socket inheritance fixed in `tests/driven_agents.rs`.
+- **Decision engine (`3ce4d81`):** Corrected TypeSafe long-context header to
+  `TypeSafe-Danger-Zone-Long-Context: true`; marked `RedirectRefused` and
+  `BillingOrQuota` non-retryable; added HTTP `200` JSON `Content-Type` check,
+  `MAX_RESPONSE_BYTES` cap on `list_models`, duplicate JSON key rejection,
+  unexpected decision ID rejection, probability consistency checks, and cache
+  generation-epoch safety.
+- **Configuration & trust boundaries (`db4f6bb`):** Deep recursive
+  `merge_layer`, pre-mutation validation in `AutoStore::set`, safe fallback on
+  future `version > 1`, explicit zero (`0`) budgets, DFS circular
+  `fallbackProfiles` detection, scope isolation in `import_bundle` and rubric
+  edits, `0o700` agent directory permissions, Jev executor rejection, and
+  expanded secret scanning.
+- **Summarizer (`a76d79a`):** 128 KiB raw response cap, complete
+  `AuthoritativeState::redacted`, tag-breakout neutralization, strict 12-key
+  narrative schema rejection of extra keys, and strengthened contradiction
+  checks (missing objectives, conflicting SHAs, fabricated passing tests with
+  zero recorded checks, false completion/budget/permission/Ralph claims).
+- **Lifecycle, two-stage audit isolation, rollback & mid-Ralph checkpoints (`de470af`, `9952dd8`, `7f5470e`):**
+  Strict 16-state transition matrix (preserving pre-pause phase, guarding
+  `Paused`/`Blocked`/`Cancelled`/`Completed`, fresh passing check gate on
+  `HardeningComplete`, active background workload deferral, `rotation.enabled`
+  and `max_rotations_per_task` enforcement on follow-up decisions); true Stage 1
+  isolation capturing prior handover out-of-band and automatically driving Stage
+  2; aligned `LifecyclePhase` canonical serde (`independent-audit-stage-1`/`-2`)
+  with legacy `2.3.0` aliases; full rollback across session/model/advisor/Ralph
+  preserving `LifecyclePhase::Paused` on policy pause; summarizer budget
+  exhaustion aligned with `budgets.onExhausted` (`0` over-budget calls); 8-role
+  + per-profile budget accounting; `Agent::run_queued_messages()` yielding
+  before follow-ups and `Agent::pop_next_follow_up()` FIFO dequeue; strict URL
+  loopback host parsing; `[ACTIVE]` profile indicator; and CLI/slash help text
+  alignment.
+- **Performance & CI (`4324537`, `2a0ae49`):** Consolidated `read_git_snapshot`
+  from 3 `git` forks into 1 lock-free `git --no-optional-locks status
+  --porcelain=v2 --branch` with `GIT_TERMINAL_PROMPT=0` (7–10% Auto Mode speedup
+  with zero Manual Mode regression) and made `COMMAND_TEST_LOCK` cross-platform
+  in `src/catalog.rs`.
+- **Verification & honest boundaries:**
+  - `1,226` passing tests (`1,159` unit + `30` Aperture + `7` `auto_mode` + `3`
+    `auto_mode_hardening` + `25` `driven_agents` + `2` `mcp_servers`, `0`
+    failed, `2` ignored perf benchmarks verified separately), `rustfmt`,
+    `clippy -D warnings`, CI `cargo audit` (`0` vulnerabilities across 341
+    crates; 3 allowed yanked `serde*` 1.0.229 warnings), and Linux/macOS/Windows
+    CI + release archives.
+  - Extended compiled-binary stress (`160.29 s`, exit `0`): `1,018` exact Ralph
+    iterations (`1/2/5/50/100/500/180/180`), `142` profile transitions, `116`
+    context transitions, `26` two-stage audits (`0` Stage-1 leaks), `26`
+    hardening cycles, `78` advisor consultations, `26` arbitrations, `54`
+    injected provider faults, `27` injected summarizer faults, `27` crash
+    recoveries, `26` cancellations, `0` errors.
+  - Memory growth profiler: flat `28.89 MB` RSS plateau across `245` turns and
+    `142` rotations (`0.00 MB` final-40-turn growth, flat `5` threads, `11` FDs,
+    `history` capped at `200`).
+  - Continuous uninterrupted **122.02-minute (`7,321.26 s`) compiled-binary soak**
+    (`exit 0`): `925` cycles, `1,850` interactive turns, `10` controlled
+    restarts, `4,060` exact Ralph iterations (`232` loops), `2,543` profile
+    transitions, `1,233` context transitions, `231` two-stage audits (`0`
+    leaks), `231` hardening cycles, `693` advisor consultations, `231`
+    arbitrations, `3,006` Jev decisions, `1,079` tool-less summarizer calls (`0`
+    tools), `308` injected provider + `308` injected summarizer faults, `231`
+    budget exhaustion checks, `231` crash recoveries, `27.17 MB` median /
+    `28.12 MB` max / `26.86 MB` final RSS, `8–12` FDs, `4–7` threads, `0`
+    duplicates, `0` corruptions, `0` orphans, `0` unexplained failures. (An
+    earlier soak attempt surfaced Defect #20 at rotation 200 and was fixed in
+    `7f5470e`; a second attempt hit the 600s non-daemon runner timeout at 585s
+    with `0` errors before moving to the detached supervised daemon.)
+  - Live third-party provider credentials and external vendor CLIs were not
+    present in this VM; live-account acceptance remains user-executed via the
+    13-item checklist in `docs/auto-mode-guide.md`.
 
 ### 2.3.0, 2026-12: Intelligent Auto Mode, TypeSafe Jev decision engine and adaptive engineering orchestration
 
