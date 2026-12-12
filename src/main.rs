@@ -4522,6 +4522,19 @@ fn run_auto_post_turn(
                     )
                 }),
         )
+    } else if new_phase == auto_lifecycle::LifecyclePhase::Implementation
+        && (prev_phase.is_audit() || prev_phase == auto_lifecycle::LifecyclePhase::Hardening)
+        && let Some(ralph_rt) = prepared.ralph.as_ref()
+        && let Ok(Some(loop_state)) = ralph_rt.current()
+        && loop_state.status == ralph::LoopStatus::Active
+    {
+        let task_content = ralph_rt.store().read_task(&loop_state).unwrap_or_default();
+        let by_agent = agents::is_agent_provider(&prepared.runtime.agent().state().model.provider);
+        Some(format!(
+            "{}\n{}",
+            auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+            ralph::build_prompt_for(&loop_state, &task_content, false, by_agent)
+        ))
     } else {
         None
     };
