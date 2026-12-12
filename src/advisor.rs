@@ -8281,4 +8281,172 @@ mod tests {
             "timeout must not trigger a tool-misuse correction attempt"
         );
     }
+
+    #[test]
+    fn two_step_advisor_timeout_recovers_via_opt_in_arbitrator_substitute_preserving_step1_and_returns_to_primary()
+     {
+        let catalog = catalog(
+            Arc::new(CredentialStore::in_memory()),
+            &[
+                ("ANTHROPIC_API_KEY", "sk-ant-test-0000000"),
+                ("OPENAI_API_KEY", "sk-openai-test-0000000"),
+            ],
+        );
+        let primary_model = first_model(&catalog, "anthropic");
+        let arb_model = first_model(&catalog, "openai");
+        let call_log = Arc::new(std::sync::Mutex::new(Vec::<(String, usize)>::new()));
+        let primary_fail_step2 = Arc::new(AtomicBool::new(true));
+        let log_clone = Arc::clone(&call_log);
+        let fail_flag = Arc::clone(&primary_fail_step2);
+
+        let script: Script = Arc::new(move |seen, cancel| {
+            let turn_count = seen.turns;
+            log_clone
+                .lock()
+                .expect("log")
+                .push((seen.provider.clone(), turn_count));
+            if seen.provider == "anthropic" {
+                if turn_count == 1 {
+                    return Ok(reply(
+                        "Independent Step-1 assessment: verify alignment bounds.",
+                    ));
+                }
+                if fail_flag.load(Ordering::SeqCst) {
+                    while !cancel.is_cancelled() {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    return Err("timed out".to_owned());
+                }
+                return Ok(reply(SOUND));
+            }
+            // Substitute / arbitrator (openai) receives preserved Step-1 conversation (3 messages: opening, step1, closing)
+            assert!(
+                turn_count >= 3,
+                "substitute advisor should receive preserved Step-1 independent assessment (got {turn_count} messages)"
+            );
+            Ok(reply(SOUND))
+        });
+        let (responder, _) = responder(script);
+        let service =
+            Service::new(catalog.clone(), responder).with_backoff(Duration::from_millis(1));
+
+        let mut base = settings_for("anthropic", &primary_model, AuthMechanism::Environment);
+        base.timeout_seconds = 1;
+        base.retries = 0;
+        base.on_unavailable = Unavailable::Pause;
+        base.arbitrator.enabled = true;
+        base.arbitrator.provider = "openai".to_owned();
+        base.arbitrator.model = arb_model.clone();
+        base.arbitrator.auth = Some(AuthMechanism::Environment);
+        base.allow_arbitrator_as_substitute = false;
+
+        let mut two_step_brief = brief("check nvme alignment");
+        two_step_brief.two_step = true;
+        two_step_brief.proposal = "Fix NVMe PRP alignment before DMA submission.".to_owned();
+
+        // 1. Negative control: by default (`allow_arbitrator_as_substitute = false`), Step-2 timeout pauses without substituting.
+        let err = service
+            .consult(
+                &base,
+                &two_step_brief,
+                "sess-1",
+                &agent::CancellationToken::default(),
+                &|_| {},
+                &|_, _| {},
+            )
+            .expect_err("default settings must NOT substitute arbitrator without opt-in");
+        assert_eq!(err.kind, FailureKind::Timeout);
+        assert!(
+            err.message.contains("independent assessment had arrived"),
+            "must report that Step 1 arrived before Step 2 timed out: {}",
+            err.message
+        );
+
+        // 2. With explicit opt-in (`allow_arbitrator_as_substitute = true`), arbitrator completes Step 2 preserving Step 1!
+        call_log.lock().expect("log").clear();
+        let mut opt_in = base.clone();
+        opt_in.allow_arbitrator_as_substitute = true;
+        let outcome = service
+            .consult(
+                &opt_in,
+                &two_step_brief,
+                "sess-1",
+                &agent::CancellationToken::default(),
+                &|_| {},
+                &|_, _| {},
+            )
+            .expect("authorized arbitrator substitute should recover Step-2 timeout");
+        assert_eq!(outcome.target.provider, "openai");
+        assert_eq!(
+            outcome.substitute_kind,
+            SubstituteKind::AuthorizedArbitrator
+        );
+        assert!(
+            outcome
+                .independent
+                .as_deref()
+                .unwrap_or("")
+                .contains("Independent Step-1 assessment"),
+            "preserved Step-1 independent assessment must be retained: {:?}",
+            outcome.independent
+        );
+        assert!(outcome.fallback_reason.is_some());
+
+        // 3. Subsequent consultation returns automatically to the primary advisor once reachable!
+        call_log.lock().expect("log").clear();
+        primary_fail_step2.store(false, Ordering::SeqCst);
+        let next_outcome = service
+            .consult(
+                &opt_in,
+                &two_step_brief,
+                "sess-1",
+                &agent::CancellationToken::default(),
+                &|_| {},
+                &|_, _| {},
+            )
+            .expect("primary advisor recovers on next consultation");
+        assert_eq!(next_outcome.target.provider, "anthropic");
+        assert_eq!(next_outcome.substitute_kind, SubstituteKind::None);
+    }
+
+    #[test]
+    fn opt_in_retry_on_timeout_retries_bounded_times_while_default_does_not() {
+        let catalog = catalog(
+            Arc::new(CredentialStore::in_memory()),
+            &[("OPENAI_API_KEY", "k-00000000000")],
+        );
+        let model = first_model(&catalog, "openai");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let script: Script = Arc::new(move |_, cancel| {
+            if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err("timed out".to_owned())
+            } else {
+                Ok(reply(SOUND))
+            }
+        });
+        let (resp1, _) = responder(Arc::clone(&script));
+        let service1 = Service::new(catalog.clone(), resp1).with_backoff(Duration::from_millis(1));
+        let mut settings = settings_for("openai", &model, AuthMechanism::Environment);
+        settings.timeout_seconds = 1;
+        settings.retries = 2;
+        settings.retry_on_timeout = false;
+
+        // Default: timeout is NOT retried.
+        let err = consult(&service1, &settings).expect_err("timeout not retried by default");
+        assert_eq!(err.kind, FailureKind::Timeout);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Opt-in `retry_on_timeout = true`: bounded retry succeeds on attempt 2!
+        calls.store(0, Ordering::SeqCst);
+        let (resp2, _) = responder(script);
+        let service2 = Service::new(catalog, resp2).with_backoff(Duration::from_millis(1));
+        settings.retry_on_timeout = true;
+        let ok = consult(&service2, &settings).expect("opt-in retry_on_timeout should recover");
+        assert_eq!(ok.attempts, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }

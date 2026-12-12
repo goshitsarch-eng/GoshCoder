@@ -6814,4 +6814,356 @@ mod tests {
         );
         assert_eq!(plan_audit.context_strategy, ContextStrategy::FreshSession);
     }
+
+    #[test]
+    fn audit_result_contract_validation_and_exact_confidence_boundaries() {
+        // 1. Empty findings without explicit clean status -> REJECTED.
+        let missing_status = AuditResultSubmission {
+            scope_reviewed: vec!["src/main.rs".to_owned()],
+            confirmed_findings: vec![],
+            completion_status: String::new(),
+            ..AuditResultSubmission::default()
+        };
+        let errs = validate_audit_result_submission(
+            &missing_status,
+            "audit-1",
+            2,
+            "ff8fd97",
+            "tool",
+            None,
+        )
+        .expect_err("missing completionStatus must be rejected");
+        assert!(errs.iter().any(|e| e.contains("completionStatus")));
+
+        // 2. Contradictory clean status + confirmed findings -> REJECTED.
+        let contradictory = AuditResultSubmission {
+            scope_reviewed: vec!["kernel/nvme.c".to_owned()],
+            completion_status: "completed-clean".to_owned(),
+            confirmed_findings: vec![AuditFindingSubmission {
+                finding_id: "F-01".to_owned(),
+                severity: "critical".to_owned(),
+                summary: "Unaligned PRP pointer".to_owned(),
+                evidence: "kernel/nvme.c:214".to_owned(),
+                ..AuditFindingSubmission::default()
+            }],
+            ..AuditResultSubmission::default()
+        };
+        let errs =
+            validate_audit_result_submission(&contradictory, "audit-1", 2, "ff8fd97", "tool", None)
+                .expect_err("contradictory clean + confirmed findings must be rejected");
+        assert!(errs.iter().any(|e| e.contains("contradictory")));
+
+        // 3. Duplicate finding IDs (case-insensitive) -> REJECTED.
+        let duplicate = AuditResultSubmission {
+            scope_reviewed: vec!["kernel/xhci.c".to_owned()],
+            completion_status: "completed-with-confirmed-findings".to_owned(),
+            confirmed_findings: vec![
+                AuditFindingSubmission {
+                    finding_id: "F-01".to_owned(),
+                    severity: "high".to_owned(),
+                    summary: "Context crosses 64KB boundary".to_owned(),
+                    evidence: "kernel/xhci.c:88".to_owned(),
+                    ..AuditFindingSubmission::default()
+                },
+                AuditFindingSubmission {
+                    finding_id: "f-01".to_owned(),
+                    severity: "medium".to_owned(),
+                    summary: "Duplicate id".to_owned(),
+                    evidence: "kernel/xhci.c:99".to_owned(),
+                    ..AuditFindingSubmission::default()
+                },
+            ],
+            ..AuditResultSubmission::default()
+        };
+        let errs =
+            validate_audit_result_submission(&duplicate, "audit-1", 2, "ff8fd97", "tool", None)
+                .expect_err("duplicate finding IDs must be rejected");
+        assert!(errs.iter().any(|e| e.contains("duplicate")));
+
+        // 4. Medium-only default non-blocking vs explicit blocking; roadmap-only clean.
+        let medium_non_blocking = validate_audit_result_submission(
+            &AuditResultSubmission {
+                scope_reviewed: vec!["kernel/acpi.c".to_owned()],
+                completion_status: "completed-with-confirmed-findings".to_owned(),
+                confirmed_findings: vec![AuditFindingSubmission {
+                    finding_id: "F-05".to_owned(),
+                    severity: "medium".to_owned(),
+                    summary: "Verbose warning spam".to_owned(),
+                    evidence: "kernel/acpi.c:42".to_owned(),
+                    blocking: Some(false),
+                    ..AuditFindingSubmission::default()
+                }],
+                ..AuditResultSubmission::default()
+            },
+            "audit-1",
+            2,
+            "ff8fd97",
+            "tool",
+            None,
+        )
+        .expect("medium non-blocking valid");
+        assert!(!medium_non_blocking.has_blocking_findings());
+
+        let roadmap_only = validate_audit_result_submission(
+            &AuditResultSubmission {
+                scope_reviewed: vec!["docs/roadmap.md".to_owned()],
+                completion_status: "completed-clean".to_owned(),
+                roadmap_recommendations: vec!["F-04: Native Rust app architecture".to_owned()],
+                ..AuditResultSubmission::default()
+            },
+            "audit-1",
+            2,
+            "ff8fd97",
+            "tool",
+            None,
+        )
+        .expect("roadmap-only clean valid");
+        assert_eq!(roadmap_only.status, AuditCompletionStatus::CompletedClean);
+        assert!(!roadmap_only.has_blocking_findings());
+
+        // 5. Exact confidence boundaries (0.70 routine, 0.85 high-impact) & hardening unavailability/billing guards!
+        let catalog = test_catalog();
+        let mut settings = configured_settings(&catalog);
+        settings.decision.confidence_threshold = 0.70;
+        settings.decision.high_impact_confidence_threshold = 0.85;
+        settings.decision.on_failure = DecisionFailurePolicy::Pause;
+
+        let mut state = PersistedAutoState {
+            phase: LifecyclePhase::IndependentAuditStage2,
+            active_profile: "audit".to_owned(),
+            active_audit: Some(roadmap_only.clone()),
+            ..PersistedAutoState::default()
+        };
+        let input = ClassificationInput {
+            current_phase: LifecyclePhase::IndependentAuditStage2.as_str().to_owned(),
+            active_profile: "audit".to_owned(),
+            ..ClassificationInput::default()
+        };
+
+        let make_checkpoint = |choice: &str, conf: f64| DecisionResponse {
+            id: None,
+            model: "jev-test".to_owned(),
+            provider: Some("typesafe".to_owned()),
+            answers: BTreeMap::from([
+                (
+                    "situation".to_owned(),
+                    Answer::Choice {
+                        choice: choice.to_owned(),
+                        probabilities: BTreeMap::from([(choice.to_owned(), conf)]),
+                        confidence: Some(conf),
+                    },
+                ),
+                (
+                    "context_strategy".to_owned(),
+                    Answer::Choice {
+                        choice: "continue".to_owned(),
+                        probabilities: BTreeMap::from([("continue".to_owned(), conf)]),
+                        confidence: Some(conf),
+                    },
+                ),
+            ]),
+            usage: DecisionUsage::default(),
+            duration_ms: 5,
+            attempts: 1,
+            cached: false,
+        };
+
+        // 84.9% (< 0.85 high-impact threshold) on clean AuditComplete -> REJECTED & paused!
+        let low_clean = validate_checkpoint_response(
+            &make_checkpoint("productive_work", 0.849),
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(!low_clean.accepted_by_policy);
+        assert!(low_clean.pause_required);
+        assert_eq!(
+            low_clean.canonical_policy_outcome(),
+            "paused-low-confidence"
+        );
+        assert_eq!(
+            low_clean.decision_authority,
+            DecisionAuthority::DeterministicFallback
+        );
+
+        // Exact 85.0% (>= 0.85) on clean AuditComplete -> ACCEPTED to Implementation!
+        let exact_clean = validate_checkpoint_response(
+            &make_checkpoint("productive_work", 0.850),
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(exact_clean.accepted_by_policy);
+        assert_eq!(exact_clean.target_phase, LifecyclePhase::Implementation);
+        assert_eq!(
+            exact_clean.decision_authority,
+            DecisionAuthority::JevValidated
+        );
+
+        // 17% confidence WITH confirmed critical finding -> DeterministicPolicy enters Hardening!
+        let blocking_audit = validate_audit_result_submission(
+            &AuditResultSubmission {
+                scope_reviewed: vec!["kernel/usb.c".to_owned()],
+                completion_status: "completed-with-confirmed-findings".to_owned(),
+                confirmed_findings: vec![AuditFindingSubmission {
+                    finding_id: "F-01".to_owned(),
+                    severity: "critical".to_owned(),
+                    summary: "USB segment overrun".to_owned(),
+                    evidence: "kernel/usb.c:112".to_owned(),
+                    ..AuditFindingSubmission::default()
+                }],
+                ..AuditResultSubmission::default()
+            },
+            "audit-2",
+            2,
+            "ff8fd97",
+            "tool",
+            None,
+        )
+        .unwrap();
+        state.sync_audit_findings_from_result(&blocking_audit);
+        state.active_audit = Some(blocking_audit);
+
+        let forced_harden = validate_checkpoint_response(
+            &make_checkpoint("productive_work", 0.17),
+            &settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(forced_harden.accepted_by_policy);
+        assert_eq!(forced_harden.target_phase, LifecyclePhase::Hardening);
+        assert_eq!(
+            forced_harden.effective_profile.as_deref(),
+            Some("hardening")
+        );
+        assert_eq!(
+            forced_harden.decision_authority,
+            DecisionAuthority::DeterministicPolicy
+        );
+        assert_eq!(
+            forced_harden.canonical_policy_outcome(),
+            "deterministic-policy"
+        );
+
+        // Hardening profile unavailable -> pauses safely, NEVER returns to sustained!
+        let mut no_harden_settings = settings.clone();
+        no_harden_settings.profiles.remove("hardening");
+        no_harden_settings.audit.hardening_profile = None;
+        let blocked_no_harden = validate_checkpoint_response(
+            &make_checkpoint("productive_work", 0.99),
+            &no_harden_settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(blocked_no_harden.pause_required);
+        assert_ne!(
+            blocked_no_harden.target_phase,
+            LifecyclePhase::Implementation
+        );
+        assert_ne!(
+            blocked_no_harden.effective_profile.as_deref(),
+            Some("sustained")
+        );
+
+        // Hardening profile budget exhausted -> pauses safely, NEVER falls back to sustained!
+        let mut budget_settings = settings.clone();
+        budget_settings
+            .profiles
+            .get_mut("hardening")
+            .unwrap()
+            .budget
+            .max_spend_usd = Some(0.01);
+        let mut spent_state = state.clone();
+        spent_state.budgets.executor.metered_cost_usd = 0.05;
+        let blocked_budget = validate_checkpoint_response(
+            &make_checkpoint("audit_findings_confirmed", 0.99),
+            &budget_settings,
+            &catalog,
+            &spent_state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(blocked_budget.pause_required);
+        assert_ne!(
+            blocked_budget.effective_profile.as_deref(),
+            Some("sustained")
+        );
+
+        // Unauthorized billing change on fallback (`allow_billing_change_on_fallback = false`) -> rejected!
+        let mut billing_settings = settings.clone();
+        // Make hardening use agent sign-in (claude-code), fallback use metered API (openai)
+        let mut sub_harden = billing_settings.profiles.get("hardening").unwrap().clone();
+        sub_harden.executor = RoleTarget::new(
+            "claude-code",
+            "opus",
+            "high",
+            Some(AuthMechanism::AgentLogin),
+        );
+        sub_harden.fallback_profiles = vec!["hardening-metered".to_owned()];
+        sub_harden.allow_billing_change_on_fallback = false;
+        let mut metered_fb = billing_settings.profiles.get("hardening").unwrap().clone();
+        metered_fb.name = "hardening-metered".to_owned();
+        billing_settings
+            .profiles
+            .insert("hardening".to_owned(), sub_harden);
+        billing_settings
+            .profiles
+            .insert("hardening-metered".to_owned(), metered_fb);
+        let blocked_billing = validate_checkpoint_response(
+            &make_checkpoint("audit_findings_confirmed", 0.99),
+            &billing_settings,
+            &catalog,
+            &state,
+            &input,
+            DecisionTrigger::AuditComplete,
+        );
+        assert!(
+            blocked_billing.pause_required,
+            "unauthorized billing switch from subscription to metered fallback must pause"
+        );
+        assert!(
+            blocked_billing
+                .warnings
+                .iter()
+                .any(|w| w.contains("billing"))
+                || blocked_billing
+                    .rejections
+                    .iter()
+                    .any(|r| r.contains("billing")),
+            "expected billing warning or rejection, got warnings={:?} rejections={:?}",
+            blocked_billing.warnings,
+            blocked_billing.rejections
+        );
+
+        // 6. 2.3.1 inconsistent state detection!
+        let legacy_231 = PersistedAutoState {
+            phase: LifecyclePhase::Implementation,
+            active_profile: "sustained".to_owned(),
+            active_audit: None,
+            last_audit_result: None,
+            history: VecDeque::from([DecisionHistoryEntry {
+                id: 2,
+                trigger: "audit-complete".to_owned(),
+                from_phase: "independent-audit-stage-2".to_owned(),
+                to_phase: "implementation".to_owned(),
+                confidence: 0.17,
+                policy_outcome: "accepted".to_owned(),
+                rationale: "audit clean; returning to sustained development profile".to_owned(),
+                ..DecisionHistoryEntry::default()
+            }]),
+            ..PersistedAutoState::default()
+        };
+        assert!(
+            legacy_231.detect_inconsistent_231_audit().is_some(),
+            "must detect legacy 2.3.1 unvalidated audit-complete -> implementation transition"
+        );
+    }
 }

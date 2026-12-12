@@ -8778,4 +8778,113 @@ mod tests {
         );
         assert!(!tracker.snapshot().standoff);
     }
+
+    #[test]
+    fn substitute_advisor_is_prohibited_from_arbitrating_its_own_disputed_verdict() {
+        let strict_rules = crate::advisor::Settings {
+            enabled: true,
+            policy: crate::advisor::Policy::Strict,
+            ..crate::advisor::Settings::default()
+        }
+        .rules();
+        let mut tracker = Tracker::new(
+            strict_rules,
+            Limits {
+                per_task: 10,
+                per_session: 20,
+                revision_rounds: 2,
+            },
+        );
+        tracker.set_arbitration_limits(ArbitrationLimits {
+            per_task: 2,
+            per_session: 5,
+            max_attempts_per_dispute: 1,
+        });
+        tracker.user_spoke();
+        tracker.observe_call(
+            "edit",
+            &BTreeMap::from([("path".to_owned(), json!("src/nvme.c"))]),
+            false,
+            "ok",
+        );
+
+        // Round 1 & Round 2: Neon (normally the arbitrator) acted as temporary substitute advisor
+        // and issued `revise` verdicts that reached standoff!
+        let _ = tracker.consulted(&Verdict {
+            consultation: 1,
+            category: Category::CodeReview,
+            status: Status::Revise,
+            summary: "Fix DMA buffer alignment in nvme.c".to_owned(),
+            by_user: false,
+        });
+        tracker.note_verdict_participant(
+            Status::Revise,
+            "openrouter/~google/gemini-neon-latest",
+            true,
+        );
+
+        let r2 = tracker.consulted(&Verdict {
+            consultation: 2,
+            category: Category::CodeReview,
+            status: Status::Revise,
+            summary: "Fix DMA buffer alignment in nvme.c".to_owned(),
+            by_user: false,
+        });
+        tracker.note_verdict_participant(
+            Status::Revise,
+            "openrouter/~google/gemini-neon-latest",
+            true,
+        );
+        assert!(r2.standoff.is_some(), "expected standoff on round 2");
+
+        // Neon MUST NOT arbitrate its own disputed substitute-advisor verdict!
+        let conflict = tracker
+            .evaluate_arbitration_for_target(
+                true,
+                "nvme-alignment-dispute",
+                "openrouter/~google/gemini-neon-latest",
+            )
+            .expect_err("substitute advisor must be prohibited from self-arbitration");
+        assert!(
+            matches!(conflict, NonArbitrableReason::SubstituteAdvisorConflict(_)),
+            "expected SubstituteAdvisorConflict, got {conflict:?}"
+        );
+
+        // Once a fresh primary-only dispute occurs (after Proceed clears streak), Neon MAY arbitrate normally!
+        let _ = tracker.consulted(&Verdict {
+            consultation: 3,
+            category: Category::CodeReview,
+            status: Status::Proceed,
+            summary: "Alignment verified".to_owned(),
+            by_user: false,
+        });
+        tracker.note_verdict_participant(Status::Proceed, "claude-code/opus", false);
+
+        tracker.observe_call(
+            "edit",
+            &BTreeMap::from([("path".to_owned(), json!("src/xhci.c"))]),
+            false,
+            "ok",
+        );
+        for id in [4u64, 5u64] {
+            let _ = tracker.consulted(&Verdict {
+                consultation: id,
+                category: Category::CodeReview,
+                status: Status::Revise,
+                summary: "Fix xHCI context boundary check".to_owned(),
+                by_user: false,
+            });
+            tracker.note_verdict_participant(Status::Revise, "claude-code/opus", false);
+        }
+        assert!(
+            tracker
+                .evaluate_arbitration_for_target(
+                    true,
+                    "xhci-boundary-dispute",
+                    "openrouter/~google/gemini-neon-latest",
+                )
+                .is_ok(),
+            "independent arbitrator must be allowed to arbitrate primary-only dispute"
+        );
+    }
 }

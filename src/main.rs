@@ -4363,12 +4363,28 @@ fn run_auto_post_turn(
                     && adv_ov.settings.enabled
                     && adv_ov.settings.target().is_configured();
                 if audit_advisor_enabled && !audit_rec.advisor_review_completed {
-                    if prepared.advisor.has_pending_review() {
+                    let adv_now = prepared.advisor.overview();
+                    let is_own_audit_revision_objection = adv_now.snapshot.objection.is_some()
+                        && adv_now.snapshot.paused.is_none()
+                        && !adv_now.snapshot.standoff
+                        && adv_now.snapshot.waiting.is_empty()
+                        && !adv_now.snapshot.final_review_due
+                        && audit_rec.advisor_review_consultation_id.is_some()
+                        && audit_rec.advisor_review_consultation_id
+                            == adv_now.last.as_ref().map(|r| r.id);
+                    if prepared.advisor.has_pending_review() && !is_own_audit_revision_objection {
                         return AutoPostTurnOutcome::default();
                     }
                     let consultations_now = prepared.advisor.consultation_count();
-                    if consultations_now > prepared.auto.audit_start_advisor_consultations() {
-                        let last_id = prepared.advisor.overview().last.as_ref().map(|r| r.id);
+                    let proactive_proceed = consultations_now
+                        > prepared.auto.audit_start_advisor_consultations()
+                        && adv_now.snapshot.objection.is_none()
+                        && adv_now
+                            .last
+                            .as_ref()
+                            .is_some_and(|r| r.status.trim().eq_ignore_ascii_case("proceed"));
+                    if proactive_proceed {
+                        let last_id = adv_now.last.as_ref().map(|r| r.id);
                         prepared.auto.mark_audit_advisor_reviewed(last_id);
                     } else {
                         prepared.auto.mark_audit_awaiting_review();
@@ -4394,6 +4410,11 @@ fn run_auto_post_turn(
                                 prompt,
                                 summary,
                             } => {
+                                prepared.auto.record_audit_advisor_revision(
+                                    consultation_id,
+                                    prepared.advisor.consultation_count(),
+                                    &summary,
+                                );
                                 return AutoPostTurnOutcome {
                                     rotated: false,
                                     notices: vec![format!(

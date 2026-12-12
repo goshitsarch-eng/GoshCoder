@@ -2229,6 +2229,32 @@ impl AutoRuntime {
         self.invalidate_cache();
     }
 
+    /// Records that the mandatory audit-phase advisor returned `revise`, so the
+    /// auditor must submit an updated structured audit result AND undergo fresh
+    /// advisor re-review before exiting the audit phase (Section 9).
+    pub fn record_audit_advisor_revision(
+        &self,
+        consultation_id: u64,
+        consultations_now: u32,
+        summary: &str,
+    ) {
+        let mut st = lock(&self.state);
+        st.audit_start_advisor_consultations = consultations_now;
+        if let Some(ref mut rec) = st.active_audit {
+            rec.advisor_review_completed = false;
+            rec.advisor_review_consultation_id = Some(consultation_id);
+            rec.submitted_via.clear();
+            rec.status = AuditCompletionStatus::InProgress;
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                rec.outstanding_review_requirements =
+                    vec![format!("Advisor revision (#{consultation_id}): {trimmed}")];
+            }
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.invalidate_cache();
+    }
+
     /// Builds a structured hardening kickoff prompt from the currently active
     /// authoritative [`AuditResultRecord`] (if it contains open findings).
     pub fn build_hardening_kickoff_for_active_audit(&self) -> Option<String> {

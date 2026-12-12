@@ -4570,4 +4570,132 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn independent_role_thinking_effort_muse_max_and_unknown_flag_validation_in_cli_and_tui() {
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-autoui-thinking-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws = root.join("ws");
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let catalog = Catalog::with_environment(
+            None,
+            std::sync::Arc::new(|k| match k {
+                "OPENAI_API_KEY" => Some("sk-test-openai-key-123456".to_owned()),
+                "ANTHROPIC_API_KEY" => Some("sk-ant-test-key-123456".to_owned()),
+                "OPENROUTER_API_KEY" => Some("sk-or-test-key-123456".to_owned()),
+                "META_API_KEY" => Some("meta-test-key-123456".to_owned()),
+                _ => None,
+            }),
+        )
+        .unwrap();
+        for muse_id in ["muse-ember-1.1", "muse-wonder-full-1.0"] {
+            let m = catalog
+                .model("muse-code", muse_id)
+                .unwrap_or_else(|| panic!("muse-code/{muse_id} must exist in catalog"));
+            let levels = stream::supported_thinking_levels(&m);
+            assert!(
+                levels.iter().any(|l| l == "max"),
+                "muse-code/{muse_id} must support `max`: {levels:?}"
+            );
+            assert!(
+                !levels.iter().any(|l| l == "off"),
+                "muse-code/{muse_id} must NOT claim `off`: {levels:?}"
+            );
+        }
+
+        let cfg = crate::runtime::SessionConfig {
+            workdir: ws.clone(),
+            agent_dir: Some(agent_dir.clone()),
+            allow_unselected_model: true,
+            no_session: true,
+            enable_tools: false,
+            enable_ralph: false,
+            quiet: true,
+            ..crate::runtime::SessionConfig::default()
+        };
+        let prepared = crate::runtime::prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+
+        let add_ok = dispatch_command(
+            &prepared,
+            "profiles add sustained muse-code/muse-ember-1.1 --role sustained --thinking max --advisor claude-code/opus --advisor-thinking high --arbitrator muse-code/muse-wonder-full-1.0 --arbitrator-thinking xhigh --allow-arbitrator-substitute --ralph --ralph-max 100 --ralph-reflect 5 --context compact",
+            false,
+        );
+        match add_ok {
+            CommandOutcome::Message(msg) => {
+                assert!(msg.contains("muse-code/muse-ember-1.1 [max]"), "{msg}");
+                assert!(msg.contains("claude-code/opus [high]"), "{msg}");
+                assert!(
+                    msg.contains("muse-code/muse-wonder-full-1.0 [xhigh]"),
+                    "{msg}"
+                );
+                assert!(msg.contains("substitute-opt-in"), "{msg}");
+            }
+            other => panic!("expected successful profile add, got {other:?}"),
+        }
+        let saved = prepared.auto.settings().profiles["sustained"].clone();
+        assert_eq!(saved.executor.thinking, "max");
+        assert_eq!(saved.advisor.as_ref().unwrap().thinking, "high");
+        assert_eq!(saved.arbitrator.as_ref().unwrap().thinking, "xhigh");
+        assert!(saved.allow_arbitrator_as_substitute_advisor);
+        assert_eq!(saved.ralph_max_iterations, 100);
+
+        let bad_think = dispatch_command(
+            &prepared,
+            "profiles add bad-spark muse-code/muse-spark-1.2 --thinking max",
+            false,
+        );
+        assert!(
+            matches!(bad_think, CommandOutcome::Error(ref e) if e.contains("not supported")),
+            "muse-spark-1.2 does not support max: got {bad_think:?}"
+        );
+
+        let bad_flag = dispatch_command(
+            &prepared,
+            "profiles add bad-flag muse-code/muse-ember-1.1 --nonexistent-flag foo",
+            false,
+        );
+        assert!(
+            matches!(bad_flag, CommandOutcome::Error(ref e) if e.contains("unknown option")),
+            "unknown CLI flags must error: got {bad_flag:?}"
+        );
+
+        let panel_settings = Panel::new(&prepared, PanelTab::Settings);
+        assert!(
+            panel_settings
+                .view()
+                .rows
+                .iter()
+                .any(|r| r.label == "Summarizer thinking"),
+            "Settings tab must expose Summarizer thinking"
+        );
+        let panel_profiles = Panel::new(&prepared, PanelTab::Profiles);
+        let labels: Vec<String> = panel_profiles
+            .view()
+            .rows
+            .iter()
+            .map(|r| r.label.trim().to_owned())
+            .collect();
+        for required in [
+            "Executor thinking",
+            "Advisor thinking",
+            "Advisor fallback",
+            "Arbitrator thinking",
+            "Arbitrator as substitute",
+        ] {
+            assert!(
+                labels.iter().any(|l| l == required),
+                "Profiles tab missing row `{required}`; saw {labels:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
