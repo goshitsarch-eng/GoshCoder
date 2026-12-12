@@ -86,10 +86,10 @@ Handy commands and shortcuts inside chat:
 The README stays short on purpose. Deeper docs live here:
 
 - **[User Guide](docs/guide.md):** Using the 11 coding agents, Auto Mode architecture/lifecycle overview and 8 worked examples, Advisor & Independent Arbitrator workflow, overnight Ralph config, and the usage/allowance matrix.
-- **[Practical Auto Mode User Guide](docs/auto-mode-guide.md):** Step-by-step setup (Jev, cheap summarizer, profiles, rubrics, budgets), safe Assisted -> Full Auto rollout, Tiered AI Engineering methodology, troubleshooting, live-provider acceptance checklist, and GoshDOS orchestration readiness.
+- **[Practical Auto Mode User Guide](docs/auto-mode-guide.md):** Step-by-step setup (Jev, cheap summarizer, profiles, validated PowerShell script, rubrics, budgets), mandatory audit-result contracts & deterministic hardening, opt-in substitute advisor recovery, `2.3.1` session recovery, Tiered AI Engineering methodology, troubleshooting, 15-item live-provider acceptance checklist, and GoshDOS orchestration readiness.
 - **[Reference](docs/reference.md):** Every CLI flag, `/auto` command, `auto.json` setting, Jev API detail, provider, policy rule, MCP option, and security boundary.
 - **[Illustrated Handbook](docs/handbook/index.html):** Full searchable manual with screenshots and architecture notes (open in a browser).
-- **[Changelog](CHANGELOG.md):** Release notes for 2.3.1 and earlier versions.
+- **[Changelog](CHANGELOG.md):** Release notes for 2.3.2 and earlier versions.
 - **[CONTINUE.md](CONTINUE.md):** Maintainer and contributor notes.
 
 ## Credits & License

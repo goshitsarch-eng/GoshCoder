@@ -179,23 +179,23 @@ labeled `(stale)`, and subscription/agent sessions never display a misleading
 
 ## Intelligent Auto Mode (TypeSafe Jev)
 
-**Auto Mode** is GoshCoder's optional adaptive engineering orchestration system (introduced in `2.3.0`, independently audited and hardened in `2.3.1`). It is **disabled (`Manual`) by default** so existing workflows, subscriptions, commands, and latency remain completely unchanged unless you opt in.
+**Auto Mode** is GoshCoder's optional adaptive engineering orchestration system (introduced in `2.3.0`, independently audited in `2.3.1`, and hardened after live GoshDOS integration testing in `2.3.2`). It is **disabled (`Manual`) by default** so existing workflows, subscriptions, and commands remain unchanged unless you opt in.
 
-For the full step-by-step setup walkthrough, Tiered AI Engineering methodology, troubleshooting matrix, live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
+For the full step-by-step setup walkthrough, validated Windows PowerShell engineering-department configuration script, Tiered AI Engineering methodology, troubleshooting matrix, `2.3.1` session recovery commands, 15-item live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
 
 Rather than routing prompts blindly to random models, Auto Mode separates responsibilities cleanly:
 
 - **TypeSafe Jev (`decision.rs`)** evaluates structured batched questions (`choice`, `score`, `noul`) and returns calibrated recommendations — never prose, never tool execution, and never `typesafe/jev-router`.
-- **GoshCoder's Rust policy engine (`auto_lifecycle.rs`, `auto_runtime.rs`)** deterministically validates every Jev output against your configured profiles, rubric rules, catalog capabilities, pinned auth/billing, 8 independent budgets, permissions, and unresolved verification/advisory gates.
+- **GoshCoder's Rust policy engine (`auto_lifecycle.rs`, `auto_runtime.rs`)** deterministically validates every Jev output against your configured profiles, validated structured audit results (`submit_audit_result` / `goshcoder-audit-result-v1`), rubric rules, provider-specific catalog thinking capabilities, pinned auth/billing, 8 independent budgets, permissions, and unresolved verification/advisory gates.
 - **Independent inexpensive summarizer (`summarizer.rs`)** produces schema-validated `HandoverV1` narratives with **zero tools, zero shell/MCP access, and secret redaction**, while GoshCoder preserves authoritative runtime state directly in Rust.
-- **Executors, Advisor, Independent Arbitrator, and Ralph** reuse GoshCoder's existing runtime systems without competing implementations.
-- **You** retain ultimate authority through operating modes, `/auto override`, `/auto pause`, `/auto off`, and `Esc`.
+- **Executors, Advisor, optional Substitute Advisor, Independent Arbitrator, and Ralph** reuse GoshCoder's existing runtime systems without competing implementations.
+- **You** retain ultimate authority through operating modes, `/auto override`, `/auto pause`, `/auto audit recover|submit`, `/auto off`, and `Esc`.
 
 ### Operating modes
 
 | Mode | Command | Behavior |
 | --- | --- | --- |
-| **Manual** (default) | `/auto off` or `/auto manual` | Zero Jev calls, zero Auto Mode overhead, identical to pre-2.3.0 GoshCoder. |
+| **Manual** (default) | `/auto off` or `/auto manual` | Zero Jev calls, no Auto Mode sidebar rows, no active orchestration loop. |
 | **Assisted Auto** | `/auto on` or `/auto assisted` | Jev evaluates tasks and checkpoints; GoshCoder stages consequential profile/phase/context transitions for explicit approval (`/auto approve` / `/auto reject`). |
 | **Full Auto** | `/auto full` | Permitted transitions apply automatically within your configured profiles, rubric, permissions, billing pins, and budgets. |
 
@@ -208,12 +208,12 @@ flowchart TB
     Runtime --> Policy["Rust Policy Engine (auto_lifecycle.rs)"]
     Policy -->|"Batched structured questions (choice/score/noul)"| Jev["TypeSafe Jev API (/v1/systemone or OpenRouter /api/alpha/decisions)"]
     Jev -->|"Validated probabilities + confidence"| Policy
-    Policy -->|"Authorized plan + budgets + gates"| Runtime
+    Policy -->|"Authorized plan + deterministic hardening gate + budgets"| Runtime
     Runtime -->|"Tool-less JSON handover"| Sum["Independent Inexpensive Summarizer (HandoverV1 + Redactor)"]
     Runtime --> Exec["Executor Profile (Native API or Official Coding-Agent Bridge)"]
-    Runtime --> Adv["Existing Advisor & Independent Arbitrator"]
-    Runtime --> Ralph["Existing Ralph Iterative Loop (Ownership Preserved)"]
-    Runtime --> Store["Session Archives + Persistent auto-state/*.json"]
+    Runtime --> Adv["Existing Advisor, Opt-in Substitute Advisor & Independent Arbitrator"]
+    Runtime --> Ralph["Existing Ralph Iterative Loop (Suspended & Resumed Preserving Iterations)"]
+    Runtime --> Store["Session Archives + Persistent auto/state-*.json"]
 ```
 
 ### Engineering lifecycle
@@ -231,10 +231,11 @@ stateDiagram-v2
     Verification --> MilestoneCheckpoint : Verified evidence
     MilestoneCheckpoint --> IndependentAuditStage1 : Periodic or milestone trigger
     IndependentAuditStage1 --> IndependentAuditStage2 : Stage-1 independent assessment complete
-    IndependentAuditStage2 --> Hardening : Confirmed defects (feature freeze)
-    IndependentAuditStage2 --> Implementation : Clean audit -> return to sustained dev
-    Hardening --> FinalVerification : Fixes + regression checks pass
-    FinalVerification --> Implementation : Baseline verified -> resume sustained dev
+    IndependentAuditStage2 --> Hardening : Validated blocking findings + advisor review (deterministic)
+    IndependentAuditStage2 --> Implementation : Explicit validated clean audit + advisor review -> sustained dev
+    IndependentAuditStage2 --> Paused : Missing/malformed audit result or low confidence
+    Hardening --> FinalVerification : Fixes + fresh reliable verification pass
+    FinalVerification --> Implementation : Baseline verified -> resume/activate Ralph
     FinalVerification --> Completed : Task objective satisfied
     Implementation --> Paused : Budget cap / Low confidence / /auto pause
     Paused --> Implementation : /auto resume
@@ -245,9 +246,9 @@ stateDiagram-v2
 1. **Configure Jev credentials.** Store a `typesafe` API key (`/login` or `TYPESAFE_API_KEY`) for direct `https://api.typesafe.ai/v1/systemone`, or an `openrouter` API key (`OPENROUTER_API_KEY`) for `https://openrouter.ai/api/alpha/decisions` (`~typesafe/jev-latest`).
 2. **Open the interactive Auto Mode panel.** Run `/auto` (or `/auto settings`, `/auto profiles`, `/auto rubric`, `/auto history`) inside chat — no hand-editing JSON required:
    - **Settings tab:** Choose operating mode, Jev provider/model/confidence thresholds, inexpensive summarizer model, context rotation thresholds, periodic audit intervals, and budget caps.
-   - **Profiles tab:** Create reusable engineering profiles (`simple`, `arch`, `sustained`, `specialist`, `audit`, `hardening`) picking executors, advisors, arbitrators, and Ralph settings from your live model catalog (both native APIs and official coding-agent bridges).
+   - **Profiles tab:** Create reusable engineering profiles (`simple`, `arch`, `sustained`, `specialist`, `audit`, `hardening`) with independent provider-validated thinking levels for executor, advisor, fallback advisor, and arbitrator, plus optional opt-in substitute advisor recovery and Ralph settings.
    - **Rubric tab:** Map task categories, L1–L5 complexity levels, risk tiers, and project types to profiles.
-   - **History tab:** Inspect every recorded decision, confidence score, policy validation outcome, and structured rationale.
+   - **History tab:** Inspect every recorded decision, confidence score, decision authority (`accepted`, `deterministic-policy`, `paused-low-confidence`), and structured rationale.
 3. **Validate before turning on Full Auto:**
 
 ```sh
@@ -379,38 +380,38 @@ For multi-hour / multi-day OS kernel or systems engineering (`GoshDOS`-style wor
 
 Note: These provider/model pairings are illustrative examples; Auto Mode imposes no mandatory providers and validates whatever you configure against your live catalog.
 
-#### 5. Independent premium-model audits
+#### 5. Independent premium-model audits & mandatory structured result contract
 
-When a periodic audit triggers (every `N` Ralph iterations, every `M` elapsed minutes, verified changed-file threshold, major milestone, release readiness, or `/auto audit`):
+When a periodic or initial audit triggers (every `N` Ralph iterations, every `M` elapsed minutes, verified changed-file threshold, major milestone, release readiness, or `/auto audit`):
 
-1. **Fresh isolated session:** GoshCoder archives the active session intact (never deleting it) and opens a fresh audit session.
+1. **Fresh isolated session:** GoshCoder archives the active session intact (never deleting it), opens a fresh audit session, and updates live session/header labels (`Auto: Independent Audit (Stage 1) (audit)`).
 2. **Stage 1 (`IndependentAuditStage1`):** The audit profile receives original user requirements, current git revision, acceptance criteria, test/verification evidence, and mandatory constraints — **withholding the prior executor's subjective conclusions** so the auditor forms an independent assessment first.
-3. **Stage 2 (`IndependentAuditStage2`):** Once Stage 1 is recorded, GoshCoder automatically restores the prior team's handover narrative out-of-band so the auditor compares claims against independent evidence and records confirmed defects with severity and file locations.
+3. **Stage 2 (`IndependentAuditStage2`):** Once Stage 1 is recorded, GoshCoder updates the live header to Stage 2, restores the prior team's handover narrative out-of-band, and requires a validated structured audit result via `submit_audit_result` (or fenced ```` ```goshcoder-audit-result-v1 ```` JSON). Empty findings never imply a clean audit; prose-only or malformed output triggers up to 2 bounded clarification turns and pauses safely preserving the narrative.
+4. **Mandatory audit-phase advisor review:** When the `audit` profile enables an Advisor, independent review runs *before* exiting the audit phase (a `revise` verdict requires an updated structured submission and fresh advisor re-review).
 
-#### 6. Automatic feature-freeze hardening
+#### 6. Deterministic feature-freeze hardening
 
-If the audit confirms actionable defects:
+If the validated audit result confirms blocking defects:
 
-- Auto Mode transitions to `Hardening` with your configured `hardeningProfile` (`FreshSession`), suspending new feature development.
+- Rust policy deterministically enters `Hardening` (`hardeningProfile`, `FreshSession`, logged as `deterministic-policy`) regardless of Jev's recommendation or confidence score, suspending new feature development. If the hardening profile is unavailable, over budget, or would violate billing pins, GoshCoder pauses safely rather than falling back to feature development.
 - Confirmed findings, unresolved advisory objections, and verification requirements stay attached in `AuthoritativeState`.
-- Regression fixes and fresh passing verification checks (real test/build checks — non-verification shell commands are rejected) must pass before exiting `Hardening` into `FinalVerification`.
+- Findings must be resolved (`resolve_audit_findings` / ```` ```goshcoder-hardening-resolution-v1 ````) **and** fresh reliable passing verification checks must run before exiting `Hardening`.
 
-#### 7. Returning to affordable sustained development
+#### 7. Returning to affordable sustained development & Ralph continuity
 
-Once hardening fixes and verification pass:
+Once hardening fixes and fresh verification pass (or after an explicit validated `completed-clean` audit with completed advisor review):
 
-- At the `HardeningComplete` checkpoint, Jev evaluates `hardening_verified` and the Rust policy engine validates that fresh passing verification checks exist and no open blocking findings or mandatory advisory objections remain.
-- Auto Mode transactionally switches back to `audit.returnProfile` (e.g., `sustained`), transfers Ralph ownership cleanly to the new session without resetting iteration counts or budgets, and resumes ordinary development automatically.
+- Auto Mode transactionally switches back to `audit.returnProfile` (e.g., `sustained`), transfers Ralph ownership cleanly to the new session without resetting iteration counts or duplicating loops, resumes a suspended Ralph mission at its exact prior iteration (or activates the first authorized Ralph loop after an initial audit), and dispatches the continuation prompt automatically.
 
 #### 8. Context rotation using a cheap summarization model
 
 Auto Mode tracks **active context occupancy** separately from cumulative processed tokens (never rotating merely because cumulative token counts grew high) and enforces hysteresis, turn/time cooldowns, and per-task rotation caps:
 
 - **`Continue`:** Keeps the current session untouched when context is clean.
-- **`Compact`:** Calls your configured inexpensive summarizer model (e.g., `gpt-4.1-mini`, `claude-haiku-4-5`, or a local/OmniRoute fast model) with **no tools** to generate a validated `HandoverV1` narrative, merges it with Rust's verbatim `AuthoritativeState`, and compacts older history in place.
+- **`Compact`:** Calls your configured inexpensive summarizer model (e.g., `anthropic/claude-haiku-5.5` with `thinking: "off"`, `gpt-4.1-mini`, or a local/OmniRoute fast model) with **no tools** to generate a validated `HandoverV1` narrative, merges it with Rust's verbatim `AuthoritativeState`, and compacts older history in place.
 - **`FreshSession`:** Archives the prior `.jsonl` session non-destructively (still inspectable via `/resume`), creates a fresh session seeded with the validated `HandoverV1`, and transfers active Ralph ownership. If the summarizer fails or times out, `onFailure` deterministically applies `authoritative-state-only` (continuing safely with verbatim machine state), `pause`, or `abort-transition`.
 
-For how these building blocks fit together under **Tiered AI Engineering** (cost per verified engineering outcome, vendor neutrality, human governance) plus the 13-item live-provider acceptance checklist and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
+For how these building blocks fit together under **Tiered AI Engineering** (cost per verified engineering outcome, vendor neutrality, human governance), the validated PowerShell engineering-department setup script, `2.3.1` session recovery commands, 15-item live-provider acceptance checklist, and GoshDOS readiness assessment, see **[docs/auto-mode-guide.md](auto-mode-guide.md)**.
 
 ---
 
@@ -420,9 +421,8 @@ For how these building blocks fit together under **Tiered AI Engineering** (cost
   start `goshcoder`. Commit or back up important work before big changes.
 - **Repository trust.** A repo's `.goshcoder/` settings (including `.goshcoder/auto.json`), prompts, skills, and
   `.mcp.json` only load after you run `/trust`.
-- **Where data lives.** Settings, stored keys, `auto.json`, `auto/state-*.json`, and saved sessions live in
+- **Where data lives.** Settings, stored keys (`auth.json`, owner-only `0600` permissions), `auto.json`, `auto/state-*.json`, and saved sessions live in
   `~/.goshcoder/agent`.
-- **Testing honesty.** Automated suites (`1,226` passing tests in `2.3.1`), `1,000+` iteration compiled-binary stress campaigns, an uninterrupted `122`-minute continuous soak test (`4,060` Ralph iterations, `0` errors), memory profiling, and screenshots exercise the real
-  `goshcoder` binary against deterministic protocol stand-ins and local mock
-  HTTP servers speaking exact TypeSafe Jev, OpenRouter Decisions, and OpenAI SSE wire formats. See [How the advisor is tested](reference.md#how-the-advisor-is-tested), [Auto Mode verification boundaries](reference.md#auto-mode-verification-and-known-limitations), and the [Live-Provider Acceptance Checklist](auto-mode-guide.md#6-reproducible-live-evaluation--acceptance-checklist)
+- **Testing honesty.** Automated suites (`1,241` passing tests in `2.3.2`, including the 40-item compiled-binary audit regression matrix), compiled-binary stress campaigns (`1,040` exact Ralph iterations, `182` audits, `0` errors), and an uninterrupted `123.01`-minute continuous soak (`3,978` cycles, `9,940` exact Ralph iterations, `2,487` audits, `1,492` verified hardening cycles, `26.53 MB` median RSS, `0` errors, `0` anomalies) exercise the real
+  `goshcoder` binary against realistic loopback mock HTTP servers speaking exact TypeSafe Jev, OpenRouter Decisions, and OpenAI SSE wire formats plus stand-in coding-agent bridges. Simulated providers prove GoshCoder's protocol, policy, and runtime invariants — not live model compliance or Jev accuracy. See [How the advisor is tested](reference.md#how-the-advisor-is-tested), [Auto Mode verification boundaries](reference.md#auto-mode-verification-and-known-limitations), and the [Live-Provider Acceptance Checklist](auto-mode-guide.md#6-reproducible-live-evaluation--acceptance-checklist)
   for what has been verified against live third-party accounts versus stand-ins.

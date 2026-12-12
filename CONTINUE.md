@@ -29,22 +29,30 @@ each run keeps as downloadable artifacts. The Linux job then runs
 the real `install.sh` against it. Actions are pinned by commit SHA; update
 the SHA and the version comment together.
 
-State for 2.3.1 (2026-12-12): see **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
+State for 2.3.2 (2026-12-12): see **2.3.2**, **2.3.1**, **2.3.0**, **2.2.0**, **2.1.1**, **2.1.0**, **2.0.0**,
 **1.3.0**, **1.2.0**, **1.1.0**, **1.0.0**, **0.9.0**, **0.8.0** and **0.7.0
-overhaul** below. 2.3.1 is an independent engineering audit, defect-remediation,
-and reliability-hardening release for 2.3.0's optional **GoshCoder Auto Mode**
-(disabled / `Manual` by default, zero overhead when off) under strict feature
-freeze, resolving 21 confirmed defects across `src/ralph.rs`, `src/decision.rs`,
-`src/auto_config.rs`, `src/summarizer.rs`, `src/auto_lifecycle.rs`,
-`src/auto_runtime.rs`, `src/auto_ui.rs`, `src/agent.rs`, `src/turns.rs`,
-`src/advisor_policy.rs`, `src/advisor_runtime.rs`, `src/catalog.rs`,
-`src/main.rs`, installers, and documentation, verified through 1,226 passing
-tests, cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`,
-`cargo audit`), 1,018-iteration compiled-binary stress testing, memory growth
-profiling, and a 122.02-minute uninterrupted compiled-binary soak campaign.
-`docs/auto-mode-guide.md`, `docs/guide.md`, `docs/reference.md`, and the
-handbook (`docs/handbook/index.html`) all cover 2.3.1. Its **Audit findings**
-chapter ends every finding with its resolution.
+overhaul** below. 2.3.2 is a live-integration defect investigation and
+reliability-hardening release for optional **GoshCoder Auto Mode** (disabled /
+`Manual` by default; no decision-engine, summarizer, or background orchestration
+activity when off) following the first live Auto Mode deployment against
+GoshDOS (`ff8fd97`), hardening the authoritative 9-state audit-result contract,
+deterministic hardening gate, confidence threshold enforcement and authority
+reporting, mandatory audit-phase advisor review ordering (including `revise`
+re-review), opt-in advisor timeout retry / fallback / substitute recovery with
+strict self-arbitration banning, provider-specific thinking-effort validation
+and independent role configuration, live header/sidebar/panel label
+synchronization, Ralph mission continuity across audit/hardening transitions,
+and non-destructive `2.3.1` session recovery. Verified through 1,241 passing
+ordinary and hermetic tests (including a 40-item compiled-binary audit
+regression matrix and authentic `2.3.1` GoshDOS before/after reproduction),
+a 276-job compiled-binary stress campaign (1,040 Ralph iterations, 490 profile
+transitions, 182 audits, 55 blocking -> 55 verified hardening, 0 errors), a
+123.01-minute uninterrupted compiled-binary soak campaign (3,978 cycles, 9,940
+Ralph iterations, 2,487 audits, 0 errors, 0 anomalies, 27.74 MB max RSS), and
+cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`,
+`cargo audit`). `docs/auto-mode-guide.md`, `docs/guide.md`,
+`docs/reference.md`, and the handbook (`docs/handbook/index.html`) all cover
+2.3.2.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.100.1) with
 `rust-version = "1.100"` in `Cargo.toml`. Bump both together and expect new
@@ -427,6 +435,98 @@ pi-claude-code-tui switch and startup card, installer flags, "searchable"
 `-resume`, recovering a clear with `sessions show --full`, the credential
 "heartbeat" lock, CI running the full gate on three OSes, and others); the
 handbook's **Documentation corrections** table lists them all.
+
+### 2.3.2, 2026-12: Live Integration Defect Investigation and Reliability Hardening
+
+Live-integration defect investigation and reliability hardening following the
+first real-world Full Auto deployment against GoshDOS (`ff8fd97`), starting from
+`2.3.1` (`7eb66181ae8e8051a8c0e1c9e1cf5e737948c709`):
+
+- **Root cause of the live GoshDOS audit bypass (`2cad5f2`):**
+  1. `src/auto_runtime.rs` had no executor-callable structured audit-result tool
+     or ingestion path (`AutoRuntime::record_audit_finding` was never invoked
+     from production execution, only from unit tests).
+  2. `src/main.rs` treated any finished Stage 2 turn as `AuditComplete` even
+     when zero findings were registered in authoritative state, interpreting an
+     empty `open_blocking_findings` slice as a clean audit (`"audit clean;
+     returning to sustained development profile"`).
+  3. `src/auto_lifecycle.rs` skipped Jev confidence gating on `AuditComplete`
+     when `open_blocking_findings` was empty and recorded the resulting
+     deterministic fallback (`17%` confidence) with `PolicyOutcome::Accepted`.
+  4. Audit-phase mandatory advisor review ran only as an executor tool call
+     rather than a runtime gate before `AuditComplete`; `TitleMemo` / header
+     labels stayed pinned to `Auto: Independent Audit Stage 1`; and Muse/OpenRouter
+     thinking levels were neither capability-validated per provider/model nor
+     independently configurable for advisor/arbitrator roles in TUI/CLI.
+- **Authoritative 9-state audit-result contract & real-model resilience (`2cad5f2`):**
+  - Added `AuditCompletionStatus` (9 states), `StructuredAuditFinding`,
+    `AuditResultRecord`, and `validate_audit_result_submission` in
+    `src/auto_runtime.rs`.
+  - Exposed native and MCP-relay `submit_audit_result` and
+    `resolve_audit_findings` tools (`src/tools/auto_audit.rs`, `src/mcp.rs`),
+    plus fenced-JSON (`goshcoder-audit-result-v1` /
+    `goshcoder-hardening-resolution-v1`) fallback extraction.
+  - Added bounded 2-attempt clarification prompts when an executor writes prose
+    findings without structured submission; preserves the audit narrative and
+    pauses safely (`LifecyclePhase::Paused`, non-zero CLI exit) instead of
+    declaring a clean audit.
+- **Deterministic hardening gate & honest confidence/authority reporting (`2cad5f2`):**
+  - Enforced strict `<` vs `>=` confidence threshold validation (`0.70` / `0.85`)
+    and distinguished `DecisionAuthority::DeterministicPolicy` vs
+    `DecisionAuthority::JevRecommendation` (`canonical_policy_outcome()`) so
+    rejected low-confidence Jev recommendations are never displayed as
+    `accepted`.
+  - Blocking findings deterministically enforce `Hardening` regardless of Jev
+    confidence; unavailable, over-budget, or unauthorized-billing-change
+    hardening profiles pause safely instead of falling back to `sustained`.
+- **Mandatory audit advisor review ordering & opt-in substitute recovery (`2cad5f2`, `98f9cbc`):**
+  - Enforced runtime `review_audit_phase` before exiting Stage 2; fixed
+    `record_audit_advisor_revision` (`98f9cbc`) so a `revise` verdict clears the
+    prior submission and requires a fresh updated submission plus fresh
+    `proceed` re-review before leaving the audit phase.
+  - Implemented opt-in advisor timeout retries (`retryOnTimeout`, default
+    `false`), ordered `fallbackAdvisors`, and opt-in
+    `allowArbitratorAsSubstituteAdvisor` (default `false`) with
+    Step-1-preserving Step-2 recovery, automatic return to primary advisor on
+    the next consultation, and strict self-arbitration banning
+    (`NonArbitrableReason::SubstituteAdvisorConflict`).
+- **Provider-specific thinking effort, UI label sync, Ralph continuity & 2.3.1 recovery (`2cad5f2`, `07e4bbd`):**
+  - Added `muse-code/muse-wonder-full-1.0` to `data/catalog_extra.json`,
+    preserved `over_api` `reasoning`/`thinkingLevelMap`, guarded `off`/`none`
+    in `src/agents_muse.rs`, validated/clamped requested vs effective thinking
+    in `Bridge::start_turn`, and exposed independent
+    Executor/Advisor/Fallback/Arbitrator/Summarizer thinking configuration in
+    both TUI (`src/auto_ui.rs`) and CLI (`src/auto_cli.rs`).
+  - Synchronized header, sidebar, open Auto panel, and session labels via
+    `sync_session_label` across all lifecycle phases (`Stage 1`, `Stage 2`,
+    `Hardening`, `Implementation`, `Specialist`, `Paused`, rotation, compaction).
+  - Preserved Ralph missions across audit/hardening (`suspend_for_phase`,
+    `resume_preserving_iteration`, ownership transfer on rotation) and fixed
+    post-audit/hardening auto-resumption of the active Ralph continuation prompt
+    (`07e4bbd` in `src/main.rs`).
+  - Added non-destructive `2.3.1` session detection and recovery
+    (`detect_inconsistent_231_audit`, `/auto audit status|recover|submit`,
+    `goshcoder auto audit ...`) without inventing findings.
+- **Verification (`98f9cbc`, `07e4bbd`):**
+  - 40-item compiled-binary audit regression matrix (`tests/auto_mode_audit_matrix.rs`)
+    and 5 targeted unit tests: **1,241 / 1,241** ordinary and hermetic tests pass.
+  - Authentic `2.3.1` (`7eb6618`) vs `2.3.2` live GoshDOS `ff8fd97` before/after
+    compiled-binary reproduction.
+  - Extended compiled-binary stress campaign: **276/276** jobs in `51.86 s`,
+    `1,040` Ralph iterations, `490` profile transitions, `237` context
+    transitions, `182` audits (`55` blocking -> `55` verified hardening, `82`
+    clean, `30` incomplete/malformed), `70` low-confidence checkpoints, `145`
+    advisor consultations, `30` availability failures, `30` substitutions, `30`
+    restarts, `30` cancellations, `0` errors.
+  - Continuous uninterrupted **123.01-minute** compiled-binary soak campaign:
+    `3,978` cycles, `9,940` Ralph iterations, `6,715` profile transitions,
+    `2,487` audits (`1,492` blocking -> `1,492` verified hardening, `249` clean,
+    `498` missing/malformed rejected), `2,736` advisor consultations, `0` errors,
+    `0` anomalies (`26.53 MB` median / `27.74 MB` max RSS across `30,419`
+    `/proc` samples).
+  - Note: No live vendor CLIs (`muse`, `claude`, `codex`) or API keys were
+    present in the engineering VM; live-provider compliance requires running the
+    user acceptance checklist in `docs/auto-mode-guide.md`.
 
 ### 2.3.1, 2026-12: Independent Engineering Audit, Exhaustive Hardening and Reliability Release
 
