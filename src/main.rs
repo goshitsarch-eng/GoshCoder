@@ -29,7 +29,10 @@ pub mod compaction;
 pub mod computeruse;
 pub mod config;
 pub mod decision;
+pub mod discovery;
 pub mod export_html;
+pub mod failover;
+pub mod git_auto;
 pub mod google_auth;
 mod line_editor;
 pub mod llm;
@@ -46,6 +49,7 @@ pub mod omni_prompt_tools;
 pub mod omniroute;
 pub mod planner_runtime;
 pub mod plannotator;
+pub mod presets;
 pub mod process;
 pub mod prompts;
 pub mod provider_cli;
@@ -60,6 +64,7 @@ pub mod session;
 pub mod session_picker;
 pub mod sessionlog;
 pub mod sessions;
+pub mod setup_wizard;
 mod state;
 pub mod stream;
 pub mod summarizer;
@@ -132,7 +137,18 @@ fn subcommand_help(args: &[String]) -> Option<String> {
     let asks = |argument: &String| matches!(argument.as_str(), "-h" | "-help" | "--help");
     let asked = args.iter().skip(1).any(asks)
         || (args.get(1).is_some_and(|argument| argument == "help")
-            && matches!(command, "sessions" | "prompts" | "ralph" | "auth" | "auto"));
+            && matches!(
+                command,
+                "sessions"
+                    | "prompts"
+                    | "ralph"
+                    | "auth"
+                    | "auto"
+                    | "setup"
+                    | "config"
+                    | "git"
+                    | "failover"
+            ));
     // A bare `goshcoder -h` is the top-level usage, handled by `run`.
     if !asked {
         return None;
@@ -202,6 +218,53 @@ fn subcommand_help(args: &[String]) -> Option<String> {
 "
         .to_owned(),
         "trust" => "Usage: goshcoder trust [off|status] [dir]\n\nA workspace's own .pi/ and .goshcoder/ SYSTEM.md, APPEND_SYSTEM.md, prompts and\nskills (and .agents/skills up to the repository root) load only once you trust\nit, as in pi. So do the MCP servers in its .mcp.json, which are programs the\nrepository chose. Trust is kept per repository root in the agent directory.\n".to_owned(),
+        "setup" => "Usage: goshcoder setup [flags]
+
+Interactive 10-stage configuration wizard for GoshCoder engineering teams,
+providers, Auto Mode, Git automation, provider failover, and budgets.
+
+Flags:
+  --advanced        Show all advanced TAIE, audit, Git, failover, and budget settings
+  --project         Edit project-scoped configuration (<repo>/.goshcoder/auto.json)
+  --edit            Jump straight into editing existing engineering team profiles
+  -C <dir>          Workspace directory to inspect for Git & project settings
+"
+        .to_owned(),
+        "config" => "Usage: goshcoder config <subcommand> [options]
+
+  validate [--json]              Validate merged global + project configuration
+  export [--scope <scope>] [--profile <name>] [path]
+                                 Export a secret-free portable configuration bundle
+                                 (scopes: global, project, team, preset, profile)
+  import <path> [--project] [--dry-run] [--yes]
+                                 Validate, preview diff, and import a portable bundle
+                                 (never silently authorizes billing or Git destinations)
+  backups [--project]            List recoverable atomic configuration backups
+  rollback <backup-path> [--project] [--yes]
+                                 Roll back configuration from a saved backup
+"
+        .to_owned(),
+        "git" => "Usage: goshcoder git <subcommand> [options]
+
+  status                         Show Git automation mode, authorization, checkpoints, and publication
+  checkpoint [message] [--allow-unverified]
+                                 Create a deterministic local checkpoint for agent-owned changes
+  publish [--dry-run]            Publish verified commits to the explicitly authorized remote
+  authorize --remote <name> --branch <branch> [--project] [--allow-hardening-ff] [--local-only]
+                                 Explicitly authorize this repository/remote/branch for automation
+  revoke [--project]             Revoke automated remote publication for this repository
+"
+        .to_owned(),
+        "failover" => "Usage: goshcoder failover <subcommand> [options]
+
+  status                         Show failover strategy, temporary team, and provider availability
+  test [role] [class]            Simulate provider failure (non-mutating) and preview failover plan
+                                 (roles: executor, advisor, arbitrator, summarizer, jev)
+                                 (classes: exhaustion, rate-limit, outage, auth-expired, budget)
+  approve                        Approve a pending recommendation-with-approval replacement team
+  restore                        Safely restore the original configured engineering team
+"
+        .to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
         "auth" => return None,
@@ -225,6 +288,10 @@ Usage:
   goshcoder aperture <subcommand>    Manage Tailscale Aperture
   goshcoder ralph <subcommand>       Manage Ralph loops
   goshcoder auto <subcommand>        Configure or inspect Intelligent Auto Mode (Jev)
+  goshcoder setup [flags]            Interactive 10-stage configuration wizard
+  goshcoder config <subcommand>      Validate, export, import, or roll back configurations
+  goshcoder git <subcommand>         Deterministic Git checkpointing and verified publication
+  goshcoder failover <subcommand>    Inspect, test, approve, or restore provider failover
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
   goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
@@ -605,6 +672,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
         Some("auto") => auto_command(&args[1..]),
+        Some("setup") => setup_command(&args[1..]),
+        Some("config") => config_command(&args[1..]),
+        Some("git") => git_command(&args[1..]),
+        Some("failover") => failover_command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
         Some(argument) if argument.starts_with('-') => run_interactive(&args),
@@ -625,6 +696,10 @@ fn unknown_command_message(command: &str) -> String {
         "aperture",
         "ralph",
         "auto",
+        "setup",
+        "config",
+        "git",
+        "failover",
         "sessions",
         "prompts",
         "trust",
@@ -2403,12 +2478,24 @@ fn event_loop(
         {
             dirty = true;
         }
+        if app
+            .setup_wizard
+            .as_mut()
+            .is_some_and(setup_wizard::SetupWizard::poll_background)
+        {
+            dirty = true;
+        }
         let has_running_bg = prepared.background.has_running();
+        let wizard_busy = app
+            .setup_wizard
+            .as_ref()
+            .is_some_and(setup_wizard::SetupWizard::is_busy);
         let active_work = app.streaming
             || view.turn_pending
             || view.background.is_some()
             || view.advisor_job.is_some()
-            || view.auto_job.is_some();
+            || view.auto_job.is_some()
+            || wizard_busy;
         let passive_wait = view.waiting_for_background || has_running_bg;
         // Periodically publish live session heartbeat for external `goshcoder auto status`.
         if last_snapshot_sync.elapsed() >= Duration::from_secs(5) {
@@ -2658,6 +2745,9 @@ fn event_loop(
                 }
                 Action::Auto(command) => {
                     run_auto_panel_command(&mut app, &mut view, prepared, command);
+                }
+                Action::Wizard(wizard_action) => {
+                    run_setup_wizard_action(&mut app, &mut view, prepared, wizard_action);
                 }
                 Action::Answer(answer) => {
                     answer_composer_prompt(&mut app, &mut view, prepared, catalog, answer)
@@ -3912,6 +4002,7 @@ fn echoes_command(input: &str) -> bool {
             rest.trim(),
             "" | "settings" | "config" | "profiles" | "rubric" | "history"
         ),
+        "/setup" | "/settings" => false,
         _ => true,
     }
 }
@@ -5843,6 +5934,1023 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Top-level `goshcoder setup [--advanced] [--project] [--edit] [-C <dir>]`.
+fn setup_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut options = setup_wizard::WizardOptions::default();
+    let mut workdir_override: Option<std::path::PathBuf> = None;
+    let mut idx = 0;
+    while idx < arguments.len() {
+        match arguments[idx].as_str() {
+            "--advanced" | "-advanced" => options.advanced = true,
+            "--project" | "-project" => options.project_scope = true,
+            "--edit" | "-edit" => options.edit_existing = true,
+            "-C" | "--cwd" => {
+                idx += 1;
+                let dir = arguments
+                    .get(idx)
+                    .ok_or_else(|| io::Error::other("-C requires a workspace directory"))?;
+                workdir_override = Some(std::path::PathBuf::from(dir));
+            }
+            other => {
+                return Err(format!(
+                    "unknown setup argument {other:?}; run `goshcoder setup --help` for usage"
+                )
+                .into());
+            }
+        }
+        idx += 1;
+    }
+    let agent_dir = config::agent_dir();
+    let workspace = workdir_override.or_else(|| std::env::current_dir().ok());
+    let project_trusted = workspace
+        .as_deref()
+        .and_then(|w| resources::ResourcePaths::new(w, agent_dir.clone()).ok())
+        .is_some_and(|rp| config::is_project_trusted(&rp.project_root()));
+    let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
+    setup_wizard::run_standalone_wizard(catalog, agent_dir, workspace, project_trusted, options)
+}
+
+/// Top-level `goshcoder config <validate|export|import|backups|rollback>`.
+fn config_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let sub = arguments.first().map(String::as_str).unwrap_or("");
+    if sub.is_empty() || matches!(sub, "help" | "-h" | "--help") {
+        print!(
+            "{}",
+            subcommand_help(&["config".to_owned(), "--help".to_owned()]).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let agent_dir = config::agent_dir();
+    let cwd = std::env::current_dir().ok();
+    let project_root = cwd
+        .as_deref()
+        .and_then(|w| resources::ResourcePaths::new(w, agent_dir.clone()).ok())
+        .map(|rp| rp.project_root());
+    let project_trusted = project_root
+        .as_deref()
+        .is_some_and(config::is_project_trusted);
+    let catalog = catalog::Catalog::with_default_credentials()?;
+    let mut store =
+        auto_config::AutoStore::load(&agent_dir, project_root.as_deref(), project_trusted);
+    let rest = &arguments[1..];
+
+    match sub {
+        "validate" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let settings = store.settings();
+            let issues = auto_config::validate_settings(&settings, &catalog);
+            let errors = issues
+                .iter()
+                .filter(|i| i.severity == auto_config::ValidationSeverity::Error)
+                .count();
+            if as_json {
+                let payload = serde_json::json!({
+                    "valid": errors == 0,
+                    "schemaVersion": settings.version,
+                    "errorCount": errors,
+                    "warningCount": issues.len().saturating_sub(errors),
+                    "issues": issues.iter().map(|i| serde_json::json!({
+                        "severity": format!("{:?}", i.severity).to_ascii_lowercase(),
+                        "path": i.path,
+                        "message": i.message,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "GoshCoder configuration (schema v{}, preset={}): {} error(s), {} warning(s)",
+                    settings.version,
+                    settings.preset.as_deref().unwrap_or("custom"),
+                    errors,
+                    issues.len().saturating_sub(errors),
+                );
+                for issue in &issues {
+                    println!("  {issue}");
+                }
+                if issues.is_empty() {
+                    println!("Configuration is valid.");
+                }
+            }
+            if errors > 0 {
+                return Err(io::Error::other(format!("{errors} validation error(s) found")).into());
+            }
+            Ok(())
+        }
+        "export" => {
+            let mut scope = presets::PortableScope::Global;
+            let mut profile_only: Option<String> = None;
+            let mut out_path: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--scope" => {
+                        i += 1;
+                        let s = rest
+                            .get(i)
+                            .ok_or_else(|| io::Error::other("--scope requires a value"))?;
+                        scope = match s.to_ascii_lowercase().as_str() {
+                            "global" => presets::PortableScope::Global,
+                            "project" => presets::PortableScope::Project,
+                            "team" => presets::PortableScope::Team,
+                            "preset" => presets::PortableScope::Preset,
+                            "profile" => presets::PortableScope::Profile,
+                            other => {
+                                return Err(format!(
+                                    "unknown export scope {other:?} (use global|project|team|preset|profile)"
+                                )
+                                .into());
+                            }
+                        };
+                    }
+                    "--profile" => {
+                        i += 1;
+                        let p = rest
+                            .get(i)
+                            .ok_or_else(|| io::Error::other("--profile requires a profile name"))?;
+                        profile_only = Some(p.clone());
+                        scope = presets::PortableScope::Profile;
+                    }
+                    other if !other.starts_with('-') && out_path.is_none() => {
+                        out_path = Some(other.to_owned());
+                    }
+                    other => {
+                        return Err(format!("unknown export argument {other:?}").into());
+                    }
+                }
+                i += 1;
+            }
+            let settings = store.settings();
+            let bundle = presets::PortableConfigBundle::export_from(
+                &settings,
+                scope,
+                profile_only.as_deref(),
+            )
+            .map_err(io::Error::other)?;
+            let json = serde_json::to_string_pretty(&bundle)?;
+            if let Some(path) = out_path {
+                let target = config::expand_tilde(&path);
+                if let Some(parent) = target.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&target, json)?;
+                println!(
+                    "Exported secret-free portable configuration bundle ({}) to {}",
+                    bundle.scope.as_str(),
+                    target.display()
+                );
+            } else {
+                println!("{json}");
+            }
+            Ok(())
+        }
+        "import" => {
+            let mut src_path: Option<String> = None;
+            let mut project_scope = false;
+            let mut dry_run = false;
+            let mut confirm = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--project" => project_scope = true,
+                    "--dry-run" => dry_run = true,
+                    "--yes" | "-y" => confirm = true,
+                    other if !other.starts_with('-') && src_path.is_none() => {
+                        src_path = Some(other.to_owned());
+                    }
+                    other => {
+                        return Err(format!("unknown import argument {other:?}").into());
+                    }
+                }
+            }
+            let src = src_path.ok_or_else(|| {
+                io::Error::other(
+                    "usage: goshcoder config import <path> [--project] [--dry-run] [--yes]",
+                )
+            })?;
+            let target_scope = if project_scope {
+                if !project_trusted {
+                    return Err(io::Error::other(
+                        "project is not trusted; run `goshcoder trust` before importing project config",
+                    )
+                    .into());
+                }
+                advisor::Scope::Project
+            } else {
+                advisor::Scope::Global
+            };
+            let raw = std::fs::read_to_string(config::expand_tilde(&src))?;
+            let preview = presets::preview_import(&raw, &store.settings(), &catalog)
+                .map_err(io::Error::other)?;
+            println!(
+                "Import preview ({} scope, schema v{}, {} diff entries):",
+                preview.bundle.scope.as_str(),
+                preview.bundle.schema_version,
+                preview.diff.entries.len()
+            );
+            for line in preview.diff.format_lines(40) {
+                println!("  {line}");
+            }
+            if !preview.stripped_authorizations.is_empty() {
+                println!("Stripped unsafe/silent authorizations:");
+                for s in &preview.stripped_authorizations {
+                    println!("  - {s}");
+                }
+            }
+            if !preview.preserved_unknown_fields.is_empty() {
+                println!(
+                    "Preserved forward-compatible unknown fields: {}",
+                    preview.preserved_unknown_fields.join(", ")
+                );
+            }
+            for issue in &preview.validation_issues {
+                println!("  validation: {issue}");
+            }
+            if preview.has_errors() {
+                return Err(io::Error::other("import blocked by validation errors").into());
+            }
+            if dry_run || !confirm {
+                println!(
+                    "{}",
+                    if dry_run {
+                        "Dry run complete; no configuration written."
+                    } else {
+                        "Preview only; re-run with `--yes` to create a backup and apply."
+                    }
+                );
+                return Ok(());
+            }
+            let backup = presets::apply_import(&mut store, &agent_dir, target_scope, &preview)
+                .map_err(io::Error::other)?;
+            let bak_note = backup
+                .as_deref()
+                .map(|p| format!(" (backup: {})", p.display()))
+                .unwrap_or_default();
+            println!(
+                "Applied {} configuration change(s){bak_note}.",
+                preview.diff.entries.len()
+            );
+            Ok(())
+        }
+        "backups" => {
+            let list = presets::list_config_backups(&agent_dir);
+            if list.is_empty() {
+                println!("No configuration backups found.");
+            } else {
+                println!("Recoverable configuration backups:");
+                for b in list {
+                    println!("  {} ({} bytes)", b.path.display(), b.size_bytes);
+                }
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let mut backup_path: Option<String> = None;
+            let mut project_scope = false;
+            let mut confirm = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--project" => project_scope = true,
+                    "--yes" | "-y" => confirm = true,
+                    other if !other.starts_with('-') && backup_path.is_none() => {
+                        backup_path = Some(other.to_owned());
+                    }
+                    other => {
+                        return Err(format!("unknown rollback argument {other:?}").into());
+                    }
+                }
+            }
+            let path = backup_path.ok_or_else(|| {
+                io::Error::other(
+                    "usage: goshcoder config rollback <backup-path> [--project] [--yes]",
+                )
+            })?;
+            let scope = if project_scope {
+                advisor::Scope::Project
+            } else {
+                advisor::Scope::Global
+            };
+            if !confirm {
+                println!("Re-run with `--yes` to roll back {scope:?} configuration from {path}.");
+                return Ok(());
+            }
+            let restored_from = presets::rollback_config_backup(
+                &mut store,
+                &agent_dir,
+                scope,
+                Some(&config::expand_tilde(&path)),
+            )
+            .map_err(io::Error::other)?;
+            println!(
+                "Rolled back {scope:?} configuration from {}.",
+                restored_from.display()
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown config subcommand {other:?}; run `goshcoder config --help` for usage"
+        )
+        .into()),
+    }
+}
+
+/// Top-level `goshcoder git <status|checkpoint|publish|authorize|revoke>`.
+fn git_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let sub = arguments.first().map(String::as_str).unwrap_or("");
+    if sub.is_empty() || matches!(sub, "help" | "-h" | "--help") {
+        print!(
+            "{}",
+            subcommand_help(&["git".to_owned(), "--help".to_owned()]).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
+    let responder = providers::assistant_responder_from_catalog(
+        Arc::clone(&catalog),
+        providers::ProviderConfig::default(),
+    )?;
+    let config = runtime::SessionConfig {
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        auto_cli_management: true,
+        ..runtime::SessionConfig::default()
+    };
+    let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    let rest = &arguments[1..];
+    match execute_git_subcommand(&prepared, sub, rest) {
+        Ok(msg) => {
+            println!("{msg}");
+            Ok(())
+        }
+        Err(err) => Err(io::Error::other(err).into()),
+    }
+}
+
+/// Top-level `goshcoder failover <status|test|approve|restore>`.
+fn failover_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let sub = arguments.first().map(String::as_str).unwrap_or("");
+    if sub.is_empty() || matches!(sub, "help" | "-h" | "--help") {
+        print!(
+            "{}",
+            subcommand_help(&["failover".to_owned(), "--help".to_owned()]).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
+    let responder = providers::assistant_responder_from_catalog(
+        Arc::clone(&catalog),
+        providers::ProviderConfig::default(),
+    )?;
+    let config = runtime::SessionConfig {
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        auto_cli_management: true,
+        ..runtime::SessionConfig::default()
+    };
+    let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    let rest = &arguments[1..];
+    match execute_failover_subcommand(&prepared, sub, rest) {
+        Ok(msg) => {
+            println!("{msg}");
+            Ok(())
+        }
+        Err(err) => Err(io::Error::other(err).into()),
+    }
+}
+
+fn execute_git_subcommand(
+    prepared: &runtime::PreparedSession,
+    sub: &str,
+    rest: &[String],
+) -> Result<String, String> {
+    match sub {
+        "status" => Ok(prepared.auto.git_status_report()),
+        "checkpoint" => {
+            let mut allow_unverified = false;
+            let mut msg_parts = Vec::new();
+            for arg in rest {
+                if arg == "--allow-unverified" {
+                    allow_unverified = true;
+                } else {
+                    msg_parts.push(arg.as_str());
+                }
+            }
+            let proposed = (!msg_parts.is_empty()).then(|| msg_parts.join(" "));
+            let key = format!("manual-{}", now_millis());
+            let outcome = prepared.auto.run_git_checkpoint(
+                git_auto::GitCheckpointTrigger::Manual,
+                &key,
+                proposed.as_deref(),
+                &prepared.advisor,
+                true,
+                allow_unverified,
+            );
+            let text = outcome.summary();
+            match outcome {
+                git_auto::GitOperationOutcome::Committed { .. }
+                | git_auto::GitOperationOutcome::SkippedNoChanges
+                | git_auto::GitOperationOutcome::SkippedDuplicateCheckpoint { .. } => Ok(text),
+                _ => Err(text),
+            }
+        }
+        "publish" => {
+            let dry_run = rest.iter().any(|a| a == "--dry-run");
+            let outcome = prepared
+                .auto
+                .run_git_publish(&prepared.advisor, true, dry_run, false);
+            let text = outcome.summary();
+            match outcome {
+                git_auto::GitOperationOutcome::Published { .. }
+                | git_auto::GitOperationOutcome::ReconciledAlreadyPublished { .. }
+                | git_auto::GitOperationOutcome::AlreadyPublished { .. } => Ok(text),
+                _ => Err(text),
+            }
+        }
+        "authorize" => {
+            let mut remote = "origin".to_owned();
+            let mut branch = String::new();
+            let mut project_scope = false;
+            let mut allow_ff = false;
+            let mut allow_publish = true;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--remote" => {
+                        i += 1;
+                        remote = rest
+                            .get(i)
+                            .ok_or_else(|| "--remote requires a remote name".to_owned())?
+                            .clone();
+                    }
+                    "--branch" => {
+                        i += 1;
+                        branch = rest
+                            .get(i)
+                            .ok_or_else(|| "--branch requires a destination branch".to_owned())?
+                            .clone();
+                    }
+                    "--project" => project_scope = true,
+                    "--allow-hardening-ff" => allow_ff = true,
+                    "--local-only" => allow_publish = false,
+                    other => {
+                        return Err(format!("unknown git authorize argument {other:?}"));
+                    }
+                }
+                i += 1;
+            }
+            let scope = if project_scope {
+                advisor::Scope::Project
+            } else {
+                advisor::Scope::Global
+            };
+            prepared.auto.authorize_current_git_repo(
+                scope,
+                &remote,
+                &branch,
+                allow_publish,
+                allow_ff,
+            )
+        }
+        "revoke" => {
+            let scope = if rest.iter().any(|a| a == "--project") {
+                advisor::Scope::Project
+            } else {
+                advisor::Scope::Global
+            };
+            prepared.auto.revoke_current_git_repo(scope)
+        }
+        other => Err(format!(
+            "unknown git subcommand {other:?}; use status|checkpoint|publish|authorize|revoke"
+        )),
+    }
+}
+
+fn parse_failover_role(raw: &str) -> Result<failover::FailoverRole, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "executor" | "exec" => Ok(failover::FailoverRole::Executor),
+        "advisor" | "adv" => Ok(failover::FailoverRole::Advisor),
+        "arbitrator" | "arb" => Ok(failover::FailoverRole::Arbitrator),
+        "summarizer" | "sum" => Ok(failover::FailoverRole::Summarizer),
+        "jev" | "decision" | "decision-engine" | "decision_engine" => {
+            Ok(failover::FailoverRole::DecisionEngine)
+        }
+        other => Err(format!(
+            "unknown failover role {other:?} (use executor|advisor|arbitrator|summarizer|jev)"
+        )),
+    }
+}
+
+fn parse_failure_class(raw: &str) -> Result<failover::ProviderFailureClass, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "exhaustion" | "subscription-exhausted" | "quota" => {
+            Ok(failover::ProviderFailureClass::ConfirmedSubscriptionExhaustion)
+        }
+        "rate-limit" | "429" | "ratelimit" => {
+            Ok(failover::ProviderFailureClass::TemporaryRateLimit)
+        }
+        "outage" | "503" | "down" => Ok(failover::ProviderFailureClass::ProviderServiceOutage),
+        "auth" | "auth-expired" | "expired" => {
+            Ok(failover::ProviderFailureClass::ExpiredAuthentication)
+        }
+        "revoked" => Ok(failover::ProviderFailureClass::RevokedAuthorization),
+        "unsupported" | "unsupported-model" => Ok(failover::ProviderFailureClass::UnsupportedModel),
+        "model-limit" => Ok(failover::ProviderFailureClass::ProviderModelLimit),
+        "network" => Ok(failover::ProviderFailureClass::NetworkFailure),
+        "budget" | "metered-budget" => {
+            Ok(failover::ProviderFailureClass::MeteredApiBudgetExhaustion)
+        }
+        other => Err(format!(
+            "unknown failure class {other:?} (use exhaustion|rate-limit|outage|auth-expired|revoked|unsupported|model-limit|network|budget)"
+        )),
+    }
+}
+
+fn format_failover_outcome(outcome: &failover::FailoverOutcome) -> String {
+    match outcome {
+        failover::FailoverOutcome::Disabled => {
+            "Failover is disabled by configuration (`failover.strategy = disabled`).".to_owned()
+        }
+        failover::FailoverOutcome::RetrySameProvider { wait_ms, reason } => format!(
+            "Transient failure — retry same provider after {} ms without team switching ({reason}).",
+            wait_ms
+        ),
+        failover::FailoverOutcome::DeferOptionalRole { role, reason } => format!(
+            "Optional role `{}` deferred without arbitration/team switch: {reason}",
+            role.as_str()
+        ),
+        failover::FailoverOutcome::ApplyTemporaryTeam { state, summary } => {
+            let metered = !agents::is_agent_provider(&state.effective_team.executor.provider);
+            format!(
+                "Eligible temporary team ready (non-mutating preview): {summary}\n  configured profile: {}\n  effective team: {}\n  executor uses metered API: {metered}",
+                state.original_profile,
+                state.effective_team.summary(),
+            )
+        }
+        failover::FailoverOutcome::RequestUserApproval { state, summary } => {
+            let metered = !agents::is_agent_provider(&state.effective_team.executor.provider);
+            format!(
+                "Replacement team requires explicit user approval: {summary}\n  effective team: {}\n  executor uses metered API: {metered}",
+                state.effective_team.summary(),
+            )
+        }
+        failover::FailoverOutcome::PauseSafe {
+            reason,
+            diagnostics,
+        } => {
+            let mut out = format!("Safe pause (no eligible replacement team): {reason}");
+            for d in diagnostics.iter().take(6) {
+                out.push_str(&format!("\n  - {d}"));
+            }
+            out
+        }
+    }
+}
+
+fn execute_failover_subcommand(
+    prepared: &runtime::PreparedSession,
+    sub: &str,
+    rest: &[String],
+) -> Result<String, String> {
+    let sync = || {
+        prepared.sync_auto_runtime();
+    };
+    match sub {
+        "status" => Ok(prepared.auto.failover_status_report()),
+        "test" => {
+            let role = parse_failover_role(rest.first().map(String::as_str).unwrap_or(""))?;
+            let class = parse_failure_class(rest.get(1).map(String::as_str).unwrap_or(""))?;
+            let outcome = prepared.auto.test_failover(role, class, &prepared.runtime);
+            Ok(format_failover_outcome(&outcome))
+        }
+        "approve" => prepared.auto.approve_pending_failover(
+            &prepared.runtime,
+            &prepared.advisor,
+            prepared.ralph.as_ref(),
+            &sync,
+        ),
+        "restore" => {
+            let decision = prepared.auto.restore_failover_team(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+                true,
+                true,
+            );
+            match decision {
+                failover::RestorationDecision::NoActiveFailover => {
+                    Ok("No temporary failover team is active; already running configured team.".to_owned())
+                }
+                failover::RestorationDecision::RestoreOriginalTeam {
+                    original_profile,
+                    original_team,
+                } => Ok(format!(
+                    "Restored original configured profile `{original_profile}` ({}).",
+                    original_team.summary()
+                )),
+                failover::RestorationDecision::WaitForSafeBoundary => Err(
+                    "Cannot restore mid-turn or during an active transaction; restoration queued for next safe checkpoint."
+                        .to_owned(),
+                ),
+                failover::RestorationDecision::HoldAntiFlapping { remaining_ms } => Err(format!(
+                    "Anti-flapping cooldown active ({} s remaining).",
+                    (remaining_ms / 1000).max(1)
+                )),
+                failover::RestorationDecision::WaitForReset { remaining_ms } => Err(format!(
+                    "Original provider reset window has not elapsed ({} s remaining).",
+                    (remaining_ms / 1000).max(1)
+                )),
+                failover::RestorationDecision::OriginalStillUnavailable { reason } => {
+                    Err(format!("Original provider is still unavailable: {reason}"))
+                }
+                failover::RestorationDecision::RetainManualPolicy => {
+                    Ok("Retention policy is manual; original team retained.".to_owned())
+                }
+                failover::RestorationDecision::WaitForMilestone => {
+                    Ok("Waiting for milestone completion before restoring original team.".to_owned())
+                }
+            }
+        }
+        other => Err(format!(
+            "unknown failover subcommand {other:?}; use status|test|approve|restore"
+        )),
+    }
+}
+
+fn open_setup_wizard_in_session(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    rest: &str,
+    default_edit: bool,
+    fullscreen: bool,
+) {
+    if !fullscreen {
+        append_view_message(
+            view,
+            MessageRole::Notice,
+            "The interactive configuration wizard requires fullscreen mode. Run `goshcoder setup` in a terminal, or use `/config validate|export|import`, `/git`, and `/failover` in line mode.".to_owned(),
+        );
+        return;
+    }
+    let mut options = setup_wizard::WizardOptions {
+        advanced: false,
+        project_scope: false,
+        edit_existing: default_edit,
+    };
+    for tok in rest.split_whitespace() {
+        match tok {
+            "--advanced" | "advanced" => options.advanced = true,
+            "--project" | "project" => options.project_scope = true,
+            "--edit" | "edit" => options.edit_existing = true,
+            "--basic" | "basic" => options.advanced = false,
+            _ => {}
+        }
+    }
+    let agent_dir = prepared.auto.agent_dir().to_path_buf();
+    let workspace = Some(prepared.auto.workspace_root().to_path_buf());
+    let project_trusted = config::is_project_trusted(prepared.auto.workspace_root());
+    let existing = prepared.auto.settings();
+    let busy = app.streaming
+        || view.turn_pending
+        || view.advisor_job.is_some()
+        || view.auto_job.is_some()
+        || prepared.auto.state_snapshot().in_flight_tx.is_some();
+    app.auto_panel = None;
+    app.advisor_panel = None;
+    app.setup_wizard = Some(setup_wizard::SetupWizard::new(
+        prepared.auto.catalog_arc(),
+        agent_dir,
+        workspace,
+        project_trusted,
+        existing,
+        options,
+        busy,
+        true,
+    ));
+}
+
+fn run_setup_wizard_action(
+    app: &mut App,
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    action: setup_wizard::WizardAction,
+) {
+    match action {
+        setup_wizard::WizardAction::Continue => {}
+        setup_wizard::WizardAction::Close => {
+            if let Some(mut wiz) = app.setup_wizard.take() {
+                wiz.cancel_background_tasks();
+            }
+            view.activity = "Ready".to_owned();
+        }
+        setup_wizard::WizardAction::SaveRequested {
+            scope,
+            settings,
+            diff,
+        } => {
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let result = prepared.auto.stage_or_apply_config_update(
+                scope,
+                &settings,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+                &diff,
+            );
+            match result {
+                Ok((applied_now, backup, msg)) => {
+                    let bak_note = backup
+                        .as_deref()
+                        .map(|p| format!(" (backup: {})", p.display()))
+                        .unwrap_or_default();
+                    let full = format!("{msg}{bak_note}");
+                    if let Some(wiz) = app.setup_wizard.as_mut() {
+                        wiz.set_save_result(Ok(full.clone()));
+                    }
+                    append_view_message(view, MessageRole::Notice, full);
+                    view.activity = if applied_now {
+                        "Configuration saved and activated".to_owned()
+                    } else {
+                        "Configuration saved (activation queued for next safe checkpoint)"
+                            .to_owned()
+                    };
+                }
+                Err(err) => {
+                    if let Some(wiz) = app.setup_wizard.as_mut() {
+                        wiz.set_save_result(Err(err.clone()));
+                    }
+                    append_view_message(view, MessageRole::Error, err);
+                }
+            }
+        }
+    }
+}
+
+fn run_config_slash_command(
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    rest: &str,
+) {
+    let parts: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+    let sub = parts.first().map(String::as_str).unwrap_or("validate");
+    let args = if parts.len() > 1 { &parts[1..] } else { &[] };
+    match sub {
+        "validate" => {
+            let settings = prepared.auto.settings();
+            let issues = auto_config::validate_settings(&settings, prepared.auto.catalog());
+            let errors = issues
+                .iter()
+                .filter(|i| i.severity == auto_config::ValidationSeverity::Error)
+                .count();
+            let mut out = format!(
+                "Configuration validation (schema v{}, preset={}): {} error(s), {} warning(s)",
+                settings.version,
+                settings.preset.as_deref().unwrap_or("custom"),
+                errors,
+                issues.len().saturating_sub(errors)
+            );
+            for issue in &issues {
+                out.push_str(&format!("\n  {issue}"));
+            }
+            append_view_message(
+                view,
+                if errors > 0 {
+                    MessageRole::Error
+                } else {
+                    MessageRole::Command
+                },
+                out,
+            );
+        }
+        "export" => {
+            let path = args.first().cloned().unwrap_or_else(|| {
+                prepared
+                    .auto
+                    .agent_dir()
+                    .join("exports")
+                    .join(format!("goshcoder-config-{}.json", now_millis()))
+                    .display()
+                    .to_string()
+            });
+            let settings = prepared.auto.settings();
+            match presets::PortableConfigBundle::export_from(
+                &settings,
+                presets::PortableScope::Global,
+                None,
+            )
+            .and_then(|b| {
+                serde_json::to_string_pretty(&b).map_err(|e| format!("serialize bundle: {e}"))
+            }) {
+                Ok(json) => {
+                    let target = config::expand_tilde(&path);
+                    if let Some(parent) = target.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::write(&target, json) {
+                        Ok(()) => append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            format!(
+                                "Exported secret-free portable configuration to {}",
+                                target.display()
+                            ),
+                        ),
+                        Err(e) => append_view_message(
+                            view,
+                            MessageRole::Error,
+                            format!("write export failed: {e}"),
+                        ),
+                    }
+                }
+                Err(e) => append_view_message(view, MessageRole::Error, e),
+            }
+        }
+        "import" => {
+            let Some(src) = args.first() else {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    "Usage: /config import <path> [--yes]".to_owned(),
+                );
+                return;
+            };
+            let confirm = args.iter().any(|a| a == "--yes" || a == "-y");
+            match std::fs::read_to_string(config::expand_tilde(src)) {
+                Ok(raw) => {
+                    match presets::preview_import(
+                        &raw,
+                        &prepared.auto.settings(),
+                        prepared.auto.catalog(),
+                    ) {
+                        Ok(preview) => {
+                            if preview.has_errors() {
+                                let errs: Vec<String> = preview
+                                    .validation_issues
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect();
+                                append_view_message(
+                                    view,
+                                    MessageRole::Error,
+                                    format!("Import blocked:\n  {}", errs.join("\n  ")),
+                                );
+                                return;
+                            }
+                            if !confirm {
+                                let mut msg = format!(
+                                    "Import preview ({} change(s)). Re-run `/config import {src} --yes` to apply:\n  {}",
+                                    preview.diff.entries.len(),
+                                    preview.diff.format_lines(20).join("\n  ")
+                                );
+                                if !preview.stripped_authorizations.is_empty() {
+                                    msg.push_str(&format!(
+                                        "\nStripped authorizations: {}",
+                                        preview.stripped_authorizations.join("; ")
+                                    ));
+                                }
+                                append_view_message(view, MessageRole::Command, msg);
+                                return;
+                            }
+                            let sync = || {
+                                prepared.sync_auto_runtime();
+                            };
+                            match prepared.auto.stage_or_apply_config_update(
+                                advisor::Scope::Global,
+                                &preview.candidate_settings,
+                                &prepared.runtime,
+                                &prepared.advisor,
+                                prepared.ralph.as_ref(),
+                                &sync,
+                                &preview.diff,
+                            ) {
+                                Ok((_, backup, msg)) => {
+                                    let bak_note = backup
+                                        .as_deref()
+                                        .map(|p| format!(" (backup: {})", p.display()))
+                                        .unwrap_or_default();
+                                    append_view_message(
+                                        view,
+                                        MessageRole::Notice,
+                                        format!("Imported configuration: {msg}{bak_note}"),
+                                    );
+                                }
+                                Err(e) => append_view_message(view, MessageRole::Error, e),
+                            }
+                        }
+                        Err(e) => append_view_message(view, MessageRole::Error, e),
+                    }
+                }
+                Err(e) => append_view_message(
+                    view,
+                    MessageRole::Error,
+                    format!("cannot read {src}: {e}"),
+                ),
+            }
+        }
+        "backups" => {
+            let list = presets::list_config_backups(prepared.auto.agent_dir());
+            if list.is_empty() {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    "No configuration backups found.".to_owned(),
+                );
+            } else {
+                let lines: Vec<String> = list
+                    .iter()
+                    .map(|b| format!("  {} ({} bytes)", b.path.display(), b.size_bytes))
+                    .collect();
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    format!("Configuration backups:\n{}", lines.join("\n")),
+                );
+            }
+        }
+        "rollback" => {
+            let Some(path) = args.first() else {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    "Usage: /config rollback <backup-path> --yes".to_owned(),
+                );
+                return;
+            };
+            if !args.iter().any(|a| a == "--yes" || a == "-y") {
+                append_view_message(
+                    view,
+                    MessageRole::Command,
+                    format!("Re-run `/config rollback {path} --yes` to restore that backup."),
+                );
+                return;
+            }
+            let agent_dir = prepared.auto.agent_dir().to_path_buf();
+            let res = prepared.auto.edit_store(|store| {
+                presets::rollback_config_backup(
+                    store,
+                    &agent_dir,
+                    advisor::Scope::Global,
+                    Some(&config::expand_tilde(path)),
+                )
+            });
+            match res {
+                Ok(_) => append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Rolled back global configuration from {path}."),
+                ),
+                Err(e) => append_view_message(view, MessageRole::Error, e),
+            }
+        }
+        _ => append_view_message(
+            view,
+            MessageRole::Command,
+            "Usage: /config <validate|export [path]|import <path> [--yes]|backups|rollback <path> --yes>"
+                .to_owned(),
+        ),
+    }
+}
+
+fn run_git_slash_command(
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    rest: &str,
+) {
+    let parts: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+    let sub = parts.first().map(String::as_str).unwrap_or("status");
+    let args = if parts.len() > 1 { &parts[1..] } else { &[] };
+    match execute_git_subcommand(prepared, sub, args) {
+        Ok(msg) => append_view_message(view, MessageRole::Command, msg),
+        Err(err) => append_view_message(view, MessageRole::Error, err),
+    }
+}
+
+fn run_failover_slash_command(
+    view: &mut InteractiveView,
+    prepared: &runtime::PreparedSession,
+    rest: &str,
+) {
+    let parts: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+    let sub = parts.first().map(String::as_str).unwrap_or("status");
+    let args = if parts.len() > 1 { &parts[1..] } else { &[] };
+    match execute_failover_subcommand(prepared, sub, args) {
+        Ok(msg) => append_view_message(view, MessageRole::Command, msg),
+        Err(err) => append_view_message(view, MessageRole::Error, err),
+    }
+}
+
 fn btw_blocks_session_change(view: &mut InteractiveView) -> bool {
     if view.pending_btw_thread.is_none() {
         return false;
@@ -6510,7 +7618,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /setup, /settings     Open the interactive 10-stage configuration wizard\n  /config <subcommand>  Validate, export, import, or roll back configurations\n  /git <subcommand>     Git automation status, checkpoint, publish, authorize, revoke\n  /failover <cmd>       Provider failover status, test, approve, or restore original team\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -6528,6 +7636,23 @@ fn dispatch_runtime_slash_command<'a>(
         "/auto" => {
             let outcome = auto_ui::dispatch_command(prepared, rest, fullscreen);
             finish_auto_outcome(app, view, prepared, outcome);
+            CommandDispatch::Handled
+        }
+        "/setup" | "/settings" => {
+            let default_edit = command == "/settings";
+            open_setup_wizard_in_session(app, view, prepared, rest, default_edit, fullscreen);
+            CommandDispatch::Handled
+        }
+        "/config" => {
+            run_config_slash_command(view, prepared, rest);
+            CommandDispatch::Handled
+        }
+        "/git" => {
+            run_git_slash_command(view, prepared, rest);
+            CommandDispatch::Handled
+        }
+        "/failover" => {
+            run_failover_slash_command(view, prepared, rest);
             CommandDispatch::Handled
         }
         "/clear" | "/new" => {
@@ -11695,6 +12820,144 @@ fn build_team_sidebar(
         Some(pct) => format!("{pct}% · {}", format_status_context(context)),
         None => format_status_context(context),
     };
+    let failover_card = auto_overview.active_failover.as_ref().map(|af| {
+        let reset_note = af.known_reset_at_ms.map(|ms| {
+            let rem = ms.saturating_sub(now_ms);
+            if rem > 0 {
+                format!("resets in {}", activity::format_elapsed_ms(rem as u64))
+            } else {
+                "reset window reached".to_owned()
+            }
+        });
+        let billing_note = if agents::is_agent_provider(&af.effective_team.executor.provider) {
+            "Subscription-backed".to_owned()
+        } else {
+            "Authorized metered API".to_owned()
+        };
+        let mut details = vec![
+            ("Original profile".to_owned(), af.original_profile.clone()),
+            ("Original team".to_owned(), af.original_team.summary()),
+            ("Failed role".to_owned(), af.failed_role.as_str().to_owned()),
+            (
+                "Failure class".to_owned(),
+                af.failure_class.as_str().to_owned(),
+            ),
+            (
+                "Restoration policy".to_owned(),
+                auto_overview
+                    .settings
+                    .failover
+                    .restoration_policy
+                    .as_str()
+                    .to_owned(),
+            ),
+        ];
+        if af.awaiting_user_approval {
+            details.push((
+                "Action".to_owned(),
+                "Run /failover approve or /failover restore".to_owned(),
+            ));
+        }
+        state::FailoverStatusCard {
+            configured_profile: af.original_profile.clone(),
+            effective_summary: af.effective_team.summary(),
+            reason: af.reason.clone(),
+            billing_note,
+            reset_note,
+            awaiting_approval: af.awaiting_user_approval,
+            pending_restore: af.restoration_pending,
+            details,
+        }
+    });
+
+    let git_card = if auto_overview.settings.git.mode != git_auto::GitAutomationMode::Manual
+        || auto_overview.git_state.last_checkpoint.is_some()
+        || auto_overview.git_state.pending_publication.is_some()
+        || auto_overview.git_state.last_failure.is_some()
+    {
+        let last_cp = auto_overview
+            .git_state
+            .last_checkpoint
+            .as_ref()
+            .map(|c| c.short_sha.clone());
+        let last_pub = auto_overview
+            .git_state
+            .last_published
+            .as_ref()
+            .map(|c| c.short_sha.clone());
+        let pend_pub = auto_overview
+            .git_state
+            .pending_publication
+            .as_ref()
+            .map(|p| {
+                format!(
+                    "{} -> {}/{}",
+                    &p.target_sha[..p.target_sha.len().min(10)],
+                    p.remote_name,
+                    p.destination_branch
+                )
+            });
+        let fail_note = auto_overview.git_state.last_failure.clone();
+        let summary_line = if fail_note.is_some() {
+            "publish failed".to_owned()
+        } else if pend_pub.is_some() {
+            "push pending".to_owned()
+        } else if let Some(ref p) = last_pub {
+            format!("pub {p}")
+        } else if let Some(ref c) = last_cp {
+            format!("cp {c}")
+        } else {
+            "ready".to_owned()
+        };
+        let mut details = vec![
+            (
+                "Mode".to_owned(),
+                auto_overview.settings.git.mode.title().to_owned(),
+            ),
+            (
+                "Checkpoints".to_owned(),
+                auto_overview.git_state.checkpoints_in_task.to_string(),
+            ),
+            (
+                "Publications".to_owned(),
+                auto_overview.git_state.publications_in_task.to_string(),
+            ),
+            (
+                "Authorized repos".to_owned(),
+                auto_overview
+                    .settings
+                    .git
+                    .authorized_repositories
+                    .len()
+                    .to_string(),
+            ),
+        ];
+        if let Some(ref pub_rec) = auto_overview.git_state.last_published {
+            details.push((
+                "Target branch".to_owned(),
+                format!("{}/{}", pub_rec.remote_name, pub_rec.destination_branch),
+            ));
+        }
+        Some(state::GitStatusCard {
+            mode_label: auto_overview.settings.git.mode.title().to_owned(),
+            summary_line,
+            last_checkpoint: last_cp,
+            last_publication: last_pub,
+            pending_publication: pend_pub,
+            failure_note: fail_note.clone(),
+            warning: auto_overview.git_state.pending_publication.is_some(),
+            error: fail_note.is_some(),
+            details,
+        })
+    } else {
+        None
+    };
+
+    let pending_config = auto_overview
+        .pending_config_activation
+        .as_ref()
+        .map(|p| format!("{} ({} keys)", p.summary, p.changed_keys_count));
+
     let team_sidebar = state::TeamSidebarView {
         enabled: true,
         mode_badge: prepared.auto.mode().title().to_owned(),
@@ -11712,6 +12975,9 @@ fn build_team_sidebar(
         ],
         lifecycle: lifecycle_card,
         background: background_card,
+        failover: failover_card,
+        git_status: git_card,
+        pending_config,
         provider_usage,
         workspace_path: home_relative(&cwd),
         version: ui_version().to_owned(),
@@ -11727,6 +12993,15 @@ fn build_team_sidebar(
         if auto_overview.blocking_audit_findings > 0 {
             hint_parts.push(format!("{}B", auto_overview.blocking_audit_findings));
         }
+    }
+    if auto_overview.active_failover.is_some() {
+        hint_parts.push("FAILOVER".to_owned());
+    }
+    if auto_overview.settings.git.mode != git_auto::GitAutomationMode::Manual {
+        hint_parts.push(format!("git:{}", auto_overview.settings.git.mode.as_str()));
+    }
+    if auto_overview.pending_config_activation.is_some() {
+        hint_parts.push("cfg-pending".to_owned());
     }
     if auto_overview.active_background_jobs > 0 {
         hint_parts.push(format!("{} bg", auto_overview.active_background_jobs));

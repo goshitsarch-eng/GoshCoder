@@ -98,6 +98,8 @@ pub enum Action {
     Advisor(crate::advisor_ui::Command),
     /// What the Auto Mode configuration panel asked for.
     Auto(crate::auto_ui::Command),
+    /// What the interactive configuration wizard asked for.
+    Wizard(crate::setup_wizard::WizardAction),
 }
 
 /// A question the runtime asked through the composer (an OAuth paste, an API
@@ -166,6 +168,8 @@ pub struct App {
     pub advisor_panel: Option<crate::advisor_ui::Panel>,
     /// The Auto Mode configuration/profiles/rubric/history panel.
     pub auto_panel: Option<crate::auto_ui::Panel>,
+    /// The 10-stage interactive configuration wizard (`/setup` / `/settings`).
+    pub setup_wizard: Option<crate::setup_wizard::SetupWizard>,
     /// Context use for the status line when the sidebar is hidden.
     pub context_hint: String,
     /// Large pastes, which the transcript shows as "[pasted N lines]"
@@ -281,6 +285,33 @@ pub struct BackgroundCard {
     pub details: Vec<(String, String)>,
 }
 
+/// Temporary provider failover card in the Engineering Team sidebar (shown only when failover is active/pending).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FailoverStatusCard {
+    pub configured_profile: String,
+    pub effective_summary: String,
+    pub reason: String,
+    pub billing_note: String,
+    pub reset_note: Option<String>,
+    pub awaiting_approval: bool,
+    pub pending_restore: bool,
+    pub details: Vec<(String, String)>,
+}
+
+/// Deterministic Git automation status card (shown when Git automation is enabled or has state).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GitStatusCard {
+    pub mode_label: String,
+    pub summary_line: String,
+    pub last_checkpoint: Option<String>,
+    pub last_publication: Option<String>,
+    pub pending_publication: Option<String>,
+    pub failure_note: Option<String>,
+    pub warning: bool,
+    pub error: bool,
+    pub details: Vec<(String, String)>,
+}
+
 /// Structured live Engineering Team view rendered in the right-hand sidebar
 /// (and narrow-terminal Team overlay).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -295,6 +326,12 @@ pub struct TeamSidebarView {
     pub roles: Vec<TeamRoleCard>,
     pub lifecycle: LifecycleCard,
     pub background: Option<BackgroundCard>,
+    /// Active or pending subscription/provider failover status (empty when running configured team).
+    pub failover: Option<FailoverStatusCard>,
+    /// Deterministic Git automation status (empty in Manual mode with no recorded activity).
+    pub git_status: Option<GitStatusCard>,
+    /// Pending configuration change staged for the next safe checkpoint.
+    pub pending_config: Option<String>,
     /// Compact Provider Usage & resource visibility section rendered below
     /// Lifecycle and Background verification without displacing team roles.
     pub provider_usage: crate::provider_usage::ProviderUsageView,
@@ -376,6 +413,7 @@ impl App {
             prompt: None,
             advisor_panel: None,
             auto_panel: None,
+            setup_wizard: None,
             context_hint: String::new(),
             pasted_blocks: Vec::new(),
             last_max_scroll: Cell::new(0),
@@ -722,6 +760,10 @@ impl App {
             || !modifiers.contains(KeyModifiers::CONTROL)
         {
             self.clear_quit_arm();
+        }
+
+        if let Some(wizard) = self.setup_wizard.as_mut() {
+            return Action::Wizard(wizard.handle_key(key));
         }
 
         if let Some(panel) = self.auto_panel.as_mut() {
@@ -1503,6 +1545,31 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         "Configure or inspect Intelligent Auto Mode (Jev)",
         true,
     ),
+    (
+        "/setup",
+        "Open the interactive 10-stage configuration wizard",
+        true,
+    ),
+    (
+        "/settings",
+        "Edit GoshCoder team, Git, and failover settings in the wizard",
+        true,
+    ),
+    (
+        "/config",
+        "Validate, export, import, or roll back configurations",
+        false,
+    ),
+    (
+        "/git",
+        "Inspect Git automation, create a checkpoint, or publish verified work",
+        false,
+    ),
+    (
+        "/failover",
+        "Inspect provider failover status, test, approve, or restore original team",
+        false,
+    ),
     ("/system", "Show or replace system prompt", false),
     ("/exit", "Exit GoshCoder", true),
     ("/quit", "Exit GoshCoder", true),
@@ -1539,6 +1606,87 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
     /// A subcommand word, its description, and whether it runs on selection.
     type Word = (&'static str, &'static str, bool);
     const GATEWAYS: &[(&str, &[Word])] = &[
+        (
+            "/config ",
+            &[
+                (
+                    "validate",
+                    "Validate merged global + project configuration",
+                    true,
+                ),
+                (
+                    "export",
+                    "Export secret-free portable configuration bundle",
+                    false,
+                ),
+                (
+                    "import",
+                    "Preview or import a portable configuration bundle",
+                    false,
+                ),
+                ("backups", "List recoverable configuration backups", true),
+                (
+                    "rollback",
+                    "Roll back to a saved configuration backup",
+                    false,
+                ),
+            ],
+        ),
+        (
+            "/git ",
+            &[
+                (
+                    "status",
+                    "Show Git automation mode, authorization, checkpoints, and publication",
+                    true,
+                ),
+                (
+                    "checkpoint",
+                    "Create a verified deterministic local Git checkpoint",
+                    true,
+                ),
+                (
+                    "publish",
+                    "Publish verified commits to the authorized remote",
+                    true,
+                ),
+                (
+                    "authorize",
+                    "Authorize this repository/remote/branch for automated Git",
+                    false,
+                ),
+                (
+                    "revoke",
+                    "Revoke automated remote publication for this repository",
+                    true,
+                ),
+            ],
+        ),
+        (
+            "/failover ",
+            &[
+                (
+                    "status",
+                    "Show failover policy, active replacement team, and provider availability",
+                    true,
+                ),
+                (
+                    "test",
+                    "Simulate role failure and preview eligible failover plan",
+                    true,
+                ),
+                (
+                    "approve",
+                    "Approve a pending recommendation-with-approval failover team",
+                    true,
+                ),
+                (
+                    "restore",
+                    "Restore the original configured engineering team safely",
+                    true,
+                ),
+            ],
+        ),
         (
             "/omni ",
             &[

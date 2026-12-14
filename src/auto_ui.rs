@@ -4299,6 +4299,85 @@ pub fn format_status(session: &PreparedSession) -> String {
             pending.plan.context_strategy.as_str()
         ));
     }
+    if let Some(ref af) = ov.active_failover {
+        let status_word = if af.awaiting_user_approval {
+            "AWAITING APPROVAL (/failover approve)"
+        } else if af.restoration_pending {
+            "ACTIVE (restoration queued at next safe checkpoint)"
+        } else {
+            "ACTIVE (temporary replacement team)"
+        };
+        let billing_note = if crate::agents::is_agent_provider(&af.effective_team.executor.provider)
+        {
+            "subscription-backed"
+        } else {
+            "metered API"
+        };
+        lines.push(format!(
+            "Provider failover: {status_word} · configured profile `{}` -> effective team [{}] · reason: {} ({billing_note})",
+            af.original_profile,
+            af.effective_team.summary(),
+            af.reason,
+        ));
+        if let Some(reset_ms) = af.known_reset_at_ms {
+            lines.push(format!("  Known provider reset timestamp (ms): {reset_ms}"));
+        }
+    } else if ov.settings.failover.strategy != crate::failover::FailoverStrategy::Disabled {
+        lines.push(format!(
+            "Provider failover: {} (idle — running configured team; billing={})",
+            ov.settings.failover.strategy.as_str(),
+            ov.settings.failover.billing_policy.as_str()
+        ));
+    }
+    if ov.settings.git.mode != crate::git_auto::GitAutomationMode::Manual
+        || ov.git_state.last_checkpoint.is_some()
+        || ov.git_state.pending_publication.is_some()
+        || ov.git_state.last_failure.is_some()
+    {
+        let cp = ov
+            .git_state
+            .last_checkpoint
+            .as_ref()
+            .map(|c| c.short_sha.as_str())
+            .unwrap_or("none");
+        let pub_c = ov
+            .git_state
+            .last_published
+            .as_ref()
+            .map(|c| c.short_sha.as_str())
+            .unwrap_or("none");
+        let pend = ov
+            .git_state
+            .pending_publication
+            .as_ref()
+            .map(|p| {
+                format!(
+                    " · PENDING push {} -> {}/{}",
+                    &p.target_sha[..p.target_sha.len().min(10)],
+                    p.remote_name,
+                    p.destination_branch
+                )
+            })
+            .unwrap_or_default();
+        let fail = ov
+            .git_state
+            .last_failure
+            .as_deref()
+            .map(|f| format!(" · LAST ERROR: {f}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Git automation: {} (last checkpoint={cp} · last published={pub_c}{pend}{fail})",
+            ov.settings.git.mode.as_str(),
+        ));
+    }
+    if let Some(ref pend_cfg) = ov.pending_config_activation {
+        lines.push(format!(
+            "Pending configuration activation: {} ({} change(s)) — waiting for next safe checkpoint ({})",
+            pend_cfg.summary,
+            pend_cfg.changed_keys_count,
+            pend_cfg.reason
+        ));
+    }
     lines.join("\n")
 }
 
@@ -4458,6 +4537,53 @@ pub fn format_external_status(
         ));
         if let Some(ref reason) = snap.pause_reason {
             lines.push(format!("Pause reason: {reason}"));
+        }
+        if let Some(ref af) = snap.active_failover {
+            let status_word = if af.awaiting_user_approval {
+                "AWAITING APPROVAL"
+            } else if af.restoration_pending {
+                "ACTIVE (restoration queued)"
+            } else {
+                "ACTIVE (temporary team)"
+            };
+            lines.push(format!(
+                "Provider failover: {status_word} · configured `{}` -> effective [{}] ({})",
+                af.original_profile,
+                af.effective_team.summary(),
+                af.reason
+            ));
+        }
+        if !snap.git_mode.is_empty() && snap.git_mode != "manual"
+            || snap.git_last_checkpoint.is_some()
+            || snap.git_pending_publication.is_some()
+            || snap.git_last_failure.is_some()
+        {
+            let cp = snap.git_last_checkpoint.as_deref().unwrap_or("none");
+            let pub_c = snap.git_last_published.as_deref().unwrap_or("none");
+            let pend = snap
+                .git_pending_publication
+                .as_deref()
+                .map(|p| format!(" · pending: {p}"))
+                .unwrap_or_default();
+            let fail = snap
+                .git_last_failure
+                .as_deref()
+                .map(|f| format!(" · error: {f}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "Git automation: {} (checkpoint={cp} · published={pub_c}{pend}{fail})",
+                if snap.git_mode.is_empty() {
+                    "manual"
+                } else {
+                    snap.git_mode.as_str()
+                }
+            ));
+        }
+        if let Some(ref pend_cfg) = snap.pending_config_activation {
+            lines.push(format!(
+                "Pending configuration activation: {} ({})",
+                pend_cfg.summary, pend_cfg.reason
+            ));
         }
         let ov = session
             .auto
@@ -5116,6 +5242,10 @@ mod tests {
             has_unknown_metered_costs: false,
             profile_drift: crate::auto_lifecycle::ProfileDriftReport::default(),
             next_audit_schedule: crate::auto_lifecycle::NextAuditSchedule::default(),
+            git_state: crate::git_auto::GitAutomationState::default(),
+            active_failover: None,
+            provider_availability: crate::failover::ProviderAvailabilityTracker::default(),
+            pending_config_activation: None,
         };
         assert!(
             sidebar_lines(&ov).is_empty(),

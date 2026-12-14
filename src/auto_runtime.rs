@@ -224,6 +224,10 @@ pub struct AutoOverview {
     pub has_unknown_metered_costs: bool,
     pub profile_drift: ProfileDriftReport,
     pub next_audit_schedule: NextAuditSchedule,
+    pub git_state: crate::git_auto::GitAutomationState,
+    pub active_failover: Option<crate::failover::ActiveFailoverState>,
+    pub provider_availability: crate::failover::ProviderAvailabilityTracker,
+    pub pending_config_activation: Option<crate::presets::PendingConfigActivation>,
 }
 
 /// Connectivity test report returned by `/auto test`.
@@ -494,6 +498,10 @@ impl AutoRuntime {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub fn catalog_arc(&self) -> Arc<Catalog> {
+        Arc::new(self.catalog.clone())
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -1125,6 +1133,107 @@ impl AutoRuntime {
                 })
             }
             crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused { reason } => {
+                // 2.4.0 Advisor Failover: a provider outage/exhaustion is NEVER an
+                // engineering disagreement (never invokes arbitration). If failover
+                // selects an eligible replacement advisor, perform a fresh independent
+                // review on the replacement without transferring stale approvals!
+                if settings.failover.strategy != crate::failover::FailoverStrategy::Disabled
+                    && !reason.to_ascii_lowercase().contains("standoff")
+                    && !reason.to_ascii_lowercase().contains("disagreement")
+                {
+                    let adv_ov = advisor.overview();
+                    let failure = crate::failover::classify_provider_failure(
+                        &adv_ov.settings.provider,
+                        &adv_ov.settings.model,
+                        None,
+                        None,
+                        &reason,
+                        None,
+                        None,
+                        None,
+                    );
+                    if let crate::failover::FailoverOutcome::ApplyTemporaryTeam {
+                        summary, ..
+                    } = self.handle_role_failover(
+                        crate::failover::FailoverRole::Advisor,
+                        &failure,
+                        false,
+                        session,
+                        advisor,
+                        ralph,
+                        &|| {},
+                        cancel,
+                    ) {
+                        notices.push(summary);
+                        match advisor.review_audit_phase_with_purpose(
+                            audit_rec,
+                            last_assistant_text,
+                            review_purpose,
+                            cancel,
+                        ) {
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
+                                consultation_id,
+                                summary: rev_sum,
+                                advisor_identity,
+                                timestamp_ms,
+                                verdict,
+                                review_purpose: purpose,
+                            } => {
+                                let approval = AdvisorAuditApproval {
+                                    audit_id: audit_rec.audit_id.clone(),
+                                    stage: audit_rec.stage,
+                                    result_revision: audit_rec.revision_number,
+                                    content_hash: audit_rec.effective_content_hash(),
+                                    advisor_identity,
+                                    consultation_id,
+                                    review_purpose: purpose,
+                                    verdict,
+                                    timestamp_ms,
+                                    outstanding_objections: Vec::new(),
+                                };
+                                self.mark_audit_advisor_approved(approval);
+                                *st_snap = lock(&self.state).clone();
+                                notices.push(format!(
+                                    "Replacement advisor review (#{consultation_id}) independently approved: {rev_sum}"
+                                ));
+                                return Ok(true);
+                            }
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Revise {
+                                consultation_id,
+                                prompt,
+                                summary: rev_sum,
+                            } => {
+                                self.record_audit_advisor_revision(
+                                    consultation_id,
+                                    advisor.consultation_count(),
+                                    &rev_sum,
+                                );
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                notices.push(format!(
+                                    "Replacement advisor review (#{consultation_id}) requested revisions: {rev_sum}"
+                                ));
+                                return Err(ReconcileOutcome {
+                                    follow_up_prompt: Some(prompt),
+                                    notices: std::mem::take(notices),
+                                    ..ReconcileOutcome::default()
+                                });
+                            }
+                            crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused {
+                                reason: retry_reason,
+                            } => {
+                                self.pause(Some(retry_reason.clone()));
+                                self.sync_session_label(session);
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                notices.push(retry_reason);
+                                return Err(ReconcileOutcome {
+                                    paused: true,
+                                    notices: std::mem::take(notices),
+                                    ..ReconcileOutcome::default()
+                                });
+                            }
+                        }
+                    }
+                }
                 self.pause(Some(reason.clone()));
                 self.sync_session_label(session);
                 self.sync_live_snapshot(session, advisor, ralph);
@@ -1322,6 +1431,31 @@ impl AutoRuntime {
             };
         }
 
+        // Safe-boundary 2.4.0 reconciliations BEFORE dispatching work:
+        // 1. Activate any configuration changes queued while a prior operation ran.
+        if let Some(cfg_msg) = self.apply_pending_config_if_safe(session, advisor, sync_runtime) {
+            self.notices.push(NOTICE_KIND, cfg_msg);
+        }
+        // 2. Reconcile any interrupted Git publication against remote refs.
+        if let Some(git_rec) = self.reconcile_pending_git_publication() {
+            self.notices.push(NOTICE_KIND, git_rec.summary());
+        }
+        // 3. Evaluate safe restoration of an active temporary failover team.
+        if !matches!(source, ReconcileSource::PostTurn { turn_failed: true }) {
+            let at_milestone = matches!(
+                st_snap.phase,
+                LifecyclePhase::MilestoneCheckpoint | LifecyclePhase::FinalVerification
+            );
+            let _ = self.restore_failover_team(
+                session,
+                advisor,
+                ralph,
+                sync_runtime,
+                false,
+                at_milestone,
+            );
+        }
+
         // Safe-boundary reconciliation BEFORE any continuation or checkpoint:
         // 1. Clean up any legacy pre-implementation hardening advisor marker.
         // 2. Atomically reconcile an incompatible `(phase, active_profile)`
@@ -1353,21 +1487,103 @@ impl AutoRuntime {
         };
 
         let turn_failed = matches!(source, ReconcileSource::PostTurn { turn_failed: true });
-        if turn_failed && settings.rate_limit_recovery.never_fallback_to_metered {
-            let last_err_rl = session
-                .agent()
-                .state()
-                .messages
-                .iter()
-                .rev()
-                .find_map(|m| match m {
-                    llm::Message::Assistant(a) if a.stop_reason == stream::STOP_ERROR => {
-                        Some(crate::turns::is_rate_limit_error(a))
+        if turn_failed {
+            let last_err_msg =
+                session
+                    .agent()
+                    .state()
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|m| match m {
+                        llm::Message::Assistant(a) if a.stop_reason == stream::STOP_ERROR => {
+                            Some((a.clone(), crate::turns::is_rate_limit_error(a)))
+                        }
+                        _ => None,
+                    });
+
+            // 2.4.0 Intelligent Provider Failover on executor failure (when enabled).
+            if settings.failover.strategy != crate::failover::FailoverStrategy::Disabled
+                && let Some((ref err_msg, is_rl)) = last_err_msg
+            {
+                let (cur_model, _, _, _) = session.agent().model_and_streaming_meta();
+                let err_text = err_msg.error_message.as_str();
+                let failure = crate::failover::classify_provider_failure(
+                    &cur_model.provider,
+                    &cur_model.id,
+                    if is_rl { Some(429) } else { None },
+                    None,
+                    err_text,
+                    None,
+                    None,
+                    None,
+                );
+                // Only fail over when NOT a transient rate limit with remaining retry budget.
+                if failure.class != crate::failover::ProviderFailureClass::TemporaryRateLimit
+                    || !settings.rate_limit_recovery.never_fallback_to_metered
+                {
+                    match self.handle_role_failover(
+                        crate::failover::FailoverRole::Executor,
+                        &failure,
+                        false,
+                        session,
+                        advisor,
+                        ralph,
+                        sync_runtime,
+                        cancel,
+                    ) {
+                        crate::failover::FailoverOutcome::ApplyTemporaryTeam {
+                            summary, ..
+                        } => {
+                            let mut out_notices = pre_notices;
+                            out_notices.push(summary);
+                            let prompt = self.build_ralph_continuation_prompt(session, ralph);
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                transitioned: true,
+                                follow_up_prompt: prompt,
+                                notices: out_notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        crate::failover::FailoverOutcome::RequestUserApproval {
+                            summary, ..
+                        } => {
+                            let mut out_notices = pre_notices;
+                            out_notices.push(format!(
+                                "{summary} (awaiting user approval; run `/failover approve` or `/auto resume`)"
+                            ));
+                            self.pause(Some(
+                                "Failover recommendation awaiting user approval".to_owned(),
+                            ));
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                awaiting_user_approval: true,
+                                paused: true,
+                                notices: out_notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        crate::failover::FailoverOutcome::PauseSafe { reason, .. } => {
+                            let mut out_notices = pre_notices;
+                            out_notices.push(reason.clone());
+                            self.pause(Some(reason));
+                            self.sync_session_label(session);
+                            self.sync_live_snapshot(session, advisor, ralph);
+                            return ReconcileOutcome {
+                                paused: true,
+                                notices: out_notices,
+                                ..ReconcileOutcome::default()
+                            };
+                        }
+                        _ => {}
                     }
-                    _ => None,
-                })
-                .unwrap_or(false);
-            if last_err_rl {
+                }
+            }
+
+            if settings.rate_limit_recovery.never_fallback_to_metered
+                && last_err_msg.as_ref().is_some_and(|(_, is_rl)| *is_rl)
+            {
                 let reason = "Provider rate limit persisted after bounded recovery; paused without silently switching providers or metered API billing. Run `/auto resume` when ready.".to_owned();
                 self.pause(Some(reason.clone()));
                 self.sync_session_label(session);
@@ -2046,21 +2262,150 @@ impl AutoRuntime {
                             crate::advisor_runtime::AuditAdvisorReviewOutcome::Paused {
                                 reason,
                             } => {
-                                self.pause(Some(reason.clone()));
-                                self.sync_session_label(session);
-                                self.sync_live_snapshot(session, advisor, ralph);
-                                notices.push(reason);
-                                return ReconcileOutcome {
-                                    paused: true,
-                                    notices,
-                                    ..ReconcileOutcome::default()
-                                };
+                                if settings.failover.strategy
+                                    != crate::failover::FailoverStrategy::Disabled
+                                    && !reason.to_ascii_lowercase().contains("standoff")
+                                {
+                                    let adv_ov = advisor.overview();
+                                    let failure = crate::failover::classify_provider_failure(
+                                        &adv_ov.settings.provider,
+                                        &adv_ov.settings.model,
+                                        None,
+                                        None,
+                                        &reason,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    if let crate::failover::FailoverOutcome::ApplyTemporaryTeam {
+                                        summary: fo_sum,
+                                        ..
+                                    } = self.handle_role_failover(
+                                        crate::failover::FailoverRole::Advisor,
+                                        &failure,
+                                        false,
+                                        session,
+                                        advisor,
+                                        ralph,
+                                        sync_runtime,
+                                        cancel,
+                                    ) {
+                                        notices.push(fo_sum);
+                                        if let crate::advisor_runtime::AuditAdvisorReviewOutcome::Approved {
+                                            consultation_id,
+                                            summary,
+                                            advisor_identity,
+                                            timestamp_ms,
+                                            verdict,
+                                            review_purpose,
+                                        } = advisor.review_hardening_phase(
+                                            &st_snap,
+                                            last_assistant_text,
+                                            cancel,
+                                        ) {
+                                            let audit_id = st_snap
+                                                .active_audit
+                                                .as_ref()
+                                                .or(st_snap.last_audit_result.as_ref())
+                                                .map(|a| a.audit_id.clone())
+                                                .unwrap_or_else(|| {
+                                                    format!("hardening-{}", st_snap.hardening_cycles_in_task)
+                                                });
+                                            let approval = AdvisorAuditApproval {
+                                                audit_id,
+                                                stage: 0,
+                                                result_revision: st_snap.hardening_cycles_in_task.max(1),
+                                                content_hash: st_snap
+                                                    .active_audit
+                                                    .as_ref()
+                                                    .map(|a| a.effective_content_hash())
+                                                    .unwrap_or_else(|| {
+                                                        format!(
+                                                            "hardening-cycle-{}",
+                                                            st_snap.hardening_cycles_in_task.max(1)
+                                                        )
+                                                    }),
+                                                advisor_identity,
+                                                consultation_id,
+                                                review_purpose,
+                                                verdict,
+                                                timestamp_ms,
+                                                outstanding_objections: Vec::new(),
+                                            };
+                                            self.mark_hardening_advisor_approved(approval);
+                                            st_snap = lock(&self.state).clone();
+                                            notices.push(format!(
+                                                "Replacement hardening advisor review (#{consultation_id}) independently approved: {summary}"
+                                            ));
+                                            acceptance = evaluate_hardening_acceptance(
+                                                &st_snap,
+                                                &settings,
+                                                &self.catalog,
+                                                &input,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                }
+                                if !acceptance.satisfied {
+                                    self.pause(Some(reason.clone()));
+                                    self.sync_session_label(session);
+                                    self.sync_live_snapshot(session, advisor, ralph);
+                                    notices.push(reason);
+                                    return ReconcileOutcome {
+                                        paused: true,
+                                        notices,
+                                        ..ReconcileOutcome::default()
+                                    };
+                                }
                             }
                         }
                     }
                 }
 
                 if acceptance.satisfied {
+                    // 2.4.0 Deterministic Git checkpoint & authorized remote publication
+                    // for verified hardening completion (zero Jev calls, zero redundant
+                    // advisor approval — reuses the already-verified hardening approval!).
+                    if settings.git.mode != crate::git_auto::GitAutomationMode::Manual {
+                        let cp_key = format!(
+                            "hardening-{}-{}",
+                            st_snap.hardening_cycles_in_task,
+                            st_snap
+                                .active_audit
+                                .as_ref()
+                                .map_or("cycle", |a| a.audit_id.as_str())
+                        );
+                        let cp_out = self.run_git_checkpoint(
+                            crate::git_auto::GitCheckpointTrigger::HardeningComplete,
+                            &cp_key,
+                            Some("fix: verified hardening complete"),
+                            advisor,
+                            false,
+                            false,
+                        );
+                        if !matches!(
+                            cp_out,
+                            crate::git_auto::GitOperationOutcome::Disabled
+                                | crate::git_auto::GitOperationOutcome::SkippedNotGitRepo
+                                | crate::git_auto::GitOperationOutcome::SkippedNoChanges
+                        ) {
+                            notices.push(cp_out.summary());
+                        }
+                        if settings.git.mode == crate::git_auto::GitAutomationMode::VerifiedPublish
+                        {
+                            let pub_out = self.run_git_publish(advisor, false, false, true);
+                            if !matches!(
+                                pub_out,
+                                crate::git_auto::GitOperationOutcome::Disabled
+                                    | crate::git_auto::GitOperationOutcome::SkippedNotGitRepo
+                                    | crate::git_auto::GitOperationOutcome::AlreadyPublished { .. }
+                            ) {
+                                notices.push(pub_out.summary());
+                            }
+                        }
+                    }
+
                     let prev_sid = session.agent().session_id();
                     if let Err(err) = self.on_checkpoint(
                         DecisionTrigger::HardeningComplete,
@@ -2257,6 +2602,49 @@ impl AutoRuntime {
         }
 
         if matches!(source, ReconcileSource::PostTurn { .. }) {
+            // 2.4.0 Deterministic Git checkpoint & authorized publication during
+            // sustained development (strictly off during read-only audits; zero Jev calls!).
+            if !turn_failed
+                && !st_snap.phase.is_audit()
+                && settings.git.mode != crate::git_auto::GitAutomationMode::Manual
+            {
+                let git_trigger = if ralph_cur
+                    .as_ref()
+                    .is_some_and(|l| l.status == LoopStatus::Active)
+                {
+                    crate::git_auto::GitCheckpointTrigger::RalphIteration
+                } else {
+                    crate::git_auto::GitCheckpointTrigger::VerifiedMilestone
+                };
+                let trigger_key = format!("turn-{}-iter-{}", st_snap.turn_counter, ralph_iter);
+                let cp_out =
+                    self.run_git_checkpoint(git_trigger, &trigger_key, None, advisor, false, false);
+                if matches!(
+                    cp_out,
+                    crate::git_auto::GitOperationOutcome::Committed { .. }
+                        | crate::git_auto::GitOperationOutcome::PausedAmbiguousOwnership { .. }
+                        | crate::git_auto::GitOperationOutcome::PausedSecretsDetected { .. }
+                ) {
+                    notices.push(cp_out.summary());
+                }
+                if settings.git.mode == crate::git_auto::GitAutomationMode::VerifiedPublish
+                    && matches!(
+                        cp_out,
+                        crate::git_auto::GitOperationOutcome::Committed { .. }
+                    )
+                {
+                    let pub_out = self.run_git_publish(advisor, false, false, false);
+                    if !matches!(
+                        pub_out,
+                        crate::git_auto::GitOperationOutcome::Disabled
+                            | crate::git_auto::GitOperationOutcome::SkippedNotGitRepo
+                            | crate::git_auto::GitOperationOutcome::AlreadyPublished { .. }
+                    ) {
+                        notices.push(pub_out.summary());
+                    }
+                }
+            }
+
             let audit_due = is_periodic_audit_due_with_context(
                 &settings,
                 &st_snap,
@@ -2711,7 +3099,7 @@ impl AutoRuntime {
             .map(|(r, t)| format_ref_think(r, t))
             .unwrap_or_else(|| "off".to_owned());
 
-        let Some(prof) = (!active_name.is_empty())
+        let Some(base_prof) = (!active_name.is_empty())
             .then(|| settings.profiles.get(&active_name))
             .flatten()
         else {
@@ -2727,6 +3115,12 @@ impl AutoRuntime {
                 diffs: Vec::new(),
             };
         };
+        let effective_prof_owned = st
+            .active_failover
+            .as_ref()
+            .filter(|af| !af.awaiting_user_approval && af.original_profile == active_name)
+            .map(|af| af.apply_to_profile(base_prof));
+        let prof = effective_prof_owned.as_ref().unwrap_or(base_prof);
 
         let cfg_exec_ref = prof.executor.reference();
         let cfg_exec_thinking = if prof.executor.thinking.trim().is_empty() {
@@ -2945,10 +3339,18 @@ impl AutoRuntime {
         advisor: &AdvisorRuntime,
         sync_runtime: &dyn Fn(),
     ) -> Result<(), String> {
-        let profile_name = lock(&self.state).active_profile.clone();
+        let (profile_name, active_failover) = {
+            let st = lock(&self.state);
+            (st.active_profile.clone(), st.active_failover.clone())
+        };
         if !profile_name.is_empty()
-            && let Some(prof) = self.settings().profiles.get(&profile_name)
+            && let Some(base_prof) = self.settings().profiles.get(&profile_name)
         {
+            let overlaid = active_failover
+                .as_ref()
+                .filter(|af| !af.awaiting_user_approval && af.original_profile == profile_name)
+                .map(|af| af.apply_to_profile(base_prof));
+            let prof = overlaid.as_ref().unwrap_or(base_prof);
             let (model, thinking, warnings) = self.validate_profile_for_switch(prof)?;
             for w in warnings {
                 self.notices.push(NOTICE_KIND, w);
@@ -4694,6 +5096,37 @@ impl AutoRuntime {
             stage_state: ov.stage_state.title().to_owned(),
             unmet_prerequisite: ov.unmet_prerequisite.clone(),
             ralph_status: Some(ov.ralph_status.clone()),
+            active_failover: ov.active_failover.clone(),
+            git_mode: ov.settings.git.mode.as_str().to_owned(),
+            git_last_checkpoint: ov.git_state.last_checkpoint.as_ref().map(|c| {
+                format!(
+                    "{} ({}, {})",
+                    c.short_sha,
+                    c.branch,
+                    if c.verified {
+                        "verified"
+                    } else {
+                        "intermediate"
+                    }
+                )
+            }),
+            git_last_published: ov.git_state.last_published.as_ref().map(|p| {
+                format!(
+                    "{} -> {}/{}",
+                    p.short_sha, p.remote_name, p.destination_branch
+                )
+            }),
+            git_pending_publication: ov.git_state.pending_publication.as_ref().map(|p| {
+                format!(
+                    "{} -> {}/{} [{}]",
+                    p.target_sha.chars().take(12).collect::<String>(),
+                    p.remote_name,
+                    p.destination_branch,
+                    p.stage.as_str()
+                )
+            }),
+            git_last_failure: ov.git_state.last_failure.clone(),
+            pending_config_activation: ov.pending_config_activation.clone(),
         };
         let _ = save_live_session_snapshot(&self.agent_dir, &self.workspace_root, &snapshot);
     }
@@ -5037,8 +5470,785 @@ impl AutoRuntime {
             has_unknown_metered_costs: st.budgets.has_unknown_metered_costs,
             profile_drift,
             next_audit_schedule,
+            git_state: st.git_state,
+            active_failover: st.active_failover,
+            provider_availability: st.provider_availability,
+            pending_config_activation: st.pending_config_activation,
             settings,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // GoshCoder 2.4.0: Deterministic Git Automation, Failover & Safe Config Activation
+
+    /// Records a file created/modified by a GoshCoder agent tool so Git
+    /// checkpoints stage strictly agent-owned paths and preserve dirty user files.
+    pub fn record_git_agent_edit(&self, path: &Path) {
+        let mut st = lock(&self.state);
+        if !st.git_state.provenance.baseline_captured {
+            let snap = crate::git_auto::inspect_repository(&self.workspace_root, 15);
+            if snap.is_git_repo {
+                st.git_state
+                    .provenance
+                    .capture_baseline(&self.workspace_root, &snap);
+            }
+        }
+        st.git_state
+            .provenance
+            .record_agent_path(&self.workspace_root, path);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Captures a pre-turn Git worktree fingerprint map (initializing baseline
+    /// on first turn so pre-existing dirty user files are always preserved).
+    pub fn capture_git_turn_baseline(&self) -> BTreeMap<String, String> {
+        let snap = crate::git_auto::inspect_repository(&self.workspace_root, 15);
+        if !snap.is_git_repo {
+            return BTreeMap::new();
+        }
+        let mut st = lock(&self.state);
+        if !st.git_state.provenance.baseline_captured {
+            st.git_state
+                .provenance
+                .capture_baseline(&self.workspace_root, &snap);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        crate::git_auto::snapshot_worktree_fingerprints(&self.workspace_root, &snap)
+    }
+
+    /// Attributes newly modified files from a completed agent turn cleanly.
+    pub fn attribute_git_turn_changes(&self, before: &BTreeMap<String, String>) {
+        let snap = crate::git_auto::inspect_repository(&self.workspace_root, 15);
+        if !snap.is_git_repo {
+            return;
+        }
+        let mut st = lock(&self.state);
+        st.git_state
+            .provenance
+            .attribute_turn_changes(&self.workspace_root, before, &snap);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
+    /// Returns a formatted multi-line Git automation status report for CLI/TUI.
+    pub fn git_status_report(&self) -> String {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        crate::git_auto::format_git_status_report(
+            &self.workspace_root,
+            &settings.git,
+            &st.git_state,
+        )
+    }
+
+    fn build_git_gate_context(
+        &self,
+        st: &PersistedAutoState,
+        settings: &AutoSettings,
+        advisor: &AdvisorRuntime,
+        is_hardening_release: bool,
+    ) -> crate::git_auto::GitGateContext {
+        let adv_ov = advisor.overview();
+        let (has_failed_checks, bg_pending, _, _) = advisor.verification_signals();
+        let active_bg = self
+            .background
+            .list()
+            .into_iter()
+            .filter(|j| j.status.is_active())
+            .count()
+            + usize::from(bg_pending);
+        let advisor_required = self.is_audit_advisor_required(settings, st, advisor)
+            || settings
+                .profiles
+                .get(&st.active_profile)
+                .is_some_and(|p| p.advisor_enabled);
+        let advisor_approval_valid = if !advisor_required {
+            true
+        } else if st.phase == LifecyclePhase::Hardening || is_hardening_release {
+            st.hardening_advisor_approval
+                .as_ref()
+                .is_some_and(AdvisorAuditApproval::is_approved_verdict)
+        } else {
+            !advisor.has_blocking_audit_gate() && adv_ov.snapshot.objection.is_none()
+        };
+        let failed_checks = usize::from(has_failed_checks);
+        let has_passing_check = advisor.has_fresh_passing_checks();
+        let verification_required = settings
+            .profiles
+            .get(&st.active_profile)
+            .is_none_or(|p| p.verification_required);
+        let verification_passed =
+            failed_checks == 0 && (!verification_required || has_passing_check);
+
+        crate::git_auto::GitGateContext {
+            in_read_only_audit: st.phase.is_audit(),
+            verification_passed,
+            failed_verification_checks: failed_checks,
+            advisor_required,
+            advisor_approval_valid,
+            open_blocking_findings: st.open_blocking_findings_count(),
+            pending_background_jobs: active_bg,
+            is_hardening_release,
+        }
+    }
+
+    /// Deterministically executes a local Git checkpoint commit.
+    pub fn run_git_checkpoint(
+        &self,
+        trigger: crate::git_auto::GitCheckpointTrigger,
+        trigger_key: &str,
+        proposed_message: Option<&str>,
+        advisor: &AdvisorRuntime,
+        allow_manual_in_manual_mode: bool,
+        force_intermediate_opt_in: bool,
+    ) -> crate::git_auto::GitOperationOutcome {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        let gate = self.build_git_gate_context(&st_snap, &settings, advisor, false);
+        let mut git_state = st_snap.git_state;
+        let outcome = crate::git_auto::create_checkpoint(
+            &self.workspace_root,
+            &settings.git,
+            &mut git_state,
+            trigger,
+            trigger_key,
+            proposed_message,
+            &gate,
+            allow_manual_in_manual_mode,
+            force_intermediate_opt_in,
+        );
+        {
+            let mut st = lock(&self.state);
+            st.git_state = git_state;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        outcome
+    }
+
+    /// Reconciles any interrupted remote Git push on startup/checkpoint.
+    pub fn reconcile_pending_git_publication(
+        &self,
+    ) -> Option<crate::git_auto::GitOperationOutcome> {
+        let settings = self.settings();
+        let mut git_state = lock(&self.state).git_state.clone();
+        git_state.pending_publication.as_ref()?;
+        let outcome = crate::git_auto::reconcile_pending_publication(
+            &self.workspace_root,
+            &settings.git,
+            &mut git_state,
+        )?;
+        {
+            let mut st = lock(&self.state);
+            st.git_state = git_state;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        Some(outcome)
+    }
+
+    /// Deterministically publishes verified commits to an authorized remote.
+    pub fn run_git_publish(
+        &self,
+        advisor: &AdvisorRuntime,
+        explicit_manual_publish: bool,
+        dry_run: bool,
+        is_hardening_release: bool,
+    ) -> crate::git_auto::GitOperationOutcome {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        let gate = self.build_git_gate_context(&st_snap, &settings, advisor, is_hardening_release);
+        let mut git_state = st_snap.git_state;
+        let agent_dir = self.agent_dir.clone();
+        let workspace_root = self.workspace_root.clone();
+        let state_arc = Arc::clone(&self.state);
+        let outcome = crate::git_auto::publish_verified_changes(
+            &self.workspace_root,
+            &settings.git,
+            &mut git_state,
+            &gate,
+            explicit_manual_publish,
+            dry_run,
+            move |gs| {
+                let mut st = lock(&state_arc);
+                st.git_state = gs.clone();
+                let _ = save_workspace_state(&agent_dir, &workspace_root, &st);
+            },
+        );
+        {
+            let mut st = lock(&self.state);
+            st.git_state = git_state;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        outcome
+    }
+
+    /// Explicitly authorizes the current repository, remote, and destination branch.
+    pub fn authorize_current_git_repo(
+        &self,
+        scope: Scope,
+        remote_name: &str,
+        destination_branch: &str,
+        allow_publish: bool,
+        allow_hardening_fast_forward: bool,
+    ) -> Result<String, String> {
+        let settings = self.settings();
+        let repo = crate::git_auto::inspect_repository(
+            &self.workspace_root,
+            settings.git.command_timeout_seconds,
+        );
+        if !repo.is_git_repo {
+            return Err("workspace is not a Git repository".to_owned());
+        }
+        let remote_url = repo
+            .remotes
+            .get(remote_name)
+            .cloned()
+            .ok_or_else(|| format!("remote {remote_name:?} not found in this repository"))?;
+        let dest_branch = destination_branch.trim();
+        if dest_branch.is_empty() {
+            return Err(
+                "destination branch must be specified explicitly (GoshCoder never assumes `main`)"
+                    .to_owned(),
+            );
+        }
+        let auth = crate::git_auto::AuthorizedGitRepository {
+            repo_id: repo.repo_identity(),
+            repo_root: repo.repo_root.as_ref().map(|p| p.display().to_string()),
+            remote_name: remote_name.to_owned(),
+            remote_url: remote_url.clone(),
+            destination_branch: dest_branch.to_owned(),
+            allow_publish,
+            allow_hardening_fast_forward,
+            require_verification: true,
+            require_advisor_approval: true,
+            authorized_at_ms: now_millis(),
+        };
+        let mut updated = settings;
+        updated.git.authorize_repository(auth);
+        if allow_publish && updated.git.mode == crate::git_auto::GitAutomationMode::Manual {
+            updated.git.mode = crate::git_auto::GitAutomationMode::VerifiedPublish;
+        }
+        self.edit_store(|store| store.save_settings(scope, &updated))?;
+        Ok(format!(
+            "Authorized Git destination {remote_name} ({remote_url}) -> branch `{dest_branch}` (publish={allow_publish}, hardening-ff={allow_hardening_fast_forward})."
+        ))
+    }
+
+    /// Revokes automated remote publication authorization for the current repository.
+    pub fn revoke_current_git_repo(&self, scope: Scope) -> Result<String, String> {
+        let mut settings = self.settings();
+        let repo = crate::git_auto::inspect_repository(
+            &self.workspace_root,
+            settings.git.command_timeout_seconds,
+        );
+        if !repo.is_git_repo {
+            return Err("workspace is not a Git repository".to_owned());
+        }
+        let repo_id = repo.repo_identity();
+        let removed = settings.git.revoke_repository(&repo_id);
+        if !removed {
+            return Ok(
+                "No Git publication authorization was recorded for this repository.".to_owned(),
+            );
+        }
+        self.edit_store(|store| store.save_settings(scope, &settings))?;
+        Ok(format!(
+            "Revoked automated Git publication authorization for repository `{repo_id}`."
+        ))
+    }
+
+    /// Returns a formatted multi-line failover status report for CLI/TUI.
+    pub fn failover_status_report(&self) -> String {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        crate::failover::format_failover_status_report(
+            &settings.failover,
+            st.active_failover.as_ref(),
+            &st.provider_availability,
+            now_millis(),
+        )
+    }
+
+    /// Runs a non-mutating failover simulation (`goshcoder failover test` / `/failover test`).
+    pub fn test_failover(
+        &self,
+        role: crate::failover::FailoverRole,
+        class: crate::failover::ProviderFailureClass,
+        session: &SessionRuntime,
+    ) -> crate::failover::FailoverOutcome {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let profile_name = if !st.active_profile.is_empty() {
+            st.active_profile.clone()
+        } else {
+            settings
+                .default_profile
+                .clone()
+                .or_else(|| settings.profiles.keys().next().cloned())
+                .unwrap_or_default()
+        };
+        let Some(profile) = settings.profiles.get(&profile_name) else {
+            return crate::failover::FailoverOutcome::PauseSafe {
+                reason: "no engineering profile configured to test failover against".to_owned(),
+                diagnostics: Vec::new(),
+            };
+        };
+        let current_team = st
+            .active_failover
+            .as_ref()
+            .filter(|af| af.original_profile == profile_name)
+            .map(|af| af.effective_team.clone())
+            .unwrap_or_else(|| crate::failover::TeamAssignment::from_profile(profile, &settings));
+        let failed_target = current_team.role_target(role).cloned().unwrap_or_else(|| {
+            let (m, th, _, _) = session.agent().model_and_streaming_meta();
+            RoleTarget::new(m.provider, m.id, th, None)
+        });
+        let failure = crate::failover::ProviderFailureReport {
+            provider_id: failed_target.provider,
+            model_id: failed_target.model,
+            class,
+            retry_after_ms: (class == crate::failover::ProviderFailureClass::TemporaryRateLimit)
+                .then_some(30_000),
+            reset_at_ms: None,
+            detail: format!("simulated {} for failover test", class.label()),
+        };
+        let remaining_budget = settings
+            .budgets
+            .total_task
+            .max_spend_usd
+            .map(|lim| (lim - st.budgets.total_metered_cost_usd()).max(0.0));
+        let req = crate::failover::FailoverRequest {
+            phase: st.phase,
+            profile_name: &profile_name,
+            profile,
+            current_team: &current_team,
+            failed_role: role,
+            failure: &failure,
+            task_complexity: st.current_complexity.unwrap_or(3),
+            risk_level: st.current_risk.unwrap_or(RiskLevel::Moderate).as_str(),
+            remaining_task_budget_usd: remaining_budget,
+            attempts_in_task: st.failover_attempts_in_task,
+            active_standoff: false,
+            retry_budget_remaining: class
+                == crate::failover::ProviderFailureClass::TemporaryRateLimit,
+            visited_chain: st
+                .active_failover
+                .as_ref()
+                .map_or(&[], |af| af.visited_chain.as_slice()),
+            now_ms: now_millis(),
+        };
+        let mut temp_tracker = st.provider_availability;
+        crate::failover::plan_failover(
+            &self.catalog,
+            &settings,
+            &mut temp_tracker,
+            &req,
+            None,
+            &CancellationToken::default(),
+        )
+    }
+
+    /// Executes intelligent or deterministic failover for a failed role while
+    /// preserving the permanent configured profile untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_role_failover(
+        &self,
+        role: crate::failover::FailoverRole,
+        failure: &crate::failover::ProviderFailureReport,
+        active_standoff: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+        cancel: &CancellationToken,
+    ) -> crate::failover::FailoverOutcome {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        let profile_name = st_snap.active_profile.clone();
+        let Some(profile) = settings.profiles.get(&profile_name) else {
+            return crate::failover::FailoverOutcome::PauseSafe {
+                reason: format!("no configured profile {profile_name:?} available for failover"),
+                diagnostics: Vec::new(),
+            };
+        };
+        let current_team = st_snap
+            .active_failover
+            .as_ref()
+            .filter(|af| af.original_profile == profile_name)
+            .map(|af| af.effective_team.clone())
+            .unwrap_or_else(|| crate::failover::TeamAssignment::from_profile(profile, &settings));
+        let remaining_budget = settings
+            .budgets
+            .total_task
+            .max_spend_usd
+            .map(|lim| (lim - st_snap.budgets.total_metered_cost_usd()).max(0.0));
+        let req = crate::failover::FailoverRequest {
+            phase: st_snap.phase,
+            profile_name: &profile_name,
+            profile,
+            current_team: &current_team,
+            failed_role: role,
+            failure,
+            task_complexity: st_snap.current_complexity.unwrap_or(3),
+            risk_level: st_snap.current_risk.unwrap_or(RiskLevel::Moderate).as_str(),
+            remaining_task_budget_usd: remaining_budget,
+            attempts_in_task: st_snap.failover_attempts_in_task,
+            active_standoff,
+            retry_budget_remaining: false,
+            visited_chain: st_snap
+                .active_failover
+                .as_ref()
+                .map_or(&[], |af| af.visited_chain.as_slice()),
+            now_ms: now_millis(),
+        };
+
+        // Optional Jev backend (never used recursively when DecisionEngine itself fails!).
+        let jev_backend_arc: Option<Arc<dyn DecisionBackend>> = if role
+            != crate::failover::FailoverRole::DecisionEngine
+            && matches!(
+                settings.failover.effective_strategy(&profile_name, role),
+                crate::failover::FailoverStrategy::IntelligentRecommendation
+                    | crate::failover::FailoverStrategy::RecommendationWithApproval
+            ) {
+            lock(&self.backend_override).clone().or_else(|| {
+                crate::decision::HttpJevBackend::new(
+                    settings.decision.to_http_config(),
+                    self.catalog.clone(),
+                )
+                .ok()
+                .map(|b| Arc::new(b) as Arc<dyn DecisionBackend>)
+            })
+        } else {
+            None
+        };
+
+        let mut tracker = st_snap.provider_availability;
+        let outcome = crate::failover::plan_failover(
+            &self.catalog,
+            &settings,
+            &mut tracker,
+            &req,
+            jev_backend_arc.as_deref(),
+            cancel,
+        );
+
+        match &outcome {
+            crate::failover::FailoverOutcome::ApplyTemporaryTeam { state: af, .. } => {
+                let effective_prof = af.apply_to_profile(profile);
+                if let Err(err) = self.apply_temporary_failover_team(
+                    &effective_prof,
+                    af.clone(),
+                    tracker,
+                    session,
+                    advisor,
+                    sync_runtime,
+                ) {
+                    return crate::failover::FailoverOutcome::PauseSafe {
+                        reason: format!("failed to commit failover team atomically: {err}"),
+                        diagnostics: Vec::new(),
+                    };
+                }
+                self.sync_live_snapshot(session, advisor, ralph);
+            }
+            crate::failover::FailoverOutcome::RequestUserApproval { state: af, .. } => {
+                let mut st = lock(&self.state);
+                st.provider_availability = tracker;
+                st.active_failover = Some(af.clone());
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+            _ => {
+                let mut st = lock(&self.state);
+                st.provider_availability = tracker;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+        }
+        outcome
+    }
+
+    fn apply_temporary_failover_team(
+        &self,
+        effective_prof: &EngineeringProfile,
+        af: crate::failover::ActiveFailoverState,
+        tracker: crate::failover::ProviderAvailabilityTracker,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        sync_runtime: &dyn Fn(),
+    ) -> Result<(), String> {
+        let _guard = self
+            .transition_lock
+            .try_lock()
+            .map_err(|_| "another lifecycle transition is currently in flight".to_owned())?;
+        let (model, thinking, warnings) = self.validate_profile_for_switch(effective_prof)?;
+        for w in warnings {
+            self.notices.push(NOTICE_KIND, w);
+        }
+        if let Some(bridge) = agents::bridge() {
+            bridge.close_live_coding_sessions();
+        }
+        session.agent().set_model(model);
+        session.agent().set_thinking_level(thinking);
+        let _ = advisor.apply_profile_override(effective_prof);
+
+        {
+            let mut st = lock(&self.state);
+            // If advisor model changed, NEVER transfer prior uncompleted approvals as if
+            // the replacement model issued them; existing bound approvals keep their true
+            // `advisor_identity` while fresh review flag records that replacement review is owed.
+            st.provider_availability = tracker;
+            st.failover_attempts_in_task = st.failover_attempts_in_task.saturating_add(1);
+            st.active_failover = Some(af);
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        self.sync_session_label(session);
+        sync_runtime();
+        Ok(())
+    }
+
+    /// Approves a pending `RecommendationWithApproval` temporary failover team.
+    pub fn approve_pending_failover(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+    ) -> Result<String, String> {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        let Some(mut af) = st_snap.active_failover.clone() else {
+            return Err("no pending failover recommendation to approve".to_owned());
+        };
+        if !af.awaiting_user_approval {
+            return Err("active failover is already committed".to_owned());
+        }
+        let Some(profile) = settings.profiles.get(&af.original_profile) else {
+            return Err(format!(
+                "original profile {:?} no longer exists",
+                af.original_profile
+            ));
+        };
+        af.awaiting_user_approval = false;
+        let effective_prof = af.apply_to_profile(profile);
+        let summary = format!(
+            "Approved failover team for `{}`: {}",
+            af.original_profile,
+            af.effective_team.summary()
+        );
+        self.apply_temporary_failover_team(
+            &effective_prof,
+            af,
+            st_snap.provider_availability,
+            session,
+            advisor,
+            sync_runtime,
+        )?;
+        self.sync_live_snapshot(session, advisor, ralph);
+        Ok(summary)
+    }
+
+    /// Safely restores the original configured team when reset/hold/boundary conditions allow.
+    pub fn restore_failover_team(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+        explicit_manual_restore: bool,
+        at_milestone: bool,
+    ) -> crate::failover::RestorationDecision {
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        let safe_boundary = !session.agent().state().is_streaming
+            && st_snap.in_flight_tx.is_none()
+            && st_snap.pending_transition.is_none();
+        let mut tracker = st_snap.provider_availability;
+        let decision = crate::failover::evaluate_restoration(
+            &self.catalog,
+            &settings.failover,
+            &mut tracker,
+            st_snap.active_failover.as_ref(),
+            safe_boundary,
+            at_milestone,
+            explicit_manual_restore,
+            now_millis(),
+        );
+        if let crate::failover::RestorationDecision::RestoreOriginalTeam {
+            ref original_profile,
+            ..
+        } = decision
+            && let Some(orig_prof) = settings.profiles.get(original_profile)
+        {
+            match self.validate_profile_for_switch(orig_prof) {
+                Ok((model, thinking, warnings)) => {
+                    for w in warnings {
+                        self.notices.push(NOTICE_KIND, w);
+                    }
+                    if let Some(bridge) = agents::bridge() {
+                        bridge.close_live_coding_sessions();
+                    }
+                    session.agent().set_model(model);
+                    session.agent().set_thinking_level(thinking);
+                    let _ = advisor.apply_profile_override(orig_prof);
+                    {
+                        let mut st = lock(&self.state);
+                        st.active_failover = None;
+                        st.provider_availability = tracker;
+                        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                    }
+                    self.notices.push(
+                        NOTICE_KIND,
+                        format!(
+                            "Restored original configured team for profile `{original_profile}`."
+                        ),
+                    );
+                    self.sync_session_label(session);
+                    sync_runtime();
+                    self.sync_live_snapshot(session, advisor, ralph);
+                    return decision;
+                }
+                Err(err) => {
+                    let mut st = lock(&self.state);
+                    st.provider_availability = tracker;
+                    let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+                    return crate::failover::RestorationDecision::OriginalStillUnavailable {
+                        reason: err,
+                    };
+                }
+            }
+        }
+        {
+            let mut st = lock(&self.state);
+            st.provider_availability = tracker;
+            if let Some(af) = st.active_failover.as_mut()
+                && matches!(
+                    decision,
+                    crate::failover::RestorationDecision::WaitForSafeBoundary
+                        | crate::failover::RestorationDecision::WaitForMilestone
+                )
+            {
+                af.restoration_pending = true;
+            }
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        decision
+    }
+
+    /// Saves a validated configuration update atomically with a recoverable backup.
+    ///
+    /// - If the runtime is idle at a safe boundary, applies immediately without
+    ///   resetting Ralph, audit records, advisor approvals, budgets, usage,
+    ///   background jobs, or pending Git state.
+    /// - If an active turn or transaction is in flight, saves cleanly to disk and
+    ///   stages [`crate::presets::PendingConfigActivation`] for the next safe checkpoint!
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_or_apply_config_update(
+        &self,
+        scope: Scope,
+        new_settings: &AutoSettings,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+        sync_runtime: &dyn Fn(),
+        diff: &crate::presets::ConfigDiff,
+    ) -> Result<(bool, Option<PathBuf>, String), String> {
+        let issues = crate::auto_config::validate_settings(new_settings, &self.catalog);
+        let errors: Vec<String> = issues
+            .iter()
+            .filter(|i| i.severity == crate::auto_config::ValidationSeverity::Error)
+            .map(ToString::to_string)
+            .collect();
+        if !errors.is_empty() {
+            return Err(format!(
+                "configuration validation failed:\n  {}",
+                errors.join("\n  ")
+            ));
+        }
+
+        let backup = {
+            let store = lock(&self.store);
+            crate::presets::create_config_backup(&store, &self.agent_dir, scope, "setup")?
+        };
+        self.edit_store(|store| store.save_settings(scope, new_settings))?;
+
+        let safe_now = !session.agent().state().is_streaming
+            && lock(&self.state).in_flight_tx.is_none()
+            && lock(&self.state)
+                .git_state
+                .pending_publication
+                .as_ref()
+                .is_none_or(|p| p.stage != crate::git_auto::PendingPublicationStage::Pushing);
+
+        if safe_now {
+            {
+                let mut st = lock(&self.state);
+                st.pending_config_activation = None;
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+            if !lock(&self.state).active_profile.is_empty() {
+                let _ = self.apply_active_profile(session, advisor, sync_runtime);
+            } else {
+                sync_runtime();
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            Ok((
+                true,
+                backup,
+                format!(
+                    "Saved and activated configuration ({} change(s)); existing mission, Ralph, audit, and budget state preserved.",
+                    diff.entries.len()
+                ),
+            ))
+        } else {
+            let pending = crate::presets::PendingConfigActivation::new(
+                scope,
+                "active turn or transaction in flight",
+                diff,
+            );
+            let msg = format!(
+                "Configuration saved atomically; {} (pending next safe checkpoint — active operation uninterrupted).",
+                pending.summary
+            );
+            {
+                let mut st = lock(&self.state);
+                st.pending_config_activation = Some(pending);
+                let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+            }
+            self.sync_live_snapshot(session, advisor, ralph);
+            Ok((false, backup, msg))
+        }
+    }
+
+    /// Activates any previously staged configuration changes once at a safe boundary.
+    pub fn apply_pending_config_if_safe(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        sync_runtime: &dyn Fn(),
+    ) -> Option<String> {
+        let pending = lock(&self.state).pending_config_activation.clone()?;
+        if session.agent().state().is_streaming || lock(&self.state).in_flight_tx.is_some() {
+            return None;
+        }
+        let trusted = lock(&self.store).project_trusted();
+        let fresh_store = AutoStore::load(&self.agent_dir, Some(&self.workspace_root), trusted);
+        let fresh_settings = fresh_store.settings();
+        *lock(&self.store) = fresh_store;
+        if self.cli_mode_override.is_none() {
+            self.mode_atomic
+                .store(encode_mode(fresh_settings.mode), Ordering::Release);
+        }
+        *lock(&self.engine) = None;
+        {
+            let mut st = lock(&self.state);
+            st.pending_config_activation = None;
+            let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+        }
+        if !lock(&self.state).active_profile.is_empty() {
+            let _ = self.apply_active_profile(session, advisor, sync_runtime);
+        } else {
+            sync_runtime();
+        }
+        Some(format!(
+            "Activated pending configuration update ({} change(s)) at safe checkpoint.",
+            pending.changed_keys_count
+        ))
     }
 
     // -----------------------------------------------------------------------

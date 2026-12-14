@@ -2524,6 +2524,21 @@ pub struct PersistedAutoState {
     /// Bound independent advisor approval for the current hardening cycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardening_advisor_approval: Option<AdvisorAuditApproval>,
+    /// Deterministic automated Git checkpointing, provenance, and publication state (2.4.0).
+    #[serde(default)]
+    pub git_state: crate::git_auto::GitAutomationState,
+    /// Per-provider availability, cooldown, and reset tracking (2.4.0).
+    #[serde(default)]
+    pub provider_availability: crate::failover::ProviderAvailabilityTracker,
+    /// Active temporary failover team (kept strictly separate from configured profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_failover: Option<crate::failover::ActiveFailoverState>,
+    /// Bounded count of failover transitions executed during this task.
+    #[serde(default)]
+    pub failover_attempts_in_task: u32,
+    /// Configuration update staged for activation at the next safe checkpoint (2.4.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_config_activation: Option<crate::presets::PendingConfigActivation>,
     pub audit_findings: Vec<AuditFinding>,
     pub archived_sessions: VecDeque<ArchivedSessionRecord>,
     pub history: VecDeque<DecisionHistoryEntry>,
@@ -2713,6 +2728,11 @@ impl Default for PersistedAutoState {
             last_dispatched_transition_id: None,
             processed_event_ids: VecDeque::new(),
             hardening_advisor_approval: None,
+            git_state: crate::git_auto::GitAutomationState::default(),
+            provider_availability: crate::failover::ProviderAvailabilityTracker::default(),
+            active_failover: None,
+            failover_attempts_in_task: 0,
+            pending_config_activation: None,
             audit_findings: Vec::new(),
             archived_sessions: VecDeque::new(),
             history: VecDeque::new(),
@@ -3437,6 +3457,20 @@ pub struct LiveSessionSnapshot {
     pub unmet_prerequisite: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ralph_status: Option<RalphLifecycleStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_failover: Option<crate::failover::ActiveFailoverState>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub git_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_last_checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_last_published: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_pending_publication: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_last_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_config_activation: Option<crate::presets::PendingConfigActivation>,
 }
 
 impl LiveSessionSnapshot {

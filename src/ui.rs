@@ -109,6 +109,12 @@ fn draw_frame(frame: &mut Frame, app: &App) {
         return;
     }
 
+    if let Some(wizard) = app.setup_wizard.as_ref() {
+        app.last_sidebar_area.set(None);
+        wizard.draw(frame, area);
+        return;
+    }
+
     if app.sidebar_overlay && app.team_sidebar.enabled {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1913,6 +1919,40 @@ fn pinned_roster_strip(team: &TeamSidebarView, width: usize) -> Vec<Line<'static
             None,
         ));
     }
+    if let Some(fo) = team.failover.as_ref() {
+        let tag = if fo.awaiting_approval {
+            "APPROVE"
+        } else if fo.pending_restore {
+            "RESTORE"
+        } else {
+            "TEMP"
+        };
+        lines.push(lr_line(
+            &format!("FAIL {}", truncate(&fo.effective_summary, 20)),
+            Style::default().fg(AMBER),
+            tag,
+            Style::default().fg(ACCENT),
+            width,
+            None,
+        ));
+    }
+    if let Some(git) = team.git_status.as_ref() {
+        let col = if git.error {
+            RED
+        } else if git.warning {
+            AMBER
+        } else {
+            GREEN
+        };
+        lines.push(lr_line(
+            &format!("GIT  {}", truncate(&git.mode_label, 18)),
+            Style::default().fg(col),
+            &truncate(&git.summary_line, 16),
+            Style::default().fg(MUTED),
+            width,
+            None,
+        ));
+    }
     lines
 }
 
@@ -2043,6 +2083,86 @@ fn expanded_detail_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             }
             lines.push(Line::from(""));
         }
+    }
+
+    // Active temporary provider failover expanded section
+    if let Some(fo) = team.failover.as_ref() {
+        let badge = if fo.awaiting_approval {
+            "awaiting /failover approve"
+        } else if fo.pending_restore {
+            "restore queued"
+        } else {
+            "temporary team"
+        };
+        lines.push(lr_line(
+            &format!("▾ Failover · {}", fo.configured_profile),
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            badge,
+            Style::default().fg(ACCENT),
+            width,
+            None,
+        ));
+        push_kv(&mut lines, "Effective team", &fo.effective_summary);
+        push_kv(&mut lines, "Reason", &fo.reason);
+        if !fo.billing_note.is_empty() {
+            push_kv(&mut lines, "Billing", &fo.billing_note);
+        }
+        if let Some(ref reset) = fo.reset_note {
+            push_kv(&mut lines, "Reset / restore", reset);
+        }
+        for (k, v) in &fo.details {
+            push_kv(&mut lines, k, v);
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Deterministic Git automation expanded section
+    if let Some(git) = team.git_status.as_ref() {
+        let hdr_col = if git.error {
+            RED
+        } else if git.warning {
+            AMBER
+        } else {
+            GREEN
+        };
+        lines.push(lr_line(
+            &format!("▾ Git · {}", git.mode_label),
+            Style::default().fg(hdr_col).add_modifier(Modifier::BOLD),
+            &truncate(&git.summary_line, 18),
+            Style::default().fg(MUTED),
+            width,
+            None,
+        ));
+        if let Some(ref cp) = git.last_checkpoint {
+            push_kv(&mut lines, "Last checkpoint", cp);
+        }
+        if let Some(ref pub_ok) = git.last_publication {
+            push_kv(&mut lines, "Last published", pub_ok);
+        }
+        if let Some(ref pend) = git.pending_publication {
+            push_kv(&mut lines, "Pending publish", pend);
+        }
+        if let Some(ref fail) = git.failure_note {
+            push_kv(&mut lines, "Last failure", fail);
+        }
+        for (k, v) in &git.details {
+            push_kv(&mut lines, k, v);
+        }
+        lines.push(Line::from(""));
+    }
+
+    // Pending configuration activation notice
+    if let Some(ref pending_cfg) = team.pending_config {
+        lines.push(lr_line(
+            "▾ Config pending activation",
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            "next checkpoint",
+            Style::default().fg(MUTED),
+            width,
+            None,
+        ));
+        push_kv(&mut lines, "Pending", pending_cfg);
+        lines.push(Line::from(""));
     }
 
     // Collapsible Provider Usage expanded section (uses the same folding mechanism).
@@ -2513,6 +2633,64 @@ fn render_team_sidebar(frame: &mut Frame, area: Rect, app: &App, is_overlay: boo
                 let bg_sel = (app.sidebar_focused || is_overlay)
                     && app.sidebar_selected == team.roles.len() + 1;
                 rows.extend(compact_background_lines(bg_card, width, dense_lc, bg_sel));
+            }
+            // Concise 2.4.0 operational indicators (Failover / Git / Pending Config)
+            // — rendered ONLY when active/non-manual so default/Manual Mode keeps
+            // zero extra clutter and engineering roles are never displaced.
+            if let Some(fo) = team.failover.as_ref() {
+                let badge = if fo.awaiting_approval {
+                    "approve"
+                } else if fo.pending_restore {
+                    "restoring"
+                } else {
+                    "TEMP"
+                };
+                rows.push(lr_line(
+                    &format!("⚡ Failover ({})", fo.configured_profile),
+                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                    badge,
+                    Style::default().fg(ACCENT),
+                    width,
+                    None,
+                ));
+                rows.push(lr_line(
+                    &format!(
+                        "  {}",
+                        truncate(&fo.effective_summary, width.saturating_sub(6))
+                    ),
+                    Style::default().fg(TEXT),
+                    "",
+                    Style::default(),
+                    width,
+                    None,
+                ));
+            }
+            if let Some(git) = team.git_status.as_ref() {
+                let col = if git.error {
+                    RED
+                } else if git.warning {
+                    AMBER
+                } else {
+                    GREEN
+                };
+                rows.push(lr_line(
+                    &format!("⎇ Git · {}", git.mode_label),
+                    Style::default().fg(col),
+                    &truncate(&git.summary_line, 16),
+                    Style::default().fg(MUTED),
+                    width,
+                    None,
+                ));
+            }
+            if let Some(ref pend) = team.pending_config {
+                rows.push(lr_line(
+                    "↻ Config pending",
+                    Style::default().fg(AMBER),
+                    &truncate(pend, 16),
+                    Style::default().fg(MUTED),
+                    width,
+                    None,
+                ));
             }
             // Append Provider Usage ONLY in available spare vertical space beneath
             // Lifecycle and Background verification; Engineering Team roles always
@@ -4438,6 +4616,9 @@ mod tests {
                     ("Process".to_owned(), "pid 4219".to_owned()),
                 ],
             }),
+            failover: None,
+            git_status: None,
+            pending_config: None,
             provider_usage: ProviderUsageView::default(),
             workspace_path: "~/src/GoshDOS".to_owned(),
             version: "2.3.3".to_owned(),
@@ -5259,6 +5440,9 @@ mod tests {
                 ],
             },
             background: None,
+            failover: None,
+            git_status: None,
+            pending_config: None,
             provider_usage: ProviderUsageView::default(),
             workspace_path: "~/src/GoshDOS".to_owned(),
             version: "2.3.4".to_owned(),

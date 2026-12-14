@@ -35,8 +35,9 @@ use crate::{
 
 /// Settings filename in `<agent_dir>/` and `<project>/.goshcoder/`.
 pub const CONFIG_FILE: &str = "auto.json";
-/// Current Auto Mode configuration schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current Auto Mode configuration schema version (v2 in GoshCoder 2.4.0;
+/// migrates v0 and v1 2.3.x configurations seamlessly without losing settings).
+pub const SCHEMA_VERSION: u32 = 2;
 /// Hard cap on configuration file size (512 KiB).
 pub const MAX_CONFIG_BYTES: usize = 512 * 1024;
 /// Upper bound on profiles per configuration to keep UI and Jev Choice sets bounded.
@@ -1450,6 +1451,15 @@ pub struct AutoSettings {
     /// QEMU / sanitizer suites before recording an unconfirmed timeout (default 4h).
     #[serde(default = "default_background_max_wait_seconds")]
     pub background_max_wait_seconds: u64,
+    /// Optional selected preset identifier (e.g. `"tiered-ai-engineering"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    /// Deterministic automated Git checkpointing and remote publication policy (2.4.0).
+    #[serde(default)]
+    pub git: crate::git_auto::GitAutomationSettings,
+    /// Intelligent subscription exhaustion and provider failover policy (2.4.0).
+    #[serde(default)]
+    pub failover: crate::failover::FailoverSettings,
     /// Bounded autonomous continuation turns allowed within a single hardening
     /// cycle before explicitly pausing (default 32).
     #[serde(default = "default_max_hardening_continuation_turns")]
@@ -1481,6 +1491,9 @@ impl Default for AutoSettings {
             default_profile: None,
             non_interactive: false,
             background_max_wait_seconds: default_background_max_wait_seconds(),
+            preset: None,
+            git: crate::git_auto::GitAutomationSettings::default(),
+            failover: crate::failover::FailoverSettings::default(),
             max_hardening_continuation_turns: default_max_hardening_continuation_turns(),
         }
     }
@@ -1511,6 +1524,13 @@ impl AutoSettings {
         self.escalation = self.escalation.sanitized();
         self.budgets = self.budgets.sanitized();
         self.rate_limit_recovery = self.rate_limit_recovery.sanitized();
+        self.preset = self
+            .preset
+            .as_deref()
+            .map(sanitize_profile_name)
+            .filter(|s| !s.is_empty());
+        self.git = self.git.sanitized();
+        self.failover = self.failover.sanitized();
         self.background_max_wait_seconds = self.background_max_wait_seconds.clamp(10, 86_400);
         self.max_hardening_continuation_turns = self.max_hardening_continuation_turns.clamp(1, 200);
         self.default_profile = self
@@ -1676,7 +1696,7 @@ impl PortableAutoBundle {
     }
 }
 
-fn contains_forbidden_secret_fields(value: &Value) -> bool {
+pub(crate) fn contains_forbidden_secret_fields(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
@@ -2200,6 +2220,55 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
         }
     }
 
+    // 5. Git automation validation
+    if settings.git.mode == crate::git_auto::GitAutomationMode::VerifiedPublish
+        && settings.git.authorized_repositories.is_empty()
+    {
+        issues.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            path: "git.authorizedRepositories".to_owned(),
+            message: "git.mode is verified-publish but no repository destination is authorized yet; automatic pushes will remain paused until authorized".to_owned(),
+        });
+    }
+    for (idx, repo) in settings.git.authorized_repositories.iter().enumerate() {
+        if repo.allow_publish
+            && (repo.remote_name.trim().is_empty()
+                || repo.remote_url.trim().is_empty()
+                || repo.destination_branch.trim().is_empty())
+        {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: format!("git.authorizedRepositories[{idx}]"),
+                message: "authorized Git repository with allowPublish=true must specify remoteName, remoteUrl, and destinationBranch".to_owned(),
+            });
+        }
+    }
+
+    // 6. Failover validation
+    for (idx, target) in settings
+        .failover
+        .approved_fallback_models
+        .iter()
+        .enumerate()
+    {
+        if is_jev_model_target(target) {
+            issues.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                path: format!("failover.approvedFallbackModels[{idx}]"),
+                message: "Jev is a structured decision model and cannot be an approved execution/review fallback model".to_owned(),
+            });
+        } else {
+            validate_role_target(
+                catalog,
+                &format!("failover.approvedFallbackModels[{idx}]"),
+                target,
+                false,
+                true,
+                &mut issues,
+            );
+        }
+    }
+
     issues
 }
 
@@ -2298,17 +2367,55 @@ impl AutoStore {
         self.try_settings().unwrap_or_default()
     }
 
-    /// Saves a complete [`AutoSettings`] into the requested scope (updating the
-    /// diff or whole layer cleanly).
+    /// Saves a complete [`AutoSettings`] into the requested scope while
+    /// preserving any unknown forward-compatible top-level keys already present.
     pub fn save_settings(&mut self, scope: Scope, settings: &AutoSettings) -> Result<(), String> {
+        self.save_settings_preserving_unknown(scope, settings, &BTreeMap::new())
+    }
+
+    /// Saves [`AutoSettings`] into `scope`, preserving both existing unknown
+    /// top-level keys in that layer and any validated `extra_unknown` fields.
+    pub fn save_settings_preserving_unknown(
+        &mut self,
+        scope: Scope,
+        settings: &AutoSettings,
+        extra_unknown: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
         let clean = settings.clone().sanitized();
         let encoded = serde_json::to_value(&clean)
             .map_err(|e| format!("serialize Auto Mode settings: {e}"))?;
-        let Some(obj) = encoded.as_object().cloned() else {
+        let Some(mut obj) = encoded.as_object().cloned() else {
             return Err("Auto Mode settings did not serialize to an object".to_owned());
         };
         let layer = self.layer_mut(scope)?;
+        // Preserve unknown forward-compatible fields that are not known schema keys.
+        for (k, v) in layer.iter() {
+            if !obj.contains_key(k) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in extra_unknown {
+            if !obj.contains_key(k) && !contains_forbidden_secret_fields(v) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
         *layer = obj;
+        self.persist(scope)
+    }
+
+    /// Replaces the raw JSON object for `scope` (used by validated backup rollback).
+    pub fn replace_raw_layer(
+        &mut self,
+        scope: Scope,
+        raw: Map<String, Value>,
+    ) -> Result<(), String> {
+        let (cand_global, cand_project) = match scope {
+            Scope::Global => (&raw, self.project_trusted.then_some(&self.project)),
+            Scope::Project => (&self.global, Some(&raw)),
+        };
+        merge_layers_to_settings(cand_global, cand_project)
+            .map_err(|e| format!("backup layer failed validation: {e}"))?;
+        *self.layer_mut(scope)? = raw;
         self.persist(scope)
     }
 
@@ -2640,7 +2747,7 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
 /// `escalation`, `budgets`), preserving sibling keys (such as global spend caps
 /// when a trusted project overrides only a call limit).
 fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
-    const DEEP_KEYS: [&str; 8] = [
+    const DEEP_KEYS: [&str; 11] = [
         "decision",
         "summarizer",
         "profiles",
@@ -2649,6 +2756,9 @@ fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
         "audit",
         "escalation",
         "budgets",
+        "rateLimitRecovery",
+        "git",
+        "failover",
     ];
     for (key, value) in overlay {
         if DEEP_KEYS.contains(&key.as_str())
@@ -2681,7 +2791,9 @@ fn merge_objects_recursive(
 
 fn migrate_config_object(mut obj: Map<String, Value>) -> Map<String, Value> {
     let ver = obj.get("version").and_then(Value::as_u64).unwrap_or(0);
-    if ver == 0 {
+    if ver < u64::from(SCHEMA_VERSION) {
+        // Seamlessly migrate v0/v1 (2.3.x) configurations to v2 while preserving
+        // every existing setting, profile, rubric, budget, and unknown field.
         obj.insert("version".to_owned(), json!(SCHEMA_VERSION));
     }
     obj

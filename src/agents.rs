@@ -5187,7 +5187,7 @@ pub fn find_program(
 }
 
 /// Where the agent behind `provider` is looked for and found.
-fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+pub(crate) fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::find_binary(lookup),
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::find_binary(lookup),

@@ -1438,9 +1438,29 @@ pub fn prepare_session_with_advisor(
         let bg = background.clone();
         let auto_ref = auto.clone();
         let agent_ref = runtime.agent().clone();
+        let git_turn_before: std::sync::Arc<
+            std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         runtime.agent().subscribe(move |event| {
             use crate::activity::{ActivityState, RoleId};
             match event.kind {
+                agent::EventKind::AgentStart => {
+                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
+                        let snap = auto_ref.capture_git_turn_baseline();
+                        if let Ok(mut guard) = git_turn_before.lock() {
+                            *guard = snap;
+                        }
+                    }
+                }
+                agent::EventKind::AgentEnd => {
+                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
+                        let before = git_turn_before
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        auto_ref.attribute_git_turn_changes(&before);
+                    }
+                }
                 agent::EventKind::ToolExecutionStart => {
                     if event.tool_name != advisor::TOOL_NAME {
                         let (model, _, _, _) = agent_ref.model_and_streaming_meta();
@@ -1455,6 +1475,32 @@ pub fn prepare_session_with_advisor(
                     }
                 }
                 agent::EventKind::ToolExecutionEnd => {
+                    // Record agent-owned modified paths for deterministic Git provenance.
+                    if !event.is_error
+                        && auto_ref.settings().git.mode
+                            != crate::git_auto::GitAutomationMode::Manual
+                    {
+                        let tool_lower = event.tool_name.to_ascii_lowercase();
+                        let is_edit_tool = matches!(
+                            tool_lower.as_str(),
+                            "write" | "edit" | "patch" | "apply_patch" | "create_file"
+                        ) || tool_lower.ends_with("_write")
+                            || tool_lower.ends_with("_edit")
+                            || tool_lower.ends_with("_multiedit")
+                            || tool_lower.contains("file_change")
+                            || tool_lower.contains("filechange");
+                        if is_edit_tool {
+                            for key in ["path", "file_path", "filePath", "target_file", "filename"]
+                            {
+                                if let Some(p) =
+                                    event.arguments.get(key).and_then(serde_json::Value::as_str)
+                                    && !p.trim().is_empty()
+                                {
+                                    auto_ref.record_git_agent_edit(Path::new(p.trim()));
+                                }
+                            }
+                        }
+                    }
                     match crate::agents::background_of(&event.arguments, event.result.as_ref()) {
                         crate::agents::Background::Started if !event.is_error => {
                             let details = event.result.as_ref().and_then(|r| r.details.as_ref());

@@ -1222,7 +1222,8 @@ fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
 // Who pays
 
 /// What an authentication mechanism means for the bill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum BillingKind {
     Subscription,
     ApiUsage,
