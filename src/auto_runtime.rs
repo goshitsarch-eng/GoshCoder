@@ -4926,6 +4926,13 @@ impl AutoRuntime {
         lock(&self.state).clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn mutate_state_for_test(&self, f: impl FnOnce(&mut PersistedAutoState)) {
+        let mut st = lock(&self.state);
+        f(&mut st);
+        let _ = save_workspace_state(&self.agent_dir, &self.workspace_root, &st);
+    }
+
     /// Returns bounded decision history (newest last).
     pub fn history(&self) -> Vec<DecisionHistoryEntry> {
         lock(&self.state).history.iter().cloned().collect()
@@ -5880,6 +5887,15 @@ impl AutoRuntime {
             .total_task
             .max_spend_usd
             .map(|lim| (lim - st_snap.budgets.total_metered_cost_usd()).max(0.0));
+        let prior_failures = st_snap
+            .provider_availability
+            .records
+            .get(&failure.provider_id.to_ascii_lowercase())
+            .filter(|r| r.failure_class == crate::failover::ProviderFailureClass::TemporaryRateLimit)
+            .map_or(0, |r| r.consecutive_failures);
+        let retry_budget_remaining = settings.rate_limit_recovery.enabled
+            && failure.class == crate::failover::ProviderFailureClass::TemporaryRateLimit
+            && prior_failures < settings.rate_limit_recovery.max_retries;
         let req = crate::failover::FailoverRequest {
             phase: st_snap.phase,
             profile_name: &profile_name,
@@ -5892,7 +5908,7 @@ impl AutoRuntime {
             remaining_task_budget_usd: remaining_budget,
             attempts_in_task: st_snap.failover_attempts_in_task,
             active_standoff,
-            retry_budget_remaining: false,
+            retry_budget_remaining,
             visited_chain: st_snap
                 .active_failover
                 .as_ref()

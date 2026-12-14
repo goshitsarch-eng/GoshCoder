@@ -72,6 +72,8 @@ pub mod tools;
 mod tui_login;
 pub mod turns;
 mod ui;
+#[cfg(test)]
+mod v240_tests;
 pub mod webaccess;
 
 use std::{

@@ -1853,7 +1853,11 @@ pub fn generate_eligible_teams(
                         valid_teams.push(team);
                     }
                 }
-                Err(e) => diagnostics.push(e),
+                Err(e) => {
+                    if diagnostics.len() < 24 && !diagnostics.contains(&e) {
+                        diagnostics.push(e);
+                    }
+                }
             }
         }
         return (valid_teams, diagnostics);
@@ -1870,7 +1874,11 @@ pub fn generate_eligible_teams(
                         valid_teams.push(team);
                     }
                 }
-                Err(e) => diagnostics.push(e),
+                Err(e) => {
+                    if diagnostics.len() < 24 && !diagnostics.contains(&e) {
+                        diagnostics.push(e);
+                    }
+                }
             }
         }
         return (valid_teams, diagnostics);
@@ -1934,7 +1942,11 @@ pub fn generate_eligible_teams(
                         valid_teams.push(team);
                     }
                 }
-                Err(e) => diagnostics.push(e),
+                Err(e) => {
+                    if diagnostics.len() < 24 && !diagnostics.contains(&e) {
+                        diagnostics.push(e);
+                    }
+                }
             }
             continue;
         }
@@ -1959,7 +1971,11 @@ pub fn generate_eligible_teams(
                         valid_teams.push(team);
                     }
                 }
-                Err(e) => diagnostics.push(e),
+                Err(e) => {
+                    if diagnostics.len() < 24 && !diagnostics.contains(&e) {
+                        diagnostics.push(e);
+                    }
+                }
             }
             if valid_teams.len() >= 12 {
                 break;
@@ -2183,22 +2199,41 @@ pub fn plan_failover(
     jev_backend: Option<&dyn DecisionBackend>,
     cancel: &CancellationToken,
 ) -> FailoverOutcome {
+    if cancel.is_cancelled() {
+        return FailoverOutcome::PauseSafe {
+            reason: "failover cancelled before applying replacement".to_owned(),
+            diagnostics: Vec::new(),
+        };
+    }
+
     // Record availability signal first (prevents hammering exhausted providers).
     tracker.record_failure(req.failure, req.now_ms);
 
     // 1. Temporary rate limiting retries on the SAME provider without unnecessary team switch!
     if req.failure.class == ProviderFailureClass::TemporaryRateLimit && req.retry_budget_remaining {
-        let wait_ms = req.failure.retry_after_ms.unwrap_or_else(|| {
-            settings
-                .rate_limit_recovery
-                .initial_backoff_seconds
-                .saturating_mul(1000)
-        });
+        let rl = &settings.rate_limit_recovery;
+        let max_backoff_ms = rl.max_backoff_seconds.max(1).saturating_mul(1000);
+        let init_ms = rl.initial_backoff_seconds.max(1).saturating_mul(1000);
+        let consecutive = tracker
+            .records
+            .get(&req.failure.provider_id.to_ascii_lowercase())
+            .map_or(1, |r| r.consecutive_failures.max(1));
+        let exp_ms = init_ms
+            .saturating_mul(1u64 << (consecutive.saturating_sub(1).min(6)))
+            .min(max_backoff_ms);
+        let wait_ms = if rl.respect_retry_after {
+            req.failure
+                .retry_after_ms
+                .map(|ra| ra.min(max_backoff_ms))
+                .unwrap_or(exp_ms)
+        } else {
+            exp_ms
+        };
         return FailoverOutcome::RetrySameProvider {
             wait_ms,
             reason: format!(
-                "{} temporarily rate-limited; waiting {}ms before same-provider retry",
-                req.failure.provider_id, wait_ms
+                "{} temporarily rate-limited; waiting {}ms before same-provider retry (attempt {}/{})",
+                req.failure.provider_id, wait_ms, consecutive, rl.max_retries
             ),
         };
     }
@@ -2227,6 +2262,16 @@ pub fn plan_failover(
                 "bounded failover attempt limit ({}) reached for this task",
                 settings.failover.max_failover_attempts_per_task
             ),
+            diagnostics: Vec::new(),
+        };
+    }
+
+    if req.failed_role == FailoverRole::DecisionEngine
+        && settings.failover.jev_unavailable_policy == JevFailoverFallback::Pause
+    {
+        return FailoverOutcome::PauseSafe {
+            reason: "decision engine unavailable and jevUnavailablePolicy=pause (non-recursive)"
+                .to_owned(),
             diagnostics: Vec::new(),
         };
     }
@@ -2290,6 +2335,13 @@ pub fn plan_failover(
             }
         } else {
             diagnostics.push("Jev backend not configured/available for failover".to_owned());
+        }
+
+        if cancel.is_cancelled() {
+            return FailoverOutcome::PauseSafe {
+                reason: "failover cancelled during recommendation".to_owned(),
+                diagnostics,
+            };
         }
 
         if chosen.is_none()

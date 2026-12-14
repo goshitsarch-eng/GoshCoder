@@ -4727,7 +4727,6 @@ pub fn run_standalone_wizard(
     execute!(err_out, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(err_out);
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
 
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let mut dirty = true;
@@ -4736,7 +4735,7 @@ pub fn run_standalone_wizard(
             dirty = true;
         }
         if dirty {
-            let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            let _ = crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
             let draw_res = terminal
                 .draw(|frame| {
                     wizard.draw(frame, frame.area());
