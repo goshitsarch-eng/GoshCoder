@@ -2102,18 +2102,22 @@ impl AutoRuntime {
                 &agent_dir,
                 &workspace_root,
             );
-        let (initial_active_settings, startup_active_project_derived, startup_safe_mode_forced) =
-            Self::select_startup_active_settings(
-                &agent_dir,
-                &workspace_root,
-                &store,
-                &state,
-                state_load_failed,
-                global_pending_marker.as_ref(),
-                global_pending_marker_err,
-                global_durability_fence_active,
-                workspace_fence_blocks_project_cfg,
-            );
+        let (
+            initial_active_settings,
+            startup_active_project_contributed,
+            startup_active_project_sets_mode,
+            startup_safe_mode_forced,
+        ) = Self::select_startup_active_settings(
+            &agent_dir,
+            &workspace_root,
+            &store,
+            &state,
+            state_load_failed,
+            global_pending_marker.as_ref(),
+            global_pending_marker_err,
+            global_durability_fence_active,
+            workspace_fence_blocks_project_cfg,
+        );
         // R49A1-F01: When originating workspace state was missing/lost (`state_revision == 0`)
         // alongside a self-owned `GlobalPendingConfigMarker`, stamp a durable recovery obligation
         // on `state` so subsequent ordinary saves (`/auto pause`, `/auto reset state`) preserve
@@ -2139,13 +2143,13 @@ impl AutoRuntime {
         } else {
             mode_override.unwrap_or(initial_active_settings.mode)
         };
-        // R49A1-F05 B: Derive startup `mode_source` from the ACTUAL selected active settings and
-        // its provenance (NEVER from an unactivated candidate `store.project_keys()`!).
+        // R49A1-F05 B + R50: Derive startup `mode_source` from whether the selected settings' mode
+        // actually came from project config (independently of non-mode project overrides!).
         let initial_source = if startup_safe_mode_forced {
             "safe-mode-config-recovery".to_owned()
         } else if mode_override.is_some() {
             "cli-override".to_owned()
-        } else if startup_active_project_derived {
+        } else if startup_active_project_sets_mode {
             "project-config".to_owned()
         } else {
             "global-config".to_owned()
@@ -2191,7 +2195,7 @@ impl AutoRuntime {
             store: Arc::new(Mutex::new(store)),
             active_settings: Arc::new(Mutex::new(initial_active_settings)),
             active_settings_project_trusted: Arc::new(AtomicBool::new(
-                startup_active_project_derived,
+                startup_active_project_contributed,
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
             state: Arc::new(Mutex::new(state)),
@@ -4196,7 +4200,7 @@ impl AutoRuntime {
         global_pending_marker_err: bool,
         global_durability_fence_active: bool,
         workspace_fence_targets_project_config: bool,
-    ) -> (AutoSettings, bool, bool) {
+    ) -> (AutoSettings, bool, bool, bool) {
         // R42A-08 + R43A-10 + R48A-05 + R49A1-F01: Any active or unreadable shared global
         // durability fence, workspace durability fence targeting `.goshcoder/auto.json`, lost
         // originating state (`state_revision == 0` with owned marker or persisted
@@ -4214,13 +4218,13 @@ impl AutoRuntime {
             || global_durability_fence_active
             || workspace_fence_targets_project_config
         {
-            return (AutoSettings::default(), false, true);
+            return (AutoSettings::default(), false, false, true);
         }
         // R43A-03 + R49A1-F03 + R49A1-F08: Hash the EXACT already-loaded project buffer inside
         // `store` (zero TOCTOU double-read!) against the complete multi-generation quarantine set
         // and unbound-legacy quarantine flag.
         if Self::project_layer_quarantined_on_disk(store, state) {
-            return (AutoSettings::default(), false, true);
+            return (AutoSettings::default(), false, false, true);
         }
         // R48A-02 + R49A1-F06: Unconditionally force Manual safe mode whenever local pending
         // activation or transaction markers exist WITHOUT an `active_settings_snapshot` — BEFORE
@@ -4228,7 +4232,7 @@ impl AutoRuntime {
         let has_local_pending =
             state.pending_config_activation.is_some() || state.pending_config_transaction.is_some();
         if has_local_pending && state.active_settings_snapshot.is_none() {
-            return (AutoSettings::default(), false, true);
+            return (AutoSettings::default(), false, false, true);
         }
         let foreign_global_pending =
             global_pending_marker.filter(|m| m.origin_workspace_key != ws_key);
@@ -4277,14 +4281,15 @@ impl AutoRuntime {
         // R42A-01: Reconstruct effective settings from a verified pre-change global layer WITHOUT
         // EVER reading an unapproved local project candidate from `.goshcoder/auto.json`!
         let reconstruct_from_global_marker =
-            |marker: &crate::auto_lifecycle::GlobalPendingConfigMarker| -> (AutoSettings, bool, bool) {
+            |marker: &crate::auto_lifecycle::GlobalPendingConfigMarker|
+             -> (AutoSettings, bool, bool, bool) {
                 if has_conflicting_mixed_config_markers {
-                    return (AutoSettings::default(), false, true);
+                    return (AutoSettings::default(), false, false, true);
                 }
                 // Cross-workspace conflict: this workspace ALSO has a local pending global change
                 // while another workspace owns the shared global pending marker.
                 if marker.origin_workspace_key != ws_key && local_pending_global {
-                    return (AutoSettings::default(), false, true);
+                    return (AutoSettings::default(), false, false, true);
                 }
                 let proj_raw: Option<String> = if !store.project_trusted() {
                     None
@@ -4304,10 +4309,10 @@ impl AutoRuntime {
                             Some(true) if pend.previous_raw_json.is_some() => {
                                 pend.previous_raw_json.clone()
                             }
-                            _ => return (AutoSettings::default(), false, true),
+                            _ => return (AutoSettings::default(), false, false, true),
                         }
                     } else {
-                        return (AutoSettings::default(), false, true);
+                        return (AutoSettings::default(), false, false, true);
                     }
                 } else {
                     // R49A1-F08: Use the already-loaded verified project buffer from `store`!
@@ -4321,7 +4326,7 @@ impl AutoRuntime {
                         state,
                     )
                 {
-                    return (AutoSettings::default(), false, true);
+                    return (AutoSettings::default(), false, false, true);
                 }
                 let safe_store = AutoStore::load_from_verified_layers(
                     agent_dir,
@@ -4331,72 +4336,95 @@ impl AutoRuntime {
                     proj_raw.as_deref().map(str::as_bytes),
                 );
                 if !safe_store.load_errors().is_empty() {
-                    return (AutoSettings::default(), false, true);
+                    return (AutoSettings::default(), false, false, true);
                 }
-                let proj_derived = store.project_trusted() && safe_store.project_sets_mode();
-                (safe_store.settings(), proj_derived, false)
+                let proj_contributed =
+                    store.project_trusted() && !safe_store.project_keys().is_empty();
+                let proj_sets_mode = store.project_trusted() && safe_store.project_sets_mode();
+                (
+                    safe_store.settings(),
+                    proj_contributed,
+                    proj_sets_mode,
+                    false,
+                )
             };
         if let Some(marker) = foreign_global_pending {
             return reconstruct_from_global_marker(marker);
         }
         let mut safe_mode_forced = false;
-        let (selected, selected_project_derived) = if snapshot_permitted
-            && !pending_is_untrusted_project
-            && has_local_pending
-            && let Some(prev_active) = state.active_settings_snapshot.clone()
-        {
-            // R49A1-F05 B: Preserve the snapshot's actual provenance (NEVER relabeling a
-            // trusted project snapshot as global-only just because the unactivated candidate
-            // omitted `"mode"`!).
-            let snap_proj = state
-                .active_settings_snapshot_project_trusted
-                .unwrap_or(store.project_trusted());
-            (prev_active, snap_proj)
-        } else if has_conflicting_mixed_config_markers {
-            if !store.project_trusted()
-                && let Some(prev_global) = state.pre_change_global_settings_snapshot.clone()
+        let (selected, selected_project_contributed, selected_project_sets_mode) =
+            if snapshot_permitted
+                && !pending_is_untrusted_project
+                && has_local_pending
+                && let Some(prev_active) = state.active_settings_snapshot.clone()
             {
-                (prev_global, false)
-            } else {
-                safe_mode_forced = true;
-                (AutoSettings::default(), false)
-            }
-        } else if !store.project_trusted() && pending_global_deferred {
-            if let Some(prev_global) = state.pre_change_global_settings_snapshot.clone() {
-                (prev_global, false)
-            } else if let Some(ref tx) = state.pending_config_transaction
-                && tx.scope.eq_ignore_ascii_case("global")
-            {
-                (
-                    AutoStore::load_from_verified_layers(
-                        agent_dir,
-                        Some(workspace_root),
+                // R49A1-F05 B + R50: Preserve snapshot provenance independently from unactivated
+                // candidate files, and preserve Global mode attribution when recorded.
+                let snap_proj = state
+                    .active_settings_snapshot_project_trusted
+                    .unwrap_or(store.project_trusted());
+                let snap_mode_proj = snap_proj
+                    && !matches!(
+                        state.last_effective_mode_provenance,
+                        Some(crate::auto_lifecycle::EffectiveModeProvenance::Global)
+                    );
+                (prev_active, snap_proj, snap_mode_proj)
+            } else if has_conflicting_mixed_config_markers {
+                if !store.project_trusted()
+                    && let Some(prev_global) = state.pre_change_global_settings_snapshot.clone()
+                {
+                    (prev_global, false, false)
+                } else {
+                    safe_mode_forced = true;
+                    (AutoSettings::default(), false, false)
+                }
+            } else if !store.project_trusted() && pending_global_deferred {
+                if let Some(prev_global) = state.pre_change_global_settings_snapshot.clone() {
+                    (prev_global, false, false)
+                } else if let Some(ref tx) = state.pending_config_transaction
+                    && tx.scope.eq_ignore_ascii_case("global")
+                {
+                    (
+                        AutoStore::load_from_verified_layers(
+                            agent_dir,
+                            Some(workspace_root),
+                            false,
+                            tx.previous_raw_json.as_deref().map(str::as_bytes),
+                            None,
+                        )
+                        .settings(),
                         false,
-                        tx.previous_raw_json.as_deref().map(str::as_bytes),
-                        None,
+                        false,
                     )
-                    .settings(),
-                    false,
-                )
+                } else if let Some(marker) = global_pending_marker {
+                    let (s, proj_c, proj_m, forced) = reconstruct_from_global_marker(marker);
+                    safe_mode_forced = forced;
+                    (s, proj_c, proj_m)
+                } else {
+                    safe_mode_forced = true;
+                    (AutoSettings::default(), false, false)
+                }
             } else if let Some(marker) = global_pending_marker {
-                let (s, proj_d, forced) = reconstruct_from_global_marker(marker);
+                let (s, proj_c, proj_m, forced) = reconstruct_from_global_marker(marker);
                 safe_mode_forced = forced;
-                (s, proj_d)
-            } else {
+                (s, proj_c, proj_m)
+            } else if local_pending_global || (local_pending_project && store.project_trusted()) {
                 safe_mode_forced = true;
-                (AutoSettings::default(), false)
-            }
-        } else if let Some(marker) = global_pending_marker {
-            let (s, proj_d, forced) = reconstruct_from_global_marker(marker);
-            safe_mode_forced = forced;
-            (s, proj_d)
-        } else if local_pending_global || (local_pending_project && store.project_trusted()) {
-            safe_mode_forced = true;
-            (AutoSettings::default(), false)
-        } else {
-            (store.settings(), store.project_sets_mode())
-        };
-        (selected, selected_project_derived, safe_mode_forced)
+                (AutoSettings::default(), false, false)
+            } else {
+                let proj_contributed = store.project_trusted() && !store.project_keys().is_empty();
+                (
+                    store.settings(),
+                    proj_contributed,
+                    store.project_sets_mode(),
+                )
+            };
+        (
+            selected,
+            selected_project_contributed,
+            selected_project_sets_mode,
+            safe_mode_forced,
+        )
     }
 
     /// R39-P0-11 + R39-P0-12: Constructs crash-recovery hardening gate evidence combining:
@@ -9295,21 +9323,25 @@ impl AutoRuntime {
                     &self.agent_dir,
                     &self.workspace_root,
                 );
-            let (selected_active, selected_project_derived, safe_forced) =
-                Self::select_startup_active_settings(
-                    &self.agent_dir,
-                    &self.workspace_root,
-                    &fresh_store,
-                    &disk_state,
-                    disk_state.recovered_from_corrupt_state
-                        || disk_state.state_load_recovery_pending
-                        || disk_state.missing_origin_global_marker_sha256.is_some()
-                        || self.initial_state_load_failed.load(Ordering::Acquire),
-                    global_marker.as_ref(),
-                    global_marker_err,
-                    global_durability_fence_active,
-                    workspace_fence_blocks_project_cfg,
-                );
+            let (
+                selected_active,
+                selected_project_contributed,
+                selected_project_sets_mode,
+                safe_forced,
+            ) = Self::select_startup_active_settings(
+                &self.agent_dir,
+                &self.workspace_root,
+                &fresh_store,
+                &disk_state,
+                disk_state.recovered_from_corrupt_state
+                    || disk_state.state_load_recovery_pending
+                    || disk_state.missing_origin_global_marker_sha256.is_some()
+                    || self.initial_state_load_failed.load(Ordering::Acquire),
+                global_marker.as_ref(),
+                global_marker_err,
+                global_durability_fence_active,
+                workspace_fence_blocks_project_cfg,
+            );
             let ws_key_def = crate::auto_lifecycle::workspace_identity_key(&self.workspace_root);
             if disk_state.state_revision == 0
                 && let Some(ref gm) = global_marker
@@ -9325,14 +9357,14 @@ impl AutoRuntime {
                 let _st_pub_guard = lock(&self.state);
                 *lock(&self.active_settings) = selected_active;
                 self.active_settings_project_trusted
-                    .store(selected_project_derived, Ordering::Release);
+                    .store(selected_project_contributed, Ordering::Release);
                 if safe_forced {
                     self.startup_safe_mode_forced.store(true, Ordering::Release);
                     self.mode_atomic
                         .store(encode_mode(OperatingMode::Manual), Ordering::Release);
                     *lock(&self.mode_source) = "safe-mode-config-recovery".to_owned();
                 } else {
-                    self.publish_store_mode_under_state_lock(new_mode, selected_project_derived);
+                    self.publish_store_mode_under_state_lock(new_mode, selected_project_sets_mode);
                 }
                 self.config_generation.fetch_add(1, Ordering::Release);
             }
@@ -11218,7 +11250,8 @@ impl AutoRuntime {
                             ..ReconcileOutcome::default()
                         };
                     }
-                    if !last_assistant_text.trim().is_empty()
+                    if !fenced_rejected_s1
+                        && !last_assistant_text.trim().is_empty()
                         && Self::stage1_audit_status_allows_advancement(&st_snap)
                     {
                         if self.mode() == OperatingMode::Assisted {
@@ -17738,7 +17771,7 @@ impl AutoRuntime {
             &self.agent_dir,
             &self.workspace_root,
         );
-        let (selected, selected_project_derived, still_forced) =
+        let (selected, selected_project_contributed, selected_project_sets_mode, still_forced) =
             Self::select_startup_active_settings(
                 &self.agent_dir,
                 &self.workspace_root,
@@ -17752,13 +17785,12 @@ impl AutoRuntime {
             );
         if !still_forced {
             let new_mode = selected.mode;
-            let project_sets_mode = selected_project_derived && fresh_store.project_sets_mode();
             *lock(&self.store) = fresh_store;
             {
                 let _st_pub_guard = lock(&self.state);
                 *lock(&self.active_settings) = selected;
                 self.active_settings_project_trusted
-                    .store(selected_project_derived, Ordering::Release);
+                    .store(selected_project_contributed, Ordering::Release);
                 self.startup_safe_mode_forced
                     .store(false, Ordering::Release);
                 // R48A-13: Restore CLI `-auto=...` override when exiting forced safe mode so
@@ -17769,7 +17801,7 @@ impl AutoRuntime {
                         .store(encode_mode(cli_mode), Ordering::Release);
                     *lock(&self.mode_source) = "cli-override".to_owned();
                 } else {
-                    self.publish_store_mode_under_state_lock(new_mode, project_sets_mode);
+                    self.publish_store_mode_under_state_lock(new_mode, selected_project_sets_mode);
                 }
                 self.config_generation.fetch_add(1, Ordering::Release);
             }
@@ -30608,6 +30640,10 @@ impl AutoRuntime {
                     .to_owned(),
             );
         }
+        // R50 (49A1-F04): Reconcile standalone live trust revocation BEFORE refreshing the
+        // cached `AutoStore` during abort so revoked project-derived active settings are never
+        // retained behind an already-untrusted cached store!
+        self.reconcile_live_trust_if_revoked();
         let trusted = self.effective_project_trusted();
         let (mem_rev, mem_recovery, mem_missing_origin_sha, pending_act, pending_tx) = {
             let st = lock(&self.state);

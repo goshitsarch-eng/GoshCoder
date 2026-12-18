@@ -87235,3 +87235,195 @@ fn r49a2_11_12_frozen_canonical_root_drift_blocks_all_discovery_prompts_and_pres
     drop(sess);
     remove_dir_link(&link);
 }
+
+#[test]
+fn r50_01_trust_revocation_before_config_abort_reconciles_active_settings() {
+    let catalog = multi_provider_catalog();
+    let env = TempEnv::new("r50-01-trust-revoke-before-abort");
+    let trust_list = crate::config::trusted_projects_path_in(&env.agent_dir);
+    crate::config::set_project_trusted_in(&trust_list, &env.workspace, true).unwrap();
+    fs::write(
+        env.agent_dir.join(crate::auto_config::CONFIG_FILE),
+        r#"{"version":2,"mode":"full","budgets":{"totalTask":{"maxSpendUsd":10.0}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(env.workspace.join(".goshcoder")).unwrap();
+    fs::write(
+        env.workspace
+            .join(".goshcoder")
+            .join(crate::auto_config::CONFIG_FILE),
+        r#"{"version":2,"budgets":{"totalTask":{"maxSpendUsd":42.0}}}"#,
+    )
+    .unwrap();
+
+    let sess = prepare_test_session_no_save(&env, &catalog);
+    assert_eq!(
+        sess.auto.settings().budgets.total_task.max_spend_usd,
+        Some(42.0)
+    );
+    // Defer a global config update while a turn/transition is active:
+    let before = sess.auto.settings();
+    let mut cand = before.clone();
+    cand.budgets.total_task.max_spend_usd = Some(15.0);
+    let diff = diff_settings(&before, &cand);
+    let hold = sess
+        .runtime
+        .reserve_lifecycle_transition("r50-01-hold")
+        .unwrap();
+    let (applied, _, _) = sess
+        .auto
+        .stage_or_apply_config_update(
+            Scope::Global,
+            &cand,
+            &sess.runtime,
+            &sess.advisor,
+            sess.ralph.as_ref(),
+            &|| {},
+            &diff,
+        )
+        .expect("deferred global save");
+    assert!(!applied);
+    drop(hold);
+
+    // Revoke project trust externally, then run `/config abort`:
+    crate::config::set_project_trusted_in(&trust_list, &env.workspace, false).unwrap();
+    sess.auto
+        .abort_pending_config_activation()
+        .expect("abort pending config activation");
+    assert_eq!(
+        sess.auto.settings().budgets.total_task.max_spend_usd,
+        Some(10.0),
+        "R50 (49A1-F04): /config abort MUST reconcile live trust revocation before refreshing cached store!"
+    );
+}
+
+#[test]
+fn r50_02_trusted_project_budget_override_without_mode_preserves_snapshot_provenance() {
+    let catalog = multi_provider_catalog();
+    let env = TempEnv::new("r50-02-project-budget-snapshot-prov");
+    let trust_list = crate::config::trusted_projects_path_in(&env.agent_dir);
+    crate::config::set_project_trusted_in(&trust_list, &env.workspace, true).unwrap();
+    fs::write(
+        env.agent_dir.join(crate::auto_config::CONFIG_FILE),
+        r#"{"version":2,"mode":"full","budgets":{"totalTask":{"maxSpendUsd":10.0}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(env.workspace.join(".goshcoder")).unwrap();
+    fs::write(
+        env.workspace
+            .join(".goshcoder")
+            .join(crate::auto_config::CONFIG_FILE),
+        r#"{"version":2,"budgets":{"totalTask":{"maxSpendUsd":42.0}}}"#,
+    )
+    .unwrap();
+
+    let sess = prepare_test_session_no_save(&env, &catalog);
+    assert_eq!(sess.auto.mode(), OperatingMode::Full);
+    assert_eq!(
+        sess.auto.settings().budgets.total_task.max_spend_usd,
+        Some(42.0)
+    );
+    assert_eq!(
+        sess.auto.mode_source(),
+        "global-config",
+        "R50 (49A1-F05): mode attribution MUST remain global-config when project omits mode"
+    );
+
+    // Defer a global config change while busy; snapshot MUST be tagged project-derived (`Some(true)`):
+    let before = sess.auto.settings();
+    let mut cand = before.clone();
+    cand.budgets.total_task.max_spend_usd = Some(15.0);
+    let diff = diff_settings(&before, &cand);
+    let hold = sess
+        .runtime
+        .reserve_lifecycle_transition("r50-02-hold")
+        .unwrap();
+    let (applied, _, _) = sess
+        .auto
+        .stage_or_apply_config_update(
+            Scope::Global,
+            &cand,
+            &sess.runtime,
+            &sess.advisor,
+            sess.ralph.as_ref(),
+            &|| {},
+            &diff,
+        )
+        .expect("deferred global save");
+    assert!(!applied);
+    drop(hold);
+    assert_eq!(
+        sess.auto
+            .state_snapshot()
+            .active_settings_snapshot_project_trusted,
+        Some(true),
+        "R50 (49A1-F05): snapshot containing trusted project budget override MUST be marked project-trusted!"
+    );
+    drop(sess);
+
+    // Revoke project trust and restart: revoked project budget `42.0` MUST NOT be restored!
+    crate::config::set_project_trusted_in(&trust_list, &env.workspace, false).unwrap();
+    let restarted = prepare_test_session_no_save(&env, &catalog);
+    assert_eq!(
+        restarted.auto.settings().budgets.total_task.max_spend_usd,
+        Some(10.0),
+        "R50 (49A1-F05): untrusted restart MUST NOT restore revoked project budget override!"
+    );
+}
+
+#[test]
+fn r50_03_rejected_wrong_stage_audit_fence_does_not_advance_stage1_via_narrative() {
+    let catalog = multi_provider_catalog();
+    let env = TempEnv::new("r50-03-rejected-stage1-fence-no-advance");
+    let mut taie = build_taie_settings(&catalog);
+    taie.mode = OperatingMode::Full;
+    taie.summarizer.enabled = false;
+    taie.audit.two_stage_independent = true;
+    let audit_prof = taie
+        .resolved_audit_profile()
+        .expect("audit profile")
+        .to_owned();
+    if let Some(p) = taie.profiles.get_mut(&audit_prof) {
+        p.advisor_enabled = false;
+        p.advisor = None;
+    }
+    let sess = prepare_test_session(&env, &catalog, &taie);
+    sess.auto.mutate_state_for_test(|st| {
+        st.phase = LifecyclePhase::IndependentAuditStage1;
+        st.active_profile = audit_prof.clone();
+        st.active_audit = Some(AuditResultRecord::new_in_progress(
+            "audit-r50-03".to_owned(),
+            1,
+            "HEAD".to_owned(),
+        ));
+    });
+    let fenced_wrong = format!(
+        "Attempted stage 2 early:\n```{}\n{{\"stage\":2,\"completionStatus\":\"completed-clean\",\"scopeReviewed\":[\"src\"]}}\n```\n",
+        crate::auto_lifecycle::AUDIT_RESULT_FENCE
+    );
+    let out = sess.auto.reconcile_lifecycle(
+        ReconcileSource::PostTurn { turn_failed: false },
+        &fenced_wrong,
+        false,
+        &sess.runtime,
+        &sess.advisor,
+        sess.ralph.as_ref(),
+        &|| {},
+        &CancellationToken::default(),
+    );
+    let snap = sess.auto.state_snapshot();
+    assert_eq!(
+        snap.phase,
+        LifecyclePhase::IndependentAuditStage1,
+        "R50 (49A2-F02): rejected wrong-stage fenced submission MUST NOT advance Stage 1 to Stage 2 via narrative fallback!"
+    );
+    assert!(!out.transitioned);
+    assert!(
+        snap.active_audit
+            .as_ref()
+            .unwrap()
+            .raw_narrative_excerpt
+            .is_empty(),
+        "R50 (49A2-F02): rejected wrong-stage fence MUST NOT populate raw_narrative_excerpt!"
+    );
+}
