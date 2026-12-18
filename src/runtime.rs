@@ -107,6 +107,10 @@ pub struct SessionConfig {
     /// command so `prepare_session` remains free of startup Auto Mode mutations
     /// (such as auto-pausing or silently applying profiles before dispatch).
     pub auto_cli_management: bool,
+    /// True for strictly read-only CLI inspection commands (`auto status`, `git status`,
+    /// `failover status`, `scope status`) so startup NEVER mutates workspace state, bumps
+    /// `state_revision`, restores config files, or prunes journals of a concurrently active session.
+    pub auto_read_only: bool,
 }
 
 impl Default for SessionConfig {
@@ -141,6 +145,7 @@ impl Default for SessionConfig {
             auto_mode: None,
             agent_dir: None,
             auto_cli_management: false,
+            auto_read_only: false,
         }
     }
 }
@@ -152,6 +157,45 @@ pub struct Invocation {
     pub config: SessionConfig,
     /// The joined one-shot prompt for `run`.
     pub prompt: Option<String>,
+}
+
+thread_local! {
+    /// R33-P0-02: Tracks whether `PreparedSession.trust_op_lock` is currently held on this thread
+    /// so Catalog environment lookups and Advisor target refreshes NEVER invoke external callbacks
+    /// while `trust_op_lock` is held (eliminating re-entrant `reload_templates()` self-deadlocks!).
+    static TRUST_OP_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn is_trust_op_lock_active_on_current_thread() -> bool {
+    TRUST_OP_LOCK_DEPTH.with(std::cell::Cell::get) > 0
+}
+
+struct TrustOpLockGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> TrustOpLockGuard<'a> {
+    fn lock(mutex: &'a Mutex<()>) -> Self {
+        let guard = lock_value(mutex);
+        TRUST_OP_LOCK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self { _guard: guard }
+    }
+
+    fn try_lock(mutex: &'a Mutex<()>) -> std::result::Result<Self, ()> {
+        let guard = match mutex.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        };
+        TRUST_OP_LOCK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Ok(Self { _guard: guard })
+    }
+}
+
+impl Drop for TrustOpLockGuard<'_> {
+    fn drop(&mut self) {
+        TRUST_OP_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 /// An initialized session plus the objects whose lifetime must outlast tools.
@@ -184,6 +228,10 @@ pub struct PreparedSession {
     /// instructions load; [`PreparedSession::resource_paths`] hands out a copy.
     resource_paths: Mutex<ResourcePaths>,
     resources: Mutex<ResourceSet>,
+    /// R31-P0-04C: Non-blocking trust-operation serializer + monotonic trust generation so
+    /// concurrent grant/revocation calls can NEVER interleave resource/prompt/MCP publication!
+    trust_op_lock: Mutex<()>,
+    trust_generation: std::sync::atomic::AtomicU64,
     explicit_system_prompt: Mutex<String>,
     pub config: SessionConfig,
     /// The catalog this session resolves models through; background work
@@ -223,24 +271,13 @@ impl PreparedSession {
                 .replace_threads(restored_btw_threads(&self.runtime));
             // Advisory history belongs to the session it was given in.
             self.advisor.session_changed();
-            // Restore the previously authorized Auto Mode for a resumed active
-            // mission when no explicit CLI override pins the mode.
-            let st_now = self.auto.state_snapshot();
-            let has_active_mission = !matches!(
-                st_now.phase,
-                crate::auto_lifecycle::LifecyclePhase::Idle
-                    | crate::auto_lifecycle::LifecyclePhase::Completed
-                    | crate::auto_lifecycle::LifecyclePhase::Cancelled
-            ) && (st_now.task_id > 0
-                || !st_now.active_profile.is_empty()
-                || st_now.active_audit.is_some());
-            if self.config.auto_mode.is_none()
-                && has_active_mission
-                && let Some(last_mode) = st_now.last_effective_mode
-                && last_mode != self.auto.mode()
+            // R32-P0-06: Serialize saved-mode restoration with `trust_op_lock` and atomic
+            // trust-checked AutoRuntime state validation so concurrent `set_project_trust(false)`
+            // can NEVER be overwritten by a stale pre-revocation mode snapshot!
             {
+                let _trust_guard = TrustOpLockGuard::lock(&self.trust_op_lock);
                 self.auto
-                    .set_session_mode_with_source(last_mode, "resumed-mission");
+                    .restore_saved_mode_for_session_change_atomic(self.config.auto_mode.is_none());
             }
             if self.auto.is_active() {
                 self.auto.sync_session_label(&self.runtime);
@@ -280,6 +317,13 @@ impl PreparedSession {
     /// Returns whether the tool is offered.
     pub fn sync_advisor(&self) -> bool {
         self.advisor.refresh_target();
+        self.sync_advisor_without_catalog_refresh()
+    }
+
+    /// R33-P0-02: Synchronizes advisor tool registration, relay state, and composed prompt
+    /// WITHOUT invoking Catalog environment callbacks (safe while `trust_op_lock` is held;
+    /// callers refresh catalog target statuses strictly after dropping `trust_op_lock`).
+    fn sync_advisor_without_catalog_refresh(&self) -> bool {
         let wanted = self.advisor.wants_tool();
         // A coding agent cannot be given the tool below: it is answered
         // through the helper GoshCoder gives it, while the tool is wanted.
@@ -304,9 +348,11 @@ impl PreparedSession {
             match self.planner.as_ref() {
                 Some(planner) => planner.remove_normal_tools(&NAMES),
                 None => {
-                    let mut tools = self.runtime.agent().state().tools;
-                    tools.retain(|tool| !NAMES.contains(&tool.name.as_str()));
-                    self.runtime.agent().set_tools(tools);
+                    // R24-P1-08: Use atomic `update_tools` so concurrent MCP tool registrations/removals
+                    // can never be overwritten by a stale tool-list snapshot!
+                    self.runtime.agent().update_tools(|tools| {
+                        tools.retain(|tool| !NAMES.contains(&tool.name.as_str()));
+                    });
                 }
             }
         }
@@ -345,9 +391,11 @@ impl PreparedSession {
         match self.planner.as_ref() {
             Some(planner) => planner.remove_normal_tools(&AUTO_TOOL_NAMES),
             None => {
-                let mut tools = self.runtime.agent().state().tools;
-                tools.retain(|tool| !AUTO_TOOL_NAMES.contains(&tool.name.as_str()));
-                self.runtime.agent().set_tools(tools);
+                // R24-P1-08: Use atomic `update_tools` so concurrent MCP tool removals cannot be
+                // resurrected by a stale snapshot!
+                self.runtime.agent().update_tools(|tools| {
+                    tools.retain(|tool| !AUTO_TOOL_NAMES.contains(&tool.name.as_str()));
+                });
             }
         }
         if wanted {
@@ -363,6 +411,8 @@ impl PreparedSession {
     pub fn sync_auto_runtime(&self) {
         self.advisor
             .set_phase_context(self.auto.state_snapshot().phase);
+        self.auto.sync_advisor_review_evidence(&self.advisor);
+        self.auto.sync_advisor_mission_scope(&self.advisor);
         self.sync_advisor();
         self.sync_auto_tools();
         let _ = self.sync_extensions();
@@ -387,14 +437,48 @@ impl PreparedSession {
         expand_resource_input(&lock_resources(&self.resources), input)
     }
 
+    /// R47A-2-03 + R48A-2-05: Validates that live repository-root identity AND canonical workspace
+    /// containment on disk have not drifted away from the session's startup-frozen canonical project
+    /// root while project trust is active (detecting BOTH `.git` removal/creation AND retargeted
+    /// symlinks/junctions!). Trust revocation (`set_project_trust(false)`) intentionally bypasses
+    /// this check and revokes the startup-frozen canonical root cleanly.
+    fn ensure_trusted_project_root_not_drifted(
+        &self,
+        paths: &ResourcePaths,
+        action: &str,
+    ) -> std::result::Result<(), String> {
+        if !paths.trust_project {
+            return Ok(());
+        }
+        let bound_canonical = paths.bound_project_root_canonical();
+        let live_root = paths.discover_live_project_root();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let live_canonical = canon(&live_root);
+        let ws_canonical = canon(&paths.workspace);
+        if live_canonical != bound_canonical || !ws_canonical.starts_with(&bound_canonical) {
+            return Err(format!(
+                "cannot {action}: repository root drifted from `{}` (bound at startup) to `{}` while project trust is active; run `/trust off` or restart the session to rebind project identity safely",
+                bound_canonical.display(),
+                live_canonical.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Re-reads only prompt templates after a prompt-management operation.
     ///
     /// Template changes do not alter the active system prompt or tool set, so
     /// this is safe while an agent turn is in progress and does not disturb
     /// extension state.
     pub fn reload_templates(&self) -> Result<ResourceSet> {
+        // R32-P0-06 + R33-P0-02: Serialize template reloads with `trust_op_lock` so a concurrent
+        // trust revocation cannot be overwritten by stale project templates.
+        let _trust_guard = TrustOpLockGuard::lock(&self.trust_op_lock);
+        let paths = self.resource_paths();
+        self.ensure_trusted_project_root_not_drifted(&paths, "reload project templates")
+            .map_err(RuntimeError::Resource)?;
         let mut resources = lock_resources(&self.resources);
-        let updated = resources::reload_templates(&resources, &self.resource_paths())
+        let updated = resources::reload_templates(&resources, &paths)
             .map_err(|error| RuntimeError::Resource(error.to_string()))?;
         *resources = updated.clone();
         Ok(updated)
@@ -433,9 +517,35 @@ impl PreparedSession {
     /// Re-discovers local context, prompts, and skills, then rebuilds the
     /// active system prompt without changing the current session or tools.
     pub fn reload_resources(&self) -> Result<ResourceSet> {
-        let paths = self.resource_paths();
-        let updated = resources::discover(&paths)
+        // R32-P0-06: Snapshot `trust_generation` before unlocked discovery, then acquire
+        // `trust_op_lock` for publication and re-discover under lock if project trust changed
+        // concurrently so stale pre-revocation resources/instructions NEVER overwrite revocation!
+        let trust_gen_before = self
+            .trust_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut paths = self.resource_paths();
+        self.ensure_trusted_project_root_not_drifted(&paths, "reload workspace resources")
+            .map_err(RuntimeError::Resource)?;
+        let mut updated = resources::discover(&paths)
             .map_err(|error| RuntimeError::Resource(error.to_string()))?;
+        // R35-P0-04: Defer Advisor `PromptApplier` publication strictly until AFTER `trust_op_lock`
+        // is released so a prompt applier invoking `reload_templates()` can NEVER self-deadlock!
+        let deferred_advisor_prompt = self.advisor.defer_prompt_apply();
+        let trust_guard = TrustOpLockGuard::lock(&self.trust_op_lock);
+        if self
+            .trust_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != trust_gen_before
+        {
+            paths = self.resource_paths();
+            self.ensure_trusted_project_root_not_drifted(&paths, "reload workspace resources")
+                .map_err(RuntimeError::Resource)?;
+            updated = resources::discover(&paths)
+                .map_err(|error| RuntimeError::Resource(error.to_string()))?;
+        } else {
+            self.ensure_trusted_project_root_not_drifted(&paths, "reload workspace resources")
+                .map_err(RuntimeError::Resource)?;
+        }
         let explicit = lock_value(&self.explicit_system_prompt).clone();
         let tool_names = self
             .runtime
@@ -451,6 +561,8 @@ impl PreparedSession {
             .set_project_instructions(project_instructions(&updated));
         self.apply_resource_system_prompt(system_prompt)?;
         *lock_resources(&self.resources) = updated.clone();
+        drop(trust_guard);
+        deferred_advisor_prompt.flush();
         Ok(updated)
     }
 
@@ -461,28 +573,474 @@ impl PreparedSession {
 
     /// Records whether this workspace's own instructions may load (`/trust`),
     /// for this session and every later one, and reloads them.
+    ///
+    /// R25-P1-10 + R26-P1-08 + R30-P0-04 + R30-P1-01 + R31-P0-04C + R31-P1-01: Coordinates
+    /// runtime reloads as one strictly serialized, recoverable transition:
+    /// - Acquires non-blocking `trust_op_lock` across the ENTIRE trust transition including final
+    ///   resource/instruction/prompt/MCP publication (preventing grant-vs-revocation reordering!).
+    /// - Reserves exclusive lifecycle ownership BEFORE publishing ANY trust mutation.
+    /// - Captures exact live in-memory snapshots (`AdvisorStore`, `FullOverrideSnapshot` including
+    ///   `unavailable_cooldowns`, `ResourceSet`, executor model/auth/thinking) and uses ONE
+    ///   unified rollback helper on EVERY failure branch after the first live mutation!
     pub fn set_project_trust(&self, trusted: bool) -> Result<ResourceSet> {
-        let root = {
+        // R49A2-F11: Reject drifted repository root BEFORE preloading project `.mcp.json` when
+        // granting trust so an untrusted retargeted workspace's `.mcp.json` is never even opened!
+        if trusted {
+            let paths_pre = self.resource_paths();
+            if paths_pre.project_root_is_drifted() {
+                let bound_canonical = paths_pre.bound_project_root_canonical();
+                let live_root = paths_pre.discover_live_project_root();
+                let live_canonical = std::fs::canonicalize(&live_root).unwrap_or(live_root);
+                return Err(RuntimeError::Resource(format!(
+                    "cannot grant project trust: repository root drifted from `{}` (bound at startup) to `{}`; reopen or restart the session to rebind project identity safely",
+                    bound_canonical.display(),
+                    live_canonical.display()
+                )));
+            }
+        }
+        // R33-P0-02: Snapshot catalog environment/file lookups AND pre-expand MCP config env
+        // lookups STRICTLY BEFORE acquiring `trust_op_lock` so a Catalog callback invoking
+        // `PreparedSession::reload_templates()`, `reload_resources()`, or `mcp_reconnect()` can
+        // NEVER self-deadlock on nonrecursive `trust_op_lock`!
+        let snap_catalog = self.catalog.snapshot_env_unlocked();
+        let preloaded_mcp = self
+            .mcp
+            .as_ref()
+            .map(|_| self.load_mcp_config_for_trust(trusted));
+        // R43A-2-02: Always pre-load the untrusted global-only MCP configuration BEFORE acquiring
+        // `trust_op_lock` so rollback after an independent peer revocation can tear down project
+        // MCP servers unconditionally (even when THIS call was `/trust on`!).
+        let preloaded_untrusted_mcp = if trusted {
+            self.mcp
+                .as_ref()
+                .map(|_| self.load_mcp_config_for_trust(false))
+        } else {
+            None
+        };
+        // R34-P0-08B + R35-P0-04: Defer BOTH synchronous Agent event listeners AND Advisor
+        // `PromptApplier` callbacks strictly across the ENTIRE `trust_op_guard` critical section
+        // (including success, rollback, and early `?` returns via LIFO drop order!) so callbacks
+        // invoking `reload_templates()` or `reload_resources()` NEVER run while `trust_op_lock` is held!
+        let mut deferred_agent_events = self.runtime.agent().defer_events();
+        let deferred_advisor_prompt = self.advisor.defer_prompt_apply();
+        let trust_op_guard = TrustOpLockGuard::try_lock(&self.trust_op_lock).map_err(|_| {
+            RuntimeError::Resource(
+                "cannot change project trust while another project trust change is already in progress"
+                    .to_owned(),
+            )
+        })?;
+        let trust_lifecycle_guard = self
+            .runtime
+            .reserve_lifecycle_transition("project trust change")
+            .map_err(|err| {
+                RuntimeError::Resource(format!(
+                    "cannot change project trust while session lifecycle ownership is busy: {err}"
+                ))
+            })?;
+        let (bound_root, bound_canonical, bound_trust_key, live_root, ws_path, prev_trusted) = {
+            let paths = lock_value(&self.resource_paths);
+            (
+                self.auto.workspace_root().to_path_buf(),
+                paths.bound_project_root_canonical(),
+                paths.bound_trust_key(),
+                paths.discover_live_project_root(),
+                paths.workspace.clone(),
+                paths.trust_project,
+            )
+        };
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let live_canonical = canon(&live_root);
+        let ws_canonical = canon(&ws_path);
+        if trusted
+            && (live_canonical != bound_canonical || !ws_canonical.starts_with(&bound_canonical))
+        {
+            return Err(RuntimeError::Resource(format!(
+                "cannot grant project trust: repository root drifted from `{}` (bound at startup) to `{}`; reopen or restart the session to rebind project identity safely",
+                bound_canonical.display(),
+                live_canonical.display()
+            )));
+        }
+        // R48A-2-05 + R49A2-F12: Always persist, compare, and compensate trust against the
+        // immutable startup-frozen `bound_trust_key` so neither retargeting a startup alias NOR
+        // replacing the canonical directory itself can misdirect `/trust off` onto another key!
+        let root = bound_root;
+        let agent_dir = self.auto.agent_dir().to_path_buf();
+        // R30-P1-01 + R31-P1-01: Snapshot ACTUAL live in-memory Advisor store, full override state
+        // (including `unavailable_cooldowns`!), ResourceSet, and executor bindings BEFORE any write.
+        let prev_advisor_store = self.advisor.snapshot_store();
+        let prev_resources = lock_resources(&self.resources).clone();
+        let new_advisor_store = advisor::Store::load(&agent_dir, Some(&root), trusted);
+        let prev_adv_override = self.advisor.snapshot_full_override_state();
+        let (prev_exec_model, prev_exec_thinking, prev_exec_auth) =
+            self.runtime.agent().model_thinking_and_auth();
+        let trust_list = config::trusted_projects_path_in(&agent_dir);
+
+        let rollback_all =
+            |mut msg: String,
+             published_trust: Option<config::TrustPublishReport>,
+             auto_rb: Option<crate::auto_runtime::AutoTrustRollbackSnapshot>,
+             restore_exec: bool,
+             trust_guard: TrustOpLockGuard<'_>,
+             mut deferred_events: agent::AgentEventDeferGuard,
+             deferred_adv_prompt: crate::advisor_runtime::AdvisorPromptDeferGuard|
+             -> RuntimeError {
+                // R40-P0-16 + R41A-P0-09 + R41A-P1-08 + R42A-2-02 + R42A-2-06:
+                // 1. Compensate disk trust ONLY when THIS call actually mutated on-disk trust
+                //    (`report.disk_mutated`) AND on-disk trust + durable write identity STILL match
+                //    what THIS call published (`compensate_project_trust_in_if_unchanged`),
+                //    preventing ABA regrant after an intervening peer grant+revocation!
+                // 2. Reconcile authoritative on-disk trust (`disk_trusted_now`) UNCONDITIONALLY on
+                //    EVERY rollback path — including pre-publication failures (`published_trust == None`)
+                //    where another process already revoked trust — and NEVER restore stale trusted
+                //    resources, system prompt, advisor, auto, or MCP bindings when disk trust
+                //    diverged from cached `prev_trusted`!
+                let mut allow_restore_live_prev = true;
+                let mut post_drop_recovery_pause: Option<String> = None;
+                let had_published_trust = published_trust.is_some();
+                let disk_trusted_now = if let Some(report) = published_trust {
+                    if report.disk_mutated {
+                        match config::compensate_trust_key_in_if_unchanged(
+                            &trust_list,
+                            &bound_trust_key,
+                            trusted,
+                            report.prev_disk_trusted,
+                            report.publish_write_id.as_deref(),
+                        ) {
+                            Ok(cur) => cur,
+                            Err(rb_err) => {
+                                msg.push_str(&format!(
+                                    "; WARNING: trust file rollback ALSO failed ({rb_err})"
+                                ));
+                                config::is_trust_key_trusted_in(&trust_list, &bound_trust_key)
+                            }
+                        }
+                    } else {
+                        config::read_trust_key_checked(&trust_list, &bound_trust_key)
+                            .unwrap_or(report.prev_disk_trusted)
+                    }
+                } else {
+                    config::read_trust_key_checked(&trust_list, &bound_trust_key)
+                        .unwrap_or(prev_trusted)
+                };
+                if disk_trusted_now != prev_trusted || had_published_trust {
+                    {
+                        let mut paths = lock_value(&self.resource_paths);
+                        paths.trust_project = disk_trusted_now;
+                    }
+                    self.trust_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                if disk_trusted_now != prev_trusted {
+                    allow_restore_live_prev = false;
+                    let synced_paths = self.resource_paths();
+                    let synced_resources = resources::discover(&synced_paths)
+                        .unwrap_or_else(|_| resources::ResourceSet::default());
+                    let explicit = lock_value(&self.explicit_system_prompt).clone();
+                    let tool_names = self
+                        .runtime
+                        .agent()
+                        .state()
+                        .tools
+                        .into_iter()
+                        .map(|tool| tool.name)
+                        .collect::<Vec<_>>();
+                    let rebuilt_system_prompt = synced_resources.build_system_prompt(
+                        &explicit,
+                        &synced_paths.workspace,
+                        tool_names.iter(),
+                    );
+                    self.advisor
+                        .set_project_instructions(project_instructions(&synced_resources));
+                    let _ = self.apply_resource_system_prompt(rebuilt_system_prompt);
+                    *lock_resources(&self.resources) = synced_resources;
+                    if !disk_trusted_now {
+                        // R43A-2-02: Unconditionally strip ALL trusted project capabilities when
+                        // authoritative disk trust is `false` (regardless of whether THIS call was
+                        // `/trust on` or `/trust off`, AND even when Auto reload or persistence
+                        // fails due to peer ownership contention or disk errors!).
+                        let untrusted_adv = advisor::Store::load(&agent_dir, Some(&root), false);
+                        if let Err(adv_err) = self.advisor.reload_store(untrusted_adv.clone()) {
+                            // R44A-2-05: Even if `advisor-store-edit.lock` is inaccessible,
+                            // unconditionally enforce the untrusted advisor store in memory so
+                            // revoked project advisor overrides can NEVER survive or reappear on
+                            // `clear_profile_override_without_prompt`!
+                            self.advisor
+                                .force_untrusted_store_without_file_lock(untrusted_adv);
+                            msg.push_str(&format!(
+                                "; WARNING: untrusted advisor reload failed ({adv_err}); enforced untrusted in-memory advisor store"
+                            ));
+                        }
+                        if let Err(auto_err) = self.auto.reload_trust_with_rollback_snapshot(false)
+                        {
+                            msg.push_str(&format!(
+                                "; WARNING: untrusted auto reload failed ({auto_err}); enforced untrusted in-memory safe mode"
+                            ));
+                            self.auto.force_untrusted_in_memory_safe_mode(&msg);
+                        }
+                        self.advisor.clear_profile_override_without_prompt();
+                        self.sync_advisor_without_catalog_refresh();
+                        self.runtime
+                            .agent()
+                            .set_model_and_auth(llm::Model::default(), None);
+                        self.runtime.agent().set_thinking_level(String::new());
+                        let untrusted_mcp_cfg = if !trusted {
+                            preloaded_mcp.as_ref()
+                        } else {
+                            preloaded_untrusted_mcp.as_ref()
+                        };
+                        if let (Some(manager), Some(loaded)) =
+                            (self.mcp.as_ref(), untrusted_mcp_cfg)
+                        {
+                            let _ = manager.apply(loaded.clone(), mcp::Restart::Changed);
+                            self.sync_mcp();
+                        }
+                    }
+                    post_drop_recovery_pause = Some(format!(
+                        "Recovery required: {msg}; disk project trust remains `{disk_trusted_now}` so live runtime stayed synchronized with disk trust and paused autonomous progression."
+                    ));
+                }
+                if allow_restore_live_prev {
+                    if let Err(rb_err) = self.advisor.reload_store(prev_advisor_store.clone()) {
+                        if !prev_trusted {
+                            // R45A-2-01: When rolling back a failed `/trust on` from an initially
+                            // untrusted runtime and `advisor-store-edit.lock` is inaccessible,
+                            // unconditionally enforce the pre-existing untrusted advisor store in
+                            // memory so trusted project advisor overrides NEVER survive!
+                            self.advisor.force_untrusted_store_without_file_lock(
+                                prev_advisor_store.clone(),
+                            );
+                        }
+                        msg.push_str(&format!(
+                            "; WARNING: advisor trust rollback ALSO failed ({rb_err})"
+                        ));
+                    }
+                    if let Some(snap) = auto_rb
+                        && let Err(rb_err) = self.auto.restore_trust_rollback_snapshot(snap)
+                    {
+                        if !prev_trusted {
+                            self.auto.force_untrusted_in_memory_safe_mode(&format!(
+                                "auto trust rollback failed ({rb_err})"
+                            ));
+                        }
+                        msg.push_str(&format!(
+                            "; WARNING: auto trust rollback ALSO failed ({rb_err})"
+                        ));
+                    }
+                    *lock_resources(&self.resources) = prev_resources.clone();
+                    if restore_exec {
+                        self.runtime
+                            .agent()
+                            .set_model_and_auth(prev_exec_model.clone(), prev_exec_auth);
+                        self.runtime
+                            .agent()
+                            .set_thinking_level(prev_exec_thinking.clone());
+                    }
+                    // R31-P1-01 + R33-P0-02: Restore complete live Advisor snapshot (including cooldowns!)
+                    // under `trust_op_lock`, then DROP `trust_op_lock` BEFORE refreshing catalog target
+                    // statuses so Catalog callbacks NEVER execute while `trust_op_lock` is held!
+                    self.advisor
+                        .restore_full_override_state_without_prompt(prev_adv_override);
+                }
+                drop(trust_guard);
+                deferred_events.discard();
+                deferred_adv_prompt.flush();
+                self.advisor.refresh_target_statuses_unlocked();
+                self.advisor.publish_composed_prompt();
+                if let Some(pause_reason) = post_drop_recovery_pause {
+                    self.auto.install_transition_recovery_pause(pause_reason);
+                }
+                RuntimeError::Resource(msg)
+            };
+
+        // 1. Reload Advisor runtime (Rank 2) FIRST — route errors through unified `rollback_all`
+        //    so peer revocation is STILL reconciled unconditionally even when advisor reload fails
+        //    (`R43A-2-02`)!
+        if let Err(error) = self.advisor.reload_store(new_advisor_store) {
+            drop(trust_lifecycle_guard);
+            return Err(rollback_all(
+                format!("reload advisor trust: {error}"),
+                None,
+                None,
+                false,
+                trust_op_guard,
+                deferred_agent_events,
+                deferred_advisor_prompt,
+            ));
+        }
+        // 2. Reload Auto runtime (Rank 1 -> Rank 3) — defer revocation `state.json` persistence
+        //    until Step 4 (after `trusted-projects.json` publishes in Step 3) so a Step-3
+        //    pre-publish failure NEVER leaves a mutated `state.json` on disk!
+        let auto_rollback = match self
+            .auto
+            .reload_trust_with_rollback_snapshot_deferred_persist(trusted)
+        {
+            Ok(snap) => snap,
+            Err(error) => {
+                drop(trust_lifecycle_guard);
+                return Err(rollback_all(
+                    format!("reload auto trust: {error}"),
+                    None,
+                    None,
+                    false,
+                    trust_op_guard,
+                    deferred_agent_events,
+                    deferred_advisor_prompt,
+                ));
+            }
+        };
+        // 3. Persist trust boundary — R38-P0-09: distinguish pre-publish failures (disk unchanged;
+        //    rollback safe) from post-rename Unix parent-directory sync failures (rename ALREADY
+        //    visibly published the trust decision on disk!).
+        //    - Failed GRANT after publish: immediately revert disk back to `prev_trusted` (`false`)
+        //      BEFORE rolling back live runtime so restart NEVER observes an effective grant that
+        //      was reported failed!
+        //    - Failed REVOCATION after publish: disk ALREADY records revocation (`false`), so NEVER
+        //      roll live runtime back to trusted resources; complete live revocation, bump
+        //      generation, and surface an explicit durability warning notice!
+        let mut trust_dir_sync_warning: Option<String> = None;
+        let mut grant_published_revert_failed_reason: Option<String> = None;
+        let trust_publish_report = match config::apply_trust_key_in_checked(
+            &trust_list,
+            &bound_trust_key,
+            trusted,
+            prev_trusted,
+        ) {
+            Ok(report) => {
+                match &report.outcome {
+                    config::TrustPublishOutcome::Clean => {}
+                    config::TrustPublishOutcome::RevocationDirSyncWarning(warn) => {
+                        trust_dir_sync_warning = Some(warn.clone());
+                    }
+                    config::TrustPublishOutcome::GrantPublishedRevertFailed {
+                        dir_err,
+                        revert_err,
+                    } => {
+                        let warn = format!(
+                            "Recovery required: project trust grant published on disk (parent directory durability sync failed: {dir_err}) AND compensating revert failed ({revert_err}); synchronizing live runtime with on-disk trust state and pausing autonomous progression — run `/trust off` once filesystem recovers if undesired."
+                        );
+                        trust_dir_sync_warning = Some(warn.clone());
+                        grant_published_revert_failed_reason = Some(warn);
+                    }
+                }
+                report
+            }
+            Err(err_msg) => {
+                drop(trust_lifecycle_guard);
+                return Err(rollback_all(
+                    err_msg,
+                    None,
+                    Some(auto_rollback),
+                    false,
+                    trust_op_guard,
+                    deferred_agent_events,
+                    deferred_advisor_prompt,
+                ));
+            }
+        };
+        self.auto.mark_trust_file_authoritative();
+        {
             let mut paths = lock_value(&self.resource_paths);
             paths.trust_project = trusted;
-            paths.project_root()
+        }
+        let discovered_paths = self.resource_paths();
+        let resources = match resources::discover(&discovered_paths)
+            .map_err(|error| RuntimeError::Resource(error.to_string()))
+        {
+            Ok(res) => res,
+            Err(error) => {
+                drop(trust_lifecycle_guard);
+                return Err(rollback_all(
+                    format!("reload resources after trust change: {error}"),
+                    Some(trust_publish_report),
+                    Some(auto_rollback),
+                    false,
+                    trust_op_guard,
+                    deferred_agent_events,
+                    deferred_advisor_prompt,
+                ));
+            }
         };
-        config::set_project_trusted(&root, trusted)
-            .map_err(|error| RuntimeError::Resource(format!("record project trust: {error}")))?;
-        // A project's advisor overrides are read only while it is trusted.
-        self.advisor.reload_store(advisor::Store::load(
-            &config::agent_dir(),
-            Some(&root),
-            trusted,
-        ));
-        self.auto.reload_trust(trusted);
-        let resources = self.reload_resources()?;
-        self.sync_advisor();
-        // A project's `.mcp.json` is read only while it is trusted: its
-        // servers start now, or end.
-        if let Some(manager) = self.mcp.as_ref() {
-            let _ = manager.apply(self.load_mcp_config(), mcp::Restart::Changed);
-            self.sync_mcp();
+        // R28-P1-06 + R29-P0-04 + R30-P0-04 + R30-P1-01 + R33-P0-02: On trust revocation, reconcile
+        // live executor and advisor bindings against newly permitted global-only settings using our
+        // pre-lock `snap_catalog` and ALREADY-HELD `trust_lifecycle_guard` (zero live Catalog
+        // callbacks while `trust_op_lock` is held!). On error, atomically restore every exact
+        // in-memory snapshot!
+        if !trusted {
+            let persist_pending_revocation_state = auto_rollback.deferred_revocation_state_persist;
+            if let Err(error) = self
+                .auto
+                .reconcile_live_bindings_after_trust_revocation_with_guard_and_catalog(
+                    &snap_catalog,
+                    &self.runtime,
+                    &self.advisor,
+                    trust_lifecycle_guard,
+                    persist_pending_revocation_state,
+                )
+            {
+                return Err(rollback_all(
+                    format!("reconcile live bindings after trust revocation: {error}"),
+                    Some(trust_publish_report),
+                    Some(auto_rollback),
+                    true,
+                    trust_op_guard,
+                    deferred_agent_events,
+                    deferred_advisor_prompt,
+                ));
+            }
+        } else {
+            drop(trust_lifecycle_guard);
+        }
+        let my_trust_gen = self
+            .trust_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        // Publish discovered resources & prompt strictly AFTER releasing `trust_lifecycle_guard`,
+        // while STILL holding `trust_op_guard` and checking `trust_generation` so a concurrent
+        // revocation can NEVER be overwritten by an older grant!
+        let explicit = lock_value(&self.explicit_system_prompt).clone();
+        let tool_names = self
+            .runtime
+            .agent()
+            .state()
+            .tools
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        let system_prompt = resources.build_system_prompt(
+            &explicit,
+            &discovered_paths.workspace,
+            tool_names.iter(),
+        );
+        if self
+            .trust_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == my_trust_gen
+        {
+            self.advisor
+                .set_project_instructions(project_instructions(&resources));
+            let _ = self.apply_resource_system_prompt(system_prompt);
+            *lock_resources(&self.resources) = resources.clone();
+            self.sync_advisor_without_catalog_refresh();
+            // A project's `.mcp.json` is read only while it is trusted: its
+            // servers start now, or end. Uses `preloaded_mcp` expanded strictly before acquiring
+            // `trust_op_lock` so zero live Catalog callbacks execute under `trust_op_lock`.
+            if let (Some(manager), Some(loaded)) = (self.mcp.as_ref(), preloaded_mcp) {
+                let _ = manager.apply(loaded, mcp::Restart::Changed);
+                self.sync_mcp();
+            }
+        }
+        // R33-P0-02 + R34-P0-08B + R35-P0-04: Release `trust_op_guard` BEFORE flushing deferred
+        // Agent event listeners, Advisor prompt appliers, or Catalog target refresh callbacks!
+        deferred_agent_events.commit();
+        drop(trust_op_guard);
+        deferred_agent_events.flush();
+        deferred_advisor_prompt.flush();
+        self.advisor.refresh_target();
+        if let Some(reason) = grant_published_revert_failed_reason {
+            self.auto.install_transition_recovery_pause(reason);
+        }
+        if let Some(warn) = trust_dir_sync_warning {
+            self.runtime.notice_sender().push("Trust", warn);
         }
         Ok(resources)
     }
@@ -1142,7 +1700,9 @@ pub fn prepare_session_with_advisor(
     let agent_dir = config.agent_dir.clone().unwrap_or_else(config::agent_dir);
     let mut resource_paths = ResourcePaths::new(&cwd, agent_dir.clone())
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
-    resource_paths.trust_project = config::is_project_trusted(&resource_paths.project_root());
+    let trust_list = config::trusted_projects_path_in(&agent_dir);
+    resource_paths.trust_project =
+        config::is_project_trusted_in(&trust_list, &resource_paths.project_root());
     let resources = resources::discover(&resource_paths)
         .map_err(|error| RuntimeError::Resource(error.to_string()))?;
 
@@ -1368,24 +1928,27 @@ pub fn prepare_session_with_advisor(
     }
     let ralph = ralph_store
         .map(|store| {
-            let system_prompt_sync: ralph_runtime::SystemPromptSync = planner.as_ref().map_or_else(
-                || {
-                    let agent = runtime.agent().clone();
-                    Arc::new(move |prompt| agent.set_system_prompt(prompt))
-                },
-                planner_runtime::PlannerRuntime::system_prompt_sync,
-            );
+            let system_prompt_sync: ralph_runtime::VersionedSystemPromptSync =
+                planner.as_ref().map_or_else(
+                    || {
+                        let agent = runtime.agent().clone();
+                        Arc::new(move |prompt_gen, prompt| {
+                            agent.set_system_prompt_for_generation(prompt_gen, prompt)
+                        })
+                    },
+                    planner_runtime::PlannerRuntime::system_prompt_sync_versioned,
+                );
             // On a coding agent the loop decides at each turn's end whether
             // the work goes on, and asks the advisor's policy as it does:
             // the advisor leaves that turn's end to it.
             let probe = store.clone();
             advisor.set_loop_probe(Arc::new(move || {
                 matches!(
-                    probe.current(),
+                    probe.current_owned_readonly(),
                     Ok(Some(state)) if state.status == ralph::LoopStatus::Active
                 )
             }));
-            ralph_runtime::RalphRuntime::attach(
+            ralph_runtime::RalphRuntime::attach_versioned(
                 &runtime,
                 store,
                 system_prompt.clone(),
@@ -1396,7 +1959,8 @@ pub fn prepare_session_with_advisor(
         .transpose()
         .map_err(|error| RuntimeError::Session(format!("initialize Ralph: {error}")))?;
 
-    advisor.set_prompt_applier(advisor_prompt_applier(
+    advisor.bind_prompt_agent(runtime.agent().clone());
+    advisor.set_versioned_prompt_applier(advisor_prompt_applier_versioned(
         runtime.agent(),
         planner.as_ref(),
         ralph.as_ref(),
@@ -1415,7 +1979,49 @@ pub fn prepare_session_with_advisor(
     advisor.set_activity_tracker(activity.clone());
     let background = crate::background::BackgroundJobManager::new();
     let project_root = resource_paths.project_root().to_path_buf();
-    let auto = crate::auto_runtime::AutoRuntime::new_with_tracking(
+    let startup_seq_replies = runtime.agent().sequenced_executor_replies_snapshot();
+    let attached_session_id = runtime.id();
+    let attached_session_path = runtime.handle().map(|h| h.path);
+    let attached_session_repaired_or_skipped = runtime.startup_repaired_or_skipped();
+    // R37-P0-01 + R39-P0-01: Allocate ONE unique runtime transition-owner token, acquire the
+    // continuous cross-process owner lock under THAT token BEFORE constructing `AutoRuntime`, and
+    // pass the exact token into `AutoRuntime` so nested startup/recovery/state saves share the
+    // exact runtime owner capability while strictly blocking concurrent peer processes/runtimes!
+    let startup_owner_token = crate::auto_lifecycle::allocate_transition_owner_token();
+    let (_startup_tx_owner_lock, startup_owner_state) = if config.auto_read_only {
+        (
+            None,
+            crate::auto_runtime::StartupOwnerGuardState::AcquireHere,
+        )
+    } else {
+        match crate::auto_lifecycle::try_lock_transition_owner_for(
+            &agent_dir,
+            &project_root,
+            startup_owner_token,
+        ) {
+            Ok(Some(guard)) => (
+                Some(guard),
+                crate::auto_runtime::StartupOwnerGuardState::HeldByCaller(startup_owner_token),
+            ),
+            Ok(None) => (
+                None,
+                crate::auto_runtime::StartupOwnerGuardState::ContendedByPeer,
+            ),
+            Err(err) => (
+                None,
+                crate::auto_runtime::StartupOwnerGuardState::LockCheckFailed(err),
+            ),
+        }
+    };
+    let attached_sids: Vec<&str> = attached_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect();
+    let startup_advisor_gates =
+        advisor.hardening_gate_observation_for_hardening(&[], true, &attached_sids, 0);
+    let auto = crate::auto_runtime::AutoRuntime::new_with_startup_owner_guard(
         agent_dir,
         project_root,
         cwd.clone(),
@@ -1427,13 +2033,151 @@ pub fn prepare_session_with_advisor(
         config.auto_mode,
         activity.clone(),
         background.clone(),
+        config.auto_read_only,
+        Some(startup_seq_replies),
+        attached_session_id.as_deref(),
+        attached_session_path.as_deref(),
+        attached_session_repaired_or_skipped,
+        !config.no_session,
+        startup_owner_state,
+        Some(&startup_advisor_gates),
     );
+    auto.set_startup_model_from_flag(config.model_from_flag);
+    auto.set_advisor_evidence_sync(advisor.evidence_sync_handle());
+    if !config.auto_read_only && !auto.startup_writes_deferred() {
+        auto.reconcile_pending_compaction_recording_with_owner(&runtime, true);
+        auto.reconcile_quarantined_external_sessions_with_owner(true);
+        auto.reconcile_ralph_ownership_after_recovery_with_owner(ralph.as_ref(), true);
+    }
+    auto.sync_advisor_review_evidence(&advisor);
+    auto.set_advisor_mission_scope_sync(advisor.mission_scope_sync_handle());
+    auto.sync_advisor_mission_scope(&advisor);
+    // R23-P2-01: Strict read-only status sessions MUST NOT create journal directories or lock files!
+    if !config.auto_read_only {
+        advisor.attach_accounting_journal(
+            auto.agent_dir().to_path_buf(),
+            auto.workspace_root().to_path_buf(),
+            auto.advisor_accounting_hwm(),
+        );
+    }
+    {
+        // R11-02 (Round 17): Immediately persist failed advisor accounting journal fallback
+        // events alongside `accounting_recovery_blocker` in workspace state so a crash before
+        // sync or journal repair NEVER loses advisor/arbitrator expenditure!
+        let auto_adv_err = auto.clone();
+        advisor.set_accounting_journal_error_hook(Some(Arc::new(move |ev, err| {
+            auto_adv_err.record_advisor_journal_fallback(ev, err);
+        })));
+    }
+    {
+        let auto_bound = auto.clone();
+        advisor.set_mission_boundary_guard(Some(Arc::new(move |path| {
+            auto_bound.check_mission_workspace_boundary(path)
+        })));
+    }
+    {
+        // R7-12 + R10-04: Gate every advisor AND arbitrator attempt against their distinct
+        // live Auto Mode budgets with atomic in-flight reservation!
+        let auto_budget = auto.clone();
+        advisor.set_attempt_budget_gate(Some(Arc::new(
+            move |target, prior_calls, usage, billing_kind, reserve| {
+                auto_budget.check_advisor_attempt_budget(
+                    target,
+                    prior_calls,
+                    usage,
+                    billing_kind,
+                    reserve,
+                )
+            },
+        )));
+        let auto_arb_budget = auto.clone();
+        advisor.set_arbitrator_attempt_budget_gate(Some(Arc::new(
+            move |target, prior_calls, usage, billing_kind, reserve| {
+                auto_arb_budget.check_arbitrator_attempt_budget(
+                    target,
+                    prior_calls,
+                    usage,
+                    billing_kind,
+                    reserve,
+                )
+            },
+        )));
+    }
+    if let Some(ref ralph_rt) = ralph {
+        // R7-01 + R10-01: Enforce mission-scope authorization on exact immutable queued Ralph
+        // iteration payloads BEFORE `next_iteration` advances or queues follow-ups!
+        let auto_dispatch = auto.clone();
+        ralph_rt.set_dispatch_guard(Some(Arc::new(move |payload, auto_owned| {
+            let cancel = crate::agent::CancellationToken::default();
+            auto_dispatch
+                .authorize_final_ralph_dispatch_with_provenance(payload, auto_owned, &cancel)
+        })));
+    }
+    if let Some(ref dispute) = auto.state_snapshot().pending_arbitration_dispute {
+        advisor.restore_pending_standoff_arbitration(dispute);
+    }
     if let Some(bridge) = crate::agents::bridge() {
         bridge.set_background_wait(std::time::Duration::from_secs(
             auto.settings().background_max_wait_seconds,
         ));
     }
     let _runtime_sub = {
+        fn extract_git_edit_paths(
+            tool_name: &str,
+            arguments: &std::collections::BTreeMap<String, serde_json::Value>,
+        ) -> Vec<String> {
+            let tool_lower = tool_name.to_ascii_lowercase();
+            let is_edit_tool = matches!(
+                tool_lower.as_str(),
+                "write"
+                    | "edit"
+                    | "multiedit"
+                    | "notebookedit"
+                    | "patch"
+                    | "apply_patch"
+                    | "create_file"
+                    | "write_file"
+                    | "edit_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            ) || tool_lower.ends_with("_write")
+                || tool_lower.ends_with("_edit")
+                || tool_lower.ends_with("_multiedit")
+                || tool_lower.contains("file_change")
+                || tool_lower.contains("filechange");
+            if !is_edit_tool {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for key in [
+                "path",
+                "file_path",
+                "filePath",
+                "target_file",
+                "TargetFile",
+                "filename",
+                "notebook_path",
+            ] {
+                if let Some(p) = arguments.get(key).and_then(serde_json::Value::as_str)
+                    && !p.trim().is_empty()
+                {
+                    out.push(p.trim().to_owned());
+                }
+            }
+            if let Some(files) = arguments.get("files").and_then(serde_json::Value::as_array) {
+                for item in files {
+                    if let Some(p) = item.as_str().or_else(|| {
+                        item.get("path")
+                            .or_else(|| item.get("file_path"))
+                            .and_then(serde_json::Value::as_str)
+                    }) && !p.trim().is_empty()
+                    {
+                        out.push(p.trim().to_owned());
+                    }
+                }
+            }
+            out
+        }
         let act = activity.clone();
         let bg = background.clone();
         let auto_ref = auto.clone();
@@ -1473,31 +2217,53 @@ pub fn prepare_session_with_advisor(
                             None,
                         );
                     }
+                    // B01: Validate previously agent-owned paths BEFORE a subsequent
+                    // editing tool executes so intervening human edits are permanently
+                    // detected and marked ambiguous!
+                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
+                        let cancel = agent_ref.run_cancellation();
+                        for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
+                            auto_ref.validate_git_pre_edit_cancellable(Path::new(&p), Some(&cancel));
+                        }
+                    }
                 }
                 agent::EventKind::ToolExecutionEnd => {
                     // Record agent-owned modified paths for deterministic Git provenance.
+                    // R6-10: Prefer exact preimage/postimage fingerprints captured inside
+                    // `FILE_MUTATIONS` lock by `tools.rs` so intervening pre-read and
+                    // post-write external modifications are NEVER absorbed as agent-owned!
                     if !event.is_error
                         && auto_ref.settings().git.mode
                             != crate::git_auto::GitAutomationMode::Manual
                     {
-                        let tool_lower = event.tool_name.to_ascii_lowercase();
-                        let is_edit_tool = matches!(
-                            tool_lower.as_str(),
-                            "write" | "edit" | "patch" | "apply_patch" | "create_file"
-                        ) || tool_lower.ends_with("_write")
-                            || tool_lower.ends_with("_edit")
-                            || tool_lower.ends_with("_multiedit")
-                            || tool_lower.contains("file_change")
-                            || tool_lower.contains("filechange");
-                        if is_edit_tool {
-                            for key in ["path", "file_path", "filePath", "target_file", "filename"]
-                            {
-                                if let Some(p) =
-                                    event.arguments.get(key).and_then(serde_json::Value::as_str)
-                                    && !p.trim().is_empty()
-                                {
-                                    auto_ref.record_git_agent_edit(Path::new(p.trim()));
-                                }
+                        let exact_prov = event
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.details.as_ref())
+                            .and_then(|d| d.get("gitProvenance"))
+                            .and_then(|gp| {
+                                let p = gp.get("path")?.as_str()?;
+                                let pre = gp.get("preFingerprint")?.as_str()?;
+                                let pre_existed =
+                                    gp.get("preExisted").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                                let post = gp.get("postFingerprint")?.as_str()?;
+                                Some((p.to_owned(), pre.to_owned(), pre_existed, post.to_owned()))
+                            });
+                        let cancel = agent_ref.run_cancellation();
+                        if let Some((path_s, pre_fp, pre_existed, post_fp)) = exact_prov {
+                            auto_ref.record_git_exact_agent_edit_cancellable(
+                                Path::new(&path_s),
+                                &pre_fp,
+                                pre_existed,
+                                &post_fp,
+                                Some(&cancel),
+                            );
+                        } else {
+                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
+                                auto_ref.record_git_agent_edit_cancellable(
+                                    Path::new(&p),
+                                    Some(&cancel),
+                                );
                             }
                         }
                     }
@@ -1632,6 +2398,31 @@ pub fn prepare_session_with_advisor(
             }
         })
     };
+    // R9-01: Install engine-level final executor authorization boundary on `runtime.agent()`
+    // so EVERY executor send (prompts, streaming steering, `/steer`, `/followup`, queued
+    // follow-ups, interactive workers, and merged dispatches) passes scope & block checks!
+    {
+        let auto_send_guard = auto.clone();
+        runtime
+            .agent()
+            .set_before_executor_send(Some(Arc::new(move |pending, cancel| {
+                auto_send_guard.authorize_pending_executor_messages(pending, cancel)
+            })));
+        // R10-01 + R11-02: Install per-provider-request admission & executor/audit/specialist
+        // budget gate so mission scope/policy changes AND post-tool continuations inside a
+        // single turn are atomically enforced immediately before `responder(...)`!
+        let auto_req_budget = auto.clone();
+        runtime.agent().set_before_provider_request(Some(Arc::new(
+            move |model, auth, expected_binding, session_id, _cancel| {
+                auto_req_budget.check_and_reserve_executor_request_with_binding(
+                    model,
+                    auth,
+                    expected_binding,
+                    Some(session_id),
+                )
+            },
+        )));
+    }
     let prepared = PreparedSession {
         activity,
         background,
@@ -1645,6 +2436,8 @@ pub fn prepare_session_with_advisor(
         workspace,
         resource_paths: Mutex::new(resource_paths),
         resources: Mutex::new(resources),
+        trust_op_lock: Mutex::new(()),
+        trust_generation: std::sync::atomic::AtomicU64::new(0),
         explicit_system_prompt: Mutex::new(config.system_prompt.clone()),
         config,
         catalog: catalog.clone(),
@@ -1668,9 +2461,15 @@ pub fn prepare_session_with_advisor(
     ) && (st_initial.task_id > 0
         || !st_initial.active_profile.is_empty()
         || st_initial.active_audit.is_some());
+    // R36-P0-01 + R36-P1-09: Carry BOTH startup transition-owner fencing (`startup_writes_deferred`)
+    // AND mixed-config safe-mode enforcement (`startup_safe_mode_forced`) through complete session
+    // preparation so resumed-session startup can NEVER write through a live transition owner OR
+    // silently reactivate `Full` mode while conflicting configuration markers remain unresolved!
     if (prepared.config.continue_session || prepared.config.session_ref.is_some())
         && prepared.config.auto_mode.is_none()
         && has_active_mission
+        && !prepared.auto.startup_writes_deferred()
+        && !prepared.auto.startup_safe_mode_forced()
     {
         // Restore the previously authorized mission mode when resuming that
         // mission — even if the global default differs (e.g. Assisted default
@@ -1678,10 +2477,20 @@ pub fn prepare_session_with_advisor(
         // Manual/Assisted choice when global is Full Auto). Never silently
         // elevate autonomy when no prior authorized mode was persisted unless
         // recovering a legacy pre-2.3.4 active mission opened under Manual.
-        let restore_target = match st_initial.last_effective_mode {
-            Some(saved_mode) if saved_mode != prepared.auto.mode() => Some(saved_mode),
-            None if !prepared.auto.is_active() => Some(crate::auto_config::OperatingMode::Full),
-            _ => None,
+        // R30-P0-04 + R31-P0-04A: Use the single centralized resumed-mode trust predicate shared
+        // with `PreparedSession::change_session_with_btw()` so untrusted project modes are NEVER
+        // restored on startup OR interactive session switch!
+        let trust_allows_resumed_mode = prepared
+            .auto
+            .is_saved_mode_authorized_for_resume(&st_initial);
+        let restore_target = if !trust_allows_resumed_mode {
+            None
+        } else {
+            match st_initial.last_effective_mode {
+                Some(saved_mode) if saved_mode != prepared.auto.mode() => Some(saved_mode),
+                None if !prepared.auto.is_active() => Some(crate::auto_config::OperatingMode::Full),
+                _ => None,
+            }
         };
         if let Some(restored) = restore_target {
             prepared
@@ -1715,62 +2524,15 @@ pub fn prepare_session_with_advisor(
 
     if prepared.auto.is_active() && !prepared.config.auto_cli_management {
         let st = prepared.auto.state_snapshot();
-        if !st.active_profile.is_empty() {
-            if !prepared.config.model_from_flag {
-                let effective_phase = match (st.phase, st.pre_pause_phase) {
-                    (
-                        crate::auto_lifecycle::LifecyclePhase::Paused
-                        | crate::auto_lifecycle::LifecyclePhase::Blocked,
-                        Some(prev),
-                    ) => prev,
-                    (p, _) => p,
-                };
-                let stage1_already_completed = effective_phase
-                    == crate::auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-                    && st
-                        .active_audit
-                        .as_ref()
-                        .is_some_and(crate::auto_lifecycle::AuditResultRecord::is_completed_stage1);
-                let drift = prepared
-                    .auto
-                    .detect_profile_drift(&prepared.runtime, &prepared.advisor);
-                let mismatch_recovery = prepared.auto.mismatched_profile_phase_recovery_notice();
-                if mismatch_recovery.is_some() {
-                    // Defer to safe-boundary StartupReconcile / `/auto resume`
-                    // so we do NOT re-apply an incompatible profile (e.g. `audit`
-                    // during Hardening) at startup.
-                } else if drift.affects_audit_independence() && !stage1_already_completed {
-                    let msg = format!(
-                        "Profile drift detected during active audit — configured: {}, persisted session: {}. Mission paused to preserve audit independence (will not silently mix auditors or fall back to metered billing). Run `/auto profile reapply --resume` (or `goshcoder auto profile reapply`) to archive incomplete evidence and restart Independent Audit Stage 1 cleanly.",
-                        drift.configured_executor, drift.effective_executor
-                    );
-                    if !st.paused {
-                        prepared.auto.pause(Some(msg.clone()));
-                    }
-                    prepared
-                        .runtime
-                        .notice_sender()
-                        .push(crate::auto_runtime::NOTICE_KIND, msg);
-                } else if let Err(err) = prepared.auto.apply_active_profile(
+        if !st.active_profile.is_empty() && !prepared.auto.startup_writes_deferred() {
+            prepared
+                .auto
+                .enforce_startup_profile_and_audit_independence(
                     &prepared.runtime,
                     &prepared.advisor,
                     &|| prepared.sync_auto_runtime(),
-                ) {
-                    let msg = format!(
-                        "Configured profile `{}` failed validation ({err}); pausing without silently falling back to the previous provider or metered billing.",
-                        st.active_profile
-                    );
-                    if !st.paused {
-                        prepared.auto.pause(Some(msg.clone()));
-                    }
-                    prepared
-                        .runtime
-                        .notice_sender()
-                        .push(crate::auto_runtime::NOTICE_KIND, msg);
-                }
-            } else if let Some(prof) = prepared.auto.settings().profiles.get(&st.active_profile) {
-                let _ = prepared.advisor.apply_profile_override(prof);
-            }
+                    prepared.config.model_from_flag,
+                );
         }
         if let Some(notice) = st.inconsistent_audit_notice {
             prepared
@@ -1804,13 +2566,14 @@ pub fn prepare_session_with_advisor(
         }
     }
     prepared.sync_auto_runtime();
-    if !prepared.config.no_session {
+    if !prepared.config.no_session && !prepared.auto.startup_writes_deferred() {
         prepared.auto.sync_live_snapshot(
             &prepared.runtime,
             &prepared.advisor,
             prepared.ralph.as_ref(),
         );
     }
+    drop(_startup_tx_owner_lock);
     Ok(prepared)
 }
 
@@ -1839,8 +2602,9 @@ fn tool_sink(
                     .collect::<BTreeSet<_>>();
                 current.extend(
                     tools
-                        .into_iter()
-                        .filter(|tool| names.insert(tool.name.clone())),
+                        .iter()
+                        .filter(|tool| names.insert(tool.name.clone()))
+                        .cloned(),
                 );
             });
         }),
@@ -1864,28 +2628,38 @@ fn project_instructions(resources: &ResourceSet) -> Vec<(String, String)> {
 /// [`PreparedSession::apply_resource_system_prompt`] has always used, and
 /// straight to the agent otherwise. A callback, because a compaction on the
 /// agent's thread has to be able to re-apply the prompt too.
-fn advisor_prompt_applier(
+/// R37-P0-06: Generation-stamped prompt applier routing Advisor's composed prompt through
+/// Planner, Ralph, and `Agent::set_system_prompt_for_generation` under one monotonic generation.
+fn advisor_prompt_applier_versioned(
     agent: &agent::Agent,
     planner: Option<&planner_runtime::PlannerRuntime>,
     ralph: Option<&ralph_runtime::RalphRuntime>,
-) -> advisor_runtime::PromptApplier {
-    let planner = planner.map(planner_runtime::PlannerRuntime::base_prompt_setter);
-    let ralph = ralph.map(ralph_runtime::RalphRuntime::base_prompt_setter);
+) -> advisor_runtime::VersionedPromptApplier {
+    let planner = planner.map(planner_runtime::PlannerRuntime::base_prompt_setter_versioned);
+    let ralph = ralph.map(ralph_runtime::RalphRuntime::base_prompt_setter_versioned);
     let agent = agent.clone();
-    Arc::new(move |prompt: String| {
+    Arc::new(move |prompt_gen: u64, prompt: String| {
         if let Some(planner) = planner.as_ref() {
-            planner(prompt.clone());
+            planner(prompt_gen, prompt.clone());
         }
         if let Some(ralph) = ralph.as_ref() {
-            ralph(prompt);
+            ralph(prompt_gen, prompt);
         } else if planner.is_none() {
-            agent.set_system_prompt(prompt);
+            let _ = agent.set_system_prompt_for_generation(prompt_gen, prompt);
         }
     })
 }
 
 impl Drop for PreparedSession {
     fn drop(&mut self) {
+        // R7-13 + R7-12 + R7-01 + R9-01: Explicitly break ALL cross-runtime callbacks on session teardown.
+        self.runtime.agent().set_before_executor_send(None);
+        self.advisor.set_mission_boundary_guard(None);
+        self.advisor.set_attempt_budget_gate(None);
+        self.advisor.set_arbitrator_attempt_budget_gate(None);
+        if let Some(ref ralph_rt) = self.ralph {
+            ralph_rt.set_dispatch_guard(None);
+        }
         self.auto.clear_live_snapshot();
         if let Some(desktop) = self.desktop.take() {
             desktop.close();
@@ -1908,6 +2682,11 @@ impl PreparedSession {
     /// the host.
     fn load_mcp_config(&self) -> mcp_config::Loaded {
         let resources = self.resource_paths();
+        self.load_mcp_config_for_trust(resources.trust_project)
+    }
+
+    fn load_mcp_config_for_trust(&self, project_trusted: bool) -> mcp_config::Loaded {
+        let resources = self.resource_paths();
         let paths = mcp_config::Paths {
             user_file: self
                 .catalog
@@ -1917,7 +2696,7 @@ impl PreparedSession {
                 .map(|directory| directory.join(mcp_config::USER_FILE)),
             workspace: self.cwd.clone(),
             project_root: resources.project_root(),
-            project_trusted: resources.trust_project,
+            project_trusted,
         };
         mcp_config::load(&paths, &|name| self.catalog.environment_value(name))
     }
@@ -2023,11 +2802,32 @@ impl PreparedSession {
         let Some(manager) = self.mcp.as_ref() else {
             return Err(MCP_OFF.to_owned());
         };
-        let restarted = manager.apply(
-            self.load_mcp_config(),
-            name.map_or(mcp::Restart::All, mcp::Restart::Named),
-        );
-        self.sync_mcp();
+        // R32-P0-06 + R33-P0-02: Load/expand MCP config strictly OUTSIDE `trust_op_lock` (zero
+        // live Catalog callbacks under `trust_op_lock`!), then participate in `trust_op_lock` +
+        // `trust_generation` validation across `manager.apply` and `sync_mcp()` so a stale
+        // pre-revocation reconnect can NEVER re-enable revoked project `.mcp.json` servers!
+        let restarted = loop {
+            let trust_gen_before = self
+                .trust_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            let paths_before = self.resource_paths();
+            self.ensure_trusted_project_root_not_drifted(&paths_before, "reconnect MCP servers")?;
+            let loaded = self.load_mcp_config();
+            let _trust_guard = TrustOpLockGuard::lock(&self.trust_op_lock);
+            if self
+                .trust_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != trust_gen_before
+            {
+                drop(_trust_guard);
+                continue;
+            }
+            let paths_now = self.resource_paths();
+            self.ensure_trusted_project_root_not_drifted(&paths_now, "reconnect MCP servers")?;
+            let res = manager.apply(loaded, name.map_or(mcp::Restart::All, mcp::Restart::Named));
+            self.sync_mcp();
+            break res;
+        };
         restarted?;
         let said = if !manager.is_started() {
             "The configuration was read again. Nothing is started here while a coding agent does the work.".to_owned()

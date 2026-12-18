@@ -347,9 +347,9 @@ pub fn user_message(
     }
     blocks.extend(images.into_iter().map(llm::ContentBlock::Image));
     llm::Message::User(llm::UserMessage {
-        role: "user".to_owned(),
         content: llm::UserContent::Blocks(blocks),
         timestamp: at,
+        ..llm::UserMessage::text("", at)
     })
 }
 

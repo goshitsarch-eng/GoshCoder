@@ -34,6 +34,77 @@ use sha2::{Digest, Sha256};
 
 static SEQ: AtomicU32 = AtomicU32::new(1);
 
+fn canonical_audit_content_hash(audit: &Value) -> String {
+    let str_field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let str_vec = |v: &Value, k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let confirmed: Vec<Value> = audit
+        .get("confirmedFindings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    json!({
+                        "findingId": str_field(f, "findingId"),
+                        "severity": str_field(f, "severity"),
+                        "summary": str_field(f, "summary"),
+                        "affectedComponents": str_vec(f, "affectedComponents"),
+                        "evidence": str_field(f, "evidence"),
+                        "requiredCorrectiveWork": str_field(f, "requiredCorrectiveWork"),
+                        "verificationRequirements": str_vec(f, "verificationRequirements"),
+                        "confirmed": f.get("confirmed").and_then(Value::as_bool).unwrap_or(true),
+                        "blocking": f.get("blocking").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let suspected: Vec<Value> = audit
+        .get("suspectedFindings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    json!({
+                        "findingId": str_field(f, "findingId"),
+                        "severity": str_field(f, "severity"),
+                        "summary": str_field(f, "summary"),
+                        "affectedComponents": str_vec(f, "affectedComponents"),
+                        "evidence": str_field(f, "evidence"),
+                        "requiredCorrectiveWork": str_field(f, "requiredCorrectiveWork"),
+                        "verificationRequirements": str_vec(f, "verificationRequirements"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let canonical = json!({
+        "auditId": str_field(audit, "auditId"),
+        "stage": audit.get("stage").and_then(Value::as_u64).unwrap_or(1) as u8,
+        "sourceRevision": str_field(audit, "sourceRevision"),
+        "status": str_field(audit, "status"),
+        "requiresHardening": audit.get("requiresHardening").and_then(Value::as_bool).unwrap_or(false),
+        "scopeReviewed": str_vec(audit, "scopeReviewed"),
+        "confirmedFindings": confirmed,
+        "suspectedFindings": suspected,
+        "roadmapRecommendations": str_vec(audit, "roadmapRecommendations"),
+        "requiredCorrectiveWork": str_vec(audit, "requiredCorrectiveWork"),
+        "verificationRequirements": str_vec(audit, "verificationRequirements"),
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn goshcoder_bin() -> PathBuf {
     std::env::var_os("GOSHCODER_TEST_BIN")
         .map(PathBuf::from)
@@ -2473,14 +2544,15 @@ fn s08_s09_s10_s11_s12_advisor_association_missing_unrelated_matching_revise_and
         sb.write_session_jsonl("goshdos-s10", "codex-cli", "default", "xhigh", &[]);
         // Seed Stage 1 WITH matching valid `advisorApproval` bound to `audit-1-5`, stage 1, rev 1, matching hash!
         let mut s10_state = exact_goshdos_234_state(&head);
-        s10_state["activeAudit"]["contentHash"] = json!("sha256-exact-stage1-rev1");
+        let s10_hash = canonical_audit_content_hash(&s10_state["activeAudit"]);
+        s10_state["activeAudit"]["contentHash"] = json!(s10_hash);
         s10_state["activeAudit"]["advisorReviewCompleted"] = json!(true);
         s10_state["activeAudit"]["advisorReviewConsultationId"] = json!(42);
         s10_state["activeAudit"]["advisorApproval"] = json!({
             "auditId": "audit-1-5",
             "stage": 1,
             "resultRevision": 1,
-            "contentHash": "sha256-exact-stage1-rev1",
+            "contentHash": s10_hash,
             "advisorIdentity": "claude-code/opus",
             "consultationId": 42,
             "reviewPurpose": "audit-stage-1-review",
@@ -2654,13 +2726,14 @@ fn s08_s09_s10_s11_s12_advisor_association_missing_unrelated_matching_revise_and
         );
         let mut approved_s1 = exact_goshdos_234_state(&head_neg);
         approved_s1["mode"] = json!("manual");
-        approved_s1["activeAudit"]["contentHash"] = json!("old-hash-rev1");
+        let old_s1_hash = canonical_audit_content_hash(&approved_s1["activeAudit"]);
+        approved_s1["activeAudit"]["contentHash"] = json!(old_s1_hash);
         approved_s1["activeAudit"]["advisorReviewCompleted"] = json!(true);
         approved_s1["activeAudit"]["advisorApproval"] = json!({
             "auditId": "audit-1-5",
             "stage": 1,
             "resultRevision": 1,
-            "contentHash": "old-hash-rev1",
+            "contentHash": old_s1_hash,
             "advisorIdentity": "claude-code/opus",
             "consultationId": 10,
             "reviewPurpose": "audit-stage-1-review",
@@ -2977,6 +3050,36 @@ fn s17_s18_s19_s20_jev_low_confidence_timeout_malformed_429_503() {
         } else {
             json!([])
         };
+        let mut active_audit_s2 = json!({
+            "auditId": "audit-1-1",
+            "stage": 2,
+            "status": if blocking_stage2 { "completed-with-confirmed-findings" } else { "completed-clean" },
+            "startedAtMs": 1797156000000i64,
+            "completedAtMs": 1797156020000i64,
+            "scopeReviewed": ["src/nvme.rs"],
+            "confirmedFindings": findings,
+            "suspectedFindings": [],
+            "roadmapRecommendations": [],
+            "requiresHardening": blocking_stage2,
+            "submittedVia": "mcp-relay",
+            "revisionNumber": 1,
+            "advisorReviewCompleted": true,
+            "gitCommitAtAudit": head
+        });
+        let s2_hash = canonical_audit_content_hash(&active_audit_s2);
+        active_audit_s2["contentHash"] = json!(s2_hash);
+        active_audit_s2["advisorApproval"] = json!({
+            "auditId": "audit-1-1",
+            "stage": 2,
+            "resultRevision": 1,
+            "contentHash": s2_hash,
+            "advisorIdentity": "omni/opus-advisor",
+            "consultationId": 7,
+            "reviewPurpose": "audit-stage-2-review",
+            "verdict": "proceed",
+            "timestampMs": 1797156025000i64,
+            "outstandingObjections": []
+        });
         sb.write_auto_state(&json!({
             "schemaVersion": 1,
             "taskId": 1,
@@ -2987,35 +3090,7 @@ fn s17_s18_s19_s20_jev_low_confidence_timeout_malformed_429_503() {
             "originalObjective": format!("Test {label}"),
             "auditsInTask": 1,
             "auditFindings": findings,
-            "activeAudit": {
-                "auditId": "audit-1-1",
-                "stage": 2,
-                "status": if blocking_stage2 { "completed-with-confirmed-findings" } else { "completed-clean" },
-                "startedAtMs": 1797156000000i64,
-                "completedAtMs": 1797156020000i64,
-                "scopeReviewed": ["src/nvme.rs"],
-                "confirmedFindings": findings,
-                "suspectedFindings": [],
-                "roadmapRecommendations": [],
-                "requiresHardening": blocking_stage2,
-                "submittedVia": "mcp-relay",
-                "revisionNumber": 1,
-                "contentHash": "stage2-hash-v1",
-                "advisorReviewCompleted": true,
-                "advisorApproval": {
-                    "auditId": "audit-1-1",
-                    "stage": 2,
-                    "resultRevision": 1,
-                    "contentHash": "stage2-hash-v1",
-                    "advisorIdentity": "omni/opus-advisor",
-                    "consultationId": 7,
-                    "reviewPurpose": "audit-stage-2-review",
-                    "verdict": "proceed",
-                    "timestampMs": 1797156025000i64,
-                    "outstandingObjections": []
-                },
-                "gitCommitAtAudit": head
-            }
+            "activeAudit": active_audit_s2
         }));
 
         let (_ok, _out, err) = sb.run_cli(&["auto", "resume"], &[]);
@@ -4104,6 +4179,36 @@ fn s33_s34_s36_s39_ralph_activation_manual_assisted_and_anti_audit_loop() {
         );
         sb.write_session_jsonl("s34-session", "omni", "google/gemini-neon", "xhigh", &[]);
         // Clean Stage 2 with NO existing `.ralph/` directory and `ralphMissionAuthorized: false`!
+        let mut clean_s2_audit = json!({
+            "auditId": "audit-1-1",
+            "stage": 2,
+            "status": "completed-clean",
+            "startedAtMs": 1797156000000i64,
+            "completedAtMs": 1797156020000i64,
+            "scopeReviewed": ["src/nvme.rs"],
+            "confirmedFindings": [],
+            "suspectedFindings": [],
+            "roadmapRecommendations": [],
+            "requiresHardening": false,
+            "submittedVia": "mcp-relay",
+            "revisionNumber": 1,
+            "advisorReviewCompleted": true,
+            "gitCommitAtAudit": head
+        });
+        let clean_s2_hash = canonical_audit_content_hash(&clean_s2_audit);
+        clean_s2_audit["contentHash"] = json!(clean_s2_hash);
+        clean_s2_audit["advisorApproval"] = json!({
+            "auditId": "audit-1-1",
+            "stage": 2,
+            "resultRevision": 1,
+            "contentHash": clean_s2_hash,
+            "advisorIdentity": "omni/opus-advisor",
+            "consultationId": 1,
+            "reviewPurpose": "audit-stage-2-review",
+            "verdict": "proceed",
+            "timestampMs": 1797156021000i64,
+            "outstandingObjections": []
+        });
         sb.write_auto_state(&json!({
             "schemaVersion": 1,
             "taskId": 1,
@@ -4113,35 +4218,7 @@ fn s33_s34_s36_s39_ralph_activation_manual_assisted_and_anti_audit_loop() {
             "returnProfile": "sustained",
             "originalObjective": "Build GoshDOS filesystem",
             "auditsInTask": 1,
-            "activeAudit": {
-                "auditId": "audit-1-1",
-                "stage": 2,
-                "status": "completed-clean",
-                "startedAtMs": 1797156000000i64,
-                "completedAtMs": 1797156020000i64,
-                "scopeReviewed": ["src/nvme.rs"],
-                "confirmedFindings": [],
-                "suspectedFindings": [],
-                "roadmapRecommendations": [],
-                "requiresHardening": false,
-                "submittedVia": "mcp-relay",
-                "revisionNumber": 1,
-                "contentHash": "clean-s2-hash",
-                "advisorReviewCompleted": true,
-                "advisorApproval": {
-                    "auditId": "audit-1-1",
-                    "stage": 2,
-                    "resultRevision": 1,
-                    "contentHash": "clean-s2-hash",
-                    "advisorIdentity": "omni/opus-advisor",
-                    "consultationId": 1,
-                    "reviewPurpose": "audit-stage-2-review",
-                    "verdict": "proceed",
-                    "timestampMs": 1797156021000i64,
-                    "outstandingObjections": []
-                },
-                "gitCommitAtAudit": head
-            }
+            "activeAudit": clean_s2_audit
         }));
 
         let (ok, out, err) = sb.run_cli(&["auto", "resume"], &[]);
@@ -4230,13 +4307,14 @@ fn s33_s34_s36_s39_ralph_activation_manual_assisted_and_anti_audit_loop() {
         sb_ass.write_session_jsonl("s36-assisted", "omni", "google/gemini-neon", "xhigh", &[]);
         let mut ass_state = exact_goshdos_234_state(&head);
         ass_state["mode"] = json!("assisted");
-        ass_state["activeAudit"]["contentHash"] = json!("assisted-s1-hash");
+        let ass_s1_hash = canonical_audit_content_hash(&ass_state["activeAudit"]);
+        ass_state["activeAudit"]["contentHash"] = json!(ass_s1_hash);
         ass_state["activeAudit"]["advisorReviewCompleted"] = json!(true);
         ass_state["activeAudit"]["advisorApproval"] = json!({
             "auditId": "audit-1-5",
             "stage": 1,
             "resultRevision": 1,
-            "contentHash": "assisted-s1-hash",
+            "contentHash": ass_s1_hash,
             "advisorIdentity": "omni/opus-advisor",
             "consultationId": 1,
             "reviewPurpose": "audit-stage-1-review",

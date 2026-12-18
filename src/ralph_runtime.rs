@@ -56,12 +56,18 @@ pub enum Clearance {
 pub type Checkpoint =
     Arc<dyn Fn(&llm::AssistantMessage, bool) -> Clearance + Send + Sync + 'static>;
 
+/// Final dispatch authorization callback invoked on the exact immutable prompt
+/// payload and loop Auto-ownership flag BEFORE `next_iteration` advances or queues a follow-up turn
+/// (R7-01, R49A2-F06).
+pub type DispatchGuard =
+    Arc<dyn Fn(&str, bool) -> std::result::Result<(), String> + Send + Sync + 'static>;
+
 /// Turns in a row in which a coding agent did nothing before its loop is
 /// paused: asking it again is not getting the task anywhere.
 const IDLE_TURNS_BEFORE_PAUSE: u32 = 2;
 
 /// What is remembered of a loop between two turn ends.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Progress {
     /// The loop name this progress belongs to; switching loops resets it.
     loop_name: Option<String>,
@@ -106,6 +112,13 @@ impl From<ralph::RalphError> for RalphRuntimeError {
 
 pub type Result<T> = std::result::Result<T, RalphRuntimeError>;
 
+/// R37-P0-06: Generation-stamped prompt synchronizer returning `false` when `Agent` rejects a
+/// stale pre-revocation generation.
+pub(crate) type VersionedSystemPromptSync = Arc<dyn Fn(u64, String) -> bool + Send + Sync>;
+
+#[cfg(test)]
+type BeforePromptSyncHookSlot = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// Keeps a Ralph store synchronized with one live agent session.
 ///
 /// The subscription is retained for the session lifetime. It is registered
@@ -113,9 +126,12 @@ pub type Result<T> = std::result::Result<T, RalphRuntimeError>;
 /// then applies the Ralph suffix beneath the current Planner prompt layer.
 pub struct RalphRuntime {
     store: ralph::Store,
-    base_system_prompt: Arc<Mutex<String>>,
-    system_prompt_sync: SystemPromptSync,
+    base_system_prompt: Arc<Mutex<(u64, String)>>,
+    system_prompt_sync: VersionedSystemPromptSync,
     problems: ProblemReporter,
+    dispatch_guard: Arc<Mutex<Option<DispatchGuard>>>,
+    #[cfg(test)]
+    before_prompt_sync_hook: BeforePromptSyncHookSlot,
     _subscription: agent::Subscription,
 }
 
@@ -130,9 +146,29 @@ impl RalphRuntime {
         system_prompt_sync: SystemPromptSync,
         checkpoint: Option<Checkpoint>,
     ) -> Result<Self> {
+        let versioned: VersionedSystemPromptSync = Arc::new(move |_gen, prompt| {
+            system_prompt_sync(prompt);
+            true
+        });
+        Self::attach_versioned(runtime, store, base_system_prompt, versioned, checkpoint)
+    }
+
+    /// R37-P0-06: Attaches a store using a generation-stamped prompt synchronizer shared with
+    /// Advisor, Planner, and `Agent::set_system_prompt_for_generation`.
+    pub(crate) fn attach_versioned(
+        runtime: &SessionRuntime,
+        store: ralph::Store,
+        base_system_prompt: String,
+        system_prompt_sync: VersionedSystemPromptSync,
+        checkpoint: Option<Checkpoint>,
+    ) -> Result<Self> {
         let notices = runtime.notice_sender();
         let problems = ProblemReporter::new(notices.clone());
-        let base_system_prompt = Arc::new(Mutex::new(base_system_prompt));
+        let init_gen = runtime.agent().current_prompt_generation();
+        let base_system_prompt = Arc::new(Mutex::new((init_gen, base_system_prompt)));
+        let dispatch_guard = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let before_prompt_sync_hook = Arc::new(Mutex::new(None));
         let subscription = ralph_subscription(
             runtime.agent(),
             store.clone(),
@@ -141,19 +177,28 @@ impl RalphRuntime {
             notices.clone(),
             problems.clone(),
             checkpoint,
+            Arc::clone(&dispatch_guard),
+            #[cfg(test)]
+            Arc::clone(&before_prompt_sync_hook),
         );
         let integration = Self {
             store,
             base_system_prompt,
             system_prompt_sync,
             problems,
+            dispatch_guard,
+            #[cfg(test)]
+            before_prompt_sync_hook,
             _subscription: subscription,
         };
         // An unreadable store (a `.ralph` that is a file, a vanished
         // workspace) is a Ralph problem, not a reason to refuse the session:
         // the base prompt is installed and the user is told why no loop is
         // active.
-        integration.sync_agent_reporting();
+        // R38-P0-04: Startup observation MUST be strictly read-only so attaching
+        // a session never claims an unowned (`""`) loop or writes `.ralph/` before
+        // Auto transaction ownership is verified.
+        integration.sync_agent_reporting_readonly();
         // Upstream's `session_start` lists the active loops so a new session
         // knows how to take one over; this session's own loop is already
         // running, so only the others are worth a notice.
@@ -188,9 +233,22 @@ impl RalphRuntime {
         &self.store
     }
 
-    /// Returns the active loop owned by this live session, if any.
+    /// Installs (or clears) the final dispatch authorization guard checked on
+    /// exact immutable Ralph iteration payloads before queueing follow-ups (R7-01).
+    pub fn set_dispatch_guard(&self, guard: Option<DispatchGuard>) {
+        *lock(&self.dispatch_guard) = guard;
+    }
+
+    /// Returns the active loop owned by this live session without mutating `.ralph/` or claiming
+    /// unowned (`""`) loops on disk (R39-P0-08).
     pub fn current(&self) -> Result<Option<ralph::LoopState>> {
-        self.store.current().map_err(Into::into)
+        self.store.current_readonly().map_err(Into::into)
+    }
+
+    /// R37-P0-08: Read-only lookup of the active loop ALREADY owned by this live session without
+    /// mutating `.ralph/` or claiming unowned (`""`) loops on disk.
+    pub fn current_owned_readonly(&self) -> Result<Option<ralph::LoopState>> {
+        self.store.current_owned_readonly().map_err(Into::into)
     }
 
     /// Rebuilds the active agent system prompt from the raw base prompt.
@@ -203,7 +261,16 @@ impl RalphRuntime {
             &self.store,
             &self.base_system_prompt,
             &self.system_prompt_sync,
+            true,
+            #[cfg(test)]
+            &self.before_prompt_sync_hook,
         )
+    }
+
+    #[cfg(test)]
+    pub fn set_before_prompt_sync_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        let prev = std::mem::replace(&mut *lock(&self.before_prompt_sync_hook), hook);
+        drop(prev);
     }
 
     /// A callback that performs [`Self::set_base_system_prompt`] from a
@@ -214,9 +281,56 @@ impl RalphRuntime {
         let base_system_prompt = Arc::clone(&self.base_system_prompt);
         let system_prompt_sync = Arc::clone(&self.system_prompt_sync);
         let problems = self.problems.clone();
+        #[cfg(test)]
+        let hook = Arc::clone(&self.before_prompt_sync_hook);
         Arc::new(move |prompt| {
-            *lock(&base_system_prompt) = prompt;
-            sync_agent_reporting(&store, &base_system_prompt, &system_prompt_sync, &problems);
+            {
+                let mut slot = lock(&base_system_prompt);
+                slot.1 = prompt;
+            }
+            sync_agent_reporting(
+                &store,
+                &base_system_prompt,
+                &system_prompt_sync,
+                &problems,
+                true,
+                #[cfg(test)]
+                &hook,
+            );
+        })
+    }
+
+    /// R37-P0-06: Generation-stamped base-prompt updater preventing older pre-revocation updates
+    /// from overwriting `base_system_prompt` or publishing stale instructions.
+    #[must_use]
+    pub(crate) fn base_prompt_setter_versioned(&self) -> Arc<dyn Fn(u64, String) + Send + Sync> {
+        let store = self.store.clone();
+        let base_system_prompt = Arc::clone(&self.base_system_prompt);
+        let system_prompt_sync = Arc::clone(&self.system_prompt_sync);
+        let problems = self.problems.clone();
+        #[cfg(test)]
+        let hook = Arc::clone(&self.before_prompt_sync_hook);
+        Arc::new(move |prompt_gen, prompt| {
+            let accepted = {
+                let mut slot = lock(&base_system_prompt);
+                if prompt_gen >= slot.0 {
+                    *slot = (prompt_gen, prompt);
+                    true
+                } else {
+                    false
+                }
+            };
+            if accepted {
+                sync_agent_reporting(
+                    &store,
+                    &base_system_prompt,
+                    &system_prompt_sync,
+                    &problems,
+                    true,
+                    #[cfg(test)]
+                    &hook,
+                );
+            }
         })
     }
 
@@ -225,18 +339,38 @@ impl RalphRuntime {
     /// change. A store problem becomes one notice until it changes or
     /// clears, rather than a refused prompt on every turn; upstream's
     /// extension errors likewise never block a turn.
+    ///
+    /// R38-P0-04: Observation-only prompt sync MUST NEVER claim unowned (`""`)
+    /// loops on disk; explicit adoption uses `/ralph resume` or an owned loop.
     pub fn sync_agent_reporting(&self) {
         sync_agent_reporting(
             &self.store,
             &self.base_system_prompt,
             &self.system_prompt_sync,
             &self.problems,
+            true,
+            #[cfg(test)]
+            &self.before_prompt_sync_hook,
+        );
+    }
+
+    /// R37-P0-08: Synchronizes the agent prompt from this session's ALREADY-owned active loop
+    /// without mutating `.ralph/` or silently claiming an explicitly unowned (`""`) loop!
+    pub fn sync_agent_reporting_readonly(&self) {
+        sync_agent_reporting(
+            &self.store,
+            &self.base_system_prompt,
+            &self.system_prompt_sync,
+            &self.problems,
+            true,
+            #[cfg(test)]
+            &self.before_prompt_sync_hook,
         );
     }
 
     /// Replaces the prompt beneath the current Ralph and Planner layers.
     pub fn set_base_system_prompt(&self, prompt: impl Into<String>) {
-        *lock(&self.base_system_prompt) = prompt.into();
+        lock(&self.base_system_prompt).1 = prompt.into();
         self.sync_agent_reporting();
     }
 
@@ -258,36 +392,72 @@ impl RalphRuntime {
 
 fn sync_agent(
     store: &ralph::Store,
-    base_system_prompt: &Mutex<String>,
-    system_prompt_sync: &SystemPromptSync,
+    base_system_prompt: &Mutex<(u64, String)>,
+    system_prompt_sync: &VersionedSystemPromptSync,
+    readonly: bool,
+    #[cfg(test)] before_prompt_sync_hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
 ) -> Result<()> {
-    let base_system_prompt = lock(base_system_prompt).clone();
-    let current = store.current();
-    let system_prompt = match &current {
-        Ok(Some(state)) => ralph::inject_system_prompt(&base_system_prompt, state),
-        // Without a readable loop the agent still needs its base prompt,
-        // and Planner still needs to layer its own state on top of it.
-        Ok(None) | Err(_) => base_system_prompt,
-    };
-    system_prompt_sync(system_prompt);
-    current.map(|_| ()).map_err(Into::into)
+    let mut last_current_err: Option<ralph::RalphError> = None;
+    for _ in 0..4 {
+        let (prompt_gen, base) = lock(base_system_prompt).clone();
+        let current = if readonly {
+            store.current_owned_readonly()
+        } else {
+            store.current()
+        };
+        let system_prompt = match &current {
+            Ok(Some(state)) => ralph::inject_system_prompt(&base, state),
+            // Without a readable loop the agent still needs its base prompt,
+            // and Planner still needs to layer its own state on top of it.
+            Ok(None) | Err(_) => base,
+        };
+        #[cfg(test)]
+        {
+            let hook = lock(before_prompt_sync_hook).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let applied = system_prompt_sync(prompt_gen, system_prompt);
+        last_current_err = current.err();
+        if applied {
+            break;
+        }
+        let latest_gen = lock(base_system_prompt).0;
+        if latest_gen <= prompt_gen {
+            break;
+        }
+    }
+    match last_current_err {
+        Some(err) => Err(err.into()),
+        None => Ok(()),
+    }
 }
 
 fn sync_agent_reporting(
     store: &ralph::Store,
-    base_system_prompt: &Mutex<String>,
-    system_prompt_sync: &SystemPromptSync,
+    base_system_prompt: &Mutex<(u64, String)>,
+    system_prompt_sync: &VersionedSystemPromptSync,
     problems: &ProblemReporter,
+    readonly: bool,
+    #[cfg(test)] before_prompt_sync_hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
 ) {
-    let problem = sync_agent(store, base_system_prompt, system_prompt_sync)
-        .err()
-        .map(|error| {
-            let detail = error.to_string();
-            (
-                detail.clone(),
-                format!("could not read the loop store, so no loop is active: {detail}"),
-            )
-        });
+    let problem = sync_agent(
+        store,
+        base_system_prompt,
+        system_prompt_sync,
+        readonly,
+        #[cfg(test)]
+        before_prompt_sync_hook,
+    )
+    .err()
+    .map(|error| {
+        let detail = error.to_string();
+        (
+            detail.clone(),
+            format!("could not read the loop store, so no loop is active: {detail}"),
+        )
+    });
     problems.report(problem);
 }
 
@@ -312,26 +482,37 @@ impl ProblemReporter {
     /// `problem` is the error's text and the notice to show for it; `None`
     /// records that the store was read cleanly.
     fn report(&self, problem: Option<(String, String)>) {
-        let mut last = lock(&self.last);
-        match problem {
-            None => *last = None,
-            Some((key, _)) if last.as_deref() == Some(key.as_str()) => {}
-            Some((key, notice)) => {
-                self.notices.push("Ralph", notice);
-                *last = Some(key);
+        let to_push = {
+            let mut last = lock(&self.last);
+            match problem {
+                None => {
+                    *last = None;
+                    None
+                }
+                Some((key, _)) if last.as_deref() == Some(key.as_str()) => None,
+                Some((key, notice)) => {
+                    *last = Some(key);
+                    Some(notice)
+                }
             }
+        };
+        if let Some(notice) = to_push {
+            self.notices.push("Ralph", notice);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ralph_subscription(
     agent: &agent::Agent,
     store: ralph::Store,
-    base_system_prompt: Arc<Mutex<String>>,
-    system_prompt_sync: SystemPromptSync,
+    base_system_prompt: Arc<Mutex<(u64, String)>>,
+    system_prompt_sync: VersionedSystemPromptSync,
     notices: SessionNoticeSender,
     problems: ProblemReporter,
     checkpoint: Option<Checkpoint>,
+    dispatch_guard: Arc<Mutex<Option<DispatchGuard>>>,
+    #[cfg(test)] before_prompt_sync_hook: BeforePromptSyncHookSlot,
 ) -> agent::Subscription {
     let queue = agent.weak_follow_up_queue();
     let progress = Mutex::new(Progress::default());
@@ -355,19 +536,47 @@ fn ralph_subscription(
             return;
         }
 
-        let base_system_prompt = lock(&base_system_prompt).clone();
-        let mut progress = lock(&progress);
-        if let Some(step) = turn_end_step(&store, &queue, assistant, &checkpoint, &mut progress) {
+        let (mut base_gen, mut base_prompt) = lock(&base_system_prompt).clone();
+        let active_guard = lock(&dispatch_guard).clone();
+        let mut local_progress = lock(&progress).clone();
+        let step_opt = turn_end_step(
+            &store,
+            &queue,
+            assistant,
+            &checkpoint,
+            active_guard.as_ref(),
+            &mut local_progress,
+        );
+        if let Some(step) = step_opt {
+            *lock(&progress) = local_progress;
             match step {
                 Ok(Step { notice, prompt }) => {
                     problems.report(None);
                     if let Some(notice) = notice {
                         notices.push("Ralph", notice);
                     }
-                    system_prompt_sync(match prompt {
-                        Some(state) => ralph::inject_system_prompt(&base_system_prompt, &state),
-                        None => base_system_prompt,
-                    });
+                    for _ in 0..4 {
+                        let rendered = match &prompt {
+                            Some(state) => ralph::inject_system_prompt(&base_prompt, state),
+                            None => base_prompt.clone(),
+                        };
+                        #[cfg(test)]
+                        {
+                            let hook = lock(&before_prompt_sync_hook).take();
+                            if let Some(hook) = hook {
+                                hook();
+                            }
+                        }
+                        if system_prompt_sync(base_gen, rendered) {
+                            break;
+                        }
+                        let (next_gen, next_base) = lock(&base_system_prompt).clone();
+                        if next_gen <= base_gen {
+                            break;
+                        }
+                        base_gen = next_gen;
+                        base_prompt = next_base;
+                    }
                 }
                 Err(error) => {
                     let detail = error.to_string();
@@ -379,14 +588,41 @@ fn ralph_subscription(
             }
             return;
         }
-        match store.prepare_next_turn(&base_system_prompt, assistant) {
+        *lock(&progress) = local_progress;
+        match store.prepare_next_turn_owned(&base_prompt, assistant) {
             Ok(preparation) => {
+                if preparation.completed && preparation.active_loop.is_some() {
+                    *lock(&progress) = Progress::default();
+                }
                 problems.report(None);
-                system_prompt_sync(preparation.system_prompt);
+                let mut rendered = preparation.system_prompt;
+                for _ in 0..4 {
+                    #[cfg(test)]
+                    {
+                        let hook = lock(&before_prompt_sync_hook).take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
+                    }
+                    if system_prompt_sync(base_gen, rendered) {
+                        break;
+                    }
+                    let (next_gen, next_base) = lock(&base_system_prompt).clone();
+                    if next_gen <= base_gen {
+                        break;
+                    }
+                    base_gen = next_gen;
+                    base_prompt = next_base;
+                    rendered = match preparation.active_loop.as_ref() {
+                        Some(state) if !preparation.completed => {
+                            ralph::inject_system_prompt(&base_prompt, state)
+                        }
+                        _ => base_prompt.clone(),
+                    };
+                }
                 if preparation.completed
                     && let Some(state) = preparation.active_loop
                 {
-                    *progress = Progress::default();
                     notices.push(
                         "Ralph",
                         format!(
@@ -425,9 +661,10 @@ fn turn_end_step(
     queue: &agent::WeakFollowUpQueue,
     assistant: &llm::AssistantMessage,
     checkpoint: &Option<Checkpoint>,
+    dispatch_guard: Option<&DispatchGuard>,
     progress: &mut Progress,
 ) -> Option<ralph::Result<Step>> {
-    let mut state = match store.current() {
+    let mut state = match store.current_owned_readonly() {
         Ok(Some(state)) if state.status == ralph::LoopStatus::Active => state,
         _ => return None,
     };
@@ -488,7 +725,7 @@ fn turn_end_step(
     if driven && ralph::has_blocked_marker(assistant) {
         *progress = Progress::default();
         state.claimed_iteration = None;
-        return Some(store.pause(&mut state).map(|()| Step {
+        return Some(store.pause_checked(&mut state).map(|()| Step {
             notice: Some(format!(
                 "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
                 state.name, state.iteration, state.name
@@ -565,7 +802,7 @@ fn turn_end_step(
     }
     if progress.idle >= IDLE_TURNS_BEFORE_PAUSE {
         *progress = Progress::default();
-        return Some(store.pause(&mut state).map(|()| Step {
+        return Some(store.pause_checked(&mut state).map(|()| Step {
             notice: Some(format!(
                 "paused {} at iteration {}: the agent ended {IDLE_TURNS_BEFORE_PAUSE} turns in a row without doing anything. /ralph resume {} continues it.",
                 state.name, state.iteration, state.name
@@ -573,7 +810,7 @@ fn turn_end_step(
             prompt: None,
         }));
     }
-    Some(next_iteration(store, queue, state))
+    Some(next_iteration(store, queue, state, dispatch_guard))
 }
 
 /// Starts the next iteration for a coding agent, as `ralph_done` does for a
@@ -583,9 +820,14 @@ fn next_iteration(
     store: &ralph::Store,
     queue: &agent::WeakFollowUpQueue,
     mut state: ralph::LoopState,
+    dispatch_guard: Option<&DispatchGuard>,
 ) -> ralph::Result<Step> {
-    let advance = store.advance(&mut state)?;
-    if advance.done {
+    // R7-01: Read the task ONCE before advancing and run the shared final
+    // authorization checkpoint against the EXACT immutable prompt payload so
+    // unauthorized queued Ralph continuations never advance or dispatch!
+    let next_num = state.iteration.saturating_add(1);
+    if state.max_iterations > 0 && next_num > state.max_iterations as u64 {
+        let _ = store.advance(&mut state)?;
         return Ok(Step {
             notice: Some(format!(
                 "loop {:?} stopped: max iterations ({}) reached",
@@ -597,14 +839,51 @@ fn next_iteration(
     let task = match store.read_task(&state) {
         Ok(task) => task,
         Err(error) => {
-            store.pause(&mut state)?;
+            store.pause_checked(&mut state)?;
             return Err(error);
         }
     };
-    queue.follow_up(llm::Message::User(llm::UserMessage::text(
-        ralph::build_prompt_for(&state, &task, advance.reflection, true),
-        crate::advisor::now_millis(),
-    )));
+    let mut preview_state = state.clone();
+    preview_state.iteration = next_num;
+    let preview_reflection = preview_state.reflect_every > 0
+        && preview_state.iteration > 1
+        && (preview_state.iteration - 1).is_multiple_of(preview_state.reflect_every as u64);
+    let candidate_prompt = ralph::build_prompt_for(&preview_state, &task, preview_reflection, true);
+    let auto_owned = state.is_auto_owned();
+    if let Some(guard) = dispatch_guard
+        && let Err(reason) = guard(&candidate_prompt, auto_owned)
+    {
+        store.pause_checked(&mut state)?;
+        return Ok(Step {
+            notice: Some(format!(
+                "paused {} at iteration {}: {reason}",
+                state.name, state.iteration
+            )),
+            prompt: None,
+        });
+    }
+    let advance = store.advance(&mut state)?;
+    if advance.done {
+        return Ok(Step {
+            notice: Some(format!(
+                "loop {:?} stopped: max iterations ({}) reached",
+                state.name, state.max_iterations
+            )),
+            prompt: None,
+        });
+    }
+    // Use the exact immutable `task` read above (never re-reading disk after authorization!).
+    let final_prompt = if advance.reflection == preview_reflection && state.iteration == next_num {
+        candidate_prompt
+    } else {
+        ralph::build_prompt_for(&state, &task, advance.reflection, true)
+    };
+    let mut user_msg = llm::UserMessage::text(final_prompt, crate::advisor::now_millis())
+        .with_internal_ralph_dispatch();
+    if auto_owned {
+        user_msg = user_msg.with_internal_auto_continuation();
+    }
+    queue.follow_up(llm::Message::User(user_msg));
     Ok(Step {
         notice: None,
         prompt: Some(state),
@@ -890,7 +1169,7 @@ mod tests {
         aborted.stop_reason = crate::stream::STOP_ABORTED.to_owned();
         let go: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Go));
         let stop: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Stop));
-        let _ = turn_end_step(&store, &queue, &aborted, &go, &mut progress);
+        let _ = turn_end_step(&store, &queue, &aborted, &go, None, &mut progress);
         assert!(
             progress.claimed.is_none(),
             "aborted turn must not latch completion claim for subsequent turns"
@@ -904,6 +1183,7 @@ mod tests {
             &queue,
             &assistant_text(ralph::COMPLETE_MARKER),
             &stop,
+            None,
             &mut progress,
         );
         assert_eq!(progress.claimed, Some(1));
@@ -924,6 +1204,7 @@ mod tests {
             &queue,
             &assistant_text("Finished step 1 of loop-b, continuing."),
             &go,
+            None,
             &mut progress,
         );
         let state_b = store
@@ -944,6 +1225,7 @@ mod tests {
             &queue,
             &assistant_text(ralph::COMPLETE_MARKER),
             &stop,
+            None,
             &mut progress,
         );
         let _ = turn_end_step(
@@ -951,6 +1233,7 @@ mod tests {
             &queue,
             &assistant_text(&format!("Need credentials. {}", ralph::BLOCKED_MARKER)),
             &go,
+            None,
             &mut progress,
         );
         let state_b = store

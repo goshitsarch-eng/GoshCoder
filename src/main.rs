@@ -42,6 +42,7 @@ pub mod mcp_client;
 pub mod mcp_config;
 pub mod mcp_http;
 pub mod mcp_manager;
+pub mod mission_scope;
 pub mod mistral;
 pub mod oauth;
 pub mod omni_cli;
@@ -150,6 +151,7 @@ fn subcommand_help(args: &[String]) -> Option<String> {
                     | "config"
                     | "git"
                     | "failover"
+                    | "scope"
             ));
     // A bare `goshcoder -h` is the top-level usage, handled by `run`.
     if !asked {
@@ -267,6 +269,17 @@ Flags:
   restore                        Safely restore the original configured engineering team
 "
         .to_owned(),
+        "scope" => "Usage: goshcoder scope <subcommand> [options]
+
+  status [--json]                Show authorized mission scope, roadmap integrity, and pending decisions
+  authorize [--roadmap <path>]... [--policy <policy>] [--objective <text>]... [--phase <title>]... [--exclude <text>]...
+                                 Explicitly authorize a mission roadmap and pin document digests
+  decide <approve-action|approve-phase|approve-roadmap|reject|pause> [--note <text>]
+                                 Persist an explicit user decision on a pending scope clarification
+  policy <strict-task-scope|approved-roadmap-progression|approved-roadmap-with-bounded-improvements|ask-before-material-expansion>
+                                 Update mission scope autonomy policy for this workspace
+"
+        .to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
         "providers" => "Usage: goshcoder providers\n\nLists providers, whether each is configured, and how to set up the rest.\n".to_owned(),
         "auth" => return None,
@@ -294,6 +307,7 @@ Usage:
   goshcoder config <subcommand>      Validate, export, import, or roll back configurations
   goshcoder git <subcommand>         Deterministic Git checkpointing and verified publication
   goshcoder failover <subcommand>    Inspect, test, approve, or restore provider failover
+  goshcoder scope <subcommand>       Authorize and manage persistent mission scope & roadmap progression
   goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
   goshcoder prompts <subcommand>     Manage prompt templates
   goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
@@ -600,7 +614,24 @@ fn trust_command(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         Some(trusted) => {
             config::ensure_agent_dir()?;
-            config::set_project_trusted(&root, trusted)?;
+            let trust_list = config::trusted_projects_path();
+            let prev_trusted = config::is_project_trusted_in(&trust_list, &root);
+            match config::apply_project_trust_in_checked(&trust_list, &root, trusted, prev_trusted)?
+                .outcome
+            {
+                config::TrustPublishOutcome::Clean => {}
+                config::TrustPublishOutcome::RevocationDirSyncWarning(warn) => {
+                    eprintln!("Warning: {warn}");
+                }
+                config::TrustPublishOutcome::GrantPublishedRevertFailed {
+                    dir_err,
+                    revert_err,
+                } => {
+                    eprintln!(
+                        "Warning: project trust grant IS active on disk because parent directory durability sync failed ({dir_err}) AND compensating revert failed ({revert_err}); run `goshcoder trust off` once filesystem recovers if undesired."
+                    );
+                }
+            }
             let verb = if trusted {
                 "Trusted"
             } else {
@@ -678,6 +709,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("config") => config_command(&args[1..]),
         Some("git") => git_command(&args[1..]),
         Some("failover") => failover_command(&args[1..]),
+        Some("scope") => scope_command(&args[1..]),
         Some("chat") => run_interactive(&args[1..]),
         None => run_interactive(&[]),
         Some(argument) if argument.starts_with('-') => run_interactive(&args),
@@ -702,6 +734,7 @@ fn unknown_command_message(command: &str) -> String {
         "config",
         "git",
         "failover",
+        "scope",
         "sessions",
         "prompts",
         "trust",
@@ -859,11 +892,37 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     prepared.sync_extensions()?;
     let run_cancel = agent::CancellationToken::new();
-    let effective_prompt = if auto_enabled_for_run {
-        merge_pending_dispatch_into_prompt(&prepared, prompt)
-    } else {
-        prompt
-    };
+    let (effective_prompt, mut pending_dispatch_id, mut pending_extra_guidance) =
+        if auto_enabled_for_run {
+            let (merged, did, extra_guidance) =
+                merge_pending_dispatch_into_prompt(&prepared, prompt);
+            // R9-01: Any additional user guidance appended to a pending stage dispatch MUST
+            // be authorized INDEPENDENTLY as non-internal user work (NEVER inheriting
+            // protected-phase internal-dispatch exemption!).
+            if let Some(ref guidance) = extra_guidance
+                && let Err(reason) =
+                    prepared
+                        .auto
+                        .authorize_final_executor_dispatch(guidance, false, &run_cancel)
+            {
+                eprintln!("auto: paused — {reason}");
+                return Err(Box::new(AlreadyReported));
+            }
+            // R7-01 + R9-01: Authorize the exact final merged payload when a pending dispatch was merged!
+            if did.is_some()
+                && let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                    &merged,
+                    extra_guidance.is_none(),
+                    &run_cancel,
+                )
+            {
+                eprintln!("auto: paused — {reason}");
+                return Err(Box::new(AlreadyReported));
+            }
+            (merged, did, extra_guidance)
+        } else {
+            (prompt, None, None)
+        };
     // Pictures named with `@` in the prompt go with it, as in the chat.
     let images = pictures_for(&effective_prompt, &prepared)?;
     let mut next_message = Some(attachments::user_message(
@@ -871,7 +930,30 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         images,
         now_millis(),
     ));
+    let mut post_turn_paused = false;
     while let Some(message) = next_message.take() {
+        let current_dispatch_id = pending_dispatch_id.take();
+        let current_extra_guidance = pending_extra_guidance.take();
+        let message = stamp_message_dispatch_meta(
+            message,
+            current_dispatch_id.as_deref(),
+            current_extra_guidance,
+        );
+        if let Some(ref did) = current_dispatch_id {
+            let sid = agent.session_id();
+            let msg_idx = agent.state().messages.len();
+            if let Err(err) = prepared
+                .auto
+                .record_stage_dispatch_delivery(did, &sid, msg_idx)
+            {
+                let reason = format!(
+                    "failed persisting stage dispatch delivery identity ({err}); pausing before dispatch"
+                );
+                prepared.auto.pause(Some(reason.clone()));
+                eprintln!("auto: paused — {reason}");
+                return Err(Box::new(AlreadyReported));
+            }
+        }
         let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
             &prepared.auto.settings().rate_limit_recovery,
         );
@@ -881,7 +963,59 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             &retry_policy,
             Some(&prepared.runtime.notice_sender()),
         );
-        let turn_failed = turn_result.is_err();
+        let turn_failed = turn_result.is_err()
+            || !match current_dispatch_id.as_deref() {
+                Some(did) => prepared
+                    .auto
+                    .verify_dispatched_turn_in_memory_succeeded(&agent, did),
+                None => last_turn_assistant_succeeded(&agent),
+            };
+        if !turn_failed && let Some(did) = current_dispatch_id {
+            // R10-08 + P0-03: Require durable synced session transcript confirmation bound to
+            // canonical pending stage payload and delivery identity BEFORE acknowledgement!
+            match prepared.auto.verify_dispatched_turn_durably_succeeded(
+                &prepared.runtime,
+                &agent,
+                &did,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let reason = format!(
+                        "dispatch `{did}` did not produce a terminal assistant completion; pausing without acknowledgement"
+                    );
+                    prepared.auto.pause(Some(reason.clone()));
+                    eprintln!("auto: paused — {reason}");
+                    return Err(Box::new(AlreadyReported));
+                }
+                Err(sync_err) => {
+                    let reason = format!(
+                        "failed confirming durable transcript for `{did}` before acknowledgement ({sync_err}); pausing to prevent premature acknowledgement"
+                    );
+                    prepared.auto.pause(Some(reason.clone()));
+                    eprintln!("auto: paused — {reason}");
+                    return Err(Box::new(AlreadyReported));
+                }
+            }
+            match prepared.auto.mark_stage_dispatched_checked(&did) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let reason = format!(
+                        "stale stage dispatch acknowledgement conflict for `{did}`; pausing for resolution"
+                    );
+                    prepared.auto.pause(Some(reason.clone()));
+                    eprintln!("auto: paused — {reason}");
+                    return Err(Box::new(AlreadyReported));
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "failed persisting stage dispatch acknowledgement ({err}); pausing to prevent duplicate dispatch"
+                    );
+                    prepared.auto.pause(Some(reason.clone()));
+                    eprintln!("auto: paused — {reason}");
+                    return Err(Box::new(AlreadyReported));
+                }
+            }
+        }
         let mut post_outcome = AutoPostTurnOutcome::default();
         if auto_enabled_for_run {
             if termination::requested().is_some() {
@@ -896,8 +1030,16 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             }
             let _ = prepared.runtime.sync();
         }
-        turn_result?;
+        // S08: Only propagate the turn error when Auto Mode did NOT recover via
+        // validated provider failover with a replacement continuation prompt!
+        if !post_outcome.recovered_by_failover {
+            turn_result?;
+        }
         prepared.runtime.sync()?;
+        if post_outcome.paused {
+            post_turn_paused = true;
+            break;
+        }
         if !auto_enabled_for_run
             || termination::requested().is_some()
             || prepared.advisor.paused().is_some()
@@ -909,14 +1051,21 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             break;
         }
         if let Some(prompt_text) = post_outcome.follow_up_prompt {
-            if let Some(ref did) = post_outcome.dispatch_id {
-                prepared.auto.mark_stage_dispatched(did);
+            // R8-01: Mandatory final scope authorization immediately before executor submission!
+            if let Err(reason) =
+                prepared
+                    .auto
+                    .authorize_final_executor_dispatch(&prompt_text, true, &run_cancel)
+            {
+                post_turn_paused = true;
+                eprintln!("auto: paused — {reason}");
+                break;
             }
             prepared.sync_extensions()?;
-            next_message = Some(llm::Message::User(llm::UserMessage::text(
-                prompt_text,
-                now_millis(),
-            )));
+            pending_dispatch_id = post_outcome.dispatch_id;
+            next_message = Some(llm::Message::User(
+                llm::UserMessage::text(prompt_text, now_millis()).with_internal_auto_continuation(),
+            ));
         } else if post_outcome.waiting_for_background {
             if !quiet {
                 eprintln!(
@@ -958,19 +1107,29 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 true,
             ) {
                 auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
+                    if let Err(scope_err) =
+                        prepared
+                            .auto
+                            .authorize_final_executor_dispatch(&prompt, true, &run_cancel)
+                    {
+                        post_turn_paused = true;
+                        eprintln!("auto: paused — {scope_err}");
+                        break;
+                    }
                     if !quiet {
                         eprintln!("{}", dim(&format!("auto: {reason}"), color));
                     }
                     prepared.sync_extensions()?;
-                    next_message = Some(llm::Message::User(llm::UserMessage::text(
-                        prompt,
-                        now_millis(),
-                    )));
+                    next_message = Some(llm::Message::User(
+                        llm::UserMessage::text(prompt, now_millis())
+                            .with_internal_auto_continuation(),
+                    ));
                 }
                 auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
                     prepared.auto.pause(Some(reason.clone()));
                     prepared.auto.sync_session_label(&prepared.runtime);
                     prepared.sync_auto_runtime();
+                    post_turn_paused = true;
                     eprintln!("auto: paused — {reason}");
                     break;
                 }
@@ -979,6 +1138,26 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         } else if !st_after.phase.is_audit()
             && let Some(first) = agent.pop_next_follow_up()
         {
+            // R7-01 + R8-01 + R10-01: Authorize every queued follow-up payload through the shared
+            // final dispatch checkpoint BEFORE sending to the executor (preserving typed
+            // `internal_ralph_dispatch` for Rust-built Ralph iterations only)!
+            let payload_text = user_message_plain_text(&first);
+            let is_ralph_follow_up =
+                matches!(first, llm::Message::User(ref u) if u.internal_ralph_dispatch);
+            let follow_up_auth = if is_ralph_follow_up {
+                prepared
+                    .auto
+                    .authorize_final_ralph_dispatch(&payload_text, &run_cancel)
+            } else {
+                prepared
+                    .auto
+                    .authorize_final_executor_dispatch(&payload_text, false, &run_cancel)
+            };
+            if let Err(reason) = follow_up_auth {
+                post_turn_paused = true;
+                eprintln!("auto: paused — {reason}");
+                break;
+            }
             prepared.sync_extensions()?;
             next_message = Some(first);
         }
@@ -1003,7 +1182,8 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
     if auto_enabled_for_run {
         let st_final = prepared.auto.state_snapshot();
-        if st_final.paused
+        if post_turn_paused
+            || st_final.paused
             || matches!(
                 st_final.phase,
                 auto_lifecycle::LifecyclePhase::Paused | auto_lifecycle::LifecyclePhase::Blocked
@@ -1693,63 +1873,163 @@ fn line_interactive_loop(
             }
         }
         if let Some(prompt_text) = rec.follow_up_prompt {
-            if let Some(ref did) = rec.dispatch_id {
-                prepared.auto.mark_stage_dispatched(did);
-            }
-            let _ = prepared.sync_extensions();
-            let mut next_msg = Some(llm::Message::User(llm::UserMessage::text(
-                prompt_text,
-                now_millis(),
-            )));
-            while let Some(msg) = next_msg.take() {
-                let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
-                    &prepared.auto.settings().rate_limit_recovery,
-                );
-                let turn_failed = match turns::run_message(
-                    prepared.runtime.agent(),
-                    msg,
-                    &retry_policy,
-                    Some(&prepared.runtime.notice_sender()),
-                ) {
-                    Ok(_) => false,
-                    Err(error) => {
-                        eprintln!("error: {error}");
-                        true
+            let mut pending_dispatch_id = rec.dispatch_id;
+            if let Err(err) = prepared.sync_extensions() {
+                eprintln!("error: failed to sync extensions before startup continuation: {err}");
+            } else {
+                let mut next_msg = Some(llm::Message::User(
+                    llm::UserMessage::text(prompt_text, now_millis())
+                        .with_internal_auto_continuation(),
+                ));
+                while let Some(msg) = next_msg.take() {
+                    let current_dispatch_id = pending_dispatch_id.take();
+                    let msg =
+                        stamp_message_dispatch_meta(msg, current_dispatch_id.as_deref(), None);
+                    if let Some(ref did) = current_dispatch_id {
+                        let sid = prepared.runtime.agent().session_id();
+                        let msg_idx = prepared.runtime.agent().state().messages.len();
+                        if let Err(err) = prepared
+                            .auto
+                            .record_stage_dispatch_delivery(did, &sid, msg_idx)
+                        {
+                            let reason = format!(
+                                "failed persisting stage dispatch delivery identity ({err}); pausing before dispatch"
+                            );
+                            prepared.auto.pause(Some(reason.clone()));
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
                     }
-                };
-                if termination::requested().is_some() {
-                    startup_cancel.cancel();
-                }
-                let post_outcome =
-                    run_auto_post_turn(prepared, catalog, turn_failed, &startup_cancel);
-                if !quiet {
-                    for n in post_outcome.notices {
-                        eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                    let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
+                        &prepared.auto.settings().rate_limit_recovery,
+                    );
+                    let turn_failed = match turns::run_message(
+                        prepared.runtime.agent(),
+                        msg,
+                        &retry_policy,
+                        Some(&prepared.runtime.notice_sender()),
+                    ) {
+                        Ok(_) => !match current_dispatch_id.as_deref() {
+                            Some(did) => prepared.auto.verify_dispatched_turn_in_memory_succeeded(
+                                prepared.runtime.agent(),
+                                did,
+                            ),
+                            None => last_turn_assistant_succeeded(prepared.runtime.agent()),
+                        },
+                        Err(error) => {
+                            eprintln!("error: {error}");
+                            true
+                        }
+                    };
+                    if !turn_failed && let Some(did) = current_dispatch_id {
+                        match prepared.auto.verify_dispatched_turn_durably_succeeded(
+                            &prepared.runtime,
+                            prepared.runtime.agent(),
+                            &did,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let reason = format!(
+                                    "dispatch `{did}` did not produce a terminal assistant completion; pausing without acknowledgement"
+                                );
+                                prepared.auto.pause(Some(reason.clone()));
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                            Err(sync_err) => {
+                                let reason = format!(
+                                    "failed confirming durable transcript for `{did}` before acknowledgement ({sync_err}); pausing to prevent premature acknowledgement"
+                                );
+                                prepared.auto.pause(Some(reason.clone()));
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                        }
+                        match prepared.auto.mark_stage_dispatched_checked(&did) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let reason = format!(
+                                    "stale stage dispatch acknowledgement conflict for `{did}`; pausing for resolution"
+                                );
+                                prepared.auto.pause(Some(reason.clone()));
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                            Err(err) => {
+                                let reason = format!(
+                                    "failed persisting stage dispatch acknowledgement ({err}); pausing to prevent duplicate dispatch"
+                                );
+                                prepared.auto.pause(Some(reason.clone()));
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                        }
                     }
-                }
-                if turn_failed
-                    || termination::requested().is_some()
-                    || prepared.advisor.paused().is_some()
-                {
-                    break;
-                }
-                let st_after = prepared.auto.state_snapshot();
-                if st_after.paused || st_after.phase.is_terminal_or_halted() {
-                    break;
-                }
-                if let Some(next_prompt) = post_outcome.follow_up_prompt {
-                    if let Some(ref did) = post_outcome.dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
+                    if termination::requested().is_some() {
+                        startup_cancel.cancel();
                     }
-                    let _ = prepared.sync_extensions();
-                    next_msg = Some(llm::Message::User(llm::UserMessage::text(
-                        next_prompt,
-                        now_millis(),
-                    )));
-                } else if !st_after.phase.is_audit() {
-                    next_msg = prepared.runtime.agent().pop_next_follow_up().inspect(|_| {
+                    let post_outcome =
+                        run_auto_post_turn(prepared, catalog, turn_failed, &startup_cancel);
+                    if !quiet {
+                        for n in post_outcome.notices {
+                            eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
+                        }
+                    }
+                    if post_outcome.paused
+                        || (turn_failed && !post_outcome.recovered_by_failover)
+                        || termination::requested().is_some()
+                        || prepared.advisor.paused().is_some()
+                    {
+                        break;
+                    }
+                    let st_after = prepared.auto.state_snapshot();
+                    if st_after.paused || st_after.phase.is_terminal_or_halted() {
+                        break;
+                    }
+                    if let Some(next_prompt) = post_outcome.follow_up_prompt {
+                        if let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                            &next_prompt,
+                            true,
+                            &startup_cancel,
+                        ) {
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
+                        if let Err(err) = prepared.sync_extensions() {
+                            eprintln!(
+                                "error: failed to sync extensions before continuation: {err}"
+                            );
+                            break;
+                        }
+                        pending_dispatch_id = post_outcome.dispatch_id;
+                        next_msg = Some(llm::Message::User(
+                            llm::UserMessage::text(next_prompt, now_millis())
+                                .with_internal_auto_continuation(),
+                        ));
+                    } else if !st_after.phase.is_audit()
+                        && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
+                    {
+                        let payload_text = user_message_plain_text(&first);
+                        let is_ralph_follow_up =
+                            matches!(first, llm::Message::User(ref u) if u.internal_ralph_dispatch);
+                        let follow_up_auth = if is_ralph_follow_up {
+                            prepared
+                                .auto
+                                .authorize_final_ralph_dispatch(&payload_text, &startup_cancel)
+                        } else {
+                            prepared.auto.authorize_final_executor_dispatch(
+                                &payload_text,
+                                false,
+                                &startup_cancel,
+                            )
+                        };
+                        if let Err(reason) = follow_up_auth {
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
                         let _ = prepared.sync_extensions();
-                    });
+                        next_msg = Some(first);
+                    }
                 }
             }
         }
@@ -1947,7 +2227,8 @@ fn line_interactive_loop(
                         for n in post_outcome.notices {
                             eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
                         }
-                        if last_failed
+                        if post_outcome.paused
+                            || (last_failed && !post_outcome.recovered_by_failover)
                             || termination::requested().is_some()
                             || prepared.advisor.paused().is_some()
                         {
@@ -1957,25 +2238,72 @@ fn line_interactive_loop(
                         if st_after.paused || st_after.phase.is_terminal_or_halted() {
                             break;
                         }
+                        let mut current_dispatch_id: Option<String> = None;
                         let next_msg = if let Some(prompt_text) = post_outcome.follow_up_prompt {
-                            if let Some(ref did) = post_outcome.dispatch_id {
-                                prepared.auto.mark_stage_dispatched(did);
+                            if let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                                &prompt_text,
+                                true,
+                                &line_cancel,
+                            ) {
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                            if let Err(err) = prepared.sync_extensions() {
+                                eprintln!(
+                                    "error: failed to sync extensions before continuation: {err}"
+                                );
+                                break;
+                            }
+                            current_dispatch_id = post_outcome.dispatch_id;
+                            Some(llm::Message::User(
+                                llm::UserMessage::text(prompt_text, now_millis())
+                                    .with_internal_auto_continuation(),
+                            ))
+                        } else if !st_after.phase.is_audit()
+                            && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
+                        {
+                            let payload_text = user_message_plain_text(&first);
+                            let is_ralph_follow_up = matches!(first, llm::Message::User(ref u) if u.internal_ralph_dispatch);
+                            let follow_up_auth = if is_ralph_follow_up {
+                                prepared
+                                    .auto
+                                    .authorize_final_ralph_dispatch(&payload_text, &line_cancel)
+                            } else {
+                                prepared.auto.authorize_final_executor_dispatch(
+                                    &payload_text,
+                                    false,
+                                    &line_cancel,
+                                )
+                            };
+                            if let Err(reason) = follow_up_auth {
+                                eprintln!("auto: paused — {reason}");
+                                break;
                             }
                             let _ = prepared.sync_extensions();
-                            Some(llm::Message::User(llm::UserMessage::text(
-                                prompt_text,
-                                now_millis(),
-                            )))
-                        } else if !st_after.phase.is_audit() {
-                            prepared.runtime.agent().pop_next_follow_up().inspect(|_| {
-                                let _ = prepared.sync_extensions();
-                            })
+                            Some(first)
                         } else {
                             None
                         };
                         let Some(msg) = next_msg else {
                             break;
                         };
+                        let msg =
+                            stamp_message_dispatch_meta(msg, current_dispatch_id.as_deref(), None);
+                        if let Some(ref did) = current_dispatch_id {
+                            let sid = prepared.runtime.agent().session_id();
+                            let msg_idx = prepared.runtime.agent().state().messages.len();
+                            if let Err(err) = prepared
+                                .auto
+                                .record_stage_dispatch_delivery(did, &sid, msg_idx)
+                            {
+                                let reason = format!(
+                                    "failed persisting stage dispatch delivery identity ({err}); pausing before dispatch"
+                                );
+                                prepared.auto.pause(Some(reason.clone()));
+                                eprintln!("auto: paused — {reason}");
+                                break;
+                            }
+                        }
                         let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
                             &prepared.auto.settings().rate_limit_recovery,
                         );
@@ -1985,12 +2313,64 @@ fn line_interactive_loop(
                             &retry_policy,
                             Some(&prepared.runtime.notice_sender()),
                         ) {
-                            Ok(_) => false,
+                            Ok(_) => !match current_dispatch_id.as_deref() {
+                                Some(did) => {
+                                    prepared.auto.verify_dispatched_turn_in_memory_succeeded(
+                                        prepared.runtime.agent(),
+                                        did,
+                                    )
+                                }
+                                None => last_turn_assistant_succeeded(prepared.runtime.agent()),
+                            },
                             Err(error) => {
                                 eprintln!("error: {error}");
                                 true
                             }
                         };
+                        if !last_failed && let Some(did) = current_dispatch_id {
+                            match prepared.auto.verify_dispatched_turn_durably_succeeded(
+                                &prepared.runtime,
+                                prepared.runtime.agent(),
+                                &did,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let reason = format!(
+                                        "dispatch `{did}` did not produce a terminal assistant completion; pausing without acknowledgement"
+                                    );
+                                    prepared.auto.pause(Some(reason.clone()));
+                                    eprintln!("auto: paused — {reason}");
+                                    break;
+                                }
+                                Err(sync_err) => {
+                                    let reason = format!(
+                                        "failed confirming durable transcript for `{did}` before acknowledgement ({sync_err}); pausing to prevent premature acknowledgement"
+                                    );
+                                    prepared.auto.pause(Some(reason.clone()));
+                                    eprintln!("auto: paused — {reason}");
+                                    break;
+                                }
+                            }
+                            match prepared.auto.mark_stage_dispatched_checked(&did) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let reason = format!(
+                                        "stale stage dispatch acknowledgement conflict for `{did}`; pausing for resolution"
+                                    );
+                                    prepared.auto.pause(Some(reason.clone()));
+                                    eprintln!("auto: paused — {reason}");
+                                    break;
+                                }
+                                Err(err) => {
+                                    let reason = format!(
+                                        "failed persisting dispatch acknowledgement ({err}); pausing to prevent duplicate dispatch"
+                                    );
+                                    prepared.auto.pause(Some(reason.clone()));
+                                    eprintln!("auto: paused — {reason}");
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -2044,17 +2424,62 @@ fn line_interactive_loop(
                 }
             };
             let line_cancel = agent::CancellationToken::new();
-            let effective_input = if prepared.auto.is_active() {
-                merge_pending_dispatch_into_prompt(prepared, input)
-            } else {
-                input
-            };
+            let (effective_input, mut pending_dispatch_id, mut pending_extra_guidance) =
+                if prepared.auto.is_active() {
+                    let (merged, did, extra_guidance) =
+                        merge_pending_dispatch_into_prompt(prepared, input);
+                    if let Some(ref guidance) = extra_guidance
+                        && let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                            guidance,
+                            false,
+                            &line_cancel,
+                        )
+                    {
+                        eprintln!("auto: paused — {reason}");
+                        continue;
+                    }
+                    if did.is_some()
+                        && let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                            &merged,
+                            extra_guidance.is_none(),
+                            &line_cancel,
+                        )
+                    {
+                        eprintln!("auto: paused — {reason}");
+                        continue;
+                    }
+                    (merged, did, extra_guidance)
+                } else {
+                    (input, None, None)
+                };
             let mut next_message = Some(attachments::user_message(
                 effective_input,
                 images,
                 now_millis(),
             ));
             while let Some(message) = next_message.take() {
+                let current_dispatch_id = pending_dispatch_id.take();
+                let current_extra_guidance = pending_extra_guidance.take();
+                let message = stamp_message_dispatch_meta(
+                    message,
+                    current_dispatch_id.as_deref(),
+                    current_extra_guidance,
+                );
+                if let Some(ref did) = current_dispatch_id {
+                    let sid = prepared.runtime.agent().session_id();
+                    let msg_idx = prepared.runtime.agent().state().messages.len();
+                    if let Err(err) = prepared
+                        .auto
+                        .record_stage_dispatch_delivery(did, &sid, msg_idx)
+                    {
+                        let reason = format!(
+                            "failed persisting stage dispatch delivery identity ({err}); pausing before dispatch"
+                        );
+                        prepared.auto.pause(Some(reason.clone()));
+                        eprintln!("auto: paused — {reason}");
+                        break;
+                    }
+                }
                 let retry_policy = turns::RetryPolicy::from_rate_limit_policy(
                     &prepared.auto.settings().rate_limit_recovery,
                 );
@@ -2064,12 +2489,62 @@ fn line_interactive_loop(
                     &retry_policy,
                     Some(&prepared.runtime.notice_sender()),
                 ) {
-                    Ok(_) => false,
+                    Ok(_) => !match current_dispatch_id.as_deref() {
+                        Some(did) => prepared.auto.verify_dispatched_turn_in_memory_succeeded(
+                            prepared.runtime.agent(),
+                            did,
+                        ),
+                        None => last_turn_assistant_succeeded(prepared.runtime.agent()),
+                    },
                     Err(error) => {
                         eprintln!("error: {error}");
                         true
                     }
                 };
+                if !turn_failed && let Some(did) = current_dispatch_id {
+                    match prepared.auto.verify_dispatched_turn_durably_succeeded(
+                        &prepared.runtime,
+                        prepared.runtime.agent(),
+                        &did,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let reason = format!(
+                                "dispatch `{did}` did not produce a terminal assistant completion; pausing without acknowledgement"
+                            );
+                            prepared.auto.pause(Some(reason.clone()));
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
+                        Err(sync_err) => {
+                            let reason = format!(
+                                "failed confirming durable transcript for `{did}` before acknowledgement ({sync_err}); pausing to prevent premature acknowledgement"
+                            );
+                            prepared.auto.pause(Some(reason.clone()));
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
+                    }
+                    match prepared.auto.mark_stage_dispatched_checked(&did) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let reason = format!(
+                                "stale stage dispatch acknowledgement conflict for `{did}`; pausing for resolution"
+                            );
+                            prepared.auto.pause(Some(reason.clone()));
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
+                        Err(err) => {
+                            let reason = format!(
+                                "failed persisting stage dispatch acknowledgement ({err}); pausing to prevent duplicate dispatch"
+                            );
+                            prepared.auto.pause(Some(reason.clone()));
+                            eprintln!("auto: paused — {reason}");
+                            break;
+                        }
+                    }
+                }
                 if !prepared.auto.is_active() {
                     break;
                 }
@@ -2080,7 +2555,8 @@ fn line_interactive_loop(
                 for n in post_outcome.notices {
                     eprintln!("{}", dim(&format!("auto: {n}"), color_enabled()));
                 }
-                if turn_failed
+                if post_outcome.paused
+                    || (turn_failed && !post_outcome.recovered_by_failover)
                     || termination::requested().is_some()
                     || prepared.advisor.paused().is_some()
                 {
@@ -2091,14 +2567,23 @@ fn line_interactive_loop(
                     break;
                 }
                 if let Some(prompt_text) = post_outcome.follow_up_prompt {
-                    if let Some(ref did) = post_outcome.dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
+                    if let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                        &prompt_text,
+                        true,
+                        &line_cancel,
+                    ) {
+                        eprintln!("auto: paused — {reason}");
+                        break;
                     }
-                    let _ = prepared.sync_extensions();
-                    next_message = Some(llm::Message::User(llm::UserMessage::text(
-                        prompt_text,
-                        now_millis(),
-                    )));
+                    if let Err(err) = prepared.sync_extensions() {
+                        eprintln!("error: failed to sync extensions before continuation: {err}");
+                        break;
+                    }
+                    pending_dispatch_id = post_outcome.dispatch_id;
+                    next_message = Some(llm::Message::User(
+                        llm::UserMessage::text(prompt_text, now_millis())
+                            .with_internal_auto_continuation(),
+                    ));
                 } else if post_outcome.waiting_for_background {
                     eprintln!(
                         "{}",
@@ -2140,16 +2625,42 @@ fn line_interactive_loop(
                             true,
                         )
                     {
+                        if let Err(scope_err) = prepared.auto.authorize_final_executor_dispatch(
+                            &prompt,
+                            true,
+                            &line_cancel,
+                        ) {
+                            eprintln!("auto: paused — {scope_err}");
+                            break;
+                        }
                         eprintln!("{}", dim(&format!("auto: {reason}"), color_enabled()));
                         let _ = prepared.sync_extensions();
-                        next_message = Some(llm::Message::User(llm::UserMessage::text(
-                            prompt,
-                            now_millis(),
-                        )));
+                        next_message = Some(llm::Message::User(
+                            llm::UserMessage::text(prompt, now_millis())
+                                .with_internal_auto_continuation(),
+                        ));
                     }
                 } else if !st_after.phase.is_audit()
                     && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
                 {
+                    let payload_text = user_message_plain_text(&first);
+                    let is_ralph_follow_up =
+                        matches!(first, llm::Message::User(ref u) if u.internal_ralph_dispatch);
+                    let follow_up_auth = if is_ralph_follow_up {
+                        prepared
+                            .auto
+                            .authorize_final_ralph_dispatch(&payload_text, &line_cancel)
+                    } else {
+                        prepared.auto.authorize_final_executor_dispatch(
+                            &payload_text,
+                            false,
+                            &line_cancel,
+                        )
+                    };
+                    if let Err(reason) = follow_up_auth {
+                        eprintln!("auto: paused — {reason}");
+                        break;
+                    }
                     let _ = prepared.sync_extensions();
                     next_message = Some(first);
                 }
@@ -2985,7 +3496,30 @@ fn leave_chat(
     }
     if let Some(job) = view.auto_job.take() {
         job.cancellation.cancel();
-        let _ = job.receiver.recv_timeout(Duration::from_secs(2));
+        let cancel_reason = "Auto Mode operation cancelled during session exit";
+        let cancel_res = match job.receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => {
+                if let Some(did) = auto_job_result_dispatch_id(&res) {
+                    prepared
+                        .auto
+                        .cancel_undelivered_stage_dispatch(did, cancel_reason)
+                } else {
+                    prepared
+                        .auto
+                        .cancel_any_undelivered_stage_dispatch_for_shutdown(cancel_reason)
+                }
+            }
+            Err(_) => prepared
+                .auto
+                .cancel_any_undelivered_stage_dispatch_for_shutdown(cancel_reason),
+        };
+        if let Err(persist_err) = cancel_res {
+            let msg = format!(
+                "{cancel_reason} — WARNING: durable cancellation persistence failed ({persist_err}); inspect workspace state before restarting."
+            );
+            append_view_message(view, MessageRole::Error, msg.clone());
+            eprintln!("Warning: {msg}");
+        }
     }
     prepared.advisor.cancel();
     prepared.auto.cancel();
@@ -3865,6 +4399,22 @@ fn submit_interactive_input<'a>(
         return CommandDispatch::Handled;
     }
     if app.streaming || view.turn_pending || agent.state().is_streaming {
+        // R9-01: Enforce mission-scope & pending-block authorization BEFORE queueing
+        // streaming steering so unauthorized user steering never reaches the executor!
+        let steer_cancel = agent::CancellationToken::default();
+        if let Err(reason) =
+            prepared
+                .auto
+                .authorize_final_executor_dispatch(&input, false, &steer_cancel)
+        {
+            append_view_message(
+                view,
+                MessageRole::Notice,
+                format!("Auto Mode paused (steering blocked): {reason}"),
+            );
+            view.activity = "Paused".to_owned();
+            return CommandDispatch::Handled;
+        }
         agent.steer(attachments::user_message(input, images, now_millis()));
         view.activity = "Steering response".to_owned();
         return CommandDispatch::Handled;
@@ -4048,15 +4598,269 @@ fn begin_interactive_message(
     message: llm::Message,
     activity: &str,
 ) {
+    begin_interactive_message_with_dispatch(
+        view,
+        agent,
+        prepared_notices,
+        turn_sender,
+        message,
+        activity,
+        None,
+    );
+}
+
+/// R10-08: Shared terminal-completion predicate for a single user-turn message slice.
+/// Returns true ONLY when the final message in the turn slice is a positive terminal
+/// assistant reply (`stop`, `end_turn`, `length`, or `max_tokens`, empty `error_message`)
+/// containing ZERO tool calls (never mistaking an interrupted/truncated tool turn or a
+/// trailing `ToolResult` for terminal completion!).
+fn turn_slice_has_terminal_assistant_completion(turn_slice: &[llm::Message]) -> bool {
+    let Some(llm::Message::Assistant(a)) = turn_slice.last() else {
+        return false;
+    };
+    let has_tool_calls = a
+        .content
+        .iter()
+        .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)));
+    !has_tool_calls
+        && a.error_message.is_empty()
+        && matches!(
+            a.stop_reason.trim().to_ascii_lowercase().as_str(),
+            "stop" | "end_turn" | "length" | "max_tokens"
+        )
+}
+
+/// Starts an interactive turn and acknowledges `dispatch_ack` ONLY after the
+/// executor turn actually completes without failure so interrupted/failed
+/// Returns true ONLY when the latest turn produced a positive terminal assistant reply
+/// (`stop`, `end_turn`, `length`, or `max_tokens`, with empty `error_message`, zero tool calls)
+/// after the last user prompt — matching the exact reconciliation predicate (S08, R6-16, R10-08).
+fn last_turn_assistant_succeeded(agent: &agent::Agent) -> bool {
+    let state = agent.state();
+    if !state.error_message.is_empty() {
+        return false;
+    }
+    let start = state
+        .messages
+        .iter()
+        .rposition(|m| matches!(m, llm::Message::User(_)))
+        .map_or(0, |idx| idx + 1);
+    turn_slice_has_terminal_assistant_completion(&state.messages[start..])
+}
+
+/// R10-08: Test-only wrapper over [`auto_runtime::dispatched_turn_messages_succeeded`].
+#[cfg(test)]
+fn dispatched_turn_messages_succeeded(messages: &[llm::Message], dispatch_id: &str) -> bool {
+    auto_runtime::dispatched_turn_messages_succeeded(messages, dispatch_id)
+}
+
+/// R10-08: Test-only wrapper verifying that the turn stamped with `dispatch_id`
+/// completed with a positive terminal assistant reply within its own turn slice.
+#[cfg(test)]
+fn dispatched_turn_succeeded(agent: &agent::Agent, dispatch_id: &str) -> bool {
+    let state = agent.state();
+    state.error_message.is_empty()
+        && dispatched_turn_messages_succeeded(&state.messages, dispatch_id)
+}
+
+/// R10-08: Test-only wrapper over [`auto_runtime::dispatched_turn_durably_succeeded`].
+#[cfg(test)]
+fn dispatched_turn_durably_succeeded(
+    runtime: &session::SessionRuntime,
+    agent: &agent::Agent,
+    dispatch_id: &str,
+) -> Result<bool, String> {
+    auto_runtime::dispatched_turn_durably_succeeded(runtime, agent, dispatch_id)
+}
+
+/// Extracts plain user prompt text from an [`llm::Message`] for final mission-scope
+/// dispatch authorization (R7-01).
+fn user_message_plain_text(msg: &llm::Message) -> String {
+    match msg {
+        llm::Message::User(u) => match &u.content {
+            llm::UserContent::Text(s) => s.clone(),
+            llm::UserContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Stamps typed stage-dispatch identity and optional merged user guidance onto a
+/// `UserMessage` so engine-level authorization (`R9-01`) and crash-safe startup
+/// recovery (`R9-08`) rely strictly on persisted structured metadata.
+fn stamp_message_dispatch_meta(
+    mut message: llm::Message,
+    dispatch_id: Option<&str>,
+    extra_user_guidance: Option<String>,
+) -> llm::Message {
+    if let llm::Message::User(ref mut user) = message {
+        if let Some(did) = dispatch_id {
+            user.dispatch_id = Some(did.to_owned());
+        }
+        if extra_user_guidance.is_some() {
+            user.extra_user_guidance = extra_user_guidance;
+        }
+    }
+    message
+}
+
+/// Executes one interactive message turn with optional durable stage-dispatch delivery
+/// recording, durable transcript verification, and pause-on-indeterminate-delivery safety
+/// (S08, R6-16, R7-20, R9-01, R9-08, R10-08).
+fn execute_interactive_message_with_dispatch(
+    agent: &agent::Agent,
+    notices: &session::SessionNoticeSender,
+    message: llm::Message,
+    retry_policy: &turns::RetryPolicy,
+    dispatch_ack: Option<(Arc<runtime::PreparedSession>, String)>,
+    expected_identity: Option<(String, u64)>,
+) -> Result<(), String> {
+    let message = stamp_message_dispatch_meta(
+        message,
+        dispatch_ack.as_ref().map(|(_, did)| did.as_str()),
+        None,
+    );
+    if let Some((ref prep, ref did)) = dispatch_ack {
+        // R9-01: Independent worker-side authorization backstop before recording
+        // delivery or invoking `turns::run_message`!
+        let worker_cancel = agent::CancellationToken::default();
+        let worker_batch =
+            agent::PendingSendBatch::new_only(agent.session_id(), vec![message.clone()]);
+        if let Err(reason) = prep
+            .auto
+            .authorize_pending_executor_messages(&worker_batch, &worker_cancel)
+        {
+            notices.push("Auto", format!("Paused: {reason}"));
+            return Err(format!("Auto Mode paused: {reason}"));
+        }
+        let sid = agent.session_id();
+        let msg_idx = agent.state().messages.len();
+        if let Err(err) = prep.auto.record_stage_dispatch_delivery(did, &sid, msg_idx) {
+            notices.push(
+                "Auto",
+                format!("Warning: failed persisting dispatch delivery identity ({err})."),
+            );
+            prep.auto.pause(Some(format!(
+                "Failed persisting dispatch delivery identity ({err}); paused safely."
+            )));
+            return Err(format!(
+                "failed persisting dispatch delivery identity: {err}"
+            ));
+        }
+    }
+    let result = match expected_identity {
+        Some((exp_sid, exp_gen)) => turns::run_message_for_session(
+            agent,
+            &exp_sid,
+            exp_gen,
+            message,
+            retry_policy,
+            Some(notices),
+        )
+        .map(|_| ()),
+        None => turns::run_message(agent, message, retry_policy, Some(notices)).map(|_| ()),
+    };
+    if result.is_ok()
+        && let Some((prep, did)) = dispatch_ack
+    {
+        match prep
+            .auto
+            .verify_dispatched_turn_durably_succeeded(&prep.runtime, agent, &did)
+        {
+            Ok(true) => match prep.auto.mark_stage_dispatched_checked(&did) {
+                Ok(true) => result,
+                Ok(false) => {
+                    let msg = format!(
+                        "stale stage dispatch acknowledgement conflict for `{did}`; paused for resolution."
+                    );
+                    notices.push("Auto", format!("Warning: {msg}"));
+                    prep.auto.pause(Some(msg.clone()));
+                    Err(msg)
+                }
+                Err(err) => {
+                    notices.push(
+                        "Auto",
+                        format!(
+                            "Warning: failed persisting stage dispatch acknowledgement ({err})."
+                        ),
+                    );
+                    let msg = format!(
+                        "Failed persisting dispatch acknowledgement ({err}); paused to prevent duplicate dispatch."
+                    );
+                    prep.auto.pause_indeterminate_stage_dispatch(&did, msg);
+                    Err(format!(
+                        "turn completed but failed persisting dispatch acknowledgement: {err}"
+                    ))
+                }
+            },
+            Ok(false) => {
+                // R10-08: Never return `Ok(())` silently when a delivered dispatch turn
+                // completed without a terminal assistant reply in its own slice (e.g.,
+                // steering intervened after a side-effecting tool call)! Pause safely so
+                // post-turn reconciliation cannot blindly re-dispatch duplicate work.
+                let err_msg = agent.state().error_message;
+                let msg = if err_msg.is_empty() {
+                    format!(
+                        "Indeterminate delivery for stage dispatch `{did}`: delivered turn lacked a positive terminal assistant completion; paused safely to prevent duplicate execution."
+                    )
+                } else {
+                    format!(
+                        "Stage dispatch `{did}` ended without a positive terminal assistant completion ({err_msg}); paused safely to prevent duplicate execution."
+                    )
+                };
+                notices.push("Auto", format!("Warning: {msg}"));
+                prep.auto
+                    .pause_indeterminate_stage_dispatch(&did, msg.clone());
+                Err(msg)
+            }
+            Err(sync_err) => {
+                let msg = format!(
+                    "failed confirming durable transcript for `{did}` before acknowledgement ({sync_err}); paused safely."
+                );
+                notices.push("Auto", format!("Warning: {msg}"));
+                prep.auto
+                    .pause_indeterminate_stage_dispatch(&did, msg.clone());
+                Err(msg)
+            }
+        }
+    } else {
+        result
+    }
+}
+
+/// dispatches remain durably recoverable on restart or failover (S08, R6-16, R7-20, R9-01, R9-08).
+fn begin_interactive_message_with_dispatch(
+    view: &mut InteractiveView,
+    agent: agent::Agent,
+    prepared_notices: session::SessionNoticeSender,
+    turn_sender: Sender<Result<(), String>>,
+    message: llm::Message,
+    activity: &str,
+    dispatch_ack: Option<(Arc<runtime::PreparedSession>, String)>,
+) {
     view.turn_pending = true;
     view.activity = activity.to_owned();
     view.activity_since = Some(Instant::now());
     let notices = prepared_notices;
     let retry_policy = turns::RetryPolicy::from_rate_limit_policy(&view.rate_limit_recovery);
+    // R49A2-F08: Capture originating `(session_id, generation)` BEFORE spawning the turn worker so
+    // an intervening `/resume B` can never receive session A's prompt!
+    let (_, origin_sid, origin_gen) = agent.state_with_identity();
     thread::spawn(move || {
         let completion = TurnCompletion::new(turn_sender);
-        let result = turns::run_message(&agent, message, &retry_policy, Some(&notices)).map(|_| ());
-        completion.finish(result);
+        let final_result = execute_interactive_message_with_dispatch(
+            &agent,
+            &notices,
+            message,
+            &retry_policy,
+            dispatch_ack,
+            Some((origin_sid, origin_gen)),
+        );
+        completion.finish(final_result);
     });
 }
 
@@ -4124,20 +4928,23 @@ fn dispatch_ralph_slash_command<'a>(
                     state.name, state.max_iterations
                 ),
             );
-            begin_interactive_turn(
+            let ralph_start_prompt = ralph::build_prompt_for(
+                &state,
+                &task,
+                false,
+                agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+            );
+            begin_interactive_message_with_dispatch(
                 view,
                 prepared.runtime.agent().clone(),
                 prepared.runtime.notice_sender(),
                 turn_sender,
-                // A coding agent has no `ralph_done` to call: it is told
-                // that its turn's end is what starts the next iteration.
-                ralph::build_prompt_for(
-                    &state,
-                    &task,
-                    false,
-                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                llm::Message::User(
+                    llm::UserMessage::text(ralph_start_prompt, now_millis())
+                        .with_internal_ralph_dispatch(),
                 ),
                 "Starting Ralph iteration",
+                None,
             );
         }
         Ok(ralph::CommandResult::Listed(states)) => {
@@ -4173,18 +4980,23 @@ fn dispatch_ralph_slash_command<'a>(
                 MessageRole::Notice,
                 format!("resumed {} at iteration {}", state.name, state.iteration),
             );
-            begin_interactive_turn(
+            let ralph_resume_prompt = ralph::build_prompt_for(
+                &state,
+                &task,
+                ralph::is_reflection_iteration(&state),
+                agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+            );
+            begin_interactive_message_with_dispatch(
                 view,
                 prepared.runtime.agent().clone(),
                 prepared.runtime.notice_sender(),
                 turn_sender,
-                ralph::build_prompt_for(
-                    &state,
-                    &task,
-                    ralph::is_reflection_iteration(&state),
-                    agents::is_agent_api(&prepared.runtime.agent().state().model.api),
+                llm::Message::User(
+                    llm::UserMessage::text(ralph_resume_prompt, now_millis())
+                        .with_internal_ralph_dispatch(),
                 ),
                 "Resuming Ralph iteration",
+                None,
             );
         }
         Ok(ralph::CommandResult::Paused(state)) => {
@@ -4539,6 +5351,10 @@ enum AutoJobKind {
         restart_audit: bool,
         resume: bool,
     },
+    ResolveDispatch {
+        dispatch_id: Option<String>,
+        replay: bool,
+    },
     RecoverAudit,
     SubmitAuditResult(String),
     TestConnections,
@@ -4548,6 +5364,11 @@ enum AutoJobKind {
     },
     Shadow {
         items: Vec<(usize, String, auto_lifecycle::ClassificationInput)>,
+    },
+    /// Runs `/git <subcommand>` off the TUI thread so network pushes never stall rendering (Wizard #7).
+    GitSlash {
+        sub: String,
+        args: Vec<String>,
     },
 }
 
@@ -4598,25 +5419,30 @@ enum AutoJobResult {
         result: Result<Box<auto_lifecycle::OrchestrationPlan>, String>,
     },
     Shadow(Result<Vec<auto_runtime::ShadowEvalItem>, String>),
+    GitSlash(Result<String, String>),
 }
 
 fn merge_pending_dispatch_into_prompt(
     prepared: &runtime::PreparedSession,
     user_input: String,
-) -> String {
-    if let Some((_did, stage_prompt)) = prepared.auto.consume_pending_dispatch_if_phase_matches() {
+) -> (String, Option<String>, Option<String>) {
+    // R3-05 + R9-01: Peek without acknowledging yet, AND return any non-empty user
+    // guidance separately so callers MUST authorize user guidance independently as
+    // non-internal work rather than letting it inherit protected-phase exemption!
+    if let Some((did, stage_prompt)) = prepared.auto.peek_pending_dispatch_if_phase_matches() {
         let trimmed = user_input.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case("continue")
             || trimmed.eq_ignore_ascii_case("resume")
             || trimmed.eq_ignore_ascii_case("proceed")
         {
-            stage_prompt
+            (stage_prompt, Some(did), None)
         } else {
-            format!("{stage_prompt}\n\nAdditional user guidance:\n{user_input}")
+            let merged = format!("{stage_prompt}\n\nAdditional user guidance:\n{user_input}");
+            (merged, Some(did), Some(user_input))
         }
     } else {
-        user_input
+        (user_input, None, None)
     }
 }
 
@@ -4664,11 +5490,22 @@ fn start_auto_job(
         AutoJobKind::ApprovePending => "Applying approved Auto Mode transition",
         AutoJobKind::ResumeAuto { .. } => "Resuming Auto Mode lifecycle",
         AutoJobKind::ReapplyProfile { .. } => "Validating & reapplying engineering profile",
+        AutoJobKind::ResolveDispatch { replay: true, .. } => {
+            "Authorizing linked replay of pending stage dispatch"
+        }
+        AutoJobKind::ResolveDispatch { replay: false, .. } => {
+            "Acknowledging indeterminate stage dispatch"
+        }
         AutoJobKind::RecoverAudit => "Recovering audit state",
         AutoJobKind::SubmitAuditResult(_) => "Registering structured audit result",
         AutoJobKind::TestConnections => "Testing Auto Mode decision engine & summarizer",
         AutoJobKind::DryRun { .. } => "Running Auto Mode dry-run evaluation",
         AutoJobKind::Shadow { .. } => "Running Auto Mode shadow evaluation",
+        AutoJobKind::GitSlash { sub, .. } => match sub.as_str() {
+            "publish" => "Publishing verified Git commits",
+            "checkpoint" => "Creating deterministic Git checkpoint",
+            _ => "Running Git automation command",
+        },
     };
     thread::spawn(move || {
         let sync = || {
@@ -4723,7 +5560,9 @@ fn start_auto_job(
                 AutoJobResult::PostTurn {
                     turn_failed: false,
                     outcome: AutoPostTurnOutcome {
+                        paused: rec.paused,
                         rotated: rec.rotated,
+                        recovered_by_failover: rec.recovered_by_failover,
                         notices: rec.notices,
                         follow_up_prompt: rec.follow_up_prompt,
                         dispatch_id: rec.dispatch_id,
@@ -4745,7 +5584,9 @@ fn start_auto_job(
                 AutoJobResult::PostTurn {
                     turn_failed: false,
                     outcome: AutoPostTurnOutcome {
+                        paused: rec.paused,
                         rotated: rec.rotated,
+                        recovered_by_failover: rec.recovered_by_failover,
                         notices: rec.notices,
                         follow_up_prompt: rec.follow_up_prompt,
                         dispatch_id: rec.dispatch_id,
@@ -4756,41 +5597,69 @@ fn start_auto_job(
             AutoJobKind::RunExplicitAudit => {
                 let prev_sid = prepared_worker.runtime.agent().session_id();
                 let prev_phase = prepared_worker.auto.state_snapshot().phase;
-                let res = prepared_worker
-                    .auto
-                    .on_checkpoint(
-                        auto_lifecycle::DecisionTrigger::ExplicitUserRequest,
-                        None,
-                        0,
-                        false,
-                        true,
-                        &prepared_worker.runtime,
-                        &prepared_worker.advisor,
-                        prepared_worker.ralph.as_ref(),
-                        &sync,
-                    )
-                    .map(|opt| opt.map(Box::new));
+                let (res, committed_baseline) = match prepared_worker.auto.on_checkpoint_detailed(
+                    auto_lifecycle::DecisionTrigger::ExplicitUserRequest,
+                    None,
+                    0,
+                    false,
+                    true,
+                    &prepared_worker.runtime,
+                    &prepared_worker.advisor,
+                    prepared_worker.ralph.as_ref(),
+                    &sync,
+                ) {
+                    Ok((opt, cb)) => (Ok(opt.map(Box::new)), cb),
+                    Err(e) => (Err(e), None),
+                };
                 let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
                 let st_after = prepared_worker.auto.state_snapshot();
                 let new_phase = st_after.phase;
-                let (follow_up_prompt, dispatch_id) = if new_phase
+                let (follow_up_prompt, dispatch_id, res) = if new_phase
                     == auto_lifecycle::LifecyclePhase::IndependentAuditStage1
                     && prev_phase != auto_lifecycle::LifecyclePhase::IndependentAuditStage1
                 {
-                    let prompt = format!(
-                        "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
-                        auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
-                    );
-                    let did = prepared_worker.auto.stage_pending_dispatch(
-                        format!("explicit-audit-{}", now_millis()),
-                        auto_lifecycle::LifecyclePhase::IndependentAuditStage1,
-                        st_after.active_profile.clone(),
-                        prompt.clone(),
-                        "explicitly triggered Independent Audit Stage 1".to_owned(),
-                    );
-                    (Some(prompt), Some(did))
+                    if let Some(cb) = committed_baseline {
+                        let prompt = format!(
+                            "{} Begin Independent Audit Stage 1 now. Follow the isolated Stage 1 audit brief above and report your independent engineering assessment grounded in direct inspection of the repository.",
+                            auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
+                        );
+                        let tx_id = cb
+                            .history_id
+                            .map(|hid| format!("explicit-audit-{hid}"))
+                            .unwrap_or_else(|| format!("explicit-audit-{}", now_millis()));
+                        // R43A-2-03: Enforce exact Stage 7 committed baseline (`task_id`, `phase`,
+                        // `active_profile`, `history_id`, `pause_generation`) AND caller
+                        // cancellation token so a pause/resume or cancellation during sync can
+                        // NEVER stage a stale Stage 1 audit kickoff!
+                        match prepared_worker
+                            .auto
+                            .stage_pending_dispatch_if_unchanged_with_ralph_flag(
+                                tx_id,
+                                cb.task_id,
+                                cb.phase,
+                                cb.active_profile,
+                                cb.history_id,
+                                Some(cb.pause_generation),
+                                &cancel_worker,
+                                prompt.clone(),
+                                "explicitly triggered Independent Audit Stage 1".to_owned(),
+                                false,
+                            ) {
+                            Ok(Some(did)) => (Some(prompt), Some(did), res),
+                            Ok(None) => (None, None, res),
+                            Err(err) => (
+                                None,
+                                None,
+                                Err(format!(
+                                    "Audit Stage 1 prepared, but failed durably staging Stage 1 dispatch: {err}"
+                                )),
+                            ),
+                        }
+                    } else {
+                        (None, None, res)
+                    }
                 } else {
-                    (None, None)
+                    (None, None, res)
                 };
                 prepared_worker.auto.sync_live_snapshot(
                     &prepared_worker.runtime,
@@ -4844,6 +5713,57 @@ fn start_auto_job(
                     result: res,
                 }
             }
+            AutoJobKind::ResolveDispatch {
+                dispatch_id,
+                replay,
+            } => {
+                let prev_sid = prepared_worker.runtime.agent().session_id();
+                let res = match prepared_worker
+                    .auto
+                    .resolve_indeterminate_stage_dispatch_detailed(dispatch_id.as_deref(), replay)
+                {
+                    // R10-08 (Round 16): Only invoke `resume_with_options()` to clear pause &
+                    // dispatch when the replay resolution confirmed NO independent pause or
+                    // recovery blocker remains active (`ready_to_dispatch == true`)!
+                    Ok(resolved) if replay && resolved.ready_to_dispatch => prepared_worker
+                        .auto
+                        .resume_with_options(
+                            false,
+                            &prepared_worker.runtime,
+                            &prepared_worker.advisor,
+                            prepared_worker.ralph.as_ref(),
+                            &sync,
+                        )
+                        .map(|mut out| {
+                            out.notices.insert(0, resolved.message);
+                            out
+                        }),
+                    Ok(resolved) => {
+                        prepared_worker
+                            .auto
+                            .sync_session_label(&prepared_worker.runtime);
+                        prepared_worker.auto.sync_live_snapshot(
+                            &prepared_worker.runtime,
+                            &prepared_worker.advisor,
+                            prepared_worker.ralph.as_ref(),
+                        );
+                        Ok(crate::auto_runtime::ResumeOutcome {
+                            message: resolved.message,
+                            continuation: auto_lifecycle::ContinuationAction::Idle,
+                            transitioned_to_implementation: false,
+                            dispatch_id: None,
+                            follow_up_is_ralph: false,
+                            notices: Vec::new(),
+                        })
+                    }
+                    Err(err) => Err(err),
+                };
+                let rotated = prepared_worker.runtime.agent().session_id() != prev_sid;
+                AutoJobResult::ResumedAuto {
+                    rotated,
+                    result: res,
+                }
+            }
             AutoJobKind::ReapplyProfile {
                 profile,
                 restart_audit,
@@ -4864,9 +5784,43 @@ fn start_auto_job(
                         &sync,
                     )
                     .map(|mut outcome| {
-                        if outcome.follow_up_prompt.is_none()
-                            && resume
+                        // R36-P1-01: Route ALL automatic interactive reapply continuations
+                        // (including fresh Stage 1 audit restart prompts returned directly by
+                        // `reapply_active_profile`) through `stage_pending_dispatch_if_unchanged`
+                        // bound to the exact committed reapply coordinates so cancellation or
+                        // concurrent pause/cancel NEVER delivers an unguarded `ack = None` turn!
+                        if let Some(prompt_text) = outcome.follow_up_prompt.clone() {
+                            let reason = format!(
+                                "profile `{}` reapplied ({})",
+                                outcome.profile_name, outcome.new_executor
+                            );
+                            match prepared_worker.auto.stage_pending_dispatch_if_unchanged(
+                                format!("reapply-{}", now_millis()),
+                                outcome.committed_task_id,
+                                outcome.committed_phase,
+                                outcome.profile_name.clone(),
+                                outcome.committed_history_id,
+                                Some(outcome.committed_pause_generation),
+                                &cancel_worker,
+                                prompt_text,
+                                reason,
+                            ) {
+                                Ok(Some(did)) => {
+                                    dispatch_id = Some(did);
+                                }
+                                Ok(None) => {
+                                    outcome.follow_up_prompt = None;
+                                }
+                                Err(stage_err) => {
+                                    outcome.follow_up_prompt = None;
+                                    extra_notices.push(format!(
+                                        "Auto Mode skipped automatic continuation after profile reapply: failed staging durable dispatch ({stage_err})."
+                                    ));
+                                }
+                            }
+                        } else if resume
                             && prepared_worker.auto.is_active()
+                            && !cancel_worker.is_cancelled()
                         {
                             let rec = prepared_worker.auto.reconcile_lifecycle(
                                 auto_runtime::ReconcileSource::ProfileReapplied,
@@ -4878,8 +5832,10 @@ fn start_auto_job(
                                 &sync,
                                 &cancel_worker,
                             );
-                            outcome.follow_up_prompt = rec.follow_up_prompt;
-                            dispatch_id = rec.dispatch_id;
+                            if rec.dispatch_id.is_some() {
+                                outcome.follow_up_prompt = rec.follow_up_prompt;
+                                dispatch_id = rec.dispatch_id;
+                            }
                             extra_notices = rec.notices;
                         }
                         outcome
@@ -4981,8 +5937,35 @@ fn start_auto_job(
             AutoJobKind::Shadow { items } => {
                 AutoJobResult::Shadow(prepared_worker.auto.evaluate_shadow_inputs(&items))
             }
+            AutoJobKind::GitSlash { sub, args } => AutoJobResult::GitSlash(execute_git_subcommand(
+                &prepared_worker,
+                &sub,
+                &args,
+                Some(&cancel_worker),
+            )),
         };
-        let _ = sender.send(result);
+        if let Err(mpsc::SendError(unsent)) = sender.send(result) {
+            // R39-P1-04: If the interactive receiver was dropped/abandoned after this worker
+            // staged a continuation dispatch, cancel the exact staged dispatch durably right
+            // from the worker thread before exiting!
+            let abandon_reason = "Auto Mode worker abandoned after receiver closed";
+            let cancel_res = if let Some(did) = auto_job_result_dispatch_id(&unsent) {
+                prepared_worker
+                    .auto
+                    .cancel_undelivered_stage_dispatch(did, abandon_reason)
+            } else if cancel_worker.is_cancelled() {
+                prepared_worker
+                    .auto
+                    .cancel_any_undelivered_stage_dispatch_for_shutdown(abandon_reason)
+            } else {
+                Ok(false)
+            };
+            if let Err(persist_err) = cancel_res {
+                eprintln!(
+                    "Warning: {abandon_reason}, and durable cancellation persistence failed: {persist_err}"
+                );
+            }
+        }
     });
     view.auto_job = Some(AutoJob {
         receiver,
@@ -5014,10 +5997,9 @@ fn run_auto_panel_command(
         }
         auto_ui::Command::UpsertProfile { scope, profile } => {
             let name = profile.name.clone();
-            let notice = match prepared
-                .auto
-                .edit_store(|store| store.upsert_profile(scope, *profile))
-            {
+            let notice = match prepared.auto.edit_store_detailed(scope, |store| {
+                store.upsert_profile_detailed(scope, *profile)
+            }) {
                 Ok(_) => Some((
                     advisor_ui::Tone::Good,
                     format!("Saved engineering profile {name:?}."),
@@ -5031,7 +6013,7 @@ fn run_auto_panel_command(
         auto_ui::Command::DeleteProfile { scope, name } => {
             let notice = match prepared
                 .auto
-                .edit_store(|store| store.remove_profile(scope, &name))
+                .edit_store_detailed(scope, |store| store.remove_profile_detailed(scope, &name))
             {
                 Ok(true) => Some((advisor_ui::Tone::Good, format!("Removed profile {name:?}."))),
                 Ok(false) => Some((
@@ -5051,15 +6033,18 @@ fn run_auto_panel_command(
             start_auto_job(view, prepared, AutoJobKind::TestConnections);
         }
         auto_ui::Command::ResetState => {
-            prepared.auto.reset_state();
+            let notice = match prepared.auto.try_reset_state() {
+                Ok(()) => (
+                    advisor_ui::Tone::Good,
+                    "Reset workspace Auto Mode lifecycle state.".to_owned(),
+                ),
+                Err(err) => (
+                    advisor_ui::Tone::Bad,
+                    format!("Cannot reset Auto Mode state: {err}"),
+                ),
+            };
             if let Some(panel) = app.auto_panel.as_mut() {
-                panel.refresh(
-                    prepared,
-                    Some((
-                        advisor_ui::Tone::Good,
-                        "Reset workspace Auto Mode lifecycle state.".to_owned(),
-                    )),
-                );
+                panel.refresh(prepared, Some(notice));
             }
         }
     }
@@ -5144,6 +6129,19 @@ fn finish_auto_outcome(
                 },
             );
         }
+        auto_ui::CommandOutcome::ResolveDispatch {
+            dispatch_id,
+            replay,
+        } => {
+            start_auto_job(
+                view,
+                prepared,
+                AutoJobKind::ResolveDispatch {
+                    dispatch_id,
+                    replay,
+                },
+            );
+        }
     }
     view.rate_limit_recovery = prepared.auto.settings().rate_limit_recovery;
     prepared.sync_auto_runtime();
@@ -5195,13 +6193,84 @@ fn drain_auto_events(
     }
     match result {
         Ok(res) => finish_auto_job(app, view, prepared, turn_sender, res, was_cancelled),
-        Err(()) => append_view_message(
-            view,
-            MessageRole::Error,
-            "Auto Mode background request stopped without reporting a result.",
-        ),
+        Err(()) => {
+            if was_cancelled
+                && let Err(persist_err) = prepared
+                    .auto
+                    .cancel_any_undelivered_stage_dispatch_for_shutdown(
+                        "Auto Mode worker stopped after user cancellation",
+                    )
+            {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    format!(
+                        "Auto Mode worker stopped after cancellation, and durable cancellation persistence failed: {persist_err}"
+                    ),
+                );
+            }
+            append_view_message(
+                view,
+                MessageRole::Error,
+                "Auto Mode background request stopped without reporting a result.",
+            );
+        }
     }
     true
+}
+
+/// R38-P1-04: Extracts any staged continuation `dispatch_id` from a completed [`AutoJobResult`]
+/// so both normal cancellation and abrupt session exit (`leave_chat`) durably cancel exact staged
+/// dispatches before returning!
+fn auto_job_result_dispatch_id(result: &AutoJobResult) -> Option<&str> {
+    match result {
+        AutoJobResult::PostTurn { outcome, .. } => outcome.dispatch_id.as_deref(),
+        AutoJobResult::ExplicitAudit { dispatch_id, .. }
+        | AutoJobResult::ApprovedPending { dispatch_id, .. }
+        | AutoJobResult::ReappliedProfile { dispatch_id, .. }
+        | AutoJobResult::SubmittedAudit { dispatch_id, .. } => dispatch_id.as_deref(),
+        AutoJobResult::ResumedAuto {
+            result: Ok(outcome),
+            ..
+        } => outcome.dispatch_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// R37-P1-03 + R38-P1-04: Durably cancels an undelivered staged continuation dispatch (or preserves
+/// delivery ambiguity + installs a persistent user pause if delivery may already have begun)
+/// whenever the user cancels an interactive Auto Mode worker before UI dispatch submission,
+/// surfacing any unresolved persistence error visibly instead of falsely claiming clean `Paused`!
+fn handle_cancelled_auto_dispatch(
+    view: &mut InteractiveView,
+    prepared: &Arc<runtime::PreparedSession>,
+    dispatch_id: Option<&str>,
+    notice: &str,
+) {
+    let cancel_res = if let Some(did) = dispatch_id {
+        prepared.auto.cancel_undelivered_stage_dispatch(did, notice)
+    } else {
+        prepared
+            .auto
+            .cancel_any_undelivered_stage_dispatch_for_shutdown(notice)
+    };
+    match cancel_res {
+        Ok(_) => {
+            append_view_message(view, MessageRole::Notice, notice.to_owned());
+            view.activity = "Paused".to_owned();
+        }
+        Err(err) => {
+            append_view_message(
+                view,
+                MessageRole::Error,
+                format!(
+                    "{notice} — WARNING: durable cancellation persistence failed ({err}); inspect workspace state before restarting."
+                ),
+            );
+            view.activity = "Recovery required (cancel save failed)".to_owned();
+        }
+    }
+    view.activity_since = None;
 }
 
 fn finish_auto_job(
@@ -5223,13 +6292,12 @@ fn finish_auto_job(
                 reset_view_transcript(view, prepared);
             }
             if was_cancelled {
-                append_view_message(
+                handle_cancelled_auto_dispatch(
                     view,
-                    MessageRole::Notice,
+                    prepared,
+                    None,
                     "Auto Mode request cancelled by user.",
                 );
-                view.activity = "Ready".to_owned();
-                view.activity_since = None;
                 return;
             }
             match *outcome {
@@ -5237,18 +6305,80 @@ fn finish_auto_job(
                     for notice in notices {
                         append_view_message(view, MessageRole::Notice, notice);
                     }
-                    if let Err(error) = prepared.sync_extensions() {
+                    // R39-P0-05 + R40-P0-08: Never submit an executor turn when authoritative
+                    // workspace state is paused, halted, startup-deferred under peer ownership,
+                    // or guarded by an active durability recovery fence!
+                    let st_live = prepared.auto.state_snapshot();
+                    if st_live.paused
+                        || st_live.phase.is_terminal_or_halted()
+                        || prepared.auto.startup_writes_deferred()
+                        || prepared.auto.has_active_durability_fence()
+                    {
+                        let pause_msg = if prepared.auto.startup_writes_deferred() {
+                            "Auto Mode startup reconciliation is deferred while another live GoshCoder runtime owns this workspace; refusing executor dispatch."
+                                .to_owned()
+                        } else {
+                            st_live.pause_reason.unwrap_or_else(|| {
+                                "Auto Mode is paused or halted; refusing executor dispatch until explicitly resumed."
+                                    .to_owned()
+                            })
+                        };
+                        append_view_message(
+                            view,
+                            MessageRole::Notice,
+                            format!("Auto Mode paused: {pause_msg}"),
+                        );
+                        view.activity = "Paused".to_owned();
+                    } else if let Err(error) = prepared.sync_extensions() {
                         append_view_message(view, MessageRole::Error, error.to_string());
                     } else {
-                        let effective_input = merge_pending_dispatch_into_prompt(prepared, input);
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            attachments::user_message(effective_input, images, now_millis()),
-                            "Waiting for model",
-                        );
+                        let (effective_input, pending_did, extra_guidance) =
+                            merge_pending_dispatch_into_prompt(prepared, input);
+                        // R8-01 + R9-01: Authorize any appended user guidance INDEPENDENTLY as
+                        // non-internal work, then authorize the exact merged prompt BEFORE dispatch!
+                        let scope_cancel = agent::CancellationToken::default();
+                        let guidance_block = extra_guidance.as_deref().and_then(|g| {
+                            prepared
+                                .auto
+                                .authorize_final_executor_dispatch(g, false, &scope_cancel)
+                                .err()
+                        });
+                        if let Some(reason) = guidance_block {
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                format!("Auto Mode paused: {reason}"),
+                            );
+                            view.activity = "Paused".to_owned();
+                        } else if pending_did.is_some()
+                            && let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                                &effective_input,
+                                extra_guidance.is_none(),
+                                &scope_cancel,
+                            )
+                        {
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                format!("Auto Mode paused: {reason}"),
+                            );
+                            view.activity = "Paused".to_owned();
+                        } else {
+                            let msg = stamp_message_dispatch_meta(
+                                attachments::user_message(effective_input, images, now_millis()),
+                                pending_did.as_deref(),
+                                extra_guidance,
+                            );
+                            begin_interactive_message_with_dispatch(
+                                view,
+                                prepared.runtime.agent().clone(),
+                                prepared.runtime.notice_sender(),
+                                turn_sender.clone(),
+                                msg,
+                                "Waiting for model",
+                                pending_did.map(|did| (Arc::clone(prepared), did)),
+                            );
+                        }
                     }
                 }
                 auto_runtime::PromptHookResult::AwaitingApproval { summary, .. } => {
@@ -5275,22 +6405,61 @@ fn finish_auto_job(
             for notice in outcome.notices {
                 append_view_message(view, MessageRole::Notice, notice);
             }
-            if !turn_failed && prepared.advisor.paused().is_none() {
+            if outcome.paused {
+                view.activity = "Paused".to_owned();
+            } else if was_cancelled {
+                if outcome.follow_up_prompt.is_some()
+                    || outcome.dispatch_id.is_some()
+                    || outcome.waiting_for_background
+                {
+                    handle_cancelled_auto_dispatch(
+                        view,
+                        prepared,
+                        outcome.dispatch_id.as_deref(),
+                        "Auto Mode continuation cancelled by user.",
+                    );
+                }
+            } else if (!turn_failed || outcome.recovered_by_failover)
+                && prepared.advisor.paused().is_none()
+            {
                 let st_after = prepared.auto.state_snapshot();
                 if !st_after.paused && !st_after.phase.is_terminal_or_halted() {
                     if let Some(prompt_text) = outcome.follow_up_prompt {
-                        if let Some(ref did) = outcome.dispatch_id {
-                            prepared.auto.mark_stage_dispatched(did);
+                        let scope_cancel = agent::CancellationToken::default();
+                        if let Err(reason) = prepared.auto.authorize_final_executor_dispatch(
+                            &prompt_text,
+                            true,
+                            &scope_cancel,
+                        ) {
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                format!("Auto Mode paused: {reason}"),
+                            );
+                            view.activity = "Paused".to_owned();
+                        } else if let Err(err) = prepared.sync_extensions() {
+                            append_view_message(
+                                view,
+                                MessageRole::Error,
+                                format!(
+                                    "Auto Mode failed to sync extensions before dispatch: {err}"
+                                ),
+                            );
+                        } else {
+                            let ack = outcome.dispatch_id.map(|did| (Arc::clone(prepared), did));
+                            begin_interactive_message_with_dispatch(
+                                view,
+                                prepared.runtime.agent().clone(),
+                                prepared.runtime.notice_sender(),
+                                turn_sender.clone(),
+                                llm::Message::User(
+                                    llm::UserMessage::text(prompt_text, now_millis())
+                                        .with_internal_auto_continuation(),
+                                ),
+                                "Auto Mode continuing lifecycle step",
+                                ack,
+                            );
                         }
-                        let _ = prepared.sync_extensions();
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                            "Auto Mode continuing lifecycle step",
-                        );
                     } else if outcome.waiting_for_background {
                         view.waiting_for_background = true;
                         view.activity = "Waiting for background verification".to_owned();
@@ -5298,15 +6467,39 @@ fn finish_auto_job(
                     } else if !st_after.phase.is_audit()
                         && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
                     {
-                        let _ = prepared.sync_extensions();
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            first,
-                            "Continuing Ralph iteration",
-                        );
+                        let payload_text = user_message_plain_text(&first);
+                        let scope_cancel = agent::CancellationToken::default();
+                        let is_ralph_follow_up =
+                            matches!(first, llm::Message::User(ref u) if u.internal_ralph_dispatch);
+                        let follow_up_auth = if is_ralph_follow_up {
+                            prepared
+                                .auto
+                                .authorize_final_ralph_dispatch(&payload_text, &scope_cancel)
+                        } else {
+                            prepared.auto.authorize_final_executor_dispatch(
+                                &payload_text,
+                                false,
+                                &scope_cancel,
+                            )
+                        };
+                        if let Err(reason) = follow_up_auth {
+                            append_view_message(
+                                view,
+                                MessageRole::Notice,
+                                format!("Auto Mode paused: {reason}"),
+                            );
+                            view.activity = "Paused".to_owned();
+                        } else {
+                            let _ = prepared.sync_extensions();
+                            begin_interactive_message(
+                                view,
+                                prepared.runtime.agent().clone(),
+                                prepared.runtime.notice_sender(),
+                                turn_sender.clone(),
+                                first,
+                                "Continuing Ralph iteration",
+                            );
+                        }
                     }
                 }
             }
@@ -5331,19 +6524,39 @@ fn finish_auto_job(
                         plan.context_strategy.title()
                     ),
                 );
-                if let Some(prompt_text) = follow_up_prompt {
-                    if let Some(ref did) = dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
+                if was_cancelled {
+                    if follow_up_prompt.is_some() || dispatch_id.is_some() {
+                        handle_cancelled_auto_dispatch(
+                            view,
+                            prepared,
+                            dispatch_id.as_deref(),
+                            "Auto Mode explicit audit continuation cancelled by user.",
+                        );
                     }
-                    let _ = prepared.sync_extensions();
-                    begin_interactive_message(
-                        view,
-                        prepared.runtime.agent().clone(),
-                        prepared.runtime.notice_sender(),
-                        turn_sender.clone(),
-                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                        "Starting Independent Audit Stage 1",
-                    );
+                } else if let Some(prompt_text) = follow_up_prompt {
+                    if let Err(err) = prepared.sync_extensions() {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            format!(
+                                "Auto Mode failed to sync extensions before audit dispatch: {err}"
+                            ),
+                        );
+                    } else {
+                        let ack = dispatch_id.map(|did| (Arc::clone(prepared), did));
+                        begin_interactive_message_with_dispatch(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(
+                                llm::UserMessage::text(prompt_text, now_millis())
+                                    .with_internal_auto_continuation(),
+                            ),
+                            "Starting Independent Audit Stage 1",
+                            ack,
+                        );
+                    }
                 }
             }
             Ok(None) => append_view_message(
@@ -5366,19 +6579,39 @@ fn finish_auto_job(
                 for notice in notices {
                     append_view_message(view, MessageRole::Notice, notice);
                 }
-                if let Some(prompt_text) = follow_up_prompt {
-                    if let Some(ref did) = dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
+                if was_cancelled {
+                    if follow_up_prompt.is_some() || dispatch_id.is_some() {
+                        handle_cancelled_auto_dispatch(
+                            view,
+                            prepared,
+                            dispatch_id.as_deref(),
+                            "Auto Mode approved continuation cancelled by user.",
+                        );
                     }
-                    let _ = prepared.sync_extensions();
-                    begin_interactive_message(
-                        view,
-                        prepared.runtime.agent().clone(),
-                        prepared.runtime.notice_sender(),
-                        turn_sender.clone(),
-                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                        "Executing approved Auto Mode lifecycle stage",
-                    );
+                } else if let Some(prompt_text) = follow_up_prompt {
+                    if let Err(err) = prepared.sync_extensions() {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            format!(
+                                "Auto Mode failed to sync extensions before approved dispatch: {err}"
+                            ),
+                        );
+                    } else {
+                        let ack = dispatch_id.map(|did| (Arc::clone(prepared), did));
+                        begin_interactive_message_with_dispatch(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(
+                                llm::UserMessage::text(prompt_text, now_millis())
+                                    .with_internal_auto_continuation(),
+                            ),
+                            "Executing approved Auto Mode lifecycle stage",
+                            ack,
+                        );
+                    }
                 }
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
@@ -5392,7 +6625,23 @@ fn finish_auto_job(
                     append_view_message(view, MessageRole::Notice, notice);
                 }
                 append_view_message(view, MessageRole::Notice, outcome.message);
-                if outcome.transitioned_to_implementation {
+                if was_cancelled {
+                    if outcome.transitioned_to_implementation
+                        || outcome.dispatch_id.is_some()
+                        || matches!(
+                            outcome.continuation,
+                            auto_lifecycle::ContinuationAction::ContinuePhase { .. }
+                                | auto_lifecycle::ContinuationAction::WaitForBackground { .. }
+                        )
+                    {
+                        handle_cancelled_auto_dispatch(
+                            view,
+                            prepared,
+                            outcome.dispatch_id.as_deref(),
+                            "Auto Mode resumed continuation cancelled by user.",
+                        );
+                    }
+                } else if outcome.transitioned_to_implementation {
                     let next_prompt = match outcome.continuation {
                         auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
                             Some(prompt)
@@ -5400,34 +6649,60 @@ fn finish_auto_job(
                         _ => ralph_active_continuation_prompt(prepared),
                     };
                     if let Some(ralph_prompt) = next_prompt {
-                        if let Some(ref did) = outcome.dispatch_id {
-                            prepared.auto.mark_stage_dispatched(did);
-                        }
-                        let _ = prepared.sync_extensions();
-                        begin_interactive_message(
-                            view,
-                            prepared.runtime.agent().clone(),
-                            prepared.runtime.notice_sender(),
-                            turn_sender.clone(),
-                            llm::Message::User(llm::UserMessage::text(ralph_prompt, now_millis())),
-                            "Resuming Ralph mission after verified hardening",
-                        );
-                    }
-                } else {
-                    match outcome.continuation {
-                        auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
-                            if let Some(ref did) = outcome.dispatch_id {
-                                prepared.auto.mark_stage_dispatched(did);
+                        if let Err(err) = prepared.sync_extensions() {
+                            append_view_message(
+                                view,
+                                MessageRole::Error,
+                                format!(
+                                    "Auto Mode failed to sync extensions before Ralph resume: {err}"
+                                ),
+                            );
+                        } else {
+                            let is_ralph_cont = outcome.follow_up_is_ralph;
+                            let ack = outcome.dispatch_id.map(|did| (Arc::clone(prepared), did));
+                            let mut msg = llm::UserMessage::text(ralph_prompt, now_millis())
+                                .with_internal_auto_continuation();
+                            if is_ralph_cont {
+                                msg = msg.with_internal_ralph_dispatch();
                             }
-                            let _ = prepared.sync_extensions();
-                            begin_interactive_message(
+                            begin_interactive_message_with_dispatch(
                                 view,
                                 prepared.runtime.agent().clone(),
                                 prepared.runtime.notice_sender(),
                                 turn_sender.clone(),
-                                llm::Message::User(llm::UserMessage::text(prompt, now_millis())),
-                                "Continuing resumed Auto Mode phase",
+                                llm::Message::User(msg),
+                                "Resuming Ralph mission after verified hardening",
+                                ack,
                             );
+                        }
+                    }
+                } else {
+                    match outcome.continuation {
+                        auto_lifecycle::ContinuationAction::ContinuePhase { prompt, .. } => {
+                            if let Err(err) = prepared.sync_extensions() {
+                                append_view_message(
+                                    view,
+                                    MessageRole::Error,
+                                    format!(
+                                        "Auto Mode failed to sync extensions before resume dispatch: {err}"
+                                    ),
+                                );
+                            } else {
+                                let ack =
+                                    outcome.dispatch_id.map(|did| (Arc::clone(prepared), did));
+                                begin_interactive_message_with_dispatch(
+                                    view,
+                                    prepared.runtime.agent().clone(),
+                                    prepared.runtime.notice_sender(),
+                                    turn_sender.clone(),
+                                    llm::Message::User(
+                                        llm::UserMessage::text(prompt, now_millis())
+                                            .with_internal_auto_continuation(),
+                                    ),
+                                    "Continuing resumed Auto Mode phase",
+                                    ack,
+                                );
+                            }
                         }
                         auto_lifecycle::ContinuationAction::WaitForBackground {
                             reason, ..
@@ -5457,19 +6732,43 @@ fn finish_auto_job(
                     append_view_message(view, MessageRole::Notice, notice);
                 }
                 append_view_message(view, MessageRole::Notice, outcome.message);
-                if let Some(prompt_text) = outcome.follow_up_prompt {
-                    if let Some(ref did) = dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
-                    }
-                    let _ = prepared.sync_extensions();
-                    begin_interactive_message(
+                // R36-P1-01 + R37-P1-03: Honor interactive job cancellation durably (cancelling
+                // any undelivered staged `dispatch_id` and installing a persistent user pause so
+                // restart NEVER auto-delivers cancelled work!) AND require a durably staged
+                // guarded `dispatch_id` before launching any automatic continuation turn!
+                if was_cancelled {
+                    handle_cancelled_auto_dispatch(
                         view,
-                        prepared.runtime.agent().clone(),
-                        prepared.runtime.notice_sender(),
-                        turn_sender.clone(),
-                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                        "Continuing Auto Mode after profile reapply",
+                        prepared,
+                        dispatch_id.as_deref(),
+                        "Auto Mode continuation after profile reapply cancelled by user.",
                     );
+                } else if let (Some(prompt_text), Some(did)) =
+                    (outcome.follow_up_prompt, dispatch_id)
+                {
+                    if let Err(err) = prepared.sync_extensions() {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            format!(
+                                "Auto Mode failed to sync extensions after profile reapply: {err}"
+                            ),
+                        );
+                    } else {
+                        let ack = Some((Arc::clone(prepared), did));
+                        begin_interactive_message_with_dispatch(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(
+                                llm::UserMessage::text(prompt_text, now_millis())
+                                    .with_internal_auto_continuation(),
+                            ),
+                            "Continuing Auto Mode after profile reapply",
+                            ack,
+                        );
+                    }
                 }
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
@@ -5493,19 +6792,39 @@ fn finish_auto_job(
                     append_view_message(view, MessageRole::Notice, notice);
                 }
                 append_view_message(view, MessageRole::Notice, msg);
-                if let Some(prompt_text) = follow_up_prompt {
-                    if let Some(ref did) = dispatch_id {
-                        prepared.auto.mark_stage_dispatched(did);
+                if was_cancelled {
+                    if follow_up_prompt.is_some() || dispatch_id.is_some() {
+                        handle_cancelled_auto_dispatch(
+                            view,
+                            prepared,
+                            dispatch_id.as_deref(),
+                            "Auto Mode audit continuation cancelled by user.",
+                        );
                     }
-                    let _ = prepared.sync_extensions();
-                    begin_interactive_message(
-                        view,
-                        prepared.runtime.agent().clone(),
-                        prepared.runtime.notice_sender(),
-                        turn_sender.clone(),
-                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
-                        "Advancing Auto Mode after structured audit submission",
-                    );
+                } else if let Some(prompt_text) = follow_up_prompt {
+                    if let Err(err) = prepared.sync_extensions() {
+                        append_view_message(
+                            view,
+                            MessageRole::Error,
+                            format!(
+                                "Auto Mode failed to sync extensions after audit submission: {err}"
+                            ),
+                        );
+                    } else {
+                        let ack = dispatch_id.map(|did| (Arc::clone(prepared), did));
+                        begin_interactive_message_with_dispatch(
+                            view,
+                            prepared.runtime.agent().clone(),
+                            prepared.runtime.notice_sender(),
+                            turn_sender.clone(),
+                            llm::Message::User(
+                                llm::UserMessage::text(prompt_text, now_millis())
+                                    .with_internal_auto_continuation(),
+                            ),
+                            "Advancing Auto Mode after structured audit submission",
+                            ack,
+                        );
+                    }
                 }
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
@@ -5559,6 +6878,10 @@ fn finish_auto_job(
             }
             Err(err) => append_view_message(view, MessageRole::Error, err),
         },
+        AutoJobResult::GitSlash(result) => match result {
+            Ok(msg) => append_view_message(view, MessageRole::Command, msg),
+            Err(err) => append_view_message(view, MessageRole::Error, err),
+        },
     }
     if let Some(panel) = app.auto_panel.as_mut() {
         panel.refresh(prepared, None);
@@ -5572,7 +6895,9 @@ fn finish_auto_job(
 /// are still executing.
 #[derive(Default)]
 struct AutoPostTurnOutcome {
+    paused: bool,
     rotated: bool,
+    recovered_by_failover: bool,
     notices: Vec<String>,
     follow_up_prompt: Option<String>,
     dispatch_id: Option<String>,
@@ -5639,7 +6964,9 @@ fn run_auto_post_turn(
         cancel,
     );
     AutoPostTurnOutcome {
+        paused: rec.paused,
         rotated: rec.rotated,
+        recovered_by_failover: rec.recovered_by_failover,
         notices: rec.notices,
         follow_up_prompt: rec.follow_up_prompt,
         dispatch_id: rec.dispatch_id,
@@ -5690,6 +7017,7 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let is_resume_or_approve =
         lower_trimmed.starts_with("resume") || lower_trimmed.eq_ignore_ascii_case("approve");
     let needs_persisted_session = is_shadow || is_reapply || is_resume_or_approve;
+    let is_status = trimmed.eq_ignore_ascii_case("status");
     let config = runtime::SessionConfig {
         allow_unselected_model: true,
         no_session: !needs_persisted_session,
@@ -5698,10 +7026,10 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         enable_ralph: is_resume_or_approve || is_reapply,
         quiet: true,
         auto_cli_management: true,
+        auto_read_only: is_status || trimmed.is_empty(),
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
-    let is_status = trimmed.eq_ignore_ascii_case("status");
     if is_status {
         let agent_dir = prepared
             .config
@@ -5900,6 +7228,29 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             println!("{}", outcome.message);
             Ok(())
         }
+        auto_ui::CommandOutcome::ResolveDispatch {
+            dispatch_id,
+            replay,
+        } => {
+            let msg = prepared
+                .auto
+                .resolve_indeterminate_stage_dispatch_opt(dispatch_id.as_deref(), replay)
+                .map_err(io::Error::other)?;
+            prepared.auto.sync_session_label(&prepared.runtime);
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
+            let _ = prepared.runtime.sync();
+            println!("{msg}");
+            if replay {
+                println!(
+                    "Linked replay dispatch is staged durably on disk. Start `goshcoder -continue -auto=full` and run `/auto resume` to execute it."
+                );
+            }
+            Ok(())
+        }
         auto_ui::CommandOutcome::ApprovePending => {
             let sync = || {
                 prepared.sync_auto_runtime();
@@ -5963,11 +7314,15 @@ fn setup_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         idx += 1;
     }
     let agent_dir = config::agent_dir();
-    let workspace = workdir_override.or_else(|| std::env::current_dir().ok());
-    let project_trusted = workspace
+    let cwd_raw = workdir_override.or_else(|| std::env::current_dir().ok());
+    // Wizard #6: Resolve ONE canonical project_root via ResourcePaths and pass it
+    // consistently to trust checking, AutoStore, backups, and Git inspection!
+    let workspace = cwd_raw
         .as_deref()
         .and_then(|w| resources::ResourcePaths::new(w, agent_dir.clone()).ok())
-        .is_some_and(|rp| config::is_project_trusted(&rp.project_root()));
+        .map(|rp| rp.project_root())
+        .or(cwd_raw);
+    let project_trusted = workspace.as_deref().is_some_and(config::is_project_trusted);
     let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
     setup_wizard::run_standalone_wizard(catalog, agent_dir, workspace, project_trusted, options)
 }
@@ -6000,7 +7355,17 @@ fn config_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         "validate" => {
             let as_json = rest.iter().any(|a| a == "--json");
             let settings = store.settings();
-            let issues = auto_config::validate_settings(&settings, &catalog);
+            let mut issues = Vec::new();
+            // S04: Surface malformed/oversized/unsupported JSON layer load errors
+            // as fatal ValidationSeverity::Error so corrupt configs NEVER pass!
+            for load_err in store.load_errors() {
+                issues.push(auto_config::ValidationIssue {
+                    severity: auto_config::ValidationSeverity::Error,
+                    path: "config".to_owned(),
+                    message: load_err.clone(),
+                });
+            }
+            issues.extend(auto_config::validate_settings(&settings, &catalog));
             let errors = issues
                 .iter()
                 .filter(|i| i.severity == auto_config::ValidationSeverity::Error)
@@ -6081,14 +7446,48 @@ fn config_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 }
                 i += 1;
             }
-            let settings = store.settings();
+            // R48A-12 + R49A1-F08: Export strictly the global layer for `--scope global`, hash the
+            // exact already-loaded `store.loaded_layer_raw(Scope::Project)` buffer (zero TOCTOU
+            // double-read!), and exclude project overrides whenever workspace state failed to load,
+            // recovery is pending, or the loaded project bytes are quarantined!
+            let settings = match scope {
+                presets::PortableScope::Global => store.layer_settings(advisor::Scope::Global),
+                _ => {
+                    let project_unverified_or_quarantined =
+                        project_root.as_deref().is_some_and(|root| {
+                            let (ws_st, state_warn) =
+                                auto_lifecycle::load_workspace_state(&agent_dir, root);
+                            if state_warn.is_some()
+                                || ws_st.recovered_from_corrupt_state
+                                || ws_st.state_load_recovery_pending
+                                || ws_st.missing_origin_global_marker_sha256.is_some()
+                            {
+                                return true;
+                            }
+                            if let Some(loaded_proj) =
+                                store.loaded_layer_raw(advisor::Scope::Project)
+                            {
+                                let sha = presets::sha256_bytes_hex(loaded_proj.as_bytes());
+                                ws_st.is_project_sha_quarantined(&sha)
+                            } else {
+                                ws_st.quarantined_unbound_project_candidate_pending
+                            }
+                        });
+                    if project_unverified_or_quarantined {
+                        store.layer_settings(advisor::Scope::Global)
+                    } else {
+                        store.settings()
+                    }
+                }
+            };
             let bundle = presets::PortableConfigBundle::export_from(
                 &settings,
                 scope,
                 profile_only.as_deref(),
             )
             .map_err(io::Error::other)?;
-            let json = serde_json::to_string_pretty(&bundle)?;
+            // R11-01: Always route through the checked secret-excluding serializer!
+            let json = bundle.to_json_pretty().map_err(io::Error::other)?;
             if let Some(path) = out_path {
                 let target = config::expand_tilde(&path);
                 if let Some(parent) = target.parent()
@@ -6142,7 +7541,32 @@ fn config_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 advisor::Scope::Global
             };
             let raw = std::fs::read_to_string(config::expand_tilde(&src))?;
-            let preview = presets::preview_import(&raw, &store.settings(), &catalog)
+            // S02 + R49A1-F07: Preview & merge against the selected scope layer without cross-scope
+            // leakage — and NEVER inherit quarantined project fields into a partial project import!
+            let project_quarantined = target_scope == advisor::Scope::Project
+                && project_root.as_deref().is_some_and(|root| {
+                    let (ws_st, state_warn) =
+                        auto_lifecycle::load_workspace_state(&agent_dir, root);
+                    if state_warn.is_some()
+                        || ws_st.recovered_from_corrupt_state
+                        || ws_st.state_load_recovery_pending
+                        || ws_st.missing_origin_global_marker_sha256.is_some()
+                    {
+                        return true;
+                    }
+                    if let Some(loaded_proj) = store.loaded_layer_raw(advisor::Scope::Project) {
+                        let sha = presets::sha256_bytes_hex(loaded_proj.as_bytes());
+                        ws_st.is_project_sha_quarantined(&sha)
+                    } else {
+                        ws_st.quarantined_unbound_project_candidate_pending
+                    }
+                });
+            let base_settings = if project_quarantined {
+                store.layer_settings(advisor::Scope::Global)
+            } else {
+                store.layer_settings(target_scope)
+            };
+            let preview = presets::preview_import(&raw, &base_settings, &catalog)
                 .map_err(io::Error::other)?;
             println!(
                 "Import preview ({} scope, schema v{}, {} diff entries):",
@@ -6239,8 +7663,10 @@ fn config_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let restored_from = presets::rollback_config_backup(
                 &mut store,
                 &agent_dir,
+                project_root.as_deref(),
                 scope,
                 Some(&config::expand_tilde(&path)),
+                &catalog,
             )
             .map_err(io::Error::other)?;
             println!(
@@ -6278,11 +7704,12 @@ fn git_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         enable_ralph: false,
         quiet: true,
         auto_cli_management: true,
+        auto_read_only: sub.eq_ignore_ascii_case("status"),
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
     let rest = &arguments[1..];
-    match execute_git_subcommand(&prepared, sub, rest) {
+    match execute_git_subcommand(&prepared, sub, rest, None) {
         Ok(msg) => {
             println!("{msg}");
             Ok(())
@@ -6313,6 +7740,7 @@ fn failover_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         enable_ralph: false,
         quiet: true,
         auto_cli_management: true,
+        auto_read_only: sub.eq_ignore_ascii_case("status"),
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
@@ -6326,13 +7754,295 @@ fn failover_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn execute_git_subcommand(
+/// Top-level `goshcoder scope <status|authorize|decide|policy>`.
+fn scope_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
+    let sub = arguments.first().map(String::as_str).unwrap_or("status");
+    if matches!(sub, "help" | "-h" | "--help") {
+        print!(
+            "{}",
+            subcommand_help(&["scope".to_owned(), "--help".to_owned()]).unwrap_or_default()
+        );
+        return Ok(());
+    }
+    let catalog = Arc::new(catalog::Catalog::with_default_credentials()?);
+    let responder = providers::assistant_responder_from_catalog(
+        Arc::clone(&catalog),
+        providers::ProviderConfig::default(),
+    )?;
+    let config = runtime::SessionConfig {
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        auto_cli_management: true,
+        auto_read_only: sub.eq_ignore_ascii_case("status"),
+        ..runtime::SessionConfig::default()
+    };
+    let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    let rest = if arguments.len() > 1 {
+        &arguments[1..]
+    } else {
+        &[]
+    };
+    match execute_scope_subcommand(&prepared, sub, rest) {
+        Ok(msg) => {
+            println!("{msg}");
+            Ok(())
+        }
+        Err(err) => Err(io::Error::other(err).into()),
+    }
+}
+
+fn execute_scope_subcommand(
     prepared: &runtime::PreparedSession,
     sub: &str,
     rest: &[String],
 ) -> Result<String, String> {
+    match sub.to_ascii_lowercase().as_str() {
+        "status" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let settings = prepared.auto.settings();
+            let rec = prepared.auto.mission_scope();
+            let agent_dir = prepared
+                .config
+                .agent_dir
+                .clone()
+                .unwrap_or_else(config::agent_dir);
+            let live = auto_lifecycle::load_live_session_snapshot(
+                &agent_dir,
+                prepared.auto.workspace_root(),
+            )
+            .filter(|s| s.is_live(now_millis()));
+            let ws_root = prepared.auto.workspace_root();
+            if as_json {
+                let drift = rec
+                    .as_ref()
+                    .map(|r| r.collect_roadmap_drift(ws_root))
+                    .unwrap_or_default();
+                let payload = serde_json::json!({
+                    "defaultPolicy": settings.mission_scope.policy.as_str(),
+                    "missionScope": rec,
+                    "roadmapDrift": drift,
+                    "livePendingScopeClarification": live.as_ref().and_then(|s| s.pending_scope_clarification.clone()),
+                });
+                return serde_json::to_string_pretty(&payload).map_err(|e| e.to_string());
+            }
+            match rec {
+                Some(r) => Ok(r.format_status_report(ws_root, &settings.mission_scope)),
+                None => Ok(format!(
+                    "No explicit workspace mission roadmap authorized yet.\n\
+                     Default policy: {} ({})\n\
+                     Authorize one with `goshcoder scope authorize --roadmap ROADMAP.md` or `/scope authorize ROADMAP.md`.",
+                    settings.mission_scope.policy.title(),
+                    settings.mission_scope.policy.as_str()
+                )),
+            }
+        }
+        "authorize" => {
+            let mut roadmap_paths = Vec::new();
+            let mut objectives = Vec::new();
+            let mut phases = Vec::new();
+            let mut exclusions = Vec::new();
+            let mut policy = None;
+            let mut mission_id = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--roadmap" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--roadmap requires a relative file path".to_owned())?;
+                        roadmap_paths.push(val.clone());
+                        i += 2;
+                    }
+                    "--policy" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--policy requires a policy name".to_owned())?;
+                        policy = Some(
+                            mission_scope::ScopeAutonomyPolicy::parse(val)
+                                .ok_or_else(|| format!("unknown scope policy {val:?}"))?,
+                        );
+                        i += 2;
+                    }
+                    "--objective" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--objective requires text".to_owned())?;
+                        objectives.push(val.clone());
+                        i += 2;
+                    }
+                    "--phase" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--phase requires a phase title".to_owned())?;
+                        phases.push(mission_scope::AuthorizedRoadmapPhase {
+                            phase_id: mission_scope::slugify_phase_id(val),
+                            title: val.clone(),
+                            source_document: None,
+                            status: mission_scope::RoadmapPhaseStatus::AuthorizedPending,
+                            objectives: Vec::new(),
+                        });
+                        i += 2;
+                    }
+                    "--exclude" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--exclude requires text".to_owned())?;
+                        exclusions.push(val.clone());
+                        i += 2;
+                    }
+                    "--mission-id" => {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "--mission-id requires a value".to_owned())?;
+                        mission_id = Some(val.clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') => {
+                        roadmap_paths.push(other.to_owned());
+                        i += 1;
+                    }
+                    flag => {
+                        return Err(format!("unknown option `{flag}` for `scope authorize`"));
+                    }
+                }
+            }
+            if roadmap_paths.is_empty() && objectives.is_empty() && phases.is_empty() {
+                let ws_root = prepared.auto.workspace_root();
+                for candidate in &prepared.auto.settings().mission_scope.default_roadmap_paths {
+                    if ws_root.join(candidate).is_file() {
+                        roadmap_paths.push(candidate.clone());
+                        break;
+                    }
+                }
+            }
+            let rec = prepared.auto.authorize_mission_scope(
+                mission_id,
+                policy,
+                objectives,
+                &roadmap_paths,
+                phases,
+                exclusions,
+                Some(&prepared.advisor),
+            )?;
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
+            Ok(format!(
+                "Authorized mission scope `{}` (rev {}, policy={}, {} phase(s), {} roadmap doc(s)).",
+                rec.mission_id,
+                rec.authorization_revision,
+                rec.policy.title(),
+                rec.approved_phases.len(),
+                rec.roadmap_documents.len()
+            ))
+        }
+        "decide" | "approve-action" | "approve-phase" | "approve-roadmap" | "reject" | "pause" => {
+            let (decision, flag_slice): (mission_scope::ScopeDecisionOption, &[String]) = if sub
+                == "decide"
+            {
+                let raw_dec = rest.first().map(String::as_str).ok_or_else(|| {
+                        "Usage: scope decide <approve-action|approve-phase|approve-roadmap|reject|pause> [--request-id <id>] [--fingerprint <fp>] [--note <text>]".to_owned()
+                    })?;
+                let dec = mission_scope::ScopeDecisionOption::parse(raw_dec).ok_or_else(|| {
+                        format!(
+                            "unknown scope decision {raw_dec:?} (expected approve-action, approve-phase, approve-roadmap, reject, or pause)"
+                        )
+                    })?;
+                (dec, &rest[1..])
+            } else {
+                (
+                    mission_scope::ScopeDecisionOption::parse(sub)
+                        .expect("matched known decision alias"),
+                    rest,
+                )
+            };
+            // R8-05: Both `scope decide` and direct aliases parse `--request-id`,
+            // `--fingerprint`, and `--note` cleanly and route through the checked
+            // atomic validator (never accepting empty flag values as wildcards!).
+            let mut expected_request_id: Option<String> = None;
+            let mut expected_fingerprint: Option<String> = None;
+            let mut note_parts: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < flag_slice.len() {
+                match flag_slice[i].as_str() {
+                    "--request-id" => {
+                        let val = flag_slice.get(i + 1).ok_or_else(|| {
+                            "--request-id requires a non-empty request ID".to_owned()
+                        })?;
+                        expected_request_id = Some(val.clone());
+                        i += 2;
+                    }
+                    "--fingerprint" => {
+                        let val = flag_slice.get(i + 1).ok_or_else(|| {
+                            "--fingerprint requires a non-empty fingerprint".to_owned()
+                        })?;
+                        expected_fingerprint = Some(val.clone());
+                        i += 2;
+                    }
+                    "--note" => {
+                        let val = flag_slice
+                            .get(i + 1)
+                            .ok_or_else(|| "--note requires text".to_owned())?;
+                        note_parts.push(val.clone());
+                        i += 2;
+                    }
+                    other => {
+                        note_parts.push(other.to_owned());
+                        i += 1;
+                    }
+                }
+            }
+            let note = note_parts.join(" ");
+            let applied = prepared.auto.apply_user_scope_decision_checked(
+                decision,
+                expected_request_id.as_deref(),
+                expected_fingerprint.as_deref(),
+                &note,
+                Some(&prepared.runtime),
+                Some(&prepared.advisor),
+                prepared.ralph.as_ref(),
+            )?;
+            Ok(applied.summary)
+        }
+        "policy" => {
+            let raw = rest.first().map(String::as_str).ok_or_else(|| {
+                "Usage: scope policy <strict-task-scope|approved-roadmap-progression|approved-roadmap-with-bounded-improvements|ask-before-material-expansion>".to_owned()
+            })?;
+            let pol = mission_scope::ScopeAutonomyPolicy::parse(raw)
+                .ok_or_else(|| format!("unknown scope policy {raw:?}"))?;
+            let rec = prepared
+                .auto
+                .set_mission_scope_policy(pol, Some(&prepared.advisor))?;
+            prepared.auto.sync_live_snapshot(
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+            );
+            Ok(format!(
+                "Updated mission scope policy to `{}` (rev {}).",
+                rec.policy.title(),
+                rec.authorization_revision
+            ))
+        }
+        other => Err(format!(
+            "Unknown scope subcommand {other:?}. Use `status`, `authorize`, `decide`, `approve-action`, `approve-phase`, `approve-roadmap`, `reject`, `pause`, or `policy`."
+        )),
+    }
+}
+
+fn execute_git_subcommand(
+    prepared: &runtime::PreparedSession,
+    sub: &str,
+    rest: &[String],
+    cancel: Option<&agent::CancellationToken>,
+) -> Result<String, String> {
     match sub {
-        "status" => Ok(prepared.auto.git_status_report()),
+        "status" => Ok(prepared.auto.git_status_report_cancellable(cancel)),
         "checkpoint" => {
             let mut allow_unverified = false;
             let mut msg_parts = Vec::new();
@@ -6345,13 +8055,14 @@ fn execute_git_subcommand(
             }
             let proposed = (!msg_parts.is_empty()).then(|| msg_parts.join(" "));
             let key = format!("manual-{}", now_millis());
-            let outcome = prepared.auto.run_git_checkpoint(
+            let outcome = prepared.auto.run_git_checkpoint_cancellable(
                 git_auto::GitCheckpointTrigger::Manual,
                 &key,
                 proposed.as_deref(),
                 &prepared.advisor,
                 true,
                 allow_unverified,
+                cancel,
             );
             let text = outcome.summary();
             match outcome {
@@ -6363,9 +8074,13 @@ fn execute_git_subcommand(
         }
         "publish" => {
             let dry_run = rest.iter().any(|a| a == "--dry-run");
-            let outcome = prepared
-                .auto
-                .run_git_publish(&prepared.advisor, true, dry_run, false);
+            let outcome = prepared.auto.run_git_publish_cancellable(
+                &prepared.advisor,
+                true,
+                dry_run,
+                false,
+                cancel,
+            );
             let text = outcome.summary();
             match outcome {
                 git_auto::GitOperationOutcome::Published { .. }
@@ -6411,12 +8126,13 @@ fn execute_git_subcommand(
             } else {
                 advisor::Scope::Global
             };
-            prepared.auto.authorize_current_git_repo(
+            prepared.auto.authorize_current_git_repo_cancellable(
                 scope,
                 &remote,
                 &branch,
                 allow_publish,
                 allow_ff,
+                cancel,
             )
         }
         "revoke" => {
@@ -6425,7 +8141,9 @@ fn execute_git_subcommand(
             } else {
                 advisor::Scope::Global
             };
-            prepared.auto.revoke_current_git_repo(scope)
+            prepared
+                .auto
+                .revoke_current_git_repo_cancellable(scope, cancel)
         }
         other => Err(format!(
             "unknown git subcommand {other:?}; use status|checkpoint|publish|authorize|revoke"
@@ -6473,7 +8191,29 @@ fn parse_failure_class(raw: &str) -> Result<failover::ProviderFailureClass, Stri
     }
 }
 
-fn format_failover_outcome(outcome: &failover::FailoverOutcome) -> String {
+fn format_failover_outcome(
+    outcome: &failover::FailoverOutcome,
+    catalog: &catalog::Catalog,
+) -> String {
+    let billing_label_for = |target: &auto_config::RoleTarget| -> String {
+        let ov = catalog.auth_overview(&target.provider);
+        let mech = target.auth.or(ov.active);
+        match mech {
+            Some(m) => {
+                let b = advisor::billing(&target.provider, m, &ov.environment);
+                match b.kind {
+                    advisor::BillingKind::Subscription => "subscription-backed".to_owned(),
+                    advisor::BillingKind::AgentSignIn => {
+                        format!("{} (sign-in unverified)", b.label)
+                    }
+                    advisor::BillingKind::ApiUsage
+                    | advisor::BillingKind::Gateway
+                    | advisor::BillingKind::CloudAccount => "metered API".to_owned(),
+                }
+            }
+            None => "unconfigured authentication".to_owned(),
+        }
+    };
     match outcome {
         failover::FailoverOutcome::Disabled => {
             "Failover is disabled by configuration (`failover.strategy = disabled`).".to_owned()
@@ -6487,17 +8227,21 @@ fn format_failover_outcome(outcome: &failover::FailoverOutcome) -> String {
             role.as_str()
         ),
         failover::FailoverOutcome::ApplyTemporaryTeam { state, summary } => {
-            let metered = !agents::is_agent_provider(&state.effective_team.executor.provider);
+            let metered =
+                !failover::target_is_subscription_or_agent(catalog, &state.effective_team.executor);
+            let billing = billing_label_for(&state.effective_team.executor);
             format!(
-                "Eligible temporary team ready (non-mutating preview): {summary}\n  configured profile: {}\n  effective team: {}\n  executor uses metered API: {metered}",
+                "Eligible temporary team ready (non-mutating preview): {summary}\n  configured profile: {}\n  effective team: {}\n  executor billing: {billing} (metered={metered})",
                 state.original_profile,
                 state.effective_team.summary(),
             )
         }
         failover::FailoverOutcome::RequestUserApproval { state, summary } => {
-            let metered = !agents::is_agent_provider(&state.effective_team.executor.provider);
+            let metered =
+                !failover::target_is_subscription_or_agent(catalog, &state.effective_team.executor);
+            let billing = billing_label_for(&state.effective_team.executor);
             format!(
-                "Replacement team requires explicit user approval: {summary}\n  effective team: {}\n  executor uses metered API: {metered}",
+                "Replacement team requires explicit user approval: {summary}\n  effective team: {}\n  executor billing: {billing} (metered={metered})",
                 state.effective_team.summary(),
             )
         }
@@ -6528,14 +8272,40 @@ fn execute_failover_subcommand(
             let role = parse_failover_role(rest.first().map(String::as_str).unwrap_or(""))?;
             let class = parse_failure_class(rest.get(1).map(String::as_str).unwrap_or(""))?;
             let outcome = prepared.auto.test_failover(role, class, &prepared.runtime);
-            Ok(format_failover_outcome(&outcome))
+            Ok(format_failover_outcome(&outcome, prepared.auto.catalog()))
         }
-        "approve" => prepared.auto.approve_pending_failover(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-            &sync,
-        ),
+        "approve" => {
+            let mut proposal_id: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i].as_str();
+                if let Some(val) = arg.strip_prefix("--proposal-id=") {
+                    if !val.trim().is_empty() {
+                        proposal_id = Some(val.trim().to_owned());
+                    }
+                    i += 1;
+                } else if arg == "--proposal-id" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err("`--proposal-id` requires a proposal ID value".to_owned());
+                    };
+                    if !val.trim().is_empty() {
+                        proposal_id = Some(val.trim().to_owned());
+                    }
+                    i += 2;
+                } else {
+                    return Err(format!(
+                        "unexpected argument {arg:?}; use `failover approve --proposal-id <id>`"
+                    ));
+                }
+            }
+            prepared.auto.approve_pending_failover(
+                proposal_id.as_deref(),
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            )
+        }
         "restore" => {
             let decision = prepared.auto.restore_failover_team(
                 &prepared.runtime,
@@ -6618,7 +8388,17 @@ fn open_setup_wizard_in_session(
     let agent_dir = prepared.auto.agent_dir().to_path_buf();
     let workspace = Some(prepared.auto.workspace_root().to_path_buf());
     let project_trusted = config::is_project_trusted(prepared.auto.workspace_root());
-    let existing = prepared.auto.settings();
+    // S02: Load the selected scope cleanly so editing Global never copies project overrides!
+    let target_scope = if options.project_scope {
+        advisor::Scope::Project
+    } else {
+        advisor::Scope::Global
+    };
+    // S02 + R44A-03: Capture BOTH target settings AND exact baseline store snapshot atomically
+    // inside ONE `with_store` lock so the wizard's draft and expected prior bytes NEVER diverge!
+    let (existing, store_snapshot) = prepared
+        .auto
+        .with_store(|store| (store.layer_settings(target_scope), store.clone()));
     let busy = app.streaming
         || view.turn_pending
         || view.advisor_job.is_some()
@@ -6626,16 +8406,19 @@ fn open_setup_wizard_in_session(
         || prepared.auto.state_snapshot().in_flight_tx.is_some();
     app.auto_panel = None;
     app.advisor_panel = None;
-    app.setup_wizard = Some(setup_wizard::SetupWizard::new(
-        prepared.auto.catalog_arc(),
-        agent_dir,
-        workspace,
-        project_trusted,
-        existing,
-        options,
-        busy,
-        true,
-    ));
+    app.setup_wizard = Some(
+        setup_wizard::SetupWizard::new(
+            prepared.auto.catalog_arc(),
+            agent_dir,
+            workspace,
+            project_trusted,
+            existing,
+            options,
+            busy,
+            true,
+        )
+        .with_baseline_from_store(&store_snapshot),
+    );
 }
 
 fn run_setup_wizard_action(
@@ -6656,28 +8439,41 @@ fn run_setup_wizard_action(
             scope,
             settings,
             diff,
+            unknown_fields,
+            expected_prior_raw,
+            expected_companion_raw,
         } => {
             let sync = || {
                 prepared.sync_auto_runtime();
             };
-            let result = prepared.auto.stage_or_apply_config_update(
-                scope,
-                &settings,
-                &prepared.runtime,
-                &prepared.advisor,
-                prepared.ralph.as_ref(),
-                &sync,
-                &diff,
-            );
+            let result = prepared
+                .auto
+                .stage_or_apply_config_update_with_unknown_and_baselines(
+                    scope,
+                    &settings,
+                    &unknown_fields,
+                    Some(expected_prior_raw),
+                    expected_companion_raw,
+                    &prepared.runtime,
+                    &prepared.advisor,
+                    prepared.ralph.as_ref(),
+                    &sync,
+                    &diff,
+                );
             match result {
                 Ok((applied_now, backup, msg)) => {
+                    let (committed_g, committed_p) = prepared.auto.last_committed_layer_raws();
                     let bak_note = backup
                         .as_deref()
                         .map(|p| format!(" (backup: {})", p.display()))
                         .unwrap_or_default();
                     let full = format!("{msg}{bak_note}");
                     if let Some(wiz) = app.setup_wizard.as_mut() {
-                        wiz.set_save_result(Ok(full.clone()));
+                        wiz.set_save_result_with_committed_raws(
+                            Ok(full.clone()),
+                            Some(committed_g),
+                            Some(committed_p),
+                        );
                     }
                     append_view_message(view, MessageRole::Notice, full);
                     view.activity = if applied_now {
@@ -6690,6 +8486,52 @@ fn run_setup_wizard_action(
                 Err(err) => {
                     if let Some(wiz) = app.setup_wizard.as_mut() {
                         wiz.set_save_result(Err(err.clone()));
+                    }
+                    append_view_message(view, MessageRole::Error, err);
+                }
+            }
+        }
+        setup_wizard::WizardAction::RollbackRequested { scope, backup_path } => {
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            match prepared.auto.stage_or_apply_config_rollback(
+                scope,
+                &backup_path,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            ) {
+                Ok((applied_now, msg)) => {
+                    let (committed_g, committed_p) = prepared.auto.last_committed_layer_raws();
+                    let restored = auto_config::AutoStore::load_from_verified_layers(
+                        prepared.auto.agent_dir(),
+                        Some(prepared.auto.workspace_root()),
+                        prepared
+                            .auto
+                            .with_store(auto_config::AutoStore::project_trusted),
+                        committed_g.as_deref().map(str::as_bytes),
+                        committed_p.as_deref().map(str::as_bytes),
+                    )
+                    .layer_settings(scope);
+                    if let Some(wiz) = app.setup_wizard.as_mut() {
+                        wiz.set_rollback_result_with_committed_raws(
+                            Ok((restored, msg.clone())),
+                            Some(committed_g),
+                            Some(committed_p),
+                        );
+                    }
+                    append_view_message(view, MessageRole::Notice, msg);
+                    view.activity = if applied_now {
+                        "Configuration rolled back and activated".to_owned()
+                    } else {
+                        "Configuration rollback saved (activation queued)".to_owned()
+                    };
+                }
+                Err(err) => {
+                    if let Some(wiz) = app.setup_wizard.as_mut() {
+                        wiz.set_rollback_result(Err(err.clone()));
                     }
                     append_view_message(view, MessageRole::Error, err);
                 }
@@ -6709,7 +8551,21 @@ fn run_config_slash_command(
     match sub {
         "validate" => {
             let settings = prepared.auto.settings();
-            let issues = auto_config::validate_settings(&settings, prepared.auto.catalog());
+            let mut issues = Vec::new();
+            // S04: Include any persisted layer load/parse errors as fatal validation errors.
+            prepared.auto.with_store(|store| {
+                for load_err in store.load_errors() {
+                    issues.push(auto_config::ValidationIssue {
+                        severity: auto_config::ValidationSeverity::Error,
+                        path: "config".to_owned(),
+                        message: load_err.clone(),
+                    });
+                }
+            });
+            issues.extend(auto_config::validate_settings(
+                &settings,
+                prepared.auto.catalog(),
+            ));
             let errors = issues
                 .iter()
                 .filter(|i| i.severity == auto_config::ValidationSeverity::Error)
@@ -6750,9 +8606,8 @@ fn run_config_slash_command(
                 presets::PortableScope::Global,
                 None,
             )
-            .and_then(|b| {
-                serde_json::to_string_pretty(&b).map_err(|e| format!("serialize bundle: {e}"))
-            }) {
+            // R11-01: Always route interactive export through the checked serializer!
+            .and_then(|b| b.to_json_pretty()) {
                 Ok(json) => {
                     let target = config::expand_tilde(&path);
                     if let Some(parent) = target.parent()
@@ -6780,22 +8635,62 @@ fn run_config_slash_command(
             }
         }
         "import" => {
-            let Some(src) = args.first() else {
+            let mut src: Option<&str> = None;
+            let mut confirm = false;
+            let mut scope = advisor::Scope::Global;
+            for arg in args {
+                match arg.as_str() {
+                    "--yes" | "-y" => confirm = true,
+                    "--project" => scope = advisor::Scope::Project,
+                    "--global" => scope = advisor::Scope::Global,
+                    other if !other.starts_with('-') && src.is_none() => src = Some(other),
+                    _ => {}
+                }
+            }
+            let Some(src) = src else {
                 append_view_message(
                     view,
                     MessageRole::Command,
-                    "Usage: /config import <path> [--yes]".to_owned(),
+                    "Usage: /config import <path> [--global|--project] [--yes]".to_owned(),
                 );
                 return;
             };
-            let confirm = args.iter().any(|a| a == "--yes" || a == "-y");
+            let trust_list = config::trusted_projects_path_in(prepared.auto.agent_dir());
+            if scope == advisor::Scope::Project
+                && !config::is_project_trusted_in(&trust_list, prepared.auto.workspace_root())
+            {
+                append_view_message(
+                    view,
+                    MessageRole::Error,
+                    "Cannot import into project scope while workspace is untrusted; run `/trust` first."
+                        .to_owned(),
+                );
+                return;
+            }
+            // S02 + R43A-04 + R45A-04 + R49A1-F07: Preview and apply against ONLY the requested
+            // scope layer (starting from the approved Global baseline whenever the on-disk project
+            // layer is quarantined so partial imports never adopt quarantined fields!) AND bind
+            // commit CAS to BOTH exact target raw bytes AND companion global raw bytes.
+            let proj_quarantined_for_import = scope == advisor::Scope::Project
+                && prepared.auto.is_current_project_layer_quarantined();
+            let (base_layer, expected_prior_raw, expected_companion_raw) =
+                prepared.auto.with_store(|s| {
+                    let comp = (scope == advisor::Scope::Project)
+                        .then(|| s.loaded_layer_raw(advisor::Scope::Global).map(str::to_owned));
+                    let preview_base = if proj_quarantined_for_import {
+                        s.layer_settings(advisor::Scope::Global)
+                    } else {
+                        s.layer_settings(scope)
+                    };
+                    (
+                        preview_base,
+                        s.loaded_layer_raw(scope).map(str::to_owned),
+                        comp,
+                    )
+                });
             match std::fs::read_to_string(config::expand_tilde(src)) {
                 Ok(raw) => {
-                    match presets::preview_import(
-                        &raw,
-                        &prepared.auto.settings(),
-                        prepared.auto.catalog(),
-                    ) {
+                    match presets::preview_import(&raw, &base_layer, prepared.auto.catalog()) {
                         Ok(preview) => {
                             if preview.has_errors() {
                                 let errs: Vec<String> = preview
@@ -6810,9 +8705,14 @@ fn run_config_slash_command(
                                 );
                                 return;
                             }
+                            let scope_flag = match scope {
+                                advisor::Scope::Global => "--global",
+                                advisor::Scope::Project => "--project",
+                            };
                             if !confirm {
                                 let mut msg = format!(
-                                    "Import preview ({} change(s)). Re-run `/config import {src} --yes` to apply:\n  {}",
+                                    "Import preview [{}] ({} change(s)). Re-run `/config import {src} {scope_flag} --yes` to apply:\n  {}",
+                                    scope_flag.trim_start_matches("--"),
                                     preview.diff.entries.len(),
                                     preview.diff.format_lines(20).join("\n  ")
                                 );
@@ -6828,15 +8728,20 @@ fn run_config_slash_command(
                             let sync = || {
                                 prepared.sync_auto_runtime();
                             };
-                            match prepared.auto.stage_or_apply_config_update(
-                                advisor::Scope::Global,
-                                &preview.candidate_settings,
-                                &prepared.runtime,
-                                &prepared.advisor,
-                                prepared.ralph.as_ref(),
-                                &sync,
-                                &preview.diff,
-                            ) {
+                            match prepared
+                                .auto
+                                .stage_or_apply_config_update_with_unknown_and_baselines(
+                                    scope,
+                                    &preview.candidate_settings,
+                                    &preview.bundle.unknown_fields,
+                                    Some(expected_prior_raw),
+                                    expected_companion_raw,
+                                    &prepared.runtime,
+                                    &prepared.advisor,
+                                    prepared.ralph.as_ref(),
+                                    &sync,
+                                    &preview.diff,
+                                ) {
                                 Ok((_, backup, msg)) => {
                                     let bak_note = backup
                                         .as_deref()
@@ -6882,44 +8787,94 @@ fn run_config_slash_command(
             }
         }
         "rollback" => {
-            let Some(path) = args.first() else {
+            let mut path: Option<&str> = None;
+            let mut confirm = false;
+            let mut scope = advisor::Scope::Global;
+            for arg in args {
+                match arg.as_str() {
+                    "--yes" | "-y" => confirm = true,
+                    "--project" => scope = advisor::Scope::Project,
+                    "--global" => scope = advisor::Scope::Global,
+                    other if !other.starts_with('-') && path.is_none() => path = Some(other),
+                    _ => {}
+                }
+            }
+            let Some(path) = path else {
                 append_view_message(
                     view,
                     MessageRole::Command,
-                    "Usage: /config rollback <backup-path> --yes".to_owned(),
+                    "Usage: /config rollback <backup-path> [--global|--project] [--yes]".to_owned(),
                 );
                 return;
             };
-            if !args.iter().any(|a| a == "--yes" || a == "-y") {
-                append_view_message(
-                    view,
-                    MessageRole::Command,
-                    format!("Re-run `/config rollback {path} --yes` to restore that backup."),
-                );
+            let expanded = config::expand_tilde(path);
+            let scope_flag = match scope {
+                advisor::Scope::Global => "--global",
+                advisor::Scope::Project => "--project",
+            };
+            if !confirm {
+                if scope == advisor::Scope::Project
+                    && !prepared.auto.with_store(auto_config::AutoStore::project_trusted)
+                {
+                    append_view_message(
+                        view,
+                        MessageRole::Error,
+                        "Rollback preview blocked: refusing to preview or restore project configuration backup in an untrusted workspace".to_owned(),
+                    );
+                    return;
+                }
+                let preview_res = prepared.auto.with_store(|store| {
+                    presets::preview_config_backup_restore(
+                        store,
+                        Some(prepared.auto.workspace_root()),
+                        scope,
+                        &expanded,
+                        prepared.auto.catalog(),
+                    )
+                });
+                match preview_res {
+                    Ok((_, _, diff)) => append_view_message(
+                        view,
+                        MessageRole::Command,
+                        format!(
+                            "Rollback preview [{}] ({} change(s)). Re-run `/config rollback {path} {scope_flag} --yes` to restore:\n  {}",
+                            scope_flag.trim_start_matches("--"),
+                            diff.entries.len(),
+                            diff.format_lines(20).join("\n  ")
+                        ),
+                    ),
+                    Err(err) => append_view_message(
+                        view,
+                        MessageRole::Error,
+                        format!("Rollback preview blocked: {err}"),
+                    ),
+                }
                 return;
             }
-            let agent_dir = prepared.auto.agent_dir().to_path_buf();
-            let res = prepared.auto.edit_store(|store| {
-                presets::rollback_config_backup(
-                    store,
-                    &agent_dir,
-                    advisor::Scope::Global,
-                    Some(&config::expand_tilde(path)),
-                )
-            });
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let res = prepared.auto.stage_or_apply_config_rollback(
+                scope,
+                &expanded,
+                &prepared.runtime,
+                &prepared.advisor,
+                prepared.ralph.as_ref(),
+                &sync,
+            );
             match res {
-                Ok(_) => append_view_message(
-                    view,
-                    MessageRole::Notice,
-                    format!("Rolled back global configuration from {path}."),
-                ),
+                Ok((_, msg)) => append_view_message(view, MessageRole::Notice, msg),
                 Err(e) => append_view_message(view, MessageRole::Error, e),
             }
         }
+        "abort" => match prepared.auto.abort_pending_config_activation() {
+            Ok(msg) => append_view_message(view, MessageRole::Notice, msg),
+            Err(e) => append_view_message(view, MessageRole::Error, e),
+        },
         _ => append_view_message(
             view,
             MessageRole::Command,
-            "Usage: /config <validate|export [path]|import <path> [--yes]|backups|rollback <path> --yes>"
+            "Usage: /config <validate|export [path]|import <path> [--global|--project] [--yes]|backups|rollback <path> [--global|--project] [--yes]|abort>"
                 .to_owned(),
         ),
     }
@@ -6927,13 +8882,37 @@ fn run_config_slash_command(
 
 fn run_git_slash_command(
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
     rest: &str,
+    fullscreen: bool,
 ) {
     let parts: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
     let sub = parts.first().map(String::as_str).unwrap_or("status");
-    let args = if parts.len() > 1 { &parts[1..] } else { &[] };
-    match execute_git_subcommand(prepared, sub, args) {
+    let args = if parts.len() > 1 {
+        parts[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    // W07: Run ALL `/git` commands (including `authorize` and `revoke`, which inspect
+    // the repository via Git subprocesses) off the fullscreen UI thread with cooperative
+    // Esc cancellation so slow repositories or remote pushes NEVER freeze rendering!
+    if fullscreen
+        && matches!(
+            sub,
+            "checkpoint" | "publish" | "status" | "authorize" | "revoke"
+        )
+    {
+        start_auto_job(
+            view,
+            prepared,
+            AutoJobKind::GitSlash {
+                sub: sub.to_owned(),
+                args,
+            },
+        );
+        return;
+    }
+    match execute_git_subcommand(prepared, sub, &args, None) {
         Ok(msg) => append_view_message(view, MessageRole::Command, msg),
         Err(err) => append_view_message(view, MessageRole::Error, err),
     }
@@ -6941,13 +8920,132 @@ fn run_git_slash_command(
 
 fn run_failover_slash_command(
     view: &mut InteractiveView,
-    prepared: &runtime::PreparedSession,
+    prepared: &Arc<runtime::PreparedSession>,
+    turn_sender: Sender<Result<(), String>>,
     rest: &str,
 ) {
     let parts: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
     let sub = parts.first().map(String::as_str).unwrap_or("status");
     let args = if parts.len() > 1 { &parts[1..] } else { &[] };
     match execute_failover_subcommand(prepared, sub, args) {
+        Ok(msg) => {
+            append_view_message(view, MessageRole::Command, msg);
+            // N01: When `/failover approve` succeeds and stages a recovery continuation,
+            // dispatch it immediately in the interactive TUI loop (acknowledging only on delivery!).
+            if sub.eq_ignore_ascii_case("approve")
+                && !view.turn_pending
+                && let Some((did, prompt_text)) =
+                    prepared.auto.peek_pending_dispatch_if_phase_matches()
+            {
+                if let Err(err) = prepared.sync_extensions() {
+                    append_view_message(
+                        view,
+                        MessageRole::Error,
+                        format!(
+                            "Failover approved, but extension sync before continuation failed: {err}"
+                        ),
+                    );
+                } else {
+                    begin_interactive_message_with_dispatch(
+                        view,
+                        prepared.runtime.agent().clone(),
+                        prepared.runtime.notice_sender(),
+                        turn_sender,
+                        llm::Message::User(llm::UserMessage::text(prompt_text, now_millis())),
+                        "Resuming after approved provider failover",
+                        Some((Arc::clone(prepared), did)),
+                    );
+                }
+            }
+        }
+        Err(err) => append_view_message(view, MessageRole::Error, err),
+    }
+}
+
+/// Splits slash-command arguments while preserving single- and double-quoted
+/// multiword tokens and Windows backslash paths (R6-23, R7-24).
+///
+/// Only explicit quote/backslash escapes (`\"`, `\\`, and `\'` outside double quotes)
+/// are unescaped; ordinary Windows path separators such as `"docs\My Roadmap.md"`
+/// are preserved verbatim!
+fn split_quoted_slash_args(input: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        chars.next();
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    if let Some(&next) = chars.peek()
+                        && (next == '"' || next == '\'' || next == '\\')
+                    {
+                        chars.next();
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quoted argument in slash command".to_owned());
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
+fn run_scope_slash_command(
+    view: &mut InteractiveView,
+    prepared: &Arc<runtime::PreparedSession>,
+    rest: &str,
+) {
+    let parts = match split_quoted_slash_args(rest) {
+        Ok(p) => p,
+        Err(err) => {
+            append_view_message(view, MessageRole::Error, err);
+            return;
+        }
+    };
+    let sub = parts.first().map(String::as_str).unwrap_or("status");
+    let args = if parts.len() > 1 { &parts[1..] } else { &[] };
+    match execute_scope_subcommand(prepared, sub, args) {
         Ok(msg) => append_view_message(view, MessageRole::Command, msg),
         Err(err) => append_view_message(view, MessageRole::Error, err),
     }
@@ -7620,7 +9718,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /setup, /settings     Open the interactive 10-stage configuration wizard\n  /config <subcommand>  Validate, export, import, or roll back configurations\n  /git <subcommand>     Git automation status, checkpoint, publish, authorize, revoke\n  /failover <cmd>       Provider failover status, test, approve, or restore original team\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /auto [command]       Intelligent Auto Mode powered by Jev (/auto help)\n  /setup, /settings     Open the interactive 10-stage configuration wizard\n  /config <subcommand>  Validate, export, import, or roll back configurations\n  /git <subcommand>     Git automation status, checkpoint, publish, authorize, revoke\n  /failover <cmd>       Provider failover status, test, approve, or restore original team\n  /scope <cmd>          Inspect or authorize mission scope & roadmap progression\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -7650,11 +9748,15 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/git" => {
-            run_git_slash_command(view, prepared, rest);
+            run_git_slash_command(view, prepared, rest, fullscreen);
             CommandDispatch::Handled
         }
         "/failover" => {
-            run_failover_slash_command(view, prepared, rest);
+            run_failover_slash_command(view, prepared, turn_sender, rest);
+            CommandDispatch::Handled
+        }
+        "/scope" => {
+            run_scope_slash_command(view, prepared, rest);
             CommandDispatch::Handled
         }
         "/clear" | "/new" => {
@@ -7933,6 +10035,21 @@ fn dispatch_runtime_slash_command<'a>(
             start_interactive_prompt(view, prepared, turn_sender, rest.to_owned(), Vec::new())
         }
         "/steer" => {
+            // R9-01: Authorize streaming steering BEFORE queueing!
+            let steer_cancel = agent::CancellationToken::default();
+            if let Err(reason) =
+                prepared
+                    .auto
+                    .authorize_final_executor_dispatch(rest, false, &steer_cancel)
+            {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Auto Mode paused (/steer blocked): {reason}"),
+                );
+                view.activity = "Paused".to_owned();
+                return CommandDispatch::Handled;
+            }
             prepared
                 .runtime
                 .agent()
@@ -7948,6 +10065,20 @@ fn dispatch_runtime_slash_command<'a>(
             CommandDispatch::Handled
         }
         "/followup" => {
+            // R9-01: Authorize queued follow-ups BEFORE queueing!
+            let fu_cancel = agent::CancellationToken::default();
+            if let Err(reason) = prepared
+                .auto
+                .authorize_final_executor_dispatch(rest, false, &fu_cancel)
+            {
+                append_view_message(
+                    view,
+                    MessageRole::Notice,
+                    format!("Auto Mode paused (/followup blocked): {reason}"),
+                );
+                view.activity = "Paused".to_owned();
+                return CommandDispatch::Handled;
+            }
             prepared
                 .runtime
                 .agent()
@@ -8400,9 +10531,13 @@ fn dispatch_runtime_slash_command<'a>(
             // A coding agent GoshCoder runs works from its own record of
             // the conversation: that is the context to compact, and it is
             // the agent that compacts it.
-            let model = agent.state().model;
+            // R49A2-F08: Capture `(model, session_id, generation)` atomically on the UI thread
+            // BEFORE spawning the `/compact` worker so a subsequent `/resume B` can never compact
+            // session B using session A's instructions!
+            let (snap_state, origin_sid, origin_gen) = agent.state_with_identity();
+            let model = snap_state.model;
             if agents::is_agent_api(&model.api) {
-                let session = prepared.request_session_id();
+                let session = origin_sid;
                 let notices = prepared.runtime.notice_sender();
                 thread::spawn(move || {
                     let completion = TurnCompletion::new(turn_sender);
@@ -8421,9 +10556,10 @@ fn dispatch_runtime_slash_command<'a>(
             }
             thread::spawn(move || {
                 let completion = TurnCompletion::new(turn_sender);
-                let result = compaction::compact(&agent, &instructions)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string());
+                let result =
+                    compaction::compact_for_session(&agent, &origin_sid, origin_gen, &instructions)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
                 completion.finish(result);
             });
             CommandDispatch::Handled
@@ -12831,10 +14967,25 @@ fn build_team_sidebar(
                 "reset window reached".to_owned()
             }
         });
-        let billing_note = if agents::is_agent_provider(&af.effective_team.executor.provider) {
-            "Subscription-backed".to_owned()
-        } else {
-            "Authorized metered API".to_owned()
+        // S14: Determine billing label from actual resolved/pinned authentication & billing
+        // mechanism rather than assuming every coding agent is subscription-backed!
+        let exec_prov = &af.effective_team.executor.provider;
+        let exec_ov = catalog.auth_overview(exec_prov);
+        let eff_mech = af.effective_team.executor.auth.or(exec_ov.active);
+        let billing_note = match eff_mech {
+            Some(mech) => {
+                let b = advisor::billing(exec_prov, mech, &exec_ov.environment);
+                match b.kind {
+                    advisor::BillingKind::Subscription => "Subscription-backed".to_owned(),
+                    advisor::BillingKind::AgentSignIn => {
+                        format!("{} (sign-in unverified)", b.label)
+                    }
+                    advisor::BillingKind::ApiUsage
+                    | advisor::BillingKind::Gateway
+                    | advisor::BillingKind::CloudAccount => "Authorized metered API".to_owned(),
+                }
+            }
+            None => "Unconfigured authentication".to_owned(),
         };
         let mut details = vec![
             ("Original profile".to_owned(), af.original_profile.clone()),
@@ -12855,9 +15006,13 @@ fn build_team_sidebar(
             ),
         ];
         if af.awaiting_user_approval {
+            details.push(("Proposal ID".to_owned(), af.failover_id.clone()));
             details.push((
                 "Action".to_owned(),
-                "Run /failover approve or /failover restore".to_owned(),
+                format!(
+                    "Run /failover approve --proposal-id {} or /failover restore",
+                    af.failover_id
+                ),
             ));
         }
         state::FailoverStatusCard {
@@ -13004,6 +15159,13 @@ fn build_team_sidebar(
     }
     if auto_overview.pending_config_activation.is_some() {
         hint_parts.push("cfg-pending".to_owned());
+    }
+    if auto_overview
+        .mission_scope
+        .as_ref()
+        .is_some_and(|m| m.pending_clarification.is_some())
+    {
+        hint_parts.push("scope-pending".to_owned());
     }
     if auto_overview.active_background_jobs > 0 {
         hint_parts.push(format!("{} bg", auto_overview.active_background_jobs));
@@ -13779,6 +15941,9 @@ mod tests {
             model_id: String::new(),
             thinking_level: String::new(),
             reason: String::new(),
+            session_id: String::new(),
+            session_id_captured: false,
+            recorded_in_session_log: false,
         }
     }
 

@@ -29,11 +29,15 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
+};
+#[cfg(any(not(unix), test))]
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -93,6 +97,7 @@ const MAX_REGEX_STATES: usize = 8_192;
 const MAX_REGEX_STEPS: usize = 20_000_000;
 /// Longest destination-name prefix embedded in a temporary file name, so the
 /// `.<name>.goshcoder-<nonce>.tmp` sibling stays under common 255-byte limits.
+#[cfg(any(not(unix), test))]
 const TEMP_NAME_PREFIX_BYTES: usize = 48;
 #[cfg(unix)]
 const SIGKILL: i32 = 9;
@@ -102,6 +107,7 @@ const SIGSTOP: i32 = 17;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+#[cfg(any(not(unix), test))]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Serialises mutations of one file, mirroring pi's file-mutation-queue: a
@@ -303,7 +309,17 @@ impl Workspace {
             move |cancellation, _, parameters, _| {
                 workspace
                     .run_write(&cancellation, &parameters)
-                    .map(agent::ToolResult::text)
+                    .map(|outcome| agent::ToolResult {
+                        details: Some(json!({
+                            "gitProvenance": {
+                                "path": outcome.path,
+                                "preFingerprint": outcome.pre_fingerprint,
+                                "preExisted": outcome.pre_existed,
+                                "postFingerprint": outcome.post_fingerprint,
+                            }
+                        })),
+                        ..agent::ToolResult::text(outcome.text)
+                    })
                     .map_err(|error| error.to_string())
             },
         )
@@ -346,6 +362,12 @@ impl Workspace {
                         details: Some(json!({
                             "diff": outcome.diff,
                             "firstChangedLine": outcome.first_changed_line,
+                            "gitProvenance": {
+                                "path": outcome.path,
+                                "preFingerprint": outcome.pre_fingerprint,
+                                "preExisted": true,
+                                "postFingerprint": outcome.post_fingerprint,
+                            }
                         })),
                         ..agent::ToolResult::text(outcome.text)
                     })
@@ -565,18 +587,35 @@ impl Workspace {
         &self,
         cancellation: &CancellationToken,
         parameters: &BTreeMap<String, Value>,
-    ) -> Result<String> {
+    ) -> Result<WriteOutcome> {
         check_cancelled(cancellation)?;
         let requested = required_string(parameters, "path")?;
         let content = required_string(parameters, "content")?;
         let relative = self.resolve(requested)?;
         let _mutation = FILE_MUTATIONS.acquire(self.mutation_key(&relative), cancellation)?;
-        self.write_file_atomic(&relative, content.as_bytes(), cancellation)?;
-        Ok(format!(
-            "Wrote {} bytes to {}",
-            content.len(),
-            self.display(&relative)
-        ))
+        let abs_path = self.root.join(&relative);
+        // R8-16 + R9-12: Sample BOTH pre-edit identity/bytes/fingerprint AND inherited
+        // permissions from ONE opened file handle (or represent expected absence explicitly so
+        // `write_file_atomic` uses atomic `create_new(true)` instead of overwriting an externally
+        // created file!).
+        let target_snap = read_single_handle_pre_mutation(&abs_path, None)?;
+        let pre_existed = target_snap.existed();
+        let pre_fingerprint = target_snap.pre_fingerprint().to_owned();
+        let post_exec =
+            self.write_file_atomic(&relative, content.as_bytes(), &target_snap, cancellation)?;
+        let post_fingerprint =
+            crate::git_auto::compute_bytes_fingerprint_with_mode(content.as_bytes(), post_exec);
+        Ok(WriteOutcome {
+            text: format!(
+                "Wrote {} bytes to {}",
+                content.len(),
+                self.display(&relative)
+            ),
+            path: abs_path.to_string_lossy().into_owned(),
+            pre_fingerprint,
+            pre_existed,
+            post_fingerprint,
+        })
     }
 
     /// Identifies a file for the mutation queue the way pi does: by its real
@@ -602,12 +641,12 @@ impl Workspace {
         let relative = self.resolve(requested)?;
         let display = self.display(&relative);
         let _mutation = FILE_MUTATIONS.acquire(self.mutation_key(&relative), cancellation)?;
-        let (bytes, truncated) = self.read_limited(&relative, MAX_EDIT_BYTES, cancellation)?;
-        if truncated {
-            return Err(ToolError::new(format!(
-                "{display} exceeds the {MAX_EDIT_BYTES}-byte edit limit"
-            )));
-        }
+        let abs_path = self.root.join(&relative);
+        // R8-16 + R9-12: Read BOTH pre-edit content/fingerprint, inode identity, AND inherited
+        // permissions from ONE opened File handle so concurrent replacements/chmod races fail closed!
+        let (bytes, target_snap) =
+            read_single_handle_edit_source(&abs_path, &display, MAX_EDIT_BYTES, cancellation)?;
+        let pre_fingerprint = target_snap.pre_fingerprint().to_owned();
         let raw_content = decode_text(&bytes, false, &display)?;
 
         // The model never includes an invisible BOM in oldText and writes LF
@@ -627,7 +666,10 @@ impl Workspace {
         let mut restored = String::with_capacity(bom.len() + spliced.len());
         restored.push_str(bom);
         restored.push_str(&spliced);
-        self.write_file_atomic(&relative, restored.as_bytes(), cancellation)?;
+        let post_exec =
+            self.write_file_atomic(&relative, restored.as_bytes(), &target_snap, cancellation)?;
+        let post_fingerprint =
+            crate::git_auto::compute_bytes_fingerprint_with_mode(restored.as_bytes(), post_exec);
         Ok(EditOutcome {
             text: format!(
                 "Successfully replaced {} block(s) in {display}.",
@@ -635,6 +677,9 @@ impl Workspace {
             ),
             diff: diff.text,
             first_changed_line: diff.first_changed_line,
+            path: abs_path.to_string_lossy().into_owned(),
+            pre_fingerprint,
+            post_fingerprint,
         })
     }
 
@@ -1201,78 +1246,526 @@ impl Workspace {
         Ok((bytes, capped))
     }
 
-    /// Writes a sibling temporary file, syncs it, then atomically renames it.
+    /// Writes a sibling temporary file, syncs it, captures the installed executable
+    /// bit directly from the temp file handle BEFORE atomic rename (R7-16), then
+    /// Writes `content` atomically honoring the sampled [`PreMutationTarget`] (R8-16, R9-12):
+    /// - [`PreMutationTarget::Absent`]: creates `destination` exclusively with `create_new(true)`
+    ///   (`O_CREAT | O_EXCL`), failing closed if an external process created the file concurrently!
+    /// - [`PreMutationTarget::Present`]: preserves the sampled handle's permissions on a temp file,
+    ///   verifies destination file identity (`dev`/`ino` on Unix or fingerprint on non-Unix) still
+    ///   matches the sampled target immediately before `fs::rename`, and fails closed if replaced!
     fn write_file_atomic(
         &self,
         relative: &Path,
         content: &[u8],
+        expected: &PreMutationTarget,
         cancellation: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         check_cancelled(cancellation)?;
         let destination = self.prepare_write_path(relative)?;
-        let inherited_permissions = match fs::symlink_metadata(&destination) {
-            Ok(metadata) => Some(inheritable_permissions(metadata.permissions())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(ToolError::io("inspect destination", &destination, error)),
-        };
         let parent = destination
             .parent()
             .ok_or_else(|| ToolError::new("destination has no parent directory"))?;
 
-        for attempt in 0..32_u32 {
-            let temporary = temporary_path(parent, &destination, attempt);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let temporary_file = match options.open(&temporary) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(ToolError::io("create temporary file", &temporary, error));
-                }
-            };
-            let mut temporary_file = Some(temporary_file);
-
-            let write_result = (|| -> Result<()> {
-                {
-                    let file = temporary_file
-                        .as_mut()
-                        .expect("temporary file is available until the rename");
-                    file.write_all(content).map_err(|error| {
-                        ToolError::io("write temporary file", &temporary, error)
-                    })?;
-                    check_cancelled(cancellation)?;
-                    if let Some(permissions) = inherited_permissions.as_ref() {
-                        file.set_permissions(permissions.clone()).map_err(|error| {
-                            ToolError::io("preserve destination permissions", &temporary, error)
-                        })?;
-                    } else {
-                        set_new_file_permissions(file, &temporary)?;
+        match expected {
+            PreMutationTarget::Absent => {
+                // R9-12 + R10-12: Write full content to a sibling temporary file FIRST so
+                // incomplete bytes are NEVER visible at `destination`, then publish atomically
+                // via `fs::hard_link` (which fails closed with `AlreadyExists` if an external
+                // file appeared concurrently and NEVER unlinks `destination` on error!). Fall
+                // back to ownership-checked `create_new(true)` only on filesystems lacking hard links.
+                for attempt in 0..32_u32 {
+                    // R24-P1-11: On Unix, stage `Absent` writes inside an exclusively created
+                    // `0o700` per-operation staging directory so happy-path post-link cleanup runs
+                    // strictly relative to a verified private `O_DIRECTORY | O_NOFOLLOW` fd!
+                    #[cfg(unix)]
+                    let (stage_dir, temporary) = {
+                        use std::os::unix::fs::DirBuilderExt as _;
+                        let stage_dir = parent.join(format!(
+                            ".goshcoder-stage-{}-{attempt}-{}",
+                            std::process::id(),
+                            uuid::Uuid::now_v7()
+                        ));
+                        let mut db = fs::DirBuilder::new();
+                        db.mode(0o700);
+                        match db.create(&stage_dir) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(error) => {
+                                return Err(ToolError::io(
+                                    "create private staging directory",
+                                    &stage_dir,
+                                    error,
+                                ));
+                            }
+                        }
+                        let tmp = stage_dir.join("staged.tmp");
+                        (stage_dir, tmp)
+                    };
+                    #[cfg(not(unix))]
+                    let temporary = temporary_path(parent, &destination, attempt);
+                    let mut options = OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
                     }
-                    file.sync_all()
-                        .map_err(|error| ToolError::io("sync temporary file", &temporary, error))?;
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        // Request DELETE alongside read/write so early error cleanup can mark
+                        // our exact open handle for deletion without any pathname race (R10-12).
+                        const GENERIC_READ: u32 = 0x8000_0000;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        options.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+                    }
+                    let temp_file = match options.open(&temporary) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => {
+                            return Err(ToolError::io("create temporary file", &temporary, error));
+                        }
+                    };
+                    let mut temp_file = Some(temp_file);
+                    let mut staged_temp_verification: Option<(SampledFileIdentity, String)> = None;
+                    let publish_res = (|| -> Result<bool> {
+                        let (installed_exec, verified_id, expected_staged_fp) = {
+                            let file = temp_file
+                                .as_mut()
+                                .expect("temporary file is available until publish");
+                            file.write_all(content).map_err(|error| {
+                                ToolError::io("write temporary file", &temporary, error)
+                            })?;
+                            check_cancelled(cancellation)?;
+                            set_new_file_permissions(file, &temporary)?;
+                            file.sync_all().map_err(|error| {
+                                ToolError::io("sync temporary file", &temporary, error)
+                            })?;
+                            #[cfg(unix)]
+                            let exec = {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                file.metadata()
+                                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                                    .unwrap_or(false)
+                            };
+                            #[cfg(not(unix))]
+                            let exec = false;
+                            let expected_fp =
+                                crate::git_auto::compute_bytes_fingerprint_with_mode(content, exec);
+                            let (verified_id, verified_fp) =
+                                verify_open_temp_handle_matches_path(file, &temporary).ok_or_else(
+                                    || {
+                                        ToolError::new(format!(
+                                            "staged temporary file {} changed identity concurrently before publish; refusing to proceed",
+                                            temporary.display()
+                                        ))
+                                    },
+                                )?;
+                            if verified_fp != expected_fp {
+                                return Err(ToolError::new(format!(
+                                    "staged temporary file {} was modified in place before publish; refusing to proceed",
+                                    temporary.display()
+                                )));
+                            }
+                            staged_temp_verification =
+                                Some((verified_id.clone(), expected_fp.clone()));
+                            (exec, verified_id, expected_fp)
+                        };
+                        #[cfg(test)]
+                        invoke_before_absent_publish_hook(&temporary);
+                        // R19-P1-02: Re-verify staged handle identity AND exact `expected_staged_fp`
+                        // BEFORE `hard_link` so in-place mutation or swap aborts BEFORE creating
+                        // `destination` (and still verify `destination` again after `hard_link`!).
+                        let pre_hl_ok = temp_file
+                            .as_ref()
+                            .and_then(|f| verify_open_temp_handle_matches_path(f, &temporary))
+                            .is_some_and(|(cur_id, cur_fp)| {
+                                cur_id.verified_eq(&verified_id) && cur_fp == expected_staged_fp
+                            });
+                        if !pre_hl_ok {
+                            drop(temp_file.take());
+                            staged_temp_verification = None;
+                            return Err(ToolError::new(format!(
+                                "staged temporary file {} changed identity or contents concurrently before publish into {}; refusing to proceed",
+                                temporary.display(),
+                                destination.display()
+                            )));
+                        }
+                        #[cfg(test)]
+                        invoke_after_pre_hl_verify_before_hardlink_hook(&temporary);
+                        // R10-12 + R20-P1-02: Keep `temp_file` OPEN across link publication so:
+                        // 1. On Linux we bind publication directly to our verified open fd via
+                        //    `linkat("/proc/self/fd/<fd>", destination, AT_SYMLINK_FOLLOW)`,
+                        //    immunizing the final check-to-link window against pathname swaps!
+                        // 2. After link publication succeeds we re-verify `destination` shares BOTH
+                        //    our exact open handle's identity AND `expected_staged_fp`; if an
+                        //    in-place mutation landed during the final link window, we remove the
+                        //    unintended `destination` entry we just created (preserving `temporary`)
+                        //    and fail closed!
+                        // 3. On Windows we unlink our exact staged entry via `FileDispositionInfo`
+                        //    on the open handle with zero check-to-unlink pathname race!
+                        #[cfg(test)]
+                        let hardlink_res = if take_force_absent_hardlink_unsupported() {
+                            Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "test-injected hard_link unsupported",
+                            ))
+                        } else {
+                            link_open_staged_file_noreplace(
+                                temp_file.as_ref(),
+                                &temporary,
+                                &destination,
+                            )
+                        };
+                        #[cfg(not(test))]
+                        let hardlink_res = link_open_staged_file_noreplace(
+                            temp_file.as_ref(),
+                            &temporary,
+                            &destination,
+                        );
+                        match hardlink_res {
+                            Ok(()) => {
+                                let linked_matches_staged = temp_file
+                                    .as_ref()
+                                    .and_then(|f| {
+                                        verify_open_temp_handle_matches_path(f, &destination)
+                                    })
+                                    .is_some_and(|(dst_id, dst_fp)| {
+                                        dst_id.verified_eq(&verified_id)
+                                            && dst_fp == expected_staged_fp
+                                    });
+                                if !linked_matches_staged {
+                                    // R20-P1-02 + R21-P1-02: Only roll back `destination` if it
+                                    // strictly aliases our verified open handle (NEVER matching
+                                    // against an attacker-swapped `temporary` path!) and report
+                                    // the exact rollback outcome honestly!
+                                    let rollback_note = match rollback_published_absent_destination_if_handle_matches(
+                                        temp_file.as_ref(),
+                                        &verified_id,
+                                        &destination,
+                                    ) {
+                                        Ok(true) => "rolled back unintended destination",
+                                        Ok(false) => {
+                                            "destination no longer aliases our staged handle; left external file untouched"
+                                        }
+                                        Err(ref rb_err) => {
+                                            drop(temp_file.take());
+                                            staged_temp_verification = None;
+                                            return Err(ToolError::new(format!(
+                                                "staged temporary file {} changed identity or contents concurrently before publish into {}; rollback failed ({rb_err}) and refusing to report success",
+                                                temporary.display(),
+                                                destination.display()
+                                            )));
+                                        }
+                                    };
+                                    drop(temp_file.take());
+                                    staged_temp_verification = None;
+                                    return Err(ToolError::new(format!(
+                                        "staged temporary file {} changed identity or contents concurrently before publish into {}; {rollback_note} and refusing to report success",
+                                        temporary.display(),
+                                        destination.display()
+                                    )));
+                                }
+                                #[cfg(unix)]
+                                {
+                                    drop(temp_file.take());
+                                    cleanup_private_unix_stage_after_success(
+                                        &stage_dir,
+                                        &temporary,
+                                        &verified_id,
+                                        &expected_staged_fp,
+                                    );
+                                }
+                                #[cfg(not(unix))]
+                                cleanup_open_or_staged_temporary_after_error(
+                                    &temporary,
+                                    temp_file.take(),
+                                    false,
+                                    staged_temp_verification
+                                        .as_ref()
+                                        .map(|(id, fp)| (id, fp.as_str())),
+                                );
+                                sync_directory_best_effort(parent);
+                                Ok(installed_exec)
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                                Err(ToolError::new(format!(
+                                    "destination {} was created concurrently after pre-mutation absence check; refusing to overwrite external file",
+                                    destination.display()
+                                )))
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                drop(temp_file.take());
+                                staged_temp_verification = None;
+                                Err(ToolError::new(format!(
+                                    "staged temporary file {} changed identity or contents concurrently before publish into {}; destination was never created",
+                                    temporary.display(),
+                                    destination.display()
+                                )))
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                                ) =>
+                            {
+                                // R10-12 (Round 18): Exotic filesystem without hard-link support:
+                                // re-verify staged handle identity AND exact `expected_staged_fp`
+                                // (NEVER replacing `expected_staged_fp` with a freshly mutated
+                                // fingerprint!), close, publish atomically with no-replace, and
+                                // re-verify `destination` matches `(verified_id, expected_staged_fp)`.
+                                let pre_nr_ok = temp_file
+                                    .as_ref()
+                                    .and_then(|f| {
+                                        verify_open_temp_handle_matches_path(f, &temporary)
+                                    })
+                                    .is_some_and(|(cur_id, cur_fp)| {
+                                        cur_id.verified_eq(&verified_id)
+                                            && cur_fp == expected_staged_fp
+                                    });
+                                if !pre_nr_ok {
+                                    drop(temp_file.take());
+                                    staged_temp_verification = None;
+                                    return Err(ToolError::new(format!(
+                                        "staged temporary file {} changed identity or contents concurrently before noreplace publish; refusing to proceed",
+                                        temporary.display()
+                                    )));
+                                }
+                                // R21-P1-02: On Unix, keep `temp_file` OPEN across `publish_temp_noreplace`
+                                // so post-publish verification checks our exact open handle; on Windows,
+                                // close immediately prior to rename and verify via stable file identity.
+                                #[cfg(windows)]
+                                drop(temp_file.take());
+                                #[cfg(test)]
+                                record_absent_noreplace_fallback_hit();
+                                match publish_temp_noreplace(&temporary, &destination) {
+                                    Ok(()) => {
+                                        let nr_post_ok = if let Some(ref f) = temp_file {
+                                            verify_open_temp_handle_matches_path(f, &destination)
+                                                .is_some_and(|(dst_id, dst_fp)| {
+                                                    dst_id.verified_eq(&verified_id)
+                                                        && dst_fp == expected_staged_fp
+                                                })
+                                        } else {
+                                            verify_existing_target_identity(
+                                                &destination,
+                                                &verified_id,
+                                                &expected_staged_fp,
+                                            )
+                                            .is_ok()
+                                        };
+                                        if !nr_post_ok {
+                                            let rb_res = rollback_published_absent_destination_if_handle_matches(
+                                                temp_file.as_ref(),
+                                                &verified_id,
+                                                &destination,
+                                            );
+                                            drop(temp_file.take());
+                                            staged_temp_verification = None;
+                                            let rb_desc = match rb_res {
+                                                Ok(true) => "rolled back unintended destination".to_owned(),
+                                                Ok(false) => "destination no longer aliases our staged handle; left external file untouched".to_owned(),
+                                                Err(e) => format!("rollback failed ({e})"),
+                                            };
+                                            return Err(ToolError::new(format!(
+                                                "staged temporary file {} changed identity or contents concurrently before noreplace publish into {}; {rb_desc} and refusing to report success",
+                                                temporary.display(),
+                                                destination.display()
+                                            )));
+                                        }
+                                        drop(temp_file.take());
+                                        #[cfg(unix)]
+                                        let _ = fs::remove_dir(&stage_dir);
+                                        sync_directory_best_effort(parent);
+                                        Ok(installed_exec)
+                                    }
+                                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                                        Err(ToolError::new(format!(
+                                            "destination {} was created concurrently after pre-mutation absence check; refusing to overwrite external file",
+                                            destination.display()
+                                        )))
+                                    }
+                                    Err(err) => Err(ToolError::io(
+                                        "publish destination atomically without overwrite",
+                                        &destination,
+                                        err,
+                                    )),
+                                }
+                            }
+                            Err(error) => Err(ToolError::io(
+                                "publish destination atomically",
+                                &destination,
+                                error,
+                            )),
+                        }
+                    })();
+                    if publish_res.is_err() {
+                        cleanup_open_or_staged_temporary_after_error(
+                            &temporary,
+                            temp_file.take(),
+                            false,
+                            staged_temp_verification
+                                .as_ref()
+                                .map(|(id, fp)| (id, fp.as_str())),
+                        );
+                    }
+                    return publish_res;
                 }
-                check_cancelled(cancellation)?;
-                drop(temporary_file.take());
-                fs::rename(&temporary, &destination)
-                    .map_err(|error| ToolError::io("replace destination", &destination, error))?;
-                // Syncing the directory improves crash durability on Unix.
-                // It is best effort because not every filesystem permits it.
-                sync_directory_best_effort(parent);
-                Ok(())
-            })();
-
-            if write_result.is_err() {
-                // The file handle has been dropped before cleanup on every
-                // error path except write/sync. Dropping it here is harmless.
-                drop(temporary_file.take());
-                let _ = fs::remove_file(&temporary);
             }
-            return write_result;
+            PreMutationTarget::Present {
+                permissions,
+                pre_fingerprint,
+                identity,
+            } => {
+                for attempt in 0..32_u32 {
+                    // R24-P1-11: On Unix, stage `Present` replacements inside an exclusively
+                    // created `0o700` per-operation staging directory so happy-path `RENAME_EXCHANGE`
+                    // cleanup runs strictly inside an isolated private directory!
+                    #[cfg(unix)]
+                    let temporary = {
+                        use std::os::unix::fs::DirBuilderExt as _;
+                        let stage_dir = parent.join(format!(
+                            ".goshcoder-stage-{}-{attempt}-{}",
+                            std::process::id(),
+                            uuid::Uuid::now_v7()
+                        ));
+                        let mut db = fs::DirBuilder::new();
+                        db.mode(0o700);
+                        match db.create(&stage_dir) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(error) => {
+                                return Err(ToolError::io(
+                                    "create private staging directory",
+                                    &stage_dir,
+                                    error,
+                                ));
+                            }
+                        }
+                        stage_dir.join("staged.tmp")
+                    };
+                    #[cfg(not(unix))]
+                    let temporary = temporary_path(parent, &destination, attempt);
+                    let mut options = OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const GENERIC_READ: u32 = 0x8000_0000;
+                        const GENERIC_WRITE: u32 = 0x4000_0000;
+                        const DELETE: u32 = 0x0001_0000;
+                        options.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+                    }
+                    let temporary_file = match options.open(&temporary) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => {
+                            return Err(ToolError::io("create temporary file", &temporary, error));
+                        }
+                    };
+                    let mut temporary_file = Some(temporary_file);
+
+                    let mut preserve_temporary_on_error = false;
+                    let mut staged_temp_verification: Option<(SampledFileIdentity, String)> = None;
+                    let write_result = (|| -> Result<bool> {
+                        let installed_exec = {
+                            let file = temporary_file
+                                .as_mut()
+                                .expect("temporary file is available until the rename");
+                            file.write_all(content).map_err(|error| {
+                                ToolError::io("write temporary file", &temporary, error)
+                            })?;
+                            check_cancelled(cancellation)?;
+                            file.set_permissions(permissions.clone()).map_err(|error| {
+                                ToolError::io("preserve destination permissions", &temporary, error)
+                            })?;
+                            file.sync_all().map_err(|error| {
+                                ToolError::io("sync temporary file", &temporary, error)
+                            })?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                file.metadata()
+                                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                                    .unwrap_or(false)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                false
+                            }
+                        };
+                        check_cancelled(cancellation)?;
+                        // R9-12 + R10-12: Validate existing destination identity immediately before
+                        // atomic lossless compare-and-swap replace (`renameat2(RENAME_EXCHANGE)` on
+                        // Linux, `renamex_np(RENAME_SWAP)` on macOS, `ReplaceFileW` with backup on
+                        // Windows) so even an external edit landing between pre-check and replace
+                        // is detected on the swapped-out inode, restored intact, and NEVER overwritten!
+                        verify_existing_target_identity(&destination, identity, pre_fingerprint)?;
+                        // R10-12 (Round 16/18): Verify BOTH handle identity AND exact requested
+                        // content fingerprint directly from our still-open handle BEFORE closing
+                        // it so neither a replaced pathname NOR an in-place content mutation can
+                        // ever publish unexpected bytes!
+                        let expected_staged_fp =
+                            crate::git_auto::compute_bytes_fingerprint_with_mode(
+                                content,
+                                installed_exec,
+                            );
+                        let (installed_identity, installed_fp) = temporary_file
+                            .as_ref()
+                            .and_then(|f| verify_open_temp_handle_matches_path(f, &temporary))
+                            .ok_or_else(|| {
+                                ToolError::new(format!(
+                                    "staged temporary file {} changed identity concurrently before publish; refusing to proceed",
+                                    temporary.display()
+                                ))
+                            })?;
+                        if installed_fp != expected_staged_fp {
+                            return Err(ToolError::new(format!(
+                                "staged temporary file {} was modified in place before publish; refusing to proceed",
+                                temporary.display()
+                            )));
+                        }
+                        staged_temp_verification =
+                            Some((installed_identity.clone(), expected_staged_fp.clone()));
+                        drop(temporary_file.take());
+                        #[cfg(test)]
+                        invoke_before_existing_publish_hook(&destination);
+                        #[cfg(test)]
+                        invoke_before_existing_staged_publish_hook(&temporary);
+                        publish_existing_target_cas(
+                            &temporary,
+                            &destination,
+                            parent,
+                            identity,
+                            pre_fingerprint,
+                            &installed_identity,
+                            &expected_staged_fp,
+                            &mut preserve_temporary_on_error,
+                        )?;
+                        sync_directory_best_effort(parent);
+                        Ok(installed_exec)
+                    })();
+
+                    if write_result.is_err() {
+                        cleanup_open_or_staged_temporary_after_error(
+                            &temporary,
+                            temporary_file.take(),
+                            preserve_temporary_on_error,
+                            staged_temp_verification
+                                .as_ref()
+                                .map(|(id, fp)| (id, fp.as_str())),
+                        );
+                    }
+                    return write_result;
+                }
+            }
         }
 
         Err(ToolError::new(
@@ -1888,6 +2381,1937 @@ fn inheritable_permissions(permissions: fs::Permissions) -> fs::Permissions {
     }
 }
 
+/// R9-12 + R22-P1-06: Explicit typed pre-mutation target identity sampled from ONE handle so
+/// absence vs presence is preserved atomically across write/edit replacement.
+/// Deliberately does NOT derive `PartialEq` so every identity comparison MUST flow through
+/// [`Self::verified_eq`] or [`Self::same_underlying_object`], which strictly fail closed on
+/// Windows whenever `(volume_serial, file_index)` could not be extracted from an open handle!
+#[derive(Clone, Debug)]
+struct SampledFileIdentity {
+    is_symlink: bool,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(windows)]
+    volume_serial: Option<u32>,
+    #[cfg(windows)]
+    file_index: Option<u64>,
+    #[cfg(windows)]
+    file_size: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
+}
+
+#[cfg(windows)]
+fn windows_handle_volume_and_index(file: &fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file.as_raw_handle()` is an open OS handle and `info` is valid writable memory.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Some((info.volume_serial_number, idx))
+}
+
+/// R20-P1-01: Pure replacement-aware Windows metadata compatibility predicate (tested on ALL
+/// platforms!). Accounts for `ReplaceFileW` preserving the original destination's `creation_time`
+/// while retaining the staged replacement's `(volume_serial, file_index)`, `file_size`, and
+/// `last_write_time`.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn windows_replaced_identity_compatible(
+    actual_vol_idx: Option<(u32, u64)>,
+    staged_vol_idx: Option<(u32, u64)>,
+    actual_size: u64,
+    staged_size: u64,
+    actual_write_time: u64,
+    staged_write_time: u64,
+    actual_creation_time: u64,
+    original_creation_time: u64,
+    staged_creation_time: u64,
+) -> bool {
+    // R21-P1-01: Require populated stable `(volume_serial, file_index)` on BOTH sides so a
+    // missing file ID can NEVER weaken replacement-target verification!
+    let (Some(a_id), Some(s_id)) = (actual_vol_idx, staged_vol_idx) else {
+        return false;
+    };
+    if a_id != s_id {
+        return false;
+    }
+    actual_size == staged_size
+        && actual_write_time == staged_write_time
+        && (actual_creation_time == original_creation_time
+            || actual_creation_time == staged_creation_time)
+}
+
+/// R22-P1-06: Pure cross-platform strict equality predicate for Windows sampled identities
+/// (tested on ALL platforms!). Fails closed whenever EITHER side lacks stable
+/// `(volume_serial, file_index)` even when all metadata fields match!
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn windows_strict_identity_eq(
+    a_symlink: bool,
+    b_symlink: bool,
+    a_vol_idx: Option<(u32, u64)>,
+    b_vol_idx: Option<(u32, u64)>,
+    a_size: u64,
+    b_size: u64,
+    a_creation: u64,
+    b_creation: u64,
+    a_write: u64,
+    b_write: u64,
+    a_attrs: u32,
+    b_attrs: u32,
+) -> bool {
+    let (Some(a_id), Some(b_id)) = (a_vol_idx, b_vol_idx) else {
+        return false;
+    };
+    a_symlink == b_symlink
+        && a_id == b_id
+        && a_size == b_size
+        && a_creation == b_creation
+        && a_write == b_write
+        && a_attrs == b_attrs
+}
+
+impl SampledFileIdentity {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                is_symlink: meta.file_type().is_symlink(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mode: meta.mode(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            Self {
+                is_symlink: meta.file_type().is_symlink(),
+                volume_serial: None,
+                file_index: None,
+                file_size: meta.file_size(),
+                creation_time: meta.creation_time(),
+                last_write_time: meta.last_write_time(),
+                file_attributes: meta.file_attributes(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {
+                is_symlink: meta.file_type().is_symlink(),
+            }
+        }
+    }
+
+    fn from_file_and_metadata(file: &fs::File, meta: &fs::Metadata) -> Self {
+        #[cfg(windows)]
+        {
+            let mut id = Self::from_metadata(meta);
+            if let Some((vol, idx)) = windows_handle_volume_and_index(file) {
+                id.volume_serial = Some(vol);
+                id.file_index = Some(idx);
+            }
+            id
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            Self::from_metadata(meta)
+        }
+    }
+
+    /// R22-P1-06: Strict identity equality failing closed on Windows whenever EITHER side
+    /// lacks a handle-derived `(volume_serial, file_index)`.
+    fn verified_eq(&self, other: &Self) -> bool {
+        if self.is_symlink != other.is_symlink {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino && self.mode == other.mode
+        }
+        #[cfg(windows)]
+        {
+            windows_strict_identity_eq(
+                self.is_symlink,
+                other.is_symlink,
+                self.volume_serial.zip(self.file_index),
+                other.volume_serial.zip(other.file_index),
+                self.file_size,
+                other.file_size,
+                self.creation_time,
+                other.creation_time,
+                self.last_write_time,
+                other.last_write_time,
+                self.file_attributes,
+                other.file_attributes,
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+
+    /// Checks whether two sampled identities refer to the same underlying filesystem object
+    /// (ignoring content-length/mtime changes caused by in-place mutation of that same inode!).
+    fn same_underlying_object(a: &Self, b: &Self) -> bool {
+        if a.is_symlink != b.is_symlink {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            a.dev == b.dev && a.ino == b.ino
+        }
+        #[cfg(windows)]
+        {
+            match (a.volume_serial, a.file_index, b.volume_serial, b.file_index) {
+                (Some(av), Some(ai), Some(bv), Some(bi)) => av == bv && ai == bi,
+                _ => false,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (a, b);
+            false
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PreMutationTarget {
+    /// Destination did not exist at pre-mutation check; requires atomic `create_new(true)`.
+    Absent,
+    /// Destination existed; carries exact single-handle permissions, fingerprint, and identity.
+    Present {
+        permissions: fs::Permissions,
+        pre_fingerprint: String,
+        identity: SampledFileIdentity,
+    },
+}
+
+impl PreMutationTarget {
+    fn existed(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+
+    fn pre_fingerprint(&self) -> &str {
+        match self {
+            Self::Absent => "missing",
+            Self::Present {
+                pre_fingerprint, ..
+            } => pre_fingerprint.as_str(),
+        }
+    }
+}
+
+/// R10-12: Atomically publishes a completed temporary file into a previously absent destination
+/// WITHOUT overwriting any concurrently created file (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renamex_np(RENAME_EXCL)` on macOS, `MoveFileExW(..., 0)` on Windows), failing closed if
+/// atomic no-replace publish is unavailable.
+fn publish_temp_noreplace(temporary: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_FORCE_PRESERVE_NOREPLACE_UNSUPPORTED.with(|c| c.replace(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "test-injected noreplace unsupported",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{CString, c_char};
+        use std::os::unix::ffi::OsStrExt as _;
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const c_char,
+                newdirfd: i32,
+                newpath: *const c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let src = CString::new(temporary.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in temp path"))?;
+        let dst = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in destination path")
+        })?;
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                src.as_ptr(),
+                AT_FDCWD,
+                dst.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char};
+        use std::os::unix::ffi::OsStrExt as _;
+        const RENAME_EXCL: u32 = 0x0000_0004;
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+        }
+        let src = CString::new(temporary.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in temp path"))?;
+        let dst = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in destination path")
+        })?;
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        let rc = unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let mut src: Vec<u16> = temporary.as_os_str().encode_wide().collect();
+        src.push(0);
+        let mut dst: Vec<u16> = destination.as_os_str().encode_wide().collect();
+        dst.push(0);
+        // SAFETY: Both buffers are valid NUL-terminated UTF-16 paths; flags=0 forbids overwrite.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (temporary, destination);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic non-overwriting publication is unsupported on this filesystem",
+        ))
+    }
+}
+
+#[cfg(test)]
+type BeforeExistingPublishHook = Box<dyn FnOnce(&Path) + Send>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TEST_ABSENT_NOREPLACE_FALLBACK_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static TEST_FORCE_EXCHANGE_UNSUPPORTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TEST_FORCE_PRESERVE_NOREPLACE_UNSUPPORTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static TEST_BEFORE_EXISTING_PUBLISH_HOOK: std::cell::RefCell<Option<BeforeExistingPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_EXISTING_STAGED_PUBLISH_HOOK: std::cell::RefCell<Option<BeforeExistingPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_ABSENT_PUBLISH_HOOK: std::cell::RefCell<Option<BeforeExistingPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK: std::cell::RefCell<
+        Option<BeforeExistingPublishHook>,
+    > = const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_RESTORE_SWAP_HOOK: std::cell::RefCell<Option<BeforeExistingPublishHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_NEXT_PRESERVED_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_force_absent_hardlink_unsupported() -> bool {
+    TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.replace(false))
+}
+
+#[cfg(test)]
+fn record_absent_noreplace_fallback_hit() {
+    TEST_ABSENT_NOREPLACE_FALLBACK_HITS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn invoke_before_existing_publish_hook(destination: &Path) {
+    let hook = TEST_BEFORE_EXISTING_PUBLISH_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(f) = hook {
+        f(destination);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_existing_staged_publish_hook(temporary: &Path) {
+    let hook = TEST_BEFORE_EXISTING_STAGED_PUBLISH_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(f) = hook {
+        f(temporary);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_absent_publish_hook(temporary: &Path) {
+    let hook = TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(f) = hook {
+        f(temporary);
+    }
+}
+
+#[cfg(test)]
+fn invoke_after_pre_hl_verify_before_hardlink_hook(temporary: &Path) {
+    let hook = TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(f) = hook {
+        f(temporary);
+    }
+}
+
+/// R20-P1-02: Publishes our verified open staged file onto an absent `destination` with strict
+/// `EEXIST` semantics. On Linux, binds directly to the verified open file descriptor via
+/// `linkat(AT_FDCWD, "/proc/self/fd/<fd>", AT_FDCWD, destination, AT_SYMLINK_FOLLOW)` so a
+/// concurrent pathname swap at `temporary` cannot hijack publication (falling back to
+/// `fs::hard_link` only if `/proc/self/fd` linking is unsupported).
+fn link_open_staged_file_noreplace(
+    file: Option<&fs::File>,
+    temporary: &Path,
+    destination: &Path,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(f) = file {
+        use std::ffi::{CString, c_char};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        const AT_FDCWD: i32 = -100;
+        const AT_SYMLINK_FOLLOW: i32 = 0x400;
+        unsafe extern "C" {
+            fn linkat(
+                olddirfd: i32,
+                oldpath: *const c_char,
+                newdirfd: i32,
+                newpath: *const c_char,
+                flags: i32,
+            ) -> i32;
+        }
+        let proc_fd = format!("/proc/self/fd/{}", f.as_raw_fd());
+        if let (Ok(src), Ok(dst)) = (
+            CString::new(proc_fd.as_bytes()),
+            CString::new(destination.as_os_str().as_bytes()),
+        ) {
+            // SAFETY: Both C strings are valid NUL-terminated paths for the syscall duration.
+            let rc = unsafe {
+                linkat(
+                    AT_FDCWD,
+                    src.as_ptr(),
+                    AT_FDCWD,
+                    dst.as_ptr(),
+                    AT_SYMLINK_FOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+            if err.kind() == io::ErrorKind::NotFound && Path::new("/proc/self/fd").is_dir() {
+                // On Linux, `linkat("/proc/self/fd/<fd>", dst, AT_SYMLINK_FOLLOW)` returns
+                // `ENOENT` when our open staged inode's link count dropped to 0 (i.e., `temporary`
+                // was concurrently unlinked or replaced via `rename`). Refuse to fall back to
+                // pathname-based `fs::hard_link(temporary, destination)` so the replacement file
+                // is NEVER transiently published at `destination`!
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "staged temporary file was unlinked or replaced concurrently before linkat publication",
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+    fs::hard_link(temporary, destination)
+}
+
+/// R21-P1-02: Safely rolls back an unintended newly-published `destination` on
+/// `PreMutationTarget::Absent` ONLY when `destination` still strictly aliases our exact
+/// verified open staged handle (`expected_id`), reporting the exact outcome honestly:
+/// - `Ok(true)`: confirmed handle match AND unlinked cleanly.
+/// - `Ok(false)`: `destination` does not exist or now points to a different/external object
+///   (left untouched!).
+/// - `Err(msg)`: matched our handle but unlink failed.
+fn rollback_published_absent_destination_if_handle_matches(
+    handle: Option<&fs::File>,
+    expected_id: &SampledFileIdentity,
+    destination: &Path,
+) -> std::result::Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        let _ = handle;
+        let path_meta = match fs::symlink_metadata(destination) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        if path_meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let reopened = match OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(destination)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        let handle_meta = reopened.metadata().map_err(|e| e.to_string())?;
+        let actual_id = SampledFileIdentity::from_file_and_metadata(&reopened, &handle_meta);
+        if !SampledFileIdentity::same_underlying_object(&actual_id, expected_id) {
+            return Ok(false);
+        }
+        if mark_handle_delete_on_close(&reopened) {
+            drop(reopened);
+            Ok(true)
+        } else {
+            Err("SetFileInformationByHandle(FileDispositionInfo) failed".to_owned())
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_NOFOLLOW: i32 = 0;
+        let path_meta = match fs::symlink_metadata(destination) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.to_string()),
+        };
+        if path_meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let expected_obj = handle
+            .and_then(|f| f.metadata().ok())
+            .map(|m| SampledFileIdentity::from_metadata(&m))
+            .unwrap_or_else(|| expected_id.clone());
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+        let opened = match opts.open(destination) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Ok(false),
+        };
+        let actual_meta = opened.metadata().map_err(|e| e.to_string())?;
+        let actual_id = SampledFileIdentity::from_metadata(&actual_meta);
+        if !SampledFileIdentity::same_underlying_object(&actual_id, &expected_obj) {
+            return Ok(false);
+        }
+        // R22-P1-07: POSIX/Unix provides NO handle-bound unlink (`unlink(path)` always operates
+        // on the pathname and would destroy a concurrent external replacement placed at
+        // `destination` between our handle verification and unlink). Refuse destructive
+        // pathname rollback on Unix and report the refusal honestly so concurrent replacements
+        // ALWAYS survive!
+        drop(opened);
+        Err(
+            "Unix provides no handle-bound unlink; refusing pathname unlink of published destination so concurrent replacements survive"
+                .to_owned(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (handle, expected_id, destination);
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_restore_swap_hook(destination: &Path) {
+    let hook = TEST_BEFORE_RESTORE_SWAP_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(f) = hook {
+        f(destination);
+    }
+}
+
+/// Allocates a collision-resistant non-temporary recovery path outside ordinary
+/// temporary-file cleanup using UUIDv7 so a concurrently displaced external edit is
+/// NEVER overwritten after PID reuse or deleted on error (R10-12).
+fn preserved_external_path(parent: &Path, destination: &Path) -> PathBuf {
+    #[cfg(test)]
+    if let Some(forced) = TEST_NEXT_PRESERVED_PATH.with(|c| c.borrow_mut().take()) {
+        return forced;
+    }
+    let base = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let uid = uuid::Uuid::now_v7().simple();
+    parent.join(format!(".{base}.goshcoder-preserved-{pid}-{uid}"))
+}
+
+/// Allocates a non-existing preserved recovery path for APIs (such as Windows `ReplaceFileW`)
+/// that take a destination backup path, retrying on pre-existing filename collision (R10-12).
+#[cfg(any(windows, test))]
+fn allocate_fresh_preserved_path(parent: &Path, destination: &Path) -> Result<PathBuf> {
+    for _ in 0..16 {
+        let candidate = preserved_external_path(parent, destination);
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => {
+                return Err(ToolError::io(
+                    "inspect preserved recovery path",
+                    &candidate,
+                    err,
+                ));
+            }
+        }
+    }
+    Err(ToolError::new(format!(
+        "could not allocate non-colliding preserved recovery path for {} after 16 attempts",
+        destination.display()
+    )))
+}
+
+/// R10-12: Publishes a displaced external file into a collision-free preserved path using
+/// strict no-replace semantics (`hard_link` + unlink or `publish_temp_noreplace`) and
+/// retries on `AlreadyExists` so an existing preserved file can NEVER be overwritten!
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn preserve_displaced_file_noreplace(
+    source: &Path,
+    parent: &Path,
+    destination: &Path,
+    preserve_source_on_error: &mut bool,
+) -> PathBuf {
+    for _ in 0..16 {
+        let candidate = preserved_external_path(parent, destination);
+        match publish_temp_noreplace(source, &candidate) {
+            Ok(()) => return candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                match fs::hard_link(source, &candidate) {
+                    Ok(()) => {
+                        // R25-P1-12: Do NOT call pathname `fs::remove_file(source)` after
+                        // hard-link fallback on Unix, because a concurrent replacement at
+                        // `source` between `hard_link` and `remove_file` would be deleted.
+                        // Preserve `source` safely on error instead!
+                        *preserve_source_on_error = true;
+                        return candidate;
+                    }
+                    Err(hl_err) if hl_err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    *preserve_source_on_error = true;
+    source.to_path_buf()
+}
+
+/// R10-12 (Round 16): Confirms that the pathname `temporary` STILL points to the exact
+/// open file handle we created before returning `(SampledFileIdentity, content_fingerprint)`.
+/// Returns `None` if `temporary` was replaced or unlinked concurrently.
+fn verify_open_temp_handle_matches_path(
+    file: &fs::File,
+    temporary: &Path,
+) -> Option<(SampledFileIdentity, String)> {
+    let handle_meta = file.metadata().ok()?;
+    let path_meta = fs::symlink_metadata(temporary).ok()?;
+    if path_meta.file_type().is_symlink() {
+        return None;
+    }
+    let handle_id = SampledFileIdentity::from_file_and_metadata(file, &handle_meta);
+    let path_file = fs::File::open(temporary).ok()?;
+    let path_open_meta = path_file.metadata().ok()?;
+    let path_id = SampledFileIdentity::from_file_and_metadata(&path_file, &path_open_meta);
+    if !handle_id.verified_eq(&path_id) {
+        return None;
+    }
+    let fp = crate::git_auto::compute_file_fingerprint(temporary);
+    // Re-verify pathname metadata after reading fingerprint to ensure no replacement occurred.
+    let after_meta = fs::symlink_metadata(temporary).ok()?;
+    if after_meta.file_type().is_symlink() {
+        return None;
+    }
+    let after_file = fs::File::open(temporary).ok()?;
+    let after_open_meta = after_file.metadata().ok()?;
+    if !SampledFileIdentity::from_file_and_metadata(&after_file, &after_open_meta)
+        .verified_eq(&handle_id)
+    {
+        return None;
+    }
+    Some((handle_id, fp))
+}
+
+/// R10-12 (Round 16): Marks an open Windows temporary file handle for deletion on close
+/// (`SetFileInformationByHandle(FileDispositionInfo)`), eliminating any pathname race on
+/// early write/cancel/permission/sync errors.
+#[cfg(windows)]
+fn mark_handle_delete_on_close(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            file_information_class: u32,
+            lp_file_information: *const std::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+    }
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+    let info = FileDispositionInfo { delete_file: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FILE_DISPOSITION_INFO_CLASS,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<FileDispositionInfo>() as u32,
+        )
+    };
+    ok != 0
+}
+
+/// R10-12 (Round 16): Handles error cleanup when the original temporary file handle may
+/// still be open (early write/cancel/permission/revalidation errors) OR already closed.
+/// - On Windows with an open handle, uses handle-based deletion (`FileDispositionInfo`) so
+///   another writer's replacement pathname can NEVER be unlinked.
+/// - Otherwise derives positive ownership evidence directly from the open handle matching
+///   `temporary`, and fails closed (preserving `temporary`) whenever ownership is uncertain!
+fn cleanup_open_or_staged_temporary_after_error(
+    temporary: &Path,
+    open_file: Option<fs::File>,
+    preserve_temporary_on_error: bool,
+    staged_verification: Option<(&SampledFileIdentity, &str)>,
+) {
+    if preserve_temporary_on_error {
+        drop(open_file);
+        return;
+    }
+    if let Some(file) = open_file {
+        #[cfg(windows)]
+        {
+            if mark_handle_delete_on_close(&file) {
+                drop(file);
+                return;
+            }
+        }
+        let derived = verify_open_temp_handle_matches_path(&file, temporary);
+        drop(file);
+        if let Some((ref id, ref fp)) = derived {
+            cleanup_staged_temporary_after_error(temporary, false, Some((id, fp.as_str())));
+        }
+        // Fail closed when open handle no longer matches `temporary`!
+        return;
+    }
+    cleanup_staged_temporary_after_error(temporary, false, staged_verification);
+}
+
+/// R10-12 (Round 15/16/17): Production outer cleanup routine for staged temporary files after
+/// an atomic write error. Refuses to delete `temporary` whenever `preserve_temporary_on_error`
+/// is set, whenever ownership evidence (`staged_verification`) is absent (`None`), OR when
+/// `temporary` no longer matches `(expected_id, expected_fp)` — failing closed on every
+/// uncertain or concurrently replaced temporary file!
+/// On Windows, reopens with `DELETE` access, verifies handle identity + content SHA-256 on
+/// THAT open handle, and uses `SetFileInformationByHandle(FileDispositionInfo)` (never calling
+/// raw pathname `remove_file`!).
+fn cleanup_staged_temporary_after_error(
+    temporary: &Path,
+    preserve_temporary_on_error: bool,
+    staged_verification: Option<(&SampledFileIdentity, &str)>,
+) {
+    if preserve_temporary_on_error {
+        return;
+    }
+    let Some((expected_id, expected_fp)) = staged_verification else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        let Ok(path_meta) = fs::symlink_metadata(temporary) else {
+            return;
+        };
+        if path_meta.file_type().is_symlink() {
+            return;
+        }
+        let Ok(mut reopened) = OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(temporary)
+        else {
+            return;
+        };
+        let Ok(handle_meta) = reopened.metadata() else {
+            return;
+        };
+        // R21-P2-02 + R22-P1-06: Capture handle-derived `(volume_serial, file_index)` via
+        // `from_file_and_metadata` and compare via strict `verified_eq` (failing closed on None)!
+        if !SampledFileIdentity::from_file_and_metadata(&reopened, &handle_meta)
+            .verified_eq(expected_id)
+        {
+            return;
+        }
+        let mut bytes = Vec::new();
+        if reopened.read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        let fp = crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, false);
+        if fp != expected_fp {
+            return;
+        }
+        let _ = mark_handle_delete_on_close(&reopened);
+        drop(reopened);
+        return;
+    }
+    #[cfg(not(windows))]
+    {
+        // R24-P1-11: POSIX/Unix provides NO handle-bound unlink (`unlink(path)` always operates
+        // on the pathname and can delete a concurrent external replacement placed at `temporary`
+        // between final verification and unlink). On error/conflict/recovery paths where exclusive
+        // handle-bound deletion is unavailable on Unix, preserve `temporary` untouched instead of
+        // risking deletion of an unrelated concurrent replacement!
+        let _ = (temporary, expected_id, expected_fp);
+    }
+}
+
+/// R24-P1-11 + R25-P1-12: Happy-path Unix cleanup ONLY for a staged file inside our own
+/// exclusively created `0o700` per-operation staging directory after a verified, conflict-free
+/// publish/exchange. Pins the staging directory with `O_DIRECTORY | O_NOFOLLOW`, verifies
+/// `uid == geteuid()` and `mode & 0o077 == 0` on the open directory fd, verifies the entry via
+/// `openat(dir_fd, name, O_NOFOLLOW)` + identity + content SHA-256, and removes strictly via
+/// `unlinkat(dir_fd, name, 0)` followed by `rmdir(stage_dir)` (eliminating ancestor-path TOCTOU
+/// races and cross-user interference; POSIX provides no handle-bound `unlink_by_fd`, so a
+/// hostile concurrent process running under the exact same UID could theoretically race between
+/// `openat` verification and `unlinkat` inside the private `0o700` UUIDv7 directory, whereas
+/// all error/conflict/recovery paths on Unix strictly preserve staged files without unlinking).
+#[cfg(not(windows))]
+fn cleanup_private_unix_stage_after_success(
+    stage_dir: &Path,
+    temporary: &Path,
+    expected_id: &SampledFileIdentity,
+    expected_fp: &str,
+) {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CString, c_char};
+        use std::io::Read as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(target_os = "macos")]
+        const O_DIRECTORY: i32 = 0x0010_0000;
+        #[cfg(target_os = "macos")]
+        const O_CLOEXEC: i32 = 0x0100_0000;
+
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_DIRECTORY: i32 = 0o40000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_CLOEXEC: i32 = 0o2000000;
+
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_DIRECTORY: i32 = 0o200000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_CLOEXEC: i32 = 0o2000000;
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_NOFOLLOW: i32 = 0;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_DIRECTORY: i32 = 0;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_CLOEXEC: i32 = 0;
+
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+            fn openat(dirfd: i32, pathname: *const c_char, flags: i32) -> i32;
+            fn unlinkat(dirfd: i32, pathname: *const c_char, flags: i32) -> i32;
+        }
+
+        let Some(file_name) = temporary.file_name() else {
+            return;
+        };
+        let Ok(c_name) = CString::new(file_name.as_bytes()) else {
+            return;
+        };
+        let Ok(dir_file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            .open(stage_dir)
+        else {
+            return;
+        };
+        let Ok(dir_meta) = dir_file.metadata() else {
+            return;
+        };
+        // SAFETY: `geteuid()` takes no arguments and has no memory preconditions.
+        let euid = unsafe { geteuid() };
+        if !dir_meta.is_dir()
+            || dir_meta.uid() != euid
+            || (dir_meta.permissions().mode() & 0o077 != 0)
+        {
+            return;
+        }
+        // SAFETY: `dir_file` is an open `O_DIRECTORY | O_NOFOLLOW` fd and `c_name` is a valid CString.
+        let entry_fd = unsafe {
+            openat(
+                dir_file.as_raw_fd(),
+                c_name.as_ptr(),
+                O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if entry_fd < 0 {
+            return;
+        }
+        // SAFETY: `entry_fd` is a freshly opened owned file descriptor returned by `openat`.
+        let mut reopened = unsafe { fs::File::from_raw_fd(entry_fd) };
+        let Ok(handle_meta) = reopened.metadata() else {
+            return;
+        };
+        if !SampledFileIdentity::from_file_and_metadata(&reopened, &handle_meta)
+            .verified_eq(expected_id)
+        {
+            return;
+        }
+        let mut bytes = Vec::new();
+        if reopened.read_to_end(&mut bytes).is_err() {
+            return;
+        }
+        let executable = handle_meta.permissions().mode() & 0o111 != 0;
+        let fp = crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, executable);
+        if fp != expected_fp {
+            return;
+        }
+        drop(reopened);
+        // SAFETY: `dir_file` is still open and pinned to our verified `0o700` staging directory.
+        let _ = unsafe { unlinkat(dir_file.as_raw_fd(), c_name.as_ptr(), 0) };
+        drop(dir_file);
+        let _ = fs::remove_dir(stage_dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stage_dir, temporary, expected_id, expected_fp);
+    }
+}
+
+/// R10-12: Windows `ReplaceFileW` lossless CAS and partial-failure preservation state machine,
+/// extracted over an injectable `replace_file_op(replaced, replacement, backup)` closure so
+/// `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2` (1177), restore partial failures, and filename
+/// collisions are verified directly under runtime fault injection as well as native Windows!
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn execute_windows_replace_cas_with_op<F>(
+    temporary: &Path,
+    destination: &Path,
+    parent: &Path,
+    expected_identity: &SampledFileIdentity,
+    expected_fp: &str,
+    installed_identity: &SampledFileIdentity,
+    installed_fp: &str,
+    preserve_temporary_on_error: &mut bool,
+    mut replace_file_op: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path, &Path) -> io::Result<()>,
+{
+    let backup = allocate_fresh_preserved_path(parent, destination)?;
+    if let Err(err) = replace_file_op(destination, temporary, &backup) {
+        // R10-12: NEVER unconditionally delete `backup` after a failed `ReplaceFileW`!
+        // On `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2` (1177), Windows has ALREADY moved the
+        // original `destination` to `backup` while leaving `destination` absent and
+        // `temporary` unmoved. Recover losslessly or preserve EVERY uncertain copy!
+        let backup_exists = fs::symlink_metadata(&backup).is_ok();
+        let dest_exists = fs::symlink_metadata(destination).is_ok();
+        if backup_exists && !dest_exists {
+            // R24-P1-10: NEVER publish an unverified backup onto an absent destination!
+            // Establish exact `(expected_identity, expected_fp)` evidence before restoring.
+            if verify_existing_target_identity(&backup, expected_identity, expected_fp).is_err() {
+                *preserve_temporary_on_error = true;
+                return Err(ToolError::new(format!(
+                    "atomically replace destination {} failed ({err}); backup at {} did not match original file identity/content so restoration was refused and both backup and temporary {} were preserved",
+                    destination.display(),
+                    backup.display(),
+                    temporary.display()
+                )));
+            }
+            match publish_temp_noreplace(&backup, destination) {
+                Ok(()) => {
+                    if verify_existing_target_identity(temporary, installed_identity, installed_fp)
+                        .is_err()
+                    {
+                        *preserve_temporary_on_error = true;
+                    }
+                    return Err(ToolError::new(format!(
+                        "atomically replace destination {} failed ({err}); restored original file intact from backup",
+                        destination.display()
+                    )));
+                }
+                Err(restore_err) => {
+                    *preserve_temporary_on_error = true;
+                    return Err(ToolError::new(format!(
+                        "atomically replace destination {} failed ({err}) and automatic restoration from backup failed ({restore_err}); preserved original at {} and replacement at {}",
+                        destination.display(),
+                        backup.display(),
+                        temporary.display()
+                    )));
+                }
+            }
+        }
+        if backup_exists {
+            if verify_existing_target_identity(&backup, installed_identity, installed_fp).is_ok()
+                && dest_exists
+            {
+                // R23-P1-11: Never use raw pathname `fs::remove_file(&backup)` after verification;
+                // use handle-bound verified cleanup (`FileDispositionInfo` on Windows)!
+                cleanup_staged_temporary_after_error(
+                    &backup,
+                    false,
+                    Some((installed_identity, installed_fp)),
+                );
+                if verify_existing_target_identity(temporary, installed_identity, installed_fp)
+                    .is_err()
+                {
+                    *preserve_temporary_on_error = true;
+                }
+            } else {
+                // R10-12 (Round 15): Uncertain partial failure where an unverified backup exists;
+                // ALWAYS preserve `temporary` whenever its ownership/contents cannot be established
+                // (preserving unconditionally on uncertain partial-replace errors!).
+                *preserve_temporary_on_error = true;
+                return Err(ToolError::new(format!(
+                    "atomically replace destination {} failed ({err}); preserved uncertain backup copy at {} and temporary path at {}",
+                    destination.display(),
+                    backup.display(),
+                    temporary.display()
+                )));
+            }
+        } else if !dest_exists {
+            *preserve_temporary_on_error = true;
+            return Err(ToolError::new(format!(
+                "atomically replace destination {} failed ({err}) leaving destination absent; preserved replacement at {}",
+                destination.display(),
+                temporary.display()
+            )));
+        } else if verify_existing_target_identity(temporary, installed_identity, installed_fp)
+            .is_err()
+        {
+            *preserve_temporary_on_error = true;
+        }
+        return Err(ToolError::io(
+            "atomically replace destination",
+            destination,
+            err,
+        ));
+    }
+
+    match verify_existing_target_identity(&backup, expected_identity, expected_fp) {
+        Ok(()) => {
+            // R19-P1-02 + R20-P1-01: Verify newly installed `destination` matches our staged
+            // replacement using replacement-aware Windows identity rules (`ReplaceFileW`
+            // deliberately preserves the original destination's creation_time while retaining
+            // the staged replacement's file ID, size, last_write_time, and exact SHA-256!).
+            if let Err(staged_mismatch) = verify_installed_replaced_target(
+                destination,
+                expected_identity,
+                installed_identity,
+                installed_fp,
+            ) {
+                *preserve_temporary_on_error = true;
+                if let Ok(displaced_mut) = allocate_fresh_preserved_path(parent, destination)
+                    && replace_file_op(destination, &backup, &displaced_mut).is_ok()
+                {
+                    return Err(ToolError::new(format!(
+                        "staged temporary file {} changed identity or contents concurrently before replacement; restored original destination {} intact (preserved mutated copy at {}: {staged_mismatch})",
+                        temporary.display(),
+                        destination.display(),
+                        displaced_mut.display()
+                    )));
+                }
+                return Err(ToolError::new(format!(
+                    "staged temporary file {} changed identity or contents concurrently before replacement into {}; preserved original backup at {} ({staged_mismatch})",
+                    temporary.display(),
+                    destination.display(),
+                    backup.display()
+                )));
+            }
+            // R23-P1-11: Remove verified `&backup` via handle-bound verified cleanup
+            // (`FileDispositionInfo` on Windows) so a concurrent replacement of `&backup`
+            // between verification and cleanup can NEVER be unlinked!
+            cleanup_staged_temporary_after_error(
+                &backup,
+                false,
+                Some((expected_identity, expected_fp)),
+            );
+            Ok(())
+        }
+        Err(mismatch) => {
+            // The first replace already consumed `temporary`; never let outer error cleanup
+            // unlink any unrelated file later recreated at `temporary`!
+            *preserve_temporary_on_error = true;
+            // R23 Windows qualification: Sample BOTH the displaced backup's handle-derived
+            // identity (failing closed on Windows whenever `(volume_serial, file_index)` is
+            // missing!) AND exact content SHA-256 BEFORE attempting restoration! NEVER fall
+            // back to `expected_identity` if sampling `&backup` fails!
+            let displaced_backup_sample = fs::symlink_metadata(&backup)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink())
+                .and_then(|_| {
+                    let mut f = fs::File::open(&backup).ok()?;
+                    let meta = f.metadata().ok()?;
+                    let id = SampledFileIdentity::from_file_and_metadata(&f, &meta);
+                    #[cfg(windows)]
+                    if id.volume_serial.is_none() || id.file_index.is_none() {
+                        return None;
+                    }
+                    let mut bytes = Vec::new();
+                    f.read_to_end(&mut bytes).ok()?;
+                    #[cfg(unix)]
+                    let executable = {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        meta.permissions().mode() & 0o111 != 0
+                    };
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    let fp =
+                        crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, executable);
+                    Some((id, fp))
+                });
+            let Some((displaced_backup_identity, displaced_backup_fp)) = displaced_backup_sample
+            else {
+                return Err(ToolError::new(format!(
+                    "destination {} changed concurrently during atomic replace and displaced backup {} could not be verified; refusing restore and preserving backup intact ({mismatch})",
+                    destination.display(),
+                    backup.display()
+                )));
+            };
+            // R10-12: Restore B via a second lossless `ReplaceFileW` saving whatever is at
+            // `destination` into a non-colliding `displaced_c`, removing `displaced_c` ONLY
+            // if it still matches our own `installed_identity`/`installed_fp`!
+            let displaced_c = match allocate_fresh_preserved_path(parent, destination) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Err(ToolError::new(format!(
+                        "destination {} changed concurrently during atomic replace; preserved displaced external copy at {} ({mismatch})",
+                        destination.display(),
+                        backup.display()
+                    )));
+                }
+            };
+            let can_try_restore = verify_installed_replaced_target(
+                destination,
+                &displaced_backup_identity,
+                installed_identity,
+                installed_fp,
+            )
+            .is_ok();
+            #[cfg(test)]
+            invoke_before_restore_swap_hook(destination);
+            // Re-verify `&backup` STILL matches the exact sampled displaced external file B
+            // right before executing the restore swap so a concurrent substitution of `&backup`
+            // can NEVER overwrite `destination` with an unrelated file!
+            let backup_still_intact = verify_existing_target_identity(
+                &backup,
+                &displaced_backup_identity,
+                &displaced_backup_fp,
+            )
+            .is_ok();
+            let restore_res = if can_try_restore && backup_still_intact {
+                replace_file_op(destination, &backup, &displaced_c)
+            } else if !backup_still_intact {
+                Err(io::Error::other(
+                    "displaced backup changed concurrently before restore attempt",
+                ))
+            } else {
+                Err(io::Error::other(
+                    "destination changed again before restore attempt",
+                ))
+            };
+            match restore_res {
+                Ok(()) => {
+                    if remove_verified_replaced_target_if_matches(
+                        &displaced_c,
+                        &displaced_backup_identity,
+                        installed_identity,
+                        installed_fp,
+                    ) {
+                        Err(ToolError::new(format!(
+                            "destination {} changed concurrently during atomic replace; restored external file intact ({mismatch})",
+                            destination.display()
+                        )))
+                    } else {
+                        Err(ToolError::new(format!(
+                            "destination {} changed concurrently during atomic replace and restore; restored earlier external file and preserved concurrent external edit at {} ({mismatch})",
+                            destination.display(),
+                            displaced_c.display()
+                        )))
+                    }
+                }
+                Err(restore_err) => {
+                    // R10-12: NEVER unconditionally delete `backup` OR `displaced_c` when
+                    // restore fails! Verify identity before any cleanup and preserve ALL
+                    // displaced external copies (e.g. both B at `backup` and C at `displaced_c`)!
+                    let dest_exists = fs::symlink_metadata(destination).is_ok();
+                    let disp_exists = fs::symlink_metadata(&displaced_c).is_ok();
+                    let bak_exists = fs::symlink_metadata(&backup).is_ok();
+                    let mut preserved_paths = Vec::new();
+                    if bak_exists {
+                        // R24-P1-10: NEVER publish a rejected or re-verification-failing backup
+                        // onto an absent destination! Only restore when BOTH pre-swap verification
+                        // succeeded AND immediate re-verification confirms `&backup` still matches
+                        // the exact sampled displaced external file B!
+                        let verified_for_fallback = backup_still_intact
+                            && verify_existing_target_identity(
+                                &backup,
+                                &displaced_backup_identity,
+                                &displaced_backup_fp,
+                            )
+                            .is_ok();
+                        if !dest_exists
+                            && verified_for_fallback
+                            && publish_temp_noreplace(&backup, destination).is_ok()
+                        {
+                            // Verified B restored back to `destination`!
+                        } else {
+                            preserved_paths.push(backup.display().to_string());
+                        }
+                    }
+                    if disp_exists {
+                        if fs::symlink_metadata(destination).is_ok()
+                            && remove_verified_replaced_target_if_matches(
+                                &displaced_c,
+                                &displaced_backup_identity,
+                                installed_identity,
+                                installed_fp,
+                            )
+                        {
+                            // Verified our own displaced temp copy and deleted via handle.
+                        } else {
+                            preserved_paths.push(displaced_c.display().to_string());
+                        }
+                    }
+                    if preserved_paths.is_empty() {
+                        Err(ToolError::new(format!(
+                            "destination {} changed concurrently during atomic replace; restored external file intact after fallback ({restore_err}; {mismatch})",
+                            destination.display()
+                        )))
+                    } else {
+                        Err(ToolError::new(format!(
+                            "destination {} changed concurrently during atomic replace and restore failed ({restore_err}); preserved displaced external copy(s) at {} ({mismatch})",
+                            destination.display(),
+                            preserved_paths.join(", ")
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// R10-12: Atomically swaps two existing directory entries (`renameat2(RENAME_EXCHANGE)` on Linux,
+/// `renamex_np(RENAME_SWAP)` on macOS) so the displaced file stays intact for post-swap CAS verification.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange_paths_atomic(a: &Path, b: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if TEST_FORCE_EXCHANGE_UNSUPPORTED.with(|c| c.replace(false)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "test-injected atomic exchange unsupported",
+        ));
+    }
+    use std::ffi::{CString, c_char};
+    use std::os::unix::ffi::OsStrExt as _;
+    let src = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    let dst = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    #[cfg(target_os = "linux")]
+    let rc = {
+        const AT_FDCWD: i32 = -100;
+        const RENAME_EXCHANGE: u32 = 2;
+        unsafe extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const c_char,
+                newdirfd: i32,
+                newpath: *const c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        unsafe {
+            renameat2(
+                AT_FDCWD,
+                src.as_ptr(),
+                AT_FDCWD,
+                dst.as_ptr(),
+                RENAME_EXCHANGE,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        const RENAME_SWAP: u32 = 0x0000_0002;
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+        }
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        unsafe { renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_SWAP) }
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// R10-12: Lossless atomic compare-and-swap replacement for an existing destination file.
+///
+/// Swaps/replaces `destination` while preserving the displaced file (`RENAME_EXCHANGE` on Linux,
+/// `RENAME_SWAP` on macOS, `ReplaceFileW` with backup on Windows), verifies the displaced file's
+/// exact identity and content digest against `(expected_identity, expected_fp)`, and if an
+/// external modification landed right before the syscall, atomically restores the displaced
+/// external file back to `destination` and returns an error instead of overwriting user edits!
+#[allow(clippy::too_many_arguments)]
+fn publish_existing_target_cas(
+    temporary: &Path,
+    destination: &Path,
+    parent: &Path,
+    expected_identity: &SampledFileIdentity,
+    expected_fp: &str,
+    installed_identity: &SampledFileIdentity,
+    installed_fp: &str,
+    preserve_temporary_on_error: &mut bool,
+) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        match exchange_paths_atomic(temporary, destination) {
+            Ok(()) => {
+                // `temporary` now holds the EXACT file that was at `destination` at swap time!
+                match verify_existing_target_identity(temporary, expected_identity, expected_fp) {
+                    Ok(()) => {
+                        // R19-P1-02: Verify newly installed `destination` STILL matches our exact
+                        // `(installed_identity, installed_fp)` (catching in-place staged mutation
+                        // between closing the staged handle and `RENAME_EXCHANGE` / `RENAME_SWAP`!).
+                        if let Err(staged_mismatch) = verify_existing_target_identity(
+                            destination,
+                            installed_identity,
+                            installed_fp,
+                        ) {
+                            *preserve_temporary_on_error = true;
+                            if exchange_paths_atomic(temporary, destination).is_ok() {
+                                return Err(ToolError::new(format!(
+                                    "staged temporary file {} changed identity or contents concurrently before replacement; restored original destination {} intact ({staged_mismatch})",
+                                    temporary.display(),
+                                    destination.display()
+                                )));
+                            }
+                            return Err(ToolError::new(format!(
+                                "staged temporary file {} changed identity or contents concurrently before replacement into {}; preserved original file at {} ({staged_mismatch})",
+                                temporary.display(),
+                                destination.display(),
+                                temporary.display()
+                            )));
+                        }
+                        // R23-P1-11 + R24-P1-11: On Unix, clean up the swapped-out old file ONLY
+                        // when staged inside our own exclusive `0o700` per-operation staging dir!
+                        if let Some(stage_dir) = temporary.parent().filter(|p| *p != parent) {
+                            cleanup_private_unix_stage_after_success(
+                                stage_dir,
+                                temporary,
+                                expected_identity,
+                                expected_fp,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(mismatch) => {
+                        // Concurrent external save B detected! Attempt lossless swap-back ONLY
+                        // if `destination` still holds our newly installed inode, AND after the
+                        // second swap verify that `temporary` STILL holds our installed inode
+                        // before removing `temporary` (if a third concurrent edit C arrived right
+                        // before the second swap, `temporary` now holds C and MUST be preserved!).
+                        let can_try_restore = verify_existing_target_identity(
+                            destination,
+                            installed_identity,
+                            installed_fp,
+                        )
+                        .is_ok();
+                        #[cfg(test)]
+                        invoke_before_restore_swap_hook(destination);
+                        if can_try_restore && exchange_paths_atomic(temporary, destination).is_ok()
+                        {
+                            if verify_existing_target_identity(
+                                temporary,
+                                installed_identity,
+                                installed_fp,
+                            )
+                            .is_ok()
+                            {
+                                cleanup_staged_temporary_after_error(
+                                    temporary,
+                                    false,
+                                    Some((installed_identity, installed_fp)),
+                                );
+                                return Err(ToolError::new(format!(
+                                    "destination {} changed concurrently during atomic replace; restored external file intact ({mismatch})",
+                                    destination.display()
+                                )));
+                            }
+                            // Third external version C arrived between verification and swap-back!
+                            // `destination` holds B and `temporary` holds C: preserve C using
+                            // collision-free no-replace semantics outside temporary cleanup!
+                            let preserved_path = preserve_displaced_file_noreplace(
+                                temporary,
+                                parent,
+                                destination,
+                                preserve_temporary_on_error,
+                            );
+                            return Err(ToolError::new(format!(
+                                "destination {} changed concurrently during atomic replace and restore; restored earlier external file and preserved concurrent external edit at {} ({mismatch})",
+                                destination.display(),
+                                preserved_path.display()
+                            )));
+                        }
+                        // Move displaced external file B to a preserved recovery path using
+                        // collision-free no-replace semantics; if all attempts fail, inhibit unlink!
+                        let preserved_path = preserve_displaced_file_noreplace(
+                            temporary,
+                            parent,
+                            destination,
+                            preserve_temporary_on_error,
+                        );
+                        Err(ToolError::new(format!(
+                            "destination {} changed concurrently during atomic replace; preserved displaced external copy at {} ({mismatch})",
+                            destination.display(),
+                            preserved_path.display()
+                        )))
+                    }
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) || err
+                    .raw_os_error()
+                    .is_some_and(|code| code == 38 || code == 95 || code == 22) =>
+            {
+                // R10-12: Fail closed when the filesystem cannot provide lossless atomic swap
+                // (`RENAME_EXCHANGE` / `RENAME_SWAP`). A hard-link backup + `rename` fallback
+                // cannot prevent a concurrent external rename from being overwritten.
+                Err(ToolError::io(
+                    "atomically replace existing destination losslessly (filesystem does not support atomic exchange; refusing racy rename)",
+                    destination,
+                    err,
+                ))
+            }
+            Err(err) => Err(ToolError::io(
+                "atomically replace destination",
+                destination,
+                err,
+            )),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+        unsafe extern "system" {
+            fn ReplaceFileW(
+                replaced_file_name: *const u16,
+                replacement_file_name: *const u16,
+                backup_file_name: *const u16,
+                replace_flags: u32,
+                exclude: *mut std::ffi::c_void,
+                reserved: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let to_wide = |p: &Path| -> Vec<u16> {
+            let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+            w.push(0);
+            w
+        };
+        execute_windows_replace_cas_with_op(
+            temporary,
+            destination,
+            parent,
+            expected_identity,
+            expected_fp,
+            installed_identity,
+            installed_fp,
+            preserve_temporary_on_error,
+            |replaced, replacement, backup| {
+                let dst_w = to_wide(replaced);
+                let tmp_w = to_wide(replacement);
+                let bak_w = to_wide(backup);
+                // SAFETY: All three buffers are valid NUL-terminated UTF-16 paths.
+                let ok = unsafe {
+                    ReplaceFileW(
+                        dst_w.as_ptr(),
+                        tmp_w.as_ptr(),
+                        bak_w.as_ptr(),
+                        REPLACEFILE_IGNORE_MERGE_ERRORS,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            },
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (
+            temporary,
+            destination,
+            parent,
+            expected_identity,
+            expected_fp,
+            installed_identity,
+            installed_fp,
+            preserve_temporary_on_error,
+        );
+        Err(ToolError::new(
+            "atomic compare-and-swap file replacement is unsupported on this platform",
+        ))
+    }
+}
+
+/// R20-P1-01: Replacement-aware post-`ReplaceFileW` verification of newly installed
+/// `destination`. Verifies exact SHA-256 content fingerprint AND stable file identity while
+/// allowing Windows `ReplaceFileW` to preserve the original destination's `creation_time` and
+/// merged file attributes!
+#[cfg(any(windows, test))]
+fn verify_installed_replaced_target(
+    destination: &Path,
+    expected_original: &SampledFileIdentity,
+    installed_staged: &SampledFileIdentity,
+    installed_fp: &str,
+) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        let _ = expected_original;
+        verify_existing_target_identity(destination, installed_staged, installed_fp)
+    }
+    #[cfg(windows)]
+    {
+        let link_meta = fs::symlink_metadata(destination).map_err(|err| {
+            ToolError::io("verify installed replaced destination", destination, err)
+        })?;
+        if link_meta.file_type().is_symlink() != installed_staged.is_symlink {
+            return Err(ToolError::new(format!(
+                "installed destination {} changed file type concurrently during replacement",
+                destination.display()
+            )));
+        }
+        let mut f = fs::File::open(destination).map_err(|err| {
+            ToolError::io("open installed replaced destination", destination, err)
+        })?;
+        let meta = f.metadata().map_err(|err| {
+            ToolError::io("stat installed replaced destination", destination, err)
+        })?;
+        let actual = SampledFileIdentity::from_file_and_metadata(&f, &meta);
+        let actual_vid = actual.volume_serial.zip(actual.file_index);
+        let staged_vid = installed_staged
+            .volume_serial
+            .zip(installed_staged.file_index);
+        if !windows_replaced_identity_compatible(
+            actual_vid,
+            staged_vid,
+            actual.file_size,
+            installed_staged.file_size,
+            actual.last_write_time,
+            installed_staged.last_write_time,
+            actual.creation_time,
+            expected_original.creation_time,
+            installed_staged.creation_time,
+        ) {
+            return Err(ToolError::new(format!(
+                "installed destination {} changed identity or metadata concurrently during replacement",
+                destination.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).map_err(|err| {
+            ToolError::io("read installed replaced destination", destination, err)
+        })?;
+        let actual_fp = crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, false);
+        if actual_fp != installed_fp {
+            return Err(ToolError::new(format!(
+                "installed destination {} changed content concurrently during replacement",
+                destination.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Handle-bound replacement-aware cleanup for `displaced_c` produced by Windows `ReplaceFileW`
+/// rollback. On Windows, reopens with `GENERIC_READ | DELETE`, validates handle-derived
+/// `(volume_serial, file_index)` + replacement-aware metadata + exact SHA-256 on THAT SAME
+/// OPEN HANDLE, and marks delete-on-close (`FileDispositionInfo`) — failing closed without
+/// unlinking if anything fails or differs!
+#[cfg(any(windows, test))]
+fn remove_verified_replaced_target_if_matches(
+    path: &Path,
+    expected_original: &SampledFileIdentity,
+    installed_staged: &SampledFileIdentity,
+    installed_fp: &str,
+) -> bool {
+    #[cfg(not(windows))]
+    {
+        if verify_installed_replaced_target(path, expected_original, installed_staged, installed_fp)
+            .is_ok()
+        {
+            let _ = fs::remove_file(path);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        let Ok(link_meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if link_meta.file_type().is_symlink() != installed_staged.is_symlink {
+            return false;
+        }
+        let Ok(mut reopened) = OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(handle_meta) = reopened.metadata() else {
+            return false;
+        };
+        let actual = SampledFileIdentity::from_file_and_metadata(&reopened, &handle_meta);
+        if !windows_replaced_identity_compatible(
+            actual.volume_serial.zip(actual.file_index),
+            installed_staged
+                .volume_serial
+                .zip(installed_staged.file_index),
+            actual.file_size,
+            installed_staged.file_size,
+            actual.last_write_time,
+            installed_staged.last_write_time,
+            actual.creation_time,
+            expected_original.creation_time,
+            installed_staged.creation_time,
+        ) {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if reopened.read_to_end(&mut bytes).is_err() {
+            return false;
+        }
+        let actual_fp = crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, false);
+        if actual_fp != installed_fp {
+            return false;
+        }
+        let marked = mark_handle_delete_on_close(&reopened);
+        drop(reopened);
+        marked
+    }
+}
+
+/// R9-12 + R10-12: Confirms the destination still corresponds to the exact sampled existing
+/// target AND exact sampled content fingerprint immediately prior to atomic rename so external
+/// delete, inode-replace, chmod, OR same-inode in-place overwrite races all fail closed!
+fn verify_existing_target_identity(
+    destination: &Path,
+    expected: &SampledFileIdentity,
+    expected_fp: &str,
+) -> Result<()> {
+    let cur = fs::symlink_metadata(destination).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ToolError::new(format!(
+                "destination {} was removed concurrently before atomic replace",
+                destination.display()
+            ))
+        } else {
+            ToolError::io("revalidate destination before replace", destination, err)
+        }
+    })?;
+    if cur.file_type().is_symlink() != expected.is_symlink {
+        return Err(ToolError::new(format!(
+            "destination {} changed file type concurrently before atomic replace",
+            destination.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if cur.dev() != expected.dev || cur.ino() != expected.ino || cur.mode() != expected.mode {
+            return Err(ToolError::new(format!(
+                "destination {} changed identity or permissions concurrently before atomic replace",
+                destination.display()
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if cur.file_size() != expected.file_size
+            || cur.creation_time() != expected.creation_time
+            || cur.last_write_time() != expected.last_write_time
+            || cur.file_attributes() != expected.file_attributes
+        {
+            return Err(ToolError::new(format!(
+                "destination {} changed metadata or attributes concurrently before atomic replace",
+                destination.display()
+            )));
+        }
+        // R21-P1-01: Require populated stable Windows `(volume_serial, file_index)` on BOTH
+        // sides so missing handle IDs can never skip identity verification!
+        let (Some(ev), Some(ei)) = (expected.volume_serial, expected.file_index) else {
+            return Err(ToolError::new(format!(
+                "destination {} lacks stable Windows file identity before atomic replace; failing closed",
+                destination.display()
+            )));
+        };
+        let f = fs::File::open(destination).map_err(|err| {
+            ToolError::io(
+                "open destination for Windows file identity verification",
+                destination,
+                err,
+            )
+        })?;
+        let Some((cv, ci)) = windows_handle_volume_and_index(&f) else {
+            return Err(ToolError::new(format!(
+                "could not read stable Windows file identity for destination {} before atomic replace; failing closed",
+                destination.display()
+            )));
+        };
+        if cv != ev || ci != ei {
+            return Err(ToolError::new(format!(
+                "destination {} changed Windows file identity concurrently before atomic replace",
+                destination.display()
+            )));
+        }
+    }
+    // R10-12: On ALL platforms (including Unix!), also verify content fingerprint so a
+    // same-inode external write (`O_WRONLY` / truncate-and-rewrite) cannot slip through!
+    let cur_fp = crate::git_auto::compute_file_fingerprint(destination);
+    if cur_fp != expected_fp {
+        return Err(ToolError::new(format!(
+            "destination {} changed content concurrently before atomic replace",
+            destination.display()
+        )));
+    }
+    Ok(())
+}
+
+/// R8-16 + R9-12: Samples pre-edit bytes/fingerprint, inode identity, AND inherited permissions
+/// from ONE opened `File` handle (or returns `PreMutationTarget::Absent` explicitly).
+fn read_single_handle_pre_mutation(
+    abs_path: &Path,
+    max_bytes: Option<usize>,
+) -> Result<PreMutationTarget> {
+    let link_meta = match fs::symlink_metadata(abs_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(PreMutationTarget::Absent);
+        }
+        Err(err) => return Err(ToolError::io("inspect destination", abs_path, err)),
+    };
+    if link_meta.file_type().is_symlink() {
+        let fp = crate::git_auto::compute_file_fingerprint(abs_path);
+        return Ok(PreMutationTarget::Present {
+            permissions: inheritable_permissions(link_meta.permissions()),
+            pre_fingerprint: fp,
+            identity: SampledFileIdentity::from_metadata(&link_meta),
+        });
+    }
+    let mut file = match fs::File::open(abs_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(PreMutationTarget::Absent);
+        }
+        Err(err) => return Err(ToolError::io("open destination", abs_path, err)),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| ToolError::io("stat opened destination", abs_path, err))?;
+    let identity = SampledFileIdentity::from_file_and_metadata(&file, &meta);
+    #[cfg(unix)]
+    let pre_exec = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let pre_exec = false;
+    let permissions = inheritable_permissions(meta.permissions());
+    if let Some(limit) = max_bytes
+        && meta.len() as usize > limit
+    {
+        return Ok(PreMutationTarget::Present {
+            permissions,
+            pre_fingerprint: "unreadable".to_owned(),
+            identity,
+        });
+    }
+    let mut bytes = Vec::new();
+    let fp = match file.read_to_end(&mut bytes) {
+        Ok(_) => crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, pre_exec),
+        Err(_) => "unreadable".to_owned(),
+    };
+    Ok(PreMutationTarget::Present {
+        permissions,
+        pre_fingerprint: fp,
+        identity,
+    })
+}
+
+/// R8-16 + R9-12: Single-handle reader for `edit` returning `(bytes, PreMutationTarget)`
+/// from ONE opened `File` handle so pre-edit content, fingerprint, inode identity, and
+/// inherited executable bit are atomically bound to the exact same inode snapshot.
+fn read_single_handle_edit_source(
+    abs_path: &Path,
+    display: &str,
+    limit: usize,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<u8>, PreMutationTarget)> {
+    check_cancelled(cancellation)?;
+    let mut file = fs::File::open(abs_path)
+        .map_err(|err| ToolError::io("open file for edit", abs_path, err))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| ToolError::io("stat file for edit", abs_path, err))?;
+    // R21-P1-01: Populate handle-derived Windows `(volume_serial, file_index)` for edit
+    // source verification too (never metadata-only `None`)!
+    let identity = SampledFileIdentity::from_file_and_metadata(&file, &meta);
+    #[cfg(unix)]
+    let pre_exec = {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let pre_exec = false;
+    let permissions = inheritable_permissions(meta.permissions());
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        check_cancelled(cancellation)?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| ToolError::io("read file for edit", abs_path, err))?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > limit {
+            return Err(ToolError::new(format!(
+                "{display} exceeds the {limit}-byte edit limit"
+            )));
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    let pre_fingerprint = crate::git_auto::compute_bytes_fingerprint_with_mode(&bytes, pre_exec);
+    Ok((
+        bytes,
+        PreMutationTarget::Present {
+            permissions,
+            pre_fingerprint,
+            identity,
+        },
+    ))
+}
+
 /// Splits a leading byte-order mark off decoded text, as pi does before
 /// matching `old_text`.
 fn split_bom(content: &str) -> (&str, &str) {
@@ -1902,6 +4326,14 @@ fn normalize_to_lf(text: &str) -> String {
 }
 
 /// What a successful `edit` reports.
+struct WriteOutcome {
+    text: String,
+    path: String,
+    pre_fingerprint: String,
+    pre_existed: bool,
+    post_fingerprint: String,
+}
+
 struct EditOutcome {
     text: String,
     /// Removed and added lines per change, with hunk headers in the new
@@ -1909,6 +4341,9 @@ struct EditOutcome {
     diff: String,
     /// The first changed line of the new file (pi's `firstChangedLine`).
     first_changed_line: usize,
+    path: String,
+    pre_fingerprint: String,
+    post_fingerprint: String,
 }
 
 /// One `edits[]` entry, already LF-normalised.
@@ -2583,6 +5018,7 @@ fn decode_text(bytes: &[u8], truncated_at_end: bool, display: &str) -> Result<St
     }
 }
 
+#[cfg(any(not(unix), test))]
 fn temporary_path(parent: &Path, destination: &Path, attempt: u32) -> PathBuf {
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let timestamp = SystemTime::now()
@@ -5852,5 +8288,1448 @@ mod tests {
         assert!(candidates.truncated);
         assert!(candidate_truncation_notice(true).contains("candidate files"));
         assert!(candidate_truncation_notice(false).is_empty());
+    }
+
+    #[test]
+    fn r9_12_pre_mutation_absence_and_identity_fail_closed() {
+        let (directory, workspace) = workspace();
+        let rel = Path::new("atomic_target.txt");
+        let full = directory.path.join(rel);
+
+        // 1. Sampled Absent -> external process creates file before write_file_atomic ->
+        //    MUST fail closed via O_CREAT|O_EXCL without overwriting external bytes!
+        let snap_absent =
+            read_single_handle_pre_mutation(&full, None).expect("snapshot absent target");
+        assert!(matches!(snap_absent, PreMutationTarget::Absent));
+        fs::write(&full, "external-created-first").unwrap();
+        let err_absent = workspace
+            .write_file_atomic(
+                rel,
+                b"agent-must-not-overwrite",
+                &snap_absent,
+                &CancellationToken::default(),
+            )
+            .expect_err("R9-12: Absent target created concurrently MUST fail closed!");
+        assert!(
+            err_absent.message.contains("created concurrently"),
+            "expected concurrent-creation error, got: {}",
+            err_absent.message
+        );
+        assert_eq!(
+            fs::read_to_string(&full).unwrap(),
+            "external-created-first",
+            "R9-12: externally created file bytes MUST remain untouched!"
+        );
+
+        // 2. Sampled Present -> external process replaces file with a different file/content ->
+        //    MUST fail closed before fs::rename!
+        let snap_present =
+            read_single_handle_pre_mutation(&full, None).expect("snapshot present target");
+        assert!(matches!(snap_present, PreMutationTarget::Present { .. }));
+        let tmp_ext = directory.path.join("ext_replacement.txt");
+        fs::write(&tmp_ext, "external-replacement-bytes").unwrap();
+        fs::rename(&tmp_ext, &full).unwrap();
+        let err_present = workspace
+            .write_file_atomic(
+                rel,
+                b"agent-stale-overwrite",
+                &snap_present,
+                &CancellationToken::default(),
+            )
+            .expect_err("R9-12: Present target replaced concurrently MUST fail closed!");
+        assert!(
+            err_present.message.contains("concurrently"),
+            "expected concurrent-replacement error, got: {}",
+            err_present.message
+        );
+        assert_eq!(
+            fs::read_to_string(&full).unwrap(),
+            "external-replacement-bytes",
+            "R9-12: replaced file bytes MUST remain untouched!"
+        );
+
+        // 3. Positive control: matching Present target succeeds cleanly!
+        let snap_fresh =
+            read_single_handle_pre_mutation(&full, None).expect("snapshot fresh target");
+        workspace
+            .write_file_atomic(
+                rel,
+                b"clean-agent-update",
+                &snap_fresh,
+                &CancellationToken::default(),
+            )
+            .expect("R9-12 positive control: unchanged Present target succeeds");
+        assert_eq!(fs::read_to_string(&full).unwrap(), "clean-agent-update");
+
+        // 4. R10-12: Same-inode in-place external modification (preserving inode & same length!)
+        //    MUST fail closed on BOTH Unix and Windows!
+        let snap_same_inode =
+            read_single_handle_pre_mutation(&full, None).expect("snapshot before in-place edit");
+        {
+            use std::io::{Seek as _, Write as _};
+            let mut ext_f = fs::OpenOptions::new().write(true).open(&full).unwrap();
+            ext_f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            ext_f.write_all(b"EXTERNAL-INPLACE!!").unwrap();
+            ext_f.sync_all().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&full).unwrap(), "EXTERNAL-INPLACE!!");
+        let err_inplace = workspace
+            .write_file_atomic(
+                rel,
+                b"agent-must-not-clobber-inplace",
+                &snap_same_inode,
+                &CancellationToken::default(),
+            )
+            .expect_err("R10-12: same-inode in-place external edit MUST fail closed!");
+        assert!(
+            err_inplace.message.contains("concurrently"),
+            "R10-12: expected concurrent-modification diagnostic, got: {}",
+            err_inplace.message
+        );
+        assert_eq!(
+            fs::read_to_string(&full).unwrap(),
+            "EXTERNAL-INPLACE!!",
+            "R10-12: same-inode externally edited bytes MUST remain untouched!"
+        );
+
+        // 5. R10-12: Absent-target atomic publish writes complete bytes via temp + hard_link
+        //    with zero leftover temp files and clean content!
+        let rel_new = Path::new("brand_new_atomic.txt");
+        let full_new = directory.path.join(rel_new);
+        let snap_new = read_single_handle_pre_mutation(&full_new, None).expect("snapshot absent");
+        assert!(matches!(snap_new, PreMutationTarget::Absent));
+        workspace
+            .write_file_atomic(
+                rel_new,
+                b"complete-new-file-content",
+                &snap_new,
+                &CancellationToken::default(),
+            )
+            .expect("R10-12: clean absent-target publish succeeds");
+        assert_eq!(
+            fs::read_to_string(&full_new).unwrap(),
+            "complete-new-file-content"
+        );
+        let is_goshcoder_temp = |entry: &fs::DirEntry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with('.') && name.contains(".goshcoder-") && name.ends_with(".tmp")
+        };
+        let leftover_temps: Vec<_> = fs::read_dir(&directory.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_goshcoder_temp(e))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "R10-12: temp file MUST be cleaned up after atomic absent publish: {leftover_temps:?}"
+        );
+        // Negative control: verify the detector actually matches the real `temporary_path` naming pattern!
+        let synthetic_temp = temporary_path(&directory.path, &full_new, 0);
+        fs::write(&synthetic_temp, b"retained-temp").unwrap();
+        let detected_temps: Vec<_> = fs::read_dir(&directory.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| is_goshcoder_temp(e))
+            .collect();
+        assert_eq!(
+            detected_temps.len(),
+            1,
+            "R10-12 negative control: detector MUST catch a deliberately retained real temporary_path file"
+        );
+        fs::remove_file(&synthetic_temp).unwrap();
+
+        // 6. R10-12: Direct `publish_temp_noreplace` positive + negative controls (atomic
+        //    non-overwriting publish with ZERO partial contents and ZERO destination unlink!).
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let tmp_ok = temporary_path(
+                &directory.path,
+                &directory.path.join("noreplace_new.txt"),
+                0,
+            );
+            let dst_ok = directory.path.join("noreplace_new.txt");
+            fs::write(&tmp_ok, b"atomic-noreplace-bytes").unwrap();
+            publish_temp_noreplace(&tmp_ok, &dst_ok)
+                .expect("R10-12: publish_temp_noreplace MUST succeed on absent target");
+            assert_eq!(
+                fs::read_to_string(&dst_ok).unwrap(),
+                "atomic-noreplace-bytes"
+            );
+            assert!(
+                !tmp_ok.exists(),
+                "R10-12: temp file MUST be moved to destination on noreplace success"
+            );
+
+            let tmp_clash = temporary_path(&directory.path, &dst_ok, 1);
+            fs::write(&tmp_clash, b"MUST-NOT-OVERWRITE").unwrap();
+            let err = publish_temp_noreplace(&tmp_clash, &dst_ok)
+                .expect_err("R10-12: publish_temp_noreplace MUST refuse overwriting existing file");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists,
+                "R10-12: expected AlreadyExists on concurrent target creation, got: {err:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&dst_ok).unwrap(),
+                "atomic-noreplace-bytes",
+                "R10-12: existing destination MUST remain completely untouched"
+            );
+            fs::remove_file(&tmp_clash).unwrap();
+        }
+
+        // 7. R10-12 (Round 12): Integrated existing-target replacement race AFTER
+        //    `verify_existing_target_identity()` succeeds — external save intervenes right
+        //    before `publish_existing_target_cas` -> MUST return Err AND preserve external save!
+        {
+            let rel_cas = Path::new("cas_race_target.txt");
+            let full_cas = directory.path.join(rel_cas);
+            fs::write(&full_cas, b"initial-cas-version").unwrap();
+            let snap_cas =
+                read_single_handle_pre_mutation(&full_cas, None).expect("snapshot existing target");
+            assert!(matches!(snap_cas, PreMutationTarget::Present { .. }));
+            TEST_BEFORE_EXISTING_PUBLISH_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|dst: &Path| {
+                    // Simulate another process replacing `dst` atomically right AFTER
+                    // `verify_existing_target_identity()` passed and BEFORE publish!
+                    let ext_tmp = dst.with_file_name(".external_save.tmp");
+                    fs::write(&ext_tmp, b"CONCURRENT-EXTERNAL-SAVE-MUST-SURVIVE").unwrap();
+                    fs::rename(&ext_tmp, dst).unwrap();
+                }));
+            });
+            let race_err = workspace
+                .write_file_atomic(
+                    rel_cas,
+                    b"agent-write-must-not-overwrite-external",
+                    &snap_cas,
+                    &CancellationToken::default(),
+                )
+                .expect_err("R10-12: post-verify concurrent replacement MUST fail closed!");
+            assert!(
+                race_err.message.contains("concurrently"),
+                "R10-12: expected concurrent-modification diagnostic, got: {}",
+                race_err.message
+            );
+            assert_eq!(
+                fs::read_to_string(&full_cas).unwrap(),
+                "CONCURRENT-EXTERNAL-SAVE-MUST-SURVIVE",
+                "R10-12: lossless atomic CAS MUST restore and preserve the concurrent external save!"
+            );
+            let leftover_after_race: Vec<_> = fs::read_dir(&directory.path)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with('.') && n.contains(".goshcoder-") && n.ends_with(".tmp")
+                })
+                .collect();
+            assert!(
+                leftover_after_race.is_empty(),
+                "R10-12: no leftover temp files after restored CAS race: {leftover_after_race:?}"
+            );
+        }
+
+        // 8. R10-12 (Round 13): Integrated absent-target hard-link-unsupported branch with
+        //    scoped thread-local hooks independently rearmed for BOTH clean creation AND
+        //    concurrent external creation, asserting exact fallback branch execution!
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            struct ResetToolsTestHooks;
+            impl Drop for ResetToolsTestHooks {
+                fn drop(&mut self) {
+                    TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.set(false));
+                    TEST_FORCE_EXCHANGE_UNSUPPORTED.with(|c| c.set(false));
+                    TEST_BEFORE_EXISTING_PUBLISH_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_BEFORE_EXISTING_STAGED_PUBLISH_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_BEFORE_RESTORE_SWAP_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| *h.borrow_mut() = None);
+                }
+            }
+            let _reset = ResetToolsTestHooks;
+            TEST_ABSENT_NOREPLACE_FALLBACK_HITS.with(|c| c.set(0));
+
+            let rel_hl_ok = Path::new("absent_no_hardlink_ok.txt");
+            let full_hl_ok = directory.path.join(rel_hl_ok);
+            let snap_ok = read_single_handle_pre_mutation(&full_hl_ok, None).unwrap();
+            assert!(matches!(snap_ok, PreMutationTarget::Absent));
+            TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.set(true));
+            workspace
+                .write_file_atomic(
+                    rel_hl_ok,
+                    b"fallback-noreplace-succeeded",
+                    &snap_ok,
+                    &CancellationToken::default(),
+                )
+                .expect("R10-12: forced hard-link-unsupported branch MUST succeed cleanly via noreplace");
+            assert_eq!(
+                TEST_ABSENT_NOREPLACE_FALLBACK_HITS.with(|c| c.get()),
+                1,
+                "R10-12: clean absent-target write MUST have entered the noreplace fallback branch!"
+            );
+            assert_eq!(
+                fs::read_to_string(&full_hl_ok).unwrap(),
+                "fallback-noreplace-succeeded"
+            );
+
+            // Rearm flag independently so concurrent creation ALSO genuinely exercises
+            // `publish_temp_noreplace` (NOT the ordinary hard_link AlreadyExists path)!
+            let rel_hl_clash = Path::new("absent_no_hardlink_clash.txt");
+            let full_hl_clash = directory.path.join(rel_hl_clash);
+            let snap_clash = read_single_handle_pre_mutation(&full_hl_clash, None).unwrap();
+            assert!(matches!(snap_clash, PreMutationTarget::Absent));
+            fs::write(&full_hl_clash, b"EXTERNAL-CREATED-FIRST").unwrap();
+            TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.set(true));
+            let clash_err = workspace
+                .write_file_atomic(
+                    rel_hl_clash,
+                    b"AGENT-MUST-NOT-CLOBBER",
+                    &snap_clash,
+                    &CancellationToken::default(),
+                )
+                .expect_err("R10-12: forced hard-link-unsupported branch MUST refuse overwriting concurrently created target!");
+            assert_eq!(
+                TEST_ABSENT_NOREPLACE_FALLBACK_HITS.with(|c| c.get()),
+                2,
+                "R10-12: concurrent absent-target collision MUST have entered the noreplace fallback branch!"
+            );
+            assert!(
+                clash_err.message.contains("created concurrently")
+                    || clash_err.message.contains("concurrently"),
+                "R10-12: expected concurrent-creation diagnostic, got: {}",
+                clash_err.message
+            );
+            assert_eq!(
+                fs::read_to_string(&full_hl_clash).unwrap(),
+                "EXTERNAL-CREATED-FIRST",
+                "R10-12: concurrently created target MUST remain intact when hard-link is unsupported!"
+            );
+
+            // 9. R10-12 (Round 13): Third concurrent external edit C arriving between mismatch
+            //    detection and restore-swap MUST preserve BOTH B (at destination) AND C (at
+            //    `.goshcoder-preserved-*`, NEVER deleted by temp cleanup)!
+            let rel_c = Path::new("cas_third_version_c.txt");
+            let full_c = directory.path.join(rel_c);
+            fs::write(&full_c, b"version-A-initial").unwrap();
+            let snap_c = read_single_handle_pre_mutation(&full_c, None).unwrap();
+            TEST_BEFORE_EXISTING_PUBLISH_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|dst: &Path| {
+                    let tmp_b = dst.with_file_name(".ext_b.tmp");
+                    fs::write(&tmp_b, b"version-B-first-external").unwrap();
+                    fs::rename(&tmp_b, dst).unwrap();
+                }));
+            });
+            TEST_BEFORE_RESTORE_SWAP_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|dst: &Path| {
+                    let tmp_c = dst.with_file_name(".ext_c.tmp");
+                    fs::write(&tmp_c, b"version-C-second-external-MUST-NOT-BE-DELETED").unwrap();
+                    fs::rename(&tmp_c, dst).unwrap();
+                }));
+            });
+            let c_err = workspace
+                .write_file_atomic(
+                    rel_c,
+                    b"agent-write",
+                    &snap_c,
+                    &CancellationToken::default(),
+                )
+                .expect_err("R10-12: B+C double-interleaving MUST fail closed and preserve both!");
+            assert!(
+                c_err.message.contains("preserved concurrent external edit"),
+                "R10-12: expected preserved concurrent edit diagnostic, got: {}",
+                c_err.message
+            );
+            assert_eq!(
+                fs::read_to_string(&full_c).unwrap(),
+                "version-B-first-external",
+                "R10-12: restored external version B must remain intact at destination"
+            );
+            let preserved_files: Vec<_> = fs::read_dir(&directory.path)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".goshcoder-preserved-")
+                })
+                .collect();
+            assert_eq!(
+                preserved_files.len(),
+                1,
+                "R10-12: third external version C MUST be preserved outside temp cleanup: {preserved_files:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(preserved_files[0].path()).unwrap(),
+                "version-C-second-external-MUST-NOT-BE-DELETED",
+                "R10-12: preserved recovery file MUST hold exact untouched bytes of external edit C!"
+            );
+
+            // 10. R10-12 (Round 13): Unsupported atomic exchange on existing target MUST fail
+            //     closed rather than falling back to a racy rename that could clobber external B!
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let rel_unsup = Path::new("cas_exchange_unsupported.txt");
+                let full_unsup = directory.path.join(rel_unsup);
+                fs::write(&full_unsup, b"original-A").unwrap();
+                let snap_unsup = read_single_handle_pre_mutation(&full_unsup, None).unwrap();
+                TEST_FORCE_EXCHANGE_UNSUPPORTED.with(|c| c.set(true));
+                let unsup_err = workspace
+                    .write_file_atomic(
+                        rel_unsup,
+                        b"agent-should-not-rename",
+                        &snap_unsup,
+                        &CancellationToken::default(),
+                    )
+                    .expect_err("R10-12: unsupported atomic exchange MUST fail closed!");
+                assert!(
+                    unsup_err.message.contains("refusing racy rename"),
+                    "R10-12: expected fail-closed refusal diagnostic, got: {}",
+                    unsup_err.message
+                );
+                assert_eq!(
+                    fs::read_to_string(&full_unsup).unwrap(),
+                    "original-A",
+                    "R10-12: original file MUST remain untouched when exchange is unsupported"
+                );
+            }
+
+            // 11. R10-12 (Round 14): Windows `ReplaceFileW` `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`
+            //     (1177) partial failure where original `destination` was already moved to `backup`
+            //     MUST restore original intact (NEVER deleting `backup`!), and if recovery rename
+            //     fails, MUST preserve BOTH `backup` and `temporary` (`preserve_temporary_on_error`)!
+            {
+                let sample_id = |p: &Path| {
+                    let f = fs::File::open(p).unwrap();
+                    SampledFileIdentity::from_file_and_metadata(&f, &f.metadata().unwrap())
+                };
+                let dst_1177 = directory.path.join("win_1177_target.txt");
+                let tmp_1177 = directory.path.join(".win_1177_tmp");
+                fs::write(&dst_1177, b"precious-original-A").unwrap();
+                fs::write(&tmp_1177, b"agent-replacement-X").unwrap();
+                let exp_id = sample_id(&dst_1177);
+                let exp_fp = crate::git_auto::compute_file_fingerprint(&dst_1177);
+                let inst_id = sample_id(&tmp_1177);
+                let inst_fp = crate::git_auto::compute_file_fingerprint(&tmp_1177);
+                let mut preserve_tmp = false;
+                let err_1177 = execute_windows_replace_cas_with_op(
+                    &tmp_1177,
+                    &dst_1177,
+                    &directory.path,
+                    &exp_id,
+                    &exp_fp,
+                    &inst_id,
+                    &inst_fp,
+                    &mut preserve_tmp,
+                    |replaced, _replacement, backup| {
+                        // Simulate Windows error 1177: replaced file was moved to `backup`,
+                        // destination is now absent, and replacement stays at `temporary`.
+                        fs::rename(replaced, backup)?;
+                        Err(io::Error::from_raw_os_error(1177))
+                    },
+                )
+                .expect_err("R10-12: Windows ReplaceFileW error 1177 MUST return Err");
+                assert!(
+                    err_1177.message.contains("restored original file intact"),
+                    "R10-12: expected automatic original recovery on error 1177, got: {}",
+                    err_1177.message
+                );
+                assert_eq!(
+                    fs::read_to_string(&dst_1177).unwrap(),
+                    "precious-original-A",
+                    "R10-12: original file MUST be restored intact on Windows ReplaceFileW error 1177!"
+                );
+                assert!(
+                    tmp_1177.exists(),
+                    "R10-12: temporary file must remain available after 1177 failure"
+                );
+                let _ = fs::remove_file(&tmp_1177);
+
+                // (11b) Round 15 counterexample: partial failure moves original A to `backup`,
+                //       a concurrent writer recreates destination C AND modifies `temporary`!
+                //       Production `execute_windows_replace_cas_with_op` MUST set
+                //       `preserve_tmp_u = true` AND production outer `cleanup_staged_temporary_after_error`
+                //       MUST keep ALL THREE (original A at backup, C at destination, and modified
+                //       `temporary`) completely intact!
+                let dst_unc = directory.path.join("win_1177_uncertain.txt");
+                let tmp_unc = directory.path.join(".win_1177_unc_tmp");
+                fs::write(&dst_unc, b"precious-original-A-uncertain").unwrap();
+                fs::write(&tmp_unc, b"agent-replacement-Y").unwrap();
+                let exp_id_u = sample_id(&dst_unc);
+                let exp_fp_u = crate::git_auto::compute_file_fingerprint(&dst_unc);
+                let inst_id_u = sample_id(&tmp_unc);
+                let inst_fp_u = crate::git_auto::compute_file_fingerprint(&tmp_unc);
+                let mut captured_bak = PathBuf::new();
+                let mut preserve_tmp_u = false;
+                let err_unc = execute_windows_replace_cas_with_op(
+                    &tmp_unc,
+                    &dst_unc,
+                    &directory.path,
+                    &exp_id_u,
+                    &exp_fp_u,
+                    &inst_id_u,
+                    &inst_fp_u,
+                    &mut preserve_tmp_u,
+                    |replaced, replacement, backup| {
+                        captured_bak = backup.to_path_buf();
+                        fs::rename(replaced, backup)?;
+                        fs::write(replaced, b"concurrent-recreated-C")?;
+                        fs::write(replacement, b"concurrent-modified-temp-MUST-SURVIVE")?;
+                        Err(io::Error::from_raw_os_error(1177))
+                    },
+                )
+                .expect_err("R10-12: uncertain backup failure MUST return Err");
+                assert!(
+                    preserve_tmp_u,
+                    "R10-12 (Round 15): uncertain partial failure MUST set preserve_temporary_on_error=true!"
+                );
+                // Invoke the PRODUCTION outer cleanup routine directly!
+                cleanup_staged_temporary_after_error(
+                    &tmp_unc,
+                    preserve_tmp_u,
+                    Some((&inst_id_u, &inst_fp_u)),
+                );
+                // Also verify that even if `preserve_temporary_on_error` were false, outer
+                // cleanup refuses to delete a temporary whose contents changed concurrently!
+                cleanup_staged_temporary_after_error(
+                    &tmp_unc,
+                    false,
+                    Some((&inst_id_u, &inst_fp_u)),
+                );
+                assert!(
+                    err_unc.message.contains("preserved uncertain backup copy"),
+                    "R10-12: expected preserved uncertain backup message, got: {}",
+                    err_unc.message
+                );
+                assert_eq!(
+                    fs::read_to_string(&captured_bak).unwrap(),
+                    "precious-original-A-uncertain",
+                    "R10-12: original A at backup MUST survive!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&dst_unc).unwrap(),
+                    "concurrent-recreated-C",
+                    "R10-12: recreated destination C MUST survive!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&tmp_unc).unwrap(),
+                    "concurrent-modified-temp-MUST-SURVIVE",
+                    "R10-12 (Round 15): modified temporary MUST survive production outer cleanup!"
+                );
+                let _ = fs::remove_file(&tmp_unc);
+                let _ = fs::remove_file(&captured_bak);
+                let _ = fs::remove_file(&dst_unc);
+            }
+
+            // 12. R10-12 (Round 14 + Round 15): Windows failed restore after concurrent edit B:
+            //     (12a) When restore moves concurrent edit C to `displaced_c` leaving `destination`
+            //           absent (partially completed restore!), MUST automatically restore B back to
+            //           `destination`, preserve C at `displaced_c`, AND preserve any file recreated
+            //           at `temporary` through production outer cleanup!
+            //     (12b) When destination stays present during failed restore, MUST preserve BOTH B
+            //           at `backup` and C at `displaced_c`!
+            {
+                // (12a) Partially completed restore (destination absent after moving C -> displaced_c)
+                let dst_pr = directory.path.join("win_partial_restore.txt");
+                let tmp_pr = directory.path.join(".win_partial_restore_tmp");
+                fs::write(&dst_pr, b"expected-original-A").unwrap();
+                fs::write(&tmp_pr, b"agent-installed-X").unwrap();
+                let sample_id_12 = |p: &Path| {
+                    let f = fs::File::open(p).unwrap();
+                    SampledFileIdentity::from_file_and_metadata(&f, &f.metadata().unwrap())
+                };
+                let exp_id_pr = sample_id_12(&dst_pr);
+                let exp_fp_pr = crate::git_auto::compute_file_fingerprint(&dst_pr);
+                let inst_id_pr = sample_id_12(&tmp_pr);
+                let inst_fp_pr = crate::git_auto::compute_file_fingerprint(&tmp_pr);
+                fs::write(&dst_pr, b"external-edit-B-restore-target").unwrap();
+                let mut call_pr = 0usize;
+                let mut disp_pr = PathBuf::new();
+                let mut preserve_pr = false;
+                let _pr_err = execute_windows_replace_cas_with_op(
+                    &tmp_pr,
+                    &dst_pr,
+                    &directory.path,
+                    &exp_id_pr,
+                    &exp_fp_pr,
+                    &inst_id_pr,
+                    &inst_fp_pr,
+                    &mut preserve_pr,
+                    |replaced, replacement, backup| {
+                        call_pr += 1;
+                        if call_pr == 1 {
+                            fs::rename(replaced, backup)?;
+                            fs::rename(replacement, replaced)?;
+                            Ok(())
+                        } else {
+                            // Simulate partially completed restore: destination moved to
+                            // displaced_c (leaving `replaced` absent!), concurrent file recreated
+                            // at `tmp_pr`, and restore fails with error 1177!
+                            disp_pr = backup.to_path_buf();
+                            fs::write(replaced, b"external-edit-C-partial-restore")?;
+                            fs::rename(replaced, backup)?;
+                            fs::write(&tmp_pr, b"unrelated-recreated-tmp")?;
+                            Err(io::Error::from_raw_os_error(1177))
+                        }
+                    },
+                )
+                .expect_err("R10-12: partially completed restore failure MUST return Err");
+                assert!(
+                    preserve_pr,
+                    "R10-12: mismatch restore error MUST set preserve_temporary_on_error=true!"
+                );
+                cleanup_staged_temporary_after_error(
+                    &tmp_pr,
+                    preserve_pr,
+                    Some((&inst_id_pr, &inst_fp_pr)),
+                );
+                assert_eq!(
+                    fs::read_to_string(&dst_pr).unwrap(),
+                    "external-edit-B-restore-target",
+                    "R10-12 (Round 15): partially completed restore MUST move B back to absent destination!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&disp_pr).unwrap(),
+                    "external-edit-C-partial-restore",
+                    "R10-12 (Round 15): displaced C MUST survive partially completed restore!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&tmp_pr).unwrap(),
+                    "unrelated-recreated-tmp",
+                    "R10-12 (Round 15): recreated file at temporary path MUST survive outer cleanup!"
+                );
+                let _ = fs::remove_file(&dst_pr);
+                let _ = fs::remove_file(&disp_pr);
+                let _ = fs::remove_file(&tmp_pr);
+
+                // (12b) Destination remains present during failed restore: both B and C preserved!
+                let dst_rf = directory.path.join("win_restore_fail.txt");
+                let tmp_rf = directory.path.join(".win_restore_fail_tmp");
+                fs::write(&dst_rf, b"expected-original-A").unwrap();
+                fs::write(&tmp_rf, b"agent-installed-X").unwrap();
+                let exp_id = sample_id_12(&dst_rf);
+                let exp_fp = crate::git_auto::compute_file_fingerprint(&dst_rf);
+                let inst_id = sample_id_12(&tmp_rf);
+                let inst_fp = crate::git_auto::compute_file_fingerprint(&tmp_rf);
+                // Concurrent external edit B replaced destination right before primary ReplaceFileW.
+                fs::write(&dst_rf, b"external-edit-B").unwrap();
+                let mut call_n = 0usize;
+                let mut bak_b = PathBuf::new();
+                let mut disp_c = PathBuf::new();
+                let mut preserve_rf = false;
+                let rf_err = execute_windows_replace_cas_with_op(
+                    &tmp_rf,
+                    &dst_rf,
+                    &directory.path,
+                    &exp_id,
+                    &exp_fp,
+                    &inst_id,
+                    &inst_fp,
+                    &mut preserve_rf,
+                    |replaced, replacement, backup| {
+                        call_n += 1;
+                        if call_n == 1 {
+                            // Primary ReplaceFileW succeeds: moves external B to `backup`,
+                            // moves agent replacement X to `replaced` (`dst_rf`).
+                            bak_b = backup.to_path_buf();
+                            fs::rename(replaced, backup)?;
+                            fs::rename(replacement, replaced)?;
+                            Ok(())
+                        } else {
+                            // Restore ReplaceFileW encounters concurrent edit C at `replaced`,
+                            // moves C into `displaced_c` (`backup` arg of 2nd call), and fails!
+                            disp_c = backup.to_path_buf();
+                            fs::write(backup, b"external-edit-C-MUST-SURVIVE")?;
+                            Err(io::Error::from_raw_os_error(1177))
+                        }
+                    },
+                )
+                .expect_err("R10-12: failed restore MUST return Err");
+                assert_eq!(call_n, 2, "must attempt both primary replace and restore");
+                assert_eq!(
+                    fs::read_to_string(&bak_b).unwrap(),
+                    "external-edit-B",
+                    "R10-12: backup holding external edit B MUST NOT be deleted on failed restore!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&disp_c).unwrap(),
+                    "external-edit-C-MUST-SURVIVE",
+                    "R10-12: displaced_c holding external edit C MUST NOT be deleted on failed restore!"
+                );
+                assert!(
+                    rf_err.message.contains(&bak_b.display().to_string())
+                        && rf_err.message.contains(&disp_c.display().to_string()),
+                    "R10-12: error MUST report BOTH preserved recovery paths, got: {}",
+                    rf_err.message
+                );
+                let _ = fs::remove_file(&bak_b);
+                let _ = fs::remove_file(&disp_c);
+            }
+
+            // 13. R10-12 (Round 14): Pre-existing preservation filename collision MUST retry
+            //     with no-replace semantics and NEVER overwrite the existing preserved copy!
+            {
+                let dst_col = directory.path.join("collision_target.txt");
+                let existing_preserved = directory
+                    .path
+                    .join(".collision_target.txt.goshcoder-preserved-sentinel");
+                let src_displaced = directory.path.join(".collision_src_tmp");
+                fs::write(
+                    &existing_preserved,
+                    b"PRIOR-PRESERVED-COPY-DO-NOT-OVERWRITE",
+                )
+                .unwrap();
+                fs::write(&src_displaced, b"NEW-DISPLACED-EDIT").unwrap();
+                TEST_NEXT_PRESERVED_PATH.with(|c| {
+                    *c.borrow_mut() = Some(existing_preserved.clone());
+                });
+                let mut preserve_flag = false;
+                let chosen = preserve_displaced_file_noreplace(
+                    &src_displaced,
+                    &directory.path,
+                    &dst_col,
+                    &mut preserve_flag,
+                );
+                assert!(
+                    !preserve_flag,
+                    "R10-12: collision retry must publish cleanly to a fresh non-colliding path"
+                );
+                assert_ne!(
+                    chosen, existing_preserved,
+                    "R10-12: collision retry MUST pick a distinct path rather than overwriting existing preserved file!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&existing_preserved).unwrap(),
+                    "PRIOR-PRESERVED-COPY-DO-NOT-OVERWRITE",
+                    "R10-12: pre-existing preserved file MUST remain byte-for-byte untouched!"
+                );
+                assert_eq!(
+                    fs::read_to_string(&chosen).unwrap(),
+                    "NEW-DISPLACED-EDIT",
+                    "R10-12: newly preserved copy MUST hold the exact displaced bytes!"
+                );
+                // Also verify `allocate_fresh_preserved_path` retries on collision cleanly!
+                TEST_NEXT_PRESERVED_PATH.with(|c| {
+                    *c.borrow_mut() = Some(existing_preserved.clone());
+                });
+                let fresh_path = allocate_fresh_preserved_path(&directory.path, &dst_col).unwrap();
+                assert_ne!(
+                    fresh_path, existing_preserved,
+                    "R10-12: allocate_fresh_preserved_path MUST skip existing files!"
+                );
+                let _ = fs::remove_file(&existing_preserved);
+                let _ = fs::remove_file(&chosen);
+
+                // 13b. R25-P1-12: When `publish_temp_noreplace` returns `Unsupported` and
+                //      `preserve_displaced_file_noreplace` falls back to `fs::hard_link`, it MUST
+                //      NOT unlink `source` by pathname (`preserve_flag == true` and `source` stays
+                //      intact alongside `chosen`)!
+                {
+                    let src_hl = directory.path.join(".hl_fallback_src_tmp");
+                    fs::write(&src_hl, b"HARDLINK-FALLBACK-PRESERVE-SOURCE").unwrap();
+                    TEST_FORCE_PRESERVE_NOREPLACE_UNSUPPORTED.with(|c| c.set(true));
+                    let mut preserve_hl = false;
+                    let chosen_hl = preserve_displaced_file_noreplace(
+                        &src_hl,
+                        &directory.path,
+                        &dst_col,
+                        &mut preserve_hl,
+                    );
+                    assert!(
+                        preserve_hl,
+                        "R25-P1-12: hard-link fallback MUST set preserve_source_on_error = true!"
+                    );
+                    assert!(
+                        src_hl.exists(),
+                        "R25-P1-12: hard-link fallback MUST NOT remove source by pathname!"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&chosen_hl).unwrap(),
+                        "HARDLINK-FALLBACK-PRESERVE-SOURCE",
+                        "R25-P1-12: hard-linked preserved copy must hold exact displaced bytes!"
+                    );
+                    let _ = fs::remove_file(&src_hl);
+                    let _ = fs::remove_file(&chosen_hl);
+                }
+
+                // (13) R10-12 (Round 16): Early-error temporary cleanup MUST fail closed when
+                //      verification identity is `None` OR when another writer replaced the
+                //      temporary pathname before error cleanup!
+                let unverified_tmp = directory.path.join(".early_err_unverified_tmp");
+                fs::write(&unverified_tmp, b"external-replacement-must-survive").unwrap();
+                cleanup_staged_temporary_after_error(&unverified_tmp, false, None);
+                assert_eq!(
+                    fs::read_to_string(&unverified_tmp).unwrap(),
+                    "external-replacement-must-survive",
+                    "R10-12 (Round 16): cleanup with `None` verification MUST fail closed and preserve file!"
+                );
+                let _ = fs::remove_file(&unverified_tmp);
+
+                #[cfg(unix)]
+                {
+                    let race_tmp = directory.path.join(".early_err_replaced_open_tmp");
+                    let open_orig = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&race_tmp)
+                        .unwrap();
+                    // Simulate another writer replacing `race_tmp` while `open_orig` is still open.
+                    let replacement_src = directory.path.join(".early_err_other_writer");
+                    fs::write(&replacement_src, b"other-writer-new-inode").unwrap();
+                    fs::rename(&replacement_src, &race_tmp).unwrap();
+                    cleanup_open_or_staged_temporary_after_error(
+                        &race_tmp,
+                        Some(open_orig),
+                        false,
+                        None,
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&race_tmp).unwrap(),
+                        "other-writer-new-inode",
+                        "R10-12 (Round 16): open-handle early-error cleanup MUST NOT unlink a replaced pathname!"
+                    );
+                    let _ = fs::remove_file(&race_tmp);
+                }
+
+                // (14) R10-12 (Round 17): Absent-target publication MUST detect concurrent
+                //      replacement of the staged temporary file BEFORE BOTH `hard_link` AND
+                //      `publish_temp_noreplace` fallback, refusing to report success on replaced bytes!
+                #[cfg(unix)]
+                {
+                    let dst_hl = directory.path.join("absent_race_hardlink.txt");
+                    let _ = fs::remove_file(&dst_hl);
+                    let swap_src = directory.path.join(".absent_swap_attacker_hl");
+                    let swap_src_clone = swap_src.clone();
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                            fs::write(&swap_src_clone, b"ATTACKER-REPLACED-TEMP").unwrap();
+                            fs::rename(&swap_src_clone, tmp_path).unwrap();
+                        }));
+                    });
+                    let err_hl = workspace
+                        .write_file_atomic(
+                            Path::new("absent_race_hardlink.txt"),
+                            b"LEGITIMATE-CONTENT",
+                            &PreMutationTarget::Absent,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "R10-12 (Round 17): concurrent replacement of staged temp before hard_link MUST fail closed!",
+                        );
+                    assert!(
+                        err_hl
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "expected concurrent temp replacement error, got: {}",
+                        err_hl.message
+                    );
+                    assert!(
+                        !dst_hl.exists(),
+                        "R19-P1-02: hard_link path MUST abort before publishing replaced attacker bytes!"
+                    );
+                    let _ = fs::remove_file(&dst_hl);
+
+                    let dst_nr = directory.path.join("absent_race_noreplace.txt");
+                    let _ = fs::remove_file(&dst_nr);
+                    let swap_nr = directory.path.join(".absent_swap_attacker_nr");
+                    let swap_nr_clone = swap_nr.clone();
+                    TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.set(true));
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                            fs::write(&swap_nr_clone, b"ATTACKER-REPLACED-NR").unwrap();
+                            fs::rename(&swap_nr_clone, tmp_path).unwrap();
+                        }));
+                    });
+                    let err_nr = workspace
+                        .write_file_atomic(
+                            Path::new("absent_race_noreplace.txt"),
+                            b"LEGITIMATE-NR-CONTENT",
+                            &PreMutationTarget::Absent,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "R10-12 (Round 17): concurrent replacement of staged temp before noreplace fallback MUST fail closed!",
+                        );
+                    assert!(
+                        err_nr
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "expected concurrent temp replacement error on noreplace path, got: {}",
+                        err_nr.message
+                    );
+                    assert!(
+                        !dst_nr.exists(),
+                        "R10-12 (Round 17): noreplace fallback MUST abort before publishing attacker bytes!"
+                    );
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| *h.borrow_mut() = None);
+
+                    // (15) P1-03 / R10-12 (Round 18): In-place content mutation of the staged
+                    //      temporary file PRESERVING its inode MUST fail closed on BOTH the
+                    //      `hard_link` path AND the `publish_temp_noreplace` fallback path!
+                    let dst_mut_hl = directory.path.join("absent_inplace_mut_hl.txt");
+                    let _ = fs::remove_file(&dst_mut_hl);
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                            // Overwrite staged file IN PLACE (same inode, mutated contents!).
+                            fs::write(tmp_path, b"MUTATED-IN-PLACE-HL").unwrap();
+                        }));
+                    });
+                    let err_mut_hl = workspace
+                        .write_file_atomic(
+                            Path::new("absent_inplace_mut_hl.txt"),
+                            b"ORIGINAL-EXPECTED-HL",
+                            &PreMutationTarget::Absent,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "P1-03 (Round 18): in-place staged content mutation on hard_link path MUST fail closed!",
+                        );
+                    assert!(
+                        err_mut_hl
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "expected in-place content mutation error on hard_link path, got: {}",
+                        err_mut_hl.message
+                    );
+                    assert!(
+                        !dst_mut_hl.exists(),
+                        "R19-P1-02: hard_link path MUST abort before publishing in-place mutated staged bytes!"
+                    );
+                    let _ = fs::remove_file(&dst_mut_hl);
+
+                    let dst_mut_nr = directory.path.join("absent_inplace_mut_nr.txt");
+                    let _ = fs::remove_file(&dst_mut_nr);
+                    TEST_FORCE_ABSENT_HARDLINK_UNSUPPORTED.with(|c| c.set(true));
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                            // Overwrite staged file IN PLACE (same inode, mutated contents!).
+                            fs::write(tmp_path, b"MUTATED-IN-PLACE-NR").unwrap();
+                        }));
+                    });
+                    let err_mut_nr = workspace
+                        .write_file_atomic(
+                            Path::new("absent_inplace_mut_nr.txt"),
+                            b"ORIGINAL-EXPECTED-NR",
+                            &PreMutationTarget::Absent,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "P1-03 (Round 18): in-place staged content mutation on noreplace path MUST fail closed!",
+                        );
+                    assert!(
+                        err_mut_nr
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "expected in-place content mutation error on noreplace path, got: {}",
+                        err_mut_nr.message
+                    );
+                    assert!(
+                        !dst_mut_nr.exists(),
+                        "P1-03 (Round 18): noreplace fallback MUST abort before publishing in-place mutated bytes!"
+                    );
+                    TEST_BEFORE_ABSENT_PUBLISH_HOOK.with(|h| *h.borrow_mut() = None);
+                    TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| *h.borrow_mut() = None);
+                }
+
+                // (16) R19-P1-02: Existing-file replacement (`PreMutationTarget::Present`) MUST
+                //      verify newly installed destination against the expected staged fingerprint,
+                //      detecting in-place staged content mutation occurring after closing the
+                //      staged handle and BEFORE replacement, failing closed AND restoring the
+                //      original destination bytes intact!
+                {
+                    let rel_staged_mut = Path::new("present_staged_inplace_mut.txt");
+                    let full_staged_mut = directory.path.join(rel_staged_mut);
+                    fs::write(&full_staged_mut, b"ORIGINAL-PRESENT-DESTINATION-BYTES").unwrap();
+                    let snap_present_mut =
+                        read_single_handle_pre_mutation(&full_staged_mut, None).unwrap();
+                    assert!(matches!(
+                        snap_present_mut,
+                        PreMutationTarget::Present { .. }
+                    ));
+                    TEST_BEFORE_EXISTING_STAGED_PUBLISH_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(|tmp_path: &Path| {
+                            // Mutate the staged temporary file IN PLACE (same inode, modified bytes!)
+                            // after its handle was closed and right before `publish_existing_target_cas`!
+                            fs::write(tmp_path, b"MUTATED-STAGED-PRESENT-BYTES").unwrap();
+                        }));
+                    });
+                    let err_present_mut = workspace
+                        .write_file_atomic(
+                            rel_staged_mut,
+                            b"EXPECTED-LEGITIMATE-REPLACEMENT",
+                            &snap_present_mut,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "R19-P1-02: in-place staged mutation before existing-file replacement MUST fail closed!",
+                        );
+                    assert!(
+                        err_present_mut
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "R19-P1-02: expected staged content mismatch error, got: {}",
+                        err_present_mut.message
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&full_staged_mut).unwrap(),
+                        "ORIGINAL-PRESENT-DESTINATION-BYTES",
+                        "R19-P1-02: original existing destination bytes MUST be restored intact!"
+                    );
+                }
+
+                // (17) R20-P1-01 & R20-P1-02:
+                //      (a) Verify Windows `ReplaceFileW` replacement-aware identity compatibility
+                //          accepts preserved original creation_time with matching file ID/size/mtime
+                //          while rejecting mismatched file ID or mutated size/mtime.
+                //      (b) Verify final check-to-link window (AFTER pre-hardlink verification and
+                //          BEFORE `link_open_staged_file_noreplace`):
+                //          - in-place mutation fails closed AND rolls back `destination` (absent!)
+                //          - on Linux, pathname swap is immunized by `linkat(/proc/self/fd/<fd>)`
+                //            so `destination` receives ONLY our verified staged bytes!
+                {
+                    assert!(
+                        windows_replaced_identity_compatible(
+                            Some((0x1234, 999)),
+                            Some((0x1234, 999)),
+                            42,
+                            42,
+                            2000,
+                            2000,
+                            1000, // preserved original destination creation_time!
+                            1000,
+                            2000, // staged temp creation_time!
+                        ),
+                        "R20-P1-01: ReplaceFileW preserving original creation_time MUST succeed!"
+                    );
+                    assert!(
+                        !windows_replaced_identity_compatible(
+                            Some((0x1234, 888)), // wrong file index!
+                            Some((0x1234, 999)),
+                            42,
+                            42,
+                            2000,
+                            2000,
+                            1000,
+                            1000,
+                            2000,
+                        ),
+                        "R20-P1-01: mismatched Windows file_index MUST fail closed!"
+                    );
+                    assert!(
+                        !windows_replaced_identity_compatible(
+                            None,
+                            Some((0x1234, 999)),
+                            42,
+                            42,
+                            2000,
+                            2000,
+                            1000,
+                            1000,
+                            2000,
+                        ),
+                        "R21-P1-01: missing actual Windows file identity MUST fail closed!"
+                    );
+                    assert!(
+                        !windows_replaced_identity_compatible(
+                            Some((0x1234, 999)),
+                            None,
+                            42,
+                            42,
+                            2000,
+                            2000,
+                            1000,
+                            1000,
+                            2000,
+                        ),
+                        "R21-P1-01: missing staged Windows file identity MUST fail closed!"
+                    );
+
+                    assert!(
+                        !windows_strict_identity_eq(
+                            false, false, None, None, 42, 42, 1000, 1000, 2000, 2000, 0x20, 0x20,
+                        ),
+                        "R22-P1-06: missing Windows handle identity on BOTH sides MUST fail strict equality!"
+                    );
+                    assert!(
+                        windows_strict_identity_eq(
+                            false,
+                            false,
+                            Some((0x1234, 999)),
+                            Some((0x1234, 999)),
+                            42,
+                            42,
+                            1000,
+                            1000,
+                            2000,
+                            2000,
+                            0x20,
+                            0x20,
+                        ),
+                        "R22-P1-06 positive control: matching handle-derived Windows identities must pass!"
+                    );
+
+                    // (b1) In-place staged mutation in the final window AFTER pre-link check
+                    //      and BEFORE link creation MUST fail closed! On Windows (handle-bound
+                    //      FileDispositionInfo), unintended destination is atomically unlinked;
+                    //      on Unix (R22-P1-07), racy pathname unlink is refused so a concurrent
+                    //      destination replacement can NEVER be deleted!
+                    let dst_late_mut = directory.path.join("absent_late_window_inplace_mut.txt");
+                    let _ = fs::remove_file(&dst_late_mut);
+                    TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(|tmp_path: &Path| {
+                            fs::write(tmp_path, b"LATE-WINDOW-INPLACE-MUTATION").unwrap();
+                        }));
+                    });
+                    let late_mut_err = workspace
+                        .write_file_atomic(
+                            Path::new("absent_late_window_inplace_mut.txt"),
+                            b"EXPECTED-LATE-WINDOW-CONTENT",
+                            &PreMutationTarget::Absent,
+                            &CancellationToken::default(),
+                        )
+                        .expect_err(
+                            "R20-P1-02: in-place mutation in final check-to-link window MUST fail closed!",
+                        );
+                    assert!(
+                        late_mut_err
+                            .message
+                            .contains("changed identity or contents concurrently"),
+                        "R20-P1-02: expected late-window mutation error, got: {}",
+                        late_mut_err.message
+                    );
+                    #[cfg(windows)]
+                    assert!(
+                        !dst_late_mut.exists(),
+                        "R20-P1-02: failed absent-target publish on Windows MUST handle-unlink unintended destination!"
+                    );
+                    #[cfg(unix)]
+                    {
+                        // On Linux with renameat2(RENAME_NOREPLACE), the pre-publish verification
+                        // catches the mutation before destination publication (so destination was
+                        // never created); on platforms that fall back to hardlink+post-verify,
+                        // Unix rollback honestly refuses racy pathname unlink!
+                        if dst_late_mut.exists() {
+                            assert!(
+                                late_mut_err.message.contains("rollback failed")
+                                    && late_mut_err.message.contains("no handle-bound unlink"),
+                                "R22-P1-07: Unix rollback refusal must be reported honestly, got: {}",
+                                late_mut_err.message
+                            );
+                        }
+                        // Also prove directly that `rollback_published_absent_destination_if_handle_matches`
+                        // refuses racy pathname unlink AND preserves a concurrent replacement on Unix!
+                        let dst_r22_unix =
+                            directory.path.join("unix_concurrent_replace_survives.txt");
+                        fs::write(&dst_r22_unix, b"OUR-PUBLISHED-FILE").unwrap();
+                        let our_f = fs::File::open(&dst_r22_unix).unwrap();
+                        let our_id = SampledFileIdentity::from_file_and_metadata(
+                            &our_f,
+                            &our_f.metadata().unwrap(),
+                        );
+                        assert!(
+                            rollback_published_absent_destination_if_handle_matches(
+                                Some(&our_f),
+                                &our_id,
+                                &dst_r22_unix,
+                            )
+                            .is_err()
+                        );
+                        assert_eq!(
+                            fs::read_to_string(&dst_r22_unix).unwrap(),
+                            "OUR-PUBLISHED-FILE"
+                        );
+                        let ext_tmp = directory.path.join(".ext_rep_r22");
+                        fs::write(&ext_tmp, b"CONCURRENT-EXTERNAL-REPLACEMENT").unwrap();
+                        fs::rename(&ext_tmp, &dst_r22_unix).unwrap();
+                        assert!(
+                            !rollback_published_absent_destination_if_handle_matches(
+                                Some(&our_f),
+                                &our_id,
+                                &dst_r22_unix,
+                            )
+                            .unwrap()
+                        );
+                        assert_eq!(
+                            fs::read_to_string(&dst_r22_unix).unwrap(),
+                            "CONCURRENT-EXTERNAL-REPLACEMENT",
+                            "R22-P1-07: concurrent replacement on Unix MUST survive rollback!"
+                        );
+                        drop(our_f);
+                        let _ = fs::remove_file(&dst_r22_unix);
+                    }
+                    let _ = fs::remove_file(&dst_late_mut);
+
+                    // (b2) On Linux, pathname swap (`rename`) in the final window BEFORE
+                    //      `linkat(/proc/self/fd)` causes `linkat` to fail atomically with
+                    //      `ENOENT` (zero link count on our verified open inode) WITHOUT ever
+                    //      falling back to pathname `hard_link`: `destination` is NEVER created
+                    //      and the replacement file at `tmp_path` is preserved untouched!
+                    #[cfg(target_os = "linux")]
+                    {
+                        let dst_late_swap = directory.path.join("absent_late_window_swap.txt");
+                        let _ = fs::remove_file(&dst_late_swap);
+                        let swap_att = directory.path.join(".late_swap_attacker");
+                        let swap_att_c = swap_att.clone();
+                        let recorded_tmp =
+                            std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+                        let recorded_tmp_c = std::sync::Arc::clone(&recorded_tmp);
+                        TEST_AFTER_PRE_HL_VERIFY_BEFORE_HARDLINK_HOOK.with(|h| {
+                            *h.borrow_mut() = Some(Box::new(move |tmp_path: &Path| {
+                                *recorded_tmp_c.lock().unwrap() = Some(tmp_path.to_path_buf());
+                                fs::write(&swap_att_c, b"ATTACKER-SWAPPED-TMP").unwrap();
+                                fs::rename(&swap_att_c, tmp_path).unwrap();
+                            }));
+                        });
+                        let swap_err = workspace
+                            .write_file_atomic(
+                                Path::new("absent_late_window_swap.txt"),
+                                b"VERIFIED-OPEN-FD-CONTENT",
+                                &PreMutationTarget::Absent,
+                                &CancellationToken::default(),
+                            )
+                            .expect_err(
+                                "R20-P1-02: pathname swap before Linux linkat(/proc/self/fd) MUST fail closed without ever creating destination!",
+                            );
+                        assert!(
+                            swap_err
+                                .message
+                                .contains("changed identity or contents concurrently"),
+                            "unexpected swap error: {}",
+                            swap_err.message
+                        );
+                        assert!(
+                            !dst_late_swap.exists(),
+                            "R20-P1-02: destination MUST NOT exist after pre-linkat pathname swap!"
+                        );
+                        let tmp_saved = recorded_tmp.lock().unwrap().clone().unwrap();
+                        assert_eq!(
+                            fs::read_to_string(&tmp_saved).unwrap(),
+                            "ATTACKER-SWAPPED-TMP",
+                            "R20-P1-02: attacker/external replacement at temp path MUST NOT be deleted!"
+                        );
+                    }
+                }
+
+                // (18) R23 Windows qualification + R23-P1-11:
+                //      (a) Missing/unreadable displaced backup after mismatch fails closed
+                //          without falling back to `expected_identity`.
+                //      (b) Backup substituted between sampling and restore is detected by
+                //          re-verification BEFORE the restore replace, refusing to overwrite
+                //          destination with the substituted backup and preserving BOTH!
+                {
+                    let sample_id_r23 = |p: &Path| {
+                        let f = fs::File::open(p).unwrap();
+                        SampledFileIdentity::from_file_and_metadata(&f, &f.metadata().unwrap())
+                    };
+                    // (18a) Failed backup sampling (backup vanished/unreadable before sampling):
+                    let dst_nosamp = directory.path.join("r23_backup_unsampleable.txt");
+                    let tmp_nosamp = directory.path.join(".r23_backup_unsampleable_tmp");
+                    fs::write(&dst_nosamp, b"expected-A").unwrap();
+                    fs::write(&tmp_nosamp, b"agent-X").unwrap();
+                    let exp_id_ns = sample_id_r23(&dst_nosamp);
+                    let exp_fp_ns = crate::git_auto::compute_file_fingerprint(&dst_nosamp);
+                    let inst_id_ns = sample_id_r23(&tmp_nosamp);
+                    let inst_fp_ns = crate::git_auto::compute_file_fingerprint(&tmp_nosamp);
+                    let mut preserve_ns = false;
+                    let mut calls_ns = 0usize;
+                    let err_ns = execute_windows_replace_cas_with_op(
+                        &tmp_nosamp,
+                        &dst_nosamp,
+                        &directory.path,
+                        &exp_id_ns,
+                        &exp_fp_ns,
+                        &inst_id_ns,
+                        &inst_fp_ns,
+                        &mut preserve_ns,
+                        |replaced, replacement, _backup| {
+                            calls_ns += 1;
+                            // Install replacement at destination WITHOUT creating readable backup
+                            // (simulating unreadable/vanished backup before sampling!).
+                            fs::rename(replacement, replaced)?;
+                            Ok(())
+                        },
+                    )
+                    .expect_err("R23: unreadable displaced backup MUST fail closed!");
+                    assert_eq!(
+                        calls_ns, 1,
+                        "R23: MUST NOT attempt second restore replace when backup cannot be sampled!"
+                    );
+                    assert!(
+                        err_ns.message.contains("could not be verified"),
+                        "expected backup verification failure message, got: {}",
+                        err_ns.message
+                    );
+                    let _ = fs::remove_file(&dst_nosamp);
+                    let _ = fs::remove_file(&tmp_nosamp);
+
+                    // (18b) Backup substituted between sampling and restore!
+                    let dst_sub = directory.path.join("r23_backup_substituted.txt");
+                    let tmp_sub = directory.path.join(".r23_backup_substituted_tmp");
+                    fs::write(&dst_sub, b"expected-A-sub").unwrap();
+                    fs::write(&tmp_sub, b"agent-X-sub").unwrap();
+                    let exp_id_sub = sample_id_r23(&dst_sub);
+                    let exp_fp_sub = crate::git_auto::compute_file_fingerprint(&dst_sub);
+                    let inst_id_sub = sample_id_r23(&tmp_sub);
+                    let inst_fp_sub = crate::git_auto::compute_file_fingerprint(&tmp_sub);
+                    fs::write(&dst_sub, b"external-B-original").unwrap();
+                    let mut calls_sub = 0usize;
+                    let mut preserve_sub = false;
+                    let captured_bak_sub = Arc::new(Mutex::new(None::<PathBuf>));
+                    let captured_bak_hook = Arc::clone(&captured_bak_sub);
+                    let err_sub = execute_windows_replace_cas_with_op(
+                        &tmp_sub,
+                        &dst_sub,
+                        &directory.path,
+                        &exp_id_sub,
+                        &exp_fp_sub,
+                        &inst_id_sub,
+                        &inst_fp_sub,
+                        &mut preserve_sub,
+                        |replaced, replacement, backup| {
+                            calls_sub += 1;
+                            *captured_bak_sub.lock().unwrap() = Some(backup.to_path_buf());
+                            fs::rename(replaced, backup)?;
+                            fs::rename(replacement, replaced)?;
+                            // Arm restore hook to tamper with `&backup` AFTER sampling & BEFORE restore!
+                            let bak_for_hook = backup.to_path_buf();
+                            TEST_BEFORE_RESTORE_SWAP_HOOK.with(|h| {
+                                *h.borrow_mut() = Some(Box::new(move |_dst: &Path| {
+                                    fs::write(&bak_for_hook, b"SUBSTITUTED-MALICIOUS-BACKUP")
+                                        .unwrap();
+                                }));
+                            });
+                            Ok(())
+                        },
+                    )
+                    .expect_err("R23: substituted backup before restore MUST fail closed!");
+                    assert_eq!(
+                        calls_sub, 1,
+                        "R23: MUST NOT run restore ReplaceFileW once backup changed between sampling and restore!"
+                    );
+                    assert!(
+                        err_sub
+                            .message
+                            .contains("displaced backup changed concurrently"),
+                        "expected substituted-backup diagnostic, got: {}",
+                        err_sub.message
+                    );
+                    let bak_path = captured_bak_hook.lock().unwrap().clone().unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&bak_path).unwrap(),
+                        "SUBSTITUTED-MALICIOUS-BACKUP",
+                        "R23: substituted backup must be preserved, not deleted!"
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&dst_sub).unwrap(),
+                        "agent-X-sub",
+                        "R23: destination must NOT have been overwritten with substituted backup!"
+                    );
+                    let _ = fs::remove_file(&bak_path);
+                    let _ = fs::remove_file(&dst_sub);
+                    let _ = fs::remove_file(&tmp_sub);
+
+                    // (18c) R24-P1-10: Backup substituted AND destination removed concurrently
+                    //       before restore -> fallback MUST NOT call `publish_temp_noreplace` to
+                    //       install the rejected backup onto the absent destination!
+                    let dst_sub_gone = directory.path.join("r24_backup_sub_dst_gone.txt");
+                    let tmp_sub_gone = directory.path.join(".r24_backup_sub_dst_gone_tmp");
+                    fs::write(&dst_sub_gone, b"expected-A-18c").unwrap();
+                    fs::write(&tmp_sub_gone, b"agent-X-18c").unwrap();
+                    let exp_id_18c = sample_id_r23(&dst_sub_gone);
+                    let exp_fp_18c = crate::git_auto::compute_file_fingerprint(&dst_sub_gone);
+                    let inst_id_18c = sample_id_r23(&tmp_sub_gone);
+                    let inst_fp_18c = crate::git_auto::compute_file_fingerprint(&tmp_sub_gone);
+                    fs::write(&dst_sub_gone, b"external-B-18c").unwrap();
+                    let mut preserve_18c = false;
+                    let cap_bak_18c = Arc::new(Mutex::new(None::<PathBuf>));
+                    let cap_bak_18c_h = Arc::clone(&cap_bak_18c);
+                    let err_18c = execute_windows_replace_cas_with_op(
+                        &tmp_sub_gone,
+                        &dst_sub_gone,
+                        &directory.path,
+                        &exp_id_18c,
+                        &exp_fp_18c,
+                        &inst_id_18c,
+                        &inst_fp_18c,
+                        &mut preserve_18c,
+                        |replaced, replacement, backup| {
+                            *cap_bak_18c.lock().unwrap() = Some(backup.to_path_buf());
+                            fs::rename(replaced, backup)?;
+                            fs::rename(replacement, replaced)?;
+                            let bak_h = backup.to_path_buf();
+                            TEST_BEFORE_RESTORE_SWAP_HOOK.with(|h| {
+                                *h.borrow_mut() = Some(Box::new(move |dst: &Path| {
+                                    fs::write(&bak_h, b"REJECTED-SUB-BACKUP-18c").unwrap();
+                                    let _ = fs::remove_file(dst);
+                                }));
+                            });
+                            Ok(())
+                        },
+                    )
+                    .expect_err(
+                        "R24-P1-10: rejected backup + absent destination MUST fail closed!",
+                    );
+                    assert!(
+                        !dst_sub_gone.exists(),
+                        "R24-P1-10: rejected backup MUST NOT be installed onto absent destination!"
+                    );
+                    assert!(
+                        !err_18c.message.contains("restored external file intact"),
+                        "R24-P1-10: MUST NOT claim intact restoration when rejected backup was preserved: {}",
+                        err_18c.message
+                    );
+                    let bak_18c_path = cap_bak_18c_h.lock().unwrap().clone().unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&bak_18c_path).unwrap(),
+                        "REJECTED-SUB-BACKUP-18c"
+                    );
+                    let _ = fs::remove_file(&bak_18c_path);
+                    let _ = fs::remove_file(&tmp_sub_gone);
+
+                    // (18d) R24-P1-10: Initial replacement error with unverified/substituted backup
+                    //       and absent destination MUST refuse `publish_temp_noreplace(&backup, dst)`!
+                    let dst_init_bad = directory.path.join("r24_init_bad_bak.txt");
+                    let tmp_init_bad = directory.path.join(".r24_init_bad_bak_tmp");
+                    fs::write(&dst_init_bad, b"expected-A-18d").unwrap();
+                    fs::write(&tmp_init_bad, b"agent-X-18d").unwrap();
+                    let exp_id_18d = sample_id_r23(&dst_init_bad);
+                    let exp_fp_18d = crate::git_auto::compute_file_fingerprint(&dst_init_bad);
+                    let inst_id_18d = sample_id_r23(&tmp_init_bad);
+                    let inst_fp_18d = crate::git_auto::compute_file_fingerprint(&tmp_init_bad);
+                    let mut preserve_18d = false;
+                    let cap_bak_18d = Arc::new(Mutex::new(None::<PathBuf>));
+                    let cap_bak_18d_h = Arc::clone(&cap_bak_18d);
+                    let err_18d = execute_windows_replace_cas_with_op(
+                        &tmp_init_bad,
+                        &dst_init_bad,
+                        &directory.path,
+                        &exp_id_18d,
+                        &exp_fp_18d,
+                        &inst_id_18d,
+                        &inst_fp_18d,
+                        &mut preserve_18d,
+                        |replaced, _replacement, backup| {
+                            *cap_bak_18d.lock().unwrap() = Some(backup.to_path_buf());
+                            let _ = fs::remove_file(replaced);
+                            fs::write(backup, b"UNVERIFIED-FOREIGN-BACKUP-18d")?;
+                            Err(io::Error::other("simulated error 1177"))
+                        },
+                    )
+                    .expect_err("R24-P1-10: unverified backup on initial error MUST fail closed!");
+                    assert!(
+                        !dst_init_bad.exists(),
+                        "R24-P1-10: unverified backup MUST NOT be installed on initial failure!"
+                    );
+                    assert!(preserve_18d);
+                    assert!(err_18d.message.contains("restoration was refused"));
+                    let bak_18d_path = cap_bak_18d_h.lock().unwrap().clone().unwrap();
+                    assert_eq!(
+                        fs::read_to_string(&bak_18d_path).unwrap(),
+                        "UNVERIFIED-FOREIGN-BACKUP-18d"
+                    );
+                    let _ = fs::remove_file(&bak_18d_path);
+                    let _ = fs::remove_file(&tmp_init_bad);
+                }
+            }
+        }
     }
 }

@@ -144,6 +144,37 @@ pub struct UserMessage {
     pub role: String,
     pub content: UserContent,
     pub timestamp: i64,
+    /// Exact persisted Auto Mode stage-dispatch ID for crash-safe exactly-once startup
+    /// recovery and typed internal-dispatch verification (R9-01, R9-08).
+    #[serde(
+        rename = "dispatchId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dispatch_id: Option<String>,
+    /// Typed internal advisor-gate marker set ONLY in-process by `advisor_runtime` so
+    /// user-supplied text or untrusted restored session JSONL can NEVER forge advisor-gate
+    /// follow-up priority or skip mission-scope validation (R9-01, R10-01).
+    #[serde(skip)]
+    pub internal_advisor_gate: bool,
+    /// Typed internal Ralph iteration marker set ONLY in-process by Ralph's prompt builder so
+    /// structural task extraction never applies to untrusted user prompts or restored JSONL (R10-01).
+    #[serde(skip)]
+    pub internal_ralph_dispatch: bool,
+    /// Typed marker set ONLY in-process for Auto Mode continuation prompts constructed by
+    /// `main.rs` so `advisor_runtime` preserves the active task/revision-round tracker
+    /// without treating them as new user tasks AND without granting any mission-scope bypass
+    /// (R10-01). Skipped from serialization so untrusted session JSONL can never forge it.
+    #[serde(skip)]
+    pub internal_auto_continuation: bool,
+    /// Optional user guidance merged onto a pending lifecycle dispatch so the engine
+    /// boundary can validate user guidance independently (R9-01).
+    #[serde(
+        rename = "extraUserGuidance",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra_user_guidance: Option<String>,
 }
 
 impl UserMessage {
@@ -152,7 +183,47 @@ impl UserMessage {
             role: user_role(),
             content: UserContent::Text(content.into()),
             timestamp,
+            dispatch_id: None,
+            internal_advisor_gate: false,
+            internal_ralph_dispatch: false,
+            internal_auto_continuation: false,
+            extra_user_guidance: None,
         }
+    }
+
+    /// Constructs a typed internal advisor-gate nudge (never forgeable by plain text; R9-01).
+    pub fn advisor_gate(content: impl Into<String>, timestamp: i64) -> Self {
+        Self {
+            internal_advisor_gate: true,
+            ..Self::text(content, timestamp)
+        }
+    }
+
+    /// Marks this message as a trusted Ralph iteration dispatch built by `ralph::build_prompt*`
+    /// so structural task-body extraction applies only to genuine Ralph payloads (R10-01).
+    pub fn with_internal_ralph_dispatch(mut self) -> Self {
+        self.internal_ralph_dispatch = true;
+        self
+    }
+
+    /// Marks this message as an in-process Auto Mode continuation prompt so the advisor
+    /// revision-round tracker continues the active task instead of starting a new task
+    /// (grants zero mission-scope exemption).
+    pub fn with_internal_auto_continuation(mut self) -> Self {
+        self.internal_auto_continuation = true;
+        self
+    }
+
+    /// Attaches an exact persisted Auto Mode stage-dispatch identity (R9-08).
+    pub fn with_dispatch_id(mut self, dispatch_id: impl Into<String>) -> Self {
+        self.dispatch_id = Some(dispatch_id.into());
+        self
+    }
+
+    /// Attaches separately-tracked user guidance appended to a pending dispatch (R9-01).
+    pub fn with_extra_user_guidance(mut self, guidance: Option<String>) -> Self {
+        self.extra_user_guidance = guidance;
+        self
     }
 }
 
@@ -269,6 +340,46 @@ pub struct AssistantMessage {
     pub raw_stop_reason: String,
     #[serde(rename = "endTurn", default, skip_serializing_if = "Option::is_none")]
     pub end_turn: Option<bool>,
+    /// Exact credential mechanism that authenticated this provider request (B07, S14).
+    #[serde(
+        rename = "authMechanism",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth_mechanism: Option<String>,
+    /// R11-02 (Round 13): Stable durable attempt identifier stamped at execution time so
+    /// reconciled attempts from the durable executor-attempt journal are never double-counted
+    /// alongside historical/legacy transcript deltas across restarts.
+    #[serde(
+        rename = "accountingAttemptId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accounting_attempt_id: Option<String>,
+    /// R11-02 (Round 15): Monotonic durable executor-attempt journal sequence assigned when
+    /// `ExecutorRequestLease::settle` persists this attempt, allowing O(1) HWM-based
+    /// deduplication across crash-before-watermark restarts without unbounded attempt-ID sets.
+    #[serde(
+        rename = "accountingJournalSeq",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accounting_journal_seq: Option<u64>,
+    /// R24-P1-01: Canonical logical selected `(provider, model)` recorded alongside
+    /// `accounting_attempt_id` / `accounting_journal_seq` so gateway-routed wire model rewrites
+    /// (e.g., Aperture `claude` -> `anthropic/claude`) remain reconciled identically to the journal.
+    #[serde(
+        rename = "accountingProvider",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accounting_provider: Option<String>,
+    #[serde(
+        rename = "accountingModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accounting_model: Option<String>,
     pub timestamp: i64,
 }
 
@@ -312,6 +423,11 @@ impl Default for AssistantMessage {
             error_message: String::new(),
             raw_stop_reason: String::new(),
             end_turn: None,
+            auth_mechanism: None,
+            accounting_attempt_id: None,
+            accounting_journal_seq: None,
+            accounting_provider: None,
+            accounting_model: None,
             timestamp: 0,
         }
     }

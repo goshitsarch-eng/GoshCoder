@@ -62,19 +62,24 @@ use crate::{
     catalog::Catalog,
     decision::{DecisionProvider, OpenRouterSurface},
     discovery::{
-        BillingFilter, ConnectionTestEvent, ConnectionTestStatus, DiscoveryEvent, ModelSearchQuery,
-        ModelSearchRole, ProviderDiscoveryReport, SelectableModel, search_models,
-        spawn_connection_test, spawn_provider_discovery,
+        AuthDiscoveryStatus, BillingFilter, ConnectionTestEvent, ConnectionTestStatus,
+        DiscoveryEvent, ModelSearchQuery, ModelSearchRole, ProviderDiscoveryReport,
+        SelectableModel, search_models, spawn_connection_test_tracked,
+        spawn_provider_discovery_tracked,
     },
     failover::{
         CapabilityTier, FailoverBillingPolicy, FailoverRestorationPolicy, FailoverStrategy,
         JevFailoverFallback,
     },
-    git_auto::{AuthorizedGitRepository, GitAutomationMode, GitRepoSnapshot, inspect_repository},
+    git_auto::{
+        AuthorizedGitRepository, GitAutomationMode, GitRepoSnapshot, inspect_repository,
+        inspect_repository_cancellable,
+    },
     presets::{
         ConfigDiff, ImportPreview, PortableConfigBundle, PortableScope, TeamPresetId,
-        build_preset_settings, create_config_backup, diff_settings, list_config_backups,
-        preview_import, resolve_example_multi_subscription_team, rollback_config_backup,
+        build_preset_settings, diff_settings, list_config_backups_for_scope,
+        preview_config_backup_restore, preview_import, resolve_example_multi_subscription_team,
+        restore_config_backup,
     },
     stream,
 };
@@ -243,6 +248,20 @@ pub enum WizardAction {
         scope: Scope,
         settings: Box<AutoSettings>,
         diff: ConfigDiff,
+        unknown_fields: std::collections::BTreeMap<String, serde_json::Value>,
+        /// R43A-04: Exact on-disk raw bytes of `scope` captured when the wizard opened (or after
+        /// its last successful save/rollback) so saving a stale draft after another workspace
+        /// modified the file fails closed instead of silently overwriting concurrent changes!
+        expected_prior_raw: Option<String>,
+        /// R45A-04: For `Scope::Project` saves, carries the exact companion global `auto.json` raw
+        /// bytes observed when the wizard snapshot was captured so a sibling workspace changing
+        /// global defaults (e.g. Full -> Manual) prevents stale inherited values from being written
+        /// as explicit project overrides!
+        expected_companion_raw: Option<Option<String>>,
+    },
+    RollbackRequested {
+        scope: Scope,
+        backup_path: PathBuf,
     },
 }
 
@@ -285,6 +304,9 @@ enum RowAction {
     },
     CycleOperatingMode,
     CycleDefaultProfile,
+    CycleMissionScopePolicy,
+    ToggleMissionScopeExpansion,
+    InspectWorkspaceMissionScope,
     CycleDecisionProvider,
     CycleOpenRouterSurface,
     EditDecisionModel,
@@ -311,6 +333,7 @@ enum RowAction {
     EditBudgetUsd(BudgetField),
     ExportPortableBundle,
     ImportPortableBundle,
+    InspectDiffEntry(usize),
     RollbackLatestBackup,
     JumpToStage(WizardStage),
     CommitSave,
@@ -390,6 +413,9 @@ enum BoolField {
     RateLimitEnabled,
     RateLimitRespectRetryAfter,
     RateLimitNeverMetered,
+    MissionScopeCorrectiveWork,
+    MissionScopeBoundedImprovements,
+    MissionScopeUseJev,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,6 +544,18 @@ enum WizardOverlay {
     ModelPicker(Box<ModelPickerState>),
     TextEdit(TextEditState),
     ImportPreview(Box<ImportPreviewState>),
+    DiffDetail {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
+    ConfirmRollback {
+        scope: Scope,
+        backup_path: PathBuf,
+        backup_name: String,
+        diff_lines: Vec<String>,
+        scroll: usize,
+    },
     ConfirmDiscard,
 }
 
@@ -535,6 +573,16 @@ pub struct SetupWizard {
     pub catalog: Arc<Catalog>,
     pub original: AutoSettings,
     pub draft: AutoSettings,
+    /// Per-scope isolation (S02): toggling Global <-> Project swaps into the
+    /// alternate scope's independent baseline and draft rather than copying
+    /// global billing or Git publication authorizations into project scope.
+    alt_scope: Scope,
+    alt_original: AutoSettings,
+    alt_draft: AutoSettings,
+    alt_unknown_fields: std::collections::BTreeMap<String, serde_json::Value>,
+    /// R43A-04: Exact on-disk raw bytes captured at wizard open / post-save for CAS validation.
+    initial_global_raw: Option<String>,
+    initial_project_raw: Option<String>,
     pub selected_preset: TeamPresetId,
     pub selected_profile: String,
     pub repo_snapshot: GitRepoSnapshot,
@@ -543,16 +591,36 @@ pub struct SetupWizard {
     pub git_hardening_ff_draft: bool,
     pub active_operation_in_flight: bool,
 
-    // Async discovery & connection testing (zero UI thread blocking)
+    // Async repository inspection, discovery & connection testing (zero UI thread blocking)
+    repo_rx: Option<Receiver<GitRepoSnapshot>>,
+    repo_cancel: CancellationToken,
+    repo_worker_done: Arc<std::sync::atomic::AtomicBool>,
+    repo_worker: Option<std::thread::JoinHandle<()>>,
+    pub repo_inspect_in_progress: bool,
+
     discovery_rx: Option<Receiver<DiscoveryEvent>>,
     discovery_cancel: CancellationToken,
+    discovery_worker: Option<std::thread::JoinHandle<()>>,
     pub discovery_in_progress: bool,
     pub discovery_progress: Option<(usize, usize, String)>,
     pub discovery_report: Option<ProviderDiscoveryReport>,
+    /// W02: Cached pure in-memory catalog snapshot built at most once so opening/typing
+    /// in the model picker before async discovery finishes never rebuilds `catalog.providers()`.
+    static_catalog_report: Option<ProviderDiscoveryReport>,
 
     conn_test_rx: Option<Receiver<ConnectionTestEvent>>,
     conn_test_cancel: CancellationToken,
+    conn_test_worker: Option<std::thread::JoinHandle<()>>,
+    /// R7-22: Superseded/cancelled worker handles retained until confirmed completion (never detached).
+    retiring_workers: Vec<std::thread::JoinHandle<()>>,
     pub conn_test_provider: Option<String>,
+    /// Connection test outcomes stored independently so discovery events never clobber them.
+    connection_statuses: std::collections::BTreeMap<String, ConnectionTestStatus>,
+    /// Preserved forward-compatible unknown fields from an applied portable import (S03).
+    imported_unknown_fields: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Read-only snapshot of the current workspace's authoritative mission scope authorization
+    /// (loaded once at wizard creation so 30 FPS redraws perform zero disk I/O; Section 7).
+    workspace_mission_scope: Option<crate::mission_scope::MissionAuthorizationRecord>,
 
     // Navigation & feedback
     selected_row: usize,
@@ -576,6 +644,37 @@ impl std::fmt::Debug for SetupWizard {
     }
 }
 
+impl Drop for SetupWizard {
+    fn drop(&mut self) {
+        self.cancel_background_tasks();
+        // R6-19 + R7-22: Supervise ALL active and retiring worker handles to confirmed
+        // completion on wizard teardown rather than detaching superseded handles.
+        let mut handles: Vec<std::thread::JoinHandle<()>> =
+            std::mem::take(&mut self.retiring_workers);
+        for slot in [
+            &mut self.repo_worker,
+            &mut self.discovery_worker,
+            &mut self.conn_test_worker,
+        ] {
+            if let Some(h) = slot.take() {
+                handles.push(h);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for handle in handles {
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                crate::process::park_retiring_worker(handle);
+            }
+        }
+        let _ = crate::process::drain_retiring_workers(std::time::Duration::from_millis(200));
+    }
+}
+
 impl SetupWizard {
     /// Creates a new interactive wizard pre-populated from the authoritative
     /// [`AutoStore`] and starts asynchronous non-blocking provider discovery.
@@ -595,10 +694,56 @@ impl SetupWizard {
         } else {
             Scope::Global
         };
-        let repo_snapshot = workspace
-            .as_deref()
-            .map(|w| inspect_repository(w, existing_settings.git.command_timeout_seconds))
-            .unwrap_or_default();
+        let alt_scope = match scope {
+            Scope::Global => Scope::Project,
+            Scope::Project => Scope::Global,
+        };
+        let initial_store = AutoStore::load(&agent_dir, workspace.as_deref(), project_trusted);
+        let initial_global_raw = initial_store
+            .loaded_layer_raw(Scope::Global)
+            .map(str::to_owned);
+        let initial_project_raw = initial_store
+            .loaded_layer_raw(Scope::Project)
+            .map(str::to_owned);
+        let alt_original = if alt_scope == Scope::Project && workspace.is_none() {
+            AutoSettings::default()
+        } else {
+            initial_store.layer_settings(alt_scope)
+        };
+        let alt_draft = alt_original.clone();
+        // W01: When running interactively (`start_async_discovery`), run Git
+        // repository inspection on a background worker thread with cooperative
+        // cancellation so opening or cancelling the wizard NEVER stalls or
+        // leaves orphan Git subprocesses running!
+        let repo_cancel = CancellationToken::default();
+        let repo_worker_done = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (repo_snapshot, repo_rx, repo_worker, repo_inspect_in_progress) =
+            if start_async_discovery {
+                if let Some(w) = workspace.clone() {
+                    let timeout = existing_settings.git.command_timeout_seconds;
+                    let cancel_worker = repo_cancel.clone();
+                    let done_flag = Arc::clone(&repo_worker_done);
+                    done_flag.store(false, std::sync::atomic::Ordering::Release);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let handle = std::thread::spawn(move || {
+                        let snap =
+                            inspect_repository_cancellable(&w, timeout, Some(&cancel_worker));
+                        if !cancel_worker.is_cancelled() {
+                            let _ = tx.send(snap);
+                        }
+                        done_flag.store(true, std::sync::atomic::Ordering::Release);
+                    });
+                    (GitRepoSnapshot::default(), Some(rx), Some(handle), true)
+                } else {
+                    (GitRepoSnapshot::default(), None, None, false)
+                }
+            } else {
+                let snap = workspace
+                    .as_deref()
+                    .map(|w| inspect_repository(w, existing_settings.git.command_timeout_seconds))
+                    .unwrap_or_default();
+                (snap, None, None, false)
+            };
 
         let existing_auth = existing_settings.git.find_authorization(&repo_snapshot);
         let git_remote_draft = existing_auth
@@ -649,6 +794,12 @@ impl SetupWizard {
         let mut visited_stages = BTreeSet::new();
         visited_stages.insert(start_stage);
 
+        let workspace_mission_scope = workspace.as_deref().and_then(|ws| {
+            crate::auto_lifecycle::load_workspace_state(&agent_dir, ws)
+                .0
+                .mission_scope
+        });
+
         let mut wizard = Self {
             stage: start_stage,
             advanced: options.advanced,
@@ -659,6 +810,12 @@ impl SetupWizard {
             catalog,
             original: existing_settings.clone(),
             draft: existing_settings,
+            alt_scope,
+            alt_original,
+            alt_draft,
+            alt_unknown_fields: std::collections::BTreeMap::new(),
+            initial_global_raw,
+            initial_project_raw,
             selected_preset,
             selected_profile,
             repo_snapshot,
@@ -666,14 +823,26 @@ impl SetupWizard {
             git_branch_draft,
             git_hardening_ff_draft,
             active_operation_in_flight,
+            repo_rx,
+            repo_cancel,
+            repo_worker_done,
+            repo_worker,
+            repo_inspect_in_progress,
             discovery_rx: None,
             discovery_cancel: CancellationToken::default(),
+            discovery_worker: None,
             discovery_in_progress: false,
             discovery_progress: None,
             discovery_report: None,
+            static_catalog_report: None,
             conn_test_rx: None,
             conn_test_cancel: CancellationToken::default(),
+            conn_test_worker: None,
+            retiring_workers: Vec::new(),
             conn_test_provider: None,
+            connection_statuses: std::collections::BTreeMap::new(),
+            imported_unknown_fields: std::collections::BTreeMap::new(),
+            workspace_mission_scope,
             selected_row: 0,
             first_visible: Cell::new(0),
             visited_stages,
@@ -717,18 +886,308 @@ impl SetupWizard {
         wizard
     }
 
+    /// R44A-03: Binds the wizard's expected baseline raw bytes AND alternate-scope draft directly
+    /// from the EXACT same [`AutoStore`] snapshot that produced `existing_settings`, eliminating
+    /// split-brain stale overwrites when another workspace modifies global `auto.json` before
+    /// `/settings` or `goshcoder setup` opens!
+    pub fn with_baseline_from_store(mut self, store: &AutoStore) -> Self {
+        self.initial_global_raw = store.loaded_layer_raw(Scope::Global).map(str::to_owned);
+        self.initial_project_raw = store.loaded_layer_raw(Scope::Project).map(str::to_owned);
+        let alt = if self.alt_scope == Scope::Project && self.workspace.is_none() {
+            AutoSettings::default()
+        } else {
+            store.layer_settings(self.alt_scope)
+        };
+        self.alt_original = alt.clone();
+        self.alt_draft = alt;
+        self
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.draft != self.original
+        self.draft != self.original || self.alt_draft != self.alt_original
+    }
+
+    /// Exposes the cooperative Git inspection cancellation token for tests (W01/TV07).
+    pub fn repo_cancel_token(&self) -> CancellationToken {
+        self.repo_cancel.clone()
+    }
+
+    /// Waits up to `timeout` for the background Git inspection worker thread to
+    /// terminate cleanly after cancellation (W01/TV07).
+    pub fn wait_repo_worker_stopped(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self
+            .repo_worker_done
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Exposes the current connection-test status map for deterministic tests (TV07).
+    pub fn connection_status_for(&self, provider_id: &str) -> Option<&ConnectionTestStatus> {
+        self.connection_statuses.get(provider_id)
+    }
+
+    /// Test-only helper exposing `(total_items, auth_ready_items)` of the currently
+    /// open `ModelPicker` overlay so TV07 can verify real incremental discovery refresh.
+    #[cfg(test)]
+    pub fn open_model_picker_ready_count(&self) -> Option<(usize, usize)> {
+        match &self.overlay {
+            WizardOverlay::ModelPicker(picker) => Some((
+                picker.items.len(),
+                picker.items.iter().filter(|m| m.auth_ready).count(),
+            )),
+            _ => None,
+        }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.discovery_in_progress || self.conn_test_provider.is_some()
+        self.discovery_in_progress
+            || self.conn_test_provider.is_some()
+            || self.repo_inspect_in_progress
+    }
+
+    /// Rebases the cached alternate scope baseline & draft after a save or rollback so revoking a
+    /// global authorization can NEVER be silently reinstated by saving a stale cached project draft
+    /// later (S02). When `committed_layers` is supplied (R45A-05), reconstructs strictly from the
+    /// exact committed snapshot captured inside `_cfg_tx_lock` without re-reading live disk.
+    fn rebase_alt_scope_from_snapshot(
+        &mut self,
+        committed_layers: Option<(Option<&str>, Option<&str>)>,
+    ) {
+        if self.alt_scope == Scope::Project && self.workspace.is_none() {
+            return;
+        }
+        let fresh = match committed_layers {
+            Some((g_raw, p_raw)) => AutoStore::load_from_verified_layers(
+                &self.agent_dir,
+                self.workspace.as_deref(),
+                self.project_trusted,
+                g_raw.map(str::as_bytes),
+                p_raw.map(str::as_bytes),
+            )
+            .layer_settings(self.alt_scope),
+            None => AutoStore::load(
+                &self.agent_dir,
+                self.workspace.as_deref(),
+                self.project_trusted,
+            )
+            .layer_settings(self.alt_scope),
+        };
+        let alt_was_clean = self.alt_draft == self.alt_original;
+        if alt_was_clean {
+            self.alt_original = fresh.clone();
+            self.alt_draft = fresh;
+        } else {
+            // S02: True three-way merge between `(old_base, alt_draft, fresh)`!
+            // - Preserves unsaved additions (`in alt_draft`, NOT in `old_base`).
+            // - Preserves unsaved removals (`in old_base`, NOT in `alt_draft`), NEVER
+            //   reinstating an authorization the user deleted in the alternate draft!
+            // - Preserves unsaved same-identity modifications ONLY when that identity
+            //   was NOT revoked from `fresh` (so a Global revocation always wins and can
+            //   NEVER be silently reinstated by a stale dirty Project draft!).
+            let old_base = std::mem::replace(&mut self.alt_original, fresh.clone());
+
+            // 1. Three-way merge `failover.authorized_metered_providers`
+            let removed_metered: Vec<String> = old_base
+                .failover
+                .authorized_metered_providers
+                .iter()
+                .filter(|old| {
+                    !self
+                        .alt_draft
+                        .failover
+                        .authorized_metered_providers
+                        .iter()
+                        .any(|cur| cur.eq_ignore_ascii_case(old))
+                })
+                .cloned()
+                .collect();
+            let mut next_metered: Vec<String> = fresh
+                .failover
+                .authorized_metered_providers
+                .iter()
+                .filter(|f| !removed_metered.iter().any(|rm| rm.eq_ignore_ascii_case(f)))
+                .cloned()
+                .collect();
+            for p in &self.alt_draft.failover.authorized_metered_providers {
+                let was_in_old = old_base
+                    .failover
+                    .authorized_metered_providers
+                    .iter()
+                    .any(|old| old.eq_ignore_ascii_case(p));
+                if !was_in_old && !next_metered.iter().any(|cur| cur.eq_ignore_ascii_case(p)) {
+                    next_metered.push(p.clone());
+                }
+            }
+            self.alt_draft.failover.authorized_metered_providers = next_metered;
+
+            // 2. Three-way merge `git.authorized_repositories` by composite identity
+            //    `(repo_id, remote_name, destination_branch)`.
+            let same_repo_id =
+                |a: &crate::git_auto::AuthorizedGitRepository,
+                 b: &crate::git_auto::AuthorizedGitRepository| {
+                    a.repo_id == b.repo_id
+                        && a.remote_name == b.remote_name
+                        && a.destination_branch == b.destination_branch
+                };
+            let removed_repos: Vec<&crate::git_auto::AuthorizedGitRepository> = old_base
+                .git
+                .authorized_repositories
+                .iter()
+                .filter(|old| {
+                    !self
+                        .alt_draft
+                        .git
+                        .authorized_repositories
+                        .iter()
+                        .any(|cur| same_repo_id(cur, old))
+                })
+                .collect();
+            let mut next_repos: Vec<crate::git_auto::AuthorizedGitRepository> = fresh
+                .git
+                .authorized_repositories
+                .iter()
+                .filter(|f| !removed_repos.iter().any(|rm| same_repo_id(f, rm)))
+                .map(|f| {
+                    // S02: True FIELD-LEVEL 3-way merge within each composite repository
+                    // identity `(repo_id, remote_name, destination_branch)`!
+                    // - Untouched fields in `alt_draft` ALWAYS take `fresh` (preserving
+                    //   global revocations like `allow_publish: true -> false`!).
+                    // - Independently modified fields in `alt_draft` keep the user's edit.
+                    // - Conflicting permission booleans FAIL CLOSED (revocation `false` wins
+                    //   for `allow_*`; stricter `true` wins for `require_*`!).
+                    let Some(d) = self
+                        .alt_draft
+                        .git
+                        .authorized_repositories
+                        .iter()
+                        .find(|d| same_repo_id(d, f))
+                    else {
+                        return f.clone();
+                    };
+                    let Some(o) = old_base
+                        .git
+                        .authorized_repositories
+                        .iter()
+                        .find(|o| same_repo_id(o, f))
+                    else {
+                        return f.clone();
+                    };
+                    let merge_perm = |old_v: bool, fresh_v: bool, draft_v: bool| -> bool {
+                        if fresh_v == draft_v || draft_v == old_v {
+                            fresh_v
+                        } else if fresh_v == old_v {
+                            draft_v
+                        } else {
+                            // Conflict: preserve revocation (fail-closed).
+                            false
+                        }
+                    };
+                    let merge_req = |old_v: bool, fresh_v: bool, draft_v: bool| -> bool {
+                        if fresh_v == draft_v || draft_v == old_v {
+                            fresh_v
+                        } else if fresh_v == old_v {
+                            draft_v
+                        } else {
+                            // Conflict: preserve stricter safety requirement.
+                            true
+                        }
+                    };
+                    let mut merged = f.clone();
+                    if d.repo_root != o.repo_root && f.repo_root == o.repo_root {
+                        merged.repo_root = d.repo_root.clone();
+                    }
+                    if d.remote_url != o.remote_url && f.remote_url == o.remote_url {
+                        merged.remote_url = d.remote_url.clone();
+                    }
+                    merged.allow_publish =
+                        merge_perm(o.allow_publish, f.allow_publish, d.allow_publish);
+                    merged.allow_hardening_fast_forward = merge_perm(
+                        o.allow_hardening_fast_forward,
+                        f.allow_hardening_fast_forward,
+                        d.allow_hardening_fast_forward,
+                    );
+                    merged.require_verification = merge_req(
+                        o.require_verification,
+                        f.require_verification,
+                        d.require_verification,
+                    );
+                    merged.require_advisor_approval = merge_req(
+                        o.require_advisor_approval,
+                        f.require_advisor_approval,
+                        d.require_advisor_approval,
+                    );
+                    merged.authorized_at_ms = f.authorized_at_ms.max(d.authorized_at_ms);
+                    merged
+                })
+                .collect();
+            for r in &self.alt_draft.git.authorized_repositories {
+                let was_in_old = old_base
+                    .git
+                    .authorized_repositories
+                    .iter()
+                    .any(|old| same_repo_id(old, r));
+                if !was_in_old && !next_repos.iter().any(|cur| same_repo_id(cur, r)) {
+                    next_repos.push(r.clone());
+                }
+            }
+            self.alt_draft.git.authorized_repositories = next_repos;
+        }
     }
 
     pub fn set_save_result(&mut self, result: Result<String, String>) {
+        self.set_save_result_with_committed_raws(result, None, None);
+    }
+
+    /// R45A-05: Refreshes wizard baseline raw bytes strictly from the EXACT committed snapshot
+    /// captured inside `_cfg_tx_lock` (when provided) instead of re-reading live disk after
+    /// releasing locks, so a peer edit arriving between unlock and UI refresh can NEVER be
+    /// silently adopted as the wizard's baseline and overwritten on a subsequent save!
+    pub fn set_save_result_with_committed_raws(
+        &mut self,
+        result: Result<String, String>,
+        committed_global_raw: Option<Option<String>>,
+        committed_project_raw: Option<Option<String>>,
+    ) {
         match result {
             Ok(msg) => {
                 self.original = self.draft.clone();
+                self.imported_unknown_fields.clear();
+                let used_committed = if let (Some(g_raw), Some(p_raw)) =
+                    (committed_global_raw, committed_project_raw)
+                {
+                    self.initial_global_raw = g_raw;
+                    self.initial_project_raw = p_raw;
+                    true
+                } else {
+                    let refreshed = AutoStore::load(
+                        &self.agent_dir,
+                        self.workspace.as_deref(),
+                        self.project_trusted,
+                    );
+                    self.initial_global_raw =
+                        refreshed.loaded_layer_raw(Scope::Global).map(str::to_owned);
+                    self.initial_project_raw = refreshed
+                        .loaded_layer_raw(Scope::Project)
+                        .map(str::to_owned);
+                    false
+                };
+                if used_committed {
+                    let g_clone = self.initial_global_raw.clone();
+                    let p_clone = self.initial_project_raw.clone();
+                    self.rebase_alt_scope_from_snapshot(Some((
+                        g_clone.as_deref(),
+                        p_clone.as_deref(),
+                    )));
+                } else {
+                    self.rebase_alt_scope_from_snapshot(None);
+                }
                 self.saved_summary = Some(msg.clone());
                 self.status_notice = Some((RowTone::Good, msg));
             }
@@ -738,42 +1197,176 @@ impl SetupWizard {
         }
     }
 
+    pub fn set_rollback_result(&mut self, result: Result<(AutoSettings, String), String>) {
+        self.set_rollback_result_with_committed_raws(result, None, None);
+    }
+
+    /// R45A-05: Refreshes wizard baseline raw bytes after rollback strictly from the exact
+    /// committed snapshot captured inside `_cfg_tx_lock` (never adopting a peer's post-unlock edit).
+    pub fn set_rollback_result_with_committed_raws(
+        &mut self,
+        result: Result<(AutoSettings, String), String>,
+        committed_global_raw: Option<Option<String>>,
+        committed_project_raw: Option<Option<String>>,
+    ) {
+        match result {
+            Ok((restored, msg)) => {
+                self.draft = restored.clone();
+                self.original = restored;
+                self.imported_unknown_fields.clear();
+                let used_committed = if let (Some(g_raw), Some(p_raw)) =
+                    (committed_global_raw, committed_project_raw)
+                {
+                    self.initial_global_raw = g_raw;
+                    self.initial_project_raw = p_raw;
+                    true
+                } else {
+                    let refreshed = AutoStore::load(
+                        &self.agent_dir,
+                        self.workspace.as_deref(),
+                        self.project_trusted,
+                    );
+                    self.initial_global_raw =
+                        refreshed.loaded_layer_raw(Scope::Global).map(str::to_owned);
+                    self.initial_project_raw = refreshed
+                        .loaded_layer_raw(Scope::Project)
+                        .map(str::to_owned);
+                    false
+                };
+                if used_committed {
+                    let g_clone = self.initial_global_raw.clone();
+                    let p_clone = self.initial_project_raw.clone();
+                    self.rebase_alt_scope_from_snapshot(Some((
+                        g_clone.as_deref(),
+                        p_clone.as_deref(),
+                    )));
+                } else {
+                    self.rebase_alt_scope_from_snapshot(None);
+                }
+                self.status_notice = Some((RowTone::Good, msg));
+            }
+            Err(err) => {
+                self.status_notice = Some((RowTone::Bad, err));
+            }
+        }
+    }
+
+    /// Routes bracketed terminal paste events into the active wizard modal input
+    /// so pasted paths/queries never leak into the hidden chat composer (Wizard #5).
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        let cleaned: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        if cleaned.is_empty() {
+            return true;
+        }
+        match &mut self.overlay {
+            WizardOverlay::TextEdit(edit) => {
+                edit.buffer.push_str(&cleaned);
+                edit.error = None;
+                true
+            }
+            WizardOverlay::ModelPicker(_) => {
+                let mut picker = match std::mem::replace(&mut self.overlay, WizardOverlay::None) {
+                    WizardOverlay::ModelPicker(p) => p,
+                    _ => return true,
+                };
+                picker.query.push_str(&cleaned);
+                self.refresh_model_picker(&mut picker);
+                self.overlay = WizardOverlay::ModelPicker(picker);
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// Starts (or restarts) asynchronous provider discovery off the UI thread.
     pub fn start_discovery(&mut self, probe_versions: bool) {
         self.discovery_cancel.cancel();
+        if let Some(prev) = self.discovery_worker.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            } else {
+                self.retiring_workers.push(prev);
+            }
+        }
         let cancel = CancellationToken::default();
         self.discovery_cancel = cancel.clone();
-        self.discovery_rx = Some(spawn_provider_discovery(
+        let (rx, handle) = spawn_provider_discovery_tracked(
             Arc::clone(&self.catalog),
             self.workspace.clone(),
             probe_versions,
             cancel,
-        ));
+        );
+        self.discovery_rx = Some(rx);
+        self.discovery_worker = Some(handle);
         self.discovery_in_progress = true;
         self.discovery_progress = Some((0, 0, "scanning…".to_owned()));
     }
 
+    /// Attaches a controlled discovery event receiver so deterministic tests can verify
+    /// incremental live `ModelPicker` rendering while another provider remains pending (P1-04).
+    #[cfg(test)]
+    pub(crate) fn attach_discovery_channel_for_test(&mut self, rx: Receiver<DiscoveryEvent>) {
+        self.discovery_cancel.cancel();
+        self.discovery_rx = Some(rx);
+        self.discovery_in_progress = true;
+        self.discovery_report = None;
+        self.discovery_progress = Some((0, 2, "pending".to_owned()));
+    }
+
     /// Starts an asynchronous, cancellable connection test for one provider.
+    /// Explicitly transitions any superseded in-flight test to `Cancelled` (Wizard #3).
     pub fn start_connection_test(&mut self, provider_id: String) {
-        self.conn_test_cancel.cancel();
+        if let Some(prev_pid) = self.conn_test_provider.take() {
+            self.conn_test_cancel.cancel();
+            if prev_pid != provider_id {
+                self.connection_statuses
+                    .insert(prev_pid.clone(), ConnectionTestStatus::Cancelled);
+                if let Some(rep) = self.discovery_report.as_mut()
+                    && let Some(p) = rep.provider_mut(&prev_pid)
+                {
+                    p.connection_status = ConnectionTestStatus::Cancelled;
+                }
+            }
+        } else {
+            self.conn_test_cancel.cancel();
+        }
+        if let Some(prev) = self.conn_test_worker.take() {
+            if prev.is_finished() {
+                let _ = prev.join();
+            } else {
+                self.retiring_workers.push(prev);
+            }
+        }
         let cancel = CancellationToken::default();
         self.conn_test_cancel = cancel.clone();
+        self.connection_statuses
+            .insert(provider_id.clone(), ConnectionTestStatus::Testing);
         if let Some(rep) = self.discovery_report.as_mut()
             && let Some(p) = rep.provider_mut(&provider_id)
         {
             p.connection_status = ConnectionTestStatus::Testing;
         }
         self.conn_test_provider = Some(provider_id.clone());
-        self.conn_test_rx = Some(spawn_connection_test(
+        let (rx, handle) = spawn_connection_test_tracked(
             Arc::clone(&self.catalog),
             provider_id,
             self.workspace.clone(),
             cancel,
-        ));
+        );
+        self.conn_test_rx = Some(rx);
+        self.conn_test_worker = Some(handle);
     }
 
-    /// Cancels any active async discovery or connection test cleanly.
+    /// Cancels any active async Git inspection, discovery, or connection test cleanly (W01).
     pub fn cancel_background_tasks(&mut self) {
+        self.repo_cancel.cancel();
+        if self.repo_inspect_in_progress {
+            self.repo_inspect_in_progress = false;
+            self.repo_rx = None;
+        }
         if self.discovery_in_progress {
             self.discovery_cancel.cancel();
             self.discovery_in_progress = false;
@@ -783,6 +1376,8 @@ impl SetupWizard {
         if let Some(pid) = self.conn_test_provider.take() {
             self.conn_test_cancel.cancel();
             self.conn_test_rx = None;
+            self.connection_statuses
+                .insert(pid.clone(), ConnectionTestStatus::Cancelled);
             if let Some(rep) = self.discovery_report.as_mut()
                 && let Some(p) = rep.provider_mut(&pid)
             {
@@ -795,16 +1390,59 @@ impl SetupWizard {
         }
     }
 
-    /// Polls off-thread discovery & connection test channels without blocking.
+    /// Polls off-thread Git inspection, discovery & connection test channels without blocking.
     /// Returns `true` if UI state changed and should be redrawn.
     pub fn poll_background(&mut self) -> bool {
         let mut changed = false;
+        // R7-22: Drain any completed retiring worker handles cleanly.
+        let mut still_running = Vec::new();
+        for h in self.retiring_workers.drain(..) {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                still_running.push(h);
+            }
+        }
+        self.retiring_workers = still_running;
         if self.is_busy() {
             self.spinner_tick = self.spinner_tick.wrapping_add(1);
             changed = true;
         }
 
+        // Poll async Git repository inspection (Wizard #1).
+        if let Some(rx) = &self.repo_rx
+            && let Ok(snap) = rx.try_recv()
+        {
+            changed = true;
+            let existing_auth = self.draft.git.find_authorization(&snap);
+            if self.git_remote_draft.is_empty() || self.git_remote_draft == "origin" {
+                self.git_remote_draft = existing_auth
+                    .map(|a| a.remote_name.clone())
+                    .or_else(|| {
+                        if snap.remotes.contains_key("origin") {
+                            Some("origin".to_owned())
+                        } else {
+                            snap.remotes.keys().next().cloned()
+                        }
+                    })
+                    .unwrap_or_else(|| "origin".to_owned());
+            }
+            if self.git_branch_draft.is_empty() {
+                self.git_branch_draft = existing_auth
+                    .map(|a| a.destination_branch.clone())
+                    .or_else(|| snap.current_branch.clone())
+                    .unwrap_or_default();
+            }
+            if let Some(a) = existing_auth {
+                self.git_hardening_ff_draft = a.allow_hardening_fast_forward;
+            }
+            self.repo_snapshot = snap;
+            self.repo_inspect_in_progress = false;
+            self.repo_rx = None;
+        }
+
         let mut finish_disc = false;
+        let mut discovery_updated = false;
         if let Some(rx) = &self.discovery_rx {
             while let Ok(evt) = rx.try_recv() {
                 changed = true;
@@ -816,25 +1454,70 @@ impl SetupWizard {
                     } => {
                         self.discovery_progress = Some((completed, total, provider_id));
                     }
-                    DiscoveryEvent::ProviderUpdated(card) => {
+                    DiscoveryEvent::ProviderUpdated(mut card) => {
+                        // Wizard #4: Preserve independently tracked connection-test status!
+                        if let Some(saved_conn) = self.connection_statuses.get(&card.provider_id) {
+                            card.connection_status = saved_conn.clone();
+                        }
                         let rep = self.discovery_report.get_or_insert_with(Default::default);
                         if let Some(existing) = rep.provider_mut(&card.provider_id) {
                             *existing = *card;
                         } else {
                             rep.providers.push(*card);
                         }
+                        discovery_updated = true;
                     }
-                    DiscoveryEvent::Finished(report) => {
+                    DiscoveryEvent::Finished(mut report) => {
+                        for p in &mut report.providers {
+                            if let Some(saved_conn) = self.connection_statuses.get(&p.provider_id) {
+                                p.connection_status = saved_conn.clone();
+                            }
+                        }
                         self.discovery_report = Some(report);
                         self.discovery_in_progress = false;
                         self.discovery_progress = None;
                         finish_disc = true;
+                        discovery_updated = true;
                     }
                 }
             }
         }
         if finish_disc {
             self.discovery_rx = None;
+            if let Some(h) = self.discovery_worker.take() {
+                let _ = h.join();
+            }
+        }
+        // W02: Refresh an open searchable model picker whenever incremental
+        // provider discovery cards arrive so live auth/readiness badges update!
+        if discovery_updated && matches!(self.overlay, WizardOverlay::ModelPicker(_)) {
+            let mut picker = match std::mem::replace(&mut self.overlay, WizardOverlay::None) {
+                WizardOverlay::ModelPicker(p) => p,
+                other => {
+                    self.overlay = other;
+                    return changed;
+                }
+            };
+            let prev_filter = picker
+                .provider_filters
+                .get(picker.provider_filter_idx)
+                .cloned()
+                .flatten();
+            let mut filters: Vec<Option<String>> = vec![None];
+            if let Some(rep) = &self.discovery_report {
+                for p in &rep.providers {
+                    if !p.available_models.is_empty() {
+                        filters.push(Some(p.provider_id.clone()));
+                    }
+                }
+            }
+            picker.provider_filter_idx = prev_filter
+                .as_deref()
+                .and_then(|pf| filters.iter().position(|f| f.as_deref() == Some(pf)))
+                .unwrap_or(0);
+            picker.provider_filters = filters;
+            self.refresh_model_picker(&mut picker);
+            self.overlay = WizardOverlay::ModelPicker(picker);
         }
 
         let mut finish_conn = false;
@@ -843,7 +1526,9 @@ impl SetupWizard {
                 changed = true;
                 match evt {
                     ConnectionTestEvent::Started { provider_id } => {
-                        self.conn_test_provider = Some(provider_id);
+                        self.conn_test_provider = Some(provider_id.clone());
+                        self.connection_statuses
+                            .insert(provider_id, ConnectionTestStatus::Testing);
                     }
                     ConnectionTestEvent::Finished {
                         provider_id,
@@ -852,23 +1537,31 @@ impl SetupWizard {
                         let summary = format!("{provider_id}: {}", status.summary());
                         let tone = match &status {
                             ConnectionTestStatus::Ok { .. } => RowTone::Good,
+                            ConnectionTestStatus::BinaryReachableUnverified { .. } => RowTone::Warn,
                             ConnectionTestStatus::Failed { .. } => RowTone::Bad,
                             _ => RowTone::Warn,
                         };
+                        self.connection_statuses
+                            .insert(provider_id.clone(), status.clone());
                         if let Some(rep) = self.discovery_report.as_mut()
                             && let Some(p) = rep.provider_mut(&provider_id)
                         {
                             p.connection_status = status;
                         }
                         self.status_notice = Some((tone, summary));
-                        self.conn_test_provider = None;
-                        finish_conn = true;
+                        if self.conn_test_provider.as_deref() == Some(provider_id.as_str()) {
+                            self.conn_test_provider = None;
+                            finish_conn = true;
+                        }
                     }
                 }
             }
         }
         if finish_conn {
             self.conn_test_rx = None;
+            if let Some(h) = self.conn_test_worker.take() {
+                let _ = h.join();
+            }
         }
         changed
     }
@@ -882,6 +1575,14 @@ impl SetupWizard {
 
     fn snap_selection_to_first_row(&mut self) {
         let rows = self.build_stage_rows();
+        if self.stage == WizardStage::SaveAndActivate
+            && let Some(save_idx) = rows
+                .iter()
+                .position(|r| matches!(r.action, RowAction::CommitSave))
+        {
+            self.selected_row = save_idx;
+            return;
+        }
         self.selected_row = rows.iter().position(StageRow::is_selectable).unwrap_or(0);
     }
 
@@ -934,6 +1635,75 @@ impl SetupWizard {
             }
             WizardOverlay::ImportPreview(_) => {
                 self.handle_import_preview_key(key);
+                return WizardAction::Continue;
+            }
+            WizardOverlay::DiffDetail { .. } => {
+                if let WizardOverlay::DiffDetail { lines, scroll, .. } = &mut self.overlay {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                            self.overlay = WizardOverlay::None;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *scroll + 1 < lines.len() {
+                                *scroll += 1;
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                        KeyCode::PageDown => {
+                            *scroll = (*scroll + 10).min(lines.len().saturating_sub(1));
+                        }
+                        KeyCode::PageUp => {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                        _ => {}
+                    }
+                }
+                return WizardAction::Continue;
+            }
+            WizardOverlay::ConfirmRollback { .. } => {
+                let mut confirmed: Option<(Scope, PathBuf)> = None;
+                let mut close = false;
+                if let WizardOverlay::ConfirmRollback {
+                    scope,
+                    backup_path,
+                    diff_lines,
+                    scroll,
+                    ..
+                } = &mut self.overlay
+                {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                            confirmed = Some((*scope, backup_path.clone()));
+                            close = true;
+                        }
+                        KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {
+                            close = true;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if *scroll + 1 < diff_lines.len() {
+                                *scroll += 1;
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *scroll = scroll.saturating_sub(1);
+                        }
+                        KeyCode::PageDown => {
+                            *scroll = (*scroll + 10).min(diff_lines.len().saturating_sub(1));
+                        }
+                        KeyCode::PageUp => {
+                            *scroll = scroll.saturating_sub(10);
+                        }
+                        _ => {}
+                    }
+                }
+                if close {
+                    self.overlay = WizardOverlay::None;
+                }
+                if let Some((scope, backup_path)) = confirmed {
+                    return WizardAction::RollbackRequested { scope, backup_path };
+                }
                 return WizardAction::Continue;
             }
             WizardOverlay::None => {}
@@ -1259,7 +2029,7 @@ impl SetupWizard {
                 "Ready Providers & Installed Coding Agents",
             ));
             let mut ready_any = false;
-            for p in rep.providers.iter().filter(|p| p.is_ready()) {
+            for p in rep.providers.iter().filter(|p| p.is_selectable()) {
                 ready_any = true;
                 let ver = p
                     .version
@@ -1275,6 +2045,10 @@ impl SetupWizard {
                     ConnectionTestStatus::Untested => String::new(),
                     other => format!(" · test: {}", other.summary()),
                 };
+                let unverified_sign_in = matches!(
+                    p.auth_status,
+                    AuthDiscoveryStatus::InstalledUnverified { .. }
+                );
                 let val = format!(
                     "{}{} · {} models{}{}",
                     p.billing_label,
@@ -1296,11 +2070,14 @@ impl SetupWizard {
                 let tone = match &p.connection_status {
                     ConnectionTestStatus::Failed { .. } => RowTone::Bad,
                     ConnectionTestStatus::Testing => RowTone::Accent,
+                    ConnectionTestStatus::BinaryReachableUnverified { .. } => RowTone::Warn,
+                    _ if unverified_sign_in => RowTone::Warn,
                     _ => RowTone::Good,
                 };
+                let marker = if unverified_sign_in { "◐" } else { "✓" };
                 rows.push(
                     StageRow::item(
-                        format!("✓ {}", p.name),
+                        format!("{marker} {}", p.name),
                         val,
                         help,
                         tone,
@@ -1325,7 +2102,7 @@ impl SetupWizard {
             for p in rep
                 .providers
                 .iter()
-                .filter(|p| !p.is_ready())
+                .filter(|p| !p.is_selectable())
                 .take(if self.advanced { 40 } else { 10 })
             {
                 rows.push(StageRow::item(
@@ -1808,6 +2585,91 @@ impl SetupWizard {
             ));
         }
 
+        let ms = &self.draft.mission_scope;
+        rows.push(StageRow::section("Mission Scope & Roadmap Authorization"));
+        rows.push(StageRow::item(
+            "Mission scope autonomy policy",
+            ms.policy.title(),
+            ms.policy.description(),
+            match ms.policy {
+                crate::mission_scope::ScopeAutonomyPolicy::StrictTaskScope => RowTone::Warn,
+                crate::mission_scope::ScopeAutonomyPolicy::ApprovedRoadmapProgression => {
+                    RowTone::Good
+                }
+                crate::mission_scope::ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements => {
+                    RowTone::Accent
+                }
+                crate::mission_scope::ScopeAutonomyPolicy::AskBeforeMaterialExpansion => {
+                    RowTone::Normal
+                }
+            },
+            true,
+            RowAction::CycleMissionScopePolicy,
+        ));
+        rows.push(StageRow::item(
+            "Allow related corrective work",
+            bool_badge(ms.allow_related_corrective_work),
+            "Permit verification fixes, hardening, and tests/docs directly required by approved objectives.",
+            if ms.allow_related_corrective_work {
+                RowTone::Good
+            } else {
+                RowTone::Muted
+            },
+            true,
+            RowAction::ToggleBoolSetting(BoolField::MissionScopeCorrectiveWork),
+        ));
+        rows.push(StageRow::item(
+            "Current workspace mission scope",
+            match self.workspace_mission_scope.as_ref() {
+                Some(rec) => rec.compact_sidebar_badge(),
+                None => "None authorized yet (use /scope authorize)".to_owned(),
+            },
+            "Inspect the authoritative workspace mission authorization record, approved phases, roadmap integrity, and any pending scope decisions.",
+            if self
+                .workspace_mission_scope
+                .as_ref()
+                .is_some_and(|r| r.pending_clarification.is_some())
+            {
+                RowTone::Warn
+            } else if self.workspace_mission_scope.is_some() {
+                RowTone::Good
+            } else {
+                RowTone::Muted
+            },
+            false,
+            RowAction::InspectWorkspaceMissionScope,
+        ));
+        if self.advanced {
+            rows.push(StageRow::item(
+                "On genuine scope expansion",
+                ms.on_scope_expansion.title(),
+                "Choose whether genuine scope expansion pauses with actionable options or blocks automatically.",
+                RowTone::Normal,
+                true,
+                RowAction::ToggleMissionScopeExpansion,
+            ));
+            rows.push(StageRow::item(
+                "Allow bounded related improvements",
+                bool_badge(ms.allow_bounded_improvements),
+                "Active only under 'Approved roadmap with bounded related improvements' policy.",
+                if ms.allow_bounded_improvements {
+                    RowTone::Accent
+                } else {
+                    RowTone::Muted
+                },
+                true,
+                RowAction::ToggleBoolSetting(BoolField::MissionScopeBoundedImprovements),
+            ));
+            rows.push(StageRow::item(
+                "Use Jev for ambiguous scope classification",
+                bool_badge(ms.use_jev_for_ambiguous_scope),
+                "Jev recommends a scope classification only for genuinely ambiguous work; Rust validates every recommendation.",
+                RowTone::Normal,
+                true,
+                RowAction::ToggleBoolSetting(BoolField::MissionScopeUseJev),
+            ));
+        }
+
         rows.push(StageRow::section("Navigation"));
         rows.push(StageRow::item(
             "Continue to Stage 5: Context & Audits",
@@ -2130,18 +2992,46 @@ impl SetupWizard {
                 false,
                 RowAction::None,
             ));
-            rows.push(StageRow::item(
-                "Authorized remote name",
+            // B04 + R7-08 + R8-08: Always display individually credential-stripped PUSH
+            // destination URLs and explicitly flag ambiguous multi-push-URL remotes!
+            let multi_push = self
+                .repo_snapshot
+                .has_multiple_push_urls(&self.git_remote_draft);
+            let sanitized_pushes = self
+                .repo_snapshot
+                .sanitized_push_urls(&self.git_remote_draft);
+            let fetch_url = self
+                .repo_snapshot
+                .remotes
+                .get(&self.git_remote_draft)
+                .map(|u| crate::git_auto::normalize_remote_identity(u));
+            let remote_display = if multi_push {
+                let count = self
+                    .repo_snapshot
+                    .push_remote_urls
+                    .get(&self.git_remote_draft)
+                    .map_or(2, Vec::len);
+                // R9-06: Never emit multi-URL destination lists in blocked-remote diagnostics!
                 format!(
-                    "{} ({})",
-                    self.git_remote_draft,
-                    self.repo_snapshot
-                        .remotes
-                        .get(&self.git_remote_draft)
-                        .map(String::as_str)
-                        .unwrap_or("not configured in repo")
-                ),
-                "Press Enter to edit remote name (URL is verified against `git remote get-url`).",
+                    "{} ({count} push URLs configured — blocked for single-destination auto-publish)",
+                    self.git_remote_draft
+                )
+            } else {
+                match (sanitized_pushes.first(), fetch_url.as_ref()) {
+                    (Some(push), Some(fetch)) if push != fetch => {
+                        format!(
+                            "{} (push: {}; fetch: {})",
+                            self.git_remote_draft, push, fetch
+                        )
+                    }
+                    (Some(push), _) => format!("{} ({})", self.git_remote_draft, push),
+                    (None, _) => format!("{} (not configured in repo)", self.git_remote_draft),
+                }
+            };
+            rows.push(StageRow::item(
+                "Authorized remote & push URL",
+                remote_display,
+                "Press Enter to edit remote name (effective push URL is verified against `git remote get-url --push`).",
                 RowTone::Normal,
                 false,
                 RowAction::EditGitRemoteName,
@@ -2621,27 +3511,50 @@ impl SetupWizard {
         }
 
         rows.push(StageRow::section(format!(
-            "Configuration Diff ({} change(s))",
+            "Configuration Diff ({} change(s) — Enter to inspect full value)",
             diff.entries.len()
         )));
-        for line in diff.format_lines(12) {
-            let tone = if line.starts_with('+') {
-                RowTone::Good
-            } else if line.starts_with('-') {
-                RowTone::Warn
-            } else if line.starts_with('~') {
-                RowTone::Accent
-            } else {
-                RowTone::Muted
-            };
+        if diff.entries.is_empty() {
             rows.push(StageRow::item(
                 "Δ",
-                line,
-                "Exact diff between previously saved settings and your staged wizard configuration.",
-                tone,
+                "(no configuration changes)",
+                "Your staged wizard configuration matches the saved layer.",
+                RowTone::Muted,
                 false,
                 RowAction::None,
             ));
+        } else {
+            // S05: Expose EVERY diff entry (uncapped!) so scrolling + Enter inspects
+            // complete untruncated before/after JSON values for every changed setting.
+            let formatted = diff.format_lines(diff.entries.len().max(1));
+            for (idx, line) in formatted.into_iter().enumerate() {
+                let is_entry = idx < diff.entries.len();
+                let tone = if line.starts_with('+') {
+                    RowTone::Good
+                } else if line.starts_with('-') {
+                    RowTone::Warn
+                } else if line.starts_with('~') {
+                    RowTone::Accent
+                } else {
+                    RowTone::Muted
+                };
+                rows.push(StageRow::item(
+                    "Δ",
+                    line,
+                    if is_entry {
+                        "Press Enter to inspect complete untruncated before/after JSON values for this setting."
+                    } else {
+                        "Additional settings changed; inspect or export diff for full review."
+                    },
+                    tone,
+                    false,
+                    if is_entry {
+                        RowAction::InspectDiffEntry(idx)
+                    } else {
+                        RowAction::None
+                    },
+                ));
+            }
         }
 
         rows.push(StageRow::section("Portable Bundles & Backups"));
@@ -2661,7 +3574,8 @@ impl SetupWizard {
             false,
             RowAction::ImportPortableBundle,
         ));
-        let backups = list_config_backups(&self.agent_dir);
+        let backups =
+            list_config_backups_for_scope(&self.agent_dir, self.scope, self.workspace.as_deref());
         rows.push(StageRow::item(
             "Rollback from latest backup [b]",
             if let Some(latest) = backups.first() {
@@ -2807,15 +3721,77 @@ impl SetupWizard {
                 ));
             }
             RowAction::ToggleScope => {
-                self.scope = match self.scope {
+                // S02: Strictly isolate Global vs Project drafts and baselines!
+                // Switching scope swaps to the alternate scope's own draft/original
+                // rather than carrying Global billing or Git authorizations into Project.
+                let next_scope = match self.scope {
                     Scope::Global if self.workspace.is_some() => Scope::Project,
-                    _ => Scope::Global,
+                    Scope::Project => Scope::Global,
+                    Scope::Global => {
+                        self.status_notice = Some((
+                            RowTone::Warn,
+                            "No workspace open; only Global scope is available.".to_owned(),
+                        ));
+                        return WizardAction::Continue;
+                    }
                 };
+                if next_scope != self.scope {
+                    std::mem::swap(&mut self.scope, &mut self.alt_scope);
+                    std::mem::swap(&mut self.original, &mut self.alt_original);
+                    std::mem::swap(&mut self.draft, &mut self.alt_draft);
+                    std::mem::swap(
+                        &mut self.imported_unknown_fields,
+                        &mut self.alt_unknown_fields,
+                    );
+                    let existing_auth = self.draft.git.find_authorization(&self.repo_snapshot);
+                    self.git_remote_draft = existing_auth
+                        .map(|a| a.remote_name.clone())
+                        .or_else(|| {
+                            if self.repo_snapshot.remotes.contains_key("origin") {
+                                Some("origin".to_owned())
+                            } else {
+                                self.repo_snapshot.remotes.keys().next().cloned()
+                            }
+                        })
+                        .unwrap_or_else(|| "origin".to_owned());
+                    self.git_branch_draft = existing_auth
+                        .map(|a| a.destination_branch.clone())
+                        .or_else(|| self.repo_snapshot.current_branch.clone())
+                        .unwrap_or_default();
+                    self.git_hardening_ff_draft =
+                        existing_auth.is_some_and(|a| a.allow_hardening_fast_forward);
+                    if let Some(p) = self.draft.preset.as_deref().and_then(TeamPresetId::parse) {
+                        self.selected_preset = p;
+                    }
+                    if !self.draft.profiles.contains_key(&self.selected_profile) {
+                        self.selected_profile = if self.draft.profiles.contains_key("sustained") {
+                            "sustained".to_owned()
+                        } else {
+                            self.draft
+                                .profiles
+                                .keys()
+                                .next()
+                                .cloned()
+                                .unwrap_or_else(|| "sustained".to_owned())
+                        };
+                    }
+                }
                 if self.scope == Scope::Project && !self.project_trusted {
                     self.status_notice = Some((
                         RowTone::Warn,
                         "Project is untrusted; trust it (`/trust`) before saving project overrides."
                             .to_owned(),
+                    ));
+                } else {
+                    self.status_notice = Some((
+                        RowTone::Accent,
+                        format!(
+                            "Switched to {} scope (independent draft & baseline preserved).",
+                            match self.scope {
+                                Scope::Global => "Global",
+                                Scope::Project => "Project",
+                            }
+                        ),
                     ));
                 }
             }
@@ -2954,6 +3930,42 @@ impl SetupWizard {
             RowAction::CycleOperatingMode => {
                 self.draft.mode = cycle_slice(&OperatingMode::ALL, self.draft.mode, dir);
             }
+            RowAction::CycleMissionScopePolicy => {
+                self.draft.mission_scope.policy = if dir >= 0 {
+                    self.draft.mission_scope.policy.next()
+                } else {
+                    self.draft.mission_scope.policy.prev()
+                };
+                self.draft.mission_scope.allow_bounded_improvements = self.draft.mission_scope.policy
+                    == crate::mission_scope::ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements;
+            }
+            RowAction::ToggleMissionScopeExpansion => {
+                self.draft.mission_scope.on_scope_expansion =
+                    self.draft.mission_scope.on_scope_expansion.toggle();
+            }
+            RowAction::InspectWorkspaceMissionScope => {
+                let lines: Vec<String> = match (self.workspace.as_deref(), self.workspace_mission_scope.as_ref()) {
+                    (Some(ws), Some(rec)) => rec
+                        .format_status_report(ws, &self.draft.mission_scope)
+                        .lines()
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    _ => vec![
+                        "No explicit workspace mission roadmap is currently authorized.".to_owned(),
+                        format!(
+                            "Configured default policy: {} ({})",
+                            self.draft.mission_scope.policy.title(),
+                            self.draft.mission_scope.policy.as_str()
+                        ),
+                        "Run `/scope authorize ROADMAP.md` or `goshcoder scope authorize --roadmap ROADMAP.md` to pin and authorize an engineering roadmap.".to_owned(),
+                    ],
+                };
+                self.overlay = WizardOverlay::DiffDetail {
+                    title: "Authorized Mission Scope Inspector".to_owned(),
+                    lines,
+                    scroll: 0,
+                };
+            }
             RowAction::CycleDefaultProfile => {
                 let mut names: Vec<Option<String>> = vec![None];
                 names.extend(self.draft.profiles.keys().cloned().map(Some));
@@ -3076,7 +4088,29 @@ impl SetupWizard {
                         RowTone::Bad,
                         "Specify an explicit destination branch before authorizing.".to_owned(),
                     ));
-                } else if let Some(url) = self.repo_snapshot.remotes.get(&self.git_remote_draft) {
+                } else if self
+                    .repo_snapshot
+                    .has_multiple_push_urls(&self.git_remote_draft)
+                {
+                    let count = self
+                        .repo_snapshot
+                        .push_remote_urls
+                        .get(&self.git_remote_draft)
+                        .map_or(2, Vec::len);
+                    // R9-06: Never emit multi-URL destination lists in rejection diagnostics!
+                    self.status_notice = Some((
+                        RowTone::Bad,
+                        format!(
+                            "Remote {:?} has {count} push URLs and cannot be authorized for single-destination publication; configure a single push URL first.",
+                            self.git_remote_draft
+                        ),
+                    ));
+                } else if let Some(url) = self
+                    .repo_snapshot
+                    .effective_push_url(&self.git_remote_draft)
+                    .map(str::to_owned)
+                {
+                    let safe_url = crate::git_auto::normalize_remote_identity(&url);
                     let auth = AuthorizedGitRepository {
                         repo_id: self.repo_snapshot.repo_identity(),
                         repo_root: self
@@ -3085,7 +4119,7 @@ impl SetupWizard {
                             .as_ref()
                             .map(|p| p.display().to_string()),
                         remote_name: self.git_remote_draft.clone(),
-                        remote_url: url.clone(),
+                        remote_url: safe_url.clone(),
                         destination_branch: self.git_branch_draft.trim().to_owned(),
                         allow_publish: true,
                         allow_hardening_fast_forward: self.git_hardening_ff_draft,
@@ -3098,7 +4132,7 @@ impl SetupWizard {
                         RowTone::Good,
                         format!(
                             "Authorized {} ({}) -> branch `{}`.",
-                            self.git_remote_draft, url, self.git_branch_draft
+                            self.git_remote_draft, safe_url, self.git_branch_draft
                         ),
                     ));
                 } else {
@@ -3215,24 +4249,101 @@ impl SetupWizard {
                     error: None,
                 });
             }
+            RowAction::InspectDiffEntry(idx) => {
+                // S05: Show complete untruncated before/after JSON values!
+                let diff = diff_settings(&self.original, &self.draft);
+                if let Some(entry) = diff.entries.get(idx) {
+                    let mut lines = Vec::new();
+                    lines.push(format!("Setting path: {}", entry.path));
+                    lines.push(String::new());
+                    lines.push("── Before (saved) ──".to_owned());
+                    let before_text = entry
+                        .full_before
+                        .as_deref()
+                        .or(entry.before.as_deref())
+                        .unwrap_or("(unset)");
+                    for l in before_text.lines() {
+                        lines.push(format!("  - {l}"));
+                    }
+                    lines.push(String::new());
+                    lines.push("── After (staged) ──".to_owned());
+                    let after_text = entry
+                        .full_after
+                        .as_deref()
+                        .or(entry.after.as_deref())
+                        .unwrap_or("(unset)");
+                    for l in after_text.lines() {
+                        lines.push(format!("  + {l}"));
+                    }
+                    self.overlay = WizardOverlay::DiffDetail {
+                        title: format!("Diff Detail — {}", entry.path),
+                        lines,
+                        scroll: 0,
+                    };
+                }
+            }
             RowAction::RollbackLatestBackup => {
-                let mut store = AutoStore::load(
+                // S06: Scope project backups to canonical workspace identity, validate
+                // 100% IN MEMORY first, and present an explicit confirmation diff modal
+                // before committing any disk write or activation!
+                let backups = list_config_backups_for_scope(
+                    &self.agent_dir,
+                    self.scope,
+                    self.workspace.as_deref(),
+                );
+                let Some(latest) = backups.into_iter().next() else {
+                    self.status_notice = Some((
+                        RowTone::Warn,
+                        "No configuration backup available for this scope.".to_owned(),
+                    ));
+                    return WizardAction::Continue;
+                };
+                let probe_store = AutoStore::load(
                     &self.agent_dir,
                     self.workspace.as_deref(),
                     self.project_trusted,
                 );
-                match rollback_config_backup(&mut store, &self.agent_dir, self.scope, None) {
-                    Ok(path) => {
-                        let restored = store.settings();
-                        self.draft = restored.clone();
-                        self.original = restored;
-                        self.status_notice = Some((
-                            RowTone::Good,
-                            format!("Rolled back from backup {}", path.display()),
+                match preview_config_backup_restore(
+                    &probe_store,
+                    self.workspace.as_deref(),
+                    self.scope,
+                    &latest.path,
+                    &self.catalog,
+                ) {
+                    Ok((_obj, _merged, diff)) => {
+                        let mut diff_lines = Vec::new();
+                        diff_lines.push(format!("Backup file: {}", latest.filename));
+                        diff_lines.push(format!(
+                            "Target scope: {} ({} effective change(s))",
+                            match self.scope {
+                                Scope::Global => "Global",
+                                Scope::Project => "Project",
+                            },
+                            diff.entries.len()
                         ));
+                        diff_lines.push(String::new());
+                        if diff.entries.is_empty() {
+                            diff_lines.push(
+                                "  (backup matches current effective configuration)".to_owned(),
+                            );
+                        } else {
+                            for line in diff.format_lines(40) {
+                                diff_lines.push(format!("  {line}"));
+                            }
+                        }
+                        self.overlay = WizardOverlay::ConfirmRollback {
+                            scope: self.scope,
+                            backup_path: latest.path,
+                            backup_name: latest.filename,
+                            diff_lines,
+                            scroll: 0,
+                        };
                     }
                     Err(err) => {
-                        self.status_notice = Some((RowTone::Bad, err));
+                        self.status_notice = Some((
+                            RowTone::Bad,
+                            format!("Rollback preview blocked (no files changed): {err}"),
+                        ));
                     }
                 }
             }
@@ -3261,10 +4372,21 @@ impl SetupWizard {
                     return WizardAction::Continue;
                 }
                 let diff = diff_settings(&self.original, &self.draft);
+                let expected_prior_raw = match self.scope {
+                    Scope::Global => self.initial_global_raw.clone(),
+                    Scope::Project => self.initial_project_raw.clone(),
+                };
+                let expected_companion_raw = match self.scope {
+                    Scope::Project => Some(self.initial_global_raw.clone()),
+                    Scope::Global => None,
+                };
                 return WizardAction::SaveRequested {
                     scope: self.scope,
                     settings: Box::new(self.draft.clone().sanitized()),
                     diff,
+                    unknown_fields: self.imported_unknown_fields.clone(),
+                    expected_prior_raw,
+                    expected_companion_raw,
                 };
             }
         }
@@ -3275,17 +4397,19 @@ impl SetupWizard {
     // Searchable Model & Reasoning Selector Overlay (Section 8)
 
     fn open_model_picker(&mut self, target: ModelPickerTarget) {
+        if self.discovery_report.is_none() && self.static_catalog_report.is_none() {
+            self.static_catalog_report =
+                Some(crate::discovery::build_static_catalog_report(&self.catalog));
+        }
         let mut provider_filters: Vec<Option<String>> = vec![None];
-        if let Some(rep) = &self.discovery_report {
+        if let Some(rep) = self
+            .discovery_report
+            .as_ref()
+            .or(self.static_catalog_report.as_ref())
+        {
             for p in &rep.providers {
                 if !p.available_models.is_empty() {
                     provider_filters.push(Some(p.provider_id.clone()));
-                }
-            }
-        } else {
-            for p in self.catalog.providers() {
-                if !p.models().is_empty() {
-                    provider_filters.push(Some(p.id));
                 }
             }
         }
@@ -3322,7 +4446,9 @@ impl SetupWizard {
         });
         picker.items = search_models(
             &self.catalog,
-            self.discovery_report.as_ref(),
+            self.discovery_report
+                .as_ref()
+                .or(self.static_catalog_report.as_ref()),
             &ModelSearchQuery {
                 text: picker.query.clone(),
                 provider_filter,
@@ -3717,6 +4843,8 @@ impl SetupWizard {
                     ));
                 } else {
                     self.draft = state.preview.candidate_settings.clone();
+                    // S03: Preserve forward-compatible unknown fields across wizard import!
+                    self.imported_unknown_fields = state.preview.bundle.unknown_fields.clone();
                     let stripped_n = state.preview.stripped_authorizations.len();
                     self.status_notice = Some((
                         RowTone::Good,
@@ -3948,6 +5076,22 @@ impl SetupWizard {
                 self.draft.rate_limit_recovery.never_fallback_to_metered =
                     !self.draft.rate_limit_recovery.never_fallback_to_metered
             }
+            BoolField::MissionScopeCorrectiveWork => {
+                self.draft.mission_scope.allow_related_corrective_work =
+                    !self.draft.mission_scope.allow_related_corrective_work
+            }
+            BoolField::MissionScopeBoundedImprovements => {
+                self.draft.mission_scope.allow_bounded_improvements =
+                    !self.draft.mission_scope.allow_bounded_improvements;
+                if self.draft.mission_scope.allow_bounded_improvements {
+                    self.draft.mission_scope.policy =
+                        crate::mission_scope::ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements;
+                }
+            }
+            BoolField::MissionScopeUseJev => {
+                self.draft.mission_scope.use_jev_for_ambiguous_scope =
+                    !self.draft.mission_scope.use_jev_for_ambiguous_scope
+            }
         }
     }
 
@@ -4035,6 +5179,17 @@ impl SetupWizard {
             }
             WizardOverlay::TextEdit(edit) => self.render_text_edit_modal(frame, area, edit),
             WizardOverlay::ImportPreview(imp) => self.render_import_preview_modal(frame, area, imp),
+            WizardOverlay::DiffDetail {
+                title,
+                lines,
+                scroll,
+            } => self.render_diff_detail_modal(frame, area, title, lines, *scroll),
+            WizardOverlay::ConfirmRollback {
+                backup_name,
+                diff_lines,
+                scroll,
+                ..
+            } => self.render_confirm_rollback_modal(frame, area, backup_name, diff_lines, *scroll),
         }
     }
 
@@ -4689,10 +5844,132 @@ impl SetupWizard {
             inner,
         );
     }
+
+    fn render_diff_detail_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        raw_lines: &[String],
+        scroll: usize,
+    ) {
+        let popup = centered_rect(
+            area,
+            area.width.saturating_sub(6).min(104),
+            area.height.saturating_sub(4).min(28),
+        );
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" {title} "),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(CYAN))
+            .style(Style::default().bg(PANEL_BG).fg(TEXT));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let mut styled: Vec<Line<'static>> = raw_lines
+            .iter()
+            .map(|l| {
+                let color = if l.starts_with("  + ") {
+                    GREEN
+                } else if l.starts_with("  - ") {
+                    AMBER
+                } else if l.starts_with("── ") {
+                    CYAN
+                } else {
+                    TEXT
+                };
+                Line::from(Span::styled(l.clone(), Style::default().fg(color)))
+            })
+            .collect();
+        styled.push(Line::raw(""));
+        styled.push(Line::from(Span::styled(
+            "↑/↓ Scroll · Esc / Enter close",
+            Style::default().fg(MUTED),
+        )));
+        let start = scroll.min(styled.len().saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(styled[start..].to_vec()).wrap(Wrap { trim: false }),
+            inner,
+        );
+    }
+
+    fn render_confirm_rollback_modal(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        backup_name: &str,
+        diff_lines: &[String],
+        scroll: usize,
+    ) {
+        let popup = centered_rect(
+            area,
+            area.width.saturating_sub(6).min(96),
+            area.height.saturating_sub(4).min(24),
+        );
+        frame.render_widget(Clear, popup);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" Confirm Validated Rollback — {backup_name} "),
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(AMBER))
+            .style(Style::default().bg(PANEL_BG).fg(TEXT));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let mut styled: Vec<Line<'static>> = diff_lines
+            .iter()
+            .map(|l| {
+                let color = if l.trim_start().starts_with('+') {
+                    GREEN
+                } else if l.trim_start().starts_with('-') {
+                    RED
+                } else if l.trim_start().starts_with('~') {
+                    ACCENT
+                } else {
+                    TEXT
+                };
+                Line::from(Span::styled(l.clone(), Style::default().fg(color)))
+            })
+            .collect();
+        styled.push(Line::raw(""));
+        styled.push(Line::from(Span::styled(
+            "In-memory merged validation passed. Press [Y]/Enter to backup & restore, or Esc/[N] to cancel.",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )));
+        let start = scroll.min(styled.len().saturating_sub(1));
+        frame.render_widget(
+            Paragraph::new(styled[start..].to_vec()).wrap(Wrap { trim: true }),
+            inner,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Standalone CLI Runner (`goshcoder setup [--advanced] [--project] [--edit]`)
+
+/// RAII guard restoring raw mode, alternate screen, and cursor on every exit
+/// path (including early `?` errors and panics; M03).
+struct TerminalRestoreGuard {
+    raw_enabled: bool,
+    alt_screen: bool,
+}
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        if self.alt_screen {
+            let _ = execute!(io::stderr(), LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+        if self.raw_enabled {
+            let _ = disable_raw_mode();
+        }
+    }
+}
 
 /// Runs the interactive 10-stage Ratatui setup wizard as a standalone terminal command.
 pub fn run_standalone_wizard(
@@ -4709,10 +5986,16 @@ pub fn run_standalone_wizard(
         );
     }
 
+    let initial_scope = if options.project_scope && workspace.is_some() {
+        Scope::Project
+    } else {
+        Scope::Global
+    };
     let mut store = AutoStore::load(&agent_dir, workspace.as_deref(), project_trusted);
-    let existing = store.settings();
+    // S02: Load the target scope cleanly so editing Global never copies project overrides!
+    let existing = store.layer_settings(initial_scope);
     let mut wizard = SetupWizard::new(
-        catalog,
+        Arc::clone(&catalog),
         agent_dir.clone(),
         workspace.clone(),
         project_trusted,
@@ -4720,11 +6003,17 @@ pub fn run_standalone_wizard(
         options,
         false,
         true,
-    );
+    )
+    .with_baseline_from_store(&store);
 
     enable_raw_mode()?;
+    let mut term_guard = TerminalRestoreGuard {
+        raw_enabled: true,
+        alt_screen: false,
+    };
     let mut err_out = BufWriter::with_capacity(64 * 1024, io::stderr());
     execute!(err_out, EnterAlternateScreen)?;
+    term_guard.alt_screen = true;
     let backend = CrosstermBackend::new(err_out);
     let mut terminal = Terminal::new(backend)?;
 
@@ -4770,21 +6059,60 @@ pub fn run_standalone_wizard(
                             scope,
                             settings,
                             diff,
+                            unknown_fields,
+                            expected_prior_raw: _,
+                            expected_companion_raw: _,
                         } => {
-                            let res = (|| -> Result<String, String> {
-                                let bak = create_config_backup(&store, &agent_dir, scope, "setup")?;
-                                store.save_settings(scope, &settings)?;
+                            let res = crate::presets::apply_standalone_wizard_save(
+                                &mut store,
+                                &agent_dir,
+                                workspace.as_deref(),
+                                scope,
+                                &settings,
+                                &unknown_fields,
+                            )
+                            .map(|bak| {
                                 let bak_note = bak
                                     .as_deref()
                                     .map(|p| format!(" (backup: {})", p.display()))
                                     .unwrap_or_default();
-                                Ok(format!(
+                                format!(
                                     "Saved {} change(s) atomically{bak_note}.",
                                     diff.entries.len()
-                                ))
-                            })();
-                            wizard.set_save_result(res);
+                                )
+                            });
+                            wizard.set_save_result_with_committed_raws(
+                                res,
+                                Some(store.loaded_layer_raw(Scope::Global).map(str::to_owned)),
+                                Some(store.loaded_layer_raw(Scope::Project).map(str::to_owned)),
+                            );
                         }
+                        WizardAction::RollbackRequested { scope, backup_path } => {
+                            let res = restore_config_backup(
+                                &mut store,
+                                &agent_dir,
+                                workspace.as_deref(),
+                                scope,
+                                &backup_path,
+                                &catalog,
+                            )
+                            .map(|_| {
+                                (
+                                    store.layer_settings(scope),
+                                    format!("Rolled back from backup {}", backup_path.display()),
+                                )
+                            });
+                            wizard.set_rollback_result_with_committed_raws(
+                                res,
+                                Some(store.loaded_layer_raw(Scope::Global).map(str::to_owned)),
+                                Some(store.loaded_layer_raw(Scope::Project).map(str::to_owned)),
+                            );
+                        }
+                    }
+                }
+                Event::Paste(text) => {
+                    if wizard.handle_paste(&text) {
+                        dirty = true;
                     }
                 }
                 Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {
@@ -4799,9 +6127,8 @@ pub fn run_standalone_wizard(
     };
 
     wizard.cancel_background_tasks();
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
+    drop(terminal);
+    drop(term_guard);
 
     run_result
 }
@@ -4867,6 +6194,7 @@ fn stage_for_issue_path(path: &str) -> WizardStage {
     } else if path.starts_with("decision.")
         || path.starts_with("rubric.")
         || path.starts_with("escalation.")
+        || path.starts_with("missionScope.")
     {
         WizardStage::AutoModeMission
     } else if path.starts_with("summarizer.")

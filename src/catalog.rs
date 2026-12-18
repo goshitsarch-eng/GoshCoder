@@ -10,7 +10,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     ffi::OsStr,
@@ -3145,6 +3145,98 @@ impl Catalog {
     /// follow the same lookup tests substitute.
     pub fn environment_value(&self, name: &str) -> Option<String> {
         environment_value(&self.environment, name)
+    }
+
+    /// R31-P0-02B: Captures an immutable snapshot of ALL provider, auth, agent-discovery, and
+    /// Vertex ADC environment/file lookups STRICTLY OUTSIDE internal/ranked locks so subsequent
+    /// validation or target resolution under locks NEVER invokes an externally supplied
+    /// [`EnvironmentLookup`] or [`FileExists`] callback!
+    pub fn snapshot_env_unlocked(&self) -> Self {
+        let mut env_names: BTreeSet<&str> = BTreeSet::new();
+        for def in PROVIDER_DEFINITIONS {
+            for &k in def.env_keys {
+                env_names.insert(k);
+            }
+            let agent_var = crate::agents::override_variable(def.id);
+            if !agent_var.is_empty() {
+                env_names.insert(agent_var);
+            }
+        }
+        for &k in &ANTHROPIC_ENVIRONMENT {
+            env_names.insert(k);
+        }
+        for &k in &[
+            "PATH",
+            "PATHEXT",
+            "HOME",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "CLOUDFLARE_API_KEY",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "CLOUDFLARE_GATEWAY_ID",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_PROFILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_CONFIG_FILE",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GCLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            aperture::BASE_URL_ENV,
+            omniroute::ENV_SERVER_URL,
+            config::ENV_AGENT_DIR,
+        ] {
+            env_names.insert(k);
+        }
+        let mut captured_env: BTreeMap<String, String> = BTreeMap::new();
+        for name in env_names {
+            if let Some(val) = environment_value(&self.environment, name) {
+                captured_env.insert(name.to_owned(), val);
+            }
+        }
+        let mut adc_existing: BTreeSet<PathBuf> = BTreeSet::new();
+        if let Some(adc_path) = captured_env
+            .get("GOOGLE_APPLICATION_CREDENTIALS")
+            .filter(|p| !p.is_empty())
+        {
+            let p = PathBuf::from(adc_path);
+            if (self.file_exists)(&p) {
+                adc_existing.insert(p);
+            }
+        }
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("gcloud")
+                .join("application_default_credentials.json");
+            if (self.file_exists)(&p) {
+                adc_existing.insert(p);
+            }
+        }
+        let captured_env = Arc::new(captured_env);
+        let adc_existing = Arc::new(adc_existing);
+        let snap_env: EnvironmentLookup =
+            Arc::new(move |name: &str| captured_env.get(name).cloned());
+        let snap_exists: FileExists = Arc::new(move |path: &Path| adc_existing.contains(path));
+        Self {
+            data: self.data,
+            credentials: self.credentials.clone(),
+            environment: snap_env,
+            file_exists: snap_exists,
+            credential_warning: Arc::clone(&self.credential_warning),
+            dynamic_paths: self.dynamic_paths.clone(),
+            dynamic: Arc::clone(&self.dynamic),
+        }
     }
 
     /// Returns raw protocol compatibility metadata for one model.

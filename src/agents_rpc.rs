@@ -346,7 +346,9 @@ impl Connection {
     /// stays.
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
-        *lock(&self.writer) = Box::new(std::io::sink());
+        // R26-P1-13: Swap and drop the displaced writer strictly OUTSIDE `self.writer`!
+        let prev_writer = std::mem::replace(&mut *lock(&self.writer), Box::new(std::io::sink()));
+        drop(prev_writer);
         if let Some(mut child) = lock(&self.child).take() {
             thread::spawn(move || {
                 for _ in 0..20 {

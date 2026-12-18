@@ -1054,6 +1054,12 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        // Wizard #5: Route bracketed paste events to the active setup wizard so
+        // pasted paths or model search queries never leak into the hidden composer.
+        if let Some(wizard) = self.setup_wizard.as_mut() {
+            wizard.handle_paste(&crate::markdown::sanitize_terminal_text(text));
+            return;
+        }
         if let Some(panel) = self.auto_panel.as_mut() {
             panel.paste(&crate::markdown::sanitize_terminal_text(text));
             return;
@@ -1570,6 +1576,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         "Inspect provider failover status, test, approve, or restore original team",
         false,
     ),
+    (
+        "/scope",
+        "Inspect or authorize mission scope & roadmap progression",
+        false,
+    ),
     ("/system", "Show or replace system prompt", false),
     ("/exit", "Exit GoshCoder", true),
     ("/quit", "Exit GoshCoder", true),
@@ -1685,6 +1696,43 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                     "Restore the original configured engineering team safely",
                     true,
                 ),
+            ],
+        ),
+        (
+            "/scope ",
+            &[
+                (
+                    "status",
+                    "Show authorized mission scope, roadmap integrity, and pending scope decisions",
+                    true,
+                ),
+                (
+                    "authorize",
+                    "Explicitly authorize a mission roadmap (e.g. /scope authorize ROADMAP.md)",
+                    false,
+                ),
+                (
+                    "approve-action",
+                    "Approve this pending action only (persisted)",
+                    true,
+                ),
+                (
+                    "approve-phase",
+                    "Approve this roadmap phase (persisted)",
+                    true,
+                ),
+                (
+                    "approve-roadmap",
+                    "Approve progression through the existing roadmap (persisted)",
+                    true,
+                ),
+                ("reject", "Reject the proposed scope expansion", true),
+                (
+                    "pause",
+                    "Keep the mission paused pending scope decision",
+                    true,
+                ),
+                ("policy", "Change mission scope autonomy policy", false),
             ],
         ),
         (

@@ -428,7 +428,9 @@ pub struct PlannerRuntime {
     /// tools registered after startup (gateway connectors) survive every
     /// phase-specific rebuild instead of being unregistered by the next one.
     normal_tools: Arc<Mutex<Vec<agent::Tool>>>,
-    base_system_prompt: Arc<Mutex<String>>,
+    /// R37-P0-06: Stores `(prompt_generation, base_prompt)` so stale pre-revocation updates can
+    /// neither overwrite `base_system_prompt` nor publish to `Agent`.
+    base_system_prompt: Arc<Mutex<(u64, String)>>,
     reviewer: Arc<dyn plannotator::Reviewer>,
     notices: SessionNoticeSender,
     persistence: Arc<Persistence>,
@@ -565,7 +567,8 @@ impl PlannerRuntime {
         }
 
         let agent = runtime.agent().clone();
-        let base_system_prompt = Arc::new(Mutex::new(base_system_prompt));
+        let init_gen = agent.current_prompt_generation();
+        let base_system_prompt = Arc::new(Mutex::new((init_gen, base_system_prompt)));
         let normal_tools = Arc::new(Mutex::new(normal_tools));
         let subscription = planner_subscription(
             &agent,
@@ -646,7 +649,13 @@ impl PlannerRuntime {
 
     /// Replaces the base prompt while retaining the current planner suffix.
     pub fn set_base_system_prompt(&self, prompt: impl Into<String>) {
-        *lock(&self.base_system_prompt) = prompt.into();
+        let prompt_gen = self.agent.current_prompt_generation();
+        {
+            let mut slot = lock(&self.base_system_prompt);
+            if prompt_gen >= slot.0 {
+                *slot = (prompt_gen, prompt.into());
+            }
+        }
         self.sync_agent();
     }
 
@@ -660,10 +669,43 @@ impl PlannerRuntime {
         let base_system_prompt = Arc::clone(&self.base_system_prompt);
         let persistence = Arc::clone(&self.persistence);
         Arc::new(move |prompt| {
-            *lock(&base_system_prompt) = prompt;
+            let prompt_gen = agent.current_prompt_generation();
+            {
+                let mut slot = lock(&base_system_prompt);
+                if prompt_gen >= slot.0 {
+                    *slot = (prompt_gen, prompt);
+                }
+            }
             persistence.adopt_external_change(&manager);
             let snapshot = lock(&normal_tools).clone();
             sync_agent(&agent, &manager, &snapshot, &base_system_prompt);
+        })
+    }
+
+    /// R37-P0-06: Generation-stamped base-prompt updater enforcing strict monotonic ordering across
+    /// Advisor, Planner, Ralph, and `Agent`.
+    #[must_use]
+    pub(crate) fn base_prompt_setter_versioned(&self) -> Arc<dyn Fn(u64, String) + Send + Sync> {
+        let agent = self.agent.clone();
+        let manager = self.manager.clone();
+        let normal_tools = Arc::clone(&self.normal_tools);
+        let base_system_prompt = Arc::clone(&self.base_system_prompt);
+        let persistence = Arc::clone(&self.persistence);
+        Arc::new(move |prompt_gen, prompt| {
+            let accepted = {
+                let mut slot = lock(&base_system_prompt);
+                if prompt_gen >= slot.0 {
+                    *slot = (prompt_gen, prompt);
+                    true
+                } else {
+                    false
+                }
+            };
+            if accepted {
+                persistence.adopt_external_change(&manager);
+                let snapshot = lock(&normal_tools).clone();
+                sync_agent(&agent, &manager, &snapshot, &base_system_prompt);
+            }
         })
     }
 
@@ -765,7 +807,31 @@ impl PlannerRuntime {
         Arc::new(move |base_system_prompt| {
             persistence.adopt_external_change(&manager);
             let snapshot = lock(&normal_tools).clone();
-            sync_agent_with_base(&agent, &manager, &snapshot, &base_system_prompt);
+            let prompt_gen = agent.current_prompt_generation();
+            let _ = sync_agent_with_base_gen(
+                &agent,
+                &manager,
+                &snapshot,
+                prompt_gen,
+                &base_system_prompt,
+            );
+        })
+    }
+
+    /// R37-P0-06: Generation-stamped prompt synchronizer for Ralph so a stale Ralph snapshot
+    /// cannot resurrect revoked project instructions through Planner onto `Agent`.
+    #[must_use]
+    pub(crate) fn system_prompt_sync_versioned(
+        &self,
+    ) -> Arc<dyn Fn(u64, String) -> bool + Send + Sync> {
+        let agent = self.agent.clone();
+        let manager = self.manager.clone();
+        let normal_tools = Arc::clone(&self.normal_tools);
+        let persistence = Arc::clone(&self.persistence);
+        Arc::new(move |prompt_gen, base_system_prompt| {
+            persistence.adopt_external_change(&manager);
+            let snapshot = lock(&normal_tools).clone();
+            sync_agent_with_base_gen(&agent, &manager, &snapshot, prompt_gen, &base_system_prompt)
         })
     }
 }
@@ -804,7 +870,7 @@ fn planner_subscription(
     agent: &agent::Agent,
     manager: plannotator::Manager,
     normal_tools: Arc<Mutex<Vec<agent::Tool>>>,
-    base_system_prompt: Arc<Mutex<String>>,
+    base_system_prompt: Arc<Mutex<(u64, String)>>,
     persistence: Arc<Persistence>,
     notices: SessionNoticeSender,
 ) -> agent::Subscription {
@@ -977,10 +1043,21 @@ fn sync_agent(
     agent: &agent::Agent,
     manager: &plannotator::Manager,
     normal_tools: &[agent::Tool],
-    base_system_prompt: &Arc<Mutex<String>>,
+    base_system_prompt: &Arc<Mutex<(u64, String)>>,
 ) {
-    let base = lock(base_system_prompt).clone();
-    sync_agent_with_base(agent, manager, normal_tools, &base);
+    // R37-P0-06: Publish strictly with the generation stamped onto `base_system_prompt`. If a
+    // newer trust revocation superseded this generation, retry with any newer stored base prompt;
+    // never overwrite `agent` with a stale pre-revocation prompt!
+    for _ in 0..4 {
+        let (prompt_gen, base) = lock(base_system_prompt).clone();
+        if sync_agent_with_base_gen(agent, manager, normal_tools, prompt_gen, &base) {
+            return;
+        }
+        let next_gen = lock(base_system_prompt).0;
+        if next_gen <= prompt_gen {
+            return;
+        }
+    }
 }
 
 fn sync_agent_with_base(
@@ -989,8 +1066,21 @@ fn sync_agent_with_base(
     normal_tools: &[agent::Tool],
     base_system_prompt: &str,
 ) {
-    agent.set_system_prompt(manager.prompt(base_system_prompt));
+    let prompt_gen = agent.current_prompt_generation();
+    let _ = sync_agent_with_base_gen(agent, manager, normal_tools, prompt_gen, base_system_prompt);
+}
+
+fn sync_agent_with_base_gen(
+    agent: &agent::Agent,
+    manager: &plannotator::Manager,
+    normal_tools: &[agent::Tool],
+    generation: u64,
+    base_system_prompt: &str,
+) -> bool {
+    let applied =
+        agent.set_system_prompt_for_generation(generation, manager.prompt(base_system_prompt));
     agent.set_tools(planner_tools(manager, normal_tools));
+    applied
 }
 
 /// The tools for the current phase. A phase only ever narrows the session's

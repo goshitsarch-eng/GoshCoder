@@ -37,6 +37,77 @@ use sha2::{Digest, Sha256};
 
 static SEQ: AtomicU32 = AtomicU32::new(1);
 
+fn canonical_audit_content_hash(audit: &Value) -> String {
+    let str_field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let str_vec = |v: &Value, k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let confirmed: Vec<Value> = audit
+        .get("confirmedFindings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    json!({
+                        "findingId": str_field(f, "findingId"),
+                        "severity": str_field(f, "severity"),
+                        "summary": str_field(f, "summary"),
+                        "affectedComponents": str_vec(f, "affectedComponents"),
+                        "evidence": str_field(f, "evidence"),
+                        "requiredCorrectiveWork": str_field(f, "requiredCorrectiveWork"),
+                        "verificationRequirements": str_vec(f, "verificationRequirements"),
+                        "confirmed": f.get("confirmed").and_then(Value::as_bool).unwrap_or(true),
+                        "blocking": f.get("blocking").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let suspected: Vec<Value> = audit
+        .get("suspectedFindings")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    json!({
+                        "findingId": str_field(f, "findingId"),
+                        "severity": str_field(f, "severity"),
+                        "summary": str_field(f, "summary"),
+                        "affectedComponents": str_vec(f, "affectedComponents"),
+                        "evidence": str_field(f, "evidence"),
+                        "requiredCorrectiveWork": str_field(f, "requiredCorrectiveWork"),
+                        "verificationRequirements": str_vec(f, "verificationRequirements"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let canonical = json!({
+        "auditId": str_field(audit, "auditId"),
+        "stage": audit.get("stage").and_then(Value::as_u64).unwrap_or(1) as u8,
+        "sourceRevision": str_field(audit, "sourceRevision"),
+        "status": str_field(audit, "status"),
+        "requiresHardening": audit.get("requiresHardening").and_then(Value::as_bool).unwrap_or(false),
+        "scopeReviewed": str_vec(audit, "scopeReviewed"),
+        "confirmedFindings": confirmed,
+        "suspectedFindings": suspected,
+        "roadmapRecommendations": str_vec(audit, "roadmapRecommendations"),
+        "requiredCorrectiveWork": str_vec(audit, "requiredCorrectiveWork"),
+        "verificationRequirements": str_vec(audit, "verificationRequirements"),
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn goshcoder_bin() -> PathBuf {
     std::env::var_os("GOSHCODER_TEST_BIN")
         .map(PathBuf::from)
@@ -1446,7 +1517,7 @@ fn build_exact_goshdos_235_state(source_rev: &str) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut out = json!({
         "schemaVersion": 1,
         "taskId": 1,
         "mode": "full",
@@ -1617,7 +1688,14 @@ fn build_exact_goshdos_235_state(source_rev: &str) -> Value {
                 "rationale": "deterministic policy action: enter mandatory hardening (5 unresolved blocking audit finding(s)); user profile override -> audit"
             }
         ]
-    })
+    });
+    let s2_hash = canonical_audit_content_hash(&out["activeAudit"]);
+    out["activeAudit"]["contentHash"] = json!(s2_hash);
+    out["activeAudit"]["advisorApproval"]["contentHash"] = json!(s2_hash);
+    let s1_hash = canonical_audit_content_hash(&out["auditStage1Result"]);
+    out["auditStage1Result"]["contentHash"] = json!(s1_hash);
+    out["auditStage1Result"]["advisorApproval"]["contentHash"] = json!(s1_hash);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,7 +1823,21 @@ fn s01_s02_s03_s16_s33_atomic_stage2_to_hardening_and_assisted_to_full_auto() {
     sb2.write_codex_config("model = \"gpt-6.3-astra\"\n");
     sb2.write_session_jsonl("s-assisted", "codex-cli", "default", "xhigh");
     let head2 = sb2.git_head();
-    let payload_hash = "s02-stage2-hash";
+    let mut active_audit_s02 = json!({
+        "auditId": "audit-1-1",
+        "stage": 2,
+        "revisionNumber": 1,
+        "sourceRevision": head2,
+        "submittedVia": "fenced-json",
+        "status": "completed-with-confirmed-findings",
+        "requiresHardening": true,
+        "confirmedFindings": [{"findingId": "F-01", "severity": "critical", "summary": "Bug", "affectedComponents": ["src/nvme.rs"], "evidence": "src/nvme.rs:1", "requiredCorrectiveWork": "Fix", "verificationRequirements": ["sh tests.sh"], "blocking": true}],
+        "advisorApproval": {"auditId": "audit-1-1", "stage": 2, "resultRevision": 1, "contentHash": "", "advisorIdentity": "claude-code/opus", "consultationId": 2, "reviewPurpose": "audit-stage-2-review", "verdict": "proceed", "timestampMs": 1797184400000i64},
+        "contentHash": ""
+    });
+    let payload_hash = canonical_audit_content_hash(&active_audit_s02);
+    active_audit_s02["contentHash"] = json!(payload_hash);
+    active_audit_s02["advisorApproval"]["contentHash"] = json!(payload_hash);
     sb2.write_auto_state(&json!({
         "schemaVersion": 1,
         "taskId": 1,
@@ -1771,18 +1863,7 @@ fn s01_s02_s03_s16_s33_atomic_stage2_to_hardening_and_assisted_to_full_auto() {
                 "rationale": "Enter mandatory hardening with hardening profile."
             }
         },
-        "activeAudit": {
-            "auditId": "audit-1-1",
-            "stage": 2,
-            "revisionNumber": 1,
-            "sourceRevision": head2,
-            "submittedVia": "fenced-json",
-            "status": "completed-with-confirmed-findings",
-            "requiresHardening": true,
-            "confirmedFindings": [{"findingId": "F-01", "severity": "critical", "summary": "Bug", "affectedComponents": ["src/nvme.rs"], "evidence": "src/nvme.rs:1", "requiredCorrectiveWork": "Fix", "verificationRequirements": ["sh tests.sh"], "blocking": true}],
-            "advisorApproval": {"auditId": "audit-1-1", "stage": 2, "resultRevision": 1, "contentHash": payload_hash, "advisorIdentity": "claude-code/opus", "consultationId": 2, "reviewPurpose": "audit-stage-2-review", "verdict": "proceed", "timestampMs": 1797184400000i64},
-            "contentHash": payload_hash
-        }
+        "activeAudit": active_audit_s02
     }));
     let (ok_app, out_app, err_app) = sb2.run_cli(&["auto", "approve"], &envs);
     assert!(ok_app, "S02 /auto approve failed:\n{out_app}\n{err_app}");
@@ -2154,6 +2235,9 @@ fn s12_s13_s14_s39_crash_recovery_mismatched_profile_and_deterministic_confidenc
         "stage": "handover-validated"
     });
     sb.write_auto_state(&pre_crash);
+    // R22-P1-05: Read-only `auto status` preserves disk; write-capable `auto history` runs startup recovery!
+    let (ok12_rec, out12_rec, err12_rec) = sb.run_cli(&["auto", "history"], &envs);
+    assert!(ok12_rec, "S12 recovery failed: {out12_rec} {err12_rec}");
     let (ok12, out12, err12) = sb.run_cli(&["auto", "status"], &envs);
     assert!(ok12, "S12 status failed: {out12} {err12}");
     let st12 = sb.read_auto_state();
@@ -2494,7 +2578,7 @@ fn s22_s23_s24_s25_s26_s27_s28_s29_s30_advisor_timeout_substitution_cooldown_and
             "status": "completed-with-confirmed-findings",
             "requiresHardening": true,
             "confirmedFindings": [{"findingId": "F-01", "severity": "critical", "summary": "Bug", "affectedComponents": ["src/nvme.rs"], "evidence": "src/nvme.rs:1", "requiredCorrectiveWork": "Fix", "verificationRequirements": ["sh tests.sh"], "blocking": true, "resolved": true}],
-            "contentHash": "hash-s23"
+            "contentHash": ""
         }
     }));
     let envs_unauth = [
@@ -2559,7 +2643,7 @@ fn s22_s23_s24_s25_s26_s27_s28_s29_s30_advisor_timeout_substitution_cooldown_and
             "status": "completed-with-confirmed-findings",
             "requiresHardening": true,
             "confirmedFindings": [{"findingId": "F-01", "severity": "critical", "summary": "Bug", "affectedComponents": ["src/nvme.rs"], "evidence": "src/nvme.rs:1", "requiredCorrectiveWork": "Fix", "verificationRequirements": ["sh tests.sh"], "blocking": true, "resolved": false}],
-            "contentHash": "hash-s24"
+            "contentHash": ""
         }
     }));
     let envs_auth = [

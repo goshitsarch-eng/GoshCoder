@@ -696,6 +696,23 @@ pub struct DecisionUsage {
     /// (computed from documented TypeSafe input token pricing: $0.042/M input, $0 output).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    /// R20-P0-07: Unique attempt IDs settled durably for this decision evaluation so
+    /// ordinary recording deduplicates cleanly against startup/flush reconciliation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_attempt_ids: Vec<String>,
+}
+
+/// Identity and usage captured for ONE executed HTTP decision attempt (R20-P0-07).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DecisionAttemptUsage {
+    pub attempt_id: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub metered_cost_usd: f64,
+    pub succeeded: bool,
 }
 
 impl DecisionUsage {
@@ -755,6 +772,9 @@ pub enum DecisionError {
     Timeout(String),
     Transport(String),
     MalformedResponse(String),
+    /// R10-04: Durable decision-attempt budget persistence failed — must pause immediately
+    /// ahead of any failover or failure-retention policy.
+    AccountingPersistence(String),
     Cancelled,
 }
 
@@ -780,6 +800,7 @@ impl DecisionError {
             Self::Timeout(_) => "timeout",
             Self::Transport(_) => "transport",
             Self::MalformedResponse(_) => "malformed-response",
+            Self::AccountingPersistence(_) => "accounting-persistence",
             Self::Cancelled => "cancelled",
         }
     }
@@ -808,6 +829,9 @@ impl fmt::Display for DecisionError {
             Self::MalformedResponse(msg) => {
                 write!(formatter, "malformed decision response: {msg}")
             }
+            Self::AccountingPersistence(msg) => {
+                write!(formatter, "{msg}")
+            }
             Self::Cancelled => formatter.write_str("decision request cancelled"),
         }
     }
@@ -834,6 +858,22 @@ pub trait DecisionBackend: Send + Sync {
     fn list_models(&self, cancel: &CancellationToken) -> Result<Vec<DecisionModelInfo>>;
 
     fn provider_label(&self) -> String;
+
+    /// Canonical executing provider identifier (e.g. `"typesafe"`, `"openrouter"`)
+    /// so usage accounting attributes cost to the actual executing backend even
+    /// when a response omits the optional `provider` metadata field (N04).
+    fn provider_id(&self) -> String {
+        let label = self.provider_label();
+        label
+            .split('/')
+            .next()
+            .unwrap_or(&label)
+            .split('-')
+            .next()
+            .unwrap_or(&label)
+            .trim()
+            .to_ascii_lowercase()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,7 +1594,37 @@ fn parse_usage(raw: Option<&Value>, provider: DecisionProvider) -> Result<Decisi
         cached_tokens,
         reported_cost_usd,
         estimated_cost_usd,
+        settled_attempt_ids: Vec::new(),
     })
+}
+
+/// R21-P1-04: Best-effort extraction of `(provider, model, usage)` from an HTTP 2xx JSON
+/// response body whose `answers` failed schema validation, so known incurred tokens and
+/// metered spend are still settled durably instead of being journaled as zero!
+fn extract_best_effort_usage(
+    body: &[u8],
+    provider: DecisionProvider,
+) -> (Option<String>, Option<String>, DecisionUsage) {
+    let Ok(root) = serde_json::from_slice::<Value>(body) else {
+        return (None, None, DecisionUsage::default());
+    };
+    let Some(obj) = root.as_object() else {
+        return (None, None, DecisionUsage::default());
+    };
+    let resp_provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let resp_model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let usage = parse_usage(obj.get("usage"), provider).unwrap_or_default();
+    (resp_provider, resp_model, usage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,6 +1661,73 @@ impl Default for HttpJevConfig {
     }
 }
 
+/// RAII lease released automatically when a reserved HTTP decision attempt ends (R10-04, R20-P0-07).
+/// Calling [`Self::settle`] atomically transfers the in-flight reservation into the durable
+/// identity-keyed decision-attempt journal and unsettled ledger so concurrent evaluations
+/// cannot race past ceilings and persistence failures / restarts never lose decision expenditure.
+#[allow(clippy::type_complexity)]
+pub struct DecisionBudgetLease(
+    Option<
+        Box<dyn FnOnce(Option<&DecisionAttemptUsage>) -> std::result::Result<(), String> + Send>,
+    >,
+);
+
+impl DecisionBudgetLease {
+    pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(move |_usage| {
+            release();
+            Ok(())
+        })))
+    }
+
+    pub fn new_with_settlement(
+        finish: impl FnOnce(Option<&DecisionAttemptUsage>) -> std::result::Result<(), String>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self(Some(Box::new(finish)))
+    }
+
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    pub fn settle(
+        mut self,
+        usage: Option<&DecisionAttemptUsage>,
+    ) -> std::result::Result<(), String> {
+        if let Some(finish) = self.0.take() {
+            finish(usage)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for DecisionBudgetLease {
+    fn drop(&mut self) {
+        if let Some(finish) = self.0.take() {
+            let _ = finish(None);
+        }
+    }
+}
+
+/// Optional per-attempt budget/reservation callback invoked before retry attempts
+/// (`attempt > 1`) in [`HttpJevBackend`] so HTTP retries never silently exceed
+/// task/session decision call caps (R8-06).
+pub type DecisionAttemptGate = Arc<dyn Fn(u32) -> std::result::Result<(), String> + Send + Sync>;
+
+/// Atomic per-attempt reservation callback invoked BEFORE EVERY HTTP send (`attempt >= 1`),
+/// holding a [`DecisionBudgetLease`] for the duration of the request + retry sequence so
+/// concurrent sends cannot slip past call or spend ceilings (R10-04).
+pub type DecisionAttemptReserver =
+    Arc<dyn Fn(u32) -> std::result::Result<DecisionBudgetLease, String> + Send + Sync>;
+
+/// Callback invoked BEFORE returning when an HTTP decision sequence fails after executing
+/// one or more provider requests, durably committing the settled failed attempt IDs (R10-04, R20-P0-07).
+pub type DecisionFailedAttemptsRecorder =
+    Arc<dyn Fn(&str, &str, u32, &[String]) -> std::result::Result<(), String> + Send + Sync>;
+
 /// Concrete HTTP decision backend speaking TypeSafe `/v1/systemone` and
 /// OpenRouter `/api/alpha/decisions` & `/api/v1/systemone`.
 pub struct HttpJevBackend {
@@ -1598,6 +1735,9 @@ pub struct HttpJevBackend {
     catalog: Catalog,
     client: Client,
     redactor: Redactor,
+    attempt_gate: Option<DecisionAttemptGate>,
+    attempt_reserver: Option<DecisionAttemptReserver>,
+    failed_attempts_recorder: Option<DecisionFailedAttemptsRecorder>,
 }
 
 impl HttpJevBackend {
@@ -1618,7 +1758,31 @@ impl HttpJevBackend {
             catalog,
             client,
             redactor,
+            attempt_gate: None,
+            attempt_reserver: None,
+            failed_attempts_recorder: None,
         })
+    }
+
+    /// Attaches a per-attempt budget reservation gate enforced before every HTTP retry attempt.
+    pub fn with_attempt_gate(mut self, gate: DecisionAttemptGate) -> Self {
+        self.attempt_gate = Some(gate);
+        self
+    }
+
+    /// Attaches an atomic per-attempt budget reserver invoked before every HTTP send (R10-04).
+    pub fn with_attempt_reserver(mut self, reserver: DecisionAttemptReserver) -> Self {
+        self.attempt_reserver = Some(reserver);
+        self
+    }
+
+    /// Attaches a durable failed-attempt recorder invoked before leases drop on error (R10-04).
+    pub fn with_failed_attempts_recorder(
+        mut self,
+        recorder: DecisionFailedAttemptsRecorder,
+    ) -> Self {
+        self.failed_attempts_recorder = Some(recorder);
+        self
     }
 
     /// Resolves the pinned bearer token for the configured decision provider.
@@ -1681,9 +1845,9 @@ impl HttpJevBackend {
         headers: &HeaderMap,
         body: Vec<u8>,
         cancel: &CancellationToken,
-    ) -> Result<(u16, HeaderMap, Vec<u8>)> {
+    ) -> (bool, Result<(u16, HeaderMap, Vec<u8>)>) {
         if cancel.is_cancelled() {
-            return Err(DecisionError::Cancelled);
+            return (false, Err(DecisionError::Cancelled));
         }
         let client = self.client.clone();
         let url = url.to_owned();
@@ -1724,22 +1888,28 @@ impl HttpJevBackend {
         let deadline = Instant::now() + self.config.timeout + Duration::from_secs(2);
         loop {
             if cancel.is_cancelled() {
-                return Err(DecisionError::Cancelled);
+                return (true, Err(DecisionError::Cancelled));
             }
             match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
-                Ok(result) => return result,
+                Ok(result) => return (true, result),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
-                        return Err(DecisionError::Timeout(format!(
-                            "no response within {}s",
-                            self.config.timeout.as_secs()
-                        )));
+                        return (
+                            true,
+                            Err(DecisionError::Timeout(format!(
+                                "no response within {}s",
+                                self.config.timeout.as_secs()
+                            ))),
+                        );
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(DecisionError::Transport(
-                        "HTTP worker thread terminated unexpectedly".to_owned(),
-                    ));
+                    return (
+                        true,
+                        Err(DecisionError::Transport(
+                            "HTTP worker thread terminated unexpectedly".to_owned(),
+                        )),
+                    );
                 }
             }
         }
@@ -1782,7 +1952,7 @@ impl DecisionBackend for HttpJevBackend {
         let headers = self.build_headers(&api_key)?;
 
         let mut payload = Map::new();
-        payload.insert("model".to_owned(), Value::String(model));
+        payload.insert("model".to_owned(), Value::String(model.clone()));
         payload.insert("state".to_owned(), redacted_request.state);
         payload.insert(
             "questions".to_owned(),
@@ -1814,42 +1984,215 @@ impl DecisionBackend for HttpJevBackend {
         let max_retries = self.config.max_retries.min(MAX_DECISION_RETRIES);
         let started = Instant::now();
         let mut attempt = 0u32;
+        let mut executed_attempts = 0u32;
+        let mut settled_attempt_ids: Vec<String> = Vec::new();
+        // R10-04 + R20-P0-07: Propagate any durable failed-attempt persistence error so
+        // `RetainCurrent` can NEVER silently proceed after durable decision-budget loss!
+        let record_failed = |executed: u32, settled_ids: &[String]| -> Option<String> {
+            if executed > 0
+                && let Some(ref rec) = self.failed_attempts_recorder
+            {
+                return rec(
+                    self.config.provider.catalog_provider_id(),
+                    &model,
+                    executed,
+                    settled_ids,
+                )
+                .err();
+            }
+            None
+        };
+        let attach_persist_err =
+            |err: DecisionError, persist_err: Option<String>| -> DecisionError {
+                match persist_err {
+                    Some(pe) => DecisionError::AccountingPersistence(format!(
+                        "{err} [Recovery required: failed persisting decision attempt budget: {pe}]"
+                    )),
+                    None => err,
+                }
+            };
         loop {
+            if cancel.is_cancelled() {
+                let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                return Err(attach_persist_err(DecisionError::Cancelled, pe));
+            }
             attempt += 1;
-            let outcome = self.send_once(&endpoint, &headers, body_bytes.clone(), cancel);
+            let mut current_lease: Option<DecisionBudgetLease> = None;
+            if let Some(ref reserver) = self.attempt_reserver {
+                match reserver(attempt) {
+                    Ok(lease) => current_lease = Some(lease),
+                    Err(reason) => {
+                        let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                        return Err(attach_persist_err(
+                            DecisionError::Configuration(format!(
+                                "decision attempt #{attempt} blocked by budget gate: {reason}"
+                            )),
+                            pe,
+                        ));
+                    }
+                }
+            } else if attempt > 1
+                && let Some(ref gate) = self.attempt_gate
+                && let Err(reason) = gate(attempt)
+            {
+                let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                return Err(attach_persist_err(
+                    DecisionError::Configuration(format!(
+                        "decision retry attempt #{attempt} blocked by budget gate: {reason}"
+                    )),
+                    pe,
+                ));
+            }
+            if cancel.is_cancelled() {
+                drop(current_lease);
+                let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                return Err(attach_persist_err(DecisionError::Cancelled, pe));
+            }
+            let (dispatched, outcome) =
+                self.send_once(&endpoint, &headers, body_bytes.clone(), cancel);
+            if !dispatched {
+                // R21-P1-04: Cancelled BEFORE spawning the HTTP worker — release lease
+                // without counting or settling an unsent attempt!
+                drop(current_lease);
+                let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                return Err(attach_persist_err(DecisionError::Cancelled, pe));
+            }
+            executed_attempts += 1;
+            let attempt_id = uuid::Uuid::now_v7().to_string();
             match outcome {
                 Ok((status, resp_headers, resp_body)) if (200..300).contains(&status) => {
-                    validate_json_content_type(&resp_headers)?;
-                    let elapsed = started.elapsed().as_millis() as u64;
-                    return parse_and_validate_response(
-                        &resp_body,
-                        &request.questions,
-                        self.config.provider,
-                        elapsed,
-                        attempt,
-                    );
+                    let parsed = validate_json_content_type(&resp_headers).and_then(|()| {
+                        let elapsed = started.elapsed().as_millis() as u64;
+                        parse_and_validate_response(
+                            &resp_body,
+                            &request.questions,
+                            self.config.provider,
+                            elapsed,
+                            attempt,
+                        )
+                    });
+                    return match parsed {
+                        Ok(mut resp) => {
+                            // R10-04 + R20-P0-07: Atomically settle this executed attempt with
+                            // its exact provider, model, token counts, and metered cost into the
+                            // durable decision-attempt journal BEFORE returning!
+                            let eff_provider = resp
+                                .provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| self.config.provider.catalog_provider_id())
+                                .to_owned();
+                            let eff_model = if resp.model.trim().is_empty() {
+                                model.clone()
+                            } else {
+                                resp.model.trim().to_owned()
+                            };
+                            let att_usage = DecisionAttemptUsage {
+                                attempt_id: attempt_id.clone(),
+                                provider: eff_provider,
+                                model: eff_model,
+                                input_tokens: resp.usage.input_tokens,
+                                output_tokens: resp.usage.output_tokens,
+                                metered_cost_usd: resp.usage.effective_cost_usd(),
+                                succeeded: true,
+                            };
+                            if let Some(lease) = current_lease.take()
+                                && let Err(pe) = lease.settle(Some(&att_usage))
+                            {
+                                return Err(DecisionError::AccountingPersistence(format!(
+                                    "Recovery required: failed durably settling decision attempt: {pe}"
+                                )));
+                            }
+                            settled_attempt_ids.push(attempt_id);
+                            resp.usage.settled_attempt_ids = settled_attempt_ids;
+                            Ok(resp)
+                        }
+                        Err(err) => {
+                            // R21-P1-04: Preserve any known usage/cost reported in an HTTP 2xx
+                            // body even when `answers` failed schema validation!
+                            let (best_prov, best_model, best_usage) =
+                                extract_best_effort_usage(&resp_body, self.config.provider);
+                            let failed_usage = DecisionAttemptUsage {
+                                attempt_id: attempt_id.clone(),
+                                provider: best_prov.unwrap_or_else(|| {
+                                    self.config.provider.catalog_provider_id().to_owned()
+                                }),
+                                model: best_model.unwrap_or_else(|| model.clone()),
+                                input_tokens: best_usage.input_tokens,
+                                output_tokens: best_usage.output_tokens,
+                                metered_cost_usd: best_usage.effective_cost_usd(),
+                                succeeded: false,
+                            };
+                            let settle_err = current_lease
+                                .take()
+                                .and_then(|lease| lease.settle(Some(&failed_usage)).err());
+                            settled_attempt_ids.push(attempt_id);
+                            if let Some(pe) = settle_err {
+                                return Err(attach_persist_err(err, Some(pe)));
+                            }
+                            let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                            Err(attach_persist_err(err, pe))
+                        }
+                    };
                 }
                 Ok((status, resp_headers, resp_body)) => {
                     let error =
                         classify_http_error(status, &resp_headers, &resp_body, &self.redactor);
+                    let failed_usage = DecisionAttemptUsage {
+                        attempt_id: attempt_id.clone(),
+                        provider: self.config.provider.catalog_provider_id().to_owned(),
+                        model: model.clone(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        metered_cost_usd: 0.0,
+                        succeeded: false,
+                    };
+                    let settle_err = current_lease
+                        .take()
+                        .and_then(|lease| lease.settle(Some(&failed_usage)).err());
+                    settled_attempt_ids.push(attempt_id);
+                    if let Some(pe) = settle_err {
+                        return Err(attach_persist_err(error, Some(pe)));
+                    }
                     if error.is_retryable() && attempt <= max_retries {
                         let delay = retry_delay_for(&error, attempt);
                         if !sleep_cancellable(delay, cancel) {
-                            return Err(DecisionError::Cancelled);
+                            let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                            return Err(attach_persist_err(DecisionError::Cancelled, pe));
                         }
                         continue;
                     }
-                    return Err(error);
+                    let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                    return Err(attach_persist_err(error, pe));
                 }
                 Err(error) => {
+                    let failed_usage = DecisionAttemptUsage {
+                        attempt_id: attempt_id.clone(),
+                        provider: self.config.provider.catalog_provider_id().to_owned(),
+                        model: model.clone(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        metered_cost_usd: 0.0,
+                        succeeded: false,
+                    };
+                    let settle_err = current_lease
+                        .take()
+                        .and_then(|lease| lease.settle(Some(&failed_usage)).err());
+                    settled_attempt_ids.push(attempt_id);
+                    if let Some(pe) = settle_err {
+                        return Err(attach_persist_err(error, Some(pe)));
+                    }
                     if error.is_retryable() && attempt <= max_retries {
                         let delay = retry_delay_for(&error, attempt);
                         if !sleep_cancellable(delay, cancel) {
-                            return Err(DecisionError::Cancelled);
+                            let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                            return Err(attach_persist_err(DecisionError::Cancelled, pe));
                         }
                         continue;
                     }
-                    return Err(error);
+                    let pe = record_failed(executed_attempts, &settled_attempt_ids);
+                    return Err(attach_persist_err(error, pe));
                 }
             }
         }
@@ -1954,6 +2297,10 @@ impl DecisionBackend for HttpJevBackend {
             self.config.provider.as_str(),
             self.config.model.trim()
         )
+    }
+
+    fn provider_id(&self) -> String {
+        self.config.provider.as_str().to_owned()
     }
 }
 
@@ -2158,8 +2505,30 @@ impl DecisionEngine {
         self.backend.provider_label()
     }
 
+    /// Returns the actual executing backend's provider identifier (N04).
+    pub fn effective_provider_id(&self) -> String {
+        self.backend.provider_id()
+    }
+
     pub fn list_models(&self, cancel: &CancellationToken) -> Result<Vec<DecisionModelInfo>> {
         self.backend.list_models(cancel)
+    }
+
+    /// Checks the in-memory decision cache without invoking the underlying backend
+    /// or spending any decision budget (R6-07).
+    pub fn peek_cache(&self, request: &DecisionRequest) -> Option<DecisionResponse> {
+        if !self.cache_enabled {
+            return None;
+        }
+        // R19 Lock Cycle 3: Resolve backend provider_label BEFORE acquiring `self.cache`
+        // so a custom/reentrant backend querying `cache_len()` NEVER self-deadlocks!
+        let provider_label = self.backend.provider_label();
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = compute_cache_key(guard.epoch, &provider_label, request);
+        guard.get(&key)
     }
 
     pub fn evaluate(
@@ -2168,12 +2537,13 @@ impl DecisionEngine {
         cancel: &CancellationToken,
     ) -> Result<DecisionResponse> {
         let cache_lookup = if self.cache_enabled {
+            let provider_label = self.backend.provider_label();
             let guard = self
                 .cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let epoch = guard.epoch;
-            let key = compute_cache_key(epoch, &self.backend.provider_label(), request);
+            let key = compute_cache_key(epoch, &provider_label, request);
             if let Some(hit) = guard.get(&key) {
                 return Ok(hit);
             }
@@ -2182,7 +2552,16 @@ impl DecisionEngine {
             None
         };
 
-        let response = self.backend.evaluate(request, cancel)?;
+        let mut response = self.backend.evaluate(request, cancel)?;
+        if response
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            response.provider = Some(self.effective_provider_id());
+        }
         if let Some((captured_epoch, key)) = cache_lookup {
             let mut guard = self
                 .cache
@@ -2790,6 +3169,7 @@ mod tests {
                         cached_tokens: 0,
                         reported_cost_usd: None,
                         estimated_cost_usd: Some(0.0000042),
+                        settled_attempt_ids: Vec::new(),
                     },
                     duration_ms: 12,
                     attempts: 1,
@@ -3410,23 +3790,40 @@ mod tests {
         // Helper spawning a single-shot or multi-shot raw TCP server.
         let serve_raw = |raw_response: Vec<u8>, max_conns: usize, delay_ms: u64| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _ = listener.set_nonblocking(true);
             let addr = listener.local_addr().unwrap();
             let hits = Arc::new(AtomicUsize::new(0));
             let hits_bg = Arc::clone(&hits);
             let handle = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 for _ in 0..max_conns {
-                    if let Ok((mut stream, _)) = listener.accept() {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0u8; 4096];
-                        let _ = stream.read(&mut buf);
-                        hits_bg.fetch_add(1, Ordering::SeqCst);
-                        if delay_ms > 0 {
-                            std::thread::sleep(Duration::from_millis(delay_ms));
+                    let mut accepted = None;
+                    while std::time::Instant::now() < deadline {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                accepted = Some(stream);
+                                break;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
                         }
-                        if !raw_response.is_empty() {
-                            let _ = stream.write_all(&raw_response);
-                            let _ = stream.flush();
-                        }
+                    }
+                    let Some(mut stream) = accepted else {
+                        break;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    if !raw_response.is_empty() {
+                        let _ = stream.write_all(&raw_response);
+                        let _ = stream.flush();
                     }
                 }
             });

@@ -133,6 +133,12 @@ pub enum CommandOutcome {
         restart_audit: bool,
         resume: bool,
     },
+    /// R10-08: Explicit operator resolution for an indeterminate stage dispatch
+    /// (`/auto dispatch ack [id]` or `/auto dispatch replay [id]`).
+    ResolveDispatch {
+        dispatch_id: Option<String>,
+        replay: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -267,14 +273,12 @@ impl Panel {
                 .auto
                 .overview(&session.runtime, &session.advisor, session.ralph.as_ref());
         let history = session.auto.history();
-        let (has_project, project_trusted, has_project_overrides) = session.auto.with_store(|s| {
-            (
-                s.project_path().is_some(),
-                s.project_trusted(),
-                s.has_project_overrides(),
-            )
-        });
-        let scope = if project_trusted && has_project_overrides {
+        let (has_project, has_project_overrides) = session
+            .auto
+            .with_store(|s| (s.project_path().is_some(), s.has_project_overrides()));
+        let project_trusted = session.auto.effective_project_trusted();
+        let project_quarantined = session.auto.is_current_project_layer_quarantined();
+        let scope = if project_trusted && has_project_overrides && !project_quarantined {
             Scope::Project
         } else {
             Scope::Global
@@ -2766,12 +2770,12 @@ pub fn apply_edits(
     scope: Scope,
     edits: &[AutoEdit],
 ) -> Result<(), String> {
-    session.auto.edit_store(|store| {
+    session.auto.edit_store_detailed(scope, |store| {
         for edit in edits {
             match edit {
-                AutoEdit::Set(k, v) => store.set(scope, k, v.clone())?,
-                AutoEdit::Unset(k) => store.unset(scope, k)?,
-                AutoEdit::Clear => store.clear(scope)?,
+                AutoEdit::Set(k, v) => store.set_detailed(scope, k, v.clone())?,
+                AutoEdit::Unset(k) => store.unset_detailed(scope, k)?,
+                AutoEdit::Clear => store.clear_detailed(scope)?,
             }
         }
         Ok(())
@@ -3011,7 +3015,15 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             let reapply = args
                 .split_whitespace()
                 .any(|tok| matches!(tok, "--reapply-profile" | "--reapply" | "--reload-profile"));
-            if !reapply && session.auto.state_snapshot().pending_transition.is_some() {
+            // R49A1-F14: Never take the `ApprovePending` shortcut while forced safe mode, deferred
+            // startup, or a durability recovery fence is active — route through `ResumeAuto` so
+            // `resume_with_options` runs full safe-mode exit & CLI override restoration first!
+            if !reapply
+                && !session.auto.startup_safe_mode_forced()
+                && !session.auto.startup_writes_deferred()
+                && !session.auto.has_active_durability_fence()
+                && session.auto.state_snapshot().pending_transition.is_some()
+            {
                 session.auto.resume();
                 session.auto.sync_session_label(&session.runtime);
                 CommandOutcome::ApprovePending
@@ -3028,14 +3040,53 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
         },
         "override" => dispatch_override_subcommand(session, args),
         "audit" => dispatch_audit_subcommand(session, args),
-        "reset" => match args.to_ascii_lowercase().as_str() {
-            "" | "state" => {
-                session.auto.reset_state();
-                CommandOutcome::Message(
-                    "Auto Mode workspace lifecycle state, cache, and counters reset.".to_owned(),
-                )
+        "dispatch" => {
+            let mut parts = args.split_whitespace();
+            let action = parts.next().unwrap_or("").to_ascii_lowercase();
+            let dispatch_id = parts.next().map(str::to_owned);
+            if parts.next().is_some() {
+                return CommandOutcome::Error(
+                    "usage: /auto dispatch <ack|replay> [dispatch-id]".to_owned(),
+                );
             }
-            "config" => match session.auto.edit_store(|s| s.clear(Scope::Global)) {
+            match action.as_str() {
+                "ack" | "acknowledge" => CommandOutcome::ResolveDispatch {
+                    dispatch_id,
+                    replay: false,
+                },
+                "replay" => CommandOutcome::ResolveDispatch {
+                    dispatch_id,
+                    replay: true,
+                },
+                _ => CommandOutcome::Error(
+                    "usage: /auto dispatch <ack|replay> [dispatch-id]".to_owned(),
+                ),
+            }
+        }
+        "ralph" => {
+            let sub = args.trim().to_ascii_lowercase();
+            match sub.as_str() {
+                "accept-superseded" | "ack-superseded" => match session
+                    .auto
+                    .acknowledge_superseded_ralph_reconciliation(session.ralph.as_ref())
+                {
+                    Ok(msg) => CommandOutcome::Message(msg),
+                    Err(err) => CommandOutcome::Error(err),
+                },
+                _ => CommandOutcome::Error("usage: /auto ralph accept-superseded".to_owned()),
+            }
+        }
+        "reset" => match args.to_ascii_lowercase().as_str() {
+            "" | "state" => match session.auto.try_reset_state() {
+                Ok(()) => CommandOutcome::Message(
+                    "Auto Mode workspace lifecycle state, cache, and counters reset.".to_owned(),
+                ),
+                Err(err) => CommandOutcome::Error(err),
+            },
+            "config" => match session
+                .auto
+                .edit_store_detailed(Scope::Global, |s| s.clear_detailed(Scope::Global))
+            {
                 Ok(()) => CommandOutcome::Message(
                     "Cleared global Auto Mode configuration (returned to Manual default)."
                         .to_owned(),
@@ -3053,10 +3104,9 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             let val_raw = val_raw.trim();
             let val: Value =
                 serde_json::from_str(val_raw).unwrap_or_else(|_| Value::String(val_raw.to_owned()));
-            match session
-                .auto
-                .edit_store(|s| s.set(Scope::Global, key.trim(), val))
-            {
+            match session.auto.edit_store_detailed(Scope::Global, |s| {
+                s.set_detailed(Scope::Global, key.trim(), val)
+            }) {
                 Ok(()) => CommandOutcome::Message(format!("Saved Auto Mode setting `{key}`.")),
                 Err(err) => CommandOutcome::Error(err),
             }
@@ -3065,7 +3115,10 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
             if args.is_empty() {
                 return CommandOutcome::Error("usage: /auto unset <dotted.key>".to_owned());
             }
-            match session.auto.edit_store(|s| s.unset(Scope::Global, args)) {
+            match session
+                .auto
+                .edit_store_detailed(Scope::Global, |s| s.unset_detailed(Scope::Global, args))
+            {
                 Ok(()) => CommandOutcome::Message(format!("Removed Auto Mode setting `{args}`.")),
                 Err(err) => CommandOutcome::Error(err),
             }
@@ -3732,10 +3785,9 @@ fn dispatch_profiles_subcommand(
                 );
             }
 
-            match session
-                .auto
-                .edit_store(|s| s.upsert_profile(Scope::Global, profile))
-            {
+            match session.auto.edit_store_detailed(Scope::Global, |s| {
+                s.upsert_profile_detailed(Scope::Global, profile)
+            }) {
                 Ok(saved) => {
                     let mut summary = format!(
                         "Saved engineering profile {:?} (executor {} [{}], role {}, ralph={}, context={}",
@@ -3793,10 +3845,9 @@ fn dispatch_profiles_subcommand(
             if rest.is_empty() {
                 return CommandOutcome::Error("usage: /auto profiles rm <name>".to_owned());
             }
-            match session
-                .auto
-                .edit_store(|s| s.remove_profile(Scope::Global, rest))
-            {
+            match session.auto.edit_store_detailed(Scope::Global, |s| {
+                s.remove_profile_detailed(Scope::Global, rest)
+            }) {
                 Ok(true) => CommandOutcome::Message(format!("Removed profile {rest:?}.")),
                 Ok(false) => CommandOutcome::Error(format!("No profile named {rest:?}.")),
                 Err(err) => CommandOutcome::Error(err),
@@ -3912,10 +3963,9 @@ fn dispatch_rubric_subcommand(
                 require_audit: None,
                 escalation_profile: None,
             };
-            match session
-                .auto
-                .edit_store(|s| s.add_rubric_rule(Scope::Global, rule))
-            {
+            match session.auto.edit_store_detailed(Scope::Global, |s| {
+                s.add_rubric_rule_detailed(Scope::Global, rule)
+            }) {
                 Ok(()) => CommandOutcome::Message(format!(
                     "Added rubric rule {:?}: {} (L{}-L{}) -> profile {:?}.",
                     parts[0],
@@ -3931,10 +3981,9 @@ fn dispatch_rubric_subcommand(
             if rest.is_empty() {
                 return CommandOutcome::Error("usage: /auto rubric rm <rule-name>".to_owned());
             }
-            match session
-                .auto
-                .edit_store(|s| s.remove_rubric_rule(Scope::Global, rest))
-            {
+            match session.auto.edit_store_detailed(Scope::Global, |s| {
+                s.remove_rubric_rule_detailed(Scope::Global, rest)
+            }) {
                 Ok(true) => CommandOutcome::Message(format!("Removed rubric rule {rest:?}.")),
                 Ok(false) => CommandOutcome::Error(format!("No rubric rule named {rest:?}.")),
                 Err(err) => CommandOutcome::Error(err),
@@ -4094,7 +4143,9 @@ pub fn format_status(session: &PreparedSession) -> String {
             ov.mode.title(),
             mode_state,
             ov.mode_source,
-            session.auto.with_store(|s| s.settings().mode.title())
+            session
+                .auto
+                .with_store(|s| s.layer_settings(Scope::Global).mode.title())
         ),
         format!("Lifecycle phase: {}", ov.phase.title()),
         format!("Stage state: {}", ov.stage_state.title()),
@@ -4301,11 +4352,14 @@ pub fn format_status(session: &PreparedSession) -> String {
     }
     if let Some(ref af) = ov.active_failover {
         let status_word = if af.awaiting_user_approval {
-            "AWAITING APPROVAL (/failover approve)"
+            format!(
+                "AWAITING APPROVAL (/failover approve --proposal-id {})",
+                af.failover_id
+            )
         } else if af.restoration_pending {
-            "ACTIVE (restoration queued at next safe checkpoint)"
+            "ACTIVE (restoration queued at next safe checkpoint)".to_owned()
         } else {
-            "ACTIVE (temporary replacement team)"
+            "ACTIVE (temporary replacement team)".to_owned()
         };
         let billing_note = if crate::agents::is_agent_provider(&af.effective_team.executor.provider)
         {
@@ -4377,6 +4431,16 @@ pub fn format_status(session: &PreparedSession) -> String {
             pend_cfg.changed_keys_count,
             pend_cfg.reason
         ));
+    }
+    if let Some(ref ms) = ov.mission_scope {
+        lines.push(format!("Mission scope: {}", ms.authorization_summary()));
+        if let Some(ref pend_scope) = ms.pending_clarification {
+            lines.push(format!(
+                "Pending mission scope decision: {} ({}) — run `/scope status`",
+                pend_scope.proposed_work,
+                pend_scope.classification.title()
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -4583,6 +4647,19 @@ pub fn format_external_status(
             lines.push(format!(
                 "Pending configuration activation: {} ({})",
                 pend_cfg.summary, pend_cfg.reason
+            ));
+        }
+        if let Some(ref ms_sum) = snap.mission_scope_summary {
+            let phase_suffix = snap
+                .active_roadmap_phase
+                .as_deref()
+                .map(|p| format!(" · active phase: {p}"))
+                .unwrap_or_default();
+            lines.push(format!("Mission scope: {ms_sum}{phase_suffix}"));
+        }
+        if let Some(ref pend_scope) = snap.pending_scope_clarification {
+            lines.push(format!(
+                "Pending scope decision: {pend_scope} (run `goshcoder scope status` or `/scope status`)"
             ));
         }
         let ov = session
@@ -5125,6 +5202,15 @@ pub fn sidebar_lines(overview: &AutoOverview) -> Vec<SidebarLine> {
     }
     if overview.pending_transition.is_some() {
         lines.push(SidebarLine::accent("pending: /auto approve".to_owned()));
+    } else if let Some(ref ms) = overview.mission_scope {
+        if ms.pending_clarification.is_some() {
+            lines.push(SidebarLine::accent("scope: /scope status".to_owned()));
+        } else {
+            lines.push(SidebarLine::meta(format!(
+                "scope: {}",
+                ms.compact_sidebar_badge()
+            )));
+        }
     } else {
         lines.push(SidebarLine::meta(format!(
             "next: {}",
@@ -5246,6 +5332,7 @@ mod tests {
             active_failover: None,
             provider_availability: crate::failover::ProviderAvailabilityTracker::default(),
             pending_config_activation: None,
+            mission_scope: None,
         };
         assert!(
             sidebar_lines(&ov).is_empty(),

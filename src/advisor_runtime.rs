@@ -107,6 +107,26 @@ pub enum Origin {
 }
 
 /// One consultation, as kept in the session log.
+/// One failed primary/fallback attempt recorded alongside a successful
+/// substitute consultation so provider-specific metered spend & tokens are
+/// accurately attributed even when the substitute uses a different billing arrangement (R7-12).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FailedAttemptUsage {
+    pub provider: String,
+    pub model: String,
+    pub is_subscription_or_agent: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    pub metered_cost_usd: f64,
+    /// R9-04: Exact number of provider calls actually executed in this failed attempt sequence.
+    #[serde(default)]
+    pub attempts: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Record {
@@ -130,6 +150,8 @@ pub struct Record {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     /// Provider-reported metered API cost in USD (0.0 for subscription/agent billing).
     #[serde(default)]
     pub metered_cost_usd: f64,
@@ -184,6 +206,30 @@ pub struct Record {
     /// `"audit-stage-2-review"`, `"hardening-review"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_purpose: Option<String>,
+    /// B03/B06: Canonical `(mode, kind, oid, path_bytes)` implementation tree digest
+    /// captured when this consultation executed (unchanged start -> finish).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_digest: Option<String>,
+    /// B06: Deterministic SHA-256 digest of the hardening resolutions covered by
+    /// this consultation at the moment it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_resolution_digest: Option<String>,
+    /// R7-09: Originating Auto Mode `task_id` captured immutably at consultation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_task_id: Option<u64>,
+    /// R7-12: Failed primary/fallback attempts incurred BEFORE a substitute
+    /// succeeded, preserved per-target so accounting attributes exact spend and
+    /// tokens even across mixed metered/subscription failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_failed_attempts: Vec<FailedAttemptUsage>,
+    /// R10-04: Stable per-event accounting identity surviving session rotations, resets, and restarts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accounting_id: String,
+    /// R10-04 (Round 14): Monotonic sequence number assigned when durably recorded in the
+    /// workspace advisor accounting journal (separating journaled 2.4.0 events from legacy
+    /// session-log replay records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
 }
 
 /// Optional structured audit/hardening review binding attached to a consultation.
@@ -194,6 +240,19 @@ struct AuditReviewBinding {
     audit_revision: Option<u32>,
     audit_content_hash: Option<String>,
     review_purpose: Option<String>,
+    hardening_resolution_digest: Option<String>,
+}
+
+/// Live review-evidence snapshot published by `AutoRuntime` so `consult_advisor`
+/// tool calls stamp immutable audit/hardening/resolution identity directly into
+/// each `Record` AT consultation time (never retroactively; B06).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveReviewEvidence {
+    pub auto_task_id: Option<u64>,
+    pub audit_id: Option<String>,
+    pub audit_revision: Option<u32>,
+    pub audit_content_hash: Option<String>,
+    pub hardening_resolution_digest: Option<String>,
 }
 
 /// Outcome of mandatory audit-phase or hardening-phase advisor review executed
@@ -203,21 +262,210 @@ pub enum AuditAdvisorReviewOutcome {
     /// Advisor reviewed and approved the structured audit/hardening artifact (`proceed`).
     Approved {
         consultation_id: u64,
+        /// Distinct independent arbitration record ID when approved via arbitration (R6-12).
+        arbitration_id: Option<u64>,
         summary: String,
         advisor_identity: String,
         timestamp_ms: i64,
         verdict: String,
         review_purpose: String,
+        /// Immutable dispute/review evidence captured at consultation time (R6-12).
+        audit_id: Option<String>,
+        audit_stage: Option<u8>,
+        audit_revision: Option<u32>,
+        audit_content_hash: Option<String>,
+        hardening_resolution_digest: Option<String>,
+        implementation_digest: Option<String>,
+        auto_task_id: Option<u64>,
+        task: u64,
     },
-    /// Advisor returned `revise`; stay in phase and pass the gate prompt
-    /// back to the executor to address the advisor's objections.
+    /// Advisor or arbitrator returned `revise`; stay in phase and pass the gate prompt
+    /// back to the executor to address the objections.
     Revise {
         consultation_id: u64,
         prompt: String,
         summary: String,
+        /// Originating Auto task identity when produced by standoff arbitration (R10-07).
+        auto_task_id: Option<u64>,
     },
-    /// Advisor escalated to the user, hit standoff, or was unavailable and paused.
+    /// Advisor escalated to the user, hit standoff, or paused for operator resolution.
     Paused { reason: String },
+    /// Advisor call failed due to a typed provider/transport/auth/rate-limit error
+    /// eligible for provider failover (never escalation, standoff, cancellation, or
+    /// revision limit; S09).
+    ProviderUnavailable {
+        reason: String,
+        provider: String,
+        model: String,
+        failure_kind: String,
+        http_status: Option<u16>,
+    },
+    /// Active standoff triggered independent arbitration, and the arbitrator provider
+    /// itself failed (eligible for arbitrator failover during an active standoff; S07, S09).
+    ArbitratorUnavailable {
+        reason: String,
+        provider: String,
+        model: String,
+        failure_kind: String,
+        http_status: Option<u16>,
+    },
+}
+
+thread_local! {
+    /// R22-P0-07 / Section 5.2: Reentrancy and total lock-order depth counter for
+    /// `AdvisorRuntime.core.store_edit_lock` (rank 2, strictly below `AutoRuntime.config_write_lock`
+    /// R20-P1-05 + R23-P0-02 + R24-P0-01: Per-thread stack of `Arc::as_ptr(&core) as usize`
+    /// pointers currently holding `AdvisorRuntime.core.store_edit_lock` (Rank 2). Enforces strict
+    /// global rank ordering AND distinguishes owning THIS runtime's mutex from owning a DIFFERENT
+    /// `AdvisorRuntime`'s mutex!
+    static ADVISOR_STORE_EDIT_OWNED: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Returns whether the current thread is currently executing inside ANY `AdvisorRuntime` store-edit
+/// critical section so `AutoRuntime::lock_config_write_ordered` can fail closed instead of
+/// permitting a 2-thread `Auto <-> Advisor` edit-closure deadlock!
+pub(crate) fn is_advisor_store_edit_active_on_current_thread() -> bool {
+    ADVISOR_STORE_EDIT_OWNED.with(|v| !v.borrow().is_empty())
+}
+
+fn is_this_advisor_store_edit_owned_on_current_thread(core_ptr: usize) -> bool {
+    ADVISOR_STORE_EDIT_OWNED.with(|v| v.borrow().contains(&core_ptr))
+}
+
+struct AdvisorStoreEditScopeGuard {
+    core_ptr: usize,
+    // R24-P1-13: Strictly thread-affine (!Send, !Sync).
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl AdvisorStoreEditScopeGuard {
+    fn enter(core_ptr: usize) -> Self {
+        ADVISOR_STORE_EDIT_OWNED.with(|v| v.borrow_mut().push(core_ptr));
+        Self {
+            core_ptr,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for AdvisorStoreEditScopeGuard {
+    fn drop(&mut self) {
+        ADVISOR_STORE_EDIT_OWNED.with(|v| {
+            let mut list = v.borrow_mut();
+            if let Some(pos) = list.iter().rposition(|&p| p == self.core_ptr) {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
+/// R22-P2-03: RAII counter tracking live `FullOverrideSnapshot` instances so
+/// `assigned_journal_seqs` is pruned cleanly whenever `active_rollback_snapshots == 0`
+/// (bounded O(unreconciled) memory over arbitrary session lifetimes!) while retaining
+/// full `R21-P0-05` protection whenever a rollback snapshot is active!
+struct SnapshotRollbackGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Clone for SnapshotRollbackGuard {
+    fn clone(&self) -> Self {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for SnapshotRollbackGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// transitions (B09, R20-P0-05: restores settings, usage, active profile override,
+/// tracker configuration/cooldowns/pauses, target statuses, AND all session-scoped
+/// advisor history/totals/standoff state while leaving independent durable accounting
+/// ledgers untouched so incurred usage is never lost).
+#[derive(Clone)]
+pub struct FullOverrideSnapshot {
+    _rollback_guard: SnapshotRollbackGuard,
+    settings: Settings,
+    usage: AdvisorUse,
+    active_profile_override: Option<crate::auto_config::EngineeringProfile>,
+    tracker: Tracker,
+    unavailable_cooldowns: BTreeMap<String, (i64, String)>,
+    target: Option<TargetStatus>,
+    arbitrator_target: Option<TargetStatus>,
+    target_status_dirty: bool,
+    last_coherent_view: Option<(Settings, Option<TargetStatus>, Option<TargetStatus>)>,
+    history: Vec<Record>,
+    arbitrations: Vec<ArbitrationRecord>,
+    totals: Totals,
+    arbitration_totals: ArbitrationTotals,
+    last_failure: Option<FailureRecord>,
+    failures: Vec<FailureRecord>,
+    arbitration_failures: Vec<ArbitrationFailureRecord>,
+    last_arbitration_failure: Option<ArbitrationFailureRecord>,
+    next_id: u64,
+    next_arbitration_id: u64,
+    carried: u64,
+    digest: Digest,
+    plan_file: Option<String>,
+    responses: Vec<ResponseRecord>,
+    tree: Option<(String, u64)>,
+    task_base: Option<(u64, Option<String>)>,
+    standoff: Option<String>,
+    was_substituted: bool,
+    lifecycle_phase: crate::auto_lifecycle::LifecyclePhase,
+    last_hardening_proceed_id: Option<u64>,
+    pending_standoff_arbitration: Option<PendingStandoffArbitration>,
+    accounting_log_id: String,
+}
+
+#[cfg(test)]
+impl FullOverrideSnapshot {
+    pub fn test_clear_history_journal_seqs(&mut self) -> usize {
+        for r in &mut self.history {
+            r.journal_seq = None;
+        }
+        self.history.len()
+    }
+}
+
+/// Preserved standoff dispute context saved when arbitration fails due to
+/// arbitrator provider unavailability so a validated replacement arbitrator can
+/// directly resume arbitration against the exact dispute and evidence (S07).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PendingStandoffArbitration {
+    request: Request,
+    last_record: Record,
+    context: SessionContext,
+    decision: String,
+    rounds: u32,
+    dispute_kind_hint: Option<DisputeKind>,
+    standoff_brief_text: String,
+    task: u64,
+    session_id: String,
+    review_purpose: String,
+    is_hardening: bool,
+    /// R6-12: Immutable evidence bindings captured at original consultation/dispute creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_stage: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit_content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hardening_resolution_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    implementation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_task_id: Option<u64>,
+    /// R10-07 (Round 15): Lossless preservation of unknown top-level fields so canonical
+    /// dispute equality (`canonical_pending_standoff_eq`) never drops extension tags across
+    /// serialization boundaries.
+    #[serde(flatten)]
+    extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Record {
@@ -253,6 +501,33 @@ pub struct FailureRecord {
     /// two-step consultation arrived and the second did not.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub independent: String,
+    /// R8-14: Durable provider usage incurred during this failed consultation so
+    /// standalone paid failures survive restarts and never get dropped on sync!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<FailedAttemptUsage>,
+    /// R10-04: Per-attempt usage records preserved when a consultation failed across
+    /// multiple distinct targets/billing kinds (e.g. subscription primary + metered
+    /// substitute) so distinct billing arrangements are never collapsed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_usages: Vec<FailedAttemptUsage>,
+    /// R10-04: Stable per-event accounting identity surviving session rotations, resets, and restarts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accounting_id: String,
+    /// R10-04 (Round 14): Monotonic journal sequence number when recorded in `advisor-events-*.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
+}
+
+impl FailureRecord {
+    /// Returns every individual failed-attempt usage record on this failure without
+    /// double-counting between `attempt_usages` and legacy single-attempt `usage`.
+    pub fn all_attempt_usages(&self) -> Vec<&FailedAttemptUsage> {
+        if !self.attempt_usages.is_empty() {
+            self.attempt_usages.iter().collect()
+        } else {
+            self.usage.iter().collect()
+        }
+    }
 }
 
 /// What the primary model recorded it is doing with a recommendation.
@@ -313,6 +588,8 @@ pub struct ArbitrationRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     /// Provider-reported metered API cost in USD (0.0 for subscription/agent billing).
     #[serde(default)]
     pub metered_cost_usd: f64,
@@ -326,6 +603,12 @@ pub struct ArbitrationRecord {
     pub notes: Vec<String>,
     /// Applied policy effect: `"resolved_proceed"`, `"continue_work"`, or `"pause_for_user"`.
     pub effect: String,
+    /// R10-04: Stable per-event accounting identity surviving session rotations, resets, and restarts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accounting_id: String,
+    /// R10-04 (Round 14): Monotonic journal sequence number when recorded in `advisor-events-*.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
 }
 
 impl ArbitrationRecord {
@@ -347,6 +630,16 @@ pub struct ArbitrationFailureRecord {
     pub message: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub independent: String,
+    /// R10-04: Durable provider usage and attempt count incurred before arbitration
+    /// failure or cancellation so expenditure survives sync and restarts!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<FailedAttemptUsage>,
+    /// R10-04: Stable per-event accounting identity surviving session rotations, resets, and restarts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accounting_id: String,
+    /// R10-04 (Round 14): Monotonic journal sequence number when recorded in `advisor-events-*.jsonl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_seq: Option<u64>,
 }
 
 /// The outcome of automatic arbitration triggered by a standoff.
@@ -413,6 +706,12 @@ enum Entry {
         target: String,
         text: String,
     },
+    /// Authoritative mission scope resolved a pure scope-authorization escalation (R7-02).
+    #[serde(rename_all = "camelCase")]
+    ScopeEscalationCleared {
+        at: i64,
+        consultation_id: u64,
+    },
 }
 
 /// Whether the in-flight request is a regular advisor consultation or an
@@ -457,6 +756,28 @@ pub struct ArbitrationTotals {
     pub output_tokens: u64,
     pub duration_ms: u64,
     pub metered_cost_usd: f64,
+}
+
+/// Atomic single-lock usage synchronization snapshot returned by [`AdvisorRuntime::usage_sync_snapshot`]
+/// so cumulative totals and sliced history/failure records are guaranteed mutually consistent (R10-04).
+#[derive(Clone, Debug)]
+pub struct AdvisorUsageSyncSnapshot {
+    pub settings: Settings,
+    pub target: Option<TargetStatus>,
+    pub arbitrator_target: Option<TargetStatus>,
+    pub totals: Totals,
+    pub arbitration_totals: ArbitrationTotals,
+    pub log_session_id: String,
+    /// R20-P1-03: True ONLY when a supplied legacy watermark matched the exact session
+    /// captured under `Core.state` and was eligible to seed pre-2.4.0 entries.
+    pub legacy_watermark_applied: bool,
+    pub seeded_legacy_ids: Vec<String>,
+    pub new_consultations: Vec<Record>,
+    pub new_failures: Vec<FailureRecord>,
+    pub new_arbitrations: Vec<ArbitrationRecord>,
+    pub new_arbitration_failures: Vec<ArbitrationFailureRecord>,
+    pub failures_len: usize,
+    pub arbitration_failures_len: usize,
 }
 
 /// Everything the interface shows about the advisor and optional arbitrator.
@@ -507,6 +828,8 @@ pub struct Consulted {
     pub standoff: Option<String>,
     /// Present when a standoff triggered independent arbitration.
     pub arbitration: Option<ArbitrationDecision>,
+    /// Present when a standoff triggered arbitration and the arbitrator provider failed.
+    pub arbitration_failure: Option<ArbitrationFailureRecord>,
 }
 
 /// What the end of a primary's turn came to, for whoever decides whether
@@ -551,6 +874,8 @@ pub struct Refused {
     /// to put that right. `None` once it has been sent back as often as it
     /// may be, and for every other refusal.
     pub send_back: Option<String>,
+    /// S09: Effective `provider/model` target that failed (when available).
+    pub target: Option<String>,
 }
 
 /// What the Planner reports about itself.
@@ -576,7 +901,7 @@ pub struct Setup {
     pub workspace: Option<Workspace>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Digest {
     requests: Vec<String>,
     activity: Vec<String>,
@@ -628,6 +953,9 @@ struct State {
     arbitration_totals: ArbitrationTotals,
     /// Cleared by the next consultation that succeeds.
     last_failure: Option<FailureRecord>,
+    /// Durable ledger of all advisor failure records in this session (R8-14).
+    failures: Vec<FailureRecord>,
+    arbitration_failures: Vec<ArbitrationFailureRecord>,
     last_arbitration_failure: Option<ArbitrationFailureRecord>,
     next_id: u64,
     next_arbitration_id: u64,
@@ -635,6 +963,14 @@ struct State {
     carried: u64,
     base_prompt: String,
     applied_prompt: Option<String>,
+    /// R37-P0-06: Monotonic prompt/trust generation mirrored from `Agent::advance_prompt_generation`
+    /// so every published prompt carries its exact generation through Advisor, Planner, and Ralph.
+    prompt_generation: u64,
+    applied_prompt_gen: u64,
+    /// R36-P0-06: Sticky force/republish flags reconciled under serialized `prompt_publish_lock`
+    /// so concurrent or re-entrant prompt updates always deliver the newest composed prompt last.
+    prompt_force_pending: bool,
+    prompt_republish_needed: bool,
     instructions: Vec<(String, String)>,
     digest: Digest,
     awaiting_prompt: bool,
@@ -659,7 +995,52 @@ struct State {
     /// recently unavailable advisor while material evidence is unchanged.
     /// Key: `"{target_lower}|{category}|{evidence}"` -> `(failed_at_ms, reason)`.
     unavailable_cooldowns: BTreeMap<String, (i64, String)>,
+    /// Preserved standoff arbitration dispute awaiting replacement arbitrator execution (S07).
+    pending_standoff_arbitration: Option<PendingStandoffArbitration>,
+    /// B03: Canonical `(mode, kind, oid, path_bytes)` implementation digest captured
+    /// when passing verification started and verified unchanged on completion.
+    verified_implementation_digest: Option<String>,
+    /// B06: Current immutable audit/hardening evidence snapshot published by Auto Mode
+    /// so `consult_advisor` tool calls stamp exact evidence at consultation time.
+    active_review_evidence: Option<ActiveReviewEvidence>,
+    /// Authoritative GoshCoder-recorded mission scope & approved roadmap summary synced
+    /// by `AutoRuntime` so every advisor and arbitrator sees persistent mission scope
+    /// across rotations, audits, hardening, failover, and restarts (2.4.0).
+    mission_scope_brief: Option<String>,
+    /// Optional workspace boundary guard enforced before file-mutating tool execution (R6-04).
+    mission_boundary_guard: Option<MissionBoundaryGuard>,
+    /// R10-04: Originating session log identifier restored into this advisor state.
+    accounting_log_id: String,
+    /// R10-07 (Round 16): Monotonic session generation synchronized INSIDE `Core.state` so
+    /// result/failure application NEVER races with `session_changed()` across separate locks!
+    session_generation: u64,
+    /// R10-04 (Round 16): Accounting IDs of records currently being persisted to the durable
+    /// advisor journal; excluded from legacy session-history sync until `record_accounting_event`
+    /// completes so concurrent `sync_advisor_usage` NEVER double-charges in-flight records!
+    journaling_in_flight: BTreeSet<String>,
+    /// R31-P0-02B: Monotonic generation bumped on every advisor/override/store reconfiguration
+    /// so `refresh_target_statuses_unlocked()` can invoke catalog environment lookups strictly
+    /// OUTSIDE `Core.state` and Rank 2/Rank 3 locks and commit only if configuration is unchanged.
+    config_generation: u64,
+    target_status_dirty: bool,
+    /// R33-P2-01: Last coherent `(settings, target, arbitrator_target)` tuple whose targets were
+    /// resolved for the same `config_generation`, returned by re-entrant `overview()` calls while
+    /// `target_status_dirty` is true so callers NEVER observe mixed-generation `(settings_B, target_A)`.
+    last_coherent_view: Option<(Settings, Option<TargetStatus>, Option<TargetStatus>)>,
+    /// R40-P0-02: True when restoring advisor custom entries from the attached session encountered
+    /// any unreadable/corrupt or data-less advisor custom entry, causing strict hardening gate
+    /// observations to fail closed instead of trusting partial restored advisor state!
+    corrupt_restored_entries: bool,
 }
+
+/// Workspace boundary guard invoked before file-mutating tool execution (R6-04).
+pub type MissionBoundaryGuard = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+/// Callback invoked outside all `AdvisorRuntime` locks when durable advisor accounting
+/// journal append fails so `AutoRuntime` can durably persist the unpersisted fallback
+/// event alongside `accounting_recovery_blocker` (R11-02 Round 17).
+pub type AdvisorJournalErrorHook =
+    Arc<dyn Fn(crate::auto_lifecycle::JournaledAdvisorEvent, String) + Send + Sync>;
 
 struct Links {
     service: Service,
@@ -690,16 +1071,165 @@ struct Observing {
     in_flight: BTreeSet<String>,
 }
 
+/// Durable monotonic advisor/arbitrator accounting ledger owned independently of
+/// resettable `State` history vectors so `advisor.reset()`, `session_changed()`, and
+/// restarts NEVER discard unreconciled events and >4,096 events NEVER duplicate (R10-04 A1/A2).
+#[derive(Default)]
+struct AdvisorAccountingLedger {
+    next_seq: u64,
+    /// Sequenced events durably persisted to `advisor-events-*.jsonl` (`seq >= 1`).
+    pending: Vec<crate::auto_lifecycle::JournaledAdvisorEvent>,
+    /// In-memory fallback events when disk journal append failed or no journal is attached (`seq == 0`).
+    unpersisted_pending: Vec<crate::auto_lifecycle::JournaledAdvisorEvent>,
+    journal_error: Option<String>,
+    /// R21-P0-05 + R22-P2-03: Monotonic COW `Arc<BTreeMap>` of `accounting_id -> assigned journal_seq`
+    /// that survives rollback snapshots (preventing resurrection of already-sequenced consultations),
+    /// clones in O(1) on snapshot/sync, and prunes `seq <= hwm` whenever `active_rollback_snapshots == 0`!
+    assigned_journal_seqs: Arc<BTreeMap<String, u64>>,
+}
+
+/// Expected precondition on `state.pending_standoff_arbitration` when executing
+/// `run_arbitration` so a stale arbitration failure NEVER overwrites a newer dispute
+/// or resurrects an already-resolved dispute (R10-07).
+#[derive(Clone, Copy)]
+enum ArbitrationDisputePrecondition<'a> {
+    FreshStandoff,
+    ResumedDispute(&'a serde_json::Value),
+}
+
+/// Verifies COMPLETE canonical typed equality between two serialized
+/// `PendingStandoffArbitration` JSON values covering every operative field (R10-07).
+pub fn canonical_pending_standoff_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let Ok(pa) = serde_json::from_value::<PendingStandoffArbitration>(a.clone()) else {
+        return false;
+    };
+    let Ok(pb) = serde_json::from_value::<PendingStandoffArbitration>(b.clone()) else {
+        return false;
+    };
+    let Ok(ca) = serde_json::to_value(&pa) else {
+        return false;
+    };
+    let Ok(cb) = serde_json::to_value(&pb) else {
+        return false;
+    };
+    if ca != cb {
+        return false;
+    }
+    if let (Some(oa), Some(ob)) = (a.as_object(), b.as_object()) {
+        for (k, va) in oa {
+            if ca.get(k).is_none() && ob.get(k) != Some(va) {
+                return false;
+            }
+        }
+        for (k, vb) in ob {
+            if cb.get(k).is_none() && oa.get(k) != Some(vb) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn extract_failed_attempt_usages(
+    target: &AdvisorRef,
+    failure: &Failure,
+) -> (Option<FailedAttemptUsage>, Vec<FailedAttemptUsage>) {
+    if !failure.attempt_usages_slice().is_empty() {
+        let per_attempt: Vec<FailedAttemptUsage> = failure
+            .attempt_usages_slice()
+            .iter()
+            .map(|att| {
+                let is_sub = matches!(
+                    att.billing_kind,
+                    Some(advisor::BillingKind::Subscription)
+                        | Some(advisor::BillingKind::AgentSignIn)
+                );
+                let cost =
+                    if !is_sub && att.usage.cost.total.is_finite() && att.usage.cost.total > 0.0 {
+                        att.usage.cost.total
+                    } else {
+                        0.0
+                    };
+                FailedAttemptUsage {
+                    provider: att.provider.clone(),
+                    model: att.model.clone(),
+                    is_subscription_or_agent: is_sub,
+                    input_tokens: att.usage.input,
+                    output_tokens: att.usage.output,
+                    cache_read_tokens: att.usage.cache_read,
+                    cache_write_tokens: att.usage.cache_write,
+                    metered_cost_usd: cost,
+                    attempts: att.attempts.max(1),
+                }
+            })
+            .collect();
+        if per_attempt.len() == 1 {
+            (per_attempt.into_iter().next(), Vec::new())
+        } else {
+            (None, per_attempt)
+        }
+    } else if failure.accumulated_usage.is_some() || failure.attempts_made > 0 {
+        let is_sub = matches!(
+            failure.billing_kind,
+            Some(advisor::BillingKind::Subscription) | Some(advisor::BillingKind::AgentSignIn)
+        );
+        let (in_tok, out_tok, cache_tok, cache_write_tok, cost) =
+            match failure.accumulated_usage.as_deref() {
+                Some(u) => (
+                    u.input,
+                    u.output,
+                    u.cache_read,
+                    u.cache_write,
+                    if !is_sub && u.cost.total.is_finite() && u.cost.total > 0.0 {
+                        u.cost.total
+                    } else {
+                        0.0
+                    },
+                ),
+                None => (0, 0, 0, 0, 0.0),
+            };
+        (
+            Some(FailedAttemptUsage {
+                provider: target.provider.clone(),
+                model: target.model.clone(),
+                is_subscription_or_agent: is_sub,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_tok,
+                cache_write_tokens: cache_write_tok,
+                metered_cost_usd: cost,
+                attempts: failure.attempts_made.max(1),
+            }),
+            Vec::new(),
+        )
+    } else {
+        (None, Vec::new())
+    }
+}
+
 struct Core {
     catalog: Catalog,
     cwd: PathBuf,
     workspace: Option<Workspace>,
+    /// R21-P1-06: Serializes settings-store edits (`edit`, `set_enabled_in`, `reload_store`)
+    /// STRICTLY ABOVE `state` so callbacks run outside `state` WITHOUT losing concurrent updates!
+    store_edit_lock: Mutex<()>,
     state: Mutex<State>,
+    /// R10-04 A1/A2: Workspace durable advisor accounting journal `(agent_dir, workspace_root)`.
+    accounting_journal: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// R10-04 A1/A2: Monotonically sequenced pending accounting ledger untouched by `reset()`.
+    accounting_events: Mutex<AdvisorAccountingLedger>,
+    /// R11-02 (Round 17): Hook persisting failed advisor journal fallback events into workspace state.
+    accounting_journal_error_hook: Mutex<Option<AdvisorJournalErrorHook>>,
     links: Mutex<Option<Arc<Links>>>,
     applier: Mutex<Option<PromptApplier>>,
+    versioned_applier: Mutex<Option<VersionedPromptApplier>>,
+    prompt_agent: Mutex<Option<agent::Agent>>,
     planner: Mutex<Option<PlannerProbe>>,
     loop_probe: Mutex<Option<LoopProbe>>,
     activity: Mutex<Option<crate::activity::ActivityTracker>>,
+    attempt_budget_gate: Mutex<Option<advisor::AttemptBudgetGate>>,
+    arbitrator_attempt_budget_gate: Mutex<Option<advisor::AttemptBudgetGate>>,
     active: Mutex<Option<Active>>,
     /// Synchronization with mirrored tool observations so persistent MCP
     /// `consult_advisor` calls wait for already-finished edits/checks.
@@ -709,6 +1239,30 @@ struct Core {
     /// Bumped when the session behind the runtime changes, so a
     /// consultation that was in flight does not land in another session.
     generation: AtomicU64,
+    /// R22-P2-03: Live count of `FullOverrideSnapshot` guards gating `assigned_journal_seqs` pruning.
+    active_rollback_snapshots: Arc<std::sync::atomic::AtomicUsize>,
+    /// R36-P0-06: Leaf-only publication mutex acquired strictly outside `trust_op_lock` and
+    /// `Core.state` so concurrent prompt callbacks ALWAYS deliver the latest composed prompt in
+    /// strict serialized order (an obsolete pre-revocation callback can NEVER overwrite a newer
+    /// trust revocation!).
+    prompt_publish_lock: Mutex<()>,
+    #[cfg(test)]
+    before_prompt_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// R37-P0-06: Generation-stamped prompt applier propagating the exact trust/base-prompt generation
+/// through Planner, Ralph, and `Agent::set_system_prompt_for_generation`.
+pub(crate) type VersionedPromptApplier = Arc<dyn Fn(u64, String) + Send + Sync>;
+
+thread_local! {
+    /// R36-P0-06: Prevents same-thread self-deadlock if a `PromptApplier` callback synchronously
+    /// re-enters `apply_prompt` (e.g., via `reload_resources()`), deferring to the outer loop.
+    static PROMPT_PUBLISHING_ON_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// R37-P0-06: Strictly thread-local prompt-deferral state keyed by `Arc<Core>` pointer so an
+    /// unrelated thread holding a defer guard before `trust_op_lock` can NEVER prevent trust
+    /// revocation on another thread from publishing the clean prompt before returning!
+    static PROMPT_DEFER_MAP: std::cell::RefCell<std::collections::HashMap<usize, (usize, Option<bool>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// A session's advisor.
@@ -717,13 +1271,87 @@ pub struct AdvisorRuntime {
     subscription: Option<agent::Subscription>,
 }
 
+/// R35-P0-04 + R37-P0-06: Thread-local nestable RAII guard deferring synchronous Advisor
+/// `PromptApplier` callback publication on the CURRENT thread until outer locks (`trust_op_lock`)
+/// have been released, without ever suppressing prompt publication on other threads!
+pub struct AdvisorPromptDeferGuard {
+    core: Arc<Core>,
+    finished: bool,
+}
+
+impl AdvisorPromptDeferGuard {
+    fn release(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let core_key = Arc::as_ptr(&self.core) as usize;
+        let flush_force = PROMPT_DEFER_MAP.with(|map| {
+            let mut map = map.borrow_mut();
+            if let Some(entry) = map.get_mut(&core_key) {
+                entry.0 = entry.0.saturating_sub(1);
+                if entry.0 == 0 {
+                    let (_, force) = map.remove(&core_key).unwrap_or((0, None));
+                    return force;
+                }
+            }
+            None
+        });
+        if let Some(force) = flush_force {
+            self.core.apply_prompt(force);
+        }
+    }
+
+    pub fn flush(mut self) {
+        self.release();
+    }
+}
+
+impl Drop for AdvisorPromptDeferGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 impl Drop for AdvisorRuntime {
     fn drop(&mut self) {
         self.subscription.take();
         self.core.cancel_active();
-        *lock(&self.core.applier) = None;
-        *lock(&self.core.planner) = None;
-        *lock(&self.core.links) = None;
+        // R25-P1-13 + R27-P2-04: Extract callbacks/hooks under lock and drop them strictly OUTSIDE mutexes!
+        let prev_applier = lock(&self.core.applier).take();
+        let prev_versioned_applier = lock(&self.core.versioned_applier).take();
+        let prev_prompt_agent = lock(&self.core.prompt_agent).take();
+        let prev_planner = lock(&self.core.planner).take();
+        let prev_links = lock(&self.core.links).take();
+        let prev_gate = lock(&self.core.attempt_budget_gate).take();
+        let prev_arb_gate = lock(&self.core.arbitrator_attempt_budget_gate).take();
+        let prev_loop_probe = lock(&self.core.loop_probe).take();
+        let prev_err_hook = lock(&self.core.accounting_journal_error_hook).take();
+        let prev_boundary_guard = lock(&self.core.state).mission_boundary_guard.take();
+        drop(prev_versioned_applier);
+        drop(prev_prompt_agent);
+        drop((
+            prev_applier,
+            prev_planner,
+            prev_links,
+            prev_gate,
+            prev_arb_gate,
+            prev_loop_probe,
+            prev_err_hook,
+            prev_boundary_guard,
+        ));
+    }
+}
+
+impl Core {
+    /// R26-P1-01: Acquires `store_edit_lock` ONLY with proof of raw Rank 2 file-lock ownership
+    /// (`&AdvisorEditFileLockGuard`), enforcing the file-lock-before-local-mutex sequence at the
+    /// type level!
+    fn lock_store_edit(
+        &self,
+        _rank2_token: &crate::auto_lifecycle::AdvisorEditFileLockGuard,
+    ) -> MutexGuard<'_, ()> {
+        lock(&self.store_edit_lock)
     }
 }
 
@@ -758,12 +1386,53 @@ fn arbitration_limits(settings: &Settings) -> ArbitrationLimits {
     }
 }
 
+/// Shared helper applying ALL profile-specific advisor & arbitrator operating
+/// limits (max_per_task, fallback, on_unavailable, timeout, retries, retry_on_timeout,
+/// arbitrator-as-substitute opt-in, and arbitrator max_per_task) identically for
+/// both routine profile transitions and temporary failover overrides (N05).
+fn apply_profile_operating_limits(
+    next: &mut Settings,
+    profile: &crate::auto_config::EngineeringProfile,
+) {
+    if profile.advisor_enabled {
+        if let Some(limit) = profile.advisor_max_per_task {
+            next.max_per_task = limit;
+        }
+        if let Some(fb) = profile.advisor_fallback.as_ref() {
+            next.fallback = Some(AdvisorRef {
+                provider: fb.provider.clone(),
+                model: fb.model.clone(),
+                auth: fb.auth,
+                thinking: fb.thinking.clone(),
+            });
+            if profile.advisor_on_unavailable.is_none() {
+                next.on_unavailable = Unavailable::Fallback;
+            }
+        }
+        if let Some(on_unavail) = profile.advisor_on_unavailable {
+            next.on_unavailable = on_unavail;
+        }
+        if let Some(timeout) = profile.advisor_timeout_seconds {
+            next.timeout_seconds = timeout;
+        }
+        if let Some(retries) = profile.advisor_retries {
+            next.retries = retries;
+        }
+        next.retry_on_timeout = profile.advisor_retry_on_timeout;
+        next.allow_arbitrator_as_substitute = profile.allow_arbitrator_as_substitute_advisor;
+    }
+    if profile.arbitrator_enabled
+        && let Some(limit) = profile.arbitrator_max_per_task
+    {
+        next.arbitrator.max_per_task = limit;
+    }
+}
+
 /// Rebases `state.settings` onto `advisor.json` (`effective(&state.store, state.usage)`)
 /// and then applies `profile`'s explicit advisor & arbitrator bindings cleanly so
 /// per-profile timeouts, retry flags, and substitute-advisor opt-ins never leak
 /// from a previously active engineering profile.
-fn apply_profile_override_to_state(
-    catalog: &Catalog,
+fn apply_profile_override_to_state_without_catalog(
     state: &mut State,
     profile: &crate::auto_config::EngineeringProfile,
 ) -> bool {
@@ -833,34 +1502,7 @@ fn apply_profile_override_to_state(
                 }
             }
         }
-        if let Some(limit) = profile.advisor_max_per_task {
-            next.max_per_task = limit;
-        }
-        if let Some(fb) = profile.advisor_fallback.as_ref() {
-            next.fallback = Some(AdvisorRef {
-                provider: fb.provider.clone(),
-                model: fb.model.clone(),
-                auth: fb.auth,
-                thinking: fb.thinking.clone(),
-            });
-            if profile.advisor_on_unavailable.is_none() {
-                next.on_unavailable = Unavailable::Fallback;
-            }
-        }
-        if let Some(on_unavail) = profile.advisor_on_unavailable {
-            next.on_unavailable = on_unavail;
-        }
-        if let Some(timeout) = profile.advisor_timeout_seconds {
-            next.timeout_seconds = timeout;
-        }
-        if let Some(retries) = profile.advisor_retries {
-            next.retries = retries;
-        }
-        // Explicit per-profile boolean opt-ins override the base cleanly in BOTH
-        // directions (true AND false) so enabling them on `sustained` never leaks
-        // into `audit` or `hardening`.
-        next.retry_on_timeout = profile.advisor_retry_on_timeout;
-        next.allow_arbitrator_as_substitute = profile.allow_arbitrator_as_substitute_advisor;
+        apply_profile_operating_limits(&mut next, profile);
     } else if mandatory_review_pending && prev_settings.enabled {
         // Section 9/17/20: Switching profiles must NEVER silently erase or
         // disable unresolved mandatory advisory review requirements.
@@ -895,14 +1537,24 @@ fn apply_profile_override_to_state(
     let arb_lim = arbitration_limits(&state.settings);
     state.tracker.configure(rules, lim);
     state.tracker.set_arbitration_limits(arb_lim);
-    let target = state.settings.target();
-    state.target = target
-        .is_configured()
-        .then(|| advisor::target_status(catalog, &target));
-    let arb = state.settings.arbitrator.target();
-    state.arbitrator_target = arb
-        .is_configured()
-        .then(|| advisor::arbitrator_target_status(catalog, &arb));
+    // R31-P0-02B: NEVER invoke `Catalog` `EnvironmentLookup` callbacks while holding `Core.state`
+    // or Rank 2/Rank 3! Mark target statuses dirty and refresh them strictly outside all locks.
+    state.config_generation = state.config_generation.wrapping_add(1);
+    if !state.settings.target().is_configured() {
+        state.target = None;
+    }
+    if !state.settings.arbitrator.target().is_configured() {
+        state.arbitrator_target = None;
+    }
+    state.target_status_dirty = state.settings.target().is_configured()
+        || state.settings.arbitrator.target().is_configured();
+    if !state.target_status_dirty {
+        state.last_coherent_view = Some((
+            state.settings.clone(),
+            state.target.clone(),
+            state.arbitrator_target.clone(),
+        ));
+    }
     !suppressed_weakening
 }
 
@@ -927,9 +1579,16 @@ impl AdvisorRuntime {
                 catalog: setup.catalog,
                 cwd: setup.cwd,
                 workspace: setup.workspace,
+                store_edit_lock: Mutex::new(()),
                 state: Mutex::new(State {
                     store: setup.store,
                     usage: setup.usage,
+                    last_coherent_view: Some((
+                        settings.clone(),
+                        target.clone(),
+                        arbitrator_target.clone(),
+                    )),
+                    corrupt_restored_entries: false,
                     settings,
                     target,
                     arbitrator_target,
@@ -939,12 +1598,18 @@ impl AdvisorRuntime {
                     totals: Totals::default(),
                     arbitration_totals: ArbitrationTotals::default(),
                     last_failure: None,
+                    failures: Vec::new(),
+                    arbitration_failures: Vec::new(),
                     last_arbitration_failure: None,
                     next_id: 1,
                     next_arbitration_id: 1,
                     carried: 0,
                     base_prompt: String::new(),
                     applied_prompt: None,
+                    prompt_generation: 0,
+                    applied_prompt_gen: 0,
+                    prompt_force_pending: false,
+                    prompt_republish_needed: false,
                     instructions: Vec::new(),
                     digest: Digest::default(),
                     awaiting_prompt: false,
@@ -960,17 +1625,44 @@ impl AdvisorRuntime {
                     last_hardening_proceed_id: None,
                     active_profile_override: None,
                     unavailable_cooldowns: BTreeMap::new(),
+                    pending_standoff_arbitration: None,
+                    verified_implementation_digest: None,
+                    active_review_evidence: None,
+                    mission_scope_brief: None,
+                    mission_boundary_guard: None,
+                    accounting_log_id: String::new(),
+                    session_generation: 0,
+                    journaling_in_flight: BTreeSet::new(),
+                    config_generation: 0,
+                    target_status_dirty: false,
                 }),
+                accounting_journal: Mutex::new(None),
+                accounting_events: Mutex::new(AdvisorAccountingLedger {
+                    next_seq: 1,
+                    pending: Vec::new(),
+                    unpersisted_pending: Vec::new(),
+                    journal_error: None,
+                    assigned_journal_seqs: Arc::new(BTreeMap::new()),
+                }),
+                accounting_journal_error_hook: Mutex::new(None),
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
+                versioned_applier: Mutex::new(None),
+                prompt_agent: Mutex::new(None),
                 planner: Mutex::new(None),
                 loop_probe: Mutex::new(None),
                 activity: Mutex::new(None),
+                attempt_budget_gate: Mutex::new(None),
+                arbitrator_attempt_budget_gate: Mutex::new(None),
                 active: Mutex::new(None),
                 observing: (Mutex::new(Observing::default()), Condvar::new()),
                 #[cfg(test)]
                 bridge: Mutex::new(None),
                 generation: AtomicU64::new(0),
+                active_rollback_snapshots: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                prompt_publish_lock: Mutex::new(()),
+                #[cfg(test)]
+                before_prompt_publish_hook: Mutex::new(None),
             }),
             subscription: None,
         }
@@ -979,7 +1671,25 @@ impl AdvisorRuntime {
     /// Attaches the session's live [`ActivityTracker`] so Advisor and Arbitrator
     /// roles emit real-time consultation, waiting, retry, and rate-limit states.
     pub fn set_activity_tracker(&self, tracker: crate::activity::ActivityTracker) {
-        *lock(&self.core.activity) = Some(tracker);
+        let prev = lock(&self.core.activity).replace(tracker);
+        drop(prev);
+    }
+
+    /// Installs (or clears) a per-attempt budget gate checked BEFORE every advisor
+    /// retry or fallback provider call (R7-12, R10-04).
+    /// R25-P1-13: Drops any previous gate strictly OUTSIDE the mutex.
+    pub fn set_attempt_budget_gate(&self, gate: Option<advisor::AttemptBudgetGate>) {
+        let prev = std::mem::replace(&mut *lock(&self.core.attempt_budget_gate), gate);
+        drop(prev);
+    }
+
+    /// Installs (or clears) a dedicated per-attempt budget gate checked BEFORE every
+    /// independent arbitrator call (enforcing the distinct arbitrator budget rather than
+    /// the advisor budget; R10-04).
+    /// R25-P1-13: Drops any previous gate strictly OUTSIDE the mutex.
+    pub fn set_arbitrator_attempt_budget_gate(&self, gate: Option<advisor::AttemptBudgetGate>) {
+        let prev = std::mem::replace(&mut *lock(&self.core.arbitrator_attempt_budget_gate), gate);
+        drop(prev);
     }
 
     /// Synchronizes the current Auto Mode [`LifecyclePhase`] so mandatory audit
@@ -1011,13 +1721,14 @@ impl AdvisorRuntime {
     pub fn attach(&mut self, runtime: &SessionRuntime) {
         let agent = runtime.agent();
         let model = agent.state().model;
-        *lock(&self.core.links) = Some(Arc::new(Links {
+        let prev_links = lock(&self.core.links).replace(Arc::new(Links {
             service: Service::new(self.core.catalog.clone(), agent.responder()),
             session_id: agent.session_id_source(),
             recorder: runtime.custom_recorder(),
             notices: runtime.notice_sender(),
             follow_ups: agent.weak_follow_up_queue(),
         }));
+        drop(prev_links);
         lock(&self.core.state).primary_model = format!("{}/{}", model.provider, model.id);
         self.core.restore();
         let core = Arc::clone(&self.core);
@@ -1028,7 +1739,18 @@ impl AdvisorRuntime {
     /// a coding agent such a loop decides at each turn's end whether the
     /// work goes on, and asks for what the policy requires as it does.
     pub fn set_loop_probe(&self, probe: LoopProbe) {
-        *lock(&self.core.loop_probe) = Some(probe);
+        let prev = lock(&self.core.loop_probe).replace(probe);
+        drop(prev);
+    }
+
+    #[cfg(test)]
+    pub fn test_loop_is_active(&self) -> bool {
+        self.core.loop_is_active()
+    }
+
+    #[cfg(test)]
+    pub fn session_generation_for_test(&self) -> u64 {
+        lock(&self.core.state).session_generation
     }
 
     /// What a Ralph loop asks before it moves on to its next iteration or
@@ -1158,18 +1880,52 @@ impl AdvisorRuntime {
 
     /// Installs how a composed prompt reaches the agent through the
     /// session's other prompt layers.
+    /// R25-P1-13: Drops any previous applier strictly OUTSIDE the mutex.
     pub fn set_prompt_applier(&self, applier: PromptApplier) {
-        *lock(&self.core.applier) = Some(applier);
+        let prev = lock(&self.core.applier).replace(applier);
+        let prev_v = lock(&self.core.versioned_applier).take();
+        drop(prev);
+        drop(prev_v);
     }
 
+    /// R37-P0-06: Binds the live `Agent` so every base-prompt or project-instruction mutation
+    /// atomically advances `Agent::advance_prompt_generation()` immediately under `trust_op_lock`.
+    pub(crate) fn bind_prompt_agent(&self, agent: agent::Agent) {
+        let cur_gen = agent.current_prompt_generation();
+        let prev = lock(&self.core.prompt_agent).replace(agent);
+        let mut st = lock(&self.core.state);
+        st.prompt_generation = st.prompt_generation.max(cur_gen);
+        drop(st);
+        drop(prev);
+    }
+
+    /// R37-P0-06: Installs a generation-stamped prompt applier used by `PreparedSession` so
+    /// Planner, Ralph, and `Agent` share one strictly monotonic trust/prompt generation barrier.
+    pub(crate) fn set_versioned_prompt_applier(&self, applier: VersionedPromptApplier) {
+        let prev_v = lock(&self.core.versioned_applier).replace(applier);
+        let prev = lock(&self.core.applier).take();
+        drop(prev_v);
+        drop(prev);
+    }
+
+    /// R25-P1-13: Drops any previous planner probe strictly OUTSIDE the mutex.
     pub fn set_planner_probe(&self, probe: PlannerProbe) {
-        *lock(&self.core.planner) = Some(probe);
+        let prev = lock(&self.core.planner).replace(probe);
+        drop(prev);
     }
 
     /// Replaces the resource-derived prompt (a reload, `/system`) and
     /// applies it with the advisor's layer.
     pub fn set_base_prompt(&self, base: String) {
-        lock(&self.core.state).base_prompt = base;
+        let next_gen = lock(&self.core.prompt_agent)
+            .as_ref()
+            .map(agent::Agent::advance_prompt_generation);
+        {
+            let mut state = lock(&self.core.state);
+            state.base_prompt = base;
+            state.prompt_generation =
+                next_gen.unwrap_or_else(|| state.prompt_generation.saturating_add(1));
+        }
         self.core.apply_prompt(true);
     }
 
@@ -1178,24 +1934,115 @@ impl AdvisorRuntime {
         self.core.apply_prompt(false);
     }
 
+    /// R35-P0-04 + R37-P0-06: Defers synchronous `PromptApplier` callbacks strictly on the CURRENT
+    /// thread until the returned guard is flushed/dropped strictly outside outer locks (e.g.
+    /// `PreparedSession.trust_op_lock`) so a prompt applier calling `reload_templates()` or
+    /// `reload_resources()` can NEVER self-deadlock, while another thread revoking project trust
+    /// ALWAYS publishes the clean prompt immediately before returning!
+    pub fn defer_prompt_apply(&self) -> AdvisorPromptDeferGuard {
+        let core_key = Arc::as_ptr(&self.core) as usize;
+        PROMPT_DEFER_MAP.with(|map| {
+            let mut map = map.borrow_mut();
+            let entry = map.entry(core_key).or_insert((0, None));
+            entry.0 = entry.0.saturating_add(1);
+        });
+        AdvisorPromptDeferGuard {
+            core: Arc::clone(&self.core),
+            finished: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_before_prompt_publish_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        let prev = std::mem::replace(&mut *lock(&self.core.before_prompt_publish_hook), hook);
+        drop(prev);
+    }
+
     /// The project's instruction files, sent to the advisor as context.
     pub fn set_project_instructions(&self, files: Vec<(String, String)>) {
-        lock(&self.core.state).instructions = files;
+        let next_gen = lock(&self.core.prompt_agent)
+            .as_ref()
+            .map(agent::Agent::advance_prompt_generation);
+        let mut state = lock(&self.core.state);
+        state.instructions = files;
+        state.prompt_generation =
+            next_gen.unwrap_or_else(|| state.prompt_generation.saturating_add(1));
     }
 
     /// Changes the saved settings through `edit`, then puts the result in
     /// force for this session. The caller re-syncs the session's tools and
     /// prompt ([`crate::runtime::PreparedSession::sync_advisor`]).
+    ///
+    /// R20-P1-05 + R21-P1-06 + R22-P1-10 + R23-P0-02 + R23-P1-06:
+    /// - Enforces strict global total order: Rank 1 `config_write_lock` -> Rank 2
+    ///   `advisor_store_edit_lock` (shared per-`agent_dir` + local) -> Rank 3 `transition_lock`
+    ///   -> Rank 4/5 `config_tx_lock`. Rejects same-thread reentrant edits AND any upward
+    ///   acquisition from Rank 3/4/5 immediately (eliminating ABBA deadlocks mathematically!).
+    /// - Reloads authoritative on-disk layers INSIDE the shared per-`agent_dir` lock before
+    ///   snapshotting & editing so independent `AdvisorRuntime` instances never clobber edits.
+    /// - Propagates `Store::restore_layer_files` errors honestly into `Err` on rollback failure!
+    ///
+    /// Transactionally edits the advisor settings store under Rank 2 (`advisor_store_edit_io` +
+    /// `Core::lock_store_edit`), rolling back on-disk layer files if `edit` returns `Err`.
+    ///
+    /// # Transactional callback contract
+    /// `edit` is an **intentionally locked transactional closure** executing while Rank 2 is held.
+    /// Callers MUST restrict `edit` to pure local `Store` mutations and MUST NOT perform network
+    /// calls, UI/prompt callbacks, or acquire peer runtime/session/lifecycle locks (any reentrant
+    /// Rank 2 or descending Rank 3/4/5 acquisition fails fast via thread-local lock-rank checks).
     pub fn edit<T>(&self, edit: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
-        let mut state = lock(&self.core.state);
-        let result = edit(&mut state.store);
-        self.core.reconfigure(&mut state);
-        result
+        if is_advisor_store_edit_active_on_current_thread() {
+            return Err(
+                "cannot reenter advisor store edit while an edit is already active on this thread"
+                    .to_owned(),
+            );
+        }
+        if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
+            || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
+        {
+            return Err(
+                "cannot edit advisor settings while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
+                    .to_owned(),
+            );
+        }
+        let core_ptr = Arc::as_ptr(&self.core) as usize;
+        let global_path = lock(&self.core.state).store.global_path().to_path_buf();
+        let shared_edit_guard = crate::auto_lifecycle::lock_advisor_store_edit_io(&global_path)?;
+        let _store_guard = self.core.lock_store_edit(&shared_edit_guard);
+        let _depth_guard = AdvisorStoreEditScopeGuard::enter(core_ptr);
+        // R24-P1-06: Refuse partial edits if any existing on-disk config layer is oversized or
+        // unreadable so an edit can NEVER silently replace unreadable settings with an empty map!
+        let mut store_copy = lock(&self.core.state).store.reload_authoritative_strict()?;
+        let file_snap = store_copy.snapshot_layer_files()?;
+        let result = edit(&mut store_copy);
+        let res = if result.is_ok() {
+            let mut state = lock(&self.core.state);
+            state.store = store_copy;
+            self.core.reconfigure_without_catalog(&mut state);
+            result
+        } else {
+            let err = result.err().unwrap_or_default();
+            if let Err(rb_err) = Store::restore_layer_files(&file_snap) {
+                return Err(format!(
+                    "{err}; WARNING: advisor config rollback ALSO failed ({rb_err})"
+                ));
+            }
+            Err(err)
+        };
+        drop(_depth_guard);
+        drop(_store_guard);
+        drop(shared_edit_guard);
+        if res.is_ok() {
+            self.core.refresh_target_statuses_unlocked();
+        }
+        res
     }
 
-    /// Reads the settings store.
+    /// Reads the settings store without holding `Core.state` across the caller
+    /// callback (R20-P1-05).
     pub fn with_store<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
-        read(&lock(&self.core.state).store)
+        let store_copy = lock(&self.core.state).store.clone();
+        read(&store_copy)
     }
 
     /// Turns the advisor on or off, saved globally. An explicit in-session
@@ -1205,42 +2052,363 @@ impl AdvisorRuntime {
     }
 
     /// [`Self::set_enabled`] for one layer of the settings.
+    ///
+    /// R22-P1-10 + R23-P0-02 + R23-P1-06: Rejects reentrant/inverted invocation, serializes
+    /// across independent `AdvisorRuntime` instances via shared per-`agent_dir` lock, reloads
+    /// authoritative layers inside the lock, persists onto a cloned `Store`, and propagates
+    /// any rollback failure honestly!
     pub fn set_enabled_in(&self, scope: Scope, enabled: bool) -> Result<(), String> {
-        let mut state = lock(&self.core.state);
-        let result = state.store.set(scope, "enabled", json!(enabled));
-        if result.is_ok() && state.usage != AdvisorUse::NonInteractive {
-            state.usage = AdvisorUse::Settings;
-        } else if result.is_ok() {
-            // `run -advisor` style sessions follow the explicit choice too.
-            state.usage = if enabled {
-                AdvisorUse::On
-            } else {
-                AdvisorUse::Off
-            };
+        if is_advisor_store_edit_active_on_current_thread() {
+            return Err(
+                "cannot call set_enabled_in reentrantly while an advisor store edit is active on this thread"
+                    .to_owned(),
+            );
         }
-        self.core.reconfigure(&mut state);
-        result
+        if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
+            || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
+        {
+            return Err(
+                "cannot change advisor enabled setting while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
+                    .to_owned(),
+            );
+        }
+        let core_ptr = Arc::as_ptr(&self.core) as usize;
+        let global_path = lock(&self.core.state).store.global_path().to_path_buf();
+        let shared_edit_guard = crate::auto_lifecycle::lock_advisor_store_edit_io(&global_path)?;
+        let _store_guard = self.core.lock_store_edit(&shared_edit_guard);
+        let _depth_guard = AdvisorStoreEditScopeGuard::enter(core_ptr);
+        // R24-P1-06: Refuse edits over unreadable/oversized advisor config layers!
+        let mut store_copy = lock(&self.core.state).store.reload_authoritative_strict()?;
+        let file_snap = store_copy.snapshot_layer_files()?;
+        let result = store_copy.set(scope, "enabled", json!(enabled));
+        let res = if result.is_ok() {
+            let mut state = lock(&self.core.state);
+            state.store = store_copy;
+            if state.usage != AdvisorUse::NonInteractive {
+                state.usage = AdvisorUse::Settings;
+            } else {
+                // `run -advisor` style sessions follow the explicit choice too.
+                state.usage = if enabled {
+                    AdvisorUse::On
+                } else {
+                    AdvisorUse::Off
+                };
+            }
+            self.core.reconfigure_without_catalog(&mut state);
+            Ok(())
+        } else {
+            let err = result.err().unwrap_or_default();
+            if let Err(rb_err) = Store::restore_layer_files(&file_snap) {
+                return Err(format!(
+                    "{err}; WARNING: advisor config rollback ALSO failed ({rb_err})"
+                ));
+            }
+            Err(err)
+        };
+        drop(_depth_guard);
+        drop(_store_guard);
+        drop(shared_edit_guard);
+        if res.is_ok() {
+            self.core.refresh_target_statuses_unlocked();
+        }
+        res
+    }
+
+    /// R30-P1-01: Captures an exact in-memory snapshot of the currently installed [`Store`]
+    /// so transactional callers (e.g. `PreparedSession::set_project_trust`) can roll back to the
+    /// exact live prior store rather than re-reading potentially mutated disk files!
+    pub fn snapshot_store(&self) -> Store {
+        lock(&self.core.state).store.clone()
     }
 
     /// Reloads the settings files: the project's trust changed.
-    pub fn reload_store(&self, store: Store) {
+    ///
+    /// R24-P0-01: Enforces the EXACT SAME global Rank 2 lock order as `edit()` and
+    /// `set_enabled_in()`:
+    /// - Rejects entry if Rank 3 (`transition_lock`) or Rank 4/5 (`config_tx_lock`) is active on
+    ///   the current thread (eliminating `transition_lock -> store_edit_lock -> transition_lock`
+    ///   ABBA cycles mathematically!).
+    /// - Only reuses an already-held lock if THIS EXACT `AdvisorRuntime` instance owns it on the
+    ///   current thread (rejecting cross-runtime nested Rank 2 -> Rank 2 acquisition!).
+    pub fn reload_store(&self, store: Store) -> Result<(), String> {
+        let core_ptr = Arc::as_ptr(&self.core) as usize;
+        let owned_here = is_this_advisor_store_edit_owned_on_current_thread(core_ptr);
+        if !owned_here {
+            if is_advisor_store_edit_active_on_current_thread() {
+                return Err(
+                    "cannot reload advisor store while a different advisor store edit is active on this thread"
+                        .to_owned(),
+                );
+            }
+            if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
+                || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
+            {
+                return Err(
+                    "cannot reload advisor store while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
+                        .to_owned(),
+                );
+            }
+        }
+        let global_path = lock(&self.core.state).store.global_path().to_path_buf();
+        let shared_edit_guard = if !owned_here {
+            Some(crate::auto_lifecycle::lock_advisor_store_edit_io(
+                &global_path,
+            )?)
+        } else {
+            None
+        };
+        let _store_guard = shared_edit_guard
+            .as_ref()
+            .map(|tok| self.core.lock_store_edit(tok));
+        let _depth_guard = (!owned_here).then(|| AdvisorStoreEditScopeGuard::enter(core_ptr));
+        {
+            let mut state = lock(&self.core.state);
+            state.store = store;
+            self.core.reconfigure_without_catalog(&mut state);
+        }
+        drop(_depth_guard);
+        drop(_store_guard);
+        drop(shared_edit_guard);
+        // R31-P0-02B + R33-P0-02: Refresh catalog target statuses strictly OUTSIDE `Core.state`,
+        // Rank 2, and `trust_op_lock`!
+        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+            self.core.refresh_target_statuses_unlocked();
+        }
+        Ok(())
+    }
+
+    /// R44A-2-05: Infallible, lock-free in-memory fallback used ONLY when revoking trust after a
+    /// peer revocation and `reload_store()` itself fails (e.g. `advisor-store-edit.lock` is
+    /// inaccessible). Immediately replaces the live advisor store with the pre-loaded untrusted
+    /// store and clears any active profile override without requiring file-lock acquisition so
+    /// revoked project advisor settings can NEVER survive in memory!
+    pub fn force_untrusted_store_without_file_lock(&self, untrusted_store: advisor::Store) {
         let mut state = lock(&self.core.state);
-        state.store = store;
-        self.core.reconfigure(&mut state);
+        state.store = untrusted_store;
+        state.active_profile_override = None;
+        self.core.reconfigure_without_catalog(&mut state);
+    }
+
+    /// R28-P1-06 + R31-P0-02B: Clears any Auto Mode `active_profile_override` and reconfigures
+    /// directly from the current `Advisor` store WITHOUT invoking external catalog or prompt
+    /// callbacks (callers holding ranked locks must invoke [`Self::publish_composed_prompt`] after
+    /// releasing locks, which also refreshes target statuses outside all locks).
+    pub fn clear_profile_override_without_prompt(&self) {
+        let mut state = lock(&self.core.state);
+        state.active_profile_override = None;
+        self.core.reconfigure_without_catalog(&mut state);
+    }
+
+    /// R28-P1-06: Clears any Auto Mode `active_profile_override`, reconfigures directly from the
+    /// current `Advisor` store, refreshes target statuses unlocked, and publishes the updated prompt.
+    pub fn clear_profile_override(&self) {
+        self.clear_profile_override_without_prompt();
+        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+            self.core.refresh_target_statuses_unlocked();
+        }
+        self.apply_prompt();
+    }
+
+    /// R31-P0-02B: Refreshes advisor/arbitrator catalog target statuses strictly OUTSIDE
+    /// `Core.state` and all ranked locks!
+    pub fn refresh_target_statuses_unlocked(&self) {
+        self.core.refresh_target_statuses_unlocked();
     }
 
     /// Looks at the advisor's and arbitrator's credentials again (after a
-    /// login or logout).
+    /// login or logout), strictly OUTSIDE `Core.state` (R31-P0-02B).
     pub fn refresh_target(&self) {
-        let mut state = lock(&self.core.state);
-        let target = state.settings.target();
-        state.target = target
-            .is_configured()
-            .then(|| advisor::target_status(&self.core.catalog, &target));
-        let arb = state.settings.arbitrator.target();
-        state.arbitrator_target = arb
-            .is_configured()
-            .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
+        {
+            let mut state = lock(&self.core.state);
+            state.target_status_dirty = true;
+        }
+        self.core.refresh_target_statuses_unlocked();
+    }
+
+    /// Captures a complete atomic snapshot of all in-memory advisor/arbitrator
+    /// override and session-scoped fields (settings, usage, active_profile_override,
+    /// tracker state, cooldowns, targets, history, totals, standoff, and log identity)
+    /// for rollback on failed failover/profile/rotation transitions (B09, R20-P0-05).
+    pub fn snapshot_full_override_state(&self) -> FullOverrideSnapshot {
+        self.core
+            .active_rollback_snapshots
+            .fetch_add(1, Ordering::AcqRel);
+        let rollback_guard =
+            SnapshotRollbackGuard(Arc::clone(&self.core.active_rollback_snapshots));
+        let state = lock(&self.core.state);
+        FullOverrideSnapshot {
+            _rollback_guard: rollback_guard,
+            settings: state.settings.clone(),
+            usage: state.usage,
+            active_profile_override: state.active_profile_override.clone(),
+            tracker: state.tracker.clone(),
+            unavailable_cooldowns: state.unavailable_cooldowns.clone(),
+            target: state.target.clone(),
+            arbitrator_target: state.arbitrator_target.clone(),
+            target_status_dirty: state.target_status_dirty,
+            last_coherent_view: state.last_coherent_view.clone(),
+            history: state.history.clone(),
+            arbitrations: state.arbitrations.clone(),
+            totals: state.totals,
+            arbitration_totals: state.arbitration_totals,
+            last_failure: state.last_failure.clone(),
+            failures: state.failures.clone(),
+            arbitration_failures: state.arbitration_failures.clone(),
+            last_arbitration_failure: state.last_arbitration_failure.clone(),
+            next_id: state.next_id,
+            next_arbitration_id: state.next_arbitration_id,
+            carried: state.carried,
+            digest: state.digest.clone(),
+            plan_file: state.plan_file.clone(),
+            responses: state.responses.clone(),
+            tree: state.tree.clone(),
+            task_base: state.task_base.clone(),
+            standoff: state.standoff.clone(),
+            was_substituted: state.was_substituted,
+            lifecycle_phase: state.lifecycle_phase,
+            last_hardening_proceed_id: state.last_hardening_proceed_id,
+            pending_standoff_arbitration: state.pending_standoff_arbitration.clone(),
+            accounting_log_id: state.accounting_log_id.clone(),
+        }
+    }
+
+    /// Atomically restores every field captured by [`Self::snapshot_full_override_state`],
+    /// advances `session_generation`, and cancels any active in-flight consultation so
+    /// rolled-back destination consultations (whether in-flight or already completed before
+    /// rollback) can NEVER leak into the restored session while durable accounting ledgers
+    /// retain incurred expenditure separately (B09, R20-P0-05, R21-P0-05).
+    /// R27-P1-04: Restores a full override snapshot WITHOUT invoking the external prompt applier
+    /// callback (so callers holding ranked Auto locks can invoke `publish_composed_prompt()`
+    /// strictly AFTER releasing all ranked locks!).
+    pub fn restore_full_override_state_without_prompt(&self, mut snap: FullOverrideSnapshot) {
+        // R21-P0-05: Snapshot monotonic `assigned_journal_seqs` BEFORE acquiring `Core.state`
+        // (zero lock nesting!) so any record captured in `snap` while `journal_seq == None`
+        // that subsequently received a durable journal sequence can NEVER be resurrected as
+        // unsequenced and double-charged after rollback!
+        let assigned_seqs = Arc::clone(&lock(&self.core.accounting_events).assigned_journal_seqs);
+        {
+            let mut state = lock(&self.core.state);
+            let mut live_seqs: BTreeMap<String, u64> = BTreeMap::new();
+            for r in &state.history {
+                if let Some(seq) = r.journal_seq
+                    && !r.accounting_id.is_empty()
+                {
+                    live_seqs.insert(r.accounting_id.clone(), seq);
+                }
+            }
+            for f in &state.failures {
+                if let Some(seq) = f.journal_seq
+                    && !f.accounting_id.is_empty()
+                {
+                    live_seqs.insert(f.accounting_id.clone(), seq);
+                }
+            }
+            for a in &state.arbitrations {
+                if let Some(seq) = a.journal_seq
+                    && !a.accounting_id.is_empty()
+                {
+                    live_seqs.insert(a.accounting_id.clone(), seq);
+                }
+            }
+            for af in &state.arbitration_failures {
+                if let Some(seq) = af.journal_seq
+                    && !af.accounting_id.is_empty()
+                {
+                    live_seqs.insert(af.accounting_id.clone(), seq);
+                }
+            }
+            let lookup_seq = |id: &str| -> Option<u64> {
+                live_seqs
+                    .get(id)
+                    .copied()
+                    .or_else(|| assigned_seqs.get(id).copied())
+            };
+            for r in &mut snap.history {
+                if r.journal_seq.is_none()
+                    && let Some(seq) = lookup_seq(&r.accounting_id)
+                {
+                    r.journal_seq = Some(seq);
+                }
+            }
+            for f in &mut snap.failures {
+                if f.journal_seq.is_none()
+                    && let Some(seq) = lookup_seq(&f.accounting_id)
+                {
+                    f.journal_seq = Some(seq);
+                }
+            }
+            for a in &mut snap.arbitrations {
+                if a.journal_seq.is_none()
+                    && let Some(seq) = lookup_seq(&a.accounting_id)
+                {
+                    a.journal_seq = Some(seq);
+                }
+            }
+            for af in &mut snap.arbitration_failures {
+                if af.journal_seq.is_none()
+                    && let Some(seq) = lookup_seq(&af.accounting_id)
+                {
+                    af.journal_seq = Some(seq);
+                }
+            }
+            state.session_generation = state.session_generation.saturating_add(1);
+            // R32-P1-02: ALSO advance `config_generation` and restore `target_status_dirty` so
+            // any concurrent `refresh_target_statuses_unlocked()` started for the failed candidate
+            // sees a stale generation and NEVER overwrites the rolled-back target status!
+            state.config_generation = state.config_generation.wrapping_add(1);
+            self.core
+                .generation
+                .store(state.session_generation, Ordering::Release);
+            state.settings = snap.settings;
+            state.usage = snap.usage;
+            state.active_profile_override = snap.active_profile_override;
+            state.tracker = snap.tracker;
+            state.unavailable_cooldowns = snap.unavailable_cooldowns;
+            state.target = snap.target;
+            state.arbitrator_target = snap.arbitrator_target;
+            state.target_status_dirty = snap.target_status_dirty;
+            state.last_coherent_view = snap.last_coherent_view;
+            state.history = snap.history;
+            state.arbitrations = snap.arbitrations;
+            state.totals = snap.totals;
+            state.arbitration_totals = snap.arbitration_totals;
+            state.last_failure = snap.last_failure;
+            state.failures = snap.failures;
+            state.arbitration_failures = snap.arbitration_failures;
+            state.last_arbitration_failure = snap.last_arbitration_failure;
+            state.next_id = snap.next_id;
+            state.next_arbitration_id = snap.next_arbitration_id;
+            state.carried = snap.carried;
+            state.digest = snap.digest;
+            state.plan_file = snap.plan_file;
+            state.responses = snap.responses;
+            state.tree = snap.tree;
+            state.task_base = snap.task_base;
+            state.standoff = snap.standoff;
+            state.was_substituted = snap.was_substituted;
+            state.lifecycle_phase = snap.lifecycle_phase;
+            state.last_hardening_proceed_id = snap.last_hardening_proceed_id;
+            state.pending_standoff_arbitration = snap.pending_standoff_arbitration;
+            state.accounting_log_id = snap.accounting_log_id;
+        }
+        self.core.cancel_active();
+    }
+
+    pub fn restore_full_override_state(&self, snap: FullOverrideSnapshot) {
+        self.restore_full_override_state_without_prompt(snap);
+        self.apply_prompt();
+    }
+
+    /// R32-P0-02/10: Returns the session consultation count directly without invoking catalog
+    /// target refresh callbacks (safe under ranked Auto locks).
+    pub fn total_consultations(&self) -> u32 {
+        lock(&self.core.state).totals.consultations
+    }
+
+    /// Publishes the composed advisor system prompt through the external prompt
+    /// applier callback (must be called strictly OUTSIDE all ranked Auto/Advisor locks).
+    pub fn publish_composed_prompt(&self) {
+        self.apply_prompt();
     }
 
     /// Snapshots the in-memory advisor/arbitrator override state so transactional
@@ -1268,15 +2436,26 @@ impl AdvisorRuntime {
         let arb_lim = arbitration_limits(&state.settings);
         state.tracker.configure(rules, lim);
         state.tracker.set_arbitration_limits(arb_lim);
-        let target = state.settings.target();
-        state.target = target
-            .is_configured()
-            .then(|| advisor::target_status(&self.core.catalog, &target));
-        let arb = state.settings.arbitrator.target();
-        state.arbitrator_target = arb
-            .is_configured()
-            .then(|| advisor::arbitrator_target_status(&self.core.catalog, &arb));
+        state.config_generation = state.config_generation.wrapping_add(1);
+        if !state.settings.target().is_configured() {
+            state.target = None;
+        }
+        if !state.settings.arbitrator.target().is_configured() {
+            state.arbitrator_target = None;
+        }
+        state.target_status_dirty = state.settings.target().is_configured()
+            || state.settings.arbitrator.target().is_configured();
+        if !state.target_status_dirty {
+            state.last_coherent_view = Some((
+                state.settings.clone(),
+                state.target.clone(),
+                state.arbitrator_target.clone(),
+            ));
+        }
         drop(state);
+        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+            self.core.refresh_target_statuses_unlocked();
+        }
         self.apply_prompt();
     }
 
@@ -1293,11 +2472,89 @@ impl AdvisorRuntime {
         self.apply_profile_override_for_transition(profile, false)
     }
 
-    /// Same as [`Self::apply_profile_override`], and when `phase_changed` is
-    /// `true` (a validated lifecycle phase transition such as Stage 2 -> Hardening
-    /// or Hardening -> Sustained), clears stale prior-phase pending gates so the
-    /// destination phase's advisor and arbitrator bind cleanly and atomically.
-    pub fn apply_profile_override_for_transition(
+    /// Advances `state.session_generation` atomically inside `Core.state` and cancels any
+    /// active in-flight consultation or arbitration when Auto Mode rotates or rolls back the
+    /// underlying session (preserving current overrides and durable accounting; R10-07 Round 18).
+    pub fn invalidate_for_session_rotation(&self) {
+        {
+            let mut state = lock(&self.core.state);
+            state.session_generation = state.session_generation.saturating_add(1);
+            self.core
+                .generation
+                .store(state.session_generation, Ordering::Release);
+        }
+        self.core.cancel_active();
+    }
+
+    /// R22-P1-04 + R27-P1-04: Quarantines advisor runtime state when a failed session rotation
+    /// cannot reattach the source session WITHOUT invoking the external prompt applier callback
+    /// (callers holding ranked Auto locks must call [`Self::publish_composed_prompt`] after
+    /// releasing all ranked locks).
+    pub fn quarantine_for_stranded_session_without_prompt(&self) {
+        {
+            let mut state = lock(&self.core.state);
+            state.session_generation = state.session_generation.saturating_add(1);
+            self.core
+                .generation
+                .store(state.session_generation, Ordering::Release);
+            state.history.clear();
+            state.arbitrations.clear();
+            state.responses.clear();
+            state.standoff = None;
+            state.tree = None;
+            state.totals = Totals::default();
+            state.arbitration_totals = ArbitrationTotals::default();
+            state.last_failure = None;
+            state.failures.clear();
+            state.arbitration_failures.clear();
+            state.last_arbitration_failure = None;
+            state.carried = 0;
+            state.tracker.reset();
+            state.digest = Digest::default();
+            state.accounting_log_id.clear();
+            state.active_review_evidence = None;
+            // R23-P1-13: Clear source planning context as well so a stranded destination
+            // session NEVER inherits the source session's plan file, task base, or prompt wait!
+            state.plan_file = None;
+            state.task_base = None;
+            state.awaiting_prompt = false;
+        }
+        self.core.cancel_active();
+    }
+
+    /// R22-P1-04: Quarantines advisor runtime state when a failed session rotation cannot
+    /// reattach the source session (leaving the destination session stranded). Advances
+    /// `session_generation`, clears all source-session history, totals, pending objections,
+    /// `accounting_log_id`, and active review evidence in memory WITHOUT writing a synthetic
+    /// reset entry into the stranded session's log or discarding durable accounting events!
+    pub fn quarantine_for_stranded_session(&self) {
+        self.quarantine_for_stranded_session_without_prompt();
+        self.core.apply_prompt(false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_plan_context_for_test(
+        &self,
+        plan_file: Option<String>,
+        task_base: Option<(u64, Option<String>)>,
+        awaiting_prompt: bool,
+    ) {
+        let mut state = lock(&self.core.state);
+        state.plan_file = plan_file;
+        state.task_base = task_base;
+        state.awaiting_prompt = awaiting_prompt;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_plan_context_for_test(&self) -> bool {
+        let state = lock(&self.core.state);
+        state.plan_file.is_some() || state.task_base.is_some() || state.awaiting_prompt
+    }
+
+    /// R23-P0-02: Same as [`Self::apply_profile_override_for_transition`] without invoking
+    /// the external `applier` prompt callback so callers holding configuration/transition
+    /// locks can release ALL locks before calling [`Self::apply_prompt`].
+    pub fn apply_profile_override_for_transition_without_prompt(
         &self,
         profile: &crate::auto_config::EngineeringProfile,
         phase_changed: bool,
@@ -1307,10 +2564,811 @@ impl AdvisorRuntime {
             state.tracker.clear_phase_gates_for_transition();
             state.unavailable_cooldowns.clear();
         }
-        let applied = apply_profile_override_to_state(&self.core.catalog, &mut state, profile);
-        drop(state);
+        apply_profile_override_to_state_without_catalog(&mut state, profile)
+    }
+
+    /// Same as [`Self::apply_profile_override`], and when `phase_changed` is
+    /// `true` (a validated lifecycle phase transition such as Stage 2 -> Hardening
+    /// or Hardening -> Sustained), clears stale prior-phase pending gates so the
+    /// destination phase's advisor and arbitrator bind cleanly and atomically.
+    pub fn apply_profile_override_for_transition(
+        &self,
+        profile: &crate::auto_config::EngineeringProfile,
+        phase_changed: bool,
+    ) -> bool {
+        let applied =
+            self.apply_profile_override_for_transition_without_prompt(profile, phase_changed);
+        if !crate::auto_runtime::any_ranked_lock_active_on_current_thread() {
+            self.core.refresh_target_statuses_unlocked();
+        }
         self.apply_prompt();
         applied
+    }
+
+    /// Explicitly applies a validated temporary failover advisor/arbitrator team
+    /// when the previous advisor is genuinely unavailable due to provider failure (B09).
+    ///
+    /// Unlike routine [`Self::apply_profile_override`] (which deliberately blocks
+    /// swapping a healthy advisor mid-review), this method replaces an unavailable
+    /// reviewer cleanly while preserving all pending review obligations, historical
+    /// approvals (bound to their original reviewer identity), and audit trails.
+    /// Returns the actual applied effective advisor reference (or `"off"`).
+    /// R27-P1-04: Same as [`Self::apply_failover_profile_override`] WITHOUT invoking the
+    /// external prompt applier callback (callers holding ranked Auto locks must invoke
+    /// `publish_composed_prompt()` strictly AFTER releasing all ranked locks!).
+    pub fn apply_failover_profile_override_without_prompt(
+        &self,
+        profile: &crate::auto_config::EngineeringProfile,
+    ) -> Result<String, String> {
+        let mut state = lock(&self.core.state);
+        let prev_settings = state.settings.clone();
+        let base = effective(&state.store, state.usage);
+        let mut next = base;
+
+        if profile.advisor_enabled {
+            let Some(target) = profile.advisor.as_ref().filter(|t| t.is_configured()) else {
+                return Err("failover profile has advisor enabled but no advisor target".to_owned());
+            };
+            next.enabled = true;
+            state.usage = AdvisorUse::On;
+            next.policy = profile.advisor_policy;
+            next.provider = target.provider.clone();
+            next.model = target.model.clone();
+            next.auth = target.auth;
+            if !target.thinking.trim().is_empty() {
+                next.thinking = target.thinking.clone();
+            } else {
+                next.thinking = prev_settings.thinking.clone();
+            }
+        } else {
+            next.enabled = false;
+            state.usage = AdvisorUse::Off;
+        }
+
+        if profile.arbitrator_enabled {
+            next.arbitrator.enabled = true;
+            if let Some(arb) = profile.arbitrator.as_ref() {
+                next.arbitrator.provider = arb.provider.clone();
+                next.arbitrator.model = arb.model.clone();
+                next.arbitrator.auth = arb.auth;
+                if !arb.thinking.trim().is_empty() {
+                    next.arbitrator.thinking = arb.thinking.clone();
+                }
+            }
+        } else {
+            next.arbitrator.enabled = false;
+        }
+
+        // N05: Apply ALL profile operating limits (timeout, retries, retry_on_timeout,
+        // fallback, on_unavailable, substitute permission, arbitrator limits) through
+        // the exact same shared helper as normal profile overrides!
+        apply_profile_operating_limits(&mut next, profile);
+
+        state.active_profile_override = Some(profile.clone());
+        state.settings = next.sanitized();
+        let rules = state.settings.rules();
+        let lim = limits(&state.settings);
+        let arb_lim = arbitration_limits(&state.settings);
+        state.tracker.configure(rules, lim);
+        state.tracker.set_arbitration_limits(arb_lim);
+        // R31-P0-02B: Defer catalog target status resolution outside `Core.state` and Rank 3!
+        state.config_generation = state.config_generation.wrapping_add(1);
+        if !state.settings.target().is_configured() {
+            state.target = None;
+        }
+        if !state.settings.arbitrator.target().is_configured() {
+            state.arbitrator_target = None;
+        }
+        state.target_status_dirty = state.settings.target().is_configured()
+            || state.settings.arbitrator.target().is_configured();
+        if !state.target_status_dirty {
+            state.last_coherent_view = Some((
+                state.settings.clone(),
+                state.target.clone(),
+                state.arbitrator_target.clone(),
+            ));
+        }
+        state.unavailable_cooldowns.clear();
+        // Lift any prior provider-outage pause so the replacement reviewer/arbitrator
+        // can execute immediately while preserving any real standoff/objection gates.
+        state.tracker.clear_provider_pause();
+
+        let applied_ref = if state.settings.enabled {
+            state.settings.target().reference()
+        } else {
+            "off".to_owned()
+        };
+        Ok(applied_ref)
+    }
+
+    pub fn apply_failover_profile_override(
+        &self,
+        profile: &crate::auto_config::EngineeringProfile,
+    ) -> Result<String, String> {
+        let applied_ref = self.apply_failover_profile_override_without_prompt(profile)?;
+        if !crate::auto_runtime::any_ranked_lock_active_on_current_thread() {
+            self.core.refresh_target_statuses_unlocked();
+        }
+        self.apply_prompt();
+        Ok(applied_ref)
+    }
+
+    /// Returns the currently effective advisor model reference (`"provider/model"` or `"off"`).
+    pub fn effective_advisor_reference(&self) -> String {
+        let state = lock(&self.core.state);
+        if state.settings.enabled && state.settings.target().is_configured() {
+            state.settings.target().reference()
+        } else {
+            "off".to_owned()
+        }
+    }
+
+    /// Returns the currently effective advisor `(reference, thinking, auth)` tuple (B09).
+    pub fn effective_advisor_binding(
+        &self,
+    ) -> (String, String, Option<crate::catalog::AuthMechanism>) {
+        let state = lock(&self.core.state);
+        if state.settings.enabled && state.settings.target().is_configured() {
+            (
+                state.settings.target().reference(),
+                state.settings.thinking.clone(),
+                state.settings.auth,
+            )
+        } else {
+            ("off".to_owned(), String::new(), None)
+        }
+    }
+
+    /// Returns the currently effective arbitrator model reference (`"provider/model"` or `"off"`) (B09).
+    pub fn effective_arbitrator_reference(&self) -> String {
+        let state = lock(&self.core.state);
+        if state.settings.arbitrator.enabled && state.settings.arbitrator.target().is_configured() {
+            state.settings.arbitrator.target().reference()
+        } else {
+            "off".to_owned()
+        }
+    }
+
+    /// Returns the currently effective arbitrator `(reference, thinking, auth)` tuple (B09).
+    pub fn effective_arbitrator_binding(
+        &self,
+    ) -> (String, String, Option<crate::catalog::AuthMechanism>) {
+        let state = lock(&self.core.state);
+        if state.settings.arbitrator.enabled && state.settings.arbitrator.target().is_configured() {
+            (
+                state.settings.arbitrator.target().reference(),
+                state.settings.arbitrator.thinking.clone(),
+                state.settings.arbitrator.auth,
+            )
+        } else {
+            ("off".to_owned(), String::new(), None)
+        }
+    }
+
+    /// Returns the bound consultation approval identifier (e.g. `"consult-42"`) ONLY when
+    /// positive independent advisor approval exists for the current post-implementation
+    /// evidence state (B03/B06/B10):
+    /// - Rejects any open objection, standoff, pending final review, waiting gate, or pause.
+    /// - Rejects disabled/off advisors whenever `require_advisor == true`.
+    /// - Rejects planning/design-only consultations as proof of publication approval.
+    /// - Requires an approval by the currently effective reviewer (or the exact effective
+    ///   arbitrator on `arbitrated-proceed`).
+    /// - When `required_content_or_rev` is supplied, REQUIRES a matching non-empty recorded
+    ///   `audit_content_hash` (unbound history with missing hash is REJECTED).
+    pub fn positive_approval_id_for_current_evidence(
+        &self,
+        require_advisor: bool,
+        required_content_or_rev: Option<&str>,
+    ) -> Option<String> {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        if snap.objection.is_some()
+            || snap.standoff
+            || snap.final_review_due
+            || !snap.waiting.is_empty()
+            || snap.paused.is_some()
+        {
+            return None;
+        }
+        let current_ref = if state.settings.enabled && state.settings.target().is_configured() {
+            state.settings.target().reference()
+        } else {
+            return (!require_advisor).then(|| "advisor-not-required".to_owned());
+        };
+        let current_arb_ref = if state.settings.arbitrator.enabled
+            && state.settings.arbitrator.target().is_configured()
+        {
+            Some(state.settings.arbitrator.target().reference())
+        } else {
+            None
+        };
+        let last = state.history.last()?;
+        // B06: Reject approvals from prior tasks and casual `/advisor consult` user queries
+        // (lacking structured `review_purpose`) as proof of post-implementation approval!
+        if last.task != snap.task {
+            return None;
+        }
+        let has_structured_purpose = last
+            .review_purpose
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if last.origin != Origin::Primary && !has_structured_purpose {
+            return None;
+        }
+        // B06: Reject planning/architecture-only consultations as proof of post-implementation approval!
+        let cat_low = last.category.trim().to_ascii_lowercase();
+        let is_planning_only = matches!(
+            cat_low.as_str(),
+            "plan" | "planning" | "architecture" | "design" | "plan-review"
+        ) && last.review_purpose.is_none();
+        if is_planning_only {
+            return None;
+        }
+        let is_post_impl_category = matches!(
+            cat_low.as_str(),
+            "code_review"
+                | "final_verification"
+                | "security_review"
+                | "hardening_review"
+                | "audit_review"
+                | "verification"
+                | "implementation"
+        ) || last
+            .review_purpose
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if !is_post_impl_category {
+            return None;
+        }
+        let is_arbitrated = last.status.eq_ignore_ascii_case("arbitrated-proceed");
+        let is_proceed = last.status.eq_ignore_ascii_case("proceed");
+        if !is_proceed && !is_arbitrated {
+            return None;
+        }
+        if is_arbitrated {
+            let arb_ref = current_arb_ref.as_deref()?;
+            if !last.target.eq_ignore_ascii_case(arb_ref) {
+                return None;
+            }
+        } else if !last.target.eq_ignore_ascii_case(&current_ref) {
+            return None;
+        }
+        if let Some(req_rev) = required_content_or_rev
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // B06: Match against recorded `audit_content_hash` OR `implementation_digest`
+            // (never accepting unbound history lacking either matching digest!).
+            let hash_matches = last
+                .audit_content_hash
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|h| !h.is_empty() && h == req_rev);
+            let impl_matches = last
+                .implementation_digest
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|d| !d.is_empty() && d == req_rev);
+            if !hash_matches && !impl_matches {
+                return None;
+            }
+        } else {
+            // B06: Even when `required_content_or_rev` is None, NEVER accept an
+            // unbound consultation that recorded neither an `audit_content_hash`
+            // nor an immutable `implementation_digest`!
+            let has_binding = last
+                .audit_content_hash
+                .as_deref()
+                .is_some_and(|h| !h.trim().is_empty())
+                || last
+                    .implementation_digest
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty());
+            if !has_binding {
+                return None;
+            }
+        }
+        Some(format!("consult-{}", last.id))
+    }
+
+    /// Strict publication approval lookup requiring exact binding to the current
+    /// implementation digest (for Git repos) and/or active audit hash (B03, B06).
+    /// Returns `Some((approval_id, approved_implementation_digest))`.
+    pub fn positive_approval_for_publication(
+        &self,
+        require_advisor: bool,
+        required_audit_hash: Option<&str>,
+        required_impl_digest: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        if snap.objection.is_some()
+            || snap.standoff
+            || snap.final_review_due
+            || !snap.waiting.is_empty()
+            || snap.paused.is_some()
+        {
+            return None;
+        }
+        let current_ref = if state.settings.enabled && state.settings.target().is_configured() {
+            state.settings.target().reference()
+        } else {
+            return (!require_advisor).then(|| {
+                (
+                    "advisor-not-required".to_owned(),
+                    required_impl_digest.map(str::to_owned),
+                )
+            });
+        };
+        let current_arb_ref = if state.settings.arbitrator.enabled
+            && state.settings.arbitrator.target().is_configured()
+        {
+            Some(state.settings.arbitrator.target().reference())
+        } else {
+            None
+        };
+        let last = state.history.last()?;
+        if last.task != snap.task {
+            return None;
+        }
+        let has_structured_purpose = last
+            .review_purpose
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if last.origin != Origin::Primary && !has_structured_purpose {
+            return None;
+        }
+        let cat_low = last.category.trim().to_ascii_lowercase();
+        let is_post_impl = matches!(
+            cat_low.as_str(),
+            "code_review"
+                | "final_verification"
+                | "security_review"
+                | "hardening_review"
+                | "audit_review"
+                | "verification"
+                | "implementation"
+        ) || has_structured_purpose;
+        if !is_post_impl {
+            return None;
+        }
+        let is_arbitrated = last.status.eq_ignore_ascii_case("arbitrated-proceed");
+        let is_proceed = last.status.eq_ignore_ascii_case("proceed");
+        if !is_proceed && !is_arbitrated {
+            return None;
+        }
+        if is_arbitrated {
+            let arb_ref = current_arb_ref.as_deref()?;
+            if !last.target.eq_ignore_ascii_case(arb_ref) {
+                return None;
+            }
+        } else if !last.target.eq_ignore_ascii_case(&current_ref) {
+            return None;
+        }
+        // R6-09: Independently validate mandatory bindings so a valid implementation-only
+        // approval (no audit hash, matching implementation digest) SUCCEEDS while unbound
+        // or mismatched approvals fail closed!
+        let req_audit = required_audit_hash.map(str::trim).filter(|s| !s.is_empty());
+        let req_impl = required_impl_digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if req_audit.is_none() && req_impl.is_none() {
+            // Neither implementation digest nor audit hash supplied: fail closed!
+            return None;
+        }
+        if let Some(ra) = req_audit
+            && last.audit_content_hash.as_deref().map(str::trim) != Some(ra)
+        {
+            return None;
+        }
+        if let Some(ri) = req_impl
+            && last.implementation_digest.as_deref().map(str::trim) != Some(ri)
+        {
+            return None;
+        }
+        Some((
+            format!("consult-{}", last.id),
+            last.implementation_digest.clone(),
+        ))
+    }
+
+    /// Publishes current immutable audit/hardening review evidence context so
+    /// `consult_advisor` tool calls stamp exact evidence at consultation time (B06).
+    pub fn set_active_review_evidence(&self, evidence: Option<ActiveReviewEvidence>) {
+        lock(&self.core.state).active_review_evidence = evidence;
+    }
+
+    /// Returns a thread-safe callback that updates `active_review_evidence` on
+    /// this `AdvisorRuntime` (using a weak reference so `AutoRuntime <-> AdvisorRuntime`
+    /// never form a strong ownership cycle; B06, R7-13).
+    pub fn evidence_sync_handle(&self) -> Arc<dyn Fn(Option<ActiveReviewEvidence>) + Send + Sync> {
+        let weak_core = Arc::downgrade(&self.core);
+        Arc::new(move |ev| {
+            if let Some(core) = weak_core.upgrade() {
+                lock(&core.state).active_review_evidence = ev;
+            }
+        })
+    }
+
+    /// Updates the authoritative mission scope brief injected into advisor and arbitrator
+    /// consultations (2.4.0).
+    pub fn set_mission_scope_brief(&self, brief: Option<String>) {
+        lock(&self.core.state).mission_scope_brief = brief.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Returns a thread-safe callback that updates `mission_scope_brief` on this
+    /// `AdvisorRuntime` (using a weak reference to break ownership cycles; R7-13).
+    pub fn mission_scope_sync_handle(&self) -> Arc<dyn Fn(Option<String>) + Send + Sync> {
+        let weak_core = Arc::downgrade(&self.core);
+        Arc::new(move |brief| {
+            if let Some(core) = weak_core.upgrade() {
+                lock(&core.state).mission_scope_brief = brief.filter(|s| !s.trim().is_empty());
+            }
+        })
+    }
+
+    /// Installs an operation-boundary workspace guard enforced before file-mutating
+    /// tool execution so symlink escapes outside authorized mission boundaries are blocked
+    /// at the actual file-write boundary (R6-04).
+    pub fn set_mission_boundary_guard(&self, guard: Option<MissionBoundaryGuard>) {
+        // R27-P2-04: Extract previous callback and drop it strictly OUTSIDE `Core.state`!
+        let prev = std::mem::replace(&mut lock(&self.core.state).mission_boundary_guard, guard);
+        drop(prev);
+    }
+
+    /// Returns the currently synced mission scope brief (used by diagnostics and tests).
+    pub fn mission_scope_brief(&self) -> Option<String> {
+        lock(&self.core.state).mission_scope_brief.clone()
+    }
+
+    /// Returns the immutable workspace implementation digest stamped on consultation `cid`, if any.
+    pub fn record_implementation_digest(&self, cid: u64) -> Option<String> {
+        lock(&self.core.state)
+            .history
+            .iter()
+            .rev()
+            .find(|r| r.id == cid)
+            .and_then(|r| r.implementation_digest.clone())
+    }
+
+    /// Returns the immutable canonical `(mode, kind, oid, path_bytes)` implementation
+    /// tree digest captured when passing verification executed, or `None` if checks are
+    /// absent, failed, pending, stale, or workspace mutated during verification (B03).
+    pub fn verified_implementation_digest(&self) -> Option<String> {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let (confirmed, _) = state.tracker.check_split();
+        if confirmed.is_empty()
+            || state.tracker.has_failed_checks()
+            || state.tracker.background_pending()
+            || snap.checks_stale
+        {
+            return None;
+        }
+        state.verified_implementation_digest.clone()
+    }
+
+    /// Returns true ONLY when [`Self::positive_approval_id_for_current_evidence`] finds
+    /// a valid bound approval (B06/B10).
+    pub fn has_positive_approval_for_current_evidence(
+        &self,
+        require_advisor: bool,
+        required_content_or_rev: Option<&str>,
+    ) -> bool {
+        self.positive_approval_id_for_current_evidence(require_advisor, required_content_or_rev)
+            .is_some()
+    }
+
+    /// Returns true if a failed standoff arbitration is currently awaiting retry
+    /// on a validated replacement arbitrator (S07).
+    pub fn has_pending_standoff_arbitration(&self) -> bool {
+        lock(&self.core.state)
+            .pending_standoff_arbitration
+            .is_some()
+    }
+
+    /// Exports the preserved standoff arbitration dispute as durable JSON so it
+    /// survives process restarts until resolved on a validated replacement arbitrator (S07).
+    pub fn export_pending_standoff_arbitration(&self) -> Option<serde_json::Value> {
+        let state = lock(&self.core.state);
+        state
+            .pending_standoff_arbitration
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok())
+    }
+
+    /// Restores a persisted standoff arbitration dispute back into runtime memory
+    /// across restarts when no newer dispute is already active (S07).
+    pub fn restore_pending_standoff_arbitration(&self, value: &serde_json::Value) -> bool {
+        let Ok(parsed) = serde_json::from_value::<PendingStandoffArbitration>(value.clone()) else {
+            return false;
+        };
+        if parsed.last_record.id == 0
+            || parsed.request.objective.trim().is_empty()
+            || (parsed.task == 0 && parsed.auto_task_id.is_none())
+            || parsed.session_id.trim().is_empty()
+            || parsed.standoff_brief_text.trim().is_empty()
+        {
+            return false;
+        }
+        let mut state = lock(&self.core.state);
+        if state.pending_standoff_arbitration.is_none() {
+            state.pending_standoff_arbitration = Some(parsed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears the in-memory pending standoff arbitration dispute AFTER the caller has
+    /// durably committed the arbitration outcome (or rejected a stale dispute) (R6-12).
+    pub fn clear_pending_standoff_arbitration(&self) {
+        lock(&self.core.state).pending_standoff_arbitration = None;
+    }
+
+    /// R10-07: Conditional CAS clear of the in-memory pending standoff arbitration dispute:
+    /// clears ONLY when the live in-memory dispute still canonically equals `expected_json`,
+    /// ensuring stale cleanup or losing a durable CAS can NEVER wipe a concurrently installed
+    /// newer advisor-side dispute B!
+    pub fn clear_pending_standoff_arbitration_if_matches(
+        &self,
+        expected_json: &serde_json::Value,
+    ) -> bool {
+        let mut state = lock(&self.core.state);
+        let matches = state
+            .pending_standoff_arbitration
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok())
+            .is_some_and(|live| canonical_pending_standoff_eq(&live, expected_json));
+        if matches {
+            state.pending_standoff_arbitration = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the immutable originating Auto task ID bound to any pending standoff
+    /// arbitration dispute (`None` if no pending standoff exists; `Some(None)` if a
+    /// legacy persisted dispute lacks top-level `auto_task_id`) (R8-09, R10-07).
+    pub fn pending_standoff_auto_task_id(&self) -> Option<Option<u64>> {
+        lock(&self.core.state)
+            .pending_standoff_arbitration
+            .as_ref()
+            .map(|p| p.auto_task_id)
+    }
+
+    /// R10-07 (Round 15): Verifies COMPLETE canonical equality between the advisor
+    /// runtime's in-memory `pending_standoff_arbitration` and the durable
+    /// `pending_arbitration_dispute` JSON persisted in `AutoRuntime` via the single
+    /// unified `canonical_pending_standoff_eq` comparator.
+    pub fn pending_standoff_matches_json(&self, durable_json: &serde_json::Value) -> bool {
+        let state = lock(&self.core.state);
+        state
+            .pending_standoff_arbitration
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok())
+            .is_some_and(|live_json| canonical_pending_standoff_eq(&live_json, durable_json))
+    }
+
+    /// R10-07 (Round 15): Resumes an interrupted standoff arbitration strictly against ONE
+    /// immutable pre-validated dispute snapshot (`expected_dispute_json`), confirming the live
+    /// advisor-side dispute STILL canonically matches via `canonical_pending_standoff_eq`!
+    pub fn resume_standoff_arbitration_for_snapshot(
+        &self,
+        expected_auto_task_id: u64,
+        expected_dispute_json: &serde_json::Value,
+        cancellation: &agent::CancellationToken,
+    ) -> Option<AuditAdvisorReviewOutcome> {
+        if serde_json::from_value::<PendingStandoffArbitration>(expected_dispute_json.clone())
+            .is_err()
+        {
+            return Some(AuditAdvisorReviewOutcome::Paused {
+                reason: "Replacement arbitration rejected: pre-validated pending arbitration dispute snapshot is unreadable; preserving live dispute".to_owned(),
+            });
+        }
+        let pending = {
+            let state = lock(&self.core.state);
+            let live = state.pending_standoff_arbitration.as_ref()?;
+            let live_json = serde_json::to_value(live).ok()?;
+            if !canonical_pending_standoff_eq(&live_json, expected_dispute_json) {
+                return Some(AuditAdvisorReviewOutcome::Paused {
+                    reason: "Replacement arbitration rejected: advisor in-memory standoff dispute changed concurrently before invocation; preserving live dispute".to_owned(),
+                });
+            }
+            live.clone()
+        };
+        self.resume_standoff_arbitration_inner(
+            expected_auto_task_id,
+            pending,
+            Some(expected_dispute_json),
+            cancellation,
+        )
+    }
+
+    /// Resumes an interrupted standoff arbitration directly against the preserved
+    /// dispute and evidence using the currently installed replacement arbitrator (S07),
+    /// bypassing `admit()`'s standoff rejection so the replacement arbitrator genuinely
+    /// adjudicates the preserved disagreement.
+    ///
+    /// R6-12 + R10-07: Validates immutable originating `auto_task_id` INSIDE this common
+    /// resume entry point before calling `run_arbitration`, and does NOT clear
+    /// `pending_standoff_arbitration` before the caller commits durable lifecycle state.
+    pub fn resume_standoff_arbitration(
+        &self,
+        expected_auto_task_id: u64,
+        cancellation: &agent::CancellationToken,
+    ) -> Option<AuditAdvisorReviewOutcome> {
+        let pending = lock(&self.core.state)
+            .pending_standoff_arbitration
+            .clone()?;
+        let pending_json = serde_json::to_value(&pending).ok();
+        self.resume_standoff_arbitration_inner(
+            expected_auto_task_id,
+            pending,
+            pending_json.as_ref(),
+            cancellation,
+        )
+    }
+
+    fn resume_standoff_arbitration_inner(
+        &self,
+        expected_auto_task_id: u64,
+        pending: PendingStandoffArbitration,
+        expected_dispute_json: Option<&serde_json::Value>,
+        cancellation: &agent::CancellationToken,
+    ) -> Option<AuditAdvisorReviewOutcome> {
+        // R10-07: Enforce immutable originating Auto task identity right inside the
+        // common resume method so NO caller can resume a stale/legacy dispute!
+        if pending.auto_task_id != Some(expected_auto_task_id) {
+            let reason = match pending.auto_task_id {
+                None => format!(
+                    "stale arbitration dispute: missing immutable originating Auto task identity (live task #{expected_auto_task_id}); fresh independent review is required"
+                ),
+                Some(origin) => format!(
+                    "stale arbitration dispute: originated in task #{origin} (live task #{expected_auto_task_id}); fresh independent review is required"
+                ),
+            };
+            return Some(AuditAdvisorReviewOutcome::Paused { reason });
+        }
+        let links = lock(&self.core.links).clone()?;
+        let persist_session_id = links
+            .recorder
+            .session_id()
+            .unwrap_or_else(|| links.session_id.get());
+        let (settings, generation) = {
+            let state = lock(&self.core.state);
+            (state.settings.clone(), state.session_generation)
+        };
+        let redactor = Redactor::for_catalog(&self.core.catalog, std::env::vars());
+        let note_core = Arc::clone(&self.core);
+        let note = move |text: String| note_core.notify(text);
+        let precondition = expected_dispute_json.map_or(
+            ArbitrationDisputePrecondition::FreshStandoff,
+            ArbitrationDisputePrecondition::ResumedDispute,
+        );
+        match self.core.run_arbitration(
+            &links,
+            &settings,
+            &pending.request,
+            &pending.last_record,
+            &pending.context,
+            &redactor,
+            &pending.decision,
+            pending.rounds,
+            pending.dispute_kind_hint,
+            &pending.standoff_brief_text,
+            pending.task,
+            &pending.session_id,
+            &persist_session_id,
+            generation,
+            precondition,
+            cancellation,
+            &note,
+        ) {
+            Ok((_standoff, Some(arb))) => {
+                // R6-12: Preserve distinct consultation_id vs arbitration_id and carry the
+                // immutable evidence bindings from the original disputed consultation.
+                let audit_id = pending.audit_id.or(pending.last_record.audit_id.clone());
+                let audit_stage = pending.audit_stage.or(pending.last_record.audit_stage);
+                let audit_revision = pending
+                    .audit_revision
+                    .or(pending.last_record.audit_revision);
+                let audit_content_hash = pending
+                    .audit_content_hash
+                    .or(pending.last_record.audit_content_hash.clone());
+                let hardening_resolution_digest = pending
+                    .hardening_resolution_digest
+                    .or(pending.last_record.hardening_resolution_digest.clone());
+                let implementation_digest = pending
+                    .implementation_digest
+                    .or(pending.last_record.implementation_digest.clone());
+                let auto_task_id = pending.auto_task_id.or(pending.last_record.auto_task_id);
+                let out = match arb.effect {
+                    ArbitrationEffect::ResolvedProceed { summary, .. } => {
+                        AuditAdvisorReviewOutcome::Approved {
+                            consultation_id: pending.last_record.id,
+                            arbitration_id: Some(arb.record.id),
+                            summary,
+                            advisor_identity: arb.record.target,
+                            timestamp_ms: arb.record.at,
+                            verdict: "arbitrated-proceed".to_owned(),
+                            review_purpose: pending.review_purpose,
+                            audit_id,
+                            audit_stage,
+                            audit_revision,
+                            audit_content_hash,
+                            hardening_resolution_digest,
+                            implementation_digest,
+                            auto_task_id,
+                            task: pending.task,
+                        }
+                    }
+                    ArbitrationEffect::ContinueWork {
+                        summary,
+                        corrective_actions,
+                        required_verification,
+                        ..
+                    } => {
+                        let mut parts = vec![summary.clone()];
+                        if !corrective_actions.is_empty() {
+                            parts.push(format!("Actions: {}", corrective_actions.join("; ")));
+                        }
+                        if !required_verification.is_empty() {
+                            parts.push(format!(
+                                "Verification required: {}",
+                                required_verification.join("; ")
+                            ));
+                        }
+                        let tool_hint = if pending.is_hardening {
+                            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
+                        } else {
+                            crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME
+                        };
+                        AuditAdvisorReviewOutcome::Revise {
+                            consultation_id: arb.record.id,
+                            prompt: format!(
+                                "Advisor gate: Replacement arbitrator (#{}) directed corrective work:\n{}\n\nComplete the required work and submit updated evidence via `{tool_hint}`.",
+                                arb.record.id,
+                                parts.join("\n")
+                            ),
+                            summary,
+                            auto_task_id,
+                        }
+                    }
+                    ArbitrationEffect::PauseForUser { reason } => {
+                        AuditAdvisorReviewOutcome::Paused { reason }
+                    }
+                };
+                Some(out)
+            }
+            Ok((Some(reason), None)) => Some(AuditAdvisorReviewOutcome::Paused { reason }),
+            Ok((None, None)) => None,
+            Err(failure) if failure.kind == FailureKind::Cancelled => {
+                Some(AuditAdvisorReviewOutcome::Paused {
+                    reason: failure.message,
+                })
+            }
+            Err(failure) => {
+                let arb_cfg = settings.arbitrator.clone();
+                let http_status = match failure.kind {
+                    FailureKind::RateLimited => Some(429),
+                    FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
+                    _ => None,
+                };
+                Some(AuditAdvisorReviewOutcome::ArbitratorUnavailable {
+                    reason: format!(
+                        "Replacement arbitration failed ({}): {}",
+                        failure.kind.as_str(),
+                        failure.message
+                    ),
+                    provider: arb_cfg.provider,
+                    model: arb_cfg.model,
+                    failure_kind: failure.kind.as_str().to_owned(),
+                    http_status,
+                })
+            }
+        }
     }
 
     /// Clears unavailable-advisor consultation cooldowns (e.g. when the user
@@ -1319,18 +3377,44 @@ impl AdvisorRuntime {
         lock(&self.core.state).unavailable_cooldowns.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_unavailable_cooldown_for_test(&self, key: &str, msg: &str) {
+        lock(&self.core.state).unavailable_cooldowns.insert(
+            key.to_owned(),
+            (crate::advisor::now_millis(), msg.to_owned()),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unavailable_cooldown_keys_for_test(&self) -> Vec<String> {
+        lock(&self.core.state)
+            .unavailable_cooldowns
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Searches recorded advisor history for an existing bound Hardening
     /// completion approval matching `(audit_id, hardening_cycle, content_hash)`
     /// so valid approvals are reused without redundant consultations.
+    /// When `required_reviewer` is `Some(identity)`, rejects historical approvals
+    /// issued by a different model (e.g. before advisor failover; B10).
     pub fn find_matching_hardening_approval(
         &self,
         audit_id: &str,
         hardening_cycle: u32,
         content_hash: &str,
+        required_reviewer: Option<&str>,
     ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
         let state = lock(&self.core.state);
         state.history.iter().rev().find_map(|rec| {
             if !rec.status.eq_ignore_ascii_case("proceed") {
+                return None;
+            }
+            if let Some(req) = required_reviewer
+                && !req.trim().is_empty()
+                && !rec.target.eq_ignore_ascii_case(req.trim())
+            {
                 return None;
             }
             if rec.review_purpose.as_deref() != Some("hardening-review") {
@@ -1342,11 +3426,8 @@ impl AdvisorRuntime {
             if rec.audit_revision != Some(hardening_cycle.max(1)) {
                 return None;
             }
-            if !content_hash.is_empty()
-                && rec
-                    .audit_content_hash
-                    .as_deref()
-                    .is_some_and(|h| !h.is_empty() && h != content_hash)
+            if content_hash.trim().is_empty()
+                || rec.audit_content_hash.as_deref() != Some(content_hash)
             {
                 return None;
             }
@@ -1354,17 +3435,113 @@ impl AdvisorRuntime {
                 audit_id: audit_id.to_owned(),
                 stage: 0,
                 result_revision: hardening_cycle.max(1),
-                content_hash: rec
-                    .audit_content_hash
-                    .clone()
-                    .unwrap_or_else(|| content_hash.to_owned()),
+                content_hash: content_hash.to_owned(),
                 advisor_identity: rec.target.clone(),
                 consultation_id: rec.id,
                 review_purpose: "hardening-review".to_owned(),
                 verdict: rec.status.clone(),
                 timestamp_ms: rec.at,
                 outstanding_objections: Vec::new(),
+                hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
+                implementation_digest: rec.implementation_digest.clone(),
             })
+        })
+    }
+
+    /// Constructs a strictly bound [`crate::auto_lifecycle::AdvisorAuditApproval`]
+    /// from an actual recorded `consult_advisor` consultation (`cid`) during Hardening.
+    ///
+    /// B06/B10: NEVER retroactively assigns caller-supplied `audit_id`, `hardening_cycle`,
+    /// `content_hash`, or synthesized fallback hashes/purposes onto an unbound consultation!
+    /// Every required field (`audit_id`, `audit_revision`, `audit_content_hash`,
+    /// `review_purpose` starting with `"hardening-"`, `hardening_resolution_digest`, and
+    /// `implementation_digest` when present) MUST already have been stamped onto `rec` at
+    /// consultation time and MUST match the current requirements!
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_hardening_approval_from_consultation(
+        &self,
+        cid: u64,
+        audit_id: &str,
+        hardening_cycle: u32,
+        content_hash: &str,
+        expected_resolution_digest: &str,
+        expected_impl_digest: Option<&str>,
+        expected_reviewer: Option<&str>,
+        expected_substitute: Option<&str>,
+        expected_arbitrator: Option<&str>,
+    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
+        let state = lock(&self.core.state);
+        let rec = state.history.iter().rev().find(|r| r.id == cid)?;
+        let is_proceed = rec.status.eq_ignore_ascii_case("proceed");
+        let is_arbitrated = rec.status.eq_ignore_ascii_case("arbitrated-proceed");
+        if (!is_proceed && !is_arbitrated) || rec.origin != Origin::Primary {
+            return None;
+        }
+        let purpose = rec
+            .review_purpose
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| p.to_ascii_lowercase().starts_with("hardening-"))?;
+        if rec.target.trim().is_empty() {
+            return None;
+        }
+        if audit_id.trim().is_empty() || rec.audit_id.as_deref() != Some(audit_id) {
+            return None;
+        }
+        if rec.audit_revision != Some(hardening_cycle.max(1)) {
+            return None;
+        }
+        if content_hash.trim().is_empty() || rec.audit_content_hash.as_deref() != Some(content_hash)
+        {
+            return None;
+        }
+        if expected_resolution_digest.trim().is_empty()
+            || rec.hardening_resolution_digest.as_deref() != Some(expected_resolution_digest)
+        {
+            return None;
+        }
+        if let Some(req_impl) = expected_impl_digest
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && rec.implementation_digest.as_deref().map(str::trim) != Some(req_impl)
+        {
+            return None;
+        }
+        let target_matches = if is_arbitrated {
+            expected_arbitrator.is_some_and(|arb| {
+                !arb.trim().is_empty()
+                    && !arb.eq_ignore_ascii_case("off")
+                    && rec.target.eq_ignore_ascii_case(arb.trim())
+            })
+        } else {
+            let matches_primary = expected_reviewer.is_some_and(|req| {
+                !req.trim().is_empty()
+                    && !req.eq_ignore_ascii_case("off")
+                    && rec.target.eq_ignore_ascii_case(req.trim())
+            });
+            let matches_sub = expected_substitute.is_some_and(|sub| {
+                !sub.trim().is_empty()
+                    && !sub.eq_ignore_ascii_case("off")
+                    && rec.target.eq_ignore_ascii_case(sub.trim())
+            });
+            matches_primary || matches_sub
+        };
+        if !target_matches {
+            return None;
+        }
+        Some(crate::auto_lifecycle::AdvisorAuditApproval {
+            audit_id: rec.audit_id.clone()?,
+            stage: 0,
+            result_revision: rec.audit_revision?,
+            content_hash: rec.audit_content_hash.clone()?,
+            advisor_identity: rec.target.clone(),
+            consultation_id: rec.id,
+            review_purpose: purpose.to_owned(),
+            verdict: rec.status.clone(),
+            timestamp_ms: rec.at,
+            outstanding_objections: Vec::new(),
+            hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
+            implementation_digest: rec.implementation_digest.clone(),
         })
     }
 
@@ -1389,16 +3566,19 @@ impl AdvisorRuntime {
         snap.standoff || snap.paused.is_some()
     }
 
-    /// Inspects recorded consultations for an existing **audit-specific** `proceed`
-    /// verdict matching this exact `audit_id`, `stage`, `revision_number`, and
-    /// `content_hash` (including valid consultations made through external coding-agent
-    /// MCP relays), while strictly rejecting unrelated general engineering `proceed`
-    /// verdicts and approvals invalidated by a later revision or `revise`/`escalate` verdict.
+    /// Inspects recorded consultations for an existing **strictly bound** audit
+    /// `proceed` (or `arbitrated-proceed` by the effective arbitrator) verdict
+    /// matching this exact `(audit_id, stage, revision_number, non-empty content_hash,
+    /// review_purpose)` and required reviewer identity (B10).
+    ///
+    /// Unbound consultations lacking structured audit binding are NEVER reconstructed
+    /// into synthetic approvals via heuristic text matching!
     pub fn find_matching_audit_approval(
         &self,
         audit: &crate::auto_lifecycle::AuditResultRecord,
         audit_started_at_ms: i64,
         review_purpose: &str,
+        required_reviewer: Option<&str>,
     ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
         let state = lock(&self.core.state);
         let snap = state.tracker.snapshot();
@@ -1406,113 +3586,61 @@ impl AdvisorRuntime {
             return None;
         }
         let target_hash = audit.effective_content_hash();
-        let audit_id_low = audit.audit_id.trim().to_ascii_lowercase();
-        let stage_tag = format!("stage {}", audit.stage);
-        let stage_dash = format!("stage-{}", audit.stage);
-        let finding_ids: Vec<String> = audit
-            .confirmed_findings
-            .iter()
-            .map(|f| f.finding_id.trim().to_ascii_lowercase())
-            .filter(|id| id.len() >= 2)
-            .collect();
+        if target_hash.trim().is_empty()
+            || audit.audit_id.trim().is_empty()
+            || audit.revision_number == 0
+        {
+            return None;
+        }
+        let effective_arb = if state.settings.arbitrator.enabled
+            && state.settings.arbitrator.target().is_configured()
+        {
+            Some(state.settings.arbitrator.target().reference())
+        } else {
+            None
+        };
 
         for rec in state.history.iter().rev() {
-            // If this consultation is explicitly bound to this audit & revision,
-            // a non-proceed verdict stops searching older approvals.
-            let explicitly_bound = rec.audit_id.as_deref() == Some(audit.audit_id.as_str())
-                && rec.audit_stage == Some(audit.stage)
-                && (rec.audit_revision == Some(audit.revision_number)
-                    || rec.audit_content_hash.as_deref() == Some(target_hash.as_str()));
-            if explicitly_bound {
-                if rec.status.eq_ignore_ascii_case("proceed") {
-                    return Some(crate::auto_lifecycle::AdvisorAuditApproval {
-                        audit_id: audit.audit_id.clone(),
-                        stage: audit.stage,
-                        result_revision: audit.revision_number,
-                        content_hash: target_hash,
-                        advisor_identity: rec.target.clone(),
-                        consultation_id: rec.id,
-                        review_purpose: rec
-                            .review_purpose
-                            .clone()
-                            .unwrap_or_else(|| review_purpose.to_owned()),
-                        verdict: rec.status.clone(),
-                        timestamp_ms: rec.at,
-                        outstanding_objections: Vec::new(),
-                    });
-                }
-                return None;
-            }
-
-            // A consultation explicitly bound to a different audit, stage,
-            // revision, or content hash can NEVER satisfy this audit result.
-            if rec.audit_id.is_some()
-                || rec.audit_stage.is_some()
-                || rec.audit_revision.is_some()
-                || rec.audit_content_hash.is_some()
-            {
-                continue;
-            }
-
-            // A consultation from before the current audit attempt started can never
-            // satisfy this audit cycle.
             if audit_started_at_ms > 0 && rec.at < audit_started_at_ms {
                 break;
             }
-            // For revised submissions (revision > 1), only consultations occurring
-            // at or after the revised submission timestamp can approve the revision.
             if audit.revision_number > 1
                 && audit.submitted_at_ms > 0
                 && rec.at < audit.submitted_at_ms
             {
                 break;
             }
-
-            // Check whether this proactive/bridge consultation specifically reviewed
-            // this audit artifact (never accept an unrelated general `proceed`!).
-            let combined =
-                format!("{}\n{}\n{}", rec.reason, rec.objective, rec.proposal).to_ascii_lowercase();
-            let mentions_audit_id = !audit_id_low.is_empty() && combined.contains(&audit_id_low);
-            let mentions_audit_review = combined.contains("independent audit")
-                || combined.contains("audit result")
-                || combined.contains("audit findings")
-                || combined.contains("audit review")
-                || combined.contains(&stage_tag)
-                || combined.contains(&stage_dash);
-            let mentions_finding = if finding_ids.is_empty() {
-                combined.contains("completed-clean")
-                    || combined.contains("clean audit")
-                    || mentions_audit_id
-            } else {
-                finding_ids.iter().any(|fid| combined.contains(fid))
-            };
-            let allowed_category = matches!(
-                rec.category.as_str(),
-                "code_review" | "final_verification" | "security_review"
-            ) || mentions_audit_id;
-
-            let mentions_wrong_stage = match audit.stage {
-                1 => {
-                    (combined.contains("stage 2") || combined.contains("stage-2"))
-                        && !combined.contains("stage 1")
-                        && !combined.contains("stage-1")
-                }
-                2 => {
-                    (combined.contains("stage 1") || combined.contains("stage-1"))
-                        && !combined.contains("stage 2")
-                        && !combined.contains("stage-2")
-                }
-                _ => false,
-            };
-            let is_audit_specific = !mentions_wrong_stage
-                && allowed_category
-                && (mentions_audit_id || (mentions_audit_review && mentions_finding));
-            if !is_audit_specific {
+            // B10: Require exact structured binding across audit_id, stage, revision,
+            // non-empty content_hash, AND review_purpose. Unbound history is NEVER accepted!
+            let explicitly_bound = rec.audit_id.as_deref() == Some(audit.audit_id.as_str())
+                && rec.audit_stage == Some(audit.stage)
+                && rec.audit_revision == Some(audit.revision_number)
+                && rec.audit_content_hash.as_deref() == Some(target_hash.as_str())
+                && rec
+                    .review_purpose
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(review_purpose));
+            if !explicitly_bound {
                 continue;
             }
-            if !rec.status.eq_ignore_ascii_case("proceed") {
-                // Most recent audit-specific verdict was `revise` or `escalate`.
+            let is_arbitrated = rec.status.eq_ignore_ascii_case("arbitrated-proceed");
+            let is_proceed = rec.status.eq_ignore_ascii_case("proceed");
+            if !is_proceed && !is_arbitrated {
+                // Most recent bound verdict for this exact revision was `revise` or `escalate`.
                 return None;
+            }
+            if is_arbitrated {
+                let Some(arb_ref) = effective_arb.as_deref() else {
+                    continue;
+                };
+                if !rec.target.eq_ignore_ascii_case(arb_ref) {
+                    continue;
+                }
+            } else if let Some(req) = required_reviewer
+                && !req.trim().is_empty()
+                && !rec.target.eq_ignore_ascii_case(req.trim())
+            {
+                continue;
             }
             return Some(crate::auto_lifecycle::AdvisorAuditApproval {
                 audit_id: audit.audit_id.clone(),
@@ -1521,10 +3649,15 @@ impl AdvisorRuntime {
                 content_hash: target_hash,
                 advisor_identity: rec.target.clone(),
                 consultation_id: rec.id,
-                review_purpose: review_purpose.to_owned(),
+                review_purpose: rec
+                    .review_purpose
+                    .clone()
+                    .unwrap_or_else(|| review_purpose.to_owned()),
                 verdict: rec.status.clone(),
                 timestamp_ms: rec.at,
                 outstanding_objections: Vec::new(),
+                hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
+                implementation_digest: rec.implementation_digest.clone(),
             });
         }
         None
@@ -1666,6 +3799,7 @@ impl AdvisorRuntime {
             audit_revision: Some(audit.revision_number),
             audit_content_hash: Some(audit.effective_content_hash()),
             review_purpose: Some(review_purpose.to_owned()),
+            hardening_resolution_digest: None,
         };
         match self.core.consult_with_binding(
             request,
@@ -1698,6 +3832,7 @@ impl AdvisorRuntime {
                         ArbitrationEffect::ResolvedProceed { summary, .. } => {
                             AuditAdvisorReviewOutcome::Approved {
                                 consultation_id: consulted.record.id,
+                                arbitration_id: Some(arb.record.id),
                                 summary: format!(
                                     "Approved via independent arbitration #{} ({}): {summary}",
                                     arb.record.id, arb.record.outcome
@@ -1706,6 +3841,20 @@ impl AdvisorRuntime {
                                 timestamp_ms: arb.record.at,
                                 verdict: "arbitrated-proceed".to_owned(),
                                 review_purpose: review_purpose.to_owned(),
+                                audit_id: consulted.record.audit_id.clone(),
+                                audit_stage: consulted.record.audit_stage,
+                                audit_revision: consulted.record.audit_revision,
+                                audit_content_hash: consulted.record.audit_content_hash.clone(),
+                                hardening_resolution_digest: consulted
+                                    .record
+                                    .hardening_resolution_digest
+                                    .clone(),
+                                implementation_digest: consulted
+                                    .record
+                                    .implementation_digest
+                                    .clone(),
+                                auto_task_id: consulted.record.auto_task_id,
+                                task: consulted.record.task,
                             }
                         }
                         ArbitrationEffect::ContinueWork {
@@ -1749,11 +3898,38 @@ impl AdvisorRuntime {
                                 consultation_id: consulted.record.id,
                                 prompt: body,
                                 summary,
+                                auto_task_id: consulted.record.auto_task_id,
                             }
                         }
                         ArbitrationEffect::PauseForUser { reason } => {
                             AuditAdvisorReviewOutcome::Paused { reason }
                         }
+                    };
+                }
+
+                if let Some(arb_fail) = consulted.arbitration_failure {
+                    let (prov, mdl) = arb_fail
+                        .target
+                        .split_once('/')
+                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
+                        .unwrap_or_else(|| {
+                            let s = lock(&self.core.state).settings.arbitrator.clone();
+                            (s.provider, s.model)
+                        });
+                    let http_status = match arb_fail.failure.as_str() {
+                        "rate-limited" => Some(429),
+                        "auth-expired" | "not-authenticated" => Some(401),
+                        _ => None,
+                    };
+                    return AuditAdvisorReviewOutcome::ArbitratorUnavailable {
+                        reason: format!(
+                            "Audit arbitration failed ({}): {}",
+                            arb_fail.failure, arb_fail.message
+                        ),
+                        provider: prov,
+                        model: mdl,
+                        failure_kind: arb_fail.failure,
+                        http_status,
                     };
                 }
 
@@ -1772,11 +3948,20 @@ impl AdvisorRuntime {
                 match consulted.record.status.trim().to_ascii_lowercase().as_str() {
                     "proceed" => AuditAdvisorReviewOutcome::Approved {
                         consultation_id: consulted.record.id,
+                        arbitration_id: None,
                         summary: consulted.record.summary,
                         advisor_identity: consulted.record.target,
                         timestamp_ms: consulted.record.at,
                         verdict: "proceed".to_owned(),
                         review_purpose: review_purpose.to_owned(),
+                        audit_id: consulted.record.audit_id,
+                        audit_stage: consulted.record.audit_stage,
+                        audit_revision: consulted.record.audit_revision,
+                        audit_content_hash: consulted.record.audit_content_hash,
+                        hardening_resolution_digest: consulted.record.hardening_resolution_digest,
+                        implementation_digest: consulted.record.implementation_digest,
+                        auto_task_id: consulted.record.auto_task_id,
+                        task: consulted.record.task,
                     },
                     "revise" => {
                         let prompt = format!(
@@ -1799,6 +3984,7 @@ impl AdvisorRuntime {
                             consultation_id: consulted.record.id,
                             prompt,
                             summary: consulted.record.summary,
+                            auto_task_id: consulted.record.auto_task_id,
                         }
                     }
                     "escalate" => AuditAdvisorReviewOutcome::Paused {
@@ -1815,13 +4001,47 @@ impl AdvisorRuntime {
                     },
                 }
             }
-            Err(refused) => AuditAdvisorReviewOutcome::Paused {
-                reason: format!(
+            Err(refused) => {
+                let reason = format!(
                     "Mandatory audit-phase advisor review failed ({}): {}",
                     refused.failure.kind.as_str(),
                     refused.failure.message
-                ),
-            },
+                );
+                if matches!(
+                    refused.failure.kind,
+                    FailureKind::RateLimited
+                        | FailureKind::Provider
+                        | FailureKind::Network
+                        | FailureKind::Timeout
+                        | FailureKind::AuthExpired
+                        | FailureKind::NotAuthenticated
+                        | FailureKind::AuthMismatch
+                        | FailureKind::UnknownModel
+                        | FailureKind::Unsupported
+                ) {
+                    let s = lock(&self.core.state).settings.clone();
+                    let (eff_prov, eff_mod) = refused
+                        .target
+                        .as_deref()
+                        .and_then(|t| t.split_once('/'))
+                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
+                        .unwrap_or((s.provider, s.model));
+                    let http_status = match refused.failure.kind {
+                        FailureKind::RateLimited => Some(429),
+                        FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
+                        _ => None,
+                    };
+                    AuditAdvisorReviewOutcome::ProviderUnavailable {
+                        reason,
+                        provider: eff_prov,
+                        model: eff_mod,
+                        failure_kind: refused.failure.kind.as_str().to_owned(),
+                        http_status,
+                    }
+                } else {
+                    AuditAdvisorReviewOutcome::Paused { reason }
+                }
+            }
         }
     }
 
@@ -1891,6 +4111,9 @@ impl AdvisorRuntime {
                 .as_ref()
                 .map(|a| a.effective_content_hash()),
             review_purpose: Some("hardening-review".to_owned()),
+            hardening_resolution_digest: Some(
+                crate::auto_lifecycle::compute_hardening_resolution_digest(state),
+            ),
         };
         match self.core.consult_with_binding(
             request,
@@ -1918,6 +4141,7 @@ impl AdvisorRuntime {
                         ArbitrationEffect::ResolvedProceed { summary, .. } => {
                             AuditAdvisorReviewOutcome::Approved {
                                 consultation_id: consulted.record.id,
+                                arbitration_id: Some(arb.record.id),
                                 summary: format!(
                                     "Hardening approved via independent arbitration #{} ({}): {summary}",
                                     arb.record.id, arb.record.outcome
@@ -1926,6 +4150,20 @@ impl AdvisorRuntime {
                                 timestamp_ms: arb.record.at,
                                 verdict: "arbitrated-proceed".to_owned(),
                                 review_purpose: "hardening-review".to_owned(),
+                                audit_id: consulted.record.audit_id.clone(),
+                                audit_stage: consulted.record.audit_stage,
+                                audit_revision: consulted.record.audit_revision,
+                                audit_content_hash: consulted.record.audit_content_hash.clone(),
+                                hardening_resolution_digest: consulted
+                                    .record
+                                    .hardening_resolution_digest
+                                    .clone(),
+                                implementation_digest: consulted
+                                    .record
+                                    .implementation_digest
+                                    .clone(),
+                                auto_task_id: consulted.record.auto_task_id,
+                                task: consulted.record.task,
                             }
                         }
                         ArbitrationEffect::ContinueWork { summary, .. } => {
@@ -1937,11 +4175,37 @@ impl AdvisorRuntime {
                                     crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
                                 ),
                                 summary,
+                                auto_task_id: consulted.record.auto_task_id,
                             }
                         }
                         ArbitrationEffect::PauseForUser { reason } => {
                             AuditAdvisorReviewOutcome::Paused { reason }
                         }
+                    };
+                }
+                if let Some(arb_fail) = consulted.arbitration_failure {
+                    let (prov, mdl) = arb_fail
+                        .target
+                        .split_once('/')
+                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
+                        .unwrap_or_else(|| {
+                            let s = lock(&self.core.state).settings.arbitrator.clone();
+                            (s.provider, s.model)
+                        });
+                    let http_status = match arb_fail.failure.as_str() {
+                        "rate-limited" => Some(429),
+                        "auth-expired" | "not-authenticated" => Some(401),
+                        _ => None,
+                    };
+                    return AuditAdvisorReviewOutcome::ArbitratorUnavailable {
+                        reason: format!(
+                            "Hardening arbitration failed ({}): {}",
+                            arb_fail.failure, arb_fail.message
+                        ),
+                        provider: prov,
+                        model: mdl,
+                        failure_kind: arb_fail.failure,
+                        http_status,
                     };
                 }
                 if let Some(standoff) = consulted.standoff {
@@ -1956,11 +4220,20 @@ impl AdvisorRuntime {
                 match consulted.record.status.trim().to_ascii_lowercase().as_str() {
                     "proceed" => AuditAdvisorReviewOutcome::Approved {
                         consultation_id: consulted.record.id,
+                        arbitration_id: None,
                         summary: consulted.record.summary,
                         advisor_identity: consulted.record.target,
                         timestamp_ms: consulted.record.at,
                         verdict: "proceed".to_owned(),
                         review_purpose: "hardening-review".to_owned(),
+                        audit_id: consulted.record.audit_id,
+                        audit_stage: consulted.record.audit_stage,
+                        audit_revision: consulted.record.audit_revision,
+                        audit_content_hash: consulted.record.audit_content_hash,
+                        hardening_resolution_digest: consulted.record.hardening_resolution_digest,
+                        implementation_digest: consulted.record.implementation_digest,
+                        auto_task_id: consulted.record.auto_task_id,
+                        task: consulted.record.task,
                     },
                     "revise" => AuditAdvisorReviewOutcome::Revise {
                         consultation_id: consulted.record.id,
@@ -1978,6 +4251,7 @@ impl AdvisorRuntime {
                             crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
                         ),
                         summary: consulted.record.summary,
+                        auto_task_id: consulted.record.auto_task_id,
                     },
                     "escalate" => AuditAdvisorReviewOutcome::Paused {
                         reason: format!(
@@ -1993,13 +4267,47 @@ impl AdvisorRuntime {
                     },
                 }
             }
-            Err(refused) => AuditAdvisorReviewOutcome::Paused {
-                reason: format!(
+            Err(refused) => {
+                let reason = format!(
                     "Mandatory hardening advisor review failed ({}): {}",
                     refused.failure.kind.as_str(),
                     refused.failure.message
-                ),
-            },
+                );
+                if matches!(
+                    refused.failure.kind,
+                    FailureKind::RateLimited
+                        | FailureKind::Provider
+                        | FailureKind::Network
+                        | FailureKind::Timeout
+                        | FailureKind::AuthExpired
+                        | FailureKind::NotAuthenticated
+                        | FailureKind::AuthMismatch
+                        | FailureKind::UnknownModel
+                        | FailureKind::Unsupported
+                ) {
+                    let s = lock(&self.core.state).settings.clone();
+                    let (eff_prov, eff_mod) = refused
+                        .target
+                        .as_deref()
+                        .and_then(|t| t.split_once('/'))
+                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
+                        .unwrap_or((s.provider, s.model));
+                    let http_status = match refused.failure.kind {
+                        FailureKind::RateLimited => Some(429),
+                        FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
+                        _ => None,
+                    };
+                    AuditAdvisorReviewOutcome::ProviderUnavailable {
+                        reason,
+                        provider: eff_prov,
+                        model: eff_mod,
+                        failure_kind: refused.failure.kind.as_str().to_owned(),
+                        http_status,
+                    }
+                } else {
+                    AuditAdvisorReviewOutcome::Paused { reason }
+                }
+            }
         }
     }
 
@@ -2015,6 +4323,37 @@ impl AdvisorRuntime {
             && !snap.checks_stale
     }
 
+    /// Computes a deterministic SHA-256 fingerprint binding the currently confirmed,
+    /// non-stale passing verification checks so Git publication gates can verify
+    /// that the committed tree's verification evidence is current and unaltered (B03).
+    pub fn verified_check_fingerprint(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let (mut confirmed, _) = state.tracker.check_split();
+        if confirmed.is_empty()
+            || state.tracker.has_failed_checks()
+            || state.tracker.background_pending()
+            || snap.checks_stale
+        {
+            return None;
+        }
+        confirmed.sort();
+        let mut h = Sha256::new();
+        h.update(b"goshcoder-verified-checks-v2\n");
+        if let Some(ref impl_dig) = state.verified_implementation_digest {
+            h.update(b"impl=");
+            h.update(impl_dig.as_bytes());
+            h.update(b"\n");
+        }
+        for item in &confirmed {
+            h.update(item.as_bytes());
+            h.update(b"\n");
+        }
+        let hex_digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("vchk-{hex_digest}"))
+    }
+
     /// Active background verification workload descriptions currently tracked.
     pub fn active_background_descriptions(&self) -> Vec<String> {
         lock(&self.core.state).tracker.pending_check_descriptions()
@@ -2028,9 +4367,42 @@ impl AdvisorRuntime {
         is_error: bool,
         output: &str,
     ) {
+        let is_mut = matches!(name, "write" | "edit" | "delete" | "patch" | "multi_edit");
+        let is_cmd = matches!(name, "bash" | "shell" | "run_command");
+        let pre_digest = if is_cmd {
+            crate::git_auto::compute_workspace_implementation_digest(&self.core.cwd, 10)
+        } else {
+            None
+        };
         let mut state = lock(&self.core.state);
         let _ = state.tracker.before_tool(name, arguments);
-        state.tracker.after_tool(name, arguments, is_error, output);
+        let recorded_passing_check = state.tracker.after_tool(name, arguments, is_error, output);
+        if is_mut {
+            state.verified_implementation_digest = None;
+        } else if is_cmd {
+            let post_digest =
+                crate::git_auto::compute_workspace_implementation_digest(&self.core.cwd, 10);
+            if recorded_passing_check && !is_error {
+                match (pre_digest, post_digest) {
+                    (Some(pre), Some(post)) if !post.trim().is_empty() && pre == post => {
+                        state.verified_implementation_digest = Some(post);
+                    }
+                    (None, None) => {
+                        // Non-Git workspace or unavailable Git digest: do not fabricate a
+                        // digest (Git publication still requires `Some`), without falsely
+                        // invalidating non-Git verification checks.
+                        state.verified_implementation_digest = None;
+                    }
+                    _ => {
+                        state.verified_implementation_digest = None;
+                        state.tracker.invalidate_checks_due_to_mutation();
+                    }
+                }
+            } else if pre_digest.is_some() && post_digest.is_some() && pre_digest != post_digest {
+                state.verified_implementation_digest = None;
+                state.tracker.invalidate_checks_due_to_mutation();
+            }
+        }
     }
 
     /// Captures machine-recorded advisor & arbitrator state for Auto Mode
@@ -2058,6 +4430,260 @@ impl AdvisorRuntime {
             arbitrations_session: snap.arbitrations_session,
             arbitration_decisions,
         }
+    }
+
+    /// R37-P0-05: Catalog-free hardening gate probe returning
+    /// `(has_failed_checks, background_pending, unresolved_objections_or_standoff, review_pending, paused)`
+    /// safe to call immediately prior to Stage 7 commit without triggering external callbacks.
+    pub fn hardening_gate_signals(&self) -> (bool, bool, bool, bool, bool) {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        let has_failed = state.tracker.has_failed_checks();
+        let bg_pending = state.tracker.background_pending();
+        let unresolved = snap.objection.is_some() || snap.standoff || state.standoff.is_some();
+        let review_pending = snap.final_review_due;
+        let paused = snap.paused.is_some();
+        (has_failed, bg_pending, unresolved, review_pending, paused)
+    }
+
+    /// R38-P0-07 + R39-P0-12: Complete catalog-free hardening gate observation capturing positive
+    /// check freshness, staleness, failed checks, hardening-scoped background verification jobs
+    /// (bound to the current hardening phase, session(s), exit code 0, and timestamp floor),
+    /// unresolved objections/standoff, pending final review, and advisor pause state — shared
+    /// identically across initial acceptance, live Stage 7 revalidation, and crash recovery!
+    pub fn hardening_gate_observation_for_hardening(
+        &self,
+        bg_jobs: &[crate::background::BackgroundJobRecord],
+        is_crash_recovery: bool,
+        expected_session_ids: &[&str],
+        min_hardening_started_at_ms: i64,
+    ) -> crate::auto_lifecycle::LiveHardeningGateObservation {
+        let (
+            has_fresh_fg,
+            checks_stale,
+            has_failed,
+            bg_pending,
+            unresolved,
+            review_pending,
+            paused,
+        ) = {
+            let state = lock(&self.core.state);
+            let snap = state.tracker.snapshot();
+            let (confirmed, _) = state.tracker.check_split();
+            let has_failed = state.tracker.has_failed_checks();
+            let bg_pending = state.tracker.background_pending();
+            let has_fresh_fg =
+                !confirmed.is_empty() && !has_failed && !bg_pending && !snap.checks_stale;
+            let unresolved = snap.objection.is_some()
+                || snap.standoff
+                || state.standoff.is_some()
+                || state.corrupt_restored_entries;
+            let review_pending = snap.final_review_due;
+            let paused = snap.paused.is_some() || state.corrupt_restored_entries;
+            (
+                has_fresh_fg,
+                snap.checks_stale,
+                has_failed,
+                bg_pending,
+                unresolved,
+                review_pending,
+                paused,
+            )
+        };
+        let mut obs =
+            crate::auto_lifecycle::LiveHardeningGateObservation::from_persisted_background_jobs_for_hardening(
+                bg_jobs,
+                expected_session_ids,
+                min_hardening_started_at_ms,
+                has_fresh_fg,
+                is_crash_recovery,
+            );
+        if bg_pending {
+            obs.active_background_jobs = obs.active_background_jobs.max(1);
+        }
+        obs.checks_stale = checks_stale;
+        obs.has_failed_checks = has_failed;
+        if has_failed {
+            obs.has_failed_or_unconfirmed_verification_jobs = true;
+        }
+        obs.has_fresh_passing_checks = has_fresh_fg
+            || (obs.has_fresh_passing_checks
+                && !checks_stale
+                && !has_failed
+                && obs.active_background_jobs == 0
+                && !obs.has_failed_or_unconfirmed_verification_jobs);
+        obs.advisor_has_unresolved_objections = unresolved;
+        obs.advisor_review_pending = review_pending;
+        obs.advisor_paused = paused;
+        obs
+    }
+
+    /// Backwards-compatible helper delegating to [`Self::hardening_gate_observation_for_hardening`].
+    pub fn hardening_gate_observation_with_background(
+        &self,
+        bg_jobs: &[crate::background::BackgroundJobRecord],
+        is_crash_recovery: bool,
+    ) -> crate::auto_lifecycle::LiveHardeningGateObservation {
+        self.hardening_gate_observation_for_hardening(bg_jobs, is_crash_recovery, &[], 0)
+    }
+
+    /// R39-P0-11: Read-only inspection of persisted advisor custom entries in a destination
+    /// session JSONL file during crash recovery so an unattached or source-attached process
+    /// NEVER omits unresolved destination advisor objections, standoffs, or pauses!
+    /// Returns `Ok((has_unresolved_objection_or_standoff, advisor_paused))`, failing closed
+    /// on unreadable, missing, repaired, or line-skipped destination files.
+    pub fn inspect_session_file_advisor_gate_signals(
+        session_path: &Path,
+    ) -> Result<(bool, bool), String> {
+        let store_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
+        let (writer, report) = crate::sessionlog::Store::new(store_dir)
+            .open(session_path)
+            .map_err(|e| {
+                format!(
+                    "failed opening destination session `{}` to inspect advisor state: {e}",
+                    session_path.display()
+                )
+            })?;
+        if report.repaired_tail
+            || report.unterminated_tail
+            || report.skipped_lines > 0
+            || report.reparented_entries > 0
+        {
+            return Err(format!(
+                "destination session `{}` required repair or skipped {} line(s); refusing to trust destination advisor state",
+                session_path.display(),
+                report.skipped_lines
+            ));
+        }
+        let tree = writer.tree();
+        let mut raw_custom_values: Vec<Value> = Vec::new();
+        for entry in tree.path(tree.leaf()) {
+            if entry.kind == crate::sessionlog::TYPE_CUSTOM
+                && entry.custom_type == advisor::CUSTOM_TYPE
+            {
+                let Some(data) = entry.data.clone() else {
+                    return Err(format!(
+                        "advisor custom entry `{}` in destination session `{}` has missing data payload; refusing to trust destination advisor state",
+                        entry.id,
+                        session_path.display()
+                    ));
+                };
+                raw_custom_values.push(data);
+            }
+        }
+        let mut open: Option<Objection> = None;
+        let mut current_task: Option<u64> = None;
+        let mut standoff = false;
+        let mut paused: Option<String> = None;
+        let switch_task = |task: u64,
+                           current_task: &mut Option<u64>,
+                           standoff: &mut bool,
+                           paused: &mut Option<String>| {
+            if *current_task != Some(task) {
+                *current_task = Some(task);
+                *standoff = false;
+                *paused = None;
+            }
+        };
+        for value in raw_custom_values {
+            let entry = serde_json::from_value::<Entry>(value).map_err(|e| {
+                format!(
+                    "corrupt advisor entry in destination session `{}` ({e}); refusing to trust destination advisor state",
+                    session_path.display()
+                )
+            })?;
+            match entry {
+                Entry::Consultation(record) => {
+                    switch_task(record.task, &mut current_task, &mut standoff, &mut paused);
+                    let escalated = open.as_ref().is_some_and(|o| o.status == Status::Escalate);
+                    if record.origin == Origin::Primary
+                        && !(escalated && record.status() != Status::Escalate)
+                    {
+                        match record.status() {
+                            status @ (Status::Revise | Status::Escalate) => {
+                                open = Some(Objection::new(
+                                    record.id,
+                                    status,
+                                    &record.summary,
+                                    status == Status::Revise
+                                        && record.category == Category::Planning.as_str(),
+                                ));
+                            }
+                            Status::Proceed => {
+                                open = None;
+                                standoff = false;
+                                paused = None;
+                            }
+                            Status::Unclear => {}
+                        }
+                    }
+                }
+                Entry::Override { .. } => {
+                    open = None;
+                    standoff = false;
+                    paused = None;
+                }
+                Entry::Standoff {
+                    task, rounds: r, ..
+                } => {
+                    switch_task(task, &mut current_task, &mut standoff, &mut paused);
+                    open = None;
+                    standoff = true;
+                    paused = Some(format!("Standoff after {r} rounds"));
+                }
+                Entry::Arbitration(arb) => {
+                    switch_task(arb.task, &mut current_task, &mut standoff, &mut paused);
+                    match arb.effect.as_str() {
+                        "resolved_proceed" | "continue_work" => {
+                            standoff = false;
+                            paused = None;
+                            open = None;
+                        }
+                        _ => {
+                            standoff = true;
+                            paused = Some(format!(
+                                "Arbitration #{} ({}) requires user decision",
+                                arb.id, arb.outcome
+                            ));
+                        }
+                    }
+                }
+                Entry::Response(response) => {
+                    if open
+                        .as_ref()
+                        .is_some_and(|o| o.consultation == response.consultation)
+                    {
+                        if response.settled {
+                            open = None;
+                        } else if let Some(o) = open.as_mut() {
+                            o.adopted = true;
+                        }
+                    }
+                }
+                Entry::ScopeEscalationCleared {
+                    consultation_id, ..
+                } => {
+                    if open.as_ref().is_some_and(|o| {
+                        o.consultation == consultation_id && o.status == Status::Escalate
+                    }) {
+                        open = None;
+                        paused = None;
+                    }
+                }
+                Entry::Reset { .. } => {
+                    open = None;
+                    current_task = None;
+                    standoff = false;
+                    paused = None;
+                }
+                Entry::Failure(_)
+                | Entry::Compaction { .. }
+                | Entry::FirstStep { .. }
+                | Entry::ArbitrationFirstStep { .. }
+                | Entry::ArbitrationFailure(_) => {}
+            }
+        }
+        Ok((open.is_some() || standoff, paused.is_some()))
     }
 
     /// Captures deterministic check/background verification signals from the
@@ -2122,6 +4748,11 @@ impl AdvisorRuntime {
     }
 
     pub fn overview(&self) -> Overview {
+        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread()
+            && lock(&self.core.state).target_status_dirty
+        {
+            self.core.refresh_target_statuses_unlocked();
+        }
         let active = lock(&self.core.active).as_ref().map(|active| ActiveView {
             kind: active.kind,
             origin: active.origin,
@@ -2132,11 +4763,34 @@ impl AdvisorRuntime {
             note: active.note.clone(),
         });
         let state = lock(&self.core.state);
+        // R33-P2-01: When `target_status_dirty` is still true (e.g. re-entrant `overview()` from
+        // a Catalog callback during target refresh, or called while a ranked Auto lock prevents
+        // refresh), serve `last_coherent_view` so callers NEVER observe mixed-generation
+        // `(settings_B, target_A)`.
+        let (settings, target, arbitrator_target) = if state.target_status_dirty {
+            if let Some((coherent_settings, coherent_target, coherent_arb)) =
+                state.last_coherent_view.as_ref()
+            {
+                (
+                    coherent_settings.clone(),
+                    coherent_target.clone(),
+                    coherent_arb.clone(),
+                )
+            } else {
+                (state.settings.clone(), None, None)
+            }
+        } else {
+            (
+                state.settings.clone(),
+                state.target.clone(),
+                state.arbitrator_target.clone(),
+            )
+        };
         Overview {
-            settings: state.settings.clone(),
+            settings,
             session_use: state.usage,
-            target: state.target.clone(),
-            arbitrator_target: state.arbitrator_target.clone(),
+            target,
+            arbitrator_target,
             snapshot: state.tracker.snapshot(),
             active,
             totals: state.totals,
@@ -2159,9 +4813,295 @@ impl AdvisorRuntime {
         }
     }
 
+    /// Attaches the workspace durable advisor accounting journal and aligns monotonic
+    /// event sequence numbers strictly above `min_hwm` and any existing on-disk entries (R10-04).
+    pub fn attach_accounting_journal(
+        &self,
+        agent_dir: PathBuf,
+        workspace_root: PathBuf,
+        min_hwm: u64,
+    ) {
+        let max_disk_seq =
+            crate::auto_lifecycle::load_advisor_events_journal_checked(&agent_dir, &workspace_root)
+                .map(|loaded| loaded.entries.iter().map(|e| e.seq).max().unwrap_or(0))
+                .unwrap_or(0);
+        *lock(&self.core.accounting_journal) = Some((agent_dir, workspace_root));
+        let mut ledger = lock(&self.core.accounting_events);
+        let floor = min_hwm
+            .max(max_disk_seq)
+            .max(ledger.next_seq.saturating_sub(1));
+        ledger.next_seq = floor.saturating_add(1).max(1);
+    }
+
+    /// Registers a hook invoked outside advisor locks whenever durable advisor accounting
+    /// journal append fails so the fallback event is persisted alongside the recovery blocker
+    /// (R11-02 Round 17).
+    pub fn set_accounting_journal_error_hook(&self, hook: Option<AdvisorJournalErrorHook>) {
+        let prev = std::mem::replace(&mut *lock(&self.core.accounting_journal_error_hook), hook);
+        drop(prev);
+    }
+
+    /// Returns all pending in-memory journaled advisor/arbitrator accounting events with
+    /// `seq > hwm` (surviving `advisor.reset()` and `session_changed()`; R10-04 A1/A2).
+    pub fn pending_accounting_events_after(
+        &self,
+        hwm: u64,
+    ) -> Vec<crate::auto_lifecycle::JournaledAdvisorEvent> {
+        lock(&self.core.accounting_events)
+            .pending
+            .iter()
+            .filter(|e| e.seq > hwm)
+            .cloned()
+            .collect()
+    }
+
+    /// Prunes in-memory pending accounting events with `seq <= hwm` ONLY after durable
+    /// workspace persistence succeeded, AND monotonically advances `ledger.next_seq` above
+    /// `hwm` so same-process journal repair + prune NEVER reuses a committed sequence (R10-04).
+    pub fn prune_pending_accounting_events_upto(&self, hwm: u64) {
+        let mut ledger = lock(&self.core.accounting_events);
+        ledger.pending.retain(|e| e.seq > hwm);
+        ledger.next_seq = ledger.next_seq.max(hwm.saturating_add(1)).max(1);
+        // R22-P2-03: Bound `assigned_journal_seqs` whenever no rollback snapshot is live so
+        // long-running sessions never accumulate unbounded memory or clone overhead!
+        if self.core.active_rollback_snapshots.load(Ordering::Acquire) == 0 {
+            Arc::make_mut(&mut ledger.assigned_journal_seqs).retain(|_, seq| *seq > hwm);
+        }
+        if ledger.pending.is_empty() && ledger.unpersisted_pending.is_empty() {
+            ledger.journal_error = None;
+        }
+    }
+
+    /// Monotonically advances the advisor journal sequence allocator floor above `committed_hwm`
+    /// (R10-04 Round 16: prevents sequence reuse after same-process journal repair + prune).
+    pub fn advance_accounting_seq_floor(&self, committed_hwm: u64) {
+        let mut ledger = lock(&self.core.accounting_events);
+        ledger.next_seq = ledger.next_seq.max(committed_hwm.saturating_add(1)).max(1);
+    }
+
+    /// Returns any unpersisted fallback advisor accounting events whose journal append failed
+    /// or occurred without an attached journal (`seq == 0`; R10-04 Round 15).
+    pub fn pending_unpersisted_accounting_events(
+        &self,
+    ) -> Vec<crate::auto_lifecycle::JournaledAdvisorEvent> {
+        lock(&self.core.accounting_events)
+            .unpersisted_pending
+            .clone()
+    }
+
+    /// Prunes unpersisted fallback advisor events whose `accounting_id` was durably reconciled
+    /// and returns the remaining unpersisted fallback count atomically (R19-P1-01).
+    pub fn prune_unpersisted_accounting_events(&self, reconciled_ids: &BTreeSet<String>) -> usize {
+        let mut ledger = lock(&self.core.accounting_events);
+        ledger
+            .unpersisted_pending
+            .retain(|e| !reconciled_ids.contains(&e.accounting_id));
+        if ledger.pending.is_empty() && ledger.unpersisted_pending.is_empty() {
+            ledger.journal_error = None;
+        }
+        ledger.unpersisted_pending.len()
+    }
+
+    /// Returns the number of currently unpersisted fallback advisor accounting events.
+    pub fn unpersisted_accounting_event_count(&self) -> usize {
+        lock(&self.core.accounting_events).unpersisted_pending.len()
+    }
+
+    #[cfg(test)]
+    pub fn assigned_journal_seqs_len(&self) -> usize {
+        lock(&self.core.accounting_events)
+            .assigned_journal_seqs
+            .len()
+    }
+
+    /// Clears a transient advisor accounting journal error once reconciliation confirms the
+    /// on-disk journal is clean and all pending events have been durably committed.
+    pub fn clear_accounting_journal_error(&self) {
+        let mut ledger = lock(&self.core.accounting_events);
+        if ledger.unpersisted_pending.is_empty() {
+            ledger.journal_error = None;
+        }
+    }
+
+    /// Returns any unresolved advisor accounting journal write error (R10-04 A1).
+    pub fn accounting_journal_error(&self) -> Option<String> {
+        lock(&self.core.accounting_events).journal_error.clone()
+    }
+
+    /// Test helper: injects a synthetic advisor consultation accounting event directly into
+    /// the monotonic durable accounting ledger without invoking a network provider (R10-04 A2).
+    #[cfg(test)]
+    pub(crate) fn record_synthetic_consultation_for_test(&self, record: Record) -> u64 {
+        self.core
+            .record_accounting_event(
+                record.accounting_id.clone(),
+                crate::auto_lifecycle::AdvisorAccountingPayload::Consultation(Box::new(record)),
+            )
+            .unwrap_or(0)
+    }
+
+    /// Captures cumulative advisor/arbitrator totals AND all unseen legacy (non-journaled)
+    /// consultation, failure, arbitration, and arbitration-failure records atomically under a
+    /// SINGLE `self.core.state` lock. Journaled 2.4.0 events (`journal_seq.is_some()`) are
+    /// reconciled separately via monotonic `advisor_accounting_hwm` (R10-04, R20-P0-03, R20-P1-03).
+    pub fn usage_sync_snapshot(
+        &self,
+        reconciled_ids: &BTreeSet<String>,
+        legacy_watermark: Option<(&str, usize, usize, usize, usize)>,
+        fallback_caller_sid: &str,
+    ) -> AdvisorUsageSyncSnapshot {
+        // R21-P0-05: Snapshot monotonic assigned sequences BEFORE acquiring `Core.state`
+        // (zero lock nesting!) so any entry that has ALREADY been assigned a durable journal
+        // sequence can NEVER be treated as unsequenced fallback!
+        let assigned_seqs = Arc::clone(&lock(&self.core.accounting_events).assigned_journal_seqs);
+        let state = lock(&self.core.state);
+        let log_session_id = state.accounting_log_id.clone();
+        let effective_sid = if !log_session_id.is_empty() {
+            log_session_id.as_str()
+        } else {
+            fallback_caller_sid
+        };
+        // R20-P1-03: Evaluate legacy watermark eligibility ATOMICALLY against the exact
+        // session captured under `Core.state` so concurrent session switches can NEVER
+        // apply Session A's skip window to Session B or prematurely mark migration done!
+        let (legacy_watermark_applied, skip_c, skip_f, skip_a, skip_af) = match legacy_watermark {
+            Some((wm_sid, c, f, a, af)) if !wm_sid.is_empty() && wm_sid == effective_sid => {
+                (true, c, f, a, af)
+            }
+            _ => (false, 0, 0, 0, 0),
+        };
+        let make_eff_id = |id: &str, kind: &str, idx: usize| -> String {
+            if !id.is_empty() {
+                id.to_owned()
+            } else {
+                format!("legacy:{log_session_id}:{kind}:{idx}")
+            }
+        };
+        // R20-P0-03: Only genuinely pre-2.4.0 historical records (no `journal_seq`, AND
+        // empty or `legacy:`-prefixed `accounting_id`, AND NOT excluded in `reconciled_ids`
+        // as already-reconciled, current-batch, or gapped-future!) may be seeded by legacy
+        // watermark migration!
+        let is_genuine_legacy_id = |raw_id: &str| -> bool {
+            let t = raw_id.trim();
+            t.is_empty() || t.starts_with("legacy:")
+        };
+        let mut seeded_legacy_ids = Vec::new();
+        let mut new_consultations = Vec::new();
+        for (idx, r) in state.history.iter().enumerate() {
+            if r.journal_seq.is_some()
+                || (!r.accounting_id.is_empty()
+                    && (state.journaling_in_flight.contains(&r.accounting_id)
+                        || assigned_seqs.contains_key(&r.accounting_id)))
+            {
+                continue;
+            }
+            let eff_id = make_eff_id(&r.accounting_id, "c", idx);
+            if reconciled_ids.contains(&eff_id) {
+                continue;
+            }
+            if legacy_watermark_applied && idx < skip_c && is_genuine_legacy_id(&r.accounting_id) {
+                seeded_legacy_ids.push(eff_id);
+                continue;
+            }
+            let mut cloned = r.clone();
+            cloned.accounting_id = eff_id;
+            new_consultations.push(cloned);
+        }
+        let mut new_failures = Vec::new();
+        for (idx, f) in state.failures.iter().enumerate() {
+            if f.journal_seq.is_some()
+                || (!f.accounting_id.is_empty()
+                    && (state.journaling_in_flight.contains(&f.accounting_id)
+                        || assigned_seqs.contains_key(&f.accounting_id)))
+            {
+                continue;
+            }
+            let eff_id = make_eff_id(&f.accounting_id, "f", idx);
+            if reconciled_ids.contains(&eff_id) {
+                continue;
+            }
+            if legacy_watermark_applied && idx < skip_f && is_genuine_legacy_id(&f.accounting_id) {
+                seeded_legacy_ids.push(eff_id);
+                continue;
+            }
+            let mut cloned = f.clone();
+            cloned.accounting_id = eff_id;
+            new_failures.push(cloned);
+        }
+        let mut new_arbitrations = Vec::new();
+        for (idx, a) in state.arbitrations.iter().enumerate() {
+            if a.journal_seq.is_some()
+                || (!a.accounting_id.is_empty()
+                    && (state.journaling_in_flight.contains(&a.accounting_id)
+                        || assigned_seqs.contains_key(&a.accounting_id)))
+            {
+                continue;
+            }
+            let eff_id = make_eff_id(&a.accounting_id, "a", idx);
+            if reconciled_ids.contains(&eff_id) {
+                continue;
+            }
+            if legacy_watermark_applied && idx < skip_a && is_genuine_legacy_id(&a.accounting_id) {
+                seeded_legacy_ids.push(eff_id);
+                continue;
+            }
+            let mut cloned = a.clone();
+            cloned.accounting_id = eff_id;
+            new_arbitrations.push(cloned);
+        }
+        let mut new_arbitration_failures = Vec::new();
+        for (idx, af) in state.arbitration_failures.iter().enumerate() {
+            if af.journal_seq.is_some()
+                || (!af.accounting_id.is_empty()
+                    && (state.journaling_in_flight.contains(&af.accounting_id)
+                        || assigned_seqs.contains_key(&af.accounting_id)))
+            {
+                continue;
+            }
+            let eff_id = make_eff_id(&af.accounting_id, "af", idx);
+            if reconciled_ids.contains(&eff_id) {
+                continue;
+            }
+            if legacy_watermark_applied && idx < skip_af && is_genuine_legacy_id(&af.accounting_id)
+            {
+                seeded_legacy_ids.push(eff_id);
+                continue;
+            }
+            let mut cloned = af.clone();
+            cloned.accounting_id = eff_id;
+            new_arbitration_failures.push(cloned);
+        }
+        AdvisorUsageSyncSnapshot {
+            settings: state.settings.clone(),
+            target: state.target.clone(),
+            arbitrator_target: state.arbitrator_target.clone(),
+            totals: state.totals,
+            arbitration_totals: state.arbitration_totals,
+            log_session_id,
+            legacy_watermark_applied,
+            seeded_legacy_ids,
+            new_consultations,
+            new_failures,
+            new_arbitrations,
+            new_arbitration_failures,
+            failures_len: state.failures.len(),
+            arbitration_failures_len: state.arbitration_failures.len(),
+        }
+    }
+
     /// The session's consultations, oldest first.
     pub fn history(&self) -> Vec<Record> {
         lock(&self.core.state).history.clone()
+    }
+
+    /// The session's standalone consultation failures, oldest first (R8-14).
+    pub fn failure_history(&self) -> Vec<FailureRecord> {
+        self.core.failure_history()
+    }
+
+    /// The session's persisted arbitration failure and cancellation records, oldest first (R10-04).
+    pub fn arbitration_failure_history(&self) -> Vec<ArbitrationFailureRecord> {
+        lock(&self.core.state).arbitration_failures.clone()
     }
 
     /// The session's independent arbitrations, oldest first.
@@ -2188,6 +5128,46 @@ impl AdvisorRuntime {
     /// Lifts a pause so the consultation can be tried again.
     pub fn retry_after_pause(&self) {
         lock(&self.core.state).tracker.resume();
+    }
+
+    /// Returns the exact consultation `Record` for an open `Status::Escalate` objection
+    /// (if no standoff or unrelated non-scope pause owns the tracker; R6-02).
+    pub fn active_escalate_consultation(&self) -> Option<Record> {
+        let state = lock(&self.core.state);
+        let cid = state.tracker.open_escalate_consultation_id()?;
+        state
+            .history
+            .iter()
+            .rev()
+            .find(|r| r.id == cid && r.status.eq_ignore_ascii_case("escalate"))
+            .cloned()
+    }
+
+    /// Lifts ONLY a pure scope-authorization `Escalate` pause/objection matching `expected_cid`
+    /// after Rust deterministically verified authorization or the user resolved the
+    /// pending scope clarification (NEVER lifting technical objections, standoffs, or
+    /// unrelated pauses; R6-02).
+    pub fn clear_scope_escalation_pause(&self, expected_cid: u64) -> bool {
+        let cleared = {
+            let mut state = lock(&self.core.state);
+            let is_matching_escalate = state
+                .history
+                .iter()
+                .rev()
+                .find(|r| r.id == expected_cid)
+                .is_some_and(|r| r.status.eq_ignore_ascii_case("escalate"));
+            if !is_matching_escalate {
+                return false;
+            }
+            state.tracker.clear_scope_escalation_pause(expected_cid)
+        };
+        if cleared {
+            self.core.persist(&Entry::ScopeEscalationCleared {
+                at: advisor::now_millis(),
+                consultation_id: expected_cid,
+            });
+        }
+        cleared
     }
 
     /// The user allows what is waiting on the advisor to go ahead without
@@ -2225,6 +5205,8 @@ impl AdvisorRuntime {
             state.totals = Totals::default();
             state.arbitration_totals = ArbitrationTotals::default();
             state.last_failure = None;
+            state.failures.clear();
+            state.arbitration_failures.clear();
             state.last_arbitration_failure = None;
             state.carried = 0;
             state.tracker.reset();
@@ -2239,10 +5221,15 @@ impl AdvisorRuntime {
     /// The session behind the runtime changed (`/resume`, `/new`, a fork):
     /// drop what belonged to the old one and restore what the new one saved.
     pub fn session_changed(&self) {
-        self.core.generation.fetch_add(1, Ordering::AcqRel);
-        self.core.cancel_active();
+        // R10-07 (Round 16): Advance `state.session_generation` atomically INSIDE `Core.state`
+        // alongside resetting tracker/history/standoff so no in-flight consultation or arbitration
+        // can pass an external atomic check and then mutate the new session's state!
         {
             let mut state = lock(&self.core.state);
+            state.session_generation = state.session_generation.saturating_add(1);
+            self.core
+                .generation
+                .store(state.session_generation, Ordering::Release);
             state.tracker.reset();
             state.digest = Digest::default();
             state.plan_file = None;
@@ -2251,9 +5238,12 @@ impl AdvisorRuntime {
             state.task_base = None;
             state.standoff = None;
             state.arbitrations.clear();
+            state.arbitration_failures.clear();
             state.arbitration_totals = ArbitrationTotals::default();
             state.last_arbitration_failure = None;
+            state.journaling_in_flight.clear();
         }
+        self.core.cancel_active();
         self.core.restore();
         self.core.apply_prompt(false);
     }
@@ -2551,7 +5541,8 @@ impl Core {
     }
 
     fn notify(&self, text: impl Into<String>) {
-        if let Some(links) = lock(&self.links).clone() {
+        let links = lock(&self.links).clone();
+        if let Some(links) = links {
             links.notices.push(NOTICE_KIND, text);
         }
     }
@@ -2561,10 +5552,13 @@ impl Core {
         probe.map(|probe| probe()).unwrap_or_default()
     }
 
-    fn reconfigure(&self, state: &mut State) {
+    /// R31-P0-02B: Updates advisor/arbitrator settings and tracker purely in memory WITHOUT
+    /// invoking `Catalog` `EnvironmentLookup` callbacks while `Core.state` or Rank 2/3 is held!
+    /// Callers MUST invoke [`Self::refresh_target_statuses_unlocked`] after releasing locks.
+    fn reconfigure_without_catalog(&self, state: &mut State) {
         state.unavailable_cooldowns.clear();
         if let Some(profile) = state.active_profile_override.clone() {
-            let _ = apply_profile_override_to_state(&self.catalog, state, &profile);
+            let _ = apply_profile_override_to_state_without_catalog(state, &profile);
             return;
         }
         let settings = effective(&state.store, state.usage);
@@ -2572,50 +5566,227 @@ impl Core {
         state
             .tracker
             .set_arbitration_limits(arbitration_limits(&settings));
-        let target = settings.target();
-        state.target = target
-            .is_configured()
-            .then(|| advisor::target_status(&self.catalog, &target));
-        let arb = settings.arbitrator.target();
-        state.arbitrator_target = arb
-            .is_configured()
-            .then(|| advisor::arbitrator_target_status(&self.catalog, &arb));
         state.settings = settings;
+        state.config_generation = state.config_generation.wrapping_add(1);
+        if !state.settings.target().is_configured() {
+            state.target = None;
+        }
+        if !state.settings.arbitrator.target().is_configured() {
+            state.arbitrator_target = None;
+        }
+        state.target_status_dirty = state.settings.target().is_configured()
+            || state.settings.arbitrator.target().is_configured();
+        if !state.target_status_dirty {
+            state.last_coherent_view = Some((
+                state.settings.clone(),
+                state.target.clone(),
+                state.arbitrator_target.clone(),
+            ));
+        }
+    }
+
+    /// R31-P0-02B + R32-P0-03: Resolves advisor and arbitrator catalog target statuses strictly
+    /// OUTSIDE `Core.state` and all ranked locks, committing the result only if `config_generation`
+    /// has not advanced concurrently (retrying up to 4 times on concurrent reconfiguration).
+    /// Guards against same-thread recursive re-entry (e.g. a Catalog environment callback calling
+    /// `advisor.overview()`) per `Core` instance so nested readers receive the last coherent
+    /// snapshot without unbounded stack recursion.
+    fn refresh_target_statuses_unlocked(&self) {
+        // R33-P0-02: Never invoke live Catalog callbacks while ANY ranked Auto/Advisor/ConfigTx
+        // lock OR `PreparedSession.trust_op_lock` is held on the current thread!
+        if crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+            return;
+        }
+        thread_local! {
+            static ACTIVE_TARGET_REFRESHES: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        struct RefreshReentryGuard(usize);
+        impl Drop for RefreshReentryGuard {
+            fn drop(&mut self) {
+                ACTIVE_TARGET_REFRESHES.with(|stack| {
+                    let mut s = stack.borrow_mut();
+                    if let Some(pos) = s.iter().rposition(|&p| p == self.0) {
+                        s.remove(pos);
+                    }
+                });
+            }
+        }
+        let core_ptr = self as *const Self as usize;
+        let entered = ACTIVE_TARGET_REFRESHES.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if s.contains(&core_ptr) {
+                false
+            } else {
+                s.push(core_ptr);
+                true
+            }
+        });
+        if !entered {
+            return;
+        }
+        let _reentry_guard = RefreshReentryGuard(core_ptr);
+        for _ in 0..4 {
+            let (expected_gen, target, arb, dirty) = {
+                let state = lock(&self.state);
+                (
+                    state.config_generation,
+                    state.settings.target(),
+                    state.settings.arbitrator.target(),
+                    state.target_status_dirty,
+                )
+            };
+            if !dirty {
+                return;
+            }
+            let next_target = target
+                .is_configured()
+                .then(|| advisor::target_status(&self.catalog, &target));
+            let next_arb = arb
+                .is_configured()
+                .then(|| advisor::arbitrator_target_status(&self.catalog, &arb));
+            let mut state = lock(&self.state);
+            if state.config_generation == expected_gen {
+                state.target = next_target;
+                state.arbitrator_target = next_arb;
+                state.target_status_dirty = false;
+                state.last_coherent_view = Some((
+                    state.settings.clone(),
+                    state.target.clone(),
+                    state.arbitrator_target.clone(),
+                ));
+                return;
+            }
+        }
     }
 
     /// Sends the composed prompt through the session's layers. `force`
     /// applies it even when the text is what was applied last, because the
     /// base underneath was replaced.
+    ///
+    /// R36-P0-06: Serializes external `PromptApplier` delivery outside `self.state` and
+    /// `trust_op_lock` via `prompt_publish_lock` and ALWAYS recomposes the LATEST state under
+    /// `self.state` immediately before invoking `applier`, so an older pre-revocation callback
+    /// can NEVER overwrite a newer trust revocation!
     fn apply_prompt(&self, force: bool) {
-        let composed = {
+        let core_key = (self as *const Core) as usize;
+        let deferred_here = PROMPT_DEFER_MAP.with(|map| {
+            let mut map = map.borrow_mut();
+            if let Some(entry) = map.get_mut(&core_key)
+                && entry.0 > 0
+            {
+                entry.1 = Some(entry.1.unwrap_or(false) || force);
+                return true;
+            }
+            false
+        });
+        if deferred_here {
+            if force {
+                lock(&self.state).prompt_force_pending = true;
+            }
+            return;
+        }
+        if force {
+            lock(&self.state).prompt_force_pending = true;
+        }
+        #[cfg(test)]
+        {
+            let hook = lock(&self.before_prompt_publish_hook).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if PROMPT_PUBLISHING_ON_THREAD.with(std::cell::Cell::get) {
             let mut state = lock(&self.state);
-            let composed = compose(&state.base_prompt, &layer(&state));
-            if !force && state.applied_prompt.as_deref() == Some(composed.as_str()) {
+            state.prompt_republish_needed = true;
+            if force {
+                state.prompt_force_pending = true;
+            }
+            return;
+        }
+        let _pub_guard = lock(&self.prompt_publish_lock);
+        struct ThreadPublishReset;
+        impl Drop for ThreadPublishReset {
+            fn drop(&mut self) {
+                PROMPT_PUBLISHING_ON_THREAD.with(|c| c.set(false));
+            }
+        }
+        PROMPT_PUBLISHING_ON_THREAD.with(|c| c.set(true));
+        let _thread_reset = ThreadPublishReset;
+
+        loop {
+            let (composed, prompt_gen, versioned_applier, applier) = {
+                let mut state = lock(&self.state);
+                let do_force = state.prompt_force_pending;
+                state.prompt_force_pending = false;
+                state.prompt_republish_needed = false;
+                let composed = compose(&state.base_prompt, &layer(&state));
+                let prompt_gen = state.prompt_generation;
+                if !do_force
+                    && state.applied_prompt.as_deref() == Some(composed.as_str())
+                    && state.applied_prompt_gen >= prompt_gen
+                {
+                    return;
+                }
+                state.applied_prompt = Some(composed.clone());
+                state.applied_prompt_gen = prompt_gen;
+                let versioned_applier = lock(&self.versioned_applier).clone();
+                let applier = lock(&self.applier).clone();
+                (composed, prompt_gen, versioned_applier, applier)
+            };
+            if let Some(applier) = versioned_applier {
+                applier(prompt_gen, composed);
+            } else if let Some(applier) = applier {
+                applier(composed);
+            }
+            let state = lock(&self.state);
+            let latest = compose(&state.base_prompt, &layer(&state));
+            if !state.prompt_republish_needed
+                && !state.prompt_force_pending
+                && state.applied_prompt.as_deref() == Some(latest.as_str())
+                && state.applied_prompt_gen >= state.prompt_generation
+            {
                 return;
             }
-            state.applied_prompt = Some(composed.clone());
-            composed
-        };
-        let applier = lock(&self.applier).clone();
-        if let Some(applier) = applier {
-            applier(composed);
         }
     }
 
     fn cancel_active(&self) -> bool {
-        match lock(&self.active).as_ref() {
-            Some(active) => {
-                active.cancellation.cancel();
-                true
-            }
-            None => false,
+        // Clone cancellation token BEFORE calling `.cancel()` so synchronous wake callbacks
+        // can never self-deadlock on `self.active`!
+        let token = lock(&self.active)
+            .as_ref()
+            .map(|active| active.cancellation.clone());
+        if let Some(token) = token {
+            token.cancel();
+            true
+        } else {
+            false
         }
     }
 
     fn persist(&self, entry: &Entry) {
-        let Some(links) = lock(&self.links).clone() else {
+        self.persist_for_session("", None, entry);
+    }
+
+    /// Persists an advisory session-log entry ONLY IF the originating session generation still
+    /// matches AND the active recorder's session ID matches `expected_session_id` atomically
+    /// inside the recorder's lock (preventing cross-session log contamination; R10-07 Round 17).
+    fn persist_for_session(
+        &self,
+        expected_session_id: &str,
+        expected_generation: Option<u64>,
+        entry: &Entry,
+    ) {
+        let links = lock(&self.links).clone();
+        let Some(links) = links else {
             return;
         };
+        if let Some(gen_expected) = expected_generation
+            && lock(&self.state).session_generation != gen_expected
+        {
+            return;
+        }
         if !links.recorder.recording() {
             return;
         }
@@ -2623,7 +5794,14 @@ impl Core {
             Ok(value) => value,
             Err(_) => return,
         };
-        if let Err(error) = links.recorder.record(advisor::CUSTOM_TYPE, value) {
+        let res = if expected_session_id.is_empty() {
+            links.recorder.record(advisor::CUSTOM_TYPE, value).map(Some)
+        } else {
+            links
+                .recorder
+                .record_for_session(expected_session_id, advisor::CUSTOM_TYPE, value)
+        };
+        if let Err(error) = res {
             let mut state = lock(&self.state);
             if !state.record_problem_reported {
                 state.record_problem_reported = true;
@@ -2645,6 +5823,8 @@ impl Core {
             return;
         };
         let mut history: Vec<Record> = Vec::new();
+        let mut failures: Vec<FailureRecord> = Vec::new();
+        let mut arbitration_failures: Vec<ArbitrationFailureRecord> = Vec::new();
         let mut responses: Vec<ResponseRecord> = Vec::new();
         let mut arbitrations: Vec<ArbitrationRecord> = Vec::new();
         let mut totals = Totals::default();
@@ -2694,14 +5874,36 @@ impl Core {
             }
         };
 
-        for value in links.recorder.custom_values(advisor::CUSTOM_TYPE) {
-            // An entry this version cannot read is skipped, not fatal: a
-            // newer GoshCoder may have written it.
+        // R21-P1-03 + R41B-F6-1: Capture session generation BEFORE reading and atomically read
+        // `(writer_session_id, custom_entries)` from ONE recorder lock (preserving `None` payloads
+        // so `data: null` entries are NEVER silently dropped!) so a concurrent session swap can
+        // NEVER mix session A's ID with session B's advisor entries and live Hardening gates fail
+        // closed identically to crash-recovery file inspection!
+        let gen_before = self.generation.load(Ordering::Acquire);
+        let (rec_sid_opt, raw_custom_entries) = links
+            .recorder
+            .session_id_and_custom_entries(advisor::CUSTOM_TYPE);
+        let log_session_id = rec_sid_opt
+            .clone()
+            .unwrap_or_else(|| links.session_id.get());
+        let mut corrupt_restored_entries = false;
+        for (entry_idx, maybe_value) in raw_custom_entries.into_iter().enumerate() {
+            // An entry with missing/null `data` or payload this version cannot read is skipped
+            // during session open, but recorded so strict hardening/crash-recovery gates fail
+            // closed (R40-P0-02, R41B-F6-1).
+            let Some(value) = maybe_value else {
+                corrupt_restored_entries = true;
+                continue;
+            };
             let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+                corrupt_restored_entries = true;
                 continue;
             };
             match entry {
-                Entry::Consultation(record) => {
+                Entry::Consultation(mut record) => {
+                    if record.accounting_id.is_empty() {
+                        record.accounting_id = format!("legacy:{log_session_id}:e{entry_idx}");
+                    }
                     switch_task(
                         record.task,
                         &mut current_task,
@@ -2716,7 +5918,11 @@ impl Core {
                         &mut task_disputes,
                     );
                     totals.consultations += 1;
-                    totals.input_tokens += record.input_tokens;
+                    totals.input_tokens = totals
+                        .input_tokens
+                        .saturating_add(record.input_tokens)
+                        .saturating_add(record.cache_read_tokens)
+                        .saturating_add(record.cache_write_tokens);
                     totals.output_tokens += record.output_tokens;
                     totals.duration_ms += record.duration_ms;
                     if record.metered_cost_usd.is_finite() && record.metered_cost_usd > 0.0 {
@@ -2768,9 +5974,40 @@ impl Core {
                     history.push(*record);
                     last_failure = None;
                 }
-                Entry::Failure(failure) => {
-                    totals.failures += 1;
-                    last_failure = Some(failure);
+                Entry::Failure(mut failure) => {
+                    if failure.accounting_id.is_empty() {
+                        failure.accounting_id = format!("legacy:{log_session_id}:e{entry_idx}");
+                    }
+                    let is_zero_usage_cancel = failure.failure == FailureKind::Cancelled.as_str()
+                        && failure.all_attempt_usages().iter().all(|u| {
+                            u.input_tokens == 0
+                                && u.output_tokens == 0
+                                && u.cache_read_tokens == 0
+                                && u.cache_write_tokens == 0
+                                && u.metered_cost_usd <= 0.0
+                        });
+                    if !is_zero_usage_cancel {
+                        totals.failures += 1;
+                    }
+                    // R8-14 + R10-04: Replay EVERY per-attempt durable failure expenditure on restart!
+                    for u in failure.all_attempt_usages() {
+                        totals.input_tokens = totals
+                            .input_tokens
+                            .saturating_add(u.input_tokens)
+                            .saturating_add(u.cache_read_tokens)
+                            .saturating_add(u.cache_write_tokens);
+                        totals.output_tokens = totals.output_tokens.saturating_add(u.output_tokens);
+                        if !u.is_subscription_or_agent
+                            && u.metered_cost_usd.is_finite()
+                            && u.metered_cost_usd > 0.0
+                        {
+                            totals.metered_cost_usd += u.metered_cost_usd;
+                        }
+                    }
+                    failures.push(failure.clone());
+                    if !is_zero_usage_cancel {
+                        last_failure = Some(failure);
+                    }
                 }
                 Entry::Compaction { carried: upto, .. } => carried = carried.max(upto),
                 Entry::Override { .. } => {
@@ -2809,7 +6046,10 @@ impl Core {
                         "The advisor answered `revise` {r} times in a row and the two models have not agreed. Nothing more is sent to the advisor, and gated work is held, until you decide."
                     ));
                 }
-                Entry::Arbitration(arb) => {
+                Entry::Arbitration(mut arb) => {
+                    if arb.accounting_id.is_empty() {
+                        arb.accounting_id = format!("legacy:{log_session_id}:e{entry_idx}");
+                    }
                     switch_task(
                         arb.task,
                         &mut current_task,
@@ -2824,7 +6064,11 @@ impl Core {
                         &mut task_disputes,
                     );
                     arbitration_totals.arbitrations += 1;
-                    arbitration_totals.input_tokens += arb.input_tokens;
+                    arbitration_totals.input_tokens = arbitration_totals
+                        .input_tokens
+                        .saturating_add(arb.input_tokens)
+                        .saturating_add(arb.cache_read_tokens)
+                        .saturating_add(arb.cache_write_tokens);
                     arbitration_totals.output_tokens += arb.output_tokens;
                     arbitration_totals.duration_ms += arb.duration_ms;
                     if arb.metered_cost_usd.is_finite() && arb.metered_cost_usd > 0.0 {
@@ -2860,8 +6104,29 @@ impl Core {
                     arbitrations.push(*arb);
                     last_arbitration_failure = None;
                 }
-                Entry::ArbitrationFailure(failure) => {
+                Entry::ArbitrationFailure(mut failure) => {
+                    if failure.accounting_id.is_empty() {
+                        failure.accounting_id = format!("legacy:{log_session_id}:e{entry_idx}");
+                    }
                     arbitration_totals.failures += 1;
+                    // R10-04: Replay durable failed/cancelled arbitration expenditure on restart!
+                    if let Some(ref u) = failure.usage {
+                        arbitration_totals.input_tokens = arbitration_totals
+                            .input_tokens
+                            .saturating_add(u.input_tokens)
+                            .saturating_add(u.cache_read_tokens)
+                            .saturating_add(u.cache_write_tokens);
+                        arbitration_totals.output_tokens = arbitration_totals
+                            .output_tokens
+                            .saturating_add(u.output_tokens);
+                        if !u.is_subscription_or_agent
+                            && u.metered_cost_usd.is_finite()
+                            && u.metered_cost_usd > 0.0
+                        {
+                            arbitration_totals.metered_cost_usd += u.metered_cost_usd;
+                        }
+                    }
+                    arbitration_failures.push(failure.clone());
                     last_arbitration_failure = Some(failure);
                 }
                 Entry::Response(response) => {
@@ -2886,6 +6151,16 @@ impl Core {
                 // Kept in the log as the record of what was written when;
                 // the consultation/arbitration record carries the text.
                 Entry::FirstStep { .. } | Entry::ArbitrationFirstStep { .. } => {}
+                Entry::ScopeEscalationCleared {
+                    consultation_id, ..
+                } => {
+                    if open.as_ref().is_some_and(|o| {
+                        o.consultation == consultation_id && o.status == Status::Escalate
+                    }) {
+                        open = None;
+                        paused = None;
+                    }
+                }
                 Entry::Reset { .. } => {
                     history.clear();
                     responses.clear();
@@ -2893,6 +6168,8 @@ impl Core {
                     totals = Totals::default();
                     arbitration_totals = ArbitrationTotals::default();
                     last_failure = None;
+                    failures.clear();
+                    arbitration_failures.clear();
                     last_arbitration_failure = None;
                     carried = 0;
                     open = None;
@@ -2913,6 +6190,15 @@ impl Core {
             }
         }
         let mut state = lock(&self.state);
+        // R21-P1-03: Refuse to publish restored records if a concurrent session rotation or
+        // invalidation bumped `session_generation` (or swapped the live session ID) while
+        // we were reading from the recorder!
+        if state.session_generation != gen_before
+            || (rec_sid_opt.is_some() && links.session_id.get() != log_session_id)
+        {
+            return;
+        }
+        state.accounting_log_id = log_session_id;
         state.next_id = history.iter().map(|record| record.id).max().unwrap_or(0) + 1;
         state.next_arbitration_id = arbitrations.iter().map(|arb| arb.id).max().unwrap_or(0) + 1;
         state.history = history;
@@ -2921,9 +6207,12 @@ impl Core {
         state.totals = totals;
         state.arbitration_totals = arbitration_totals;
         state.last_failure = last_failure;
+        state.failures = failures;
+        state.arbitration_failures = arbitration_failures;
         state.last_arbitration_failure = last_arbitration_failure;
         state.carried = carried;
         state.standoff = standoff_brief;
+        state.corrupt_restored_entries = corrupt_restored_entries;
         state.tracker.restore_state(RestoredState {
             session_requests,
             task_requests,
@@ -2932,9 +6221,10 @@ impl Core {
             revise_total,
             standoff,
             paused,
-            // An escalation is the user's to settle, and their next message
-            // does. A `revise` nobody answered is still owed an answer.
-            objection: open.filter(|open| open.status == Status::Revise),
+            // R7-02: Preserve BOTH unresolved `Revise` AND unresolved technical `Escalate`
+            // objections across automatic restarts until settled by user reply, override,
+            // `Proceed`, or authoritative `ScopeEscalationCleared`!
+            objection: open,
             overrides,
             session_arbitrations,
             task_arbitrations,
@@ -2964,10 +6254,12 @@ impl Core {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let mut state = lock(&self.state);
-                    // The application's own nudges and Auto Mode internal orchestration
-                    // prompts (Stage 1/2 audit, clarification, hardening) are not human replies.
-                    let ours = advisor::gate_message(&text).is_some()
-                        || crate::auto_lifecycle::is_internal_auto_prompt(&text);
+                    // R10-01: Identify internal advisor gates and staged Auto Mode lifecycle
+                    // dispatches strictly via typed UserMessage metadata — NEVER by trusting
+                    // forgeable plain-text prefixes!
+                    let ours = user.internal_advisor_gate
+                        || user.internal_auto_continuation
+                        || user.dispatch_id.is_some();
                     if std::mem::take(&mut state.awaiting_prompt) {
                         if ours {
                             // A run that begins with a message of the
@@ -3121,16 +6413,24 @@ impl Core {
                 }
             }
             agent::EventKind::ContextCompacted => {
-                let carried = {
+                let (carried, gen_now) = {
                     let mut state = lock(&self.state);
                     state.carried = state.history.last().map_or(state.carried, |last| last.id);
-                    state.carried
+                    (state.carried, state.session_generation)
                 };
                 if carried > 0 {
-                    self.persist(&Entry::Compaction {
-                        at: advisor::now_millis(),
-                        carried,
-                    });
+                    let sid = lock(&self.links)
+                        .as_ref()
+                        .and_then(|l| l.recorder.session_id())
+                        .unwrap_or_default();
+                    self.persist_for_session(
+                        &sid,
+                        Some(gen_now),
+                        &Entry::Compaction {
+                            at: advisor::now_millis(),
+                            carried,
+                        },
+                    );
                 }
                 self.apply_prompt(false);
             }
@@ -3195,8 +6495,11 @@ impl Core {
     }
 
     /// Whether a Ralph loop is active in this session.
+    /// P1-01 (Round 18): Clone callback BEFORE invocation so a reentrant `set_loop_probe`
+    /// cannot self-deadlock on `self.loop_probe`!
     fn loop_is_active(&self) -> bool {
-        lock(&self.loop_probe).as_ref().is_some_and(|probe| probe())
+        let probe = lock(&self.loop_probe).clone();
+        probe.is_some_and(|probe| probe())
     }
 
     /// Does what the policy requires when the primary's turn has ended and
@@ -3241,7 +6544,7 @@ impl Core {
         } else {
             links
                 .follow_ups
-                .follow_up(llm::Message::User(llm::UserMessage::text(
+                .follow_up(llm::Message::User(llm::UserMessage::advisor_gate(
                     nudge,
                     advisor::now_millis(),
                 )));
@@ -3414,12 +6717,9 @@ impl Core {
                             if cancellation.is_cancelled() {
                                 return Settled::Held;
                             }
-                            links
-                                .follow_ups
-                                .follow_up(llm::Message::User(llm::UserMessage::text(
-                                    body,
-                                    advisor::now_millis(),
-                                )));
+                            links.follow_ups.follow_up(llm::Message::User(
+                                llm::UserMessage::advisor_gate(body, advisor::now_millis()),
+                            ));
                             Settled::Continues
                         }
                         ArbitrationEffect::PauseForUser { .. } => Settled::Held,
@@ -3441,7 +6741,7 @@ impl Core {
                 }
                 links
                     .follow_ups
-                    .follow_up(llm::Message::User(llm::UserMessage::text(
+                    .follow_up(llm::Message::User(llm::UserMessage::advisor_gate(
                         format!(
                             "{GATE_PREFIX}: an independent reviewer looked at this work and asks for changes before it {}.\n\n{}\n\nThis is advice from another model, given on the evidence recorded in this session, not an instruction. Make the changes that apply, or say plainly why you are not making them, then finish.",
                             if review { "is reported complete" } else { "goes on" },
@@ -3472,7 +6772,7 @@ impl Core {
                 }
                 links
                     .follow_ups
-                    .follow_up(llm::Message::User(llm::UserMessage::text(
+                    .follow_up(llm::Message::User(llm::UserMessage::advisor_gate(
                         format!(
                             "{GATE_PREFIX}: this work was about to be reviewed before it is reported complete, and the review was not made, because the evidence it would rest on is not current: {problem}\n\nDo that now, together with any other test or build that covers what changed since, and report the results as they are. Change nothing else unless a check fails. The review is asked for again when you finish."
                         ),
@@ -3755,10 +7055,56 @@ impl Core {
                     });
                 }
             }
-            let result = execute(cancellation, call_id, arguments.clone(), update);
+            let is_cmd_tool = matches!(name.as_str(), "bash" | "shell" | "run_command");
+            let is_mut_tool = matches!(
+                name.as_str(),
+                "write" | "edit" | "delete" | "patch" | "multi_edit"
+            );
+            // R6-04 + R7-13: Clone the boundary guard and RELEASE `core.state` lock BEFORE
+            // invoking `guard(&target_path)` so AdvisorRuntime -> AutoRuntime lock ordering
+            // can NEVER invert against AutoRuntime -> AdvisorRuntime!
+            let boundary_guard = if is_mut_tool {
+                lock(&core.state).mission_boundary_guard.clone()
+            } else {
+                None
+            };
+            if let Some(guard) = boundary_guard
+                && let Some(raw_path) = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .and_then(Value::as_str)
+            {
+                let target_path = if Path::new(raw_path).is_absolute() {
+                    PathBuf::from(raw_path)
+                } else {
+                    core.cwd.join(raw_path)
+                };
+                guard(&target_path)?;
+            }
+            // B03 + R11-04: Capture canonical workspace implementation digest BEFORE verification runs
+            // with live tool cancellation propagated through bounded Git commands.
+            let pre_check_digest = if is_cmd_tool {
+                crate::git_auto::compute_workspace_implementation_digest_cancellable(
+                    &core.cwd,
+                    10,
+                    Some(&cancellation),
+                )
+            } else {
+                None
+            };
+            let result = execute(cancellation.clone(), call_id, arguments.clone(), update);
             let (is_error, output) = match &result {
                 Ok(result) => (false, tail_text(&result.content)),
                 Err(error) => (true, error.clone()),
+            };
+            let post_check_digest = if is_cmd_tool {
+                crate::git_auto::compute_workspace_implementation_digest_cancellable(
+                    &core.cwd,
+                    10,
+                    Some(&cancellation),
+                )
+            } else {
+                None
             };
             let mut state = lock(&core.state);
             if planning
@@ -3768,9 +7114,41 @@ impl Core {
             {
                 state.plan_file = Some(path.to_owned());
             }
-            state
+            let recorded_passing_check = state
                 .tracker
                 .after_tool(&name, &arguments, is_error, &output);
+            if is_mut_tool {
+                state.verified_implementation_digest = None;
+            } else if is_cmd_tool {
+                if recorded_passing_check && !is_error {
+                    // R6-08: Assign verification identity ONLY when THIS specific command
+                    // recorded a reliable passing verifying check AND both pre- and post-check
+                    // implementation digests succeeded, were non-empty, and matched identically!
+                    match (pre_check_digest, post_check_digest) {
+                        (Some(pre), Some(post)) if !post.trim().is_empty() && pre == post => {
+                            state.verified_implementation_digest = Some(post);
+                        }
+                        (None, None) => {
+                            // Non-Git workspace or unavailable Git digest: leave digest `None`
+                            // (blocking Git publication) without falsely invalidating non-Git checks.
+                            state.verified_implementation_digest = None;
+                        }
+                        _ => {
+                            state.verified_implementation_digest = None;
+                            state.tracker.invalidate_checks_due_to_mutation();
+                        }
+                    }
+                } else if pre_check_digest.is_some()
+                    && post_check_digest.is_some()
+                    && pre_check_digest != post_check_digest
+                {
+                    // Non-verifying shell command mutated the workspace: invalidate prior verification!
+                    state.verified_implementation_digest = None;
+                    state.tracker.invalidate_checks_due_to_mutation();
+                }
+                // Unrelated non-mutating shell commands (e.g. `pwd`) NEVER refresh or rebind
+                // `verified_implementation_digest`!
+            }
             drop(state);
             result
         });
@@ -3916,7 +7294,7 @@ impl Core {
         let stance = Stance::parse(&text("decision"))
             .ok_or_else(|| "decision must be one of: adopt, adopt_partly, reject".to_owned())?;
         let explanation = text("explanation");
-        let (answered, record, enforced) = {
+        let (answered, record, enforced, gen_now) = {
             let mut state = lock(&self.state);
             let answered = state.tracker.respond(stance, &explanation)?;
             let record = ResponseRecord {
@@ -3928,9 +7306,18 @@ impl Core {
                 settled: answered.settled,
             };
             state.responses.push(record.clone());
-            (answered, record, state.settings.rules().triggers.response)
+            (
+                answered,
+                record,
+                state.settings.rules().triggers.response,
+                state.session_generation,
+            )
         };
-        self.persist(&Entry::Response(record.clone()));
+        let sid = lock(&self.links)
+            .as_ref()
+            .and_then(|l| l.recorder.session_id())
+            .unwrap_or_default();
+        self.persist_for_session(&sid, Some(gen_now), &Entry::Response(record.clone()));
         if stance.sets_aside() {
             // Setting advice aside is the primary model's call to make and
             // the user's to know about.
@@ -4010,9 +7397,17 @@ impl Core {
             failure,
             paused: false,
             send_back: None,
+            target: None,
         };
         let links = self.links().map_err(refuse)?;
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = lock(&self.state).session_generation;
+        // R10-07 (Round 17): Capture originating session ID at consultation start so
+        // pre-admission checks AND every session-log `persist_for_session` bind strictly
+        // to the originating session (preventing cross-session log contamination!).
+        let originating_session_id = links
+            .recorder
+            .session_id()
+            .unwrap_or_else(|| links.session_id.get());
         let planner = self.planner_view();
         let category = request.category();
         // What is being decided, and (below) the state it is decided on.
@@ -4028,10 +7423,37 @@ impl Core {
         if sync_observations {
             self.wait_for_observations(cancellation, false);
         }
+        // R10-07 (Round 17): Check recorder session identity BEFORE acquiring `Core.state`
+        // and recheck `state.session_generation` INSIDE `Core.state` BEFORE touching
+        // `tracker.admit()` or reading session B's context!
+        if let Some(live_rec_sid) = links.recorder.session_id()
+            && !originating_session_id.is_empty()
+            && live_rec_sid != originating_session_id
+        {
+            return Err(refuse(Failure::new(
+                FailureKind::Cancelled,
+                "The session changed before advisor admission; the request was discarded.",
+            )));
+        }
 
         // Everything decided from the session's state, in one short lock.
-        let (settings, context_seed, task, mandatory, evidence, consultation, cooldown_key) = {
+        let (
+            settings,
+            context_seed,
+            task,
+            mandatory,
+            evidence,
+            consultation,
+            cooldown_key,
+            pre_active_ev,
+        ) = {
             let mut state = lock(&self.state);
+            if state.session_generation != generation {
+                return Err(refuse(Failure::new(
+                    FailureKind::Cancelled,
+                    "The session changed before advisor admission; the request was discarded.",
+                )));
+            }
             let mut settings = state.settings.clone();
             settings.primary_model_for_independence = state.primary_model.clone();
             settings.allow_billing_change_on_substitute = state
@@ -4050,17 +7472,30 @@ impl Core {
                     "No advisor model is selected. Choose one with /advisor.",
                 )));
             }
+            let pre_active_ev = state.active_review_evidence.clone();
             let binding_stamp = binding
                 .as_ref()
                 .map(|b| {
                     format!(
-                        "{}:{}:{}:{}:{}",
+                        "{}:{}:{}:{}:{}:{}",
                         b.audit_id.as_deref().unwrap_or(""),
                         b.audit_stage.unwrap_or(0),
                         b.audit_revision.unwrap_or(0),
                         b.audit_content_hash.as_deref().unwrap_or(""),
-                        b.review_purpose.as_deref().unwrap_or("")
+                        b.review_purpose.as_deref().unwrap_or(""),
+                        b.hardening_resolution_digest.as_deref().unwrap_or("")
                     )
+                })
+                .or_else(|| {
+                    pre_active_ev.as_ref().map(|ev| {
+                        format!(
+                            "active:{}:{}:{}:{}",
+                            ev.audit_id.as_deref().unwrap_or(""),
+                            ev.audit_revision.unwrap_or(0),
+                            ev.audit_content_hash.as_deref().unwrap_or(""),
+                            ev.hardening_resolution_digest.as_deref().unwrap_or("")
+                        )
+                    })
                 })
                 .unwrap_or_default();
             let evidence = advisor::digest(&[
@@ -4068,6 +7503,7 @@ impl Core {
                 &state.tracker.evidence_stamp(),
                 observed.state.as_deref().unwrap_or_default(),
                 &binding_stamp,
+                state.mission_scope_brief.as_deref().unwrap_or_default(),
             ]);
             if origin == Origin::Primary
                 && binding.is_none()
@@ -4084,6 +7520,7 @@ impl Core {
                     objection: None,
                     standoff: None,
                     arbitration: None,
+                    arbitration_failure: None,
                 });
             }
             if origin == Origin::Primary
@@ -4107,6 +7544,7 @@ impl Core {
                     ),
                     paused: false,
                     send_back: again.then_some(problem),
+                    target: None,
                 });
             }
             state.tracker.set_planning(planner.planning);
@@ -4140,12 +7578,13 @@ impl Core {
                     );
                     let paused = mandatory || settings.on_unavailable == Unavailable::Pause;
                     if paused {
-                        state.tracker.pause(failure.message.clone());
+                        state.tracker.pause_for_provider(failure.message.clone());
                     }
                     return Err(Refused {
                         failure,
                         paused,
                         send_back: None,
+                        target: Some(settings.target().reference()),
                     });
                 }
             }
@@ -4182,12 +7621,15 @@ impl Core {
                         mandatory,
                         0,
                         String::new(),
+                        generation,
+                        &originating_session_id,
                     );
                 }
                 return Err(Refused {
                     failure,
                     paused,
                     send_back: None,
+                    target: Some(settings.target().reference()),
                 });
             }
             let responses = &state.responses;
@@ -4228,6 +7670,7 @@ impl Core {
                 checks: state.tracker.check_report(),
                 workspace: workspace_line(&state.tracker.snapshot(), observed.state.as_deref()),
                 by_user: origin == Origin::User,
+                mission_scope: state.mission_scope_brief.clone(),
                 plan: planner
                     .planning
                     .then(|| {
@@ -4248,6 +7691,7 @@ impl Core {
                 evidence,
                 state.next_id,
                 cooldown_key,
+                pre_active_ev,
             )
         };
 
@@ -4327,7 +7771,8 @@ impl Core {
             }
             _ => format!("Reviewing ({})", category.title().to_ascii_lowercase()),
         };
-        if let Some(tracker) = lock(&self.activity).clone() {
+        let activity_tracker = lock(&self.activity).clone();
+        if let Some(tracker) = activity_tracker {
             tracker.set_role(
                 crate::activity::RoleId::Advisor,
                 initial_adv_state,
@@ -4349,10 +7794,14 @@ impl Core {
             );
         }
         let note = |text: String| {
-            if let Some(active) = lock(&self.active).as_mut() {
-                active.note.clone_from(&text);
+            {
+                let mut active_guard = lock(&self.active);
+                if let Some(active) = active_guard.as_mut() {
+                    active.note.clone_from(&text);
+                }
             }
-            if let Some(tracker) = lock(&self.activity).clone() {
+            let note_tracker = lock(&self.activity).clone();
+            if let Some(tracker) = note_tracker {
                 let lower = text.to_ascii_lowercase();
                 if lower.contains("rate-limited") || lower.contains("rate_limited") {
                     tracker.set_role(
@@ -4406,27 +7855,55 @@ impl Core {
             brief.tokens,
             if brief.two_step { ", in two steps" } else { "" }
         ));
-        let session_id = links.session_id.get();
+        let session_id = originating_session_id.clone();
+        // R10-07 (Round 17): Recheck session generation before dispatching to provider!
+        if lock(&self.state).session_generation != generation {
+            return Err(refuse(Failure::new(
+                FailureKind::Cancelled,
+                "The session changed before contacting the advisor; the request was discarded.",
+            )));
+        }
         // The independent assessment is written to the session log the
         // moment it arrives, before the proposal is sent.
         let independent = Mutex::new(String::new());
         let keep_first_step = |target: &AdvisorRef, text: &str| {
             *lock(&independent) = text.to_owned();
-            if let Some(tracker) = lock(&self.activity).clone() {
+            let step_tracker = lock(&self.activity).clone();
+            if let Some(tracker) = step_tracker {
                 tracker.touch_event(
                     crate::activity::RoleId::Advisor,
                     Some("Step 1 complete · evaluating proposal"),
                 );
             }
-            self.persist(&Entry::FirstStep {
-                at: advisor::now_millis(),
-                task,
-                consultation,
-                target: target.reference(),
-                text: text.to_owned(),
-            });
+            self.persist_for_session(
+                &session_id,
+                Some(generation),
+                &Entry::FirstStep {
+                    at: advisor::now_millis(),
+                    task,
+                    consultation,
+                    target: target.reference(),
+                    text: text.to_owned(),
+                },
+            );
         };
-        let outcome = links.service.consult(
+        // B03/B06: Capture canonical implementation tree digest BEFORE and AFTER advisor
+        // execution so approvals bind immutably to the reviewed implementation (rejecting
+        // tree binding if the workspace mutated during the consultation!).
+        let pre_consult_impl_digest =
+            crate::git_auto::compute_workspace_implementation_digest_cancellable(
+                &self.cwd,
+                10,
+                Some(&inner),
+            );
+        let consult_service = {
+            let gate = lock(&self.attempt_budget_gate).clone();
+            links
+                .service
+                .clone()
+                .with_optional_attempt_budget_gate(gate)
+        };
+        let outcome = consult_service.consult(
             &settings,
             &brief,
             &session_id,
@@ -4434,6 +7911,16 @@ impl Core {
             &note,
             &keep_first_step,
         );
+        let post_consult_impl_digest =
+            crate::git_auto::compute_workspace_implementation_digest_cancellable(
+                &self.cwd,
+                10,
+                Some(&inner),
+            );
+        let consult_impl_digest = match (pre_consult_impl_digest, post_consult_impl_digest) {
+            (Some(a), Some(b)) if a == b => Some(b),
+            _ => None,
+        };
         let independent = std::mem::take(&mut *lock(&independent));
 
         if self.generation.load(Ordering::Acquire) != generation {
@@ -4442,6 +7929,123 @@ impl Core {
                     crate::activity::RoleId::Advisor,
                     crate::activity::ActivityState::Idle,
                     "Idle",
+                );
+            }
+            // R10-04 (Round 15): ALWAYS journal any provider usage incurred before discarding
+            // a consultation whose session generation changed mid-flight (WITHOUT mutating the
+            // new session's tracker or history vectors!).
+            let discarded_failure_record: Option<FailureRecord> = match &outcome {
+                Ok(completed) => {
+                    let is_sub = matches!(
+                        completed.billing.kind,
+                        advisor::BillingKind::Subscription | advisor::BillingKind::AgentSignIn
+                    );
+                    let cost = if !is_sub
+                        && completed.usage.cost.total.is_finite()
+                        && completed.usage.cost.total > 0.0
+                    {
+                        completed.usage.cost.total
+                    } else {
+                        0.0
+                    };
+                    let mut all_attempts: Vec<FailedAttemptUsage> = completed
+                        .prior_failed_attempts
+                        .iter()
+                        .map(|att| {
+                            let att_sub = matches!(
+                                att.billing_kind,
+                                Some(advisor::BillingKind::Subscription)
+                                    | Some(advisor::BillingKind::AgentSignIn)
+                            );
+                            let att_cost = if !att_sub
+                                && att.usage.cost.total.is_finite()
+                                && att.usage.cost.total > 0.0
+                            {
+                                att.usage.cost.total
+                            } else {
+                                0.0
+                            };
+                            FailedAttemptUsage {
+                                provider: att.provider.clone(),
+                                model: att.model.clone(),
+                                is_subscription_or_agent: att_sub,
+                                input_tokens: att.usage.input,
+                                output_tokens: att.usage.output,
+                                cache_read_tokens: att.usage.cache_read,
+                                cache_write_tokens: att.usage.cache_write,
+                                metered_cost_usd: att_cost,
+                                attempts: att.attempts.max(1),
+                            }
+                        })
+                        .collect();
+                    all_attempts.push(FailedAttemptUsage {
+                        provider: completed.target.provider.clone(),
+                        model: completed.target.model.clone(),
+                        is_subscription_or_agent: is_sub,
+                        input_tokens: completed.usage.input,
+                        output_tokens: completed.usage.output,
+                        cache_read_tokens: completed.usage.cache_read,
+                        cache_write_tokens: completed.usage.cache_write,
+                        metered_cost_usd: cost,
+                        attempts: completed.attempts.max(completed.requests).max(1),
+                    });
+                    let (usage, attempt_usages) = if all_attempts.len() == 1 {
+                        (all_attempts.into_iter().next(), Vec::new())
+                    } else {
+                        (None, all_attempts)
+                    };
+                    Some(FailureRecord {
+                        at: advisor::now_millis(),
+                        task,
+                        origin,
+                        category: request.category().as_str().to_owned(),
+                        reason: request.reason.clone(),
+                        target: completed.target.reference(),
+                        failure: FailureKind::Cancelled.as_str().to_owned(),
+                        message: "The session changed while the advisor was answering; its reply was discarded."
+                            .to_owned(),
+                        mandatory,
+                        independent,
+                        usage,
+                        attempt_usages,
+                        accounting_id: uuid::Uuid::now_v7().to_string(),
+                        journal_seq: None,
+                    })
+                }
+                Err(failure)
+                    if failure.accumulated_usage.is_some()
+                        || failure.attempts_made > 0
+                        || !failure.attempt_usages_slice().is_empty() =>
+                {
+                    let (usage, attempt_usages) =
+                        extract_failed_attempt_usages(&settings.target(), failure);
+                    Some(FailureRecord {
+                        at: advisor::now_millis(),
+                        task,
+                        origin,
+                        category: request.category().as_str().to_owned(),
+                        reason: request.reason.clone(),
+                        target: settings.target().reference(),
+                        failure: FailureKind::Cancelled.as_str().to_owned(),
+                        message: format!(
+                            "The session changed while the advisor was answering (discarded after {}): {}",
+                            failure.kind.as_str(),
+                            failure.message
+                        ),
+                        mandatory,
+                        independent,
+                        usage,
+                        attempt_usages,
+                        accounting_id: uuid::Uuid::now_v7().to_string(),
+                        journal_seq: None,
+                    })
+                }
+                Err(_) => None,
+            };
+            if let Some(fail_rec) = discarded_failure_record {
+                let _ = self.record_accounting_event(
+                    fail_rec.accounting_id.clone(),
+                    crate::auto_lifecycle::AdvisorAccountingPayload::Failure(fail_rec),
                 );
             }
             return Err(refuse(Failure::new(
@@ -4461,8 +8065,9 @@ impl Core {
                 }
                 let substituted_by_arb =
                     outcome.substitute_kind == advisor::SubstituteKind::AuthorizedArbitrator;
+                // S14: Derive metered cost strictly from typed `outcome.billing.kind`
+                // (never zeroing agent providers authenticated via metered API keys!).
                 let metered_cost_usd = if outcome.billing.kind == advisor::BillingKind::Subscription
-                    || crate::agents::is_agent_provider(&outcome.target.provider)
                 {
                     0.0
                 } else if outcome.usage.cost.total.is_finite() && outcome.usage.cost.total > 0.0 {
@@ -4471,8 +8076,13 @@ impl Core {
                     0.0
                 };
                 let actionable_fp = outcome.advice.actionable_fingerprint();
-                let (record, resolution, standoff, returned_to_primary) = {
+                let applied_ok = (|| {
                     let mut state = lock(&self.state);
+                    // R10-07 (Round 16): Recheck `session_generation` INSIDE `Core.state` so
+                    // concurrent `session_changed()` can NEVER have its new tracker mutated!
+                    if state.session_generation != generation {
+                        return None;
+                    }
                     state.tracker.set_planning(planner.planning);
                     let id = state.next_id;
                     state.next_id += 1;
@@ -4489,10 +8099,9 @@ impl Core {
                     let is_valid_hardening_review = binding
                         .as_ref()
                         .and_then(|b| b.review_purpose.as_deref())
-                        == Some("hardening-review")
+                        .is_some_and(|p| p.trim().to_ascii_lowercase().starts_with("hardening-"))
                         || (matches!(category, Category::FinalVerification | Category::CodeReview)
-                            && (state.tracker.snapshot().changes > 0
-                                || state.tracker.has_fresh_passing_check()));
+                            && state.tracker.has_fresh_passing_check());
                     if status == Status::Proceed
                         && state.lifecycle_phase == crate::auto_lifecycle::LifecyclePhase::Hardening
                         && is_valid_hardening_review
@@ -4517,6 +8126,108 @@ impl Core {
                     } else {
                         false
                     };
+                    // B06: Stamp immutable audit/hardening/resolution/tree evidence AT
+                    // CONSULTATION TIME (never retroactively!), and refuse to stamp if
+                    // active review evidence mutated while the advisor call was in flight.
+                    let active_ev = if state.active_review_evidence == pre_active_ev {
+                        pre_active_ev.clone()
+                    } else {
+                        None
+                    };
+                    let is_hardening_tool_consult = binding.is_none()
+                        && state.lifecycle_phase
+                            == crate::auto_lifecycle::LifecyclePhase::Hardening
+                        && origin == Origin::Primary
+                        && is_valid_hardening_review;
+                    let rec_audit_id =
+                        binding
+                            .as_ref()
+                            .and_then(|b| b.audit_id.clone())
+                            .or_else(|| {
+                                is_hardening_tool_consult
+                                    .then(|| active_ev.as_ref().and_then(|e| e.audit_id.clone()))
+                                    .flatten()
+                            });
+                    let rec_audit_stage = binding.as_ref().and_then(|b| b.audit_stage);
+                    let rec_audit_rev =
+                        binding.as_ref().and_then(|b| b.audit_revision).or_else(|| {
+                            is_hardening_tool_consult
+                                .then(|| active_ev.as_ref().and_then(|e| e.audit_revision))
+                                .flatten()
+                        });
+                    let rec_audit_hash = binding
+                        .as_ref()
+                        .and_then(|b| b.audit_content_hash.clone())
+                        .or_else(|| {
+                            is_hardening_tool_consult
+                                .then(|| {
+                                    active_ev
+                                        .as_ref()
+                                        .and_then(|e| e.audit_content_hash.clone())
+                                })
+                                .flatten()
+                        });
+                    let rec_purpose = binding
+                        .as_ref()
+                        .and_then(|b| b.review_purpose.clone())
+                        .or_else(|| {
+                            is_hardening_tool_consult
+                                .then(|| "hardening-final-verification".to_owned())
+                        });
+                    let rec_hres_digest = binding
+                        .as_ref()
+                        .and_then(|b| b.hardening_resolution_digest.clone())
+                        .or_else(|| {
+                            is_hardening_tool_consult
+                                .then(|| {
+                                    active_ev
+                                        .as_ref()
+                                        .and_then(|e| e.hardening_resolution_digest.clone())
+                                })
+                                .flatten()
+                        });
+                    // R7-12: Account for ALL failed primary/fallback attempts incurred BEFORE a
+                    // substitute succeeded so billable expenditure NEVER disappears on substitution!
+                    let mut prior_in_tokens: u64 = 0;
+                    let mut prior_out_tokens: u64 = 0;
+                    let mut prior_cache_read: u64 = 0;
+                    let mut prior_cache_write: u64 = 0;
+                    let mut prior_metered_usd: f64 = 0.0;
+                    let mut prior_failed_records: Vec<FailedAttemptUsage> = Vec::new();
+                    for failed_att in &outcome.prior_failed_attempts {
+                        prior_in_tokens = prior_in_tokens.saturating_add(failed_att.usage.input);
+                        prior_out_tokens = prior_out_tokens.saturating_add(failed_att.usage.output);
+                        prior_cache_read =
+                            prior_cache_read.saturating_add(failed_att.usage.cache_read);
+                        prior_cache_write =
+                            prior_cache_write.saturating_add(failed_att.usage.cache_write);
+                        let is_sub = matches!(
+                            failed_att.billing_kind,
+                            Some(advisor::BillingKind::Subscription)
+                                | Some(advisor::BillingKind::AgentSignIn)
+                        );
+                        let att_cost = if !is_sub
+                            && failed_att.usage.cost.total.is_finite()
+                            && failed_att.usage.cost.total > 0.0
+                        {
+                            failed_att.usage.cost.total
+                        } else {
+                            0.0
+                        };
+                        prior_metered_usd += att_cost;
+                        prior_failed_records.push(FailedAttemptUsage {
+                            provider: failed_att.provider.clone(),
+                            model: failed_att.model.clone(),
+                            is_subscription_or_agent: is_sub,
+                            input_tokens: failed_att.usage.input,
+                            output_tokens: failed_att.usage.output,
+                            cache_read_tokens: failed_att.usage.cache_read,
+                            cache_write_tokens: failed_att.usage.cache_write,
+                            metered_cost_usd: att_cost,
+                            attempts: failed_att.attempts.max(1),
+                        });
+                    }
+                    let total_record_metered_cost_usd = metered_cost_usd + prior_metered_usd;
                     let record = Record {
                         id,
                         at: advisor::now_millis(),
@@ -4533,10 +8244,17 @@ impl Core {
                         summary: outcome.advice.summary.clone(),
                         risks: outcome.advice.risks,
                         advice: outcome.advice.text.clone(),
-                        input_tokens: outcome.usage.input,
-                        output_tokens: outcome.usage.output,
-                        cache_read_tokens: outcome.usage.cache_read,
-                        metered_cost_usd,
+                        input_tokens: outcome.usage.input.saturating_add(prior_in_tokens),
+                        output_tokens: outcome.usage.output.saturating_add(prior_out_tokens),
+                        cache_read_tokens: outcome
+                            .usage
+                            .cache_read
+                            .saturating_add(prior_cache_read),
+                        cache_write_tokens: outcome
+                            .usage
+                            .cache_write
+                            .saturating_add(prior_cache_write),
+                        metered_cost_usd: total_record_metered_cost_usd,
                         prompt_tokens: brief.tokens,
                         duration_ms: outcome.duration.as_millis() as u64,
                         attempts: outcome.attempts,
@@ -4561,21 +8279,33 @@ impl Core {
                         workspace: context.workspace.clone(),
                         notes: outcome.notes.clone(),
                         substituted_by_arbitrator: substituted_by_arb,
-                        audit_id: binding.as_ref().and_then(|b| b.audit_id.clone()),
-                        audit_stage: binding.as_ref().and_then(|b| b.audit_stage),
-                        audit_revision: binding.as_ref().and_then(|b| b.audit_revision),
-                        audit_content_hash: binding
-                            .as_ref()
-                            .and_then(|b| b.audit_content_hash.clone()),
-                        review_purpose: binding.as_ref().and_then(|b| b.review_purpose.clone()),
+                        audit_id: rec_audit_id,
+                        audit_stage: rec_audit_stage,
+                        audit_revision: rec_audit_rev,
+                        audit_content_hash: rec_audit_hash,
+                        review_purpose: rec_purpose,
+                        implementation_digest: consult_impl_digest,
+                        hardening_resolution_digest: rec_hres_digest,
+                        auto_task_id: active_ev.as_ref().and_then(|e| e.auto_task_id),
+                        prior_failed_attempts: prior_failed_records,
+                        accounting_id: uuid::Uuid::now_v7().to_string(),
+                        journal_seq: None,
                     };
                     state.totals.consultations += 1;
-                    state.totals.input_tokens += record.input_tokens;
+                    state.totals.input_tokens = state
+                        .totals
+                        .input_tokens
+                        .saturating_add(record.input_tokens)
+                        .saturating_add(record.cache_read_tokens)
+                        .saturating_add(record.cache_write_tokens);
                     state.totals.output_tokens += record.output_tokens;
                     state.totals.duration_ms += record.duration_ms;
                     if record.metered_cost_usd.is_finite() && record.metered_cost_usd > 0.0 {
                         state.totals.metered_cost_usd += record.metered_cost_usd;
                     }
+                    state
+                        .journaling_in_flight
+                        .insert(record.accounting_id.clone());
                     state.history.push(record.clone());
                     state.last_failure = None;
                     let standoff = resolution.standoff.map(|rounds| {
@@ -4583,9 +8313,113 @@ impl Core {
                         state.standoff = Some(brief.clone());
                         (rounds, brief)
                     });
-                    (record, resolution, standoff, returned_to_primary)
+                    Some((record, resolution, standoff, returned_to_primary))
+                })();
+                let Some((mut record, resolution, standoff, returned_to_primary)) = applied_ok
+                else {
+                    // R10-07 + R10-04 (Round 16): Session changed before mutation lock; journal
+                    // incurred usage WITHOUT mutating the new session's tracker or history!
+                    let is_sub = matches!(
+                        outcome.billing.kind,
+                        advisor::BillingKind::Subscription | advisor::BillingKind::AgentSignIn
+                    );
+                    let mut all_attempts: Vec<FailedAttemptUsage> = outcome
+                        .prior_failed_attempts
+                        .iter()
+                        .map(|att| {
+                            let att_sub = matches!(
+                                att.billing_kind,
+                                Some(advisor::BillingKind::Subscription)
+                                    | Some(advisor::BillingKind::AgentSignIn)
+                            );
+                            let att_cost = if !att_sub
+                                && att.usage.cost.total.is_finite()
+                                && att.usage.cost.total > 0.0
+                            {
+                                att.usage.cost.total
+                            } else {
+                                0.0
+                            };
+                            FailedAttemptUsage {
+                                provider: att.provider.clone(),
+                                model: att.model.clone(),
+                                is_subscription_or_agent: att_sub,
+                                input_tokens: att.usage.input,
+                                output_tokens: att.usage.output,
+                                cache_read_tokens: att.usage.cache_read,
+                                cache_write_tokens: att.usage.cache_write,
+                                metered_cost_usd: att_cost,
+                                attempts: att.attempts.max(1),
+                            }
+                        })
+                        .collect();
+                    all_attempts.push(FailedAttemptUsage {
+                        provider: outcome.target.provider.clone(),
+                        model: outcome.target.model.clone(),
+                        is_subscription_or_agent: is_sub,
+                        input_tokens: outcome.usage.input,
+                        output_tokens: outcome.usage.output,
+                        cache_read_tokens: outcome.usage.cache_read,
+                        cache_write_tokens: outcome.usage.cache_write,
+                        metered_cost_usd,
+                        attempts: outcome.attempts.max(outcome.requests).max(1),
+                    });
+                    let (usage, attempt_usages) = if all_attempts.len() == 1 {
+                        (all_attempts.into_iter().next(), Vec::new())
+                    } else {
+                        (None, all_attempts)
+                    };
+                    let fail_rec = FailureRecord {
+                        at: advisor::now_millis(),
+                        task,
+                        origin,
+                        category: request.category().as_str().to_owned(),
+                        reason: request.reason.clone(),
+                        target: outcome.target.reference(),
+                        failure: FailureKind::Cancelled.as_str().to_owned(),
+                        message: "The session changed while the advisor was answering; its reply was discarded."
+                            .to_owned(),
+                        mandatory,
+                        independent,
+                        usage,
+                        attempt_usages,
+                        accounting_id: uuid::Uuid::now_v7().to_string(),
+                        journal_seq: None,
+                    };
+                    let _ = self.record_accounting_event(
+                        fail_rec.accounting_id.clone(),
+                        crate::auto_lifecycle::AdvisorAccountingPayload::Failure(fail_rec),
+                    );
+                    return Err(refuse(Failure::new(
+                        FailureKind::Cancelled,
+                        "The session changed while the advisor was answering; its reply was discarded.",
+                    )));
                 };
-                self.persist(&Entry::Consultation(Box::new(record.clone())));
+                let persisted_seq = self.record_accounting_event(
+                    record.accounting_id.clone(),
+                    crate::auto_lifecycle::AdvisorAccountingPayload::Consultation(Box::new(
+                        record.clone(),
+                    )),
+                );
+                record.journal_seq = persisted_seq;
+                {
+                    let mut state = lock(&self.state);
+                    state.journaling_in_flight.remove(&record.accounting_id);
+                    if let Some(seq) = persisted_seq
+                        && let Some(entry) = state
+                            .history
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.accounting_id == record.accounting_id)
+                    {
+                        entry.journal_seq = Some(seq);
+                    }
+                }
+                self.persist_for_session(
+                    &session_id,
+                    Some(generation),
+                    &Entry::Consultation(Box::new(record.clone())),
+                );
                 // What a coding agent read of the project itself while it
                 // advised, and any reply of the advisor's that was
                 // discarded: said, not only kept.
@@ -4620,13 +8454,18 @@ impl Core {
                 }
                 let mut final_standoff = standoff.as_ref().map(|(_, brief)| brief.clone());
                 let mut arbitration_decision: Option<ArbitrationDecision> = None;
+                let mut arbitration_failure: Option<ArbitrationFailureRecord> = None;
                 if let Some((rounds, brief)) = &standoff {
-                    self.persist(&Entry::Standoff {
-                        at: advisor::now_millis(),
-                        task,
-                        rounds: *rounds,
-                        brief: brief.clone(),
-                    });
+                    self.persist_for_session(
+                        &session_id,
+                        Some(generation),
+                        &Entry::Standoff {
+                            at: advisor::now_millis(),
+                            task,
+                            rounds: *rounds,
+                            brief: brief.clone(),
+                        },
+                    );
                     if settings.arbitrator.enabled {
                         match self.run_arbitration(
                             &links,
@@ -4641,7 +8480,9 @@ impl Core {
                             brief,
                             task,
                             &session_id,
+                            &session_id,
                             generation,
+                            ArbitrationDisputePrecondition::FreshStandoff,
                             &inner,
                             &note,
                         ) {
@@ -4654,7 +8495,9 @@ impl Core {
                             }
                             Err(_) => {
                                 // Failure already recorded & notified inside run_arbitration;
-                                // standoff stays active for the user.
+                                // standoff stays active for the user (or arbitrator failover).
+                                arbitration_failure =
+                                    lock(&self.state).last_arbitration_failure.clone();
                             }
                         }
                     } else {
@@ -4670,12 +8513,46 @@ impl Core {
                     objection: resolution.objection,
                     standoff: final_standoff,
                     arbitration: arbitration_decision,
+                    arbitration_failure,
                 })
             }
             Err(failure) => {
                 let cancelled = failure.kind == FailureKind::Cancelled;
                 if cancelled {
-                    lock(&self.state).tracker.refund_failed_request();
+                    let same_gen = {
+                        let mut state = lock(&self.state);
+                        if state.session_generation == generation {
+                            state.tracker.refund_failed_request();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    // R6-15 + R9-04 + R10-04: Persist durable failure accounting whenever a
+                    // cancelled consultation executed at least one provider attempt OR incurred
+                    // billable usage (so zero-usage cancelled sends also survive restart and sync!).
+                    if failure.accumulated_usage.is_some()
+                        || failure.attempts_made > 0
+                        || !failure.attempt_usages_slice().is_empty()
+                    {
+                        self.record_failure(
+                            &request,
+                            origin,
+                            &settings.target(),
+                            &failure,
+                            mandatory,
+                            task,
+                            independent.clone(),
+                            generation,
+                            &session_id,
+                        );
+                    }
+                    if !same_gen {
+                        return Err(refuse(Failure::new(
+                            FailureKind::Cancelled,
+                            "The session changed while the advisor was answering; its reply was discarded.",
+                        )));
+                    }
                 }
                 // A required consultation that cannot be had stops gated
                 // work for the user, whatever the setting; an optional one
@@ -4684,11 +8561,32 @@ impl Core {
                     && !cancelled
                     && (mandatory || settings.on_unavailable == Unavailable::Pause);
                 if paused {
-                    lock(&self.state).tracker.pause(format!(
+                    let is_provider_outage = matches!(
+                        failure.kind,
+                        FailureKind::Timeout
+                            | FailureKind::Network
+                            | FailureKind::Provider
+                            | FailureKind::RateLimited
+                            | FailureKind::AuthExpired
+                            | FailureKind::NotAuthenticated
+                            | FailureKind::AuthMismatch
+                            | FailureKind::UnknownModel
+                            | FailureKind::Unsupported
+                            | FailureKind::NotConfigured
+                    );
+                    let pause_text = format!(
                         "The advisor could not be consulted ({}): {}",
                         failure.kind.as_str(),
                         failure.message
-                    ));
+                    );
+                    let mut st = lock(&self.state);
+                    if st.session_generation == generation {
+                        if is_provider_outage {
+                            st.tracker.pause_for_provider(pause_text);
+                        } else {
+                            st.tracker.pause(pause_text);
+                        }
+                    }
                 }
                 if !cancelled {
                     if matches!(
@@ -4699,15 +8597,17 @@ impl Core {
                             | FailureKind::RateLimited
                     ) {
                         let mut st = lock(&self.state);
-                        if st.unavailable_cooldowns.len() >= 32
-                            && let Some(first) = st.unavailable_cooldowns.keys().next().cloned()
-                        {
-                            st.unavailable_cooldowns.remove(&first);
+                        if st.session_generation == generation {
+                            if st.unavailable_cooldowns.len() >= 32
+                                && let Some(first) = st.unavailable_cooldowns.keys().next().cloned()
+                            {
+                                st.unavailable_cooldowns.remove(&first);
+                            }
+                            st.unavailable_cooldowns.insert(
+                                cooldown_key,
+                                (advisor::now_millis(), failure.message.clone()),
+                            );
                         }
-                        st.unavailable_cooldowns.insert(
-                            cooldown_key,
-                            (advisor::now_millis(), failure.message.clone()),
-                        );
                     }
                     self.record_failure(
                         &request,
@@ -4717,6 +8617,8 @@ impl Core {
                         mandatory,
                         task,
                         independent,
+                        generation,
+                        &session_id,
                     );
                     if origin == Origin::Primary {
                         self.notify(format!(
@@ -4735,9 +8637,76 @@ impl Core {
                     failure,
                     paused,
                     send_back: None,
+                    target: Some(settings.target().reference()),
                 })
             }
         }
+    }
+
+    /// Durably appends and fsyncs one advisor/arbitrator accounting event under the
+    /// independent `accounting_events` ledger lock (`accounting_events -> journal_io_lock`,
+    /// never nested under `self.state`). Returns `Some(seq)` ONLY when disk persistence
+    /// succeeded; on append failure (or detached runtime without workspace journal), preserves
+    /// the event in `unpersisted_pending` without advancing `next_seq` and returns `None` so
+    /// session history retains `journal_seq: None` as a recoverable fallback (R10-04 Round 15).
+    fn record_accounting_event(
+        &self,
+        accounting_id: String,
+        payload: crate::auto_lifecycle::AdvisorAccountingPayload,
+    ) -> Option<u64> {
+        let journal_loc = lock(&self.accounting_journal).clone();
+        let mut ledger = lock(&self.accounting_events);
+        if let Some((ref agent_dir, ref workspace_root)) = journal_loc {
+            let min_floor = ledger.next_seq.saturating_sub(1);
+            let payload_for_fallback = payload.clone();
+            let accounting_id_for_fallback = accounting_id.clone();
+            match crate::auto_lifecycle::append_advisor_event_journal_sequenced(
+                agent_dir,
+                workspace_root,
+                min_floor,
+                crate::auto_lifecycle::JournaledAdvisorEvent {
+                    seq: 0,
+                    accounting_id,
+                    payload,
+                },
+            ) {
+                Ok(event) => {
+                    let seq = event.seq;
+                    ledger.next_seq = seq.saturating_add(1).max(1);
+                    if !event.accounting_id.is_empty() {
+                        Arc::make_mut(&mut ledger.assigned_journal_seqs)
+                            .insert(event.accounting_id.clone(), seq);
+                    }
+                    ledger.pending.push(event);
+                    return Some(seq);
+                }
+                Err(err) => {
+                    let fallback_ev = crate::auto_lifecycle::JournaledAdvisorEvent {
+                        seq: 0,
+                        accounting_id: accounting_id_for_fallback,
+                        payload: payload_for_fallback,
+                    };
+                    ledger.journal_error = Some(err.clone());
+                    ledger.unpersisted_pending.push(fallback_ev.clone());
+                    // R11-02 (Round 17): Drop advisor ledger lock BEFORE invoking the
+                    // workspace fallback persistence hook (maintaining strict acyclic lock order!).
+                    drop(ledger);
+                    let err_hook = lock(&self.accounting_journal_error_hook).clone();
+                    if let Some(hook) = err_hook {
+                        hook(fallback_ev, err);
+                    }
+                    return None;
+                }
+            }
+        }
+        ledger
+            .unpersisted_pending
+            .push(crate::auto_lifecycle::JournaledAdvisorEvent {
+                seq: 0,
+                accounting_id,
+                payload,
+            });
+        None
     }
 
     /// Evaluates eligibility and executes independent arbitration when a
@@ -4757,7 +8726,9 @@ impl Core {
         standoff_brief_text: &str,
         task: u64,
         session_id: &str,
+        persist_session_id: &str,
         generation: u64,
+        dispute_precondition: ArbitrationDisputePrecondition<'_>,
         cancellation: &agent::CancellationToken,
         note: &dyn Fn(String),
     ) -> Result<(Option<String>, Option<ArbitrationDecision>), Failure> {
@@ -4766,6 +8737,12 @@ impl Core {
         let arb_ref = settings.arbitrator.target().reference();
         let eligibility = {
             let state = lock(&self.state);
+            if state.session_generation != generation {
+                return Err(Failure::new(
+                    FailureKind::Cancelled,
+                    "The session changed before arbitration started.",
+                ));
+            }
             state.tracker.evaluate_arbitration_for_target(
                 settings.arbitrator.enabled,
                 &dispute_key,
@@ -4792,6 +8769,12 @@ impl Core {
 
         let (arb_context, arb_id, evidence_stamp) = {
             let state = lock(&self.state);
+            if state.session_generation != generation {
+                return Err(Failure::new(
+                    FailureKind::Cancelled,
+                    "The session changed before arbitration started.",
+                ));
+            }
             let (confirmed_checks, failed_or_pending_checks) = state.tracker.check_split();
             let evidence_freshness = state.tracker.evidence_freshness_summary();
             let evidence_stamp = state.tracker.evidence_stamp();
@@ -4815,12 +8798,16 @@ impl Core {
                     settings.protected_paths.join(", ")
                 ));
             }
-            let project_scope = format!(
+            let mut project_scope = format!(
                 "Workspace: {} (project trusted: {}, policy: {})",
                 self.cwd.display(),
                 state.store.project_trusted(),
                 settings.policy.title()
             );
+            if let Some(ref ms_brief) = state.mission_scope_brief {
+                project_scope.push_str("\n\nAuthorized mission scope:\n");
+                project_scope.push_str(ms_brief);
+            }
             let mut executor_position = String::new();
             if !request.proposed_approach.trim().is_empty() {
                 executor_position.push_str(&format!(
@@ -4972,22 +8959,36 @@ impl Core {
         let arb_independent = Mutex::new(String::new());
         let keep_arb_first_step = |target: &AdvisorRef, text: &str| {
             *lock(&arb_independent) = text.to_owned();
-            if let Some(tracker) = lock(&self.activity).clone() {
+            let step_tracker = lock(&self.activity).clone();
+            if let Some(tracker) = step_tracker {
                 tracker.touch_event(
                     crate::activity::RoleId::Arbitrator,
                     Some("Step 1 complete · weighing positions"),
                 );
             }
-            self.persist(&Entry::ArbitrationFirstStep {
-                at: advisor::now_millis(),
-                task,
-                arbitration: arb_id,
-                target: target.reference(),
-                text: text.to_owned(),
-            });
+            self.persist_for_session(
+                persist_session_id,
+                Some(generation),
+                &Entry::ArbitrationFirstStep {
+                    at: advisor::now_millis(),
+                    task,
+                    arbitration: arb_id,
+                    target: target.reference(),
+                    text: text.to_owned(),
+                },
+            );
         };
 
-        let arb_result = links.service.arbitrate(
+        // R9-04 + R10-04: Attach the DEDICATED arbitrator per-attempt budget gate
+        // (enforcing `settings.budgets.arbitrator` + `total_task`, NEVER advisor's budget!).
+        let arb_service = {
+            let gate = lock(&self.arbitrator_attempt_budget_gate).clone();
+            links
+                .service
+                .clone()
+                .with_optional_attempt_budget_gate(gate)
+        };
+        let arb_result = arb_service.arbitrate(
             settings,
             &arb_brief,
             session_id,
@@ -4997,13 +8998,146 @@ impl Core {
         );
         let arb_independent = std::mem::take(&mut *lock(&arb_independent));
 
-        if self.generation.load(Ordering::Acquire) != generation || cancellation.is_cancelled() {
+        let build_arb_failed_usage = |u_opt: Option<&llm::Usage>,
+                                      billing_kind: Option<advisor::BillingKind>,
+                                      attempts_made: u32,
+                                      prov: &str,
+                                      mdl: &str|
+         -> Option<FailedAttemptUsage> {
+            if u_opt.is_none() && attempts_made == 0 {
+                return None;
+            }
+            let is_sub = matches!(
+                billing_kind,
+                Some(advisor::BillingKind::Subscription) | Some(advisor::BillingKind::AgentSignIn)
+            );
+            let (in_tok, out_tok, cache_tok, cache_write_tok, cost) = match u_opt {
+                Some(u) => (
+                    u.input,
+                    u.output,
+                    u.cache_read,
+                    u.cache_write,
+                    if !is_sub && u.cost.total.is_finite() && u.cost.total > 0.0 {
+                        u.cost.total
+                    } else {
+                        0.0
+                    },
+                ),
+                None => (0, 0, 0, 0, 0.0),
+            };
+            Some(FailedAttemptUsage {
+                provider: prov.to_owned(),
+                model: mdl.to_owned(),
+                is_subscription_or_agent: is_sub,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_tok,
+                cache_write_tokens: cache_write_tok,
+                metered_cost_usd: cost,
+                attempts: attempts_made.max(1),
+            })
+        };
+
+        let generation_changed = self.generation.load(Ordering::Acquire) != generation;
+        if generation_changed || cancellation.is_cancelled() {
             if let Some(tracker) = lock(&self.activity).clone() {
                 tracker.clear_role(
                     crate::activity::RoleId::Arbitrator,
                     crate::activity::ActivityState::Idle,
                     "Standby",
                 );
+            }
+            // R10-04: NEVER discard already-incurred arbitration usage or attempt counts when
+            // cancellation or session-change occurs after one or more provider requests ran!
+            let cancelled_usage = match &arb_result {
+                Ok(reply) => build_arb_failed_usage(
+                    Some(&reply.usage),
+                    Some(reply.billing.kind),
+                    reply.attempts.max(reply.requests).max(1),
+                    &reply.target.provider,
+                    &reply.target.model,
+                ),
+                Err(failure) => build_arb_failed_usage(
+                    failure.accumulated_usage.as_deref(),
+                    failure.billing_kind,
+                    failure.attempts_made,
+                    &settings.arbitrator.provider,
+                    &settings.arbitrator.model,
+                ),
+            };
+            if let Some(ref u) = cancelled_usage {
+                let mut record = ArbitrationFailureRecord {
+                    at: advisor::now_millis(),
+                    task,
+                    dispute_key,
+                    dispute_kind: dispute_kind.as_str().to_owned(),
+                    target: arb_target_ref,
+                    failure: FailureKind::Cancelled.as_str().to_owned(),
+                    message: "The arbitration was cancelled after incurring provider usage."
+                        .to_owned(),
+                    independent: arb_independent,
+                    usage: Some(u.clone()),
+                    accounting_id: uuid::Uuid::now_v7().to_string(),
+                    journal_seq: None,
+                };
+                let recorded_in_state = if !generation_changed {
+                    let mut state = lock(&self.state);
+                    if state.session_generation == generation {
+                        state.arbitration_totals.failures += 1;
+                        state.arbitration_totals.input_tokens = state
+                            .arbitration_totals
+                            .input_tokens
+                            .saturating_add(u.input_tokens)
+                            .saturating_add(u.cache_read_tokens)
+                            .saturating_add(u.cache_write_tokens);
+                        state.arbitration_totals.output_tokens = state
+                            .arbitration_totals
+                            .output_tokens
+                            .saturating_add(u.output_tokens);
+                        if !u.is_subscription_or_agent
+                            && u.metered_cost_usd.is_finite()
+                            && u.metered_cost_usd > 0.0
+                        {
+                            state.arbitration_totals.metered_cost_usd += u.metered_cost_usd;
+                        }
+                        state
+                            .journaling_in_flight
+                            .insert(record.accounting_id.clone());
+                        state.arbitration_failures.push(record.clone());
+                        state.last_arbitration_failure = Some(record.clone());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let persisted_seq = self.record_accounting_event(
+                    record.accounting_id.clone(),
+                    crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
+                        record.clone(),
+                    ),
+                );
+                record.journal_seq = persisted_seq;
+                if recorded_in_state {
+                    let mut state = lock(&self.state);
+                    state.journaling_in_flight.remove(&record.accounting_id);
+                    if let Some(seq) = persisted_seq
+                        && let Some(entry) = state
+                            .arbitration_failures
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.accounting_id == record.accounting_id)
+                    {
+                        entry.journal_seq = Some(seq);
+                    }
+                    drop(state);
+                    self.persist_for_session(
+                        persist_session_id,
+                        Some(generation),
+                        &Entry::ArbitrationFailure(record),
+                    );
+                }
             }
             return Err(Failure::new(
                 FailureKind::Cancelled,
@@ -5013,9 +9147,8 @@ impl Core {
 
         match arb_result {
             Ok(reply) => {
-                let arb_cost = if reply.billing.kind == advisor::BillingKind::Subscription
-                    || crate::agents::is_agent_provider(&reply.target.provider)
-                {
+                // S14: Derive metered cost strictly from typed `reply.billing.kind`.
+                let arb_cost = if reply.billing.kind == advisor::BillingKind::Subscription {
                     0.0
                 } else if reply.usage.cost.total.is_finite() && reply.usage.cost.total > 0.0 {
                     reply.usage.cost.total
@@ -5029,69 +9162,191 @@ impl Core {
                         format!("Standby · last: {}", reply.verdict.outcome.as_str()),
                     );
                 }
-                let (arb_record, effect) = {
+                // R10-07 (Round 15/16): Enforce BOTH `state.session_generation == generation` AND
+                // dispute ownership preconditions INSIDE the same `Core.state` critical section
+                // BEFORE mutating `state.tracker`, `state.standoff`, or `state.arbitrations`!
+                let (applied, gen_ok): (Option<(ArbitrationRecord, ArbitrationEffect)>, bool) = {
                     let mut state = lock(&self.state);
-                    let id = state.next_arbitration_id;
-                    state.next_arbitration_id += 1;
-                    let effect =
-                        state
-                            .tracker
-                            .apply_arbitration(id, dispute_key.clone(), &reply.verdict);
-                    let effect_key = match &effect {
-                        ArbitrationEffect::ResolvedProceed { .. } => "resolved_proceed",
-                        ArbitrationEffect::ContinueWork { .. } => "continue_work",
-                        ArbitrationEffect::PauseForUser { .. } => "pause_for_user",
-                    };
-                    if !matches!(effect, ArbitrationEffect::PauseForUser { .. }) {
-                        state.standoff = None;
+                    if state.session_generation != generation {
+                        (None, false)
+                    } else {
+                        let precondition_ok = match dispute_precondition {
+                            ArbitrationDisputePrecondition::FreshStandoff => {
+                                state.pending_standoff_arbitration.is_none()
+                                    && state.standoff.as_deref() == Some(standoff_brief_text)
+                            }
+                            ArbitrationDisputePrecondition::ResumedDispute(expected_json) => state
+                                .pending_standoff_arbitration
+                                .as_ref()
+                                .and_then(|existing| serde_json::to_value(existing).ok())
+                                .is_some_and(|live_json| {
+                                    canonical_pending_standoff_eq(&live_json, expected_json)
+                                }),
+                        };
+                        if !precondition_ok {
+                            (None, true)
+                        } else {
+                            let id = state.next_arbitration_id;
+                            state.next_arbitration_id += 1;
+                            let effect = state.tracker.apply_arbitration(
+                                id,
+                                dispute_key.clone(),
+                                &reply.verdict,
+                            );
+                            let effect_key = match &effect {
+                                ArbitrationEffect::ResolvedProceed { .. } => "resolved_proceed",
+                                ArbitrationEffect::ContinueWork { .. } => "continue_work",
+                                ArbitrationEffect::PauseForUser { .. } => "pause_for_user",
+                            };
+                            if !matches!(effect, ArbitrationEffect::PauseForUser { .. }) {
+                                state.standoff = None;
+                                // R6-12 + R10-07: Retain `pending_standoff_arbitration` until the
+                                // caller commits durable lifecycle state and invokes
+                                // `clear_pending_standoff_arbitration_if_matches`!
+                            }
+                            let arb_record = ArbitrationRecord {
+                                id,
+                                at: advisor::now_millis(),
+                                task,
+                                dispute_key: dispute_key.clone(),
+                                dispute_kind: dispute_kind.as_str().to_owned(),
+                                evidence_stamp,
+                                target: reply.target.reference(),
+                                mechanism: reply.mechanism.as_str().to_owned(),
+                                billing: reply.billing.label.clone(),
+                                outcome: reply.verdict.outcome.as_str().to_owned(),
+                                valid: reply.verdict.valid,
+                                may_continue: reply.verdict.may_continue,
+                                needs_human_authorization: reply.verdict.needs_human_authorization,
+                                summary: reply.verdict.summary.clone(),
+                                reasoning: reply.verdict.reasoning.clone(),
+                                evidence: reply.verdict.evidence.clone(),
+                                risks: reply.verdict.risks.clone(),
+                                corrective_actions: reply.verdict.corrective_actions.clone(),
+                                required_verification: reply.verdict.required_verification.clone(),
+                                raw_text: reply.verdict.raw_text.clone(),
+                                independent: reply
+                                    .independent
+                                    .clone()
+                                    .unwrap_or(arb_independent.clone()),
+                                input_tokens: reply.usage.input,
+                                output_tokens: reply.usage.output,
+                                cache_read_tokens: reply.usage.cache_read,
+                                cache_write_tokens: reply.usage.cache_write,
+                                metered_cost_usd: arb_cost,
+                                prompt_tokens: arb_brief.tokens,
+                                duration_ms: reply.duration.as_millis() as u64,
+                                attempts: reply.attempts,
+                                requests: reply.requests,
+                                truncated: reply.truncated,
+                                notes: reply.notes.clone(),
+                                effect: effect_key.to_owned(),
+                                accounting_id: uuid::Uuid::now_v7().to_string(),
+                                journal_seq: None,
+                            };
+                            state.arbitration_totals.arbitrations += 1;
+                            state.arbitration_totals.input_tokens = state
+                                .arbitration_totals
+                                .input_tokens
+                                .saturating_add(arb_record.input_tokens)
+                                .saturating_add(arb_record.cache_read_tokens)
+                                .saturating_add(arb_record.cache_write_tokens);
+                            state.arbitration_totals.output_tokens += arb_record.output_tokens;
+                            state.arbitration_totals.duration_ms += arb_record.duration_ms;
+                            if arb_record.metered_cost_usd.is_finite()
+                                && arb_record.metered_cost_usd > 0.0
+                            {
+                                state.arbitration_totals.metered_cost_usd +=
+                                    arb_record.metered_cost_usd;
+                            }
+                            state
+                                .journaling_in_flight
+                                .insert(arb_record.accounting_id.clone());
+                            state.arbitrations.push(arb_record.clone());
+                            state.last_arbitration_failure = None;
+                            (Some((arb_record, effect)), true)
+                        }
                     }
-                    let arb_record = ArbitrationRecord {
-                        id,
-                        at: advisor::now_millis(),
-                        task,
-                        dispute_key,
-                        dispute_kind: dispute_kind.as_str().to_owned(),
-                        evidence_stamp,
-                        target: reply.target.reference(),
-                        mechanism: reply.mechanism.as_str().to_owned(),
-                        billing: reply.billing.label.clone(),
-                        outcome: reply.verdict.outcome.as_str().to_owned(),
-                        valid: reply.verdict.valid,
-                        may_continue: reply.verdict.may_continue,
-                        needs_human_authorization: reply.verdict.needs_human_authorization,
-                        summary: reply.verdict.summary.clone(),
-                        reasoning: reply.verdict.reasoning.clone(),
-                        evidence: reply.verdict.evidence.clone(),
-                        risks: reply.verdict.risks.clone(),
-                        corrective_actions: reply.verdict.corrective_actions.clone(),
-                        required_verification: reply.verdict.required_verification.clone(),
-                        raw_text: reply.verdict.raw_text.clone(),
-                        independent: reply.independent.clone().unwrap_or(arb_independent),
-                        input_tokens: reply.usage.input,
-                        output_tokens: reply.usage.output,
-                        cache_read_tokens: reply.usage.cache_read,
-                        metered_cost_usd: arb_cost,
-                        prompt_tokens: arb_brief.tokens,
-                        duration_ms: reply.duration.as_millis() as u64,
-                        attempts: reply.attempts,
-                        requests: reply.requests,
-                        truncated: reply.truncated,
-                        notes: reply.notes.clone(),
-                        effect: effect_key.to_owned(),
-                    };
-                    state.arbitration_totals.arbitrations += 1;
-                    state.arbitration_totals.input_tokens += arb_record.input_tokens;
-                    state.arbitration_totals.output_tokens += arb_record.output_tokens;
-                    state.arbitration_totals.duration_ms += arb_record.duration_ms;
-                    if arb_record.metered_cost_usd.is_finite() && arb_record.metered_cost_usd > 0.0
-                    {
-                        state.arbitration_totals.metered_cost_usd += arb_record.metered_cost_usd;
-                    }
-                    state.arbitrations.push(arb_record.clone());
-                    state.last_arbitration_failure = None;
-                    (arb_record, effect)
                 };
-                self.persist(&Entry::Arbitration(Box::new(arb_record.clone())));
+                let Some((mut arb_record, effect)) = applied else {
+                    // Stale arbitration reply (session changed OR dispute changed): preserve
+                    // incurred usage durably WITHOUT mutating the live session or newer dispute!
+                    let stale_usage = build_arb_failed_usage(
+                        Some(&reply.usage),
+                        Some(reply.billing.kind),
+                        reply.attempts.max(reply.requests).max(1),
+                        &reply.target.provider,
+                        &reply.target.model,
+                    );
+                    if let Some(u) = stale_usage {
+                        let mut fail_rec = ArbitrationFailureRecord {
+                            at: advisor::now_millis(),
+                            task,
+                            dispute_key,
+                            dispute_kind: dispute_kind.as_str().to_owned(),
+                            target: reply.target.reference(),
+                            failure: FailureKind::Cancelled.as_str().to_owned(),
+                            message: if gen_ok {
+                                "Stale arbitration reply discarded: active standoff dispute changed concurrently."
+                                    .to_owned()
+                            } else {
+                                "Stale arbitration reply discarded: session changed before commit."
+                                    .to_owned()
+                            },
+                            independent: reply.independent.clone().unwrap_or(arb_independent),
+                            usage: Some(u),
+                            accounting_id: uuid::Uuid::now_v7().to_string(),
+                            journal_seq: None,
+                        };
+                        let persisted_seq = self.record_accounting_event(
+                            fail_rec.accounting_id.clone(),
+                            crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
+                                fail_rec.clone(),
+                            ),
+                        );
+                        fail_rec.journal_seq = persisted_seq;
+                        if gen_ok {
+                            self.persist_for_session(
+                                persist_session_id,
+                                Some(generation),
+                                &Entry::ArbitrationFailure(fail_rec),
+                            );
+                        }
+                    }
+                    return Err(Failure::new(
+                        FailureKind::Cancelled,
+                        if gen_ok {
+                            "Stale arbitration reply discarded: pending standoff dispute changed concurrently; live review state preserved."
+                        } else {
+                            "Stale arbitration reply discarded: session changed concurrently; live review state preserved."
+                        },
+                    ));
+                };
+                let persisted_seq = self.record_accounting_event(
+                    arb_record.accounting_id.clone(),
+                    crate::auto_lifecycle::AdvisorAccountingPayload::Arbitration(Box::new(
+                        arb_record.clone(),
+                    )),
+                );
+                arb_record.journal_seq = persisted_seq;
+                {
+                    let mut state = lock(&self.state);
+                    state.journaling_in_flight.remove(&arb_record.accounting_id);
+                    if let Some(seq) = persisted_seq
+                        && let Some(entry) = state
+                            .arbitrations
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.accounting_id == arb_record.accounting_id)
+                    {
+                        entry.journal_seq = Some(seq);
+                    }
+                }
+                self.persist_for_session(
+                    persist_session_id,
+                    Some(generation),
+                    &Entry::Arbitration(Box::new(arb_record.clone())),
+                );
                 self.apply_prompt(false);
                 for note_line in &arb_record.notes {
                     self.notify(note_line.clone());
@@ -5147,9 +9402,15 @@ impl Core {
                         format!("Unavailable: {}", failure.kind.as_str()),
                     );
                 }
-                if failure.kind == FailureKind::Cancelled {
-                    return Err(failure);
-                }
+                // R6-15 + R10-04: Always account durably for provider usage and attempts
+                // incurred before failure OR cancellation!
+                let failed_usage = build_arb_failed_usage(
+                    failure.accumulated_usage.as_deref(),
+                    failure.billing_kind,
+                    failure.attempts_made,
+                    &settings.arbitrator.provider,
+                    &settings.arbitrator.model,
+                );
                 let record = ArbitrationFailureRecord {
                     at: advisor::now_millis(),
                     task,
@@ -5159,34 +9420,233 @@ impl Core {
                     failure: failure.kind.as_str().to_owned(),
                     message: failure.message.clone(),
                     independent: arb_independent,
+                    usage: failed_usage,
+                    accounting_id: uuid::Uuid::now_v7().to_string(),
+                    journal_seq: None,
                 };
-                {
-                    let mut state = lock(&self.state);
-                    state.arbitration_totals.failures += 1;
-                    state.last_arbitration_failure = Some(record.clone());
-                    let pause_msg = match settings.arbitrator.on_unavailable {
-                        ArbitratorUnavailable::Pause => format!(
-                            "Arbitration could not complete ({}): {}. Pausing for your decision.",
-                            failure.kind.as_str(),
-                            failure.message
-                        ),
-                        ArbitratorUnavailable::Escalate => format!(
-                            "Arbitration unavailable ({}): {}. Escalated directly to you.",
-                            failure.kind.as_str(),
-                            failure.message
-                        ),
-                    };
-                    state.tracker.pause(pause_msg);
+                if failure.kind == FailureKind::Cancelled {
+                    if let Some(ref u) = record.usage {
+                        // R10-04 B + R10-07 (Round 16): Recheck `session_generation` INSIDE
+                        // `Core.state` before mutating totals/failures, and mark `journaling_in_flight`!
+                        let recorded_in_state = {
+                            let mut state = lock(&self.state);
+                            if state.session_generation == generation {
+                                state.arbitration_totals.failures += 1;
+                                state.arbitration_totals.input_tokens = state
+                                    .arbitration_totals
+                                    .input_tokens
+                                    .saturating_add(u.input_tokens)
+                                    .saturating_add(u.cache_read_tokens)
+                                    .saturating_add(u.cache_write_tokens);
+                                state.arbitration_totals.output_tokens = state
+                                    .arbitration_totals
+                                    .output_tokens
+                                    .saturating_add(u.output_tokens);
+                                if !u.is_subscription_or_agent
+                                    && u.metered_cost_usd.is_finite()
+                                    && u.metered_cost_usd > 0.0
+                                {
+                                    state.arbitration_totals.metered_cost_usd += u.metered_cost_usd;
+                                }
+                                state
+                                    .journaling_in_flight
+                                    .insert(record.accounting_id.clone());
+                                state.arbitration_failures.push(record.clone());
+                                state.last_arbitration_failure = Some(record.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let mut record = record;
+                        let persisted_seq = self.record_accounting_event(
+                            record.accounting_id.clone(),
+                            crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
+                                record.clone(),
+                            ),
+                        );
+                        record.journal_seq = persisted_seq;
+                        if recorded_in_state {
+                            let mut state = lock(&self.state);
+                            state.journaling_in_flight.remove(&record.accounting_id);
+                            if let Some(seq) = persisted_seq
+                                && let Some(entry) = state
+                                    .arbitration_failures
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|r| r.accounting_id == record.accounting_id)
+                            {
+                                entry.journal_seq = Some(seq);
+                            }
+                            drop(state);
+                            self.persist_for_session(
+                                persist_session_id,
+                                Some(generation),
+                                &Entry::ArbitrationFailure(record),
+                            );
+                        }
+                    }
+                    return Err(failure);
                 }
-                self.persist(&Entry::ArbitrationFailure(record));
-                self.notify(format!(
-                    "Independent arbitrator unavailable ({}): {}\n\n{standoff_brief_text}",
-                    failure.kind.as_str(),
-                    failure.message
-                ));
-                Err(failure)
+                let recorded_in_state = {
+                    // R10-04 B + R10-07 (Round 16): Recheck `session_generation` INSIDE `Core.state`,
+                    // publish arbitration failure totals + record atomically, mark `journaling_in_flight`,
+                    // and on `ResumedDispute` failure PRESERVE the canonical `pending_standoff_arbitration`
+                    // (retaining all unknown `extra_fields`) instead of overwriting it!
+                    let mut state = lock(&self.state);
+                    if state.session_generation != generation {
+                        false
+                    } else {
+                        state.arbitration_totals.failures += 1;
+                        if let Some(ref u) = record.usage {
+                            state.arbitration_totals.input_tokens = state
+                                .arbitration_totals
+                                .input_tokens
+                                .saturating_add(u.input_tokens)
+                                .saturating_add(u.cache_read_tokens)
+                                .saturating_add(u.cache_write_tokens);
+                            state.arbitration_totals.output_tokens = state
+                                .arbitration_totals
+                                .output_tokens
+                                .saturating_add(u.output_tokens);
+                            if !u.is_subscription_or_agent
+                                && u.metered_cost_usd.is_finite()
+                                && u.metered_cost_usd > 0.0
+                            {
+                                state.arbitration_totals.metered_cost_usd += u.metered_cost_usd;
+                            }
+                        }
+                        state
+                            .journaling_in_flight
+                            .insert(record.accounting_id.clone());
+                        state.arbitration_failures.push(record.clone());
+                        state.last_arbitration_failure = Some(record.clone());
+                        let is_hardening = state.lifecycle_phase
+                            == crate::auto_lifecycle::LifecyclePhase::Hardening;
+                        let candidate_pending = PendingStandoffArbitration {
+                            request: request.clone(),
+                            last_record: last_record.clone(),
+                            context: context.clone(),
+                            decision: decision.to_owned(),
+                            rounds,
+                            dispute_kind_hint,
+                            standoff_brief_text: standoff_brief_text.to_owned(),
+                            task,
+                            session_id: session_id.to_owned(),
+                            review_purpose: last_record.review_purpose.clone().unwrap_or_else(
+                                || {
+                                    if is_hardening {
+                                        "hardening-review".to_owned()
+                                    } else {
+                                        "audit-review".to_owned()
+                                    }
+                                },
+                            ),
+                            is_hardening,
+                            audit_id: last_record.audit_id.clone(),
+                            audit_stage: last_record.audit_stage,
+                            audit_revision: last_record.audit_revision,
+                            audit_content_hash: last_record.audit_content_hash.clone(),
+                            hardening_resolution_digest: last_record
+                                .hardening_resolution_digest
+                                .clone(),
+                            implementation_digest: last_record.implementation_digest.clone(),
+                            auto_task_id: last_record.auto_task_id,
+                            extra_fields: BTreeMap::new(),
+                        };
+                        let can_write_pending = match dispute_precondition {
+                            ArbitrationDisputePrecondition::FreshStandoff => {
+                                match state.pending_standoff_arbitration.as_ref() {
+                                    None => true,
+                                    Some(existing) => serde_json::to_value(existing)
+                                        .ok()
+                                        .zip(serde_json::to_value(&candidate_pending).ok())
+                                        .is_some_and(|(a, b)| {
+                                            canonical_pending_standoff_eq(&a, &b)
+                                        }),
+                                }
+                            }
+                            ArbitrationDisputePrecondition::ResumedDispute(expected_json) => state
+                                .pending_standoff_arbitration
+                                .as_ref()
+                                .and_then(|existing| serde_json::to_value(existing).ok())
+                                .is_some_and(|live_json| {
+                                    canonical_pending_standoff_eq(&live_json, expected_json)
+                                }),
+                        };
+                        if can_write_pending {
+                            // R10-07 (Round 16): Only install a newly constructed candidate for a
+                            // fresh standoff; on resumed arbitration failure retain the existing
+                            // canonical `pending_standoff_arbitration` intact (with all extra_fields)!
+                            if matches!(
+                                dispute_precondition,
+                                ArbitrationDisputePrecondition::FreshStandoff
+                            ) && state.pending_standoff_arbitration.is_none()
+                            {
+                                state.pending_standoff_arbitration = Some(candidate_pending);
+                            }
+                            let pause_msg = match settings.arbitrator.on_unavailable {
+                                ArbitratorUnavailable::Pause => format!(
+                                    "Arbitration could not complete ({}): {}. Pausing for your decision.",
+                                    failure.kind.as_str(),
+                                    failure.message
+                                ),
+                                ArbitratorUnavailable::Escalate => format!(
+                                    "Arbitration unavailable ({}): {}. Escalated directly to you.",
+                                    failure.kind.as_str(),
+                                    failure.message
+                                ),
+                            };
+                            state.tracker.pause_for_provider(pause_msg);
+                        }
+                        true
+                    }
+                };
+                let mut record = record;
+                let persisted_seq = self.record_accounting_event(
+                    record.accounting_id.clone(),
+                    crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
+                        record.clone(),
+                    ),
+                );
+                record.journal_seq = persisted_seq;
+                if recorded_in_state {
+                    let mut state = lock(&self.state);
+                    state.journaling_in_flight.remove(&record.accounting_id);
+                    if let Some(seq) = persisted_seq
+                        && let Some(entry) = state
+                            .arbitration_failures
+                            .iter_mut()
+                            .rev()
+                            .find(|r| r.accounting_id == record.accounting_id)
+                    {
+                        entry.journal_seq = Some(seq);
+                    }
+                    drop(state);
+                    self.persist_for_session(
+                        persist_session_id,
+                        Some(generation),
+                        &Entry::ArbitrationFailure(record),
+                    );
+                    self.notify(format!(
+                        "Independent arbitrator unavailable ({}): {}\n\n{standoff_brief_text}",
+                        failure.kind.as_str(),
+                        failure.message
+                    ));
+                    Err(failure)
+                } else {
+                    Err(Failure::new(
+                        FailureKind::Cancelled,
+                        "The session changed while arbitration was failing; incurred usage was journaled without mutating the new session.",
+                    ))
+                }
             }
         }
+    }
+
+    /// Returns all persisted standalone failure records in this session (R8-14).
+    pub fn failure_history(&self) -> Vec<FailureRecord> {
+        lock(&self.state).failures.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5199,7 +9659,10 @@ impl Core {
         mandatory: bool,
         task: u64,
         independent: String,
+        expected_generation: u64,
+        expected_session_id: &str,
     ) {
+        let (usage, attempt_usages) = extract_failed_attempt_usages(target, failure);
         let record = FailureRecord {
             at: advisor::now_millis(),
             task,
@@ -5211,13 +9674,80 @@ impl Core {
             message: failure.message.clone(),
             mandatory,
             independent,
+            usage,
+            attempt_usages,
+            accounting_id: uuid::Uuid::now_v7().to_string(),
+            journal_seq: None,
         };
-        {
+        let recorded_in_state = {
             let mut state = lock(&self.state);
-            state.totals.failures += 1;
-            state.last_failure = Some(record.clone());
+            if state.session_generation != expected_generation {
+                false
+            } else {
+                let is_zero_usage_cancel = failure.kind == FailureKind::Cancelled
+                    && record.all_attempt_usages().iter().all(|u| {
+                        u.input_tokens == 0
+                            && u.output_tokens == 0
+                            && u.cache_read_tokens == 0
+                            && u.cache_write_tokens == 0
+                            && u.metered_cost_usd <= 0.0
+                    });
+                if !is_zero_usage_cancel {
+                    state.totals.failures += 1;
+                }
+                // R6-15 + R8-14 + R10-04: Preserve per-attempt provider tokens and metered cost
+                // individually so a subscription primary + metered substitute never loses metered spend!
+                for u in record.all_attempt_usages() {
+                    state.totals.input_tokens = state
+                        .totals
+                        .input_tokens
+                        .saturating_add(u.input_tokens)
+                        .saturating_add(u.cache_read_tokens)
+                        .saturating_add(u.cache_write_tokens);
+                    state.totals.output_tokens =
+                        state.totals.output_tokens.saturating_add(u.output_tokens);
+                    if !u.is_subscription_or_agent
+                        && u.metered_cost_usd.is_finite()
+                        && u.metered_cost_usd > 0.0
+                    {
+                        state.totals.metered_cost_usd += u.metered_cost_usd;
+                    }
+                }
+                state
+                    .journaling_in_flight
+                    .insert(record.accounting_id.clone());
+                state.failures.push(record.clone());
+                if !is_zero_usage_cancel {
+                    state.last_failure = Some(record.clone());
+                }
+                true
+            }
+        };
+        let mut record = record;
+        let persisted_seq = self.record_accounting_event(
+            record.accounting_id.clone(),
+            crate::auto_lifecycle::AdvisorAccountingPayload::Failure(record.clone()),
+        );
+        record.journal_seq = persisted_seq;
+        if recorded_in_state {
+            let mut state = lock(&self.state);
+            state.journaling_in_flight.remove(&record.accounting_id);
+            if let Some(seq) = persisted_seq
+                && let Some(entry) = state
+                    .failures
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.accounting_id == record.accounting_id)
+            {
+                entry.journal_seq = Some(seq);
+            }
+            drop(state);
+            self.persist_for_session(
+                expected_session_id,
+                Some(expected_generation),
+                &Entry::Failure(record),
+            );
         }
-        self.persist(&Entry::Failure(record));
     }
 
     /// Remembers the commit a task started from, the first time the task
@@ -5513,7 +10043,8 @@ struct ClearActive<'a>(&'a Core);
 impl Drop for ClearActive<'_> {
     fn drop(&mut self) {
         *lock(&self.0.active) = None;
-        if let Some(tracker) = lock(&self.0.activity).clone() {
+        let tracker = lock(&self.0.activity).clone();
+        if let Some(tracker) = tracker {
             let snap = tracker.snapshot();
             if snap
                 .role(crate::activity::RoleId::Advisor)
@@ -5758,6 +10289,11 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
             .arbitration
             .as_ref()
             .map_or(0, |arb| arb.record.cache_read_tokens);
+    let total_cache_write = record.cache_write_tokens
+        + consulted
+            .arbitration
+            .as_ref()
+            .map_or(0, |arb| arb.record.cache_write_tokens);
     agent::ToolResult {
         content: vec![llm::ContentBlock::text(text)],
         details: Some(json!({
@@ -5805,7 +10341,8 @@ fn advice_result(consulted: &Consulted, settings: &Settings) -> agent::ToolResul
             input: total_input,
             output: total_output,
             cache_read: total_cache,
-            total_tokens: total_input + total_output + total_cache,
+            cache_write: total_cache_write,
+            total_tokens: total_input + total_output + total_cache + total_cache_write,
             ..llm::Usage::default()
         }),
         // A standoff (or arbitration pause) ends the run: the next move is the user's.
@@ -7652,7 +12189,7 @@ mod tests {
         // Left in the queue by a run that was stopped, such a message begins
         // the next run. It mentions consulting the advisor.
         let agent = harness.prepared.runtime.agent();
-        agent.follow_up(llm::Message::User(llm::UserMessage::text(
+        agent.follow_up(llm::Message::User(llm::UserMessage::advisor_gate(
             format!(
                 "{GATE_PREFIX}: please consult the advisor about the review that was asked for."
             ),
@@ -10115,6 +14652,9 @@ mod tests {
             model_id: String::new(),
             thinking_level: String::new(),
             reason: String::new(),
+            session_id: String::new(),
+            session_id_captured: false,
+            recorded_in_session_log: false,
         };
         core.on_event(&event);
         assert!(
@@ -11344,6 +15884,7 @@ mod tests {
                 "unsigned long paging_base(unsigned long p) { return p; }\n".repeat(80),
             )],
             prior_advice: vec!["#1 revise: enforce 4K alignment".to_owned(); 4],
+            mission_scope: None,
         };
         let arb_ctx = advisor::ArbitrationContext {
             user_requests: ctx.user_requests.clone(),
@@ -11445,6 +15986,7 @@ mod tests {
                 input_tokens: 1200,
                 output_tokens: 180,
                 cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 prompt_tokens: 1200,
                 metered_cost_usd: 0.0,
                 duration_ms: 420,
@@ -11453,6 +15995,8 @@ mod tests {
                 truncated: false,
                 notes: Vec::new(),
                 effect: "continue_work".to_owned(),
+                accounting_id: String::new(),
+                journal_seq: None,
             }));
             let val = serde_json::to_value(&entry).expect("entry json");
             let _ = writer.append(crate::sessionlog::Entry {
@@ -11593,8 +16137,9 @@ mod tests {
         // Reconfigure (e.g. advisor.json reload) must preserve active profile override cleanly.
         {
             let mut st = lock(&advisor_rt.core.state);
-            advisor_rt.core.reconfigure(&mut st);
+            advisor_rt.core.reconfigure_without_catalog(&mut st);
         }
+        advisor_rt.refresh_target_statuses_unlocked();
         let ov3 = advisor_rt.overview();
         assert!(!ov3.settings.allow_arbitrator_as_substitute);
 
@@ -11639,6 +16184,425 @@ mod tests {
             err.message
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r25_p2_03_advisor_store_edit_scope_guard_is_not_send_and_not_sync() {
+        trait NotSendFallback {
+            const IS_SEND: bool = false;
+        }
+        impl<T> NotSendFallback for T {}
+        struct CheckSend<T>(std::marker::PhantomData<T>);
+        impl<T: Send> CheckSend<T> {
+            const IS_SEND: bool = true;
+        }
+
+        trait NotSyncFallback {
+            const IS_SYNC: bool = false;
+        }
+        impl<T> NotSyncFallback for T {}
+        struct CheckSync<T>(std::marker::PhantomData<T>);
+        impl<T: Sync> CheckSync<T> {
+            const IS_SYNC: bool = true;
+        }
+
+        const {
+            assert!(<CheckSend<String>>::IS_SEND);
+            assert!(<CheckSync<String>>::IS_SYNC);
+            assert!(!<CheckSend<AdvisorStoreEditScopeGuard>>::IS_SEND);
+            assert!(!<CheckSync<AdvisorStoreEditScopeGuard>>::IS_SYNC);
+        }
+    }
+
+    #[test]
+    fn r27_p2_04_mission_boundary_guard_drop_outside_state() {
+        use std::sync::atomic::AtomicBool;
+        // R27-P2-04: Replacing a `mission_boundary_guard` whose captured object's `Drop`
+        // reenters `AdvisorRuntime` (`mission_scope_brief()`, acquiring `Core.state`) MUST
+        // complete within 5s with ZERO deadlock!
+        let dir =
+            std::env::temp_dir().join(format!("goshcoder-r27-p2-04-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let harness = Arc::new(arb_harness_in(dir.clone(), &[], |_| {}));
+        harness
+            .prepared
+            .advisor
+            .set_mission_scope_brief(Some("r27-brief".to_owned()));
+
+        let drop_ran = Arc::new(AtomicBool::new(false));
+        struct ReentrantDropGuard {
+            harness: Arc<Harness>,
+            ran: Arc<AtomicBool>,
+        }
+        impl Drop for ReentrantDropGuard {
+            fn drop(&mut self) {
+                let brief = self.harness.prepared.advisor.mission_scope_brief();
+                assert_eq!(brief.as_deref(), Some("r27-brief"));
+                self.ran.store(true, Ordering::SeqCst);
+            }
+        }
+        let drop_holder = ReentrantDropGuard {
+            harness: Arc::clone(&harness),
+            ran: Arc::clone(&drop_ran),
+        };
+        harness
+            .prepared
+            .advisor
+            .set_mission_boundary_guard(Some(Arc::new(move |_p: &Path| {
+                let _ = &drop_holder;
+                Ok(())
+            })));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h_run = Arc::clone(&harness);
+        std::thread::spawn(move || {
+            h_run.prepared.advisor.set_mission_boundary_guard(None);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect(
+            "R27-P2-04: dropping replaced mission_boundary_guard MUST NOT deadlock Core.state!",
+        );
+        assert!(
+            drop_ran.load(Ordering::SeqCst),
+            "replaced mission_boundary_guard Drop must have run cleanly outside Core.state"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r31_p0_02b_reentrant_catalog_env_lookup_during_advisor_reconfig_never_deadlocks() {
+        // R31-P0-02B + R32-P0-03 + R32-P2-02: A custom `Catalog` `EnvironmentLookup` callback that
+        // reentrantly calls BOTH `snapshot_store()` AND `overview()` MUST NEVER deadlock or stack
+        // overflow during `reload_store()`, `edit()`, `set_enabled_in()`,
+        // `apply_profile_override()`, `overview()`, or `clear_profile_override()`, and EVERY
+        // individual operation MUST succeed cleanly!
+        let dir =
+            std::env::temp_dir().join(format!("goshcoder-r31-p0-02b-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let prepared_slot: Arc<Mutex<Option<Arc<runtime::PreparedSession>>>> =
+            Arc::new(Mutex::new(None));
+        let reentrant_calls = Arc::new(AtomicUsize::new(0));
+        let overview_calls = Arc::new(AtomicUsize::new(0));
+        let coherence_checks = Arc::new(AtomicUsize::new(0));
+        let slot_cb = Arc::clone(&prepared_slot);
+        let calls_cb = Arc::clone(&reentrant_calls);
+        let ov_cb = Arc::clone(&overview_calls);
+        let coh_cb = Arc::clone(&coherence_checks);
+        let reentrant_catalog = crate::catalog::Catalog::with_environment(
+            Some(test_support::store_with_login("openrouter")),
+            Arc::new(move |key: &str| {
+                let prep_opt = lock(&slot_cb).clone();
+                if let Some(prep) = prep_opt {
+                    let _snap = prep.advisor.snapshot_store();
+                    // R32-P0-03 + R33-P2-01: Reentrantly calling `overview()` from inside a
+                    // Catalog callback MUST hit the thread-local re-entry guard AND return a
+                    // coherent prior snapshot (NEVER mixed settings_B + target_A)!
+                    let ov = prep.advisor.overview();
+                    assert!(!ov.settings.model.trim().is_empty() || !ov.settings.enabled);
+                    if let Some(ref target) = ov.target {
+                        let expected_ref = format!("{}/{}", ov.settings.provider, ov.settings.model);
+                        assert_eq!(
+                            target.reference, expected_ref,
+                            "R33-P2-01: reentrant overview() MUST return coherent (settings, target) snapshot — NEVER mixed-generation settings_B + target_A!"
+                        );
+                        coh_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ov_cb.fetch_add(1, Ordering::SeqCst);
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                }
+                if key == "OPENAI_API_KEY" {
+                    Some(PRIMARY_KEY.to_owned())
+                } else {
+                    None
+                }
+            }),
+        )
+        .expect("reentrant catalog");
+        let base_model = test_support::first_model(&reentrant_catalog, "openrouter");
+        let prof_model = reentrant_catalog
+            .provider("openrouter")
+            .expect("R33-P2-05: openrouter provider must exist")
+            .models()
+            .into_iter()
+            .find(|m| m.id != base_model)
+            .expect("R33-P2-05: openrouter catalog must contain a second distinct model")
+            .id;
+        assert_ne!(
+            base_model, prof_model,
+            "R33-P2-05: baseline and override models must be distinct"
+        );
+        let mut store = Store::in_memory();
+        for (k, v) in [
+            ("enabled", json!(true)),
+            ("provider", json!("openrouter")),
+            ("model", json!(base_model.clone())),
+            ("auth", json!("oauth-login")),
+            ("retries", json!(0)),
+        ] {
+            store.set(Scope::Global, k, v).expect("seed advisor store");
+        }
+        let cfg = SessionConfig {
+            model_ref: format!(
+                "openai/{}",
+                test_support::first_model(&reentrant_catalog, "openai")
+            ),
+            workdir: dir.clone(),
+            agent_dir: Some(dir.join("agent")),
+            enable_tools: true,
+            no_session: true,
+            quiet: true,
+            advisor: AdvisorUse::Settings,
+            ..SessionConfig::default()
+        };
+        let script = Arc::new(Script::default());
+        let prepared = Arc::new(
+            runtime::prepare_session_with_advisor(
+                &reentrant_catalog,
+                cfg,
+                Some(responder(Arc::clone(&script))),
+                Vec::new(),
+                Some(store),
+            )
+            .expect("prepare session with reentrant catalog"),
+        );
+        *lock(&prepared_slot) = Some(Arc::clone(&prepared));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prep_run = Arc::clone(&prepared);
+        let base_model_run = base_model.clone();
+        let prof_model_run = prof_model.clone();
+        let calls_check = Arc::clone(&reentrant_calls);
+        std::thread::spawn(move || {
+            let before_reload = calls_check.load(Ordering::SeqCst);
+            let cur_store = prep_run.advisor.snapshot_store();
+            prep_run
+                .advisor
+                .reload_store(cur_store)
+                .expect("R32-P2-02: advisor.reload_store() must succeed cleanly");
+            let ov_after_reload = prep_run.advisor.overview();
+            assert!(ov_after_reload.settings.enabled);
+            assert_eq!(ov_after_reload.settings.model, base_model_run);
+            assert!(
+                calls_check.load(Ordering::SeqCst) > before_reload,
+                "R32-P2-02: reload_store + overview must execute reentrant catalog refresh"
+            );
+
+            let before_edit = calls_check.load(Ordering::SeqCst);
+            prep_run
+                .advisor
+                .edit(|s| s.set(Scope::Global, "retries", json!(1)))
+                .expect("R32-P2-02: advisor.edit() must succeed cleanly");
+            assert_eq!(prep_run.advisor.overview().settings.retries, 1);
+            assert!(calls_check.load(Ordering::SeqCst) > before_edit);
+
+            let before_enable = calls_check.load(Ordering::SeqCst);
+            prep_run
+                .advisor
+                .set_enabled_in(Scope::Global, true)
+                .expect("R32-P2-02: advisor.set_enabled_in() must succeed cleanly");
+            assert!(calls_check.load(Ordering::SeqCst) > before_enable);
+
+            let before_ov = calls_check.load(Ordering::SeqCst);
+            let prof = crate::auto_config::EngineeringProfile {
+                advisor_enabled: true,
+                advisor: Some(crate::auto_config::RoleTarget {
+                    provider: "openrouter".to_owned(),
+                    model: prof_model_run.clone(),
+                    thinking: "medium".to_owned(),
+                    auth: Some(crate::catalog::AuthMechanism::OauthLogin),
+                }),
+                ..Default::default()
+            };
+            // R33-P2-05: Explicitly assert `apply_profile_override()` returns `true` for a
+            // DISTINCT model, and assert BOTH `settings.model` AND resolved `target.reference`
+            // switch cleanly while reentrant `overview()` during the switch stayed coherent!
+            assert!(
+                prep_run.advisor.apply_profile_override(&prof),
+                "R33-P2-05: apply_profile_override must return true for valid distinct model"
+            );
+            let ov_prof = prep_run.advisor.overview();
+            assert_eq!(ov_prof.settings.model, prof_model_run);
+            assert_eq!(
+                ov_prof.target.as_ref().map(|t| t.reference.as_str()),
+                Some(format!("openrouter/{prof_model_run}").as_str())
+            );
+            assert!(calls_check.load(Ordering::SeqCst) > before_ov);
+
+            let before_clear = calls_check.load(Ordering::SeqCst);
+            prep_run.advisor.clear_profile_override();
+            let ov_cleared = prep_run.advisor.overview();
+            assert_eq!(ov_cleared.settings.model, base_model_run);
+            assert_eq!(
+                ov_cleared.target.as_ref().map(|t| t.reference.as_str()),
+                Some(format!("openrouter/{base_model_run}").as_str())
+            );
+            assert!(calls_check.load(Ordering::SeqCst) > before_clear);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect(
+            "R31-P0-02B + R32-P0-03: reentrant Catalog EnvironmentLookup calling overview() MUST NOT deadlock or stack overflow!",
+        );
+        assert!(
+            overview_calls.load(Ordering::SeqCst) >= 5
+                && coherence_checks.load(Ordering::SeqCst) >= 5,
+            "R32-P0-03 + R33-P2-01 + R33-P2-05: reentrant overview() coherence checks must have fired across all distinct model transitions! ov={} coh={}",
+            overview_calls.load(Ordering::SeqCst),
+            coherence_checks.load(Ordering::SeqCst)
+        );
+        *lock(&prepared_slot) = None;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r32_p1_02_advisor_rollback_invalidates_stale_target_refresh_and_preserves_exact_cooldown_ts()
+    {
+        use std::sync::atomic::AtomicBool;
+        // R32-P1-02: Rolling back via `restore_full_override_state_without_prompt` MUST:
+        // 1. Preserve EXACT cooldown expiration `Instant` equality (not merely cooldown keys).
+        // 2. Advance `config_generation` so any in-flight target status computation captured
+        //    before rollback CANNOT overwrite the restored target status!
+        let dir =
+            std::env::temp_dir().join(format!("goshcoder-r32-p1-02-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        let refresh_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_refresh = Arc::new(std::sync::Barrier::new(2));
+        let block_next_lookup = Arc::new(AtomicBool::new(false));
+        let entered_cb = Arc::clone(&refresh_entered);
+        let release_cb = Arc::clone(&release_refresh);
+        let block_cb = Arc::clone(&block_next_lookup);
+        let catalog = crate::catalog::Catalog::with_environment(
+            Some(test_support::store_with_login("openrouter")),
+            Arc::new(move |key: &str| {
+                if block_cb.swap(false, Ordering::SeqCst) {
+                    entered_cb.wait();
+                    release_cb.wait();
+                }
+                match key {
+                    "OPENAI_API_KEY" => Some(PRIMARY_KEY.to_owned()),
+                    "ANTHROPIC_API_KEY" => Some("sk-ant-r32-p1-02-key".to_owned()),
+                    _ => None,
+                }
+            }),
+        )
+        .expect("catalog");
+        let or_model = test_support::first_model(&catalog, "openrouter");
+        let anth_model = test_support::first_model(&catalog, "anthropic");
+        let mut store = Store::in_memory();
+        for (k, v) in [
+            ("enabled", json!(true)),
+            ("provider", json!("openrouter")),
+            ("model", json!(or_model)),
+            ("auth", json!("oauth-login")),
+            ("retries", json!(0)),
+        ] {
+            store.set(Scope::Global, k, v).expect("seed store");
+        }
+        let cfg = SessionConfig {
+            model_ref: format!("openai/{}", test_support::first_model(&catalog, "openai")),
+            workdir: dir.clone(),
+            agent_dir: Some(dir.join("agent")),
+            enable_tools: true,
+            no_session: true,
+            quiet: true,
+            advisor: AdvisorUse::Settings,
+            ..SessionConfig::default()
+        };
+        let script = Arc::new(Script::default());
+        let prepared = Arc::new(
+            runtime::prepare_session_with_advisor(
+                &catalog,
+                cfg,
+                Some(responder(Arc::clone(&script))),
+                Vec::new(),
+                Some(store),
+            )
+            .expect("prepare session"),
+        );
+        // Install an active cooldown with an exact timestamp (`failed_at_ms`) and verify exact
+        // equality across snapshot + candidate override + rollback!
+        let exact_cooldown_at_ms: i64 = 1_800_000_123_456;
+        let exact_cooldown_reason = "r32-exact-cooldown-reason".to_owned();
+        {
+            let mut st = lock(&prepared.advisor.core.state);
+            st.unavailable_cooldowns.insert(
+                "openrouter/test-cd".to_owned(),
+                (exact_cooldown_at_ms, exact_cooldown_reason.clone()),
+            );
+        }
+        let baseline_ov = prepared.advisor.overview();
+        let snap = prepared.advisor.snapshot_full_override_state();
+
+        // Apply a candidate profile override targeting a DIFFERENT provider (`anthropic`) WITHOUT
+        // running prompt/refresh yet (`target_status_dirty == true`, `config_generation` bumped!).
+        let candidate_prof = crate::auto_config::EngineeringProfile {
+            advisor_enabled: true,
+            advisor: Some(crate::auto_config::RoleTarget {
+                provider: "anthropic".to_owned(),
+                model: anth_model.clone(),
+                thinking: "high".to_owned(),
+                auth: Some(crate::catalog::AuthMechanism::Environment),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            prepared
+                .advisor
+                .apply_profile_override_for_transition_without_prompt(&candidate_prof, true)
+        );
+        // Mutate cooldowns under candidate state to prove rollback restores exact timestamp!
+        {
+            let mut st = lock(&prepared.advisor.core.state);
+            st.unavailable_cooldowns.insert(
+                "openrouter/test-cd".to_owned(),
+                (exact_cooldown_at_ms + 999_000, "mutated".to_owned()),
+            );
+            st.unavailable_cooldowns.insert(
+                "anthropic/candidate-cd".to_owned(),
+                (exact_cooldown_at_ms + 50_000, "candidate".to_owned()),
+            );
+        }
+
+        // Launch a concurrent `overview()` that snapshots candidate's `config_generation` and
+        // stalls inside Catalog lookup while computing `anthropic` target status!
+        block_next_lookup.store(true, Ordering::SeqCst);
+        let prep_bg = Arc::clone(&prepared);
+        let bg_handle = std::thread::spawn(move || prep_bg.advisor.overview());
+        refresh_entered.wait();
+
+        // NOW roll back to `snap` while the stale candidate refresh is mid-flight!
+        prepared
+            .advisor
+            .restore_full_override_state_without_prompt(snap);
+
+        // Release the stale candidate refresh and let it try to commit its `anthropic` TargetStatus!
+        release_refresh.wait();
+        let _bg_ov = bg_handle.join().expect("bg overview thread");
+
+        // Verify exact cooldown timestamp restoration AND that restored target status was NEVER
+        // overwritten by the delayed candidate (`anthropic`) refresh!
+        {
+            let st = lock(&prepared.advisor.core.state);
+            assert_eq!(
+                st.unavailable_cooldowns.get("openrouter/test-cd"),
+                Some(&(exact_cooldown_at_ms, exact_cooldown_reason)),
+                "R32-P1-02: exact cooldown timestamp and reason MUST be restored verbatim!"
+            );
+            assert!(
+                !st.unavailable_cooldowns
+                    .contains_key("anthropic/candidate-cd"),
+                "R32-P1-02: candidate cooldown MUST be removed on rollback!"
+            );
+        }
+        let after_ov = prepared.advisor.overview();
+        assert_eq!(
+            after_ov.settings.provider, baseline_ov.settings.provider,
+            "R32-P1-02: restored settings provider must match baseline"
+        );
+        assert_eq!(
+            after_ov.target, baseline_ov.target,
+            "R32-P1-02: delayed candidate refresh MUST NEVER overwrite rolled-back target status!"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1081,7 +1081,8 @@ impl Hub {
     }
 
     fn lost(&self, failure: &Failure) {
-        for shared in lock(&self.threads).values() {
+        let targets: Vec<_> = lock(&self.threads).values().cloned().collect();
+        for shared in targets {
             shared.emit(Event::Finished(Finish::failed(failure.clone())));
         }
     }
@@ -1170,6 +1171,7 @@ impl CodexDriver {
             .and_then(|answer| answer.map_err(|error| error.failure(NAME, "start a connection")))
             .and_then(|_| connection.notify("initialized", json!({})));
         if let Err(failure) = greeted {
+            drop(slot);
             connection.stop();
             return Err(failure);
         }
@@ -1531,15 +1533,18 @@ impl Driver for CodexDriver {
     }
 
     fn rest(&self) {
+        let mut to_stop = None;
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.server);
             if let Some(server) = slot.as_ref()
                 && lock(&server.hub.threads).is_empty()
             {
-                server.connection.stop();
-                *slot = None;
+                to_stop = slot.take();
             }
         });
+        if let Some(server) = to_stop {
+            server.connection.stop();
+        }
     }
 
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {

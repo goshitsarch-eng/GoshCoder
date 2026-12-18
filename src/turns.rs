@@ -128,12 +128,40 @@ pub fn run_message(
     policy: &RetryPolicy,
     notices: Option<&SessionNoticeSender>,
 ) -> Result<TurnReport, String> {
+    let (_, origin_sid, origin_gen) = agent.state_with_identity();
+    run_message_for_session(agent, &origin_sid, origin_gen, message, policy, notices)
+}
+
+/// R49A2-F08: Session- and generation-bound variant of [`run_message`] so a `/resume B` arriving
+/// before the turn worker starts OR during pre-turn automatic compaction aborts cleanly without
+/// submitting session A's prompt into session B!
+pub fn run_message_for_session(
+    agent: &agent::Agent,
+    origin_session_id: &str,
+    mut expected_generation: u64,
+    message: llm::Message,
+    policy: &RetryPolicy,
+    notices: Option<&SessionNoticeSender>,
+) -> Result<TurnReport, String> {
     install_turn_compaction(agent, notices);
-    auto_compact(agent, notices);
+    match auto_compact_for_session(agent, origin_session_id, expected_generation, notices) {
+        AutoCompactOutcome::Compacted => {
+            expected_generation = expected_generation.saturating_add(1);
+        }
+        AutoCompactOutcome::SkippedOrFailed => {}
+        AutoCompactOutcome::StaleSession => {
+            return Err(
+                "session or transcript changed during automatic compaction; message was not sent"
+                    .to_owned(),
+            );
+        }
+    }
     agent
-        .prompt_messages(vec![message])
+        .prompt_messages_for_session(origin_session_id, expected_generation, vec![message])
         .map_err(|error| error.to_string())?;
-    finish_run(agent, policy, notices, |delay| agent.pause(delay))
+    finish_run(agent, origin_session_id, policy, notices, |delay| {
+        agent.pause(delay)
+    })
 }
 
 fn run_prompt_with_sleep(
@@ -143,14 +171,30 @@ fn run_prompt_with_sleep(
     notices: Option<&SessionNoticeSender>,
     sleep: impl Fn(Duration),
 ) -> Result<TurnReport, String> {
+    let (_, origin_sid, mut expected_generation) = agent.state_with_identity();
     install_turn_compaction(agent, notices);
     // A failed automatic compaction is a notice, not a reason to drop the
     // prompt: pi reports "Auto-compaction failed" and sends the prompt
     // anyway (`agent-session.ts` `_runAutoCompaction`), so a transient
-    // summary failure near the limit does not block every prompt.
-    auto_compact(agent, notices);
-    agent.prompt(prompt).map_err(|error| error.to_string())?;
-    finish_run(agent, policy, notices, sleep)
+    // summary failure near the limit does not block every prompt — EXCEPT
+    // when the active session/generation changed concurrently (R49A2-F08)!
+    match auto_compact_for_session(agent, &origin_sid, expected_generation, notices) {
+        AutoCompactOutcome::Compacted => {
+            expected_generation = expected_generation.saturating_add(1);
+        }
+        AutoCompactOutcome::SkippedOrFailed => {}
+        AutoCompactOutcome::StaleSession => {
+            return Err(
+                "session or transcript changed during automatic compaction; prompt was not sent"
+                    .to_owned(),
+            );
+        }
+    }
+    let msg = llm::Message::User(llm::UserMessage::text(prompt, crate::activity::now_ms()));
+    agent
+        .prompt_messages_for_session(&origin_sid, expected_generation, vec![msg])
+        .map_err(|error| error.to_string())?;
+    finish_run(agent, &origin_sid, policy, notices, sleep)
 }
 
 /// RAII guard that resets an activity role to `Ready`/`Idle` when compaction exits.
@@ -218,9 +262,23 @@ impl Drop for CompactionActivityGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AutoCompactOutcome {
+    Compacted,
+    SkippedOrFailed,
+    StaleSession,
+}
+
 /// Threshold compaction that reports instead of failing: a cancelled one
-/// (Esc) quietly, any other failure as a notice.
-fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> bool {
+/// (Esc) quietly, any other failure as a notice — while distinguishing
+/// `StaleSnapshot` (session switched or transcript mutated concurrently) so
+/// callers abort stale prompt submission instead of targeting the new session!
+fn auto_compact_for_session(
+    agent: &agent::Agent,
+    expected_session_id: &str,
+    expected_generation: u64,
+    notices: Option<&SessionNoticeSender>,
+) -> AutoCompactOutcome {
     let _guard = if compaction::needs_auto_compact(agent) {
         Some(CompactionActivityGuard::enter(
             agent,
@@ -229,11 +287,24 @@ fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> 
     } else {
         None
     };
-    match compaction::maybe_auto_compact(agent) {
-        Ok(outcome) => outcome.is_some(),
+    match compaction::maybe_auto_compact_for_session(
+        agent,
+        expected_session_id,
+        expected_generation,
+    ) {
+        Ok(Some(_)) => AutoCompactOutcome::Compacted,
+        Ok(None) => AutoCompactOutcome::SkippedOrFailed,
+        Err(compaction::CompactionError::Agent(agent::AgentError::StaleSnapshot { .. })) => {
+            notify(
+                notices,
+                "compaction",
+                "automatic compaction aborted: session or transcript changed",
+            );
+            AutoCompactOutcome::StaleSession
+        }
         Err(compaction::CompactionError::Cancelled) => {
             notify(notices, "compaction", "automatic compaction cancelled");
-            false
+            AutoCompactOutcome::SkippedOrFailed
         }
         Err(error) => {
             notify(
@@ -241,9 +312,15 @@ fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> 
                 "compaction",
                 format!("Auto-compaction failed: {error}"),
             );
-            false
+            AutoCompactOutcome::SkippedOrFailed
         }
     }
+}
+
+/// Threshold compaction for mid-run `PrepareNextTurn` hooks (already serialized inside `run_loop`).
+fn auto_compact(agent: &agent::Agent, notices: Option<&SessionNoticeSender>) -> bool {
+    let (_, sid, session_gen) = agent.state_with_identity();
+    auto_compact_for_session(agent, &sid, session_gen, notices) == AutoCompactOutcome::Compacted
 }
 
 /// Compacts between a tool batch and the next request of the same run, as
@@ -412,6 +489,7 @@ fn extract_retry_after_delay(
 /// The post-run loop shared by every prompt path.
 fn finish_run(
     agent: &agent::Agent,
+    origin_session_id: &str,
     policy: &RetryPolicy,
     notices: Option<&SessionNoticeSender>,
     sleep: impl Fn(Duration),
@@ -421,7 +499,10 @@ fn finish_run(
     let mut total_waited = Duration::ZERO;
     let mut overflow_attempted = false;
     loop {
-        let state = agent.state();
+        let (state, loop_sid, loop_gen) = agent.state_with_identity();
+        if loop_sid != origin_session_id {
+            break;
+        }
         let Some(last) = last_assistant(&state.messages) else {
             break;
         };
@@ -561,10 +642,34 @@ fn finish_run(
                         notify(notices, "retry", "cancelled");
                         break;
                     }
-                    // The failed message stays in the session file but leaves the
-                    // context the retry sees, now and after a resume.
-                    drop_last_assistant(agent);
-                    agent.continue_run().map_err(|error| error.to_string())?;
+                    // R49A2-F07: Bind retry omission and continuation strictly to the exact
+                    // originating `(session_id, generation, messages.len())` so switching sessions
+                    // via `/resume B` during retry backoff NEVER omits B's valid assistant response
+                    // or re-executes B's prior user turn!
+                    let Some(after_omit_gen) = agent.omit_last_assistant_if_unchanged(
+                        &loop_sid,
+                        loop_gen,
+                        state.messages.len(),
+                    ) else {
+                        notify(
+                            notices,
+                            "retry",
+                            "cancelled: session or transcript changed during retry wait",
+                        );
+                        break;
+                    };
+                    match agent.continue_run_for_session(&loop_sid, after_omit_gen) {
+                        Ok(()) => {}
+                        Err(agent::AgentError::StaleSnapshot { .. }) => {
+                            notify(
+                                notices,
+                                "retry",
+                                "cancelled: session or transcript changed before retry dispatch",
+                            );
+                            break;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
                     report.retries = report.retries.max(attempt);
                     continue;
                 }
@@ -605,11 +710,17 @@ fn finish_run(
                 );
             } else if will_retry {
                 overflow_attempted = true;
-                drop_last_assistant(agent);
+                let Some(after_omit_gen) = agent.omit_last_assistant_if_unchanged(
+                    &loop_sid,
+                    loop_gen,
+                    state.messages.len(),
+                ) else {
+                    break;
+                };
                 let compact_res = {
                     let _guard =
                         CompactionActivityGuard::enter(agent, "Compacting context after overflow");
-                    compaction::compact(agent, "")
+                    compaction::compact_for_session(agent, &loop_sid, after_omit_gen, "")
                 };
                 match compact_res {
                     Ok(_) => {
@@ -619,7 +730,13 @@ fn finish_run(
                             "compaction",
                             "context overflow: compacted and retrying the turn once",
                         );
-                        agent.continue_run().map_err(|error| error.to_string())?;
+                        match agent
+                            .continue_run_for_session(&loop_sid, after_omit_gen.saturating_add(1))
+                        {
+                            Ok(()) => {}
+                            Err(agent::AgentError::StaleSnapshot { .. }) => break,
+                            Err(error) => return Err(error.to_string()),
+                        }
                         report.overflow_recovery = true;
                         continue;
                     }
@@ -638,7 +755,7 @@ fn finish_run(
                         agent,
                         "Compacting context after window limit",
                     );
-                    compaction::compact(agent, "")
+                    compaction::compact_for_session(agent, &loop_sid, loop_gen, "")
                 };
                 match compact_res {
                     Ok(_) => report.compactions += 1,
@@ -649,20 +766,34 @@ fn finish_run(
                     ),
                 }
             }
-        } else if auto_compact(agent, notices) {
-            // Case 4: threshold crossed by a completed turn; compact between
-            // turns so a long tool-heavy run cannot outgrow the window before
-            // the next prompt. A failure is a notice, as before a prompt.
-            report.compactions += 1;
+        } else {
+            match auto_compact_for_session(agent, &loop_sid, loop_gen, notices) {
+                AutoCompactOutcome::Compacted => {
+                    // Case 4: threshold crossed by a completed turn; compact between
+                    // turns so a long tool-heavy run cannot outgrow the window before
+                    // the next prompt. A failure is a notice, as before a prompt.
+                    report.compactions += 1;
+                }
+                AutoCompactOutcome::SkippedOrFailed => {}
+                AutoCompactOutcome::StaleSession => break,
+            }
         }
 
         // Anything queued by a listener after the loop drained its queues
         // needs a continuation, as pi's post-run loop provides — unless a
         // caller-installed yield hook (e.g. Auto Mode mid-Ralph checkpoints)
-        // asked to inspect queued follow-ups while the agent is idle.
-        if agent.has_queued_messages() && !agent.should_yield_before_follow_up() {
-            agent.continue_run().map_err(|error| error.to_string())?;
-            continue;
+        // asked to inspect queued follow-ups while the agent is idle or the
+        // active session switched concurrently!
+        let (_, post_sid, post_gen) = agent.state_with_identity();
+        if post_sid == origin_session_id
+            && agent.has_queued_messages()
+            && !agent.should_yield_before_follow_up()
+        {
+            match agent.continue_run_for_session(&post_sid, post_gen) {
+                Ok(()) => continue,
+                Err(agent::AgentError::StaleSnapshot { .. }) => break,
+                Err(error) => return Err(error.to_string()),
+            }
         }
         break;
     }
@@ -677,9 +808,9 @@ fn last_assistant(messages: &[llm::Message]) -> Option<&llm::AssistantMessage> {
 }
 
 /// Takes an abandoned attempt (a failed or cut-off reply about to be retried)
-/// out of the model context. The agent reports the omission, so the session
-/// records it as a pi `context_edit` and a resumed session leaves the attempt
-/// out too (pi's `_omitRecoveryAttempt`).
+/// out of the model context. Retained for internal tests; production retry loops
+/// use [`agent::Agent::omit_last_assistant_if_unchanged`].
+#[allow(dead_code)]
 fn drop_last_assistant(agent: &agent::Agent) {
     agent.omit_last_assistant();
 }

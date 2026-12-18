@@ -236,6 +236,46 @@ impl Paths {
     }
 }
 
+/// R48A-2-06: Verifies that a project `.mcp.json` candidate is a non-symlink regular file whose
+/// canonical resolved path stays strictly contained within the canonical `project_root` (preventing
+/// a symlinked `.mcp.json` inside a trusted repository from loading untrusted external MCP config).
+fn validate_project_file_containment(candidate: &Path, project_root: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(candidate)
+        .map_err(|err| format!("{} could not be inspected: {err}", candidate.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "{}: refusing symlinked project MCP configuration for security.",
+            candidate.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{}: project MCP configuration is not a regular file.",
+            candidate.display()
+        ));
+    }
+    let canon_root = std::fs::canonicalize(project_root).map_err(|err| {
+        format!(
+            "cannot verify project MCP root `{}`: {err}",
+            project_root.display()
+        )
+    })?;
+    let canon_candidate = std::fs::canonicalize(candidate).map_err(|err| {
+        format!(
+            "cannot resolve project MCP file `{}`: {err}",
+            candidate.display()
+        )
+    })?;
+    if !canon_candidate.starts_with(&canon_root) {
+        return Err(format!(
+            "{}: resolves outside trusted project root `{}` and was ignored.",
+            candidate.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(())
+}
+
 /// See [`Paths::project_file`].
 pub fn project_file(workspace: &Path, project_root: &Path) -> Option<PathBuf> {
     let mut candidates = vec![workspace.join(PROJECT_FILE)];
@@ -306,22 +346,27 @@ pub fn load(paths: &Paths, lookup: &dyn Fn(&str) -> Option<String>) -> Loaded {
         .clone()
         .filter(|_| paths.project_trusted)
     {
-        match read_servers(&file) {
-            Ok(servers) => {
-                let users = loaded
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.clone())
-                    .collect::<Vec<_>>();
-                loaded.entries.extend(servers.iter().map(|(name, value)| {
-                    let mut entry = entry(name, value, Source::Project, &paths.workspace, lookup);
-                    if users.contains(&entry.name) {
-                        entry.standing = Standing::Shadowed;
-                    }
-                    entry
-                }));
+        if let Err(problem) = validate_project_file_containment(&file, &paths.project_root) {
+            loaded.warnings.push(problem);
+        } else {
+            match read_servers(&file) {
+                Ok(servers) => {
+                    let users = loaded
+                        .entries
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect::<Vec<_>>();
+                    loaded.entries.extend(servers.iter().map(|(name, value)| {
+                        let mut entry =
+                            entry(name, value, Source::Project, &paths.workspace, lookup);
+                        if users.contains(&entry.name) {
+                            entry.standing = Standing::Shadowed;
+                        }
+                        entry
+                    }));
+                }
+                Err(problem) => loaded.warnings.extend(problem),
             }
-            Err(problem) => loaded.warnings.extend(problem),
         }
     }
     loaded

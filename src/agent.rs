@@ -29,11 +29,78 @@ pub struct AssistantModelUsageDelta {
     pub provider: String,
     pub model: String,
     pub api: String,
+    pub auth_mechanism: Option<crate::catalog::AuthMechanism>,
     pub calls: u32,
+    /// R7-19: Count of positive terminal completions for THIS exact `(provider, model, api, auth)`.
+    pub succeeded_calls: u32,
+    /// R7-19: Count of failed/aborted assistant messages for THIS exact target in the interval.
+    pub failed_calls: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub unknown_cost_calls: u32,
+}
+
+/// R22-P1-03: Single-lock mutually consistent transcript + usage + sequence snapshot returned
+/// by [`Agent::executor_accounting_snapshot_since`] so `observe_turn_usage_from_agent` and
+/// `try_flush_executor_usage` NEVER combine inconsistent reads across separate lock acquisitions.
+/// R23-P0-05: Full identity of a positively sequenced assistant reply in the transcript,
+/// captured atomically under `AgentInner.state` alongside session ID and message deltas.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SequencedExecutorReplyIdentity {
+    pub journal_seq: u64,
+    pub attempt_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+}
+
+/// R38-P1-06: Individual unsequenced fallback assistant reply captured atomically under
+/// `AgentInner.state` so Auto Mode settles exact per-attempt IDs & canonical billing digests,
+/// deduplicates repeated same-batch attempt IDs, and fails closed on conflicting payloads.
+#[derive(Clone, Debug)]
+pub struct FallbackExecutorMessage {
+    pub attempt_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub api: String,
+    pub auth_mechanism: Option<crate::catalog::AuthMechanism>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub unknown_cost: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutorAccountingAgentSnapshot {
+    pub session_id: String,
+    pub generation: u64,
+    pub total_msgs: usize,
+    pub model: llm::Model,
+    pub required_auth: Option<crate::catalog::AuthMechanism>,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    pub cost_usd: f64,
+    pub last_failed: bool,
+    pub last_text: String,
+    /// Untagged fallback model deltas (excluding positively sequenced replies and `excluded_attempt_ids`).
+    pub fallback_model_deltas: Vec<AssistantModelUsageDelta>,
+    /// R37-P1-08: Exact trimmed `accounting_attempt_id`s of any unsequenced assistant replies
+    /// aggregated into `fallback_model_deltas` so concurrent journal appends between Read 1 and
+    /// Read 2 are detected immediately and NEVER double-charged!
+    pub fallback_attempt_ids: BTreeSet<String>,
+    /// R38-P1-06: Individual unsequenced fallback messages (including per-message `attempt_id`)
+    /// so Auto Mode can settle durable per-attempt identities & canonical billing digests in the
+    /// same atomic state publication as budget counters and message watermark!
+    pub fallback_messages: Vec<FallbackExecutorMessage>,
+    /// R39-P1-08: Unsequenced transcript messages whose `attempt_id` was in `excluded_attempt_ids`
+    /// so Auto Mode STILL validates their canonical billing digest against committed digests and
+    /// fails closed on conflicting transcript replays (`$9.99` vs `$1.25`) instead of silently
+    /// skipping them before digest validation!
+    pub excluded_fallback_messages: Vec<FallbackExecutorMessage>,
+    /// All assistant model deltas in `start_index..total_msgs` (used strictly for provider recovery signals).
+    pub recovery_model_deltas: Vec<AssistantModelUsageDelta>,
+    /// Every positively sequenced assistant reply `(journal_seq, attempt_id, provider, model)` in `start_index..total_msgs`.
+    pub sequenced_replies: Vec<SequencedExecutorReplyIdentity>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,6 +115,8 @@ pub enum AgentError {
         expected: usize,
         actual: usize,
     },
+    /// Engine-level final executor-send authorization boundary blocked this turn (R9-01, R10-08).
+    AuthorizationBlocked(String),
 }
 
 impl fmt::Display for AgentError {
@@ -70,6 +139,7 @@ impl fmt::Display for AgentError {
                 formatter,
                 "the transcript changed while compaction was being prepared (expected {expected} messages, found {actual})"
             ),
+            Self::AuthorizationBlocked(reason) => formatter.write_str(reason),
         }
     }
 }
@@ -150,7 +220,10 @@ impl Drop for CancellationWatch {
         if let Some((state, id)) = self.0.take()
             && let Some(state) = state.upgrade()
         {
-            lock(&state.watchers).waiting.remove(&id);
+            // R23-P1-01: Extract removed callback into a local before dropping it OUTSIDE
+            // `state.watchers` so a destructor capturing another watch NEVER self-deadlocks!
+            let removed = lock(&state.watchers).waiting.remove(&id);
+            drop(removed);
         }
     }
 }
@@ -406,6 +479,210 @@ pub type BeforeRequest = Arc<dyn Fn(&llm::Model, &CancellationToken) + Send + Sy
 /// is completely idle.
 pub type YieldBeforeFollowUp = Arc<dyn Fn(&Agent) -> bool + Send + Sync + 'static>;
 
+/// Opaque authorization binding returned by [`BeforeExecutorSend`] and verified
+/// immediately before provider request admission by [`BeforeProviderRequest`] (R10-01 Round 15/17).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidatedSendBinding {
+    /// Canonical fingerprint of the validated mission ID, authorization revision,
+    /// config generation, scope policy digest, session ID, and active seed binding.
+    pub auth_fingerprint: String,
+    /// Canonical fingerprint of the validated logical turn's user messages (originating + trailing).
+    pub trailing_users_digest: String,
+    /// Exact `(transcript_index, user_message_digest)` entries validated under `auth_fingerprint`
+    /// so unchanged logical-turn prefixes avoid redundant Jev calls while ANY steering or
+    /// authorization change deterministically revalidates every unvalidated prompt (R10-01 Round 17).
+    pub validated_user_entries: Vec<(usize, String)>,
+}
+
+/// Batch passed to the engine-level final executor-send guard distinguishing pre-existing
+/// unanswered trailing user messages (with their immutable transcript indices and session ID)
+/// from newly supplied messages (`prompt`, `prompt_messages`, steering, follow-ups) (R10-01).
+#[derive(Clone, Debug, Default)]
+pub struct PendingSendBatch {
+    pub session_id: String,
+    pub existing_trailing_users: Vec<(usize, llm::Message)>,
+    /// R10-01 (Round 16/17): Earlier User message(s) belonging to the active in-progress
+    /// logical tool-call turn BEFORE `existing_trailing_users`, collected ALWAYS (even when
+    /// interleaved steering messages follow a tool result!) so steering can NEVER conceal an
+    /// unauthorized originating prompt.
+    pub originating_turn_users: Vec<(usize, llm::Message)>,
+    pub new_messages: Vec<llm::Message>,
+    /// Transcript length immediately before appending `new_messages`, used to compute exact
+    /// post-append indices for `ValidatedSendBinding::validated_user_entries` (R10-01 Round 17).
+    pub pre_append_len: usize,
+    /// Prior validated authorization binding from the start of this run or previous
+    /// turn iteration so mid-run authorization changes trigger immediate revalidation (R10-01).
+    pub prior_validated: Option<ValidatedSendBinding>,
+}
+
+impl PendingSendBatch {
+    pub fn new_only(session_id: String, new_messages: Vec<llm::Message>) -> Self {
+        Self {
+            session_id,
+            existing_trailing_users: Vec::new(),
+            originating_turn_users: Vec::new(),
+            new_messages,
+            pre_append_len: 0,
+            prior_validated: None,
+        }
+    }
+}
+
+/// Computes a deterministic, injective SHA-256 fingerprint for one user message using
+/// canonical length-prefixed framing across `dispatch_id`, `extra_user_guidance`, and ALL
+/// provider-visible content blocks (text, images, thinking, tool calls) so neither non-text
+/// attachments nor field-boundary collisions can EVER bypass authorization (R10-01, R22-P1-02, R23-P1-12).
+pub fn single_user_message_digest(msg: &llm::Message) -> String {
+    fn push_lp(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+        buf.push(tag);
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    let mut raw = Vec::new();
+    if let llm::Message::User(u) = msg {
+        raw.push(b'U');
+        match u.dispatch_id.as_deref() {
+            Some(did) => push_lp(&mut raw, b'D', did.as_bytes()),
+            None => raw.push(b'd'),
+        }
+        match u.extra_user_guidance.as_deref() {
+            Some(extra) => push_lp(&mut raw, b'G', extra.as_bytes()),
+            None => raw.push(b'g'),
+        }
+        match &u.content {
+            llm::UserContent::Text(t) => push_lp(&mut raw, b'T', t.as_bytes()),
+            llm::UserContent::Blocks(blocks) => {
+                raw.push(b'B');
+                raw.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+                for b in blocks {
+                    match b {
+                        llm::ContentBlock::Text(t) => push_lp(&mut raw, b't', t.text.as_bytes()),
+                        other => {
+                            let serialized = serde_json::to_string(other)
+                                .unwrap_or_else(|_| format!("{other:?}"));
+                            push_lp(&mut raw, b'x', serialized.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        raw.push(b'O');
+    }
+    crate::presets::sha256_bytes_hex(&raw)
+}
+
+/// Computes a deterministic, injective SHA-256 fingerprint over `(session_id, logical_turn_users)`
+/// using canonical length-prefixed framing so provider request admission verifies the exact
+/// logical-turn user prompts validated by [`BeforeExecutorSend`] (R10-01, R23-P1-12).
+pub fn trailing_users_digest(session_id: &str, trailing: &[(usize, llm::Message)]) -> String {
+    let mut raw = Vec::new();
+    raw.push(b'S');
+    raw.extend_from_slice(&(session_id.len() as u64).to_le_bytes());
+    raw.extend_from_slice(session_id.as_bytes());
+    raw.extend_from_slice(&(trailing.len() as u64).to_le_bytes());
+    for (idx, msg) in trailing {
+        raw.extend_from_slice(&(*idx as u64).to_le_bytes());
+        let d = single_user_message_digest(msg);
+        raw.extend_from_slice(&(d.len() as u64).to_le_bytes());
+        raw.extend_from_slice(d.as_bytes());
+    }
+    crate::presets::sha256_bytes_hex(&raw)
+}
+
+/// Final engine-level guard invoked immediately before recording pending user
+/// messages and calling the executor assistant (covering prompts, streaming
+/// steering, `/steer`, `/followup`, and queued follow-up drains; R9-01, R10-01).
+pub type BeforeExecutorSend = Arc<
+    dyn Fn(
+            &PendingSendBatch,
+            &CancellationToken,
+        ) -> std::result::Result<ValidatedSendBinding, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// RAII executor provider-request budget lease held across each individual `request_assistant`
+/// send (including post-tool continuations inside one turn; R11-02). Calling `settle` moves
+/// the request atomically into unsettled expenditure BEFORE the in-flight slot is released.
+#[allow(clippy::type_complexity)]
+pub struct ExecutorRequestLease {
+    attempt_id: Option<String>,
+    finish: Option<
+        Box<dyn FnOnce(Option<&llm::Usage>) -> std::result::Result<Option<u64>, String> + Send>,
+    >,
+}
+
+impl ExecutorRequestLease {
+    pub fn new(
+        finish: impl FnOnce(Option<&llm::Usage>) -> std::result::Result<Option<u64>, String>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            attempt_id: None,
+            finish: Some(Box::new(finish)),
+        }
+    }
+
+    pub fn new_with_attempt_id(
+        attempt_id: String,
+        finish: impl FnOnce(Option<&llm::Usage>) -> std::result::Result<Option<u64>, String>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            attempt_id: Some(attempt_id),
+            finish: Some(Box::new(finish)),
+        }
+    }
+
+    pub fn attempt_id(&self) -> Option<&str> {
+        self.attempt_id.as_deref()
+    }
+
+    pub fn noop() -> Self {
+        Self {
+            attempt_id: None,
+            finish: None,
+        }
+    }
+
+    pub fn settle(mut self, usage: &llm::Usage) -> std::result::Result<Option<u64>, String> {
+        if let Some(finish) = self.finish.take() {
+            finish(Some(usage))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for ExecutorRequestLease {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            let _ = finish(None);
+        }
+    }
+}
+
+/// Optional per-provider-request admission & budget gate invoked immediately before EVERY
+/// `request_assistant` call (initial prompt AND every post-tool continuation; R10-01, R11-02).
+/// Receives the validated send binding and snapshotted session ID so any concurrent mission
+/// scope/policy change between `before_executor_send` and provider dispatch is rejected!
+pub type BeforeProviderRequest = Arc<
+    dyn Fn(
+            &llm::Model,
+            Option<crate::catalog::AuthMechanism>,
+            Option<&ValidatedSendBinding>,
+            &str,
+            &CancellationToken,
+        ) -> std::result::Result<ExecutorRequestLease, String>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 #[derive(Clone)]
 pub struct InitialState {
     pub system_prompt: String,
@@ -555,6 +832,17 @@ pub struct Event {
     pub model_id: String,
     pub thinking_level: String,
     pub reason: String,
+    /// R29-P1-04: Originating session ID stamped when the event was created/emitted so
+    /// deferred delivery can NEVER append session A's log entries into a later session B!
+    pub session_id: String,
+    /// R31-P1-04: True once the event's originating `session_id` was explicitly captured at
+    /// mutation/creation time (including an explicitly empty `""` origin!) so `Agent::emit()`
+    /// NEVER overwrites an empty origin with a later attached session ID!
+    pub(crate) session_id_captured: bool,
+    /// R29-P1-04: Set to `true` when Stage 7 already durably recorded this compaction into
+    /// the originating session JSONL while holding `LifecycleTransitionGuard`, preventing
+    /// duplicate JSONL writes during post-release listener delivery.
+    pub(crate) recorded_in_session_log: bool,
 }
 
 impl Event {
@@ -576,6 +864,9 @@ impl Event {
             model_id: String::new(),
             thinking_level: String::new(),
             reason: String::new(),
+            session_id: String::new(),
+            session_id_captured: false,
+            recorded_in_session_log: false,
         }
     }
 }
@@ -593,7 +884,10 @@ pub struct Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         if let Some(agent) = self.agent.upgrade() {
-            lock(&agent.listeners).remove(&self.id);
+            // R23-P1-01: Drop removed listener strictly OUTSIDE `agent.listeners` so a
+            // listener owning another `Subscription` can NEVER self-deadlock on drop!
+            let removed = lock(&agent.listeners).remove(&self.id);
+            drop(removed);
         }
     }
 }
@@ -669,6 +963,8 @@ struct AgentInner {
     responder: AssistantResponder,
     prepare_next_turn: Mutex<Option<PrepareNextTurn>>,
     before_request: Mutex<Option<BeforeRequest>>,
+    before_executor_send: Mutex<Option<BeforeExecutorSend>>,
+    before_provider_request: Mutex<Option<BeforeProviderRequest>>,
     yield_before_follow_up: Mutex<Option<YieldBeforeFollowUp>>,
     steering_mode: QueueMode,
     follow_up_mode: QueueMode,
@@ -683,6 +979,195 @@ struct AgentInner {
     external_tools: Mutex<Vec<Tool>>,
     /// Unified live activity tracker for executor & compaction states.
     activity: Mutex<Option<crate::activity::ActivityTracker>>,
+    /// R28-P1-01 + R28-P1-04 + R29-P1-04 + R30-P1-04: Per-thread event-deferral state tracking
+    /// active guard ownership AND chronological buffered events so nested, out-of-order, and
+    /// mixed commit/discard deferral guards isolate uncommitted rollback events while preserving
+    /// independent committed frames in exact chronological order.
+    event_deferrals: Mutex<std::collections::HashMap<ThreadId, ThreadDeferState>>,
+    next_defer_guard_id: AtomicU64,
+    /// R37-P0-06: Leaf-only publication lock and monotonic trust/base-prompt generation shared
+    /// across Advisor, Ralph, and Planner prompt writers so stale pre-revocation snapshots can
+    /// NEVER overwrite a newer trust revocation!
+    prompt_publish_lock: Mutex<()>,
+    prompt_trust_generation: AtomicU64,
+}
+
+#[derive(Default)]
+struct ThreadDeferState {
+    active_guards: Vec<u64>,
+    entries: Vec<DeferredEntry>,
+    /// R31-P1-04: True while this thread is draining committed deferred events to listeners so
+    /// any reentrant `Agent::emit()` (or nested guard flush) appends behind the remaining batch
+    /// instead of overtaking buffered events out of chronological FIFO order.
+    flushing: bool,
+    flush_queue: std::collections::VecDeque<Event>,
+}
+
+struct DeferredEntry {
+    /// `Some(guard_id)` while the owning guard is still active/uncommitted; `None` once committed.
+    owner_guard_id: Option<u64>,
+    event: Event,
+}
+
+/// R31-P1-04: Ensures `ThreadDeferState.flushing` is ALWAYS cleared (and empty entries reclaimed)
+/// when `drain_thread_flush_queue` exits normally or via unwind.
+struct FlushQueueCleanupGuard {
+    inner: Arc<AgentInner>,
+    thread_id: ThreadId,
+}
+
+impl Drop for FlushQueueCleanupGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.inner.event_deferrals);
+        let mut remove_entry = false;
+        if let Some(state) = map.get_mut(&self.thread_id) {
+            state.flushing = false;
+            if state.active_guards.is_empty()
+                && state.entries.is_empty()
+                && state.flush_queue.is_empty()
+            {
+                remove_entry = true;
+            }
+        }
+        if remove_entry {
+            map.remove(&self.thread_id);
+        }
+    }
+}
+
+/// R28-P1-01 + R28-P1-04 + R29-P1-04: Scoped RAII guard deferring synchronous [`Agent`] event
+/// emission on the current thread until committed and flushed strictly outside ranked locks.
+/// Uncommitted guards automatically discard ONLY their own frame's buffered events on drop.
+pub(crate) struct AgentEventDeferGuard {
+    agent: Agent,
+    thread_id: ThreadId,
+    guard_id: u64,
+    committed: bool,
+    finished: bool,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl AgentEventDeferGuard {
+    /// Marks this guard's buffered events as durably committed so [`Self::flush`] (or drop)
+    /// will deliver them to listeners once the outermost deferral guard exits.
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    /// Explicitly discards all events buffered by THIS guard.
+    /// R30-P1-04 + R31-P1-04: Never discards committed sibling entries or another active guard's
+    /// entries! If discarding this guard leaves ZERO active guards on the current thread, moves
+    /// all remaining committed entries into the thread's FIFO `flush_queue` and drains them
+    /// strictly outside internal locks (or defers to an already-active outer drain loop).
+    pub(crate) fn discard(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.committed = false;
+        let should_drain = {
+            let mut map = lock(&self.agent.inner.event_deferrals);
+            let mut start_drain = false;
+            let mut remove_entry = false;
+            if let Some(state) = map.get_mut(&self.thread_id) {
+                if let Some(pos) = state
+                    .active_guards
+                    .iter()
+                    .rposition(|&id| id == self.guard_id)
+                {
+                    state.active_guards.remove(pos);
+                }
+                state
+                    .entries
+                    .retain(|e| e.owner_guard_id != Some(self.guard_id));
+                if state.active_guards.is_empty() {
+                    state
+                        .flush_queue
+                        .extend(state.entries.drain(..).map(|e| e.event));
+                    if !state.flushing {
+                        if state.flush_queue.is_empty() {
+                            remove_entry = true;
+                        } else {
+                            state.flushing = true;
+                            start_drain = true;
+                        }
+                    }
+                }
+            }
+            if remove_entry {
+                map.remove(&self.thread_id);
+            }
+            start_drain
+        };
+        if should_drain {
+            self.agent.drain_thread_flush_queue(self.thread_id);
+        }
+    }
+
+    /// Commits and releases this guard; if no other active guard remains on the current thread,
+    /// enqueues all committed events onto the thread's FIFO `flush_queue` and delivers them in
+    /// exact chronological order OUTSIDE all internal/ranked locks (preserving strict FIFO order
+    /// even when a listener reentrantly emits another event or opens a nested deferral guard!).
+    /// Otherwise promotes THIS guard's entries to committed (`owner=None`) without merging them
+    /// into any uncommitted sibling guard (R30-P1-04 + R31-P1-04)!
+    pub(crate) fn flush(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.committed = true;
+        let should_drain = {
+            let mut map = lock(&self.agent.inner.event_deferrals);
+            let mut start_drain = false;
+            let mut remove_entry = false;
+            if let Some(state) = map.get_mut(&self.thread_id) {
+                if let Some(pos) = state
+                    .active_guards
+                    .iter()
+                    .rposition(|&id| id == self.guard_id)
+                {
+                    state.active_guards.remove(pos);
+                }
+                for entry in &mut state.entries {
+                    if entry.owner_guard_id == Some(self.guard_id) {
+                        entry.owner_guard_id = None;
+                    }
+                }
+                if state.active_guards.is_empty() {
+                    state
+                        .flush_queue
+                        .extend(state.entries.drain(..).map(|e| e.event));
+                    if !state.flushing {
+                        if state.flush_queue.is_empty() {
+                            remove_entry = true;
+                        } else {
+                            state.flushing = true;
+                            start_drain = true;
+                        }
+                    }
+                }
+            }
+            if remove_entry {
+                map.remove(&self.thread_id);
+            }
+            start_drain
+        };
+        if should_drain {
+            self.agent.drain_thread_flush_queue(self.thread_id);
+        }
+    }
+}
+
+impl Drop for AgentEventDeferGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if self.committed {
+                self.flush();
+            } else {
+                self.discard();
+            }
+        }
+    }
 }
 
 /// A shared, updatable session id. Listeners that outlive a session switch
@@ -725,10 +1210,19 @@ impl StreamingMessage {
 }
 
 struct InnerState {
+    /// R23-P1-04: Authoritative session ID stored inside `InnerState` alongside `messages`,
+    /// `model`, `required_auth`, and `generation` so session switches publish one atomic
+    /// accounting context snapshot with zero torn `(session_id, messages)` windows!
+    session_id: String,
     system_prompt: String,
     model: llm::Model,
     thinking_level: llm::ThinkingLevel,
+    /// B07: Optional explicit authentication pin enforced on every request from this agent.
+    required_auth: Option<crate::catalog::AuthMechanism>,
     tools: Vec<Tool>,
+    /// R22-P0-07: Monotonic version enabling lock-free optimistic CAS in `update_tools`
+    /// so ZERO mutexes are held while invoking caller tool-mutation closures!
+    tools_version: u64,
     messages: Vec<llm::Message>,
     /// Counts every change to `messages` other than adding to its end, so
     /// a [`Snapshot`] knows whether what it holds is still the start of it.
@@ -743,6 +1237,15 @@ struct InnerState {
     /// Held from the start of a run until its `AgentEnd` listeners settle:
     /// like pi's `activeRun`, the agent stays busy while they run.
     run_active: bool,
+    /// R23-P1-02: Thread owning the active run so a synchronous `AgentEnd` (or in-run)
+    /// listener calling `wait_for_idle()` returns immediately instead of deadlocking forever
+    /// waiting for its own `ActiveRun` destructor to run!
+    run_owner: Option<ThreadId>,
+    /// R24-P1-02: Scoped parallel tool worker threads currently being joined by `run_loop`,
+    /// so a `ToolExecutionUpdate` / `ToolExecutionEnd` listener calling `wait_for_idle()` on
+    /// a parallel tool worker thread returns immediately instead of deadlocking against the
+    /// run owner's `handle.join()`!
+    active_run_threads: std::collections::HashSet<ThreadId>,
     /// The loop thread while `prepare_next_turn` runs. Only that thread may
     /// compact the transcript in the middle of a run.
     turn_preparation: Option<ThreadId>,
@@ -751,16 +1254,32 @@ struct InnerState {
     /// prompt land before the cut it must follow, and a listener that calls
     /// back into the agent gets `Busy` instead of a deadlock.
     lifecycle_transition: bool,
+    lifecycle_transition_owner: Option<ThreadId>,
+    /// R25-P1-06: Monotonic session-adoption generation bumped strictly by
+    /// `set_session_context_atomic`, checked by `record_message` against the active run's
+    /// originating session generation so stale responses can never land in another session!
+    session_generation: u64,
+    active_run_session_generation: Option<u64>,
     steering: Vec<llm::Message>,
     follow_ups: Vec<llm::Message>,
+    /// R10-01 (Round 16): Last validated authorization binding retained across retryable
+    /// failures (`omit_last_assistant` -> `continue_run`) so automatic retry cannot drop
+    /// authorization continuity when mission scope changes during backoff!
+    last_turn_validated_binding: Option<ValidatedSendBinding>,
 }
 
 impl InnerState {
+    /// R27-P1-01: Run-state compaction eligibility independent of lifecycle-transition
+    /// ownership, so a verified holder of `LifecycleTransitionGuard` can compact cleanly
+    /// while still rejecting active/streaming runs!
+    fn accepts_compaction_run_state(&self) -> bool {
+        !self.run_active || self.turn_preparation == Some(thread::current().id())
+    }
+
     /// Compaction is safe when nothing is in flight: while idle, or between
     /// turns on the loop thread itself.
     fn accepts_compaction(&self) -> bool {
-        !self.lifecycle_transition
-            && (!self.run_active || self.turn_preparation == Some(thread::current().id()))
+        !self.lifecycle_transition && self.accepts_compaction_run_state()
     }
 }
 
@@ -788,8 +1307,45 @@ impl Drop for ActiveRun<'_> {
         state.cancellation = None;
         state.turn_preparation = None;
         state.run_active = false;
+        state.run_owner = None;
+        state.active_run_threads.clear();
+        state.active_run_session_generation = None;
         self.agent.inner.idle.notify_all();
     }
+}
+
+/// R25-P1-06: RAII lifecycle transition reservation holding `AgentInner.state.lifecycle_transition`
+/// across session switching, cloning, forking, importing, rotation, reset, and compaction so
+/// concurrent runs cannot start while a session adoption is in progress (and panic-safe on drop).
+pub struct LifecycleTransitionGuard {
+    inner: Arc<AgentInner>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for LifecycleTransitionGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        state.lifecycle_transition = false;
+        state.lifecycle_transition_owner = None;
+        self.inner.idle.notify_all();
+    }
+}
+
+thread_local! {
+    static AGENT_TOOLS_TLS_WRITES: std::cell::RefCell<BTreeMap<usize, u64>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn agent_tools_tls_write_count(key: usize) -> u64 {
+    AGENT_TOOLS_TLS_WRITES.with(|m| m.borrow().get(&key).copied().unwrap_or(0))
+}
+
+fn bump_agent_tools_tls_write(key: usize) {
+    AGENT_TOOLS_TLS_WRITES.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    });
 }
 
 impl Agent {
@@ -803,14 +1359,18 @@ impl Agent {
                 ))
             })
         });
+        let initial_session_id = options.session_id;
         Self {
             inner: Arc::new(AgentInner {
                 aborts: AtomicU64::new(0),
                 state: Mutex::new(InnerState {
+                    session_id: initial_session_id.clone(),
                     system_prompt: initial.system_prompt,
                     model: initial.model,
                     thinking_level: initial.thinking_level,
+                    required_auth: None,
                     tools: initial.tools,
+                    tools_version: 0,
                     messages: initial.messages,
                     generation: 0,
                     compactions: initial.compactions,
@@ -819,10 +1379,16 @@ impl Agent {
                     error_message: String::new(),
                     cancellation: None,
                     run_active: false,
+                    run_owner: None,
+                    active_run_threads: std::collections::HashSet::new(),
                     turn_preparation: None,
                     lifecycle_transition: false,
+                    lifecycle_transition_owner: None,
+                    session_generation: 0,
+                    active_run_session_generation: None,
                     steering: Vec::new(),
                     follow_ups: Vec::new(),
+                    last_turn_validated_binding: None,
                 }),
                 idle: Condvar::new(),
                 listeners: Mutex::new(BTreeMap::new()),
@@ -831,15 +1397,77 @@ impl Agent {
                 responder,
                 prepare_next_turn: Mutex::new(None),
                 before_request: Mutex::new(None),
+                before_executor_send: Mutex::new(None),
+                before_provider_request: Mutex::new(None),
                 yield_before_follow_up: Mutex::new(None),
                 steering_mode: options.steering_mode,
                 follow_up_mode: options.follow_up_mode,
                 tool_execution: options.tool_execution,
-                session_id: SessionId::new(options.session_id),
+                session_id: SessionId::new(initial_session_id),
                 cache_retention: options.cache_retention,
                 external_tools: Mutex::new(Vec::new()),
                 activity: Mutex::new(None),
+                event_deferrals: Mutex::new(std::collections::HashMap::new()),
+                next_defer_guard_id: AtomicU64::new(1),
+                prompt_publish_lock: Mutex::new(()),
+                prompt_trust_generation: AtomicU64::new(0),
             }),
+        }
+    }
+
+    /// R28-P1-01 + R28-P1-04 + R29-P1-04: Defers synchronous event delivery (`ModelChange`,
+    /// `ThinkingLevelChange`, `ContextCompacted`, etc.) on the current thread until the
+    /// returned guard is committed and flushed outside all ranked locks (or discarded on rollback).
+    pub(crate) fn defer_events(&self) -> AgentEventDeferGuard {
+        let thread_id = std::thread::current().id();
+        let guard_id = self
+            .inner
+            .next_defer_guard_id
+            .fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = lock(&self.inner.event_deferrals);
+            map.entry(thread_id)
+                .or_default()
+                .active_guards
+                .push(guard_id);
+        }
+        AgentEventDeferGuard {
+            agent: self.clone(),
+            thread_id,
+            guard_id,
+            committed: false,
+            finished: false,
+            _not_send_sync: std::marker::PhantomData,
+        }
+    }
+
+    /// R29-P1-04 + R31-P1-04: Marks any buffered `ContextCompacted` event on the current thread
+    /// matching `(timestamp, summary)` as already durably recorded into its originating session JSONL.
+    pub(crate) fn mark_deferred_compaction_recorded(&self, timestamp: i64, summary: &str) {
+        let tid = std::thread::current().id();
+        let mut map = lock(&self.inner.event_deferrals);
+        if let Some(state) = map.get_mut(&tid) {
+            for entry in &mut state.entries {
+                let ev = &mut entry.event;
+                if ev.kind == EventKind::ContextCompacted
+                    && ev
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|c| c.timestamp == timestamp && c.summary == summary)
+                {
+                    ev.recorded_in_session_log = true;
+                }
+            }
+            for ev in &mut state.flush_queue {
+                if ev.kind == EventKind::ContextCompacted
+                    && ev
+                        .compaction
+                        .as_ref()
+                        .is_some_and(|c| c.timestamp == timestamp && c.summary == summary)
+                {
+                    ev.recorded_in_session_log = true;
+                }
+            }
         }
     }
 
@@ -854,22 +1482,33 @@ impl Agent {
     }
 
     pub fn state(&self) -> State {
+        self.state_with_identity().0
+    }
+
+    /// R48A-2-08: Atomically returns `(State, session_id, generation)` under one `AgentInner.state`
+    /// critical section so asynchronous compaction can bind its snapshot to exact session identity
+    /// and transcript generation rather than message length alone.
+    pub fn state_with_identity(&self) -> (State, String, u64) {
         let state = lock(&self.inner.state);
-        State {
-            system_prompt: state.system_prompt.clone(),
-            model: state.model.clone(),
-            thinking_level: state.thinking_level.clone(),
-            tools: state.tools.clone(),
-            messages: state.messages.clone(),
-            compactions: state.compactions.clone(),
-            is_streaming: state.cancellation.is_some(),
-            streaming_message: state
-                .streaming_message
-                .as_ref()
-                .map(StreamingMessage::to_message),
-            pending_tool_calls: state.pending_tool_calls.iter().cloned().collect(),
-            error_message: state.error_message.clone(),
-        }
+        (
+            State {
+                system_prompt: state.system_prompt.clone(),
+                model: state.model.clone(),
+                thinking_level: state.thinking_level.clone(),
+                tools: state.tools.clone(),
+                messages: state.messages.clone(),
+                compactions: state.compactions.clone(),
+                is_streaming: state.cancellation.is_some(),
+                streaming_message: state
+                    .streaming_message
+                    .as_ref()
+                    .map(StreamingMessage::to_message),
+                pending_tool_calls: state.pending_tool_calls.iter().cloned().collect(),
+                error_message: state.error_message.clone(),
+            },
+            state.session_id.clone(),
+            state.generation,
+        )
     }
 
     /// Lightweight metadata snapshot that avoids cloning the full transcript
@@ -892,6 +1531,20 @@ impl Agent {
         &self,
         start_index: usize,
     ) -> (u64, u64, f64, bool, String, usize, llm::Model) {
+        self.assistant_usage_since_excluding(start_index, None, 0)
+    }
+
+    /// R11-02 (Round 13/15): Sums assistant usage from `start_index` onward, skipping token/cost
+    /// accumulation for any assistant message whose `accounting_journal_seq <= reconciled_journal_hwm`
+    /// OR whose legacy `accounting_attempt_id` is in `excluded_attempt_ids` (already durably
+    /// reconciled from the executor attempt journal) while still tracking terminal `failed`
+    /// status, `last_text`, and `total_msgs`.
+    pub fn assistant_usage_since_excluding(
+        &self,
+        start_index: usize,
+        excluded_attempt_ids: Option<&std::collections::BTreeSet<String>>,
+        reconciled_journal_hwm: u64,
+    ) -> (u64, u64, f64, bool, String, usize, llm::Model) {
         let state = lock(&self.inner.state);
         let total_msgs = state.messages.len();
         let from = start_index.min(total_msgs);
@@ -902,13 +1555,28 @@ impl Agent {
         let mut last_text = String::new();
         for msg in &state.messages[from..] {
             if let llm::Message::Assistant(a) = msg {
-                in_tokens = in_tokens
-                    .saturating_add(a.usage.input)
-                    .saturating_add(a.usage.cache_read)
-                    .saturating_add(a.usage.cache_write);
-                out_tokens = out_tokens.saturating_add(a.usage.output);
-                if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
-                    cost_usd += a.usage.cost.total;
+                // R20-P0-04: When journal-aware reconciliation is active (`excluded_attempt_ids.is_some()`),
+                // ANY message carrying a positive `accounting_journal_seq` belongs exclusively to the
+                // sequenced executor journal (never charged via untagged transcript fallback, so a
+                // missing sequence gap followed by repair can NEVER double-charge that sequence!).
+                let already_accounted = a.accounting_journal_seq.is_some_and(|seq| {
+                    seq > 0 && (excluded_attempt_ids.is_some() || seq <= reconciled_journal_hwm)
+                }) || excluded_attempt_ids.is_some_and(|excl| {
+                    a.accounting_attempt_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .is_some_and(|id| excl.contains(id))
+                });
+                if !already_accounted {
+                    in_tokens = in_tokens
+                        .saturating_add(a.usage.input)
+                        .saturating_add(a.usage.cache_read)
+                        .saturating_add(a.usage.cache_write);
+                    out_tokens = out_tokens.saturating_add(a.usage.output);
+                    if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                        cost_usd += a.usage.cost.total;
+                    }
                 }
                 last_failed = !a.error_message.is_empty()
                     || matches!(a.stop_reason.as_str(), "error" | "aborted");
@@ -990,13 +1658,46 @@ impl Agent {
         &self,
         start_index: usize,
     ) -> (Vec<AssistantModelUsageDelta>, usize) {
+        self.assistant_model_usage_since_excluding(start_index, None, 0)
+    }
+
+    /// R11-02 (Round 13/15): Per-model assistant deltas from `start_index` onward, optionally
+    /// excluding messages whose `accounting_journal_seq <= reconciled_journal_hwm` OR whose
+    /// legacy `accounting_attempt_id` was already durably accounted via the executor attempt
+    /// journal so mixed historical + live transcripts NEVER double-count or suppress one another.
+    pub fn assistant_model_usage_since_excluding(
+        &self,
+        start_index: usize,
+        excluded_attempt_ids: Option<&std::collections::BTreeSet<String>>,
+        reconciled_journal_hwm: u64,
+    ) -> (Vec<AssistantModelUsageDelta>, usize) {
         let state = lock(&self.inner.state);
         let total_msgs = state.messages.len();
         let from = start_index.min(total_msgs);
-        let mut grouped: BTreeMap<(String, String, String), AssistantModelUsageDelta> =
-            BTreeMap::new();
+        let mut grouped: BTreeMap<
+            (
+                String,
+                String,
+                String,
+                Option<crate::catalog::AuthMechanism>,
+            ),
+            AssistantModelUsageDelta,
+        > = BTreeMap::new();
         for msg in &state.messages[from..] {
             if let llm::Message::Assistant(a) = msg {
+                // R20-P0-04: When journal-aware reconciliation is active (`excluded_attempt_ids.is_some()`),
+                // ANY message carrying a positive `accounting_journal_seq` belongs exclusively to the
+                // sequenced executor journal (never charged via untagged transcript fallback, so a
+                // missing sequence gap followed by repair can NEVER double-charge that sequence!).
+                if a.accounting_journal_seq.is_some_and(|seq| {
+                    seq > 0 && (excluded_attempt_ids.is_some() || seq <= reconciled_journal_hwm)
+                }) || excluded_attempt_ids.is_some_and(|excl| {
+                    a.accounting_attempt_id
+                        .as_deref()
+                        .is_some_and(|id| excl.contains(id))
+                }) {
+                    continue;
+                }
                 let in_tok = a
                     .usage
                     .input
@@ -1012,20 +1713,49 @@ impl Agent {
                 let unknown = u32::from(
                     cost == 0.0 && msg_tokens > 0 && !crate::agents::is_agent_api(&a.api),
                 );
-                let key = (a.provider.clone(), a.model.clone(), a.api.clone());
+                let parsed_auth = a
+                    .auth_mechanism
+                    .as_deref()
+                    .and_then(crate::catalog::AuthMechanism::parse);
+                let key = (
+                    a.provider.clone(),
+                    a.model.clone(),
+                    a.api.clone(),
+                    parsed_auth,
+                );
                 let entry = grouped
                     .entry(key)
                     .or_insert_with(|| AssistantModelUsageDelta {
                         provider: a.provider.clone(),
                         model: a.model.clone(),
                         api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
                         calls: 0,
+                        succeeded_calls: 0,
+                        failed_calls: 0,
                         input_tokens: 0,
                         output_tokens: 0,
                         cost_usd: 0.0,
                         unknown_cost_calls: 0,
                     });
+                let stop_norm = a.stop_reason.trim().to_ascii_lowercase();
+                let msg_failed = !a.error_message.is_empty()
+                    || matches!(stop_norm.as_str(), "error" | "aborted");
+                // R8-18: Require a POSITIVE terminal success (`stop`, `end_turn`, `tooluse`,
+                // `tool_use`, `length`, `max_tokens`) with empty `error_message` before counting
+                // a call as a positive recovery! Nonterminal/empty/unknown stop reasons do NOT
+                // count as recovery.
+                let msg_positive_success = a.error_message.is_empty()
+                    && matches!(
+                        stop_norm.as_str(),
+                        "stop" | "end_turn" | "tooluse" | "tool_use" | "length" | "max_tokens"
+                    );
                 entry.calls = entry.calls.saturating_add(1);
+                if msg_failed {
+                    entry.failed_calls = entry.failed_calls.saturating_add(1);
+                } else if msg_positive_success {
+                    entry.succeeded_calls = entry.succeeded_calls.saturating_add(1);
+                }
                 entry.input_tokens = entry.input_tokens.saturating_add(in_tok);
                 entry.output_tokens = entry.output_tokens.saturating_add(out_tok);
                 entry.cost_usd += cost;
@@ -1033,6 +1763,471 @@ impl Agent {
             }
         }
         (grouped.into_values().collect(), total_msgs)
+    }
+
+    /// R21-P0-03: Atomically inspects the transcript from `start_index` onward, returning:
+    /// 1. Untagged fallback model-usage deltas (excluding positively sequenced replies and
+    ///    `excluded_attempt_ids`),
+    /// 2. Every positively sequenced assistant reply `(journal_seq, accounting_attempt_id)` in
+    ///    `start_index..total_msgs` so the caller can detect missing terminal journal entries
+    ///    even when the journal is empty (no later journal sequence to expose a forward gap!),
+    /// 3. The current transcript message count.
+    #[allow(clippy::type_complexity)]
+    pub fn assistant_model_usage_and_seqs_since_excluding(
+        &self,
+        start_index: usize,
+        excluded_attempt_ids: Option<&BTreeSet<String>>,
+        reconciled_journal_hwm: u64,
+    ) -> (
+        Vec<AssistantModelUsageDelta>,
+        Vec<(u64, Option<String>)>,
+        usize,
+    ) {
+        let state = lock(&self.inner.state);
+        let total_msgs = state.messages.len();
+        let from = start_index.min(total_msgs);
+        let mut sequenced_replies: Vec<(u64, Option<String>)> = Vec::new();
+        let mut grouped: BTreeMap<
+            (
+                String,
+                String,
+                String,
+                Option<crate::catalog::AuthMechanism>,
+            ),
+            AssistantModelUsageDelta,
+        > = BTreeMap::new();
+        for msg in &state.messages[from..] {
+            if let llm::Message::Assistant(a) = msg {
+                if let Some(seq) = a.accounting_journal_seq
+                    && seq > 0
+                {
+                    sequenced_replies.push((seq, a.accounting_attempt_id.clone()));
+                }
+                if a.accounting_journal_seq.is_some_and(|seq| {
+                    seq > 0 && (excluded_attempt_ids.is_some() || seq <= reconciled_journal_hwm)
+                }) || excluded_attempt_ids.is_some_and(|excl| {
+                    a.accounting_attempt_id
+                        .as_deref()
+                        .is_some_and(|id| excl.contains(id))
+                }) {
+                    continue;
+                }
+                let in_tok = a
+                    .usage
+                    .input
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                let out_tok = a.usage.output;
+                let msg_tokens = in_tok.saturating_add(out_tok);
+                let cost = if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                    a.usage.cost.total
+                } else {
+                    0.0
+                };
+                let unknown = u32::from(
+                    cost == 0.0 && msg_tokens > 0 && !crate::agents::is_agent_api(&a.api),
+                );
+                let parsed_auth = a
+                    .auth_mechanism
+                    .as_deref()
+                    .and_then(crate::catalog::AuthMechanism::parse);
+                let key = (
+                    a.provider.clone(),
+                    a.model.clone(),
+                    a.api.clone(),
+                    parsed_auth,
+                );
+                let entry = grouped
+                    .entry(key)
+                    .or_insert_with(|| AssistantModelUsageDelta {
+                        provider: a.provider.clone(),
+                        model: a.model.clone(),
+                        api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
+                        calls: 0,
+                        succeeded_calls: 0,
+                        failed_calls: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_usd: 0.0,
+                        unknown_cost_calls: 0,
+                    });
+                let stop_norm = a.stop_reason.trim().to_ascii_lowercase();
+                let msg_failed = !a.error_message.is_empty()
+                    || matches!(stop_norm.as_str(), "error" | "aborted");
+                let msg_positive_success = a.error_message.is_empty()
+                    && matches!(
+                        stop_norm.as_str(),
+                        "stop" | "end_turn" | "tooluse" | "tool_use" | "length" | "max_tokens"
+                    );
+                entry.calls = entry.calls.saturating_add(1);
+                if msg_failed {
+                    entry.failed_calls = entry.failed_calls.saturating_add(1);
+                } else if msg_positive_success {
+                    entry.succeeded_calls = entry.succeeded_calls.saturating_add(1);
+                }
+                entry.input_tokens = entry.input_tokens.saturating_add(in_tok);
+                entry.output_tokens = entry.output_tokens.saturating_add(out_tok);
+                entry.cost_usd += cost;
+                entry.unknown_cost_calls = entry.unknown_cost_calls.saturating_add(unknown);
+            }
+        }
+        (
+            grouped.into_values().collect(),
+            sequenced_replies,
+            total_msgs,
+        )
+    }
+
+    /// R23-P0-05B: Atomically captures `(session_id, sequenced_replies)` across the ENTIRE
+    /// currently loaded transcript for startup executor-journal identity verification!
+    pub fn sequenced_executor_replies_snapshot(
+        &self,
+    ) -> (String, Vec<SequencedExecutorReplyIdentity>) {
+        let state = lock(&self.inner.state);
+        let mut replies = Vec::new();
+        for msg in &state.messages {
+            if let llm::Message::Assistant(a) = msg
+                && let Some(seq) = a.accounting_journal_seq
+                && seq > 0
+            {
+                replies.push(SequencedExecutorReplyIdentity {
+                    journal_seq: seq,
+                    attempt_id: a.accounting_attempt_id.clone(),
+                    provider: a
+                        .accounting_provider
+                        .clone()
+                        .unwrap_or_else(|| a.provider.clone()),
+                    model: a
+                        .accounting_model
+                        .clone()
+                        .unwrap_or_else(|| a.model.clone()),
+                });
+            }
+        }
+        (state.session_id.clone(), replies)
+    }
+
+    /// R22-P1-03 + R23-P0-05 + R23-P1-04: Atomically captures session ID, required_auth,
+    /// transcript generation, aggregate fallback usage, fallback model deltas, full recovery
+    /// model deltas, positively sequenced reply identities `(seq, attempt_id, provider, model)`,
+    /// last reply text/failure, model, and total message count under ONE SINGLE `AgentInner.state` lock!
+    pub fn executor_accounting_snapshot_since(
+        &self,
+        start_index: usize,
+        excluded_attempt_ids: Option<&BTreeSet<String>>,
+        reconciled_journal_hwm: u64,
+    ) -> ExecutorAccountingAgentSnapshot {
+        let state = lock(&self.inner.state);
+        let session_id = state.session_id.clone();
+        let required_auth = state.required_auth;
+        let generation = state.generation;
+        let total_msgs = state.messages.len();
+        let from = start_index.min(total_msgs);
+        let mut in_tokens = 0u64;
+        let mut out_tokens = 0u64;
+        let mut cost_usd = 0.0f64;
+        let mut last_failed = false;
+        let mut last_text = String::new();
+        let mut sequenced_replies: Vec<SequencedExecutorReplyIdentity> = Vec::new();
+        let mut fallback_attempt_ids: BTreeSet<String> = BTreeSet::new();
+        let mut fallback_messages: Vec<FallbackExecutorMessage> = Vec::new();
+        let mut excluded_fallback_messages: Vec<FallbackExecutorMessage> = Vec::new();
+        let mut fallback_grouped: BTreeMap<
+            (
+                String,
+                String,
+                String,
+                Option<crate::catalog::AuthMechanism>,
+            ),
+            AssistantModelUsageDelta,
+        > = BTreeMap::new();
+        let mut recovery_grouped: BTreeMap<
+            (
+                String,
+                String,
+                String,
+                Option<crate::catalog::AuthMechanism>,
+            ),
+            AssistantModelUsageDelta,
+        > = BTreeMap::new();
+
+        // R40-P1-04: Also inspect the watermark prefix `[0..from]` for any unsequenced fallback
+        // assistant messages carrying an already-excluded `attempt_id` so mutated/conflicting
+        // replays inside the prefix NEVER escape billing-digest validation when the session ID and
+        // message count stay unchanged!
+        if let Some(excl) = excluded_attempt_ids {
+            for msg in &state.messages[..from] {
+                if let llm::Message::Assistant(a) = msg {
+                    let is_sequenced = a.accounting_journal_seq.is_some_and(|seq| seq > 0);
+                    if is_sequenced {
+                        continue;
+                    }
+                    let Some(trimmed_aid) = a
+                        .accounting_attempt_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    if !excl.contains(&trimmed_aid) {
+                        continue;
+                    }
+                    let in_tok = a
+                        .usage
+                        .input
+                        .saturating_add(a.usage.cache_read)
+                        .saturating_add(a.usage.cache_write);
+                    let out_tok = a.usage.output;
+                    let cost = if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                        a.usage.cost.total
+                    } else {
+                        0.0
+                    };
+                    let msg_tokens = in_tok.saturating_add(out_tok);
+                    let unknown = u32::from(
+                        cost == 0.0 && msg_tokens > 0 && !crate::agents::is_agent_api(&a.api),
+                    );
+                    let logical_prov = a
+                        .accounting_provider
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&a.provider);
+                    let logical_mdl = a
+                        .accounting_model
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&a.model);
+                    let parsed_auth = a
+                        .auth_mechanism
+                        .as_deref()
+                        .and_then(crate::catalog::AuthMechanism::parse);
+                    excluded_fallback_messages.push(FallbackExecutorMessage {
+                        attempt_id: Some(trimmed_aid),
+                        provider: logical_prov.to_owned(),
+                        model: logical_mdl.to_owned(),
+                        api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cost_usd: cost,
+                        unknown_cost: unknown > 0,
+                    });
+                }
+            }
+        }
+
+        for msg in &state.messages[from..] {
+            if let llm::Message::Assistant(a) = msg {
+                if let Some(seq) = a.accounting_journal_seq
+                    && seq > 0
+                {
+                    sequenced_replies.push(SequencedExecutorReplyIdentity {
+                        journal_seq: seq,
+                        attempt_id: a.accounting_attempt_id.clone(),
+                        provider: a
+                            .accounting_provider
+                            .clone()
+                            .unwrap_or_else(|| a.provider.clone()),
+                        model: a
+                            .accounting_model
+                            .clone()
+                            .unwrap_or_else(|| a.model.clone()),
+                    });
+                }
+                let in_tok = a
+                    .usage
+                    .input
+                    .saturating_add(a.usage.cache_read)
+                    .saturating_add(a.usage.cache_write);
+                let out_tok = a.usage.output;
+                let msg_tokens = in_tok.saturating_add(out_tok);
+                let cost = if a.usage.cost.total.is_finite() && a.usage.cost.total > 0.0 {
+                    a.usage.cost.total
+                } else {
+                    0.0
+                };
+                let unknown = u32::from(
+                    cost == 0.0 && msg_tokens > 0 && !crate::agents::is_agent_api(&a.api),
+                );
+                let parsed_auth = a
+                    .auth_mechanism
+                    .as_deref()
+                    .and_then(crate::catalog::AuthMechanism::parse);
+                let stop_norm = a.stop_reason.trim().to_ascii_lowercase();
+                let msg_failed = !a.error_message.is_empty()
+                    || matches!(stop_norm.as_str(), "error" | "aborted");
+                let msg_positive_success = a.error_message.is_empty()
+                    && matches!(
+                        stop_norm.as_str(),
+                        "stop" | "end_turn" | "tooluse" | "tool_use" | "length" | "max_tokens"
+                    );
+                last_failed = msg_failed;
+                let text = a
+                    .content
+                    .iter()
+                    .filter_map(llm::ContentBlock::plain_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.trim().is_empty() {
+                    last_text = text;
+                }
+                // R25-P1-05: Prefer canonical logical `(accounting_provider, accounting_model)`
+                // for failover recovery tracking too so gateway-rewritten wire model names
+                // (e.g. Aperture `claude` -> `anthropic/claude`) map back to the configured target!
+                let logical_prov = a
+                    .accounting_provider
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&a.provider);
+                let logical_mdl = a
+                    .accounting_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&a.model);
+                let key = (
+                    logical_prov.to_owned(),
+                    logical_mdl.to_owned(),
+                    a.api.clone(),
+                    parsed_auth,
+                );
+                let rec_entry = recovery_grouped.entry(key.clone()).or_insert_with(|| {
+                    AssistantModelUsageDelta {
+                        provider: logical_prov.to_owned(),
+                        model: logical_mdl.to_owned(),
+                        api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
+                        calls: 0,
+                        succeeded_calls: 0,
+                        failed_calls: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_usd: 0.0,
+                        unknown_cost_calls: 0,
+                    }
+                });
+                rec_entry.calls = rec_entry.calls.saturating_add(1);
+                if msg_failed {
+                    rec_entry.failed_calls = rec_entry.failed_calls.saturating_add(1);
+                } else if msg_positive_success {
+                    rec_entry.succeeded_calls = rec_entry.succeeded_calls.saturating_add(1);
+                }
+                rec_entry.input_tokens = rec_entry.input_tokens.saturating_add(in_tok);
+                rec_entry.output_tokens = rec_entry.output_tokens.saturating_add(out_tok);
+                rec_entry.cost_usd += cost;
+                rec_entry.unknown_cost_calls = rec_entry.unknown_cost_calls.saturating_add(unknown);
+
+                let is_sequenced = a.accounting_journal_seq.is_some_and(|seq| {
+                    seq > 0 && (excluded_attempt_ids.is_some() || seq <= reconciled_journal_hwm)
+                });
+                let trimmed_aid = a
+                    .accounting_attempt_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let excluded_by_id = !is_sequenced
+                    && excluded_attempt_ids.is_some_and(|excl| {
+                        trimmed_aid.as_deref().is_some_and(|id| excl.contains(id))
+                    });
+                let already_accounted = is_sequenced || excluded_by_id;
+                if excluded_by_id {
+                    excluded_fallback_messages.push(FallbackExecutorMessage {
+                        attempt_id: trimmed_aid.clone(),
+                        provider: logical_prov.to_owned(),
+                        model: logical_mdl.to_owned(),
+                        api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cost_usd: cost,
+                        unknown_cost: unknown > 0,
+                    });
+                }
+                if !already_accounted {
+                    if let Some(ref tid) = trimmed_aid {
+                        fallback_attempt_ids.insert(tid.clone());
+                    }
+                    fallback_messages.push(FallbackExecutorMessage {
+                        attempt_id: trimmed_aid,
+                        provider: logical_prov.to_owned(),
+                        model: logical_mdl.to_owned(),
+                        api: a.api.clone(),
+                        auth_mechanism: parsed_auth,
+                        input_tokens: in_tok,
+                        output_tokens: out_tok,
+                        cost_usd: cost,
+                        unknown_cost: unknown > 0,
+                    });
+                    in_tokens = in_tokens.saturating_add(in_tok);
+                    out_tokens = out_tokens.saturating_add(out_tok);
+                    cost_usd += cost;
+                    let fb_entry =
+                        fallback_grouped
+                            .entry(key)
+                            .or_insert_with(|| AssistantModelUsageDelta {
+                                provider: a.provider.clone(),
+                                model: a.model.clone(),
+                                api: a.api.clone(),
+                                auth_mechanism: parsed_auth,
+                                calls: 0,
+                                succeeded_calls: 0,
+                                failed_calls: 0,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cost_usd: 0.0,
+                                unknown_cost_calls: 0,
+                            });
+                    fb_entry.calls = fb_entry.calls.saturating_add(1);
+                    if msg_failed {
+                        fb_entry.failed_calls = fb_entry.failed_calls.saturating_add(1);
+                    } else if msg_positive_success {
+                        fb_entry.succeeded_calls = fb_entry.succeeded_calls.saturating_add(1);
+                    }
+                    fb_entry.input_tokens = fb_entry.input_tokens.saturating_add(in_tok);
+                    fb_entry.output_tokens = fb_entry.output_tokens.saturating_add(out_tok);
+                    fb_entry.cost_usd += cost;
+                    fb_entry.unknown_cost_calls =
+                        fb_entry.unknown_cost_calls.saturating_add(unknown);
+                }
+            }
+        }
+        if last_text.is_empty()
+            && let Some(a) = state.messages.iter().rev().find_map(|m| match m {
+                llm::Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+        {
+            last_failed = last_failed
+                || !a.error_message.is_empty()
+                || matches!(a.stop_reason.as_str(), "error" | "aborted");
+            last_text = a
+                .content
+                .iter()
+                .filter_map(llm::ContentBlock::plain_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        ExecutorAccountingAgentSnapshot {
+            session_id,
+            generation,
+            total_msgs,
+            model: state.model.clone(),
+            required_auth,
+            in_tokens,
+            out_tokens,
+            cost_usd,
+            last_failed,
+            last_text,
+            fallback_model_deltas: fallback_grouped.into_values().collect(),
+            fallback_attempt_ids,
+            fallback_messages,
+            excluded_fallback_messages,
+            recovery_model_deltas: recovery_grouped.into_values().collect(),
+            sequenced_replies,
+        }
     }
 
     /// Brings `snapshot` up to date with the agent. [`Self::state`] copies
@@ -1106,48 +2301,187 @@ impl Agent {
     }
 
     pub fn set_system_prompt(&self, system_prompt: impl Into<String>) {
+        let _pub_guard = lock(&self.inner.prompt_publish_lock);
         lock(&self.inner.state).system_prompt = system_prompt.into();
     }
 
+    /// R37-P0-06: Monotonically advances the authoritative trust/base-prompt generation so any
+    /// older in-flight Advisor, Ralph, or Planner prompt snapshot is rejected at publication.
+    pub fn advance_prompt_generation(&self) -> u64 {
+        self.inner
+            .prompt_trust_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// R37-P0-06: Returns the current authoritative trust/base-prompt generation.
+    pub fn current_prompt_generation(&self) -> u64 {
+        self.inner.prompt_trust_generation.load(Ordering::Acquire)
+    }
+
+    /// R37-P0-06: Atomically installs `system_prompt` ONLY IF `generation` is at least the
+    /// agent's current `prompt_trust_generation`. Returns `false` (leaving the installed prompt
+    /// untouched) when a newer trust change or resource reload superseded `generation`.
+    pub fn set_system_prompt_for_generation(
+        &self,
+        generation: u64,
+        system_prompt: impl Into<String>,
+    ) -> bool {
+        let _pub_guard = lock(&self.inner.prompt_publish_lock);
+        if generation < self.inner.prompt_trust_generation.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.inner.state).system_prompt = system_prompt.into();
+        true
+    }
+
     pub fn set_model(&self, model: llm::Model) {
-        let changed = {
+        let (changed, origin_sid) = {
             let mut state = lock(&self.inner.state);
             let changed = state.model.provider != model.provider || state.model.id != model.id;
             state.model = model.clone();
-            changed
+            if changed {
+                state.required_auth = None;
+            }
+            (changed, state.session_id.clone())
         };
         if changed {
             let mut event = Event::kind(EventKind::ModelChange);
             event.provider = model.provider;
             event.model_id = model.id;
+            event.session_id = origin_sid;
+            event.session_id_captured = true;
             self.emit(&event);
         }
     }
 
+    /// Atomically installs both the model AND its pinned authentication mechanism
+    /// under a single critical section so model and auth can NEVER tear or drop
+    /// across profile switches, failover transitions, or rollbacks (B07/B09).
+    pub fn set_model_and_auth(
+        &self,
+        model: llm::Model,
+        auth: Option<crate::catalog::AuthMechanism>,
+    ) {
+        let (changed, origin_sid) = {
+            let mut state = lock(&self.inner.state);
+            let changed = state.model.provider != model.provider || state.model.id != model.id;
+            state.model = model.clone();
+            state.required_auth = auth;
+            (changed, state.session_id.clone())
+        };
+        if changed {
+            let mut event = Event::kind(EventKind::ModelChange);
+            event.provider = model.provider;
+            event.model_id = model.id;
+            event.session_id = origin_sid;
+            event.session_id_captured = true;
+            self.emit(&event);
+        }
+    }
+
+    /// Atomically captures `(model, thinking_level, required_auth)` under one lock
+    /// for transactional snapshot/verification/rollback (B07/B09).
+    pub fn model_thinking_and_auth(
+        &self,
+    ) -> (llm::Model, String, Option<crate::catalog::AuthMechanism>) {
+        let state = lock(&self.inner.state);
+        (
+            state.model.clone(),
+            state.thinking_level.clone(),
+            state.required_auth,
+        )
+    }
+
+    /// Pins the required authentication mechanism for subsequent requests from
+    /// this agent (B07: preserves configured auth pins end-to-end into provider transport).
+    pub fn set_required_auth(&self, auth: Option<crate::catalog::AuthMechanism>) {
+        lock(&self.inner.state).required_auth = auth;
+    }
+
+    /// Returns the currently pinned authentication mechanism, if any.
+    pub fn required_auth(&self) -> Option<crate::catalog::AuthMechanism> {
+        lock(&self.inner.state).required_auth
+    }
+
     pub fn set_thinking_level(&self, thinking_level: impl Into<String>) {
         let thinking_level = thinking_level.into();
-        let changed = {
+        let (changed, origin_sid) = {
             let mut state = lock(&self.inner.state);
             let changed = state.thinking_level != thinking_level;
             state.thinking_level = thinking_level.clone();
-            changed
+            (changed, state.session_id.clone())
         };
         if changed {
             let mut event = Event::kind(EventKind::ThinkingLevelChange);
             event.thinking_level = thinking_level;
+            event.session_id = origin_sid;
+            event.session_id_captured = true;
             self.emit(&event);
         }
     }
 
     pub fn set_tools(&self, tools: Vec<Tool>) {
-        lock(&self.inner.state).tools = tools;
+        // R24-P1-03: Drop replaced tool executors strictly OUTSIDE `self.inner.state`!
+        let prev = {
+            let mut state = lock(&self.inner.state);
+            let prev = std::mem::replace(&mut state.tools, tools);
+            state.tools_version = state.tools_version.wrapping_add(1);
+            prev
+        };
+        drop(prev);
+        bump_agent_tools_tls_write(Arc::as_ptr(&self.inner) as usize);
     }
 
     /// Changes the tools in one step, so that two threads adding theirs
     /// cannot lose each other's, and without copying the transcript the
     /// way reading [`Self::state`] first would.
-    pub fn update_tools(&self, change: impl FnOnce(&mut Vec<Tool>)) {
-        change(&mut lock(&self.inner.state).tools);
+    ///
+    /// R22-P0-07 + R23-P1-10 + R24-P1-03: Uses lock-free optimistic CAS over `tools_version` so
+    /// **ZERO** mutexes are held while invoking `change` or dropping replaced tools, AND tracks
+    /// same-thread self-mutations so an unconditionally reentrant closure converges cleanly!
+    pub fn update_tools(&self, mut change: impl FnMut(&mut Vec<Tool>)) {
+        let key = Arc::as_ptr(&self.inner) as usize;
+        let mut self_mutated_retries = 0usize;
+        let mut external_retries = 0usize;
+        loop {
+            let (mut tools, ver) = {
+                let state = lock(&self.inner.state);
+                (state.tools.clone(), state.tools_version)
+            };
+            let local_before = agent_tools_tls_write_count(key);
+            change(&mut tools);
+            let local_after = agent_tools_tls_write_count(key);
+            let committed_prev = {
+                let mut state = lock(&self.inner.state);
+                if state.tools_version == ver {
+                    let prev = std::mem::replace(&mut state.tools, tools);
+                    state.tools_version = state.tools_version.wrapping_add(1);
+                    Some(prev)
+                } else {
+                    None
+                }
+            };
+            if let Some(prev) = committed_prev {
+                drop(prev);
+                bump_agent_tools_tls_write(key);
+                return;
+            }
+            if local_after != local_before {
+                // The callback itself mutated THIS Agent's tools reentrantly! Allow one
+                // retry for one-shot nested initializers, then terminate cleanly to prevent
+                // livelock on unconditional reentrant mutation.
+                self_mutated_retries += 1;
+                if self_mutated_retries >= 2 {
+                    return;
+                }
+            } else {
+                external_retries += 1;
+                if external_retries >= 16 {
+                    thread::yield_now();
+                }
+            }
+        }
     }
 
     /// Registers tool families that something other than this process runs:
@@ -1162,31 +2496,55 @@ impl Agent {
     /// reported `bash` can never start a local one, and it is never offered
     /// to a model: [`State::tools`] does not include it.
     pub fn set_external_tools(&self, tools: Vec<Tool>) {
-        *lock(&self.inner.external_tools) = tools;
+        // R24-P1-03: Drop replaced tool closures strictly OUTSIDE mutexes!
+        let prev = std::mem::replace(&mut *lock(&self.inner.external_tools), tools);
+        drop(prev);
     }
 
     /// Installs or removes the between-turn hook; see [`PrepareNextTurn`].
     ///
     /// A hook installed during a run applies from that run's next turn.
     pub fn set_prepare_next_turn(&self, hook: Option<PrepareNextTurn>) {
-        *lock(&self.inner.prepare_next_turn) = hook;
+        let prev = std::mem::replace(&mut *lock(&self.inner.prepare_next_turn), hook);
+        drop(prev);
     }
 
     /// Installs or removes the hook that runs before each model request;
     /// see [`BeforeRequest`].
     pub fn set_before_request(&self, hook: Option<BeforeRequest>) {
-        *lock(&self.inner.before_request) = hook;
+        let prev = std::mem::replace(&mut *lock(&self.inner.before_request), hook);
+        drop(prev);
+    }
+
+    /// Installs or removes the engine-level final executor-send authorization
+    /// hook (R9-01). Invoked immediately before every user/steering/follow-up
+    /// batch is recorded or sent to the assistant.
+    pub fn set_before_executor_send(&self, hook: Option<BeforeExecutorSend>) {
+        let prev = std::mem::replace(&mut *lock(&self.inner.before_executor_send), hook);
+        drop(prev);
+    }
+
+    /// Installs or removes the per-provider-request executor/audit/specialist budget gate
+    /// invoked immediately before EVERY `request_assistant` call, including post-tool
+    /// continuations inside one turn (R11-02).
+    pub fn set_before_provider_request(&self, hook: Option<BeforeProviderRequest>) {
+        let prev = std::mem::replace(&mut *lock(&self.inner.before_provider_request), hook);
+        drop(prev);
     }
 
     /// Installs or removes the hook consulted before draining queued
     /// follow-ups at turn end; see [`YieldBeforeFollowUp`].
     pub fn set_yield_before_follow_up(&self, hook: Option<YieldBeforeFollowUp>) {
-        *lock(&self.inner.yield_before_follow_up) = hook;
+        let prev = std::mem::replace(&mut *lock(&self.inner.yield_before_follow_up), hook);
+        drop(prev);
     }
 
     /// Returns true when steering is empty, at least one non-advisor-gate
     /// follow-up is queued, and the installed [`YieldBeforeFollowUp`] hook asks
     /// to pause before draining follow-ups.
+    ///
+    /// R9-01: Uses ONLY the typed `UserMessage::internal_advisor_gate` marker
+    /// (NEVER user-forgeable textual prefixes like `"Advisor gate:"`!).
     pub fn should_yield_before_follow_up(&self) -> bool {
         let Some(hook) = lock(&self.inner.yield_before_follow_up).clone() else {
             return false;
@@ -1196,18 +2554,10 @@ impl Agent {
             if !state.steering.is_empty() || state.follow_ups.is_empty() {
                 false
             } else {
-                let next_is_advisor_gate = match state.follow_ups.first() {
-                    Some(llm::Message::User(user)) => match &user.content {
-                        llm::UserContent::Text(text) => {
-                            crate::advisor::gate_message(text).is_some()
-                        }
-                        llm::UserContent::Blocks(blocks) => blocks.iter().any(|b| {
-                            b.plain_text()
-                                .is_some_and(|t| crate::advisor::gate_message(t).is_some())
-                        }),
-                    },
-                    _ => false,
-                };
+                let next_is_advisor_gate = matches!(
+                    state.follow_ups.first(),
+                    Some(llm::Message::User(user)) if user.internal_advisor_gate
+                );
                 !next_is_advisor_gate
             }
         };
@@ -1223,6 +2573,104 @@ impl Agent {
         state.messages = messages;
         state.generation += 1;
         state.compactions = compactions;
+        state.last_turn_validated_binding = None;
+    }
+
+    #[cfg(test)]
+    pub fn session_generation_for_test(&self) -> u64 {
+        lock(&self.inner.state).session_generation
+    }
+
+    /// R23-P1-04 + R26-P1-05: Atomically switches `(session_id, messages, compactions, model,
+    /// required_auth, thinking_level)` AND clears session-scoped `steering` + `follow_ups` queues
+    /// under ONE single `AgentInner.state` critical section so concurrent accounting flushes
+    /// NEVER observe a mixed `(old_session_id, new_messages)` or torn model/auth AND queued
+    /// messages from Session A can NEVER leak into Session B!
+    /// Returns `(model_changed, thinking_changed)` so the caller can emit change events AFTER
+    /// swapping the session recorder.
+    pub fn set_session_context_atomic(
+        &self,
+        session_id: String,
+        messages: Vec<llm::Message>,
+        compactions: Vec<CompactionInfo>,
+        model_and_thinking: Option<(llm::Model, Option<crate::catalog::AuthMechanism>, String)>,
+    ) -> (bool, bool) {
+        let mut state = lock(&self.inner.state);
+        state.session_id = session_id.clone();
+        self.inner.session_id.set(session_id);
+        state.messages = messages;
+        state.generation += 1;
+        state.session_generation = state.session_generation.wrapping_add(1);
+        state.compactions = compactions;
+        state.last_turn_validated_binding = None;
+        // R26-P1-05: Never carry Session A's queued steering or follow-up messages into Session B!
+        state.steering.clear();
+        state.follow_ups.clear();
+        let mut model_changed = false;
+        let mut thinking_changed = false;
+        if let Some((model, auth, thinking)) = model_and_thinking {
+            model_changed = state.model.provider != model.provider || state.model.id != model.id;
+            state.model = model;
+            state.required_auth = auth;
+            thinking_changed = state.thinking_level != thinking;
+            state.thinking_level = thinking;
+        }
+        (model_changed, thinking_changed)
+    }
+
+    /// R26-P1-04 + R26-P1-05: Atomically restores an in-memory session snapshot (advancing
+    /// `session_generation` so any late response from a rolled-back destination cannot enter the
+    /// restored session's transcript!) along with its original model/auth/thinking and queues.
+    pub fn restore_session_context_atomic(
+        &self,
+        session_id: String,
+        messages: Vec<llm::Message>,
+        compactions: Vec<CompactionInfo>,
+        model_and_thinking: Option<(llm::Model, Option<crate::catalog::AuthMechanism>, String)>,
+        queues: (Vec<llm::Message>, Vec<llm::Message>),
+    ) {
+        let mut state = lock(&self.inner.state);
+        state.session_id = session_id.clone();
+        self.inner.session_id.set(session_id);
+        state.messages = messages;
+        state.generation += 1;
+        state.session_generation = state.session_generation.wrapping_add(1);
+        state.compactions = compactions;
+        state.last_turn_validated_binding = None;
+        state.steering = queues.0;
+        state.follow_ups = queues.1;
+        if let Some((model, auth, thinking)) = model_and_thinking {
+            state.model = model;
+            state.required_auth = auth;
+            state.thinking_level = thinking;
+        }
+    }
+
+    /// Emits `ModelChange` / `ThinkingLevelChange` lifecycle events after an atomic session
+    /// context switch once the destination recorder is installed.
+    pub fn emit_session_switch_model_events(
+        &self,
+        session_id: String,
+        model: llm::Model,
+        model_changed: bool,
+        thinking_level: String,
+        thinking_changed: bool,
+    ) {
+        if model_changed {
+            let mut event = Event::kind(EventKind::ModelChange);
+            event.provider = model.provider;
+            event.model_id = model.id;
+            event.session_id = session_id.clone();
+            event.session_id_captured = true;
+            self.emit(&event);
+        }
+        if thinking_changed {
+            let mut event = Event::kind(EventKind::ThinkingLevelChange);
+            event.thinking_level = thinking_level;
+            event.session_id = session_id;
+            event.session_id_captured = true;
+            self.emit(&event);
+        }
     }
 
     /// Takes a trailing assistant message out of the context, for a retry or
@@ -1230,20 +2678,66 @@ impl Agent {
     /// recorder can persist the omission (pi's `_omitRecoveryAttempt`, which
     /// writes a `context_edit`). Returns whether a message was removed.
     pub fn omit_last_assistant(&self) -> bool {
-        let removed = {
+        let (removed, origin_sid) = {
             let mut state = lock(&self.inner.state);
             if state.run_active
+                || state.lifecycle_transition
                 || !matches!(state.messages.last(), Some(llm::Message::Assistant(_)))
             {
                 return false;
             }
             state.generation += 1;
-            state.messages.pop()
+            let removed = state.messages.pop();
+            (removed, state.session_id.clone())
         };
         let mut event = Event::kind(EventKind::ContextOmitted);
         event.message = removed;
+        event.session_id = origin_sid;
+        event.session_id_captured = true;
         self.emit(&event);
         true
+    }
+
+    /// R49A2-F07: Session- and generation-bound variant of [`Self::omit_last_assistant`].
+    /// Removes the trailing assistant message ONLY when `(session_id, generation, messages.len())`
+    /// STILL match the exact originating failed turn, returning `Some(new_generation)` on success
+    /// or `None` if `/resume B`, reset, or another mutation intervened during retry backoff!
+    pub fn omit_last_assistant_if_unchanged(
+        &self,
+        expected_session_id: &str,
+        expected_generation: u64,
+        expected_messages: usize,
+    ) -> Option<u64> {
+        let (removed, origin_sid, new_generation, local_guard) = {
+            let mut state = lock(&self.inner.state);
+            if state.run_active
+                || state.lifecycle_transition
+                || state.session_id != expected_session_id
+                || state.generation != expected_generation
+                || state.messages.len() != expected_messages
+                || !matches!(state.messages.last(), Some(llm::Message::Assistant(_)))
+            {
+                return None;
+            }
+            state.generation += 1;
+            let new_gen = state.generation;
+            let removed = state.messages.pop();
+            let origin_sid = state.session_id.clone();
+            state.lifecycle_transition = true;
+            state.lifecycle_transition_owner = Some(thread::current().id());
+            let guard = LifecycleTransitionGuard {
+                inner: Arc::clone(&self.inner),
+                _not_send: std::marker::PhantomData,
+            };
+            (removed, origin_sid, new_gen, guard)
+        };
+        let mut event = Event::kind(EventKind::ContextOmitted);
+        event.message = removed;
+        event.session_id = origin_sid;
+        event.session_id_captured = true;
+        self.emit(&event);
+        drop(local_guard);
+        Some(new_generation)
     }
 
     /// Returns the responder backing this agent.
@@ -1256,7 +2750,7 @@ impl Agent {
 
     /// The session id the next request carries.
     pub fn session_id(&self) -> String {
-        self.inner.session_id.get()
+        lock(&self.inner.state).session_id.clone()
     }
 
     /// A live view of the session id, for listeners that must follow a
@@ -1268,6 +2762,12 @@ impl Agent {
     /// Moves later requests to another session, as a switch to another
     /// session file does.
     pub fn set_session_id(&self, id: impl Into<String>) {
+        let id = id.into();
+        let mut state = lock(&self.inner.state);
+        if state.session_id != id {
+            state.session_id = id.clone();
+            state.generation += 1;
+        }
         self.inner.session_id.set(id);
     }
 
@@ -1295,6 +2795,37 @@ impl Agent {
         lock(&self.inner.state).follow_ups.clear();
     }
 
+    /// Snapshots queued follow-up messages without mutating the queue (for atomic
+    /// rollback if session rotation or audit restart fails; R8-17).
+    pub fn snapshot_follow_ups(&self) -> Vec<llm::Message> {
+        lock(&self.inner.state).follow_ups.clone()
+    }
+
+    /// Restores previously snapshotted follow-up messages on failed session rotation (R8-17).
+    pub fn restore_follow_ups(&self, follow_ups: Vec<llm::Message>) {
+        lock(&self.inner.state).follow_ups = follow_ups;
+    }
+
+    /// R26-P1-05: Atomically snapshots BOTH session-scoped queues `(steering, follow_ups)`.
+    pub fn snapshot_queues(&self) -> (Vec<llm::Message>, Vec<llm::Message>) {
+        let state = lock(&self.inner.state);
+        (state.steering.clone(), state.follow_ups.clone())
+    }
+
+    /// R26-P1-05: Atomically restores BOTH session-scoped queues `(steering, follow_ups)`.
+    pub fn restore_queues(&self, queues: (Vec<llm::Message>, Vec<llm::Message>)) {
+        let mut state = lock(&self.inner.state);
+        state.steering = queues.0;
+        state.follow_ups = queues.1;
+    }
+
+    /// R26-P1-05: Atomically clears BOTH session-scoped queues (`steering` + `follow_ups`).
+    pub fn clear_all_queues(&self) {
+        let mut state = lock(&self.inner.state);
+        state.steering.clear();
+        state.follow_ups.clear();
+    }
+
     /// Removes and returns queued follow-up messages respecting `follow_up_mode`.
     pub fn take_follow_ups(&self) -> Vec<llm::Message> {
         self.drain_follow_ups()
@@ -1309,12 +2840,6 @@ impl Agent {
         } else {
             Some(state.follow_ups.remove(0))
         }
-    }
-
-    pub fn clear_all_queues(&self) {
-        let mut state = lock(&self.inner.state);
-        state.steering.clear();
-        state.follow_ups.clear();
     }
 
     /// Empties both queues and returns what they held, steering first, so an
@@ -1353,7 +2878,8 @@ impl Agent {
         // Counted even with nothing running: a caller waiting between runs
         // (a retry's backoff) has no token to cancel but must still stop.
         self.inner.aborts.fetch_add(1, Ordering::SeqCst);
-        if let Some(cancellation) = lock(&self.inner.state).cancellation.clone() {
+        let cancellation = lock(&self.inner.state).cancellation.clone();
+        if let Some(cancellation) = cancellation {
             cancellation.cancel();
         }
     }
@@ -1388,10 +2914,33 @@ impl Agent {
     }
 
     /// Blocks until the current run, including its `AgentEnd` listeners, has
-    /// finished. Returns immediately while idle.
-    pub fn wait_for_idle(&self) {
+    /// finished. Returns immediately while idle or when invoked synchronously on
+    /// the run's own thread (e.g. from an `AgentEnd` listener, R23-P1-02) OR from
+    /// a scoped parallel tool worker thread joined by the active run (R24-P1-02).
+    /// R25-P1-06: Reserves an exclusive idle lifecycle transition slot, rejecting concurrent
+    /// `prompt`/`continue_run`/compaction/reset/session-switch calls with `AgentError::Busy`
+    /// until the returned RAII guard drops.
+    pub fn reserve_idle_lifecycle_transition(&self) -> Result<LifecycleTransitionGuard> {
         let mut state = lock(&self.inner.state);
-        while state.run_active {
+        if state.run_active || state.lifecycle_transition {
+            return Err(AgentError::Busy);
+        }
+        state.lifecycle_transition = true;
+        state.lifecycle_transition_owner = Some(thread::current().id());
+        Ok(LifecycleTransitionGuard {
+            inner: Arc::clone(&self.inner),
+            _not_send: std::marker::PhantomData,
+        })
+    }
+
+    pub fn wait_for_idle(&self) {
+        let me = thread::current().id();
+        let mut state = lock(&self.inner.state);
+        while (state.run_active
+            && state.run_owner != Some(me)
+            && !state.active_run_threads.contains(&me))
+            || (state.lifecycle_transition && state.lifecycle_transition_owner != Some(me))
+        {
             state = self
                 .inner
                 .idle
@@ -1415,7 +2964,7 @@ impl Agent {
     }
 
     pub fn reset_with_reason(&self, reason: impl Into<String>) -> Result<()> {
-        {
+        let origin_sid = {
             let mut state = lock(&self.inner.state);
             if state.run_active {
                 return Err(AgentError::ResetWhileRunning);
@@ -1431,12 +2980,20 @@ impl Agent {
             state.streaming_message = None;
             state.pending_tool_calls.clear();
             state.error_message.clear();
+            state.last_turn_validated_binding = None;
             state.lifecycle_transition = true;
-        }
+            state.lifecycle_transition_owner = Some(thread::current().id());
+            state.session_id.clone()
+        };
+        let _guard = LifecycleTransitionGuard {
+            inner: Arc::clone(&self.inner),
+            _not_send: std::marker::PhantomData,
+        };
         let mut event = Event::kind(EventKind::TranscriptReset);
         event.reason = reason.into();
+        event.session_id = origin_sid;
+        event.session_id_captured = true;
         self.emit(&event);
-        lock(&self.inner.state).lifecycle_transition = false;
         Ok(())
     }
 
@@ -1456,7 +3013,7 @@ impl Agent {
         kept: Vec<llm::Message>,
         info: CompactionInfo,
     ) -> Result<()> {
-        self.apply_compaction(None, marker, kept, info)
+        self.apply_compaction(None, None, None, None, marker, kept, info)
     }
 
     /// [`Agent::compact`] guarded by the transcript length the cut was
@@ -1469,23 +3026,103 @@ impl Agent {
         kept: Vec<llm::Message>,
         info: CompactionInfo,
     ) -> Result<()> {
-        self.apply_compaction(Some(expected_messages), marker, kept, info)
+        self.apply_compaction(
+            Some(expected_messages),
+            None,
+            None,
+            None,
+            marker,
+            kept,
+            info,
+        )
     }
 
-    fn apply_compaction(
+    /// R48A-2-08: Compacts ONLY if the active session identity, transcript generation, AND
+    /// message count ALL still match the exact snapshot captured before asynchronous summarization
+    /// started (preventing `/resume B` during `/compact` in session A from overwriting session B!).
+    pub fn compact_if_unchanged_for_session(
         &self,
-        expected_messages: Option<usize>,
+        expected_session_id: &str,
+        expected_generation: u64,
+        expected_messages: usize,
         marker: llm::Message,
         kept: Vec<llm::Message>,
         info: CompactionInfo,
     ) -> Result<()> {
-        {
+        self.apply_compaction(
+            Some(expected_messages),
+            Some(expected_session_id),
+            Some(expected_generation),
+            None,
+            marker,
+            kept,
+            info,
+        )
+    }
+
+    /// R26-P1-04: Performs [`Agent::compact_if_unchanged`] while the caller ALREADY owns an
+    /// active [`LifecycleTransitionGuard`] for this exact agent (keeping the outer transition
+    /// reservation intact across compaction, event emission, and any subsequent rollback!).
+    pub fn compact_if_unchanged_with_guard(
+        &self,
+        guard: &LifecycleTransitionGuard,
+        expected_messages: usize,
+        marker: llm::Message,
+        kept: Vec<llm::Message>,
+        info: CompactionInfo,
+    ) -> Result<()> {
+        self.apply_compaction(
+            Some(expected_messages),
+            None,
+            None,
+            Some(guard),
+            marker,
+            kept,
+            info,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_compaction(
+        &self,
+        expected_messages: Option<usize>,
+        expected_session_id: Option<&str>,
+        expected_generation: Option<u64>,
+        held_guard: Option<&LifecycleTransitionGuard>,
+        marker: llm::Message,
+        kept: Vec<llm::Message>,
+        info: CompactionInfo,
+    ) -> Result<()> {
+        let (local_guard, origin_sid) = {
             let mut state = lock(&self.inner.state);
-            if state.lifecycle_transition {
+            if let Some(guard) = held_guard {
+                if !Arc::ptr_eq(&guard.inner, &self.inner)
+                    || !state.lifecycle_transition
+                    || state.lifecycle_transition_owner != Some(thread::current().id())
+                {
+                    return Err(AgentError::Busy);
+                }
+            } else if state.lifecycle_transition {
                 return Err(AgentError::Busy);
             }
-            if !state.accepts_compaction() {
+            if !state.accepts_compaction_run_state() {
                 return Err(AgentError::CompactWhileRunning);
+            }
+            if let Some(exp_sid) = expected_session_id
+                && state.session_id != exp_sid
+            {
+                return Err(AgentError::StaleSnapshot {
+                    expected: expected_messages.unwrap_or(state.messages.len()),
+                    actual: state.messages.len(),
+                });
+            }
+            if let Some(exp_gen) = expected_generation
+                && state.generation != exp_gen
+            {
+                return Err(AgentError::StaleSnapshot {
+                    expected: expected_messages.unwrap_or(state.messages.len()),
+                    actual: state.messages.len(),
+                });
             }
             if let Some(expected) = expected_messages
                 && expected != state.messages.len()
@@ -1504,14 +3141,28 @@ impl Agent {
             state.streaming_message = None;
             state.pending_tool_calls.clear();
             state.error_message.clear();
-            state.lifecycle_transition = true;
-        }
+            state.last_turn_validated_binding = None;
+            let origin_sid = state.session_id.clone();
+            let guard = if held_guard.is_none() {
+                state.lifecycle_transition = true;
+                state.lifecycle_transition_owner = Some(thread::current().id());
+                Some(LifecycleTransitionGuard {
+                    inner: Arc::clone(&self.inner),
+                    _not_send: std::marker::PhantomData,
+                })
+            } else {
+                None
+            };
+            (guard, origin_sid)
+        };
         let mut event = Event::kind(EventKind::ContextCompacted);
         event.message = Some(marker);
         event.kept = kept;
         event.compaction = Some(info);
+        event.session_id = origin_sid;
+        event.session_id_captured = true;
         self.emit(&event);
-        lock(&self.inner.state).lifecycle_transition = false;
+        drop(local_guard);
         Ok(())
     }
 
@@ -1522,6 +3173,18 @@ impl Agent {
         ))])
     }
 
+    /// Sends a staged Auto Mode lifecycle prompt stamped with its exact persisted
+    /// `dispatch_id` for crash-safe exactly-once startup recovery (R9-01, R9-08).
+    pub fn prompt_with_dispatch_id(
+        &self,
+        prompt: impl Into<String>,
+        dispatch_id: impl Into<String>,
+    ) -> Result<()> {
+        self.prompt_messages(vec![llm::Message::User(
+            llm::UserMessage::text(prompt, now_millis()).with_dispatch_id(dispatch_id),
+        )])
+    }
+
     /// Runs a prompt, then any messages queued while it ran but left behind.
     ///
     /// This blocks until the whole sequence, including `AgentEnd` listeners,
@@ -1529,6 +3192,30 @@ impl Agent {
     /// post-run `continue()` loop.
     pub fn prompt_messages(&self, messages: Vec<llm::Message>) -> Result<()> {
         self.run_with(|_| {
+            Ok(Some(RunStart {
+                messages,
+                skip_initial_steering_poll: false,
+            }))
+        })?;
+        self.run_queued_messages()
+    }
+
+    /// R49A2-F08: Session- and generation-bound variant of [`Self::prompt_messages`], rejecting
+    /// stale submissions with `AgentError::StaleSnapshot` if `/resume B` switched sessions before
+    /// the turn started or during pre-turn automatic compaction.
+    pub fn prompt_messages_for_session(
+        &self,
+        expected_session_id: &str,
+        expected_generation: u64,
+        messages: Vec<llm::Message>,
+    ) -> Result<()> {
+        self.run_with(|state| {
+            if state.session_id != expected_session_id || state.generation != expected_generation {
+                return Err(AgentError::StaleSnapshot {
+                    expected: state.messages.len(),
+                    actual: state.messages.len(),
+                });
+            }
             Ok(Some(RunStart {
                 messages,
                 skip_initial_steering_poll: false,
@@ -1548,6 +3235,27 @@ impl Agent {
         self.run_queued_messages()
     }
 
+    /// R49A2-F07: Session- and generation-bound variant of [`Self::continue_run`], ensuring a
+    /// delayed retry or overflow recovery never continues a different resumed session!
+    pub fn continue_run_for_session(
+        &self,
+        expected_session_id: &str,
+        expected_generation: u64,
+    ) -> Result<()> {
+        let steering_mode = self.inner.steering_mode;
+        let follow_up_mode = self.inner.follow_up_mode;
+        self.run_with(|state| {
+            if state.session_id != expected_session_id || state.generation != expected_generation {
+                return Err(AgentError::StaleSnapshot {
+                    expected: state.messages.len(),
+                    actual: state.messages.len(),
+                });
+            }
+            continuation(state, steering_mode, follow_up_mode).map(Some)
+        })?;
+        self.run_queued_messages()
+    }
+
     /// pi's session loops on `agent.continue()` once `prompt()` resolves: the
     /// loop leaves queued messages behind when it stops on an error or abort,
     /// and `AgentEnd` listeners may queue more, so they would otherwise wait
@@ -1556,6 +3264,9 @@ impl Agent {
         let steering_mode = self.inner.steering_mode;
         let follow_up_mode = self.inner.follow_up_mode;
         loop {
+            if !lock(&self.inner.state).error_message.is_empty() {
+                return Ok(());
+            }
             if self.should_yield_before_follow_up() {
                 return Ok(());
             }
@@ -1590,6 +3301,8 @@ impl Agent {
             };
             let cancellation = CancellationToken::default();
             state.run_active = true;
+            state.run_owner = Some(thread::current().id());
+            state.active_run_session_generation = Some(state.session_generation);
             state.cancellation = Some(cancellation.clone());
             state.streaming_message = None;
             state.error_message.clear();
@@ -1597,10 +3310,10 @@ impl Agent {
         };
         let active = ActiveRun { agent: self };
 
-        let messages = match catch_unwind(AssertUnwindSafe(|| {
+        let (messages, auth_blocked) = match catch_unwind(AssertUnwindSafe(|| {
             self.run_loop(start, cancellation.clone())
         })) {
-            Ok(messages) => messages,
+            Ok(pair) => pair,
             Err(_) => {
                 // pi's handleRunFailure: the failure is reported as a complete
                 // final turn so turn-oriented listeners settle their state.
@@ -1613,7 +3326,7 @@ impl Agent {
                 let mut turn_end = Event::kind(EventKind::TurnEnd);
                 turn_end.message = Some(message.clone());
                 self.emit(&turn_end);
-                vec![message]
+                (vec![message], None)
             }
         };
 
@@ -1629,16 +3342,186 @@ impl Agent {
         event.messages = messages;
         self.emit(&event);
         drop(active);
+        if let Some(reason) = auth_blocked {
+            return Err(AgentError::AuthorizationBlocked(reason));
+        }
         Ok(true)
     }
 
-    fn run_loop(&self, start: RunStart, cancellation: CancellationToken) -> Vec<llm::Message> {
+    fn run_loop(
+        &self,
+        start: RunStart,
+        cancellation: CancellationToken,
+    ) -> (Vec<llm::Message>, Option<String>) {
         let mut new_messages = Vec::new();
         self.emit(&Event::kind(EventKind::AgentStart));
         self.emit(&Event::kind(EventKind::TurnStart));
+        // R10-01: ALWAYS authorize the COMPLETE unanswered trailing User-message suffix in
+        // `state.messages` (with exact immutable transcript indices and session ID) TOGETHER with
+        // newly supplied `start.messages` on EVERY run entry (`prompt`, `prompt_messages`, AND
+        // `continue_run`) so an existing preloaded unauthorized user prompt can NEVER ride into
+        // provider context behind a benign new prompt AND newly supplied text can NEVER inherit a
+        // historical session seed exemption!
+        let is_non_terminal_tool_assistant = |a: &llm::AssistantMessage| -> bool {
+            a.content
+                .iter()
+                .any(|b| matches!(b, llm::ContentBlock::ToolCall(_)))
+                || a.stop_reason == "toolUse"
+        };
+        let collect_trailing_users = |messages: &[llm::Message]| -> Vec<(usize, llm::Message)> {
+            let tail_start = messages
+                .iter()
+                .rposition(|m| matches!(m, llm::Message::Assistant(_)))
+                .map_or(0, |idx| idx + 1);
+            messages[tail_start..]
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| matches!(m, llm::Message::User(_)))
+                .map(|(offset, m)| (tail_start + offset, m.clone()))
+                .collect()
+        };
+        // R10-01 (Round 17): Walk back across the ENTIRE active logical turn — including
+        // interleaved User steering messages, ToolResults, and tool-calling Assistants —
+        // stopping only at a prior terminal (non-tool) Assistant response! Returns all
+        // earlier User prompts in the active logical turn BEFORE `tail_start`.
+        let collect_originating_turn_users =
+            |messages: &[llm::Message]| -> Vec<(usize, llm::Message)> {
+                let tail_start = messages
+                    .iter()
+                    .rposition(|m| matches!(m, llm::Message::Assistant(_)))
+                    .map_or(0, |idx| idx + 1);
+                let mut i = messages.len();
+                while i > 0 {
+                    match &messages[i - 1] {
+                        llm::Message::User(_) | llm::Message::ToolResult(_) => i -= 1,
+                        llm::Message::Assistant(a) if is_non_terminal_tool_assistant(a) => {
+                            i -= 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let logical_start = i;
+                (logical_start..tail_start)
+                    .filter(|&idx| matches!(messages[idx], llm::Message::User(_)))
+                    .map(|idx| (idx, messages[idx].clone()))
+                    .collect()
+            };
+        let collect_logical_turn_users = |messages: &[llm::Message]| -> Vec<(usize, llm::Message)> {
+            let mut out = collect_originating_turn_users(messages);
+            out.extend(collect_trailing_users(messages));
+            out
+        };
+        let expected_logical_digest = |sid: &str,
+                                       originating: &[(usize, llm::Message)],
+                                       existing_trailing: &[(usize, llm::Message)],
+                                       pre_len: usize,
+                                       appended: &[llm::Message]|
+         -> String {
+            let mut expected =
+                Vec::with_capacity(originating.len() + existing_trailing.len() + appended.len());
+            expected.extend(originating.iter().cloned());
+            expected.extend(existing_trailing.iter().cloned());
+            for (offset, msg) in appended.iter().enumerate() {
+                match msg {
+                    llm::Message::User(_) => expected.push((pre_len + offset, msg.clone())),
+                    llm::Message::Assistant(a) if !is_non_terminal_tool_assistant(a) => {
+                        expected.clear();
+                    }
+                    _ => {}
+                }
+            }
+            trailing_users_digest(sid, &expected)
+        };
+        let (initial_batch, initial_pre_gen, initial_pre_len) = {
+            let state = lock(&self.inner.state);
+            let existing_trailing = collect_trailing_users(&state.messages);
+            let originating = collect_originating_turn_users(&state.messages);
+            let has_in_progress_turn = !originating.is_empty()
+                || (start.messages.is_empty() && existing_trailing.is_empty());
+            let prior = if has_in_progress_turn {
+                state.last_turn_validated_binding.clone()
+            } else {
+                None
+            };
+            (
+                PendingSendBatch {
+                    session_id: state.session_id.clone(),
+                    existing_trailing_users: existing_trailing,
+                    originating_turn_users: originating,
+                    new_messages: start.messages.clone(),
+                    pre_append_len: state.messages.len(),
+                    prior_validated: prior,
+                },
+                state.generation,
+                state.messages.len(),
+            )
+        };
+        // Round 17 P1 fix: clone the hook into a separate local BEFORE `if let` so the
+        // `before_executor_send` mutex guard drops BEFORE calling the hook or emitting `TurnEnd`
+        // (eliminating reentrant hook self-deadlock!).
+        let initial_send_hook = lock(&self.inner.before_executor_send).clone();
+        let mut last_validated_binding: Option<ValidatedSendBinding> =
+            if let Some(hook) = initial_send_hook {
+                match hook(&initial_batch, &cancellation) {
+                    Ok(binding) => Some(binding),
+                    Err(reason) => {
+                        // R9-01 + R10-01 + R10-08: Engine-level final authorization boundary rejected
+                        // `start.messages` (INCLUDING empty continuations when an outstanding scope
+                        // block exists!). Record ZERO messages, perform ZERO executor calls, and return
+                        // an explicit AuthorizationBlocked failure!
+                        lock(&self.inner.state).error_message = reason.clone();
+                        let mut blocked = self.error_message(&reason);
+                        blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                        let mut turn_end = Event::kind(EventKind::TurnEnd);
+                        turn_end.message = Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                        self.emit(&turn_end);
+                        new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                        return (new_messages, Some(reason));
+                    }
+                }
+            } else {
+                None
+            };
+        let mut validated_generation: Option<u64> = None;
+        // R10-01 (Round 16/17): Compute expected post-append logical-turn digest deterministically
+        // from the validated batch BEFORE emitting synchronous `record_message` callbacks so
+        // any listener calling `set_context` cannot overwrite the validated binding digest!
+        let expected_initial_digest = expected_logical_digest(
+            &initial_batch.session_id,
+            &initial_batch.originating_turn_users,
+            &initial_batch.existing_trailing_users,
+            initial_pre_len,
+            &start.messages,
+        );
         for message in start.messages {
             self.record_message(message.clone());
             new_messages.push(message);
+        }
+        if let Some(ref mut binding) = last_validated_binding {
+            let (live_gen, live_sid, live_digest) = {
+                let state = lock(&self.inner.state);
+                let sid = state.session_id.clone();
+                let logical = collect_logical_turn_users(&state.messages);
+                let digest = trailing_users_digest(&sid, &logical);
+                (state.generation, sid, digest)
+            };
+            if live_gen != initial_pre_gen
+                || live_sid != initial_batch.session_id
+                || live_digest != expected_initial_digest
+            {
+                let reason = "Executor request blocked: transcript was replaced or mutated concurrently while recording authorized prompt messages.".to_owned();
+                lock(&self.inner.state).error_message = reason.clone();
+                let mut blocked = self.error_message(&reason);
+                blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                let mut turn_end = Event::kind(EventKind::TurnEnd);
+                turn_end.message = Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                self.emit(&turn_end);
+                new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                return (new_messages, Some(reason));
+            }
+            binding.trailing_users_digest = expected_initial_digest;
+            lock(&self.inner.state).last_turn_validated_binding = Some(binding.clone());
+            validated_generation = Some(initial_pre_gen);
         }
         // A message steered while the prompt was being submitted rides along
         // with it rather than waiting for the first response.
@@ -1672,9 +3555,91 @@ impl Agent {
                     }
                     self.emit(&Event::kind(EventKind::TurnStart));
                 }
+                // R10-01 (Round 15/16/17) + R10-08: Run `before_executor_send` BEFORE EVERY
+                // `request_assistant` call WITH the complete logical turn's originating + trailing
+                // user messages AND invalidate any local `last_validated_binding` if `set_context`
+                // bumped `state.generation` or cleared `state.last_turn_validated_binding` in a
+                // post-tool `ToolResult` or `TurnEnd` callback!
+                let (loop_pre_gen, loop_sid, expected_loop_digest) = {
+                    let state = lock(&self.inner.state);
+                    let sid = state.session_id.clone();
+                    if validated_generation != Some(state.generation)
+                        || state.last_turn_validated_binding.is_none()
+                    {
+                        last_validated_binding = None;
+                        validated_generation = None;
+                    }
+                    let existing_trailing = collect_trailing_users(&state.messages);
+                    let originating = collect_originating_turn_users(&state.messages);
+                    let pre_len = state.messages.len();
+                    let exp_digest = expected_logical_digest(
+                        &sid,
+                        &originating,
+                        &existing_trailing,
+                        pre_len,
+                        &pending,
+                    );
+                    let tx_gen = state.generation;
+                    drop(state);
+                    // Round 17 P1 fix: clone hook BEFORE `if let` so mutex drops before callback/TurnEnd!
+                    let loop_send_hook = lock(&self.inner.before_executor_send).clone();
+                    if let Some(hook) = loop_send_hook {
+                        let loop_batch = PendingSendBatch {
+                            session_id: sid.clone(),
+                            existing_trailing_users: existing_trailing,
+                            originating_turn_users: originating,
+                            new_messages: pending.clone(),
+                            pre_append_len: pre_len,
+                            prior_validated: last_validated_binding.clone(),
+                        };
+                        match hook(&loop_batch, &cancellation) {
+                            Ok(binding) => {
+                                last_validated_binding = Some(binding);
+                            }
+                            Err(reason) => {
+                                lock(&self.inner.state).error_message = reason.clone();
+                                let mut blocked = self.error_message(&reason);
+                                blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                                let mut turn_end = Event::kind(EventKind::TurnEnd);
+                                turn_end.message =
+                                    Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                                self.emit(&turn_end);
+                                new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                                return (new_messages, Some(reason));
+                            }
+                        }
+                    }
+                    (tx_gen, sid, exp_digest)
+                };
                 for message in pending.drain(..) {
                     self.record_message(message.clone());
                     new_messages.push(message);
+                }
+                if let Some(ref mut binding) = last_validated_binding {
+                    let (live_gen, live_sid, live_digest) = {
+                        let state = lock(&self.inner.state);
+                        let sid = state.session_id.clone();
+                        let logical = collect_logical_turn_users(&state.messages);
+                        let digest = trailing_users_digest(&sid, &logical);
+                        (state.generation, sid, digest)
+                    };
+                    if live_gen != loop_pre_gen
+                        || live_sid != loop_sid
+                        || live_digest != expected_loop_digest
+                    {
+                        let reason = "Executor request blocked: transcript was replaced or mutated concurrently while recording turn messages.".to_owned();
+                        lock(&self.inner.state).error_message = reason.clone();
+                        let mut blocked = self.error_message(&reason);
+                        blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                        let mut turn_end = Event::kind(EventKind::TurnEnd);
+                        turn_end.message = Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                        self.emit(&turn_end);
+                        new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                        return (new_messages, Some(reason));
+                    }
+                    binding.trailing_users_digest = expected_loop_digest;
+                    lock(&self.inner.state).last_turn_validated_binding = Some(binding.clone());
+                    validated_generation = Some(loop_pre_gen);
                 }
 
                 let assistant = if cancellation.is_cancelled() {
@@ -1682,7 +3647,127 @@ impl Agent {
                     aborted.stop_reason = stream::STOP_ABORTED.to_owned();
                     aborted
                 } else {
-                    self.request_assistant(cancellation.clone())
+                    // Run `before_request` (tool refresh) BEFORE freezing the exact request
+                    // snapshot and verifying admission/budget so NO mutation can slip between
+                    // authorization binding verification and `responder(...)` (R10-01 Round 15/16)!
+                    let before_request = lock(&self.inner.before_request).clone();
+                    if let Some(hook) = before_request {
+                        let model = lock(&self.inner.state).model.clone();
+                        let _ = catch_unwind(AssertUnwindSafe(|| hook(&model, &cancellation)));
+                    }
+                    let (
+                        req_model,
+                        req_context,
+                        req_thinking,
+                        req_auth,
+                        req_session_id,
+                        req_trailing_digest,
+                        req_gen,
+                    ) = {
+                        let s = lock(&self.inner.state);
+                        let sid = s.session_id.clone();
+                        let logical = collect_logical_turn_users(&s.messages);
+                        let digest = trailing_users_digest(&sid, &logical);
+                        (
+                            s.model.clone(),
+                            llm::Context {
+                                system_prompt: s.system_prompt.clone(),
+                                messages: s.messages.clone(),
+                                tools: s.tools.iter().map(Tool::llm_tool).collect(),
+                            },
+                            s.thinking_level.clone(),
+                            s.required_auth,
+                            sid,
+                            digest,
+                            s.generation,
+                        )
+                    };
+                    if let Some(ref binding) = last_validated_binding
+                        && (req_gen != loop_pre_gen
+                            || req_session_id != loop_sid
+                            || binding.trailing_users_digest != req_trailing_digest)
+                    {
+                        let reason = "Executor request blocked: transcript or session changed concurrently between authorization and provider admission.".to_owned();
+                        lock(&self.inner.state).error_message = reason.clone();
+                        let mut blocked = self.error_message(&reason);
+                        blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                        let mut turn_end = Event::kind(EventKind::TurnEnd);
+                        turn_end.message = Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                        self.emit(&turn_end);
+                        new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                        return (new_messages, Some(reason));
+                    }
+                    // R10-01 + R11-02: Verify mission authorization revision binding AND reserve
+                    // executor/audit/specialist request budget immediately before EVERY
+                    // `request_assistant` send (including post-tool continuations inside one turn!)
+                    // and settle usage atomically upon return!
+                    // Round 17 P1 fix: clone hook BEFORE `if let` so mutex drops before hook/TurnEnd!
+                    let req_hook_opt = lock(&self.inner.before_provider_request).clone();
+                    let request_lease = if let Some(req_hook) = req_hook_opt {
+                        match req_hook(
+                            &req_model,
+                            req_auth,
+                            last_validated_binding.as_ref(),
+                            &req_session_id,
+                            &cancellation,
+                        ) {
+                            Ok(lease) => Some(lease),
+                            Err(reason) => {
+                                lock(&self.inner.state).error_message = reason.clone();
+                                let mut blocked = self.error_message(&reason);
+                                blocked.stop_reason = stream::STOP_ABORTED.to_owned();
+                                let mut turn_end = Event::kind(EventKind::TurnEnd);
+                                turn_end.message =
+                                    Some(llm::Message::Assistant(Box::new(blocked.clone())));
+                                self.emit(&turn_end);
+                                new_messages.push(llm::Message::Assistant(Box::new(blocked)));
+                                return (new_messages, Some(reason));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let req_accounting_provider = req_model.provider.clone();
+                    let req_accounting_model = req_model.id.clone();
+                    let mut msg = self.request_assistant_with_snapshot(
+                        req_model,
+                        req_context,
+                        req_thinking,
+                        req_auth,
+                        req_session_id,
+                        cancellation.clone(),
+                    );
+                    if let Some(lease) = request_lease {
+                        // R24-P1-01: Stamp canonical logical `(provider, model)` matching the
+                        // executor accounting lease/journal so gateway-routed wire model rewrites
+                        // (e.g., Aperture `claude` -> `anthropic/claude`) reconcile identically!
+                        msg.accounting_provider = Some(req_accounting_provider);
+                        msg.accounting_model = Some(req_accounting_model);
+                        if let Some(att_id) = lease.attempt_id() {
+                            msg.accounting_attempt_id = Some(att_id.to_owned());
+                        }
+                        match lease.settle(&msg.usage) {
+                            Ok(seq_opt) => {
+                                msg.accounting_journal_seq = seq_opt;
+                            }
+                            Err(settle_err) => {
+                                // R11-02: Durable executor attempt journal write failed!
+                                // Stop immediately with non-retryable `STOP_ABORTED` so
+                                // `turns::run_message` NEVER strips the attempt or retries
+                                // without durable accounting!
+                                lock(&self.inner.state).error_message = settle_err.clone();
+                                msg.stop_reason = stream::STOP_ABORTED.to_owned();
+                                msg.error_message = settle_err.clone();
+                                self.record_message(llm::Message::Assistant(Box::new(msg.clone())));
+                                new_messages.push(llm::Message::Assistant(Box::new(msg.clone())));
+                                let mut turn_end = Event::kind(EventKind::TurnEnd);
+                                turn_end.message = Some(llm::Message::Assistant(Box::new(msg)));
+                                self.emit(&turn_end);
+                                return (new_messages, Some(settle_err));
+                            }
+                        }
+                    }
+                    msg
                 };
                 let is_terminal = matches!(
                     assistant.stop_reason.as_str(),
@@ -1722,7 +3807,7 @@ impl Agent {
                 // already-cancelled run a wasted round trip and a spurious
                 // empty assistant message.
                 if is_terminal || cancellation.is_cancelled() {
-                    return new_messages;
+                    return (new_messages, None);
                 }
                 last_turn = turn_end
                     .message
@@ -1743,7 +3828,9 @@ impl Agent {
             }
             pending = follow_ups;
         }
-        new_messages
+        // Clear retained turn binding once the logical turn has completed cleanly without error.
+        lock(&self.inner.state).last_turn_validated_binding = None;
+        (new_messages, None)
     }
 
     fn prepare_next_turn(&self, turn: &CompletedTurn<'_>) {
@@ -1758,26 +3845,15 @@ impl Agent {
         }
     }
 
-    fn request_assistant(&self, cancellation: CancellationToken) -> llm::AssistantMessage {
-        let before_request = lock(&self.inner.before_request).clone();
-        if let Some(hook) = before_request {
-            let model = lock(&self.inner.state).model.clone();
-            // A hook that panics costs the request what it would have
-            // added, not the run.
-            let _ = catch_unwind(AssertUnwindSafe(|| hook(&model, &cancellation)));
-        }
-        let (model, context, thinking_level) = {
-            let state = lock(&self.inner.state);
-            (
-                state.model.clone(),
-                llm::Context {
-                    system_prompt: state.system_prompt.clone(),
-                    messages: state.messages.clone(),
-                    tools: state.tools.iter().map(Tool::llm_tool).collect(),
-                },
-                state.thinking_level.clone(),
-            )
-        };
+    fn request_assistant_with_snapshot(
+        &self,
+        model: llm::Model,
+        context: llm::Context,
+        thinking_level: String,
+        required_auth: Option<crate::catalog::AuthMechanism>,
+        session_id: String,
+        cancellation: CancellationToken,
+    ) -> llm::AssistantMessage {
         let event_agent = self.clone();
         let assistant_event_listener: AssistantEventListener = Arc::new(move |event| {
             event_agent.forward_assistant_event(event);
@@ -1799,16 +3875,21 @@ impl Agent {
                         max_tokens: None,
                         tool_choice: None,
                         cache_retention: self.inner.cache_retention,
-                        session_id: self.inner.session_id.get(),
+                        session_id,
                         assistant_event_listener: Some(assistant_event_listener),
-                        required_auth: None,
+                        required_auth,
                         has_steering: Some(has_steering),
                     },
                 )
             })
         }));
         match response {
-            Ok(Ok(message)) => message,
+            Ok(Ok(mut message)) => {
+                if message.auth_mechanism.is_none() {
+                    message.auth_mechanism = required_auth.map(|m| m.as_str().to_owned());
+                }
+                message
+            }
             Ok(Err(error)) => self.error_message(&error),
             Err(_) => self.error_message("provider streamer panicked"),
         }
@@ -1847,7 +3928,30 @@ impl Agent {
         let external = lock(&self.inner.external_tools).clone();
         let mut prepared = Vec::new();
         let mut outcomes = Vec::new();
-        let sequential = self.inner.tool_execution == ToolExecutionMode::Sequential
+        let is_file_edit_tool = |name: &str| {
+            let low = name.to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "write"
+                    | "edit"
+                    | "multiedit"
+                    | "notebookedit"
+                    | "patch"
+                    | "apply_patch"
+                    | "create_file"
+                    | "write_file"
+                    | "edit_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            ) || low.ends_with("_write")
+                || low.ends_with("_edit")
+                || low.ends_with("_multiedit")
+                || low.contains("file_change")
+                || low.contains("filechange")
+        };
+        let has_batched_edits = calls.len() > 1 && calls.iter().any(|c| is_file_edit_tool(&c.name));
+        let sequential = has_batched_edits
+            || self.inner.tool_execution == ToolExecutionMode::Sequential
             || calls.iter().any(|call| {
                 // A call an outside agent made is its family's, whatever
                 // tool of this session shares its name.
@@ -1857,24 +3961,48 @@ impl Agent {
                     .or_else(|| tools.iter().find(|tool| tool.name == call.name))
                     .is_some_and(|tool| tool.execution_mode == Some(ToolExecutionMode::Sequential))
             });
-        for (index, call) in calls.into_iter().enumerate() {
-            self.tool_started(&call);
-            match prepare_tool_call(&tools, &external, call) {
-                Ok(prepared_call) => prepared.push((index, prepared_call)),
-                Err(outcome) => {
-                    self.tool_ended(&outcome);
-                    outcomes.push((index, *outcome));
-                }
-            }
-        }
 
         if sequential {
-            for (index, prepared_call) in prepared {
-                let outcome = self.execute_prepared_tool(prepared_call, cancellation.clone());
-                self.tool_ended(&outcome);
-                outcomes.push((index, outcome));
+            // B01: Emit `tool_started` IMMEDIATELY before executing EACH sequential tool call
+            // (never batching all starts upfront!) so pre-edit ownership checks validate the
+            // actual on-disk preimage right before each mutation!
+            for (index, call) in calls.into_iter().enumerate() {
+                self.tool_started(&call);
+                match prepare_tool_call(&tools, &external, call) {
+                    Ok(prepared_call) => {
+                        let outcome =
+                            self.execute_prepared_tool(prepared_call, cancellation.clone());
+                        self.tool_ended(&outcome);
+                        outcomes.push((index, outcome));
+                    }
+                    Err(outcome) => {
+                        self.tool_ended(&outcome);
+                        outcomes.push((index, *outcome));
+                    }
+                }
             }
         } else {
+            for (index, call) in calls.into_iter().enumerate() {
+                self.tool_started(&call);
+                match prepare_tool_call(&tools, &external, call) {
+                    Ok(prepared_call) => prepared.push((index, prepared_call)),
+                    Err(outcome) => {
+                        self.tool_ended(&outcome);
+                        outcomes.push((index, *outcome));
+                    }
+                }
+            }
+            struct ParallelToolThreadGuard {
+                agent: Agent,
+                tid: ThreadId,
+            }
+            impl Drop for ParallelToolThreadGuard {
+                fn drop(&mut self) {
+                    lock(&self.agent.inner.state)
+                        .active_run_threads
+                        .remove(&self.tid);
+                }
+            }
             let mut handles = Vec::new();
             for (index, prepared_call) in prepared {
                 let agent = self.clone();
@@ -1882,6 +4010,15 @@ impl Agent {
                 handles.push((
                     index,
                     thread::spawn(move || {
+                        // R24-P1-02: Register this worker thread so listeners on `ToolExecutionUpdate`
+                        // / `ToolExecutionEnd` calling `wait_for_idle()` return immediately instead
+                        // of deadlocking against the run owner's `handle.join()`!
+                        let tid = thread::current().id();
+                        lock(&agent.inner.state).active_run_threads.insert(tid);
+                        let _run_thread_guard = ParallelToolThreadGuard {
+                            agent: agent.clone(),
+                            tid,
+                        };
                         let outcome = agent.execute_prepared_tool(prepared_call, cancellation);
                         agent.tool_ended(&outcome);
                         outcome
@@ -1975,34 +4112,58 @@ impl Agent {
     }
 
     fn record_message(&self, message: llm::Message) {
-        let assistant_was_streamed = {
+        let Some(assistant_was_streamed) = ({
             let mut state = lock(&self.inner.state);
-            let assistant_was_streamed = matches!(&message, llm::Message::Assistant(_))
-                && matches!(state.streaming_message, Some(StreamingMessage::Partial(_)));
-            state.streaming_message = Some(StreamingMessage::Whole(message.clone()));
-            assistant_was_streamed
+            if let Some(expected_gen) = state.active_run_session_generation
+                && state.session_generation != expected_gen
+            {
+                // R25-P1-06: Session changed asynchronously; refuse to record a stale
+                // message into another session's history or recorder!
+                state.streaming_message = None;
+                None
+            } else {
+                let assistant_was_streamed = matches!(&message, llm::Message::Assistant(_))
+                    && matches!(state.streaming_message, Some(StreamingMessage::Partial(_)));
+                state.streaming_message = Some(StreamingMessage::Whole(message.clone()));
+                Some(assistant_was_streamed)
+            }
+        }) else {
+            return;
         };
         let mut event = Event::kind(EventKind::MessageStart);
         event.message = Some(message);
         if !assistant_was_streamed {
             self.emit(&event);
         }
-        {
+        let committed_sid = {
             let mut state = lock(&self.inner.state);
-            let message = event
-                .message
-                .as_ref()
-                .expect("the recorded message was just attached");
-            state.messages.push(message.clone());
-            state.streaming_message = None;
-            if let llm::Message::Assistant(assistant) = message
-                && !assistant.error_message.is_empty()
+            if let Some(expected_gen) = state.active_run_session_generation
+                && state.session_generation != expected_gen
             {
-                state.error_message = assistant.error_message.clone();
+                state.streaming_message = None;
+                None
+            } else {
+                let message = event
+                    .message
+                    .as_ref()
+                    .expect("the recorded message was just attached");
+                state.messages.push(message.clone());
+                state.streaming_message = None;
+                if let llm::Message::Assistant(assistant) = message
+                    && !assistant.error_message.is_empty()
+                {
+                    state.error_message = assistant.error_message.clone();
+                }
+                Some(state.session_id.clone())
             }
-        }
+        };
+        let Some(origin_sid) = committed_sid else {
+            return;
+        };
         event.kind = EventKind::MessageEnd;
         event.assistant_was_streamed = assistant_was_streamed;
+        event.session_id = origin_sid;
+        event.session_id_captured = true;
         self.emit(&event);
     }
 
@@ -2053,6 +4214,66 @@ impl Agent {
     }
 
     fn emit(&self, event: &Event) {
+        let mut stamped = event.clone();
+        // R31-P1-04: ONLY fill in the fallback live session ID when the producer did NOT already
+        // capture an originating session ID (preserving explicitly empty `""` origins so events
+        // created before/without a session are NEVER misattributed to a later attached session!).
+        if !stamped.session_id_captured && stamped.session_id.is_empty() {
+            stamped.session_id = self.inner.session_id.get();
+            stamped.session_id_captured = true;
+        }
+        let tid = std::thread::current().id();
+        {
+            let mut map = lock(&self.inner.event_deferrals);
+            if let Some(state) = map.get_mut(&tid) {
+                if let Some(&top_guard_id) = state.active_guards.last() {
+                    state.entries.push(DeferredEntry {
+                        owner_guard_id: Some(top_guard_id),
+                        event: stamped,
+                    });
+                    return;
+                }
+                if state.flushing {
+                    state.flush_queue.push_back(stamped);
+                    return;
+                }
+            }
+        }
+        self.emit_immediate(&stamped);
+    }
+
+    /// R31-P1-04: Drains the current thread's FIFO `flush_queue` one event at a time strictly
+    /// outside `event_deferrals`, ensuring reentrant listener emissions append at the back and
+    /// NEVER overtake buffered events (`[A, B, C]`, never `[A, C, B]`)!
+    fn drain_thread_flush_queue(&self, thread_id: ThreadId) {
+        let _cleanup = FlushQueueCleanupGuard {
+            inner: Arc::clone(&self.inner),
+            thread_id,
+        };
+        loop {
+            let next_event = {
+                let mut map = lock(&self.inner.event_deferrals);
+                let ev = map
+                    .get_mut(&thread_id)
+                    .and_then(|state| state.flush_queue.pop_front());
+                if ev.is_none()
+                    && let Some(state) = map.get_mut(&thread_id)
+                {
+                    state.flushing = false;
+                    if state.active_guards.is_empty() && state.entries.is_empty() {
+                        map.remove(&thread_id);
+                    }
+                }
+                ev
+            };
+            let Some(ev) = next_event else {
+                break;
+            };
+            self.emit_immediate(&ev);
+        }
+    }
+
+    fn emit_immediate(&self, event: &Event) {
         let listeners = lock(&self.inner.listeners)
             .values()
             .cloned()

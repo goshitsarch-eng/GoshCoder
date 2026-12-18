@@ -31,7 +31,7 @@
 //! strand every loop the CLI starts.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error as StdError,
     fmt,
     fs::{self, File, OpenOptions},
@@ -39,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -270,6 +270,23 @@ pub struct LoopState {
     /// gate still held the loop open; persisted so a restart does not lose it.
     #[serde(rename = "claimedIteration", skip_serializing_if = "Option::is_none")]
     pub claimed_iteration: Option<u64>,
+    /// R36-P0-10: Auto Mode transaction ID that created this loop, allowing rollback and crash
+    /// recovery to delete ONLY a loop proven to belong to that specific interrupted creation.
+    #[serde(rename = "createdByTxId", skip_serializing_if = "Option::is_none")]
+    pub created_by_tx_id: Option<String>,
+    /// R37-P0-08 + R37-P0-09 + R37-P1-10: Unique per-creation instance identity allowing rollback
+    /// and recovery compensation to reject loops replaced concurrently under the same name.
+    #[serde(rename = "loopInstanceId", skip_serializing_if = "Option::is_none")]
+    pub loop_instance_id: Option<String>,
+    /// R49A2-F06: True when this Ralph loop was created by Auto Mode so its automated iterations
+    /// carry `internal_auto_continuation` provenance and suspend cleanly upon switching to Manual
+    /// mode (leaving independently started manual `/ralph` loops unaffected).
+    #[serde(
+        rename = "autoOwned",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub auto_owned: bool,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +319,12 @@ struct StoredLoopState {
     owner_session_id: String,
     #[serde(rename = "claimedIteration", default)]
     claimed_iteration: Option<u64>,
+    #[serde(rename = "createdByTxId", default)]
+    created_by_tx_id: Option<String>,
+    #[serde(rename = "loopInstanceId", default)]
+    loop_instance_id: Option<String>,
+    #[serde(rename = "autoOwned", default)]
+    auto_owned: bool,
 }
 
 impl<'de> Deserialize<'de> for LoopState {
@@ -315,6 +338,7 @@ impl<'de> Deserialize<'de> for LoopState {
         } else {
             LoopStatus::Paused
         });
+        let auto_owned = stored.auto_owned || stored.created_by_tx_id.is_some();
         let mut state = Self {
             name: stored.name,
             task_file: stored.task_file,
@@ -330,6 +354,9 @@ impl<'de> Deserialize<'de> for LoopState {
             last_reflection_at: stored.last_reflection_at,
             owner_session_id: stored.owner_session_id,
             claimed_iteration: stored.claimed_iteration,
+            created_by_tx_id: stored.created_by_tx_id,
+            loop_instance_id: stored.loop_instance_id,
+            auto_owned,
         };
         state.normalize();
         Ok(state)
@@ -337,6 +364,10 @@ impl<'de> Deserialize<'de> for LoopState {
 }
 
 impl LoopState {
+    /// R49A2-F06: Returns true when this loop was created and owned by Auto Mode.
+    pub fn is_auto_owned(&self) -> bool {
+        self.auto_owned || self.created_by_tx_id.is_some()
+    }
     /// Mirrors the old `active` field from the authoritative lifecycle status.
     pub fn normalize(&mut self) {
         self.active = self.status == LoopStatus::Active;
@@ -661,6 +692,22 @@ impl Store {
     /// A detached store owns nothing; it reports the workspace's most
     /// recently updated active loop and changes nothing.
     pub fn current(&self) -> Result<Option<LoopState>> {
+        if self.session_id().is_none() {
+            let active = self
+                .list(false)?
+                .into_iter()
+                .filter(|state| state.status == LoopStatus::Active)
+                .collect();
+            return Ok(self.most_recent(active)?.map(|(state, _)| state));
+        }
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            self.set_current(None);
+            return Ok(None);
+        };
+        self.current_unlocked()
+    }
+
+    fn current_unlocked(&self) -> Result<Option<LoopState>> {
         let Some(session) = self.session_id() else {
             let active = self
                 .list(false)?
@@ -691,7 +738,7 @@ impl Store {
             .partition(|state| state.owner_session_id == session);
         if let Some((chosen, mut older)) = self.most_recent(owned)? {
             for state in &mut older {
-                self.pause(state)?;
+                self.pause_unlocked(state)?;
             }
             self.set_current(Some(chosen.name.clone()));
             return Ok(Some(chosen));
@@ -711,16 +758,53 @@ impl Store {
         Ok(None)
     }
 
+    /// R37-P0-08: Read-only lookup of the active loop ALREADY owned by this live session without
+    /// mutating `.ralph/` or claiming explicitly unowned (`""`) loops on disk.
+    pub fn current_owned_readonly(&self) -> Result<Option<LoopState>> {
+        let Some(session) = self.session_id() else {
+            return Ok(None);
+        };
+        let cached = lock(self.current.as_ref()).clone();
+        if let Some(name) = cached
+            && let Some(state) = self.load(&name, false)?
+            && state.status == LoopStatus::Active
+            && state.owner_session_id == session
+        {
+            return Ok(Some(state));
+        }
+        let owned: Vec<_> = self
+            .list(false)?
+            .into_iter()
+            .filter(|state| state.status == LoopStatus::Active && state.owner_session_id == session)
+            .collect();
+        Ok(self.most_recent(owned)?.map(|(state, _)| state))
+    }
+
+    /// R39-P0-08: Universally non-mutating current-loop observation for status/reporting callers
+    /// (returns this session's owned active loop for live sessions, or most recent active loop for
+    /// detached CLI inspection, NEVER claiming unowned `""` loops or writing `.ralph/`).
+    pub fn current_readonly(&self) -> Result<Option<LoopState>> {
+        if self.session_id().is_none() {
+            let active = self
+                .list(false)?
+                .into_iter()
+                .filter(|state| state.status == LoopStatus::Active)
+                .collect();
+            return Ok(self.most_recent(active)?.map(|(state, _)| state));
+        }
+        self.current_owned_readonly()
+    }
+
     /// Alias for command handlers that call the lifecycle action `status`.
     pub fn status(&self) -> Result<Option<LoopState>> {
-        self.current()
+        self.current_readonly()
     }
 
     /// The named loop, or this session's current loop without a name.
     pub fn status_of(&self, name: Option<&str>) -> Result<Option<LoopState>> {
         match name {
             Some(name) => self.named(name).map(Some),
-            None => self.current(),
+            None => self.current_readonly(),
         }
     }
 
@@ -742,11 +826,53 @@ impl Store {
     /// Transfers an active Ralph loop's session ownership to `new_session_id`
     /// without resetting iteration count, claimed completion, or budgets.
     pub fn transfer_ownership(&self, name: &str, new_session_id: &str) -> Result<LoopState> {
-        let mut state = self.named(name)?;
+        self.transfer_ownership_checked(name, new_session_id, None, None)
+    }
+
+    /// R38-P0-05 + R39-P0-10: Transfers Ralph loop ownership under the shared workspace lock only
+    /// after verifying optional expected owner, instance identity, status, and iteration against
+    /// the live persisted state.
+    pub fn transfer_ownership_checked(
+        &self,
+        name: &str,
+        new_session_id: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+    ) -> Result<LoopState> {
+        self.transfer_ownership_checked_full(
+            name,
+            new_session_id,
+            expected_owner,
+            expected_loop_instance_id,
+            None,
+            None,
+        )
+    }
+
+    pub fn transfer_ownership_checked_full(
+        &self,
+        name: &str,
+        new_session_id: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+        expected_status: Option<LoopStatus>,
+        expected_iteration: Option<u64>,
+    ) -> Result<LoopState> {
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let mut state = self.named(&name)?;
+        verify_expected_owner_and_instance(&state, expected_owner, expected_loop_instance_id)?;
+        verify_expected_status_and_iteration(&state, expected_status, expected_iteration)?;
         state.owner_session_id = new_session_id.to_owned();
         self.save(&mut state, false)?;
-        if state.status == LoopStatus::Active {
+        if state.status == LoopStatus::Active
+            && self.session_id().as_deref() == Some(new_session_id)
+        {
             self.set_current(Some(state.name.clone()));
+        } else if self.session_id().as_deref() != Some(new_session_id) {
+            self.clear_current_if(&state.name);
         }
         Ok(state)
     }
@@ -755,9 +881,43 @@ impl Store {
     /// phase (such as an independent audit or feature-freeze hardening) without
     /// altering its iteration count, max iterations, reflection cadence, or task.
     pub fn suspend_for_phase(&self, name: &str) -> Result<LoopState> {
-        let mut state = self.named(name)?;
+        self.suspend_for_phase_checked(name, None, None)
+    }
+
+    /// R38-P0-05 + R39-P0-10: Instance-, owner-, status-, and iteration-checked suspension under
+    /// the shared workspace lock.
+    pub fn suspend_for_phase_checked(
+        &self,
+        name: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+    ) -> Result<LoopState> {
+        self.suspend_for_phase_checked_full(
+            name,
+            expected_owner,
+            expected_loop_instance_id,
+            None,
+            None,
+        )
+    }
+
+    pub fn suspend_for_phase_checked_full(
+        &self,
+        name: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+        expected_status: Option<LoopStatus>,
+        expected_iteration: Option<u64>,
+    ) -> Result<LoopState> {
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let mut state = self.named(&name)?;
+        verify_expected_owner_and_instance(&state, expected_owner, expected_loop_instance_id)?;
+        verify_expected_status_and_iteration(&state, expected_status, expected_iteration)?;
         if state.status == LoopStatus::Active {
-            self.pause(&mut state)?;
+            self.pause_unlocked(&mut state)?;
         }
         Ok(state)
     }
@@ -767,6 +927,52 @@ impl Store {
     /// (unlike manual [`Self::resume`], which advances the interrupted iteration
     /// by +1).
     pub fn resume_preserving_iteration(
+        &self,
+        name: &str,
+        new_session_id: &str,
+    ) -> Result<LoopState> {
+        self.resume_preserving_iteration_checked(name, new_session_id, None, None)
+    }
+
+    /// R38-P0-05 + R39-P0-10: Instance-, owner-, status-, and iteration-checked resumption under
+    /// the shared workspace lock.
+    pub fn resume_preserving_iteration_checked(
+        &self,
+        name: &str,
+        new_session_id: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+    ) -> Result<LoopState> {
+        self.resume_preserving_iteration_checked_full(
+            name,
+            new_session_id,
+            expected_owner,
+            expected_loop_instance_id,
+            None,
+            None,
+        )
+    }
+
+    pub fn resume_preserving_iteration_checked_full(
+        &self,
+        name: &str,
+        new_session_id: &str,
+        expected_owner: Option<&str>,
+        expected_loop_instance_id: Option<&str>,
+        expected_status: Option<LoopStatus>,
+        expected_iteration: Option<u64>,
+    ) -> Result<LoopState> {
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let current = self.named(&name)?;
+        verify_expected_owner_and_instance(&current, expected_owner, expected_loop_instance_id)?;
+        verify_expected_status_and_iteration(&current, expected_status, expected_iteration)?;
+        self.resume_preserving_iteration_unlocked(&name, new_session_id)
+    }
+
+    fn resume_preserving_iteration_unlocked(
         &self,
         name: &str,
         new_session_id: &str,
@@ -784,9 +990,311 @@ impl Store {
         state.status = LoopStatus::Active;
         state.owner_session_id = new_session_id.to_owned();
         self.save(&mut state, false)?;
-        self.pause_others_owned_here(&state.name)?;
-        self.set_current(Some(state.name.clone()));
+        if self.session_id().as_deref() == Some(new_session_id) {
+            self.pause_others_owned_here_unlocked(&state.name)?;
+            self.set_current(Some(state.name.clone()));
+        } else {
+            self.clear_current_if(&state.name);
+        }
         Ok(state)
+    }
+
+    /// R37-P0-08 + R37-P0-09 + R37-P1-10 + R38-P0-06 + R39-P0-10: Atomically verifies loop
+    /// existence, instance identity, optional creation transaction identity, non-completed status,
+    /// AND optional expected current `(owner, status, iteration)` BEFORE restoring exact target
+    /// owner + lifecycle status under ONE cross-process Ralph store lock so a failed or superseded
+    /// transaction can NEVER overwrite another session's newer ownership or iteration progress!
+    pub fn compensate_loop_under_lock(
+        &self,
+        name: &str,
+        expected_owner: &str,
+        expected_status: Option<LoopStatus>,
+        expected_loop_instance_id: Option<&str>,
+        expected_created_by_tx_id: Option<&str>,
+    ) -> Result<LoopState> {
+        self.compensate_loop_under_lock_checked(
+            name,
+            expected_owner,
+            expected_status,
+            expected_loop_instance_id,
+            expected_created_by_tx_id,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compensate_loop_under_lock_checked(
+        &self,
+        name: &str,
+        target_owner: &str,
+        target_status: Option<LoopStatus>,
+        expected_loop_instance_id: Option<&str>,
+        expected_created_by_tx_id: Option<&str>,
+        expected_current_owner: Option<&str>,
+        expected_current_status: Option<LoopStatus>,
+        expected_current_iteration: Option<u64>,
+    ) -> Result<LoopState> {
+        let name = checked_name(name)?;
+        let want_inst = expected_loop_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let want_tx = expected_created_by_tx_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if want_tx.is_some() && want_inst.is_none() {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{name}` creation-bound reconciliation is missing expected loop_instance_id; refusing to mutate without instance binding"
+            )));
+        }
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let mut state = self.named(&name)?;
+        if let Some(want_inst) = want_inst
+            && state.loop_instance_id.as_deref().map(str::trim) != Some(want_inst)
+        {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` instance changed concurrently (expected `{want_inst}`; found `{:?}`); refusing to mutate replacement loop",
+                state.name, state.loop_instance_id
+            )));
+        }
+        if let Some(want_tx) = want_tx
+            && state.created_by_tx_id.as_deref().map(str::trim) != Some(want_tx)
+        {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` creation transaction mismatch (expected `{want_tx}`; found `{:?}`); refusing to mutate replacement loop",
+                state.name, state.created_by_tx_id
+            )));
+        }
+        if state.status == LoopStatus::Completed
+            && matches!(target_status, Some(LoopStatus::Active | LoopStatus::Paused))
+        {
+            return Err(RalphError::CompletedLoop(state.name));
+        }
+        // R39-P0-10: Distinguish three exact states under the store lock:
+        // 1. Already matches exact desired post-compensation `(target_owner, target_status, iter)`
+        //    (e.g. crash before forward op ran) -> idempotent no-op without mutating disk!
+        // 2. Matches exact expected post-forward `(expected_current_owner, expected_current_status,
+        //    expected_current_iteration)` -> safe to revert!
+        // 3. Otherwise (another session superseded ownership or advanced iteration!) -> FAIL CLOSED
+        //    without overwriting the newer owner!
+        let iter_matches =
+            expected_current_iteration.is_none_or(|exp_iter| state.iteration == exp_iter);
+        let already_in_target_state = state.owner_session_id == target_owner
+            && target_status.is_none_or(|want| state.status == want)
+            && iter_matches;
+        if already_in_target_state {
+            if state.status == LoopStatus::Active
+                && self.session_id().as_deref() == Some(target_owner)
+            {
+                self.set_current(Some(state.name.clone()));
+            } else if self.session_id().as_deref() != Some(target_owner) {
+                self.clear_current_if(&state.name);
+            }
+            return Ok(state);
+        }
+        if let Some(exp_cur_owner) = expected_current_owner
+            && state.owner_session_id != exp_cur_owner
+            && state.owner_session_id != target_owner
+        {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` owner was superseded before compensation (expected current owner `{exp_cur_owner}` or `{target_owner}`; found `{}`); refusing to overwrite newer owner",
+                state.name, state.owner_session_id
+            )));
+        }
+        if let Some(exp_cur_status) = expected_current_status
+            && state.status != exp_cur_status
+        {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` status changed concurrently before compensation (expected current status `{exp_cur_status:?}`; found `{:?}`); refusing to overwrite",
+                state.name, state.status
+            )));
+        }
+        if let Some(exp_iter) = expected_current_iteration
+            && state.iteration != exp_iter
+        {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` iteration advanced concurrently before compensation (expected iteration {exp_iter}; found {}); refusing to overwrite newer progress",
+                state.name, state.iteration
+            )));
+        }
+        match target_status {
+            Some(LoopStatus::Active) => {
+                let _ = self.resume_preserving_iteration_unlocked(&state.name, target_owner)?;
+            }
+            Some(LoopStatus::Paused) => {
+                if state.status == LoopStatus::Active {
+                    self.pause_unlocked(&mut state)?;
+                }
+                if state.owner_session_id != target_owner {
+                    state.owner_session_id = target_owner.to_owned();
+                    self.save(&mut state, false)?;
+                }
+                self.clear_current_if(&state.name);
+            }
+            _ => {
+                if state.owner_session_id != target_owner {
+                    state.owner_session_id = target_owner.to_owned();
+                    self.save(&mut state, false)?;
+                }
+                if state.status == LoopStatus::Active
+                    && self.session_id().as_deref() == Some(target_owner)
+                {
+                    self.set_current(Some(state.name.clone()));
+                } else if self.session_id().as_deref() != Some(target_owner) {
+                    self.clear_current_if(&state.name);
+                }
+            }
+        }
+        let verified = self.named(&name)?;
+        let owner_ok = verified.owner_session_id == target_owner;
+        let status_ok = target_status.is_none_or(|want| verified.status == want);
+        let inst_ok = want_inst
+            .is_none_or(|want| verified.loop_instance_id.as_deref().map(str::trim) == Some(want));
+        let tx_ok = want_tx
+            .is_none_or(|want| verified.created_by_tx_id.as_deref().map(str::trim) == Some(want));
+        if !owner_ok || !status_ok || !inst_ok || !tx_ok {
+            return Err(RalphError::InvalidState(format!(
+                "Ralph loop `{}` failed post-compensation verification (owner={:?} expected={:?}, status={:?} expected={:?})",
+                verified.name,
+                verified.owner_session_id,
+                target_owner,
+                verified.status,
+                target_status
+            )));
+        }
+        Ok(verified)
+    }
+
+    /// R41B-F5-1: Read-only inspection under the store lock that verifies whether a pending Ralph
+    /// reconciliation obligation has genuinely been superseded, replaced, completed, or deleted
+    /// outside the interrupted mission (returning `Ok(reason)`), or still matches the expected
+    /// uncompensated state (returning `Err` so operators use automatic `/auto resume` recovery
+    /// instead of bypassing legitimate compensation). Never modifies `.ralph/`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_superseded_reconciliation_under_lock(
+        &self,
+        name: &str,
+        delete_created_loop: bool,
+        target_owner: &str,
+        target_status: Option<LoopStatus>,
+        expected_loop_instance_id: Option<&str>,
+        expected_created_by_tx_id: Option<&str>,
+        expected_current_owner: Option<&str>,
+        expected_current_status: Option<LoopStatus>,
+        expected_current_iteration: Option<u64>,
+    ) -> Result<String> {
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Ok(format!("Ralph loop `{name}` no longer exists on disk"));
+        };
+        let state = match self.named(&name) {
+            Ok(s) => s,
+            Err(RalphError::NotFound(_)) => {
+                // R42B-5B: When a delete-created obligation has no `.state.json` yet, check for a
+                // matching `.tx-create.json` partial-creation manifest so automatic `/auto resume`
+                // cleans up `<name>.md` + manifest instead of stranding orphan files!
+                if delete_created_loop
+                    && let Some(exp_tx) = expected_created_by_tx_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Ok(Some(dir)) = self.existing_store_dir(false)
+                {
+                    let want_inst = expected_loop_instance_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let mp = dir.join(format!("{name}.tx-create.json"));
+                    if let Some(manifest) = read_creation_manifest(&mp)?
+                        && manifest.tx_id.trim() == exp_tx
+                        && want_inst.is_none_or(|w| {
+                            manifest.loop_instance_id.is_empty() || manifest.loop_instance_id == w
+                        })
+                    {
+                        return Err(RalphError::InvalidState(format!(
+                            "Ralph loop `{name}` still has a matching partial-creation manifest for tx `{exp_tx}`; run `/auto resume` so automatic recovery cleans up the partial creation"
+                        )));
+                    }
+                }
+                return Ok(format!("Ralph loop `{name}` no longer exists on disk"));
+            }
+            Err(err) => return Err(err),
+        };
+        let want_inst = expected_loop_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let want_tx = expected_created_by_tx_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if delete_created_loop && want_tx.is_none() {
+            return Ok(format!(
+                "Ralph loop `{}` cannot be safely auto-deleted because expected creation transaction provenance is absent",
+                state.name
+            ));
+        }
+        if let Some(exp_inst) = want_inst
+            && state.loop_instance_id.as_deref().map(str::trim) != Some(exp_inst)
+        {
+            return Ok(format!(
+                "Ralph loop `{}` was replaced by a different loop instance (`{:?}` != `{exp_inst}`)",
+                state.name, state.loop_instance_id
+            ));
+        }
+        if let Some(exp_tx) = want_tx
+            && state.created_by_tx_id.as_deref().map(str::trim) != Some(exp_tx)
+        {
+            return Ok(format!(
+                "Ralph loop `{}` belongs to a different creation transaction (`{:?}` != `{exp_tx}`)",
+                state.name, state.created_by_tx_id
+            ));
+        }
+        if state.status == LoopStatus::Completed {
+            return Ok(format!(
+                "Ralph loop `{}` is already completed (iteration {})",
+                state.name, state.iteration
+            ));
+        }
+        let iter_matches =
+            expected_current_iteration.is_none_or(|exp_iter| state.iteration == exp_iter);
+        let already_in_target_state = !delete_created_loop
+            && state.owner_session_id == target_owner
+            && target_status.is_none_or(|want| state.status == want)
+            && iter_matches;
+        if let Some(exp_cur_owner) = expected_current_owner {
+            let owner_superseded = if delete_created_loop {
+                state.owner_session_id != exp_cur_owner
+            } else {
+                state.owner_session_id != exp_cur_owner && state.owner_session_id != target_owner
+            };
+            if owner_superseded {
+                return Ok(format!(
+                    "Ralph loop `{}` owner was superseded (`{}` took ownership; expected `{exp_cur_owner}`)",
+                    state.name, state.owner_session_id
+                ));
+            }
+        }
+        if let Some(exp_cur_status) = expected_current_status
+            && !already_in_target_state
+            && state.status != exp_cur_status
+        {
+            return Ok(format!(
+                "Ralph loop `{}` status changed independently (`{:?}` != expected `{exp_cur_status:?}`)",
+                state.name, state.status
+            ));
+        }
+        if let Some(exp_iter) = expected_current_iteration
+            && state.iteration != exp_iter
+        {
+            return Ok(format!(
+                "Ralph loop `{}` progressed independently to iteration {} (expected {exp_iter})",
+                state.name, state.iteration
+            ));
+        }
+        Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` still matches the expected uncompensated state (owner `{}`, status `{:?}`, iteration {}); run `/auto resume` to reconcile it automatically instead of accepting supersession",
+            state.name, state.owner_session_id, state.status, state.iteration
+        )))
     }
 
     /// Splits `states` into the one whose state file changed last and the
@@ -822,8 +1330,8 @@ impl Store {
 
     /// Pauses the other active loops this session owns, so one session runs
     /// one loop (upstream `pauseOtherOwnedLoops`). A detached store owns
-    /// none.
-    fn pause_others_owned_here(&self, keep: &str) -> Result<()> {
+    /// none. Caller must hold `_store_lock`.
+    fn pause_others_owned_here_unlocked(&self, keep: &str) -> Result<()> {
         let Some(session) = self.session_id() else {
             return Ok(());
         };
@@ -832,7 +1340,7 @@ impl Store {
                 && state.status == LoopStatus::Active
                 && state.owner_session_id == session
             {
-                self.pause(&mut state)?;
+                self.pause_unlocked(&mut state)?;
             }
         }
         Ok(())
@@ -840,9 +1348,85 @@ impl Store {
 
     /// Starts a new active loop and writes its task and state files.
     pub fn start(&self, name: &str, task_content: &str, options: LoopOptions) -> Result<LoopState> {
+        self.start_with_tx_and_instance_id(name, task_content, options, None, None)
+    }
+
+    /// R36-P0-10 + R37-P0-09 + R37-P1-09: Starts a new active loop under the shared cross-process
+    /// Ralph store lock, stamping both `created_by_tx_id` and a unique `loop_instance_id`, writing
+    /// a durable `<name>.tx-create.json` manifest BEFORE `<name>.md` (so crashes before
+    /// `<name>.state.json` remain cleanly recoverable!), and rejecting unexpected preexisting task
+    /// files without a completed loop state.
+    pub fn start_with_tx_id(
+        &self,
+        name: &str,
+        task_content: &str,
+        options: LoopOptions,
+        created_by_tx_id: Option<String>,
+    ) -> Result<LoopState> {
+        self.start_with_tx_and_instance_id(name, task_content, options, created_by_tx_id, None)
+    }
+
+    /// R38-P0-06: Starts a new active loop with an optional caller-preallocated `loop_instance_id`
+    /// persisted identically in both `<name>.tx-create.json` and `<name>.state.json` so crash
+    /// recovery and rollback bind deterministically to the exact created instance.
+    pub fn start_with_tx_and_instance_id(
+        &self,
+        name: &str,
+        task_content: &str,
+        options: LoopOptions,
+        created_by_tx_id: Option<String>,
+        loop_instance_id: Option<String>,
+    ) -> Result<LoopState> {
+        let auto_owned = created_by_tx_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        self.start_with_tx_instance_and_auto_owned(
+            name,
+            task_content,
+            options,
+            created_by_tx_id,
+            loop_instance_id,
+            auto_owned,
+        )
+    }
+
+    /// R49A2-F06: Starts a new active loop explicitly tagged with Auto Mode ownership provenance
+    /// (even when created outside a multi-stage transition transaction).
+    pub fn start_auto_owned_with_tx_and_instance_id(
+        &self,
+        name: &str,
+        task_content: &str,
+        options: LoopOptions,
+        created_by_tx_id: Option<String>,
+        loop_instance_id: Option<String>,
+    ) -> Result<LoopState> {
+        self.start_with_tx_instance_and_auto_owned(
+            name,
+            task_content,
+            options,
+            created_by_tx_id,
+            loop_instance_id,
+            true,
+        )
+    }
+
+    fn start_with_tx_instance_and_auto_owned(
+        &self,
+        name: &str,
+        task_content: &str,
+        options: LoopOptions,
+        created_by_tx_id: Option<String>,
+        loop_instance_id: Option<String>,
+        auto_owned: bool,
+    ) -> Result<LoopState> {
         let name = checked_name(name)?;
         let options = options.validate()?;
-        if let Some(existing) = self.load(&name, false)? {
+        let _store_lock = self.lock_store_io()?;
+        let tx_id_clean = created_by_tx_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let existing_state = self.load(&name, false)?;
+        if let Some(ref existing) = existing_state {
             match existing.status {
                 LoopStatus::Active => return Err(RalphError::AlreadyActive(name)),
                 LoopStatus::Paused => {
@@ -854,7 +1438,30 @@ impl Store {
                 LoopStatus::Completed => {}
             }
         }
+        let dir = self.ensure_store_dir(false)?;
+        let task_path = dir.join(format!("{name}.md"));
+        let manifest_path = dir.join(format!("{name}.tx-create.json"));
+        // R37-P1-09: Reject unexpected preexisting task files when there is no Completed state
+        // record (nor a matching in-flight creation manifest for this same transaction).
+        if existing_state.is_none() && task_path.exists() {
+            let owned_by_same_tx = tx_id_clean.as_deref().is_some_and(|tx| {
+                read_creation_manifest(&manifest_path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.tx_id.trim() == tx)
+            });
+            if !owned_by_same_tx {
+                return Err(RalphError::InvalidState(format!(
+                    "unexpected preexisting Ralph task file {} without a completed loop state; refusing to overwrite",
+                    task_path.display()
+                )));
+            }
+        }
 
+        let loop_instance_id = loop_instance_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let mut state = LoopState {
             name: name.clone(),
             task_file: self.relative_task_file(&name, false),
@@ -874,21 +1481,48 @@ impl Store {
             last_reflection_at: 0,
             owner_session_id: self.session_id().unwrap_or_default(),
             claimed_iteration: None,
+            created_by_tx_id: tx_id_clean.clone(),
+            loop_instance_id: Some(loop_instance_id.clone()),
+            auto_owned: auto_owned || tx_id_clean.is_some(),
         };
         let task_content = if task_content.is_empty() {
             DEFAULT_TEMPLATE
         } else {
             task_content
         };
+        if let Some(ref tx_id) = tx_id_clean {
+            let manifest = RalphCreationManifest {
+                tx_id: tx_id.clone(),
+                loop_name: name.clone(),
+                loop_instance_id,
+            };
+            let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+                RalphError::InvalidState(format!("serialize creation manifest: {e}"))
+            })?;
+            atomic_write(&manifest_path, &bytes)?;
+        }
         self.write_task(&state, task_content)?;
+        #[cfg(test)]
+        if FAIL_AFTER_RALPH_TASK_WRITE.with(|c| c.replace(false)) {
+            return Err(RalphError::Io(io::Error::other(
+                "injected crash after Ralph task file write before state file write",
+            )));
+        }
         self.save(&mut state, false)?;
-        self.pause_others_owned_here(&name)?;
+        if tx_id_clean.is_some() {
+            let _ = remove_file_if_exists(&manifest_path);
+        }
+        self.pause_others_owned_here_unlocked(&name)?;
         self.set_current(Some(name));
         Ok(state)
     }
 
     /// Advances an active loop. A loop with a positive maximum finishes only
     /// after its last allowed iteration has completed.
+    ///
+    /// R38-P0-05: Serialized under the workspace Ralph lock with instance,
+    /// owner, status, and iteration verification against persisted state so a
+    /// stale writer can never overwrite a concurrently replaced or mutated loop.
     pub fn advance(&self, state: &mut LoopState) -> Result<Advance> {
         self.validate_state_location(state, false)?;
         if state.status != LoopStatus::Active {
@@ -897,6 +1531,11 @@ impl Store {
                 state.status
             )));
         }
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(state.name.clone()));
+        };
+        let persisted = self.named(&state.name)?;
+        verify_persisted_matches_expected(&persisted, state, true)?;
 
         state.claimed_iteration = None;
         let next = state
@@ -904,7 +1543,7 @@ impl Store {
             .checked_add(1)
             .ok_or(RalphError::IterationOverflow)?;
         if state.max_iterations > 0 && next > state.max_iterations as u64 {
-            self.complete(state)?;
+            self.complete_unlocked(state)?;
             return Ok(Advance {
                 done: true,
                 reflection: false,
@@ -933,7 +1572,7 @@ impl Store {
         let task = match self.read_task(state) {
             Ok(task) => task,
             Err(error) => {
-                self.pause(state)?;
+                self.pause_checked(state)?;
                 return Err(error);
             }
         };
@@ -944,7 +1583,20 @@ impl Store {
     }
 
     /// Marks a loop complete without deleting its task record.
+    ///
+    /// R38-P0-05: Serialized under the workspace Ralph lock with instance,
+    /// owner, status, and iteration verification against persisted state.
     pub fn complete(&self, state: &mut LoopState) -> Result<()> {
+        self.validate_state_location(state, false)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(state.name.clone()));
+        };
+        let persisted = self.named(&state.name)?;
+        verify_persisted_matches_expected(&persisted, state, true)?;
+        self.complete_unlocked(state)
+    }
+
+    fn complete_unlocked(&self, state: &mut LoopState) -> Result<()> {
         self.validate_state_location(state, false)?;
         state.status = LoopStatus::Completed;
         state.claimed_iteration = None;
@@ -957,6 +1609,9 @@ impl Store {
     /// Persists whether completion has been claimed on the current iteration
     /// while an advisory/verification gate holds closure open. No-op when
     /// unchanged.
+    ///
+    /// R38-P0-05: Serialized under the workspace Ralph lock with instance,
+    /// owner, status, and iteration verification against persisted state.
     pub fn set_claimed_iteration(
         &self,
         state: &mut LoopState,
@@ -966,12 +1621,42 @@ impl Store {
             return Ok(());
         }
         self.validate_state_location(state, false)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(state.name.clone()));
+        };
+        let persisted = self.named(&state.name)?;
+        verify_persisted_matches_expected(&persisted, state, true)?;
         state.claimed_iteration = claimed_iteration;
         self.save(state, false)
     }
 
     /// Pauses a loop while preserving its task and iteration count.
+    ///
+    /// R38-P0-05: Serialized under the workspace Ralph lock with instance,
+    /// owner, and status verification against persisted state.
     pub fn pause(&self, state: &mut LoopState) -> Result<()> {
+        self.validate_state_location(state, false)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(state.name.clone()));
+        };
+        let persisted = self.named(&state.name)?;
+        verify_persisted_matches_expected(&persisted, state, false)?;
+        self.pause_unlocked(state)
+    }
+
+    /// R38-P0-05: Strict iteration-, owner-, status-, and instance-checked pause
+    /// under the shared workspace Ralph lock for runtime turn-end writers.
+    pub fn pause_checked(&self, state: &mut LoopState) -> Result<()> {
+        self.validate_state_location(state, false)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(state.name.clone()));
+        };
+        let persisted = self.named(&state.name)?;
+        verify_persisted_matches_expected(&persisted, state, true)?;
+        self.pause_unlocked(state)
+    }
+
+    fn pause_unlocked(&self, state: &mut LoopState) -> Result<()> {
         self.validate_state_location(state, false)?;
         state.status = LoopStatus::Paused;
         self.save(state, false)?;
@@ -988,7 +1673,11 @@ impl Store {
     /// then run again rather than skipped. A detached store leaves the
     /// resumed loop unowned, for a chat session to claim.
     pub fn resume(&self, name: &str) -> Result<LoopState> {
-        let mut state = self.named(name)?;
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let mut state = self.named(&name)?;
         if state.status == LoopStatus::Completed {
             return Err(RalphError::CompletedLoop(state.name));
         }
@@ -1012,7 +1701,7 @@ impl Store {
         state.status = LoopStatus::Active;
         state.owner_session_id = self.session_id().unwrap_or_default();
         self.save(&mut state, false)?;
-        self.pause_others_owned_here(&state.name)?;
+        self.pause_others_owned_here_unlocked(&state.name)?;
         self.set_current(Some(state.name.clone()));
         Ok(state)
     }
@@ -1024,12 +1713,19 @@ impl Store {
     /// can pause any loop in this workspace. Pausing a paused loop changes
     /// nothing; a completed loop cannot be paused.
     pub fn stop(&self, name: Option<&str>) -> Result<LoopState> {
-        let mut state = self.named_or_current(name)?;
+        let checked = name.map(checked_name).transpose()?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(match checked {
+                Some(name) => RalphError::NotFound(name),
+                None => RalphError::NoActiveLoop,
+            });
+        };
+        let mut state = self.named_or_current_unlocked(checked.as_deref())?;
         match state.status {
             LoopStatus::Completed => Err(RalphError::CompletedLoop(state.name)),
             LoopStatus::Paused => Ok(state),
             LoopStatus::Active => {
-                self.pause(&mut state)?;
+                self.pause_unlocked(&mut state)?;
                 Ok(state)
             }
         }
@@ -1038,18 +1734,25 @@ impl Store {
     /// Implements the user-facing `complete` action, which ends a loop for
     /// good (upstream `/ralph-stop`). Names are resolved as for [`Self::stop`].
     pub fn finish(&self, name: Option<&str>) -> Result<LoopState> {
-        let mut state = self.named_or_current(name)?;
+        let checked = name.map(checked_name).transpose()?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(match checked {
+                Some(name) => RalphError::NotFound(name),
+                None => RalphError::NoActiveLoop,
+            });
+        };
+        let mut state = self.named_or_current_unlocked(checked.as_deref())?;
         if state.status == LoopStatus::Completed {
             return Err(RalphError::CompletedLoop(state.name));
         }
-        self.complete(&mut state)?;
+        self.complete_unlocked(&mut state)?;
         Ok(state)
     }
 
-    fn named_or_current(&self, name: Option<&str>) -> Result<LoopState> {
+    fn named_or_current_unlocked(&self, name: Option<&str>) -> Result<LoopState> {
         match name {
             Some(name) => self.named(name),
-            None => self.current()?.ok_or(RalphError::NoActiveLoop),
+            None => self.current_unlocked()?.ok_or(RalphError::NoActiveLoop),
         }
     }
 
@@ -1058,7 +1761,11 @@ impl Store {
     /// data loss if an interruption occurs mid-operation. An active loop is
     /// refused, as upstream refuses it: a session may still be working on it.
     pub fn archive(&self, name: &str) -> Result<()> {
-        let state = self.named(name)?;
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        let state = self.named(&name)?;
         if state.status == LoopStatus::Active {
             return Err(RalphError::ActiveLoop(state.name));
         }
@@ -1081,21 +1788,176 @@ impl Store {
     /// Deletes an active loop's state and task. Archived loops are retained.
     pub fn delete(&self, name: &str) -> Result<()> {
         let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Err(RalphError::NotFound(name));
+        };
+        self.delete_unlocked(&name)
+    }
+
+    fn delete_unlocked(&self, name: &str) -> Result<()> {
+        let name = checked_name(name)?;
         if self.load(&name, false)?.is_none() {
             return Err(RalphError::NotFound(name));
         }
         let directory = self.lookup_store_dir(false)?;
         let state_path = directory.join(format!("{name}.state.json"));
         let task_path = directory.join(format!("{name}.md"));
+        let manifest_path = directory.join(format!("{name}.tx-create.json"));
         remove_file_if_exists(&state_path)?;
         remove_file_if_exists(&task_path)?;
+        remove_file_if_exists(&manifest_path)?;
         self.clear_current_if(&name);
         Ok(())
     }
 
+    /// R36-P0-10 + R37-P0-09 + R37-P1-09: Atomically verifies creation ownership AND removes the
+    /// complete artifact set (`<name>.state.json`, `<name>.md`, `<name>.tx-create.json`) inside
+    /// ONE cross-process Ralph store lock!
+    pub fn delete_if_created_by_tx(&self, name: &str, expected_tx_id: &str) -> Result<bool> {
+        self.delete_if_created_by_tx_and_instance(name, expected_tx_id, None)
+    }
+
+    /// R38-P0-06: Creation- and instance-checked deletion under the shared workspace Ralph lock.
+    pub fn delete_if_created_by_tx_and_instance(
+        &self,
+        name: &str,
+        expected_tx_id: &str,
+        expected_loop_instance_id: Option<&str>,
+    ) -> Result<bool> {
+        self.delete_if_created_by_tx_and_instance_checked(
+            name,
+            expected_tx_id,
+            expected_loop_instance_id,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// R36-P0-10 + R37-P0-09 + R37-P1-09 + R38-P0-06 + R40-P0-12: Atomically deletes a loop
+    /// created by `expected_tx_id` ONLY when its complete identity tuple
+    /// `(created_by_tx_id, loop_instance_id, owner_session_id, status, iteration)` still matches
+    /// the transaction's creation state — refusing to delete a loop that another session has
+    /// concurrently resumed, transferred, or advanced!
+    pub fn delete_if_created_by_tx_and_instance_checked(
+        &self,
+        name: &str,
+        expected_tx_id: &str,
+        expected_loop_instance_id: Option<&str>,
+        expected_owner: Option<&str>,
+        expected_status: Option<LoopStatus>,
+        expected_iteration: Option<u64>,
+    ) -> Result<bool> {
+        let expected = expected_tx_id.trim();
+        if expected.is_empty() {
+            return Err(RalphError::InvalidState(
+                "missing expected creation transaction ID for safe Ralph loop deletion".to_owned(),
+            ));
+        }
+        let want_inst = expected_loop_instance_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = checked_name(name)?;
+        let Some(_store_lock) = self.lock_existing_store_io()? else {
+            return Ok(false);
+        };
+        let existing_dir = self.existing_store_dir(false)?;
+        let manifest_path = existing_dir
+            .as_ref()
+            .map(|d| d.join(format!("{name}.tx-create.json")));
+        if let Some(existing) = self.load(&name, false)? {
+            let tx_matches = existing.created_by_tx_id.as_deref().map(str::trim) == Some(expected);
+            let inst_matches = want_inst.is_none_or(|want| {
+                existing.loop_instance_id.as_deref().map(str::trim) == Some(want)
+            });
+            if !tx_matches || !inst_matches {
+                // Clean up ONLY an obsolete manifest belonging to `expected` without touching the
+                // replacement loop's state or task file.
+                if let Some(ref mp) = manifest_path
+                    && let Ok(Some(m)) = read_creation_manifest(mp)
+                    && m.tx_id.trim() == expected
+                    && want_inst
+                        .is_none_or(|w| m.loop_instance_id.is_empty() || m.loop_instance_id == w)
+                {
+                    let _ = remove_file_if_exists(mp);
+                }
+                return Ok(false);
+            }
+            // R40-P0-12: Verify current `(owner_session_id, status, iteration)` BEFORE deleting!
+            if let Some(exp_owner) = expected_owner
+                && existing.owner_session_id != exp_owner
+            {
+                return Err(RalphError::InvalidState(format!(
+                    "Ralph loop `{}` owner changed concurrently before creation rollback (expected `{exp_owner}`, found `{}`); refusing to delete superseded loop",
+                    existing.name, existing.owner_session_id
+                )));
+            }
+            if let Some(exp_status) = expected_status
+                && existing.status != exp_status
+            {
+                return Err(RalphError::InvalidState(format!(
+                    "Ralph loop `{}` status changed concurrently before creation rollback (expected `{exp_status:?}`, found `{:?}`); refusing to delete superseded loop",
+                    existing.name, existing.status
+                )));
+            }
+            if let Some(exp_iter) = expected_iteration
+                && existing.iteration != exp_iter
+            {
+                return Err(RalphError::InvalidState(format!(
+                    "Ralph loop `{}` iteration advanced concurrently before creation rollback (expected {exp_iter}, found {}); refusing to delete superseded loop",
+                    existing.name, existing.iteration
+                )));
+            }
+            #[cfg(test)]
+            {
+                let hook = BEFORE_TX_DELETE_REMOVE_HOOK
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            self.delete_unlocked(&name)?;
+            return Ok(true);
+        }
+        // State file absent: check durable creation manifest for partial creation (`<name>.md`
+        // written before crash prior to `<name>.state.json`).
+        if let (Some(dir), Some(mp)) = (existing_dir.as_ref(), manifest_path.as_ref())
+            && let Some(manifest) = read_creation_manifest(mp)?
+            && manifest.tx_id.trim() == expected
+            && want_inst.is_none_or(|w| {
+                manifest.loop_instance_id.is_empty() || manifest.loop_instance_id == w
+            })
+        {
+            let task_path = dir.join(format!("{name}.md"));
+            remove_file_if_exists(&task_path)?;
+            remove_file_if_exists(mp)?;
+            self.clear_current_if(&name);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// R39-P1-07: Single invariant workspace-canonical Ralph store lock path
+    /// (`<canonical_workspace>/.ralph/.store.lock`) independent of `TMPDIR`, `HOME`, AND `.git`
+    /// presence so initializing a Git repository mid-transaction can NEVER split the lock namespace!
+    fn lock_store_io(&self) -> Result<RalphStoreLockGuard> {
+        let dir = self.ensure_store_dir(false)?;
+        lock_ralph_store_at(&dir.join(".store.lock"))
+    }
+
+    fn lock_existing_store_io(&self) -> Result<Option<RalphStoreLockGuard>> {
+        let Some(dir) = self.existing_store_dir(false)? else {
+            return Ok(None);
+        };
+        lock_ralph_store_at(&dir.join(".store.lock")).map(Some)
+    }
+
     /// Renders the current loop indicator, or an empty string when inactive.
     pub fn status_line(&self) -> Result<String> {
-        let Some(state) = self.current()? else {
+        let Some(state) = self.current_readonly()? else {
             return Ok(String::new());
         };
         let max = if state.max_iterations > 0 {
@@ -1161,6 +2023,35 @@ impl Store {
         assistant: &AssistantMessage,
     ) -> Result<TurnPreparation> {
         let Some(mut state) = self.current()? else {
+            return Ok(TurnPreparation {
+                system_prompt: base_system_prompt.to_owned(),
+                active_loop: None,
+                completed: false,
+            });
+        };
+        if has_complete_marker(assistant) {
+            self.complete(&mut state)?;
+            return Ok(TurnPreparation {
+                system_prompt: base_system_prompt.to_owned(),
+                active_loop: Some(state),
+                completed: true,
+            });
+        }
+        Ok(TurnPreparation {
+            system_prompt: inject_system_prompt(base_system_prompt, &state),
+            active_loop: Some(state),
+            completed: false,
+        })
+    }
+
+    /// R38-P0-04: Like [`Self::prepare_next_turn`], but strictly observes ONLY a loop ALREADY
+    /// owned by this live session without silently claiming unowned (`""`) loops on disk.
+    pub fn prepare_next_turn_owned(
+        &self,
+        base_system_prompt: &str,
+        assistant: &AssistantMessage,
+    ) -> Result<TurnPreparation> {
+        let Some(mut state) = self.current_owned_readonly()? else {
             return Ok(TurnPreparation {
                 system_prompt: base_system_prompt.to_owned(),
                 active_loop: None,
@@ -1818,11 +2709,10 @@ fn execute_done_tool(
         }
     };
     if let Some(queue) = queue {
-        queue.follow_up(user_message(build_prompt(
-            &state,
-            &task_content,
-            advance.reflection,
-        )));
+        queue.follow_up(user_message_for_loop(
+            build_prompt(&state, &task_content, advance.reflection),
+            state.is_auto_owned(),
+        ));
     }
     let reflection = if advance.reflection {
         " (reflection checkpoint)"
@@ -1877,7 +2767,15 @@ fn optional_tool_integer(
 }
 
 fn user_message(text: impl Into<String>) -> llm::Message {
-    llm::Message::User(llm::UserMessage::text(text, now_millis()))
+    user_message_for_loop(text, false)
+}
+
+fn user_message_for_loop(text: impl Into<String>, auto_owned: bool) -> llm::Message {
+    let mut msg = llm::UserMessage::text(text, now_millis()).with_internal_ralph_dispatch();
+    if auto_owned {
+        msg = msg.with_internal_auto_continuation();
+    }
+    llm::Message::User(msg)
 }
 
 fn now_millis() -> i64 {
@@ -2190,6 +3088,196 @@ fn remove_file_if_exists(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// R37-P1-09: Durable creation manifest persisted BEFORE `<loop>.md` and removed AFTER
+/// `<loop>.state.json` so crashes between writing the task file and writing the state file
+/// leave explicit transaction ownership evidence for deterministic cleanup.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RalphCreationManifest {
+    tx_id: String,
+    loop_name: String,
+    #[serde(default)]
+    loop_instance_id: String,
+}
+
+fn read_creation_manifest(path: &Path) -> Result<Option<RalphCreationManifest>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let manifest =
+                serde_json::from_slice::<RalphCreationManifest>(&bytes).map_err(|e| {
+                    RalphError::InvalidState(format!(
+                        "corrupt Ralph creation manifest {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            Ok(Some(manifest))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// R37-P0-09: Cross-process AND in-process mutex guard serializing all mutating Ralph store
+/// operations for one workspace (stored in the system temp lock dir so `.ralph/` and Git working
+/// trees remain completely clean!).
+struct RalphStoreLockGuard {
+    _file: File,
+    _proc_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for RalphStoreLockGuard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
+fn ralph_process_lock_for_key(key: &Path) -> &'static Mutex<()> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = lock(map);
+    if let Some(&m) = guard.get(key) {
+        return m;
+    }
+    let leaked: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+    guard.insert(key.to_path_buf(), leaked);
+    leaked
+}
+
+fn verify_expected_owner_and_instance(
+    state: &LoopState,
+    expected_owner: Option<&str>,
+    expected_loop_instance_id: Option<&str>,
+) -> Result<()> {
+    if let Some(want_owner) = expected_owner
+        && state.owner_session_id != want_owner
+    {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` owner changed concurrently (expected `{want_owner:?}`; found `{:?}`); refusing stale mutation",
+            state.name, state.owner_session_id
+        )));
+    }
+    if let Some(want_inst) = expected_loop_instance_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && state.loop_instance_id.as_deref().map(str::trim) != Some(want_inst)
+    {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` instance changed concurrently (expected `{want_inst}`; found `{:?}`); refusing stale mutation",
+            state.name, state.loop_instance_id
+        )));
+    }
+    Ok(())
+}
+
+fn verify_persisted_matches_expected(
+    persisted: &LoopState,
+    expected: &LoopState,
+    check_iteration: bool,
+) -> Result<()> {
+    if persisted.loop_instance_id != expected.loop_instance_id {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` instance changed concurrently (expected `{:?}`; found `{:?}`); refusing stale write",
+            expected.name, expected.loop_instance_id, persisted.loop_instance_id
+        )));
+    }
+    if persisted.owner_session_id != expected.owner_session_id {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` owner changed concurrently (expected `{:?}`; found `{:?}`); refusing stale write",
+            expected.name, expected.owner_session_id, persisted.owner_session_id
+        )));
+    }
+    if persisted.status != expected.status
+        || (check_iteration && persisted.iteration != expected.iteration)
+    {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` state changed concurrently (expected {:?} iter {}; found {:?} iter {}); refusing stale write",
+            expected.name,
+            expected.status,
+            expected.iteration,
+            persisted.status,
+            persisted.iteration
+        )));
+    }
+    Ok(())
+}
+
+/// R39-P0-10: Verifies optional expected status and iteration under the Ralph store lock so
+/// checked forward transitions reject loops whose status or iteration moved concurrently.
+fn verify_expected_status_and_iteration(
+    persisted: &LoopState,
+    expected_status: Option<LoopStatus>,
+    expected_iteration: Option<u64>,
+) -> Result<()> {
+    if let Some(want_status) = expected_status
+        && persisted.status != want_status
+    {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` status changed concurrently (expected `{want_status:?}`; found `{:?}`); refusing stale mutation",
+            persisted.name, persisted.status
+        )));
+    }
+    if let Some(want_iter) = expected_iteration
+        && persisted.iteration != want_iter
+    {
+        return Err(RalphError::InvalidState(format!(
+            "Ralph loop `{}` iteration changed concurrently (expected {want_iter}; found {}); refusing stale mutation",
+            persisted.name, persisted.iteration
+        )));
+    }
+    Ok(())
+}
+
+fn lock_ralph_store_at(lock_path: &Path) -> Result<RalphStoreLockGuard> {
+    let key = lock_path
+        .parent()
+        .and_then(|p| crate::tools::canonicalize(p).ok())
+        .and_then(|p| lock_path.file_name().map(|n| p.join(n)))
+        .unwrap_or_else(|| lock_path.to_path_buf());
+    let proc_guard = lock(ralph_process_lock_for_key(&key));
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts.open(lock_path)?;
+    file.lock()?;
+    Ok(RalphStoreLockGuard {
+        _file: file,
+        _proc_guard: proc_guard,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_RALPH_TASK_WRITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// R37-P1-09 test helper (thread-local): fails the next `Store::start_with_tx_id` right after
+/// writing `<name>.md` and before writing `<name>.state.json`.
+#[cfg(test)]
+pub fn arm_fail_after_task_write_once_for_test() {
+    FAIL_AFTER_RALPH_TASK_WRITE.with(|c| c.set(true));
+}
+
+#[cfg(test)]
+type BeforeTxDeleteRemoveHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static BEFORE_TX_DELETE_REMOVE_HOOK: OnceLock<Mutex<Option<BeforeTxDeleteRemoveHook>>> =
+    OnceLock::new();
+
+/// R37-P0-09 test helper: installs a one-shot hook executed inside `delete_if_created_by_tx`
+/// right after verifying `created_by_tx_id` and BEFORE removing files (while still holding the
+/// shared Ralph store lock!).
+#[cfg(test)]
+pub fn set_before_tx_delete_remove_hook(hook: Option<Box<dyn FnOnce() + Send>>) {
+    let prev = std::mem::replace(
+        &mut *lock(BEFORE_TX_DELETE_REMOVE_HOOK.get_or_init(|| Mutex::new(None))),
+        hook,
+    );
+    drop(prev);
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

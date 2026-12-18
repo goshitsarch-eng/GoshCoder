@@ -189,16 +189,43 @@ pub struct ResourcePaths {
     /// [`ResourcePaths::new`] leaves it on; the chat runtime sets it from the
     /// user's trust list (`config::is_project_trusted`).
     pub trust_project: bool,
+    /// R46A-2-03: Lexical project root bound once at construction time so Trust, Auto, Advisor,
+    /// Resources, and MCP share one project boundary.
+    bound_project_root: Option<PathBuf>,
+    /// R48A-2-05: Canonical target of `bound_project_root` resolved ONCE at construction time so
+    /// retargeting a symlink/junction `-C link` from trusted repo A to untrusted repo B during a
+    /// live session is ALWAYS detected as drift (and trust revocation ALWAYS targets A!).
+    bound_project_root_canonical: Option<PathBuf>,
+    /// R49A2-F12: Immutable encoded trust key frozen at construction time from
+    /// `bound_project_root_canonical` so trust revocation, persistence checks, and rollback
+    /// compensation always target the exact key originally granted even if canonical path
+    /// resolution later changes on disk.
+    bound_trust_key: Option<String>,
+    /// R47A-2-03: Whether `bound_project_root` was an actual repository root (`.git` present)
+    /// when constructed, so deleting a child `.git` mid-session cannot expand ancestor context
+    /// or skill discovery into an untrusted parent repository.
+    bound_is_repository: bool,
 }
 
 impl ResourcePaths {
     /// Builds paths from caller-provided workspace and agent directories.
     pub fn new(workspace: impl AsRef<Path>, agent_dir: impl AsRef<Path>) -> Result<Self> {
+        let workspace = absolute_path(workspace.as_ref())?;
+        let agent_dir = absolute_path(agent_dir.as_ref())?;
+        let bound_root = Self::discover_project_root_for(&workspace);
+        let bound_root_canonical =
+            fs::canonicalize(&bound_root).unwrap_or_else(|_| bound_root.clone());
+        let bound_trust_key = crate::config::trust_key_for_path(&bound_root_canonical);
+        let bound_is_repository = is_repository_root(&bound_root);
         Ok(Self {
-            workspace: absolute_path(workspace.as_ref())?,
-            agent_dir: absolute_path(agent_dir.as_ref())?,
+            workspace,
+            agent_dir,
             user_home: default_user_home(),
             trust_project: true,
+            bound_project_root: Some(bound_root),
+            bound_project_root_canonical: Some(bound_root_canonical),
+            bound_trust_key: Some(bound_trust_key),
+            bound_is_repository,
         })
     }
 
@@ -238,7 +265,7 @@ impl ResourcePaths {
 
     fn template_locations(&self) -> Vec<(PathBuf, &Path)> {
         let mut locations = vec![(self.agent_dir.join("prompts"), self.agent_dir.as_path())];
-        if self.trust_project {
+        if self.effective_trust_project() {
             locations.extend(self.workspace_template_locations());
         }
         locations
@@ -254,15 +281,64 @@ impl ResourcePaths {
         ]
     }
 
-    /// The directory a workspace's trust is recorded for: the repository
-    /// root, so trusting a checkout once covers every directory inside it, or
-    /// the workspace itself outside a repository.
-    pub fn project_root(&self) -> PathBuf {
-        ancestor_directories_until_repository(&self.workspace)
+    fn discover_project_root_for(workspace: &Path) -> PathBuf {
+        ancestor_directories_until_repository(workspace)
             .ok()
             .and_then(|ancestors| ancestors.into_iter().next())
             .filter(|root| is_repository_root(root))
-            .unwrap_or_else(|| self.workspace.clone())
+            .unwrap_or_else(|| workspace.to_path_buf())
+    }
+
+    /// Re-discovers the live repository root on disk for drift detection (`R46A-2-03`).
+    pub fn discover_live_project_root(&self) -> PathBuf {
+        Self::discover_project_root_for(&self.workspace)
+    }
+
+    /// The directory a workspace's trust is recorded for: the repository
+    /// root bound when [`ResourcePaths`] was constructed (or live discovery fallback).
+    pub fn project_root(&self) -> PathBuf {
+        self.bound_project_root
+            .clone()
+            .unwrap_or_else(|| self.discover_live_project_root())
+    }
+
+    /// R48A-2-05: Startup-frozen canonical target of `project_root()` (never re-resolving a
+    /// retargeted symlink/junction alias after startup).
+    pub fn bound_project_root_canonical(&self) -> PathBuf {
+        self.bound_project_root_canonical
+            .clone()
+            .unwrap_or_else(|| {
+                let root = self.project_root();
+                fs::canonicalize(&root).unwrap_or(root)
+            })
+    }
+
+    /// R49A2-F12: Immutable encoded trust key frozen at startup.
+    pub fn bound_trust_key(&self) -> String {
+        self.bound_trust_key.clone().unwrap_or_else(|| {
+            crate::config::trust_key_for_path(&self.bound_project_root_canonical())
+        })
+    }
+
+    /// R49A2-F11: Centralized startup-frozen canonical project-root drift check shared across
+    /// direct discovery (`discover`, `list_templates`, `reload_templates`), project prompt
+    /// mutations (`save_template`, `remove_template`), MCP preparation, and runtime reloads.
+    pub fn project_root_is_drifted(&self) -> bool {
+        let Some(ref bound_canonical) = self.bound_project_root_canonical else {
+            return false;
+        };
+        let live_root = self.discover_live_project_root();
+        let live_canonical = fs::canonicalize(&live_root).unwrap_or(live_root);
+        let ws_canonical =
+            fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        live_canonical != *bound_canonical || !ws_canonical.starts_with(bound_canonical)
+    }
+
+    /// R49A2-F11: Effective project trust gating ALL workspace resources (`.pi/`, `.goshcoder/`,
+    /// `.agents/skills`, `SYSTEM.md`, `APPEND_SYSTEM.md`, prompt templates): automatically false
+    /// if the live workspace or repository root drifted from the startup-frozen canonical root.
+    pub fn effective_trust_project(&self) -> bool {
+        self.trust_project && !self.project_root_is_drifted()
     }
 }
 
@@ -343,23 +419,51 @@ pub struct TemplateListing {
 
 /// Discovers all local resources rooted at `paths`.
 pub fn discover(paths: &ResourcePaths) -> Result<ResourceSet> {
-    let ancestors = ancestor_directories_until_repository(&paths.workspace)?;
-    let workspace_boundary = ancestors
+    let raw_ancestors = ancestor_directories_until_repository(&paths.workspace)?;
+    // R47A-2-03 + R48A-2-05: Clamp trusted workspace discovery (skills and repository-bound
+    // context/MCP metadata) strictly at or beneath the startup-frozen canonical project root
+    // `paths.bound_project_root_canonical()` so neither deleting a child `.git` nor retargeting a
+    // symlink/junction alias can pull an untrusted repository's resources under prior trust.
+    let canon_bound = paths.bound_project_root_canonical();
+    let canon_ws = fs::canonicalize(&paths.workspace).unwrap_or_else(|_| paths.workspace.clone());
+    let mut bounded_ancestors = raw_ancestors.clone();
+    if canon_ws.starts_with(&canon_bound) {
+        bounded_ancestors.retain(|dir| {
+            let c = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            c.starts_with(&canon_bound)
+        });
+        if bounded_ancestors.is_empty() {
+            bounded_ancestors.push(paths.workspace.clone());
+        }
+    } else if paths.bound_project_root_canonical.is_some() {
+        // Workspace symlink/junction was retargeted outside the startup-frozen canonical root!
+        bounded_ancestors.clear();
+    }
+    let context_ancestors = if paths.bound_is_repository {
+        &bounded_ancestors
+    } else {
+        &raw_ancestors
+    };
+    let context_boundary = context_ancestors
+        .first()
+        .cloned()
+        .unwrap_or_else(|| paths.workspace.clone());
+    let skill_boundary = bounded_ancestors
         .first()
         .cloned()
         .unwrap_or_else(|| paths.workspace.clone());
     let mut warnings = Vec::new();
 
     let context_files =
-        discover_context_files(paths, &ancestors, &workspace_boundary, &mut warnings);
+        discover_context_files(paths, context_ancestors, &context_boundary, &mut warnings);
     let (custom_system, custom_system_source, append_system, append_system_sources) =
         discover_system_overrides(paths, &mut warnings);
     let templates = discover_templates(paths, &mut warnings);
-    let skills = discover_skills(paths, &ancestors, &workspace_boundary, &mut warnings);
-    let untrusted = if paths.trust_project {
+    let skills = discover_skills(paths, &bounded_ancestors, &skill_boundary, &mut warnings);
+    let untrusted = if paths.effective_trust_project() {
         Vec::new()
     } else {
-        untrusted_workspace_resources(paths, &ancestors)
+        untrusted_workspace_resources(paths, &bounded_ancestors)
     };
 
     Ok(ResourceSet {
@@ -501,7 +605,7 @@ fn discover_system_overrides(
     let mut custom_system = String::new();
     let mut custom_system_source = None;
     for (candidate, root, is_workspace_file) in system_candidates {
-        if is_workspace_file && !paths.trust_project {
+        if is_workspace_file && !paths.effective_trust_project() {
             continue;
         }
         if let Some(content) = read_safe_resource(&candidate, root, "system prompt", warnings) {
@@ -533,7 +637,11 @@ fn discover_system_overrides(
     ];
     let mut append_parts = Vec::new();
     let mut append_system_sources = Vec::new();
-    let trusted_candidates = if paths.trust_project { 3 } else { 1 };
+    let trusted_candidates = if paths.effective_trust_project() {
+        3
+    } else {
+        1
+    };
     for (candidate, root) in append_candidates.into_iter().take(trusted_candidates) {
         if let Some(content) =
             read_safe_resource(&candidate, root, "append system prompt", warnings)
@@ -609,6 +717,7 @@ pub const RESERVED_COMMAND_NAMES: &[&str] = &[
     "config",
     "git",
     "failover",
+    "scope",
     "planner",
     "plannator",
     "plannotator",
@@ -745,11 +854,11 @@ fn untrusted_workspace_resources(paths: &ResourcePaths, ancestors: &[PathBuf]) -
     }
     // The MCP servers the project asks for are programs it chose: its
     // `.mcp.json` is not even opened until the project is trusted.
-    let root = ancestors
-        .first()
-        .filter(|root| is_repository_root(root))
-        .unwrap_or(&paths.workspace);
-    found.extend(crate::mcp_config::project_file(&paths.workspace, root));
+    let bound_root = paths.project_root();
+    found.extend(crate::mcp_config::project_file(
+        &paths.workspace,
+        &bound_root,
+    ));
     found
 }
 
@@ -764,7 +873,7 @@ fn discover_skills(
     if let Some(home) = paths.user_home.as_deref() {
         locations.push((home.join(".agents").join("skills"), home));
     }
-    if paths.trust_project {
+    if paths.effective_trust_project() {
         for location in workspace_skill_locations(paths, ancestors) {
             let root = if location.starts_with(&paths.workspace)
                 && !location.ends_with(Path::new(".agents").join("skills"))
@@ -1095,6 +1204,12 @@ pub fn save_template(
         });
     }
 
+    if options.scope == PromptScope::Workspace && paths.project_root_is_drifted() {
+        return Err(ResourceError::PromptDirectoryEscapes {
+            directory: paths.prompt_dir(options.scope),
+            root: paths.bound_project_root_canonical(),
+        });
+    }
     let directory = paths.prompt_dir(options.scope);
     check_template_directory(&directory, paths.prompt_root(options.scope), true)?;
     let path = directory.join(format!("{name}.md"));
@@ -1180,6 +1295,12 @@ pub fn remove_template(
     scope: PromptScope,
 ) -> Result<RemoveTemplateResult> {
     validate_template_name(name, &[])?;
+    if scope == PromptScope::Workspace && paths.project_root_is_drifted() {
+        return Err(ResourceError::PromptDirectoryEscapes {
+            directory: paths.prompt_dir(scope),
+            root: paths.bound_project_root_canonical(),
+        });
+    }
     let directory = paths.prompt_dir(scope);
     if !check_template_directory(&directory, paths.prompt_root(scope), false)? {
         return Err(ResourceError::TemplateNotFound {

@@ -1953,6 +1953,7 @@ impl Runs {
         let answer = match greeted {
             Ok(answer) => answer,
             Err(failure) => {
+                drop(slot);
                 connection.stop();
                 return Err(failure);
             }
@@ -2201,17 +2202,21 @@ impl Driver for AcpDriver {
 
     fn rest(&self) {
         let runs = &self.runs;
+        let mut to_stop = Vec::new();
         runs.openings.unless_opening(|| {
             for slot in [&runs.asking, &runs.approving, &runs.reading] {
                 let mut slot = lock(slot);
                 if let Some(agent) = slot.as_ref()
                     && lock(&agent.hub.sessions).is_empty()
+                    && let Some(taken) = slot.take()
                 {
-                    agent.connection.stop();
-                    *slot = None;
+                    to_stop.push(taken);
                 }
             }
         });
+        for agent in to_stop {
+            agent.connection.stop();
+        }
     }
 
     fn compaction_takes_instructions(&self) -> bool {

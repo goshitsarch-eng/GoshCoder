@@ -288,6 +288,8 @@ struct Host {
     session_mcp: AtomicBool,
     child: Mutex<Option<Child>>,
     stderr: Mutex<VecDeque<String>>,
+    #[cfg(test)]
+    reader_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Host {
@@ -308,6 +310,8 @@ impl Host {
             session_mcp: AtomicBool::new(false),
             child: Mutex::new(wire.child),
             stderr: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            reader_handle: Mutex::new(None),
         });
         if let Some(errors) = wire.errors {
             let tail = Arc::clone(&host);
@@ -323,7 +327,7 @@ impl Host {
         }
         let reader = Arc::clone(&host);
         let output = wire.output;
-        thread::spawn(move || {
+        let reader_join = thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Ok(message) = serde_json::from_str::<Value>(&line) {
                     reader.receive(&message);
@@ -331,7 +335,22 @@ impl Host {
             }
             reader.lost();
         });
+        #[cfg(test)]
+        {
+            *lock(&host.reader_handle) = Some(reader_join);
+        }
+        #[cfg(not(test))]
+        let _ = reader_join;
         host
+    }
+
+    #[cfg(test)]
+    fn join_reader_for_test(&self) {
+        if let Some(handle) = lock(&self.reader_handle).take() {
+            handle
+                .join()
+                .expect("muse host reader thread exited cleanly");
+        }
     }
 
     fn record_model_limits(&self, listed: &Value) {
@@ -479,7 +498,9 @@ impl Host {
     fn stop(&self) {
         self.alive.store(false, Ordering::Release);
         // Closing its input is how a host is asked to leave.
-        *lock(&self.writer) = Box::new(std::io::sink());
+        // R26-P1-13: Swap and drop the previous writer strictly OUTSIDE `self.writer`!
+        let prev_writer = std::mem::replace(&mut *lock(&self.writer), Box::new(std::io::sink()));
+        drop(prev_writer);
         if let Some(mut child) = lock(&self.child).take() {
             thread::spawn(move || {
                 for _ in 0..20 {
@@ -1591,15 +1612,16 @@ impl MuseDriver {
 
     /// The running host, started and greeted if there is none.
     fn host(&self) -> Result<Arc<Host>, Failure> {
-        let mut slot = lock(&self.host);
-        if let Some(host) = slot.as_ref()
-            && host.alive.load(Ordering::Acquire)
         {
-            return Ok(Arc::clone(host));
+            let slot = lock(&self.host);
+            if let Some(host) = slot.as_ref()
+                && host.alive.load(Ordering::Acquire)
+            {
+                return Ok(Arc::clone(host));
+            }
         }
-        // A session is given MCP servers of its own only on a connection
-        // that asked for the capability when it began. It is asked for
-        // always; a host that will not begin with it is begun without.
+        // R25 §3.4: Release `self.host` strictly BEFORE launching, greeting, or calling
+        // `host.stop()` during protocol-capability retry or handshake failure!
         let greet = |host: &Arc<Host>, session_mcp: bool| {
             let mut capabilities = json!({"userInputDialogs": true});
             if session_mcp {
@@ -1642,7 +1664,24 @@ impl MuseDriver {
             host.stop();
             return Err(failure);
         }
-        *slot = Some(Arc::clone(&host));
+        // R26-P1-13: Extract any displaced dead host via `Option::replace` and drop it strictly
+        // AFTER leaving `self.host` so `Host::drop()` -> `stop()` NEVER executes under `self.host`!
+        let (redundant, displaced) = {
+            let mut slot = lock(&self.host);
+            if let Some(existing) = slot.as_ref()
+                && existing.alive.load(Ordering::Acquire)
+            {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let prev = slot.replace(Arc::clone(&host));
+                (None, prev)
+            }
+        };
+        drop(displaced);
+        if let Some(existing) = redundant {
+            host.stop();
+            return Ok(existing);
+        }
         // Ask `model/list` once in the background for context limits, display
         // labels, and default model identity (forwarding to `notes` when set).
         {
@@ -1815,15 +1854,18 @@ impl Driver for MuseDriver {
     }
 
     fn rest(&self) {
+        let mut to_stop = None;
         self.openings.unless_opening(|| {
             let mut slot = lock(&self.host);
             if let Some(host) = slot.as_ref()
                 && lock(&host.sessions).is_empty()
             {
-                host.stop();
-                *slot = None;
+                to_stop = slot.take();
             }
         });
+        if let Some(host) = to_stop {
+            host.stop();
+        }
     }
 
     fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
@@ -2615,16 +2657,16 @@ fn record_muse_quota_error(slot: &Arc<AllowanceSlot>, quota: &Value, now_ms: i64
             existing.used_percent = Some(100.0);
             existing.remaining_percent = Some(0.0);
             if resets_at.is_some() {
-                existing.resets_at = resets_at;
+                existing.resets_at = resets_at.clone();
             }
             if resets_at_ms.is_some() {
                 existing.resets_at_ms = resets_at_ms;
             }
         } else {
             snapshot.windows.push(
-                AllowanceWindow::from_used_percent(label, 100.0, resets_at, true)
+                AllowanceWindow::from_used_percent(label.clone(), 100.0, resets_at.clone(), true)
                     .with_resets_at_ms(resets_at_ms)
-                    .with_pool(pool),
+                    .with_pool(pool.clone()),
             );
         }
     });
@@ -5124,5 +5166,106 @@ mod tests {
         let after_switch = driver.resolve_model_identity("default", None);
         assert_eq!(after_switch.resolved_id.as_deref(), Some("muse-ember-1.1"));
         assert_eq!(after_switch.display_model_name(), "Ember 1.1");
+    }
+
+    #[test]
+    fn r26_p1_13_host_replacement_and_writer_drop_run_outside_mutexes() {
+        // Prove BOTH:
+        // (1) Replacing a dead host in `MuseDriver::host()` executes `Host::drop()` -> `stop()`
+        //     strictly OUTSIDE `self.host` mutex (so inspecting/locking `self.host` in the
+        //     displaced writer's destructor succeeds without deadlock!).
+        // (2) `Host::stop()` drops the previous writer strictly OUTSIDE `host.writer` mutex!
+        let driver_slot: Arc<Mutex<Option<Arc<MuseDriver>>>> = Arc::new(Mutex::new(None));
+        let host_slot: Arc<Mutex<Option<Arc<Host>>>> = Arc::new(Mutex::new(None));
+        let saw_unlocked_drop = Arc::new(AtomicBool::new(false));
+        let saw_unlocked_writer = Arc::new(AtomicBool::new(false));
+
+        struct ProbeDropWriter {
+            driver_slot: Arc<Mutex<Option<Arc<MuseDriver>>>>,
+            host_slot: Arc<Mutex<Option<Arc<Host>>>>,
+            saw_unlocked_drop: Arc<AtomicBool>,
+            saw_unlocked_writer: Arc<AtomicBool>,
+            inner: std::io::Sink,
+        }
+        impl std::io::Write for ProbeDropWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl Drop for ProbeDropWriter {
+            fn drop(&mut self) {
+                if let Some(drv) = lock(&self.driver_slot).as_ref()
+                    && drv.host.try_lock().is_ok()
+                {
+                    self.saw_unlocked_drop.store(true, Ordering::SeqCst);
+                }
+                if let Some(h) = lock(&self.host_slot).as_ref()
+                    && h.writer.try_lock().is_ok()
+                {
+                    self.saw_unlocked_writer.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let fake = host(Arc::new(|_, _| {}));
+        let driver = Arc::new(MuseDriver::with_launcher(Arc::clone(&fake.launcher)));
+        *lock(&driver_slot) = Some(Arc::clone(&driver));
+
+        // Install a dead host carrying our `ProbeDropWriter` into `driver.host`.
+        let dead_host = Host::start(
+            (fake.launcher)().expect("launch dead host"),
+            Arc::clone(&driver.allowance),
+            Arc::clone(&driver.runtime_identity),
+        );
+        dead_host.alive.store(false, Ordering::Release);
+        *lock(&dead_host.writer) = Box::new(ProbeDropWriter {
+            driver_slot: Arc::clone(&driver_slot),
+            host_slot: Arc::clone(&host_slot),
+            saw_unlocked_drop: Arc::clone(&saw_unlocked_drop),
+            saw_unlocked_writer: Arc::clone(&saw_unlocked_writer),
+            inner: std::io::sink(),
+        });
+        // First verify `Host::stop()` drops displaced writer outside `host.writer`:
+        *lock(&host_slot) = Some(Arc::clone(&dead_host));
+        dead_host.stop();
+        assert!(
+            saw_unlocked_writer.load(Ordering::SeqCst),
+            "R26-P1-13: Host::stop() MUST drop displaced writer strictly OUTSIDE self.writer mutex!"
+        );
+        *lock(&host_slot) = None;
+
+        // R30-P2-01: Deterministically join the dead host's background reader thread instead of
+        // polling so `driver.host` unconditionally holds the sole strong reference regardless of
+        // OS scheduling delays.
+        dead_host.join_reader_for_test();
+        assert_eq!(
+            Arc::strong_count(&dead_host),
+            1,
+            "dead host background reader thread must exit before sole-reference replacement check"
+        );
+
+        // Reinstall a fresh `ProbeDropWriter` on the dead host and drop our local `Arc` so
+        // `driver.host` holds the sole strong reference; then call `driver.host()` to replace it!
+        saw_unlocked_drop.store(false, Ordering::SeqCst);
+        *lock(&dead_host.writer) = Box::new(ProbeDropWriter {
+            driver_slot: Arc::clone(&driver_slot),
+            host_slot: Arc::clone(&host_slot),
+            saw_unlocked_drop: Arc::clone(&saw_unlocked_drop),
+            saw_unlocked_writer: Arc::clone(&saw_unlocked_writer),
+            inner: std::io::sink(),
+        });
+        *lock(&driver.host) = Some(dead_host);
+
+        let replacement = driver.host().expect("driver.host() must replace dead host");
+        assert!(replacement.alive.load(Ordering::Acquire));
+        assert!(
+            saw_unlocked_drop.load(Ordering::SeqCst),
+            "R26-P1-13: replacing a dead host in MuseDriver::host() MUST drop it strictly OUTSIDE self.host mutex!"
+        );
+        replacement.stop();
+        *lock(&driver_slot) = None;
     }
 }

@@ -598,6 +598,9 @@ impl Tree {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LoadReport {
     pub skipped_lines: usize,
+    /// R36-P1-12: Count of entries whose `parentId` referenced a missing/nonexistent entry and
+    /// had to be structurally reattached to `last_added` during load.
+    pub reparented_entries: usize,
     pub warnings: Vec<String>,
     pub repaired_tail: bool,
     pub unterminated_tail: bool,
@@ -738,6 +741,80 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// R34-P0-03: Sidecar durability marker persisted strictly BEFORE destructive tail truncation in
+/// [`Store::attach`] so crash recovery on a subsequent startup can NEVER mistake a repaired
+/// session file for an undamaged destination session.
+pub fn repair_marker_path(session_path: &Path) -> PathBuf {
+    let mut os = session_path.as_os_str().to_os_string();
+    os.push(".repaired");
+    PathBuf::from(os)
+}
+
+/// R34-P0-03: Returns true if durable repair evidence exists for `session_path`.
+pub fn has_durable_repair_evidence(session_path: &Path) -> bool {
+    repair_marker_path(session_path).is_file()
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPAIR_MARKER_DIR_SYNC_FAIL_ONCE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Test-only fault injector (thread-local per R36-P2-03) forcing the next
+/// `persist_durable_repair_evidence` parent-directory synchronization to fail before
+/// `Store::attach` can truncate the session file (R35-P1-10).
+#[cfg(test)]
+pub fn arm_repair_marker_dir_sync_failure_once_for_test() {
+    REPAIR_MARKER_DIR_SYNC_FAIL_ONCE.with(|c| c.set(true));
+}
+
+fn sync_repair_marker_parent_dir(marker: &Path) -> Result<()> {
+    #[cfg(test)]
+    if REPAIR_MARKER_DIR_SYNC_FAIL_ONCE.with(|c| c.replace(false)) {
+        return Err(SessionError::Io(io::Error::other(
+            "injected repair-marker parent-directory sync failure",
+        )));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = marker.parent() {
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = marker;
+    Ok(())
+}
+
+fn persist_durable_repair_evidence(
+    session_path: &Path,
+    session_id: &str,
+    original_bytes: u64,
+    truncated_to: u64,
+    skipped_lines: usize,
+) -> Result<()> {
+    let marker = repair_marker_path(session_path);
+    let payload = serde_json::json!({
+        "sessionId": session_id,
+        "originalBytes": original_bytes,
+        "truncatedTo": truncated_to,
+        "skippedLines": skipped_lines,
+    })
+    .to_string();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)?;
+    file.write_all(payload.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    // R35-P1-10: Propagate parent-directory open/sync durability failures strictly BEFORE
+    // permitting destructive `set_len(offset)` truncation!
+    sync_repair_marker_parent_dir(&marker)?;
+    Ok(())
+}
+
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -846,6 +923,19 @@ impl Store {
         }
 
         let current_size = file.metadata()?.len();
+        if current_size > offset || report.skipped_lines > 0 {
+            // R34-P0-03: Persist durable repair evidence STRICTLY BEFORE destructive truncation
+            // (`set_len`) so even a process crash between `attach()` repair and Auto Mode's later
+            // workspace-state persistence leaves authoritative proof that this session file was
+            // damaged/repaired and MUST NEVER be promoted on a subsequent restart!
+            persist_durable_repair_evidence(
+                path,
+                header.id.trim(),
+                current_size,
+                offset,
+                report.skipped_lines,
+            )?;
+        }
         if current_size > offset {
             // An append-only handle cannot truncate on Windows (it carries no
             // write-data access), so the cut goes through a plain write
@@ -1017,6 +1107,51 @@ impl Store {
             }
         }
         Err(SessionError::NotFound(reference.to_owned()))
+    }
+
+    /// R38-P1-05: Strict, fallible cross-shard enumeration returning EVERY session file matching
+    /// `expected_session_id`. Fails closed on any unreadable root, shard directory, or `.jsonl`
+    /// file header so legacy pathless compaction replay NEVER assumes uniqueness from an
+    /// incomplete scan!
+    pub fn find_all_paths_by_session_id_strict(
+        &self,
+        expected_session_id: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let mut matches = Vec::new();
+        let root_entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(matches),
+            Err(error) => return Err(error.into()),
+        };
+        let mut shard_dirs = Vec::new();
+        for entry in root_entries {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                shard_dirs.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let header = read_header(&path)?;
+                if header.id == expected_session_id {
+                    matches.push(path);
+                }
+            }
+        }
+        for directory in shard_dirs {
+            let dir_entries = fs::read_dir(&directory)?;
+            for entry in dir_entries {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let header = read_header(&path)?;
+                if header.id == expected_session_id {
+                    matches.push(path);
+                }
+            }
+        }
+        Ok(matches)
     }
 
     fn shard_directories(&self, cwd: &Path, all_workspaces: bool) -> Result<Vec<PathBuf>> {
@@ -1321,6 +1456,126 @@ impl Writer {
     pub fn append(&mut self, entry: Entry) -> Result<String> {
         let parent = self.tree.leaf().map(str::to_owned);
         self.append_at(parent.as_deref(), entry)
+    }
+
+    /// R35-P1-11: Atomically encodes and writes a chained sequence of entries (such as
+    /// retained messages followed immediately by `TYPE_COMPACTION`) in one contiguous write
+    /// plus `sync_all`, validating size bounds before touching the file!
+    pub fn append_batch(&mut self, entries: Vec<Entry>) -> Result<Vec<String>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_writable()?;
+        let mut parent = self.tree.leaf().map(str::to_owned);
+        let mut planned_entries: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut planned_ids: Vec<String> = Vec::with_capacity(entries.len());
+        let mut used_ids: HashSet<String> = HashSet::with_capacity(entries.len());
+        let mut buf: Vec<u8> = Vec::new();
+        for mut entry in entries {
+            let mut id = new_entry_id(&self.tree);
+            while used_ids.contains(&id) {
+                id = new_entry_id(&self.tree);
+            }
+            used_ids.insert(id.clone());
+            entry.id = id.clone();
+            entry.parent_id = parent.clone();
+            // R44A-2-04: Preserve existing timestamps on rematerialized entries (e.g. legacy
+            // compaction crossing-tail custom messages / branch summaries) so restart replay
+            // remains bit-for-bit idempotent!
+            if entry.timestamp.trim().is_empty() {
+                entry.timestamp = now();
+            }
+            let line = entry.encode()?;
+            if line.len() > MAX_ENTRY_BYTES {
+                return Err(SessionError::EntryTooLarge(line.len()));
+            }
+            buf.extend_from_slice(&line);
+            parent = Some(id.clone());
+            planned_ids.push(id);
+            planned_entries.push(entry);
+        }
+        let new_size = self.size + buf.len() as u64;
+        if new_size > MAX_SESSION_BYTES {
+            self.stop("the session file reached its maximum size");
+            return Err(SessionError::SessionTooLarge(new_size));
+        }
+        self.write_line(&buf)?;
+        self.size = new_size;
+        for entry in planned_entries {
+            self.tree.add(entry)?;
+        }
+        self.sync()?;
+        Ok(planned_ids)
+    }
+
+    /// R35-P1-11: Atomically appends `prefix_entries` followed by `compaction_entry` (with
+    /// `compaction_entry.first_kept_entry_id` pre-bound to the assigned ID of `prefix_entries[0]`)
+    /// in a single contiguous buffered write + `sync_all`!
+    pub fn append_batch_with_first_kept(
+        &mut self,
+        prefix_entries: Vec<Entry>,
+        mut compaction_entry: Entry,
+    ) -> Result<Vec<String>> {
+        if prefix_entries.is_empty() {
+            return self.append_batch(vec![compaction_entry]);
+        }
+        self.ensure_writable()?;
+        let mut parent = self.tree.leaf().map(str::to_owned);
+        let mut planned_entries: Vec<Entry> = Vec::with_capacity(prefix_entries.len() + 1);
+        let mut planned_ids: Vec<String> = Vec::with_capacity(prefix_entries.len() + 1);
+        let mut used_ids: HashSet<String> = HashSet::with_capacity(prefix_entries.len() + 1);
+        let mut buf: Vec<u8> = Vec::new();
+        for mut entry in prefix_entries {
+            let mut id = new_entry_id(&self.tree);
+            while used_ids.contains(&id) {
+                id = new_entry_id(&self.tree);
+            }
+            used_ids.insert(id.clone());
+            entry.id = id.clone();
+            entry.parent_id = parent.clone();
+            // R44A-2-04: Preserve existing timestamps on rematerialized entries (e.g. legacy
+            // compaction crossing-tail custom messages / branch summaries) so restart replay
+            // remains bit-for-bit idempotent!
+            if entry.timestamp.trim().is_empty() {
+                entry.timestamp = now();
+            }
+            let line = entry.encode()?;
+            if line.len() > MAX_ENTRY_BYTES {
+                return Err(SessionError::EntryTooLarge(line.len()));
+            }
+            buf.extend_from_slice(&line);
+            parent = Some(id.clone());
+            planned_ids.push(id);
+            planned_entries.push(entry);
+        }
+        compaction_entry.first_kept_entry_id = planned_ids[0].clone();
+        let mut cid = new_entry_id(&self.tree);
+        while used_ids.contains(&cid) {
+            cid = new_entry_id(&self.tree);
+        }
+        compaction_entry.id = cid.clone();
+        compaction_entry.parent_id = parent;
+        compaction_entry.timestamp = now();
+        let cline = compaction_entry.encode()?;
+        if cline.len() > MAX_ENTRY_BYTES {
+            return Err(SessionError::EntryTooLarge(cline.len()));
+        }
+        buf.extend_from_slice(&cline);
+        planned_ids.push(cid);
+        planned_entries.push(compaction_entry);
+
+        let new_size = self.size + buf.len() as u64;
+        if new_size > MAX_SESSION_BYTES {
+            self.stop("the session file reached its maximum size");
+            return Err(SessionError::SessionTooLarge(new_size));
+        }
+        self.write_line(&buf)?;
+        self.size = new_size;
+        for entry in planned_entries {
+            self.tree.add(entry)?;
+        }
+        self.sync()?;
+        Ok(planned_ids)
     }
 
     /// Appends an entry to a specific parent, which is used when recreating a
@@ -1781,6 +2036,7 @@ fn read_into(file: &mut File, keep_raw: bool) -> Result<(Tree, Header, LoadRepor
                     if keep_raw {
                         raw = Cow::Owned(with_parent_id(body, entry.parent_id.as_deref()));
                     }
+                    report.reparented_entries = report.reparented_entries.saturating_add(1);
                     report.warnings.push(format!(
                         "line {line_number} referenced an entry that is not in the file; it was reattached so earlier conversation stays reachable"
                     ));

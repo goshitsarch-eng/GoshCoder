@@ -3737,6 +3737,18 @@ struct Pending {
     asked: bool,
 }
 
+/// Explicit structured ownership of a tracker pause so automated recovery paths
+/// (provider failover vs pure scope-authorization resolution) can NEVER clear an
+/// unrelated technical, standoff, or manual pause (B09, R6-02).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PauseOwner {
+    #[default]
+    None,
+    ProviderOutage,
+    ScopeEscalation(u64),
+    Other,
+}
+
 /// Follows one session's tasks and decides when a consultation is due.
 #[derive(Clone, Debug)]
 pub struct Tracker {
@@ -3747,6 +3759,7 @@ pub struct Tracker {
     planning: bool,
     running: bool,
     paused: Option<String>,
+    pause_owner: PauseOwner,
     session_requests: u32,
     session_arbitrations: u32,
     overrides: u32,
@@ -3770,6 +3783,7 @@ impl Tracker {
             planning: false,
             running: false,
             paused: None,
+            pause_owner: PauseOwner::None,
             session_requests: 0,
             session_arbitrations: 0,
             overrides: 0,
@@ -3935,6 +3949,7 @@ impl Tracker {
             self.task.standoff = false;
             self.task.objection = None;
             self.paused = None;
+            self.pause_owner = PauseOwner::None;
             self.task.blocks_in_a_row = 0;
         }
         if self
@@ -4694,13 +4709,18 @@ impl Tracker {
 
     /// Records how an allowed call ended. `output` is what the tool
     /// returned, read only for a piped command's failure markers.
+    ///
+    /// Returns `true` ONLY when THIS exact tool invocation recorded a fresh,
+    /// reliable, verifying passing check at the current workspace epoch (R6-08).
+    /// Non-verifying commands (such as `pwd`, `ls`, `cat`), mutating commands,
+    /// detached commands, unreliable piped exits, and failed commands ALWAYS return `false`.
     pub fn after_tool(
         &mut self,
         name: &str,
         arguments: &BTreeMap<String, Value>,
         is_error: bool,
         output: &str,
-    ) {
+    ) -> bool {
         match self.classify(name, arguments) {
             Call::Edit { .. } if self.planning => {
                 if !is_error {
@@ -4709,25 +4729,30 @@ impl Tracker {
                     // is not a change to the code, so checks stay current.
                     self.task.plan_edits += 1;
                 }
+                false
             }
             // Not a change to the code: it was not counted as one, and the
             // checks that ran before it still describe the code.
-            Call::Edit { paths } if !paths.iter().any(|path| self.changes_code(path)) => {}
+            Call::Edit { paths } if !paths.iter().any(|path| self.changes_code(path)) => false,
             Call::Edit { .. } if is_error => {
                 // The edit did not happen, so it is not counted.
                 self.task.changes = self.task.changes.saturating_sub(1);
                 self.task.since_consult = self.task.since_consult.saturating_sub(1);
                 self.task.since_review = self.task.since_review.saturating_sub(1);
                 self.task.ralph_changes = self.task.ralph_changes.saturating_sub(1);
+                false
             }
-            Call::Edit { .. } => self.task.epoch += 1,
+            Call::Edit { .. } => {
+                self.task.epoch += 1;
+                false
+            }
             Call::Shell { shell, .. } => {
                 if shell.mutating {
                     // Even a failed one may have changed files part-way.
                     self.task.epoch += 1;
                 }
                 let Some(signature) = shell.signature else {
-                    return;
+                    return false;
                 };
                 // Put in the background with `&`: the line came back at
                 // once, and nothing it returned says how the command ended.
@@ -4737,7 +4762,7 @@ impl Tracker {
                     if !self.task.unconfirmed.contains(&signature) {
                         self.task.unconfirmed.push(signature);
                     }
-                    return;
+                    return false;
                 }
                 let failed = is_error || (!shell.exit_reliable && output_reports_failure(output));
                 let epoch = self.task.epoch;
@@ -4749,15 +4774,11 @@ impl Tracker {
                 self.task
                     .pending
                     .retain(|_, pending| pending.signature != signature);
-                self.record_check(
-                    signature,
-                    failed,
-                    shell.exit_reliable,
-                    epoch,
-                    !shell.mutating,
-                );
+                let verifies = !shell.mutating;
+                self.record_check(signature, failed, shell.exit_reliable, epoch, verifies);
+                verifies && !failed && shell.exit_reliable
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -5222,6 +5243,12 @@ impl Tracker {
         })
     }
 
+    /// Advances the workspace epoch to invalidate checks if the workspace
+    /// implementation mutated during check execution (B03).
+    pub fn invalidate_checks_due_to_mutation(&mut self) {
+        self.task.epoch = self.task.epoch.saturating_add(1);
+    }
+
     /// Classification of the most recent dispute in this task, if any.
     pub fn last_dispute_kind(&self) -> Option<DisputeKind> {
         self.task.last_dispute_kind
@@ -5513,6 +5540,7 @@ impl Tracker {
                 };
                 self.task.standoff = true;
                 self.paused = Some(standoff_reason(reported_rounds));
+                self.pause_owner = PauseOwner::Other;
                 resolution.standoff = Some(reported_rounds);
                 resolution.dispute_kind = self
                     .task
@@ -5727,6 +5755,7 @@ impl Tracker {
 
         self.task.standoff = false;
         self.paused = None;
+        self.pause_owner = PauseOwner::None;
         self.task.rounds = 0;
         // Preserve `self.task.revise_total` monotonically so arbitration cannot
         // create unbounded multi-cycle review loops across one task.
@@ -5900,6 +5929,11 @@ impl Tracker {
         self.task.arbitrations = state.task_arbitrations;
         self.task.objection = state.objection;
         self.paused = state.paused;
+        self.pause_owner = if self.paused.is_some() {
+            PauseOwner::Other
+        } else {
+            PauseOwner::None
+        };
         self.task.disputes.clear();
         for record in state.disputes.into_iter().take(MAX_TRACKED_KEYS) {
             self.task
@@ -5913,19 +5947,88 @@ impl Tracker {
         }
     }
 
-    /// Stops gated work until the user decides. Called when a required
-    /// consultation failed.
+    /// Stops gated work until the user decides (non-provider gate/escalation pause).
     pub fn pause(&mut self, reason: impl Into<String>) {
         self.paused = Some(reason.into());
+        self.pause_owner = PauseOwner::Other;
+    }
+
+    /// Stops gated work specifically because the advisor or arbitrator provider was
+    /// unavailable/unreachable so validated failover can safely lift ONLY provider pauses (B09).
+    pub fn pause_for_provider(&mut self, reason: impl Into<String>) {
+        self.paused = Some(reason.into());
+        self.pause_owner = PauseOwner::ProviderOutage;
+    }
+
+    /// Stops gated work specifically because consultation `consultation_id` escalated a
+    /// pure scope-authorization question (R6-02).
+    pub fn pause_for_scope_escalation(&mut self, consultation_id: u64, reason: impl Into<String>) {
+        self.paused = Some(reason.into());
+        self.pause_owner = PauseOwner::ScopeEscalation(consultation_id);
     }
 
     pub fn paused(&self) -> Option<&str> {
         self.paused.as_deref()
     }
 
+    /// Returns the consultation ID of an open `Status::Escalate` objection when no
+    /// technical standoff or unrelated non-scope pause owns the tracker (R6-02).
+    pub fn open_escalate_consultation_id(&self) -> Option<u64> {
+        if self.task.standoff {
+            return None;
+        }
+        let cid = self
+            .task
+            .objection
+            .as_ref()
+            .filter(|o| o.status == Status::Escalate)
+            .map(|o| o.consultation)?;
+        if self.paused.is_some() && self.pause_owner != PauseOwner::ScopeEscalation(cid) {
+            return None;
+        }
+        Some(cid)
+    }
+
+    /// Lifts ONLY a provider-outage pause during validated failover while preserving
+    /// any active engineering standoff, objection, user escalation, or non-provider pause (B09).
+    pub fn clear_provider_pause(&mut self) {
+        if self.pause_owner == PauseOwner::ProviderOutage {
+            self.paused = None;
+            self.pause_owner = PauseOwner::None;
+        }
+    }
+
+    /// Lifts ONLY a pure scope-authorization `Escalate` objection/pause matching
+    /// `expected_consultation_id` (NEVER lifting standoffs, `Revise` objections,
+    /// provider outages, generic manual pauses, or any other waiting gate; Section 6, R6-02).
+    pub fn clear_scope_escalation_pause(&mut self, expected_consultation_id: u64) -> bool {
+        if self.task.standoff {
+            return false;
+        }
+        if self.paused.is_some()
+            && self.pause_owner != PauseOwner::ScopeEscalation(expected_consultation_id)
+        {
+            return false;
+        }
+        let matches_obj = self.task.objection.as_ref().is_some_and(|o| {
+            o.consultation == expected_consultation_id && o.status == Status::Escalate
+        });
+        if !matches_obj {
+            return false;
+        }
+        self.task.objection = None;
+        self.task.waiting.remove(&Gate::Objection);
+        if self.pause_owner == PauseOwner::ScopeEscalation(expected_consultation_id) {
+            self.paused = None;
+            self.pause_owner = PauseOwner::None;
+        }
+        true
+    }
+
     /// Lifts a pause without settling its gates: the user chose to retry.
     pub fn resume(&mut self) {
         self.paused = None;
+        self.pause_owner = PauseOwner::None;
         self.task.blocks_in_a_row = 0;
         if self.task.standoff {
             // The user allowed the exchange to go on: another full set of

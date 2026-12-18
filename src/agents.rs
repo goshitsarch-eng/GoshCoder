@@ -844,28 +844,72 @@ impl AllowanceSlot {
     }
 
     pub fn set(&self, snapshot: AllowanceSnapshot) {
-        let mut guard = lock(&self.0);
-        guard.snapshot = Some(snapshot);
-        guard.revision = guard.revision.wrapping_add(1);
-        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+        {
+            let mut guard = lock(&self.0);
+            guard.snapshot = Some(snapshot);
+            guard.revision = guard.revision.wrapping_add(1);
+            ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+        }
+        // R24-P1-09: Record same-thread write so `update(|_| slot.set(...))` converges cleanly!
+        bump_allowance_slot_tls_write(std::ptr::from_ref(self) as usize);
     }
 
     pub fn set_if_unchanged(&self, expected_revision: u64, snapshot: AllowanceSnapshot) -> bool {
-        let mut guard = lock(&self.0);
-        if guard.revision != expected_revision {
-            return false;
+        let updated = {
+            let mut guard = lock(&self.0);
+            if guard.revision != expected_revision {
+                false
+            } else {
+                guard.snapshot = Some(snapshot);
+                guard.revision = guard.revision.wrapping_add(1);
+                ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+                true
+            }
+        };
+        if updated {
+            bump_allowance_slot_tls_write(std::ptr::from_ref(self) as usize);
         }
-        guard.snapshot = Some(snapshot);
-        guard.revision = guard.revision.wrapping_add(1);
-        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
-        true
+        updated
     }
 
-    pub fn update(&self, f: impl FnOnce(&mut Option<AllowanceSnapshot>)) {
-        let mut guard = lock(&self.0);
-        f(&mut guard.snapshot);
-        guard.revision = guard.revision.wrapping_add(1);
-        ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+    /// R22-P0-07 + R23-P1-10: Lock-free optimistic CAS update over `revision` so arbitrary
+    /// caller closures NEVER execute while holding the slot mutex, AND tracks same-thread
+    /// self-mutations so an unconditionally reentrant closure (`slot.update(|_| slot.clear())`)
+    /// converges cleanly instead of livelocking!
+    pub fn update(&self, mut f: impl FnMut(&mut Option<AllowanceSnapshot>)) {
+        let key = std::ptr::from_ref(self) as usize;
+        let mut self_mutated_retries = 0usize;
+        let mut external_retries = 0usize;
+        loop {
+            let (mut snapshot, ver) = {
+                let guard = lock(&self.0);
+                (guard.snapshot.clone(), guard.revision)
+            };
+            let local_before = allowance_slot_tls_write_count(key);
+            f(&mut snapshot);
+            let local_after = allowance_slot_tls_write_count(key);
+            let mut guard = lock(&self.0);
+            if guard.revision == ver {
+                guard.snapshot = snapshot;
+                guard.revision = guard.revision.wrapping_add(1);
+                ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+                drop(guard);
+                bump_allowance_slot_tls_write(key);
+                return;
+            }
+            drop(guard);
+            if local_after != local_before {
+                self_mutated_retries += 1;
+                if self_mutated_retries >= 2 {
+                    return;
+                }
+            } else {
+                external_retries += 1;
+                if external_retries >= 16 {
+                    thread::yield_now();
+                }
+            }
+        }
     }
 
     pub fn clear(&self) {
@@ -873,7 +917,26 @@ impl AllowanceSlot {
         guard.snapshot = None;
         guard.revision = guard.revision.wrapping_add(1);
         ALLOWANCE_GLOBAL_REVISION.fetch_add(1, Ordering::Release);
+        drop(guard);
+        bump_allowance_slot_tls_write(std::ptr::from_ref(self) as usize);
     }
+}
+
+thread_local! {
+    static ALLOWANCE_SLOT_TLS_WRITES: std::cell::RefCell<BTreeMap<usize, u64>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn allowance_slot_tls_write_count(key: usize) -> u64 {
+    ALLOWANCE_SLOT_TLS_WRITES.with(|m| m.borrow().get(&key).copied().unwrap_or(0))
+}
+
+fn bump_allowance_slot_tls_write(key: usize) {
+    ALLOWANCE_SLOT_TLS_WRITES.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,6 +2312,8 @@ struct ToolState {
     end: Option<ToolEnd>,
     /// Whether it has been returned to the agent loop as a tool call.
     handed: bool,
+    /// R26-P1-10: Unique bridge-local call ID assigned when published into `Bridge.calls`.
+    published_id: Option<String>,
 }
 
 /// One stretch of what the agent produced, in the order it produced it.
@@ -2272,6 +2337,10 @@ struct TurnState {
     asks: Vec<Ask>,
     finish: Option<Finish>,
     interrupted_at: Option<Instant>,
+    /// R25-P1-08: Count of tools already marked `handed = true` under `turn.state`
+    /// whose `call_id` entries are actively being registered in `Bridge.calls`.
+    /// Keeps `has_finished_unobserved_call()` true across the unlocked handoff gap!
+    publishing_tools: usize,
 }
 
 impl TurnState {
@@ -2296,6 +2365,7 @@ impl TurnState {
             output: String::new(),
             end,
             handed: false,
+            published_id: None,
         });
     }
 
@@ -2332,6 +2402,9 @@ struct Turn {
     windows: Windows,
     /// Per-session live context state for coding turns (`None` for consult).
     context: Option<Arc<Mutex<SessionContext>>>,
+    /// R27-P2-02: Bound `SessionContext.generation` preventing late pump events from an
+    /// abandoned or superseded turn from overwriting a newer session's context state!
+    context_generation: std::sync::atomic::AtomicU64,
     /// The calls the agent's session has left running, by the agent's id
     /// for each: shared with the session's other turns.
     background: Book,
@@ -2383,22 +2456,33 @@ struct SessionContext {
     /// True once the agent has reported authoritative session-lifetime totals
     /// directly via [`Event::SessionTokens`], so per-turn finishes do not double-count.
     explicit_session_tokens: bool,
+    /// R26-P2-03: Monotonic ownership generation preventing a delayed detached-rest snapshot
+    /// from overwriting a newer session's fallback context.
+    generation: u64,
 }
 
 impl SessionContext {
-    fn current(&self) -> ContextUsage {
-        let Some(source) = &self.source else {
-            return self.fallback;
+    fn merge_live(source: Option<&dyn LiveContext>, fallback: ContextUsage) -> ContextUsage {
+        let Some(source) = source else {
+            return fallback;
         };
         let live = source.context();
         if live.occupancy != ContextOccupancy::Unreported {
             live
         } else {
             ContextUsage {
-                occupancy: self.fallback.occupancy,
-                window: live.window.or(self.fallback.window),
+                occupancy: fallback.occupancy,
+                window: live.window.or(fallback.window),
             }
         }
+    }
+
+    fn snapshot_unlocked(slot: &Mutex<Self>) -> ContextUsage {
+        let (source, fallback) = {
+            let ctx = lock(slot);
+            (ctx.source.clone(), ctx.fallback)
+        };
+        Self::merge_live(source.as_deref(), fallback)
     }
 
     fn apply_event(&mut self, usage: ContextUsage) {
@@ -2461,30 +2545,67 @@ fn background_end(start: &ToolStart, end: ToolEnd, confirmed: bool) -> (ToolStar
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_BEFORE_WINDOW_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 impl Turn {
     fn apply(&self, event: Event) {
+        let expected_ctx_gen = self.context_generation.load(Ordering::Acquire);
         match event {
             Event::Window(tokens) => {
                 if tokens > 0 {
-                    lock(&self.windows).insert(self.model.clone(), tokens);
+                    // R28-P2-01 + R29-P2-01: Hold `SessionContext` lock across generation
+                    // validation AND `self.windows` publication (strict lock order:
+                    // `context -> windows`) so stale abandoned turns can NEVER overwrite a
+                    // replacement session's cached window even under mid-validation interleaving!
                     if let Some(context) = &self.context {
-                        lock(context).fallback.window = Some(tokens);
+                        let mut ctx = lock(context);
+                        if ctx.generation == expected_ctx_gen {
+                            ctx.fallback.window = Some(tokens);
+                            #[cfg(test)]
+                            if let Some(hook) = TEST_BEFORE_WINDOW_PUBLISH_HOOK
+                                .with(|slot| slot.borrow_mut().take())
+                            {
+                                hook();
+                            }
+                            lock(&self.windows).insert(self.model.clone(), tokens);
+                        }
+                    } else {
+                        lock(&self.windows).insert(self.model.clone(), tokens);
                     }
                 }
                 return;
             }
             Event::Context(usage) => {
-                if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
-                    lock(&self.windows).insert(self.model.clone(), window);
-                }
+                // R28-P2-01 + R29-P2-01: Atomic generation validation + `self.windows` publication!
                 if let Some(context) = &self.context {
-                    lock(context).apply_event(usage);
+                    let mut ctx = lock(context);
+                    if ctx.generation == expected_ctx_gen {
+                        ctx.apply_event(usage);
+                        if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+                            #[cfg(test)]
+                            if let Some(hook) = TEST_BEFORE_WINDOW_PUBLISH_HOOK
+                                .with(|slot| slot.borrow_mut().take())
+                            {
+                                hook();
+                            }
+                            lock(&self.windows).insert(self.model.clone(), window);
+                        }
+                    }
+                } else if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+                    lock(&self.windows).insert(self.model.clone(), window);
                 }
                 return;
             }
             Event::SessionTokens(tokens) => {
                 if let Some(context) = &self.context {
-                    lock(context).record_session_tokens(tokens);
+                    let mut ctx = lock(context);
+                    if ctx.generation == expected_ctx_gen {
+                        ctx.record_session_tokens(tokens);
+                    }
                 }
                 return;
             }
@@ -2577,8 +2698,13 @@ impl Turn {
             }
             Event::Finished(finish) => {
                 if state.finish.is_none() {
+                    // R28-P2-01: Only accumulate finished-turn usage when this turn's context
+                    // generation STILL matches the live `SessionContext.generation`!
                     if let Some(context) = &self.context {
-                        lock(context).add_turn_usage(&finish.usage);
+                        let mut ctx = lock(context);
+                        if ctx.generation == expected_ctx_gen {
+                            ctx.add_turn_usage(&finish.usage);
+                        }
                     }
                     state.finish = Some(finish);
                 }
@@ -2622,6 +2748,14 @@ impl Turn {
 // ---------------------------------------------------------------------------
 // The bridge
 
+struct StartedTurn {
+    turn: Arc<Turn>,
+    events: mpsc::Receiver<Event>,
+    driver_name: &'static str,
+    driver_provider: &'static str,
+    billing_note: Option<BillingNote>,
+}
+
 struct Live {
     session: Option<Box<dyn Session>>,
     /// The agent's id of `session`, kept past its close for the record.
@@ -2657,12 +2791,146 @@ struct Live {
     told_of_advisor: bool,
     /// The calls `session` has left running in the background.
     background: Book,
+    /// R26-P0-01: Cached background-end receiver handle fetched strictly OUTSIDE `Live` when
+    /// opening/reusing the session so `Bridge::watch` never invokes `Session::background()` under lock.
+    background_ends: Option<Arc<dyn BackgroundEnds>>,
     /// What the agent is told when its next turn is started for it because
     /// what it left running has ended.
     resumes_with: Option<String>,
     /// Live context usage for this session, shared with [`Bridge::contexts`]
     /// for coding sessions so reads never contend on [`Live`].
     context: Arc<Mutex<SessionContext>>,
+    /// R24-P0-02: Monotonic session lifecycle generation bumped on every `detach_for_close()`
+    /// and `detach_for_rest()`, allowing `Bridge::run` to release the `Live` mutex across ALL
+    /// external callbacks and detect concurrent session closure/replacement upon reacquisition.
+    generation: u64,
+    /// R25-P1-07: Monotonic turn-ownership revision bumped on every turn start, reservation,
+    /// installation, clear, rest, or close so continuation boundaries validate exact turn
+    /// ownership even when a concurrent same-key run starts a new turn on a reusable session.
+    turn_revision: u64,
+    /// R25-P0-01: True while a thread has detached the session to perform unlocked driver
+    /// startup / send (`start_turn_unlocked`), preventing `rest_idle` or overlapping turns.
+    starting: bool,
+}
+
+type RestContextSnapshot = (
+    Arc<Mutex<SessionContext>>,
+    Option<Arc<dyn LiveContext>>,
+    ContextUsage,
+    u64,
+);
+
+/// R29-P1-03: Unlocked cleanup descriptor removing quarantined coding-session entries from
+/// the remembered-sessions file and durably recording their external session IDs so a mutated
+/// external conversation can never be silently resumed later (even across process restart!).
+struct QuarantineMemoryCleanup {
+    path: PathBuf,
+    keys: Vec<String>,
+    source_session_suffix: Option<String>,
+    agent_session_ids: Vec<String>,
+    quarantined_ids_sink: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// R25-P0-01 + R26-P1-02 + R29-P1-03: Resources extracted from [`Live`] under lock whose teardown
+/// (`LiveContext::context()` snapshot, `Session::close()`, and remembered-session quarantine
+/// persistence) MUST execute strictly AFTER dropping both the [`Live`] mutex and any enclosing
+/// ranked Auto/Advisor locks!
+pub(crate) struct DetachedLive {
+    session: Option<Box<dyn Session>>,
+    rest_context: Option<RestContextSnapshot>,
+    /// R30-P0-02C + R31-P0-02A: Displaced externally owned trait objects (`Arc<dyn LiveContext>`,
+    /// `Arc<dyn BackgroundEnds>`, `Arc<Turn>`, and retained `Arc<Turn>` handles owning
+    /// `Arc<dyn Control>`) extracted under bridge/Auto locks so external destructors NEVER run
+    /// while holding bridge mutexes OR caller-held Rank 3 / `LifecycleTransitionGuard`!
+    displaced_live_context: Option<Arc<dyn LiveContext>>,
+    displaced_background_ends: Option<Arc<dyn BackgroundEnds>>,
+    displaced_turn: Option<Arc<Turn>>,
+    displaced_retained_turns: Vec<Arc<Turn>>,
+    quarantine_cleanup: Option<QuarantineMemoryCleanup>,
+}
+
+impl DetachedLive {
+    pub(crate) fn none() -> Self {
+        Self {
+            session: None,
+            rest_context: None,
+            displaced_live_context: None,
+            displaced_background_ends: None,
+            displaced_turn: None,
+            displaced_retained_turns: Vec::new(),
+            quarantine_cleanup: None,
+        }
+    }
+
+    pub(crate) fn finish_unlocked(self) {
+        let _ = self.finish_unlocked_checked();
+    }
+
+    /// R30-P0-02C + R30-P1-05 + R31-P0-02A: Executes external teardown,
+    /// `LiveContext`/`BackgroundEnds`/`Turn`/`Control` destruction, and remembered-session
+    /// quarantine persistence strictly outside all bridge and Auto locks, propagating any durable
+    /// quarantine persistence failure to callers!
+    pub(crate) fn finish_unlocked_checked(self) -> Result<(), String> {
+        if let Some((ctx_arc, source, fallback, expected_ctx_gen)) = self.rest_context {
+            let snapped = SessionContext::merge_live(source.as_deref(), fallback);
+            {
+                let mut ctx = lock(&ctx_arc);
+                // R26-P2-03: Only publish fallback if context ownership has not advanced!
+                if ctx.generation == expected_ctx_gen {
+                    ctx.fallback = snapped;
+                }
+            }
+            drop(source);
+        }
+        drop(self.displaced_retained_turns);
+        drop(self.displaced_turn);
+        drop(self.displaced_background_ends);
+        drop(self.displaced_live_context);
+        if let Some(mut session) = self.session {
+            session.close();
+        }
+        if let Some(cleanup) = self.quarantine_cleanup {
+            persist_quarantined_coding_sessions(&cleanup)
+                .map_err(|e| format!("persist quarantined external session cleanup: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// RAII guard ensuring `Live.starting` is cleared if unlocked startup fails or unwinds before commit.
+struct StartingGuard {
+    live: Arc<Mutex<Live>>,
+    reserve_gen: u64,
+    reserve_rev: u64,
+    committed: bool,
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut live = lock(&self.live);
+            if live.generation == self.reserve_gen && live.turn_revision == self.reserve_rev {
+                live.starting = false;
+                live.turn_revision = live.turn_revision.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// RAII guard decrementing `TurnState.publishing_tools` even if tool preparation panics.
+struct PublishingToolsGuard<'a> {
+    turn: &'a Turn,
+    count: usize,
+    active: bool,
+}
+
+impl Drop for PublishingToolsGuard<'_> {
+    fn drop(&mut self) {
+        if self.active && self.count > 0 {
+            let mut state = lock(&self.turn.state);
+            state.publishing_tools = state.publishing_tools.saturating_sub(self.count);
+        }
+    }
 }
 
 impl Live {
@@ -2684,46 +2952,85 @@ impl Live {
             servers: Vec::new(),
             told_of_advisor: false,
             background: Book::default(),
+            background_ends: None,
             resumes_with: None,
             context: Arc::new(Mutex::new(SessionContext::default())),
+            generation: 0,
+            turn_revision: 0,
+            starting: false,
         }
     }
 
-    /// Whether the agent has a turn that is not over, or one whose outcome
-    /// has not been handed on yet.
+    /// Whether the agent has a turn that is not over, one whose outcome
+    /// has not been handed on yet, or a turn currently starting unlocked.
     fn busy(&self) -> bool {
-        self.turn.as_ref().is_some_and(|turn| {
-            let state = lock(&turn.state);
-            state.finish.is_none() || !state.drained()
-        })
+        self.starting
+            || self.turn.as_ref().is_some_and(|turn| {
+                let state = lock(&turn.state);
+                state.finish.is_none() || !state.drained()
+            })
     }
 
-    /// Closes the agent's session and keeps what is known of it: the next
-    /// message continues it. For a session nothing has used for a while.
-    fn rest(&mut self) {
-        self.turn = None;
-        if let Some(mut session) = self.session.take() {
-            let mut ctx = lock(&self.context);
-            ctx.fallback = ctx.current();
-            ctx.source = None;
-            drop(ctx);
-            session.close();
+    /// Detaches the agent's session for resting without calling external callbacks under lock.
+    /// Caller MUST invoke `DetachedLive::finish_unlocked()` strictly AFTER dropping `Live`.
+    fn detach_for_rest(&mut self) -> DetachedLive {
+        self.generation = self.generation.wrapping_add(1);
+        self.turn_revision = self.turn_revision.wrapping_add(1);
+        self.starting = false;
+        let displaced_turn = self.turn.take();
+        let displaced_background_ends = self.background_ends.take();
+        if let Some(session) = self.session.take() {
+            let (source, fallback, ctx_gen) = {
+                let mut ctx = lock(&self.context);
+                (ctx.source.take(), ctx.fallback, ctx.generation)
+            };
             self.rested = true;
+            DetachedLive {
+                session: Some(session),
+                rest_context: Some((Arc::clone(&self.context), source, fallback, ctx_gen)),
+                displaced_live_context: None,
+                displaced_background_ends,
+                displaced_turn,
+                displaced_retained_turns: Vec::new(),
+                quarantine_cleanup: None,
+            }
+        } else {
+            DetachedLive {
+                displaced_background_ends,
+                displaced_turn,
+                ..DetachedLive::none()
+            }
         }
     }
 
-    fn close(&mut self) {
-        if let Some(turn) = self.turn.take() {
+    /// Detaches the agent's session for closing without calling `Session::close()` under lock.
+    /// Caller MUST invoke `DetachedLive::finish_unlocked()` strictly AFTER dropping `Live`.
+    fn detach_for_close(&mut self) -> DetachedLive {
+        self.generation = self.generation.wrapping_add(1);
+        self.turn_revision = self.turn_revision.wrapping_add(1);
+        self.starting = false;
+        let displaced_background_ends = self.background_ends.take();
+        let displaced_turn = self.turn.take();
+        if let Some(ref turn) = displaced_turn {
             turn.abandoned.store(true, Ordering::Release);
             turn.apply(Event::Finished(Finish {
                 outcome: Outcome::Cancelled,
                 usage: llm::Usage::default(),
             }));
         }
-        if let Some(mut session) = self.session.take() {
-            session.close();
-        }
-        *lock(&self.context) = SessionContext::default();
+        let session = self.session.take();
+        // R30-P0-02C: Extract any prior `Arc<dyn LiveContext>` BEFORE replacing `*ctx` so external
+        // destructors NEVER execute while holding `self.context` or `Live` mutexes!
+        let displaced_live_context = {
+            let mut ctx = lock(&self.context);
+            let old_src = ctx.source.take();
+            let next_gen = ctx.generation.wrapping_add(1);
+            *ctx = SessionContext {
+                generation: next_gen,
+                ..SessionContext::default()
+            };
+            old_src
+        };
         self.users = 0;
         self.digest.clear();
         self.audit_read_only = false;
@@ -2733,7 +3040,23 @@ impl Live {
         // What it left running went with it.
         lock(&self.background).clear();
         self.resumes_with = None;
+        DetachedLive {
+            session,
+            rest_context: None,
+            displaced_live_context,
+            displaced_background_ends,
+            displaced_turn,
+            displaced_retained_turns: Vec::new(),
+            quarantine_cleanup: None,
+        }
     }
+}
+
+/// R26-P1-10: Pending mirrored tool call mapped directly to its owning turn and tool index.
+#[derive(Clone)]
+struct PendingCall {
+    turn: Arc<Turn>,
+    tool_index: usize,
 }
 
 /// Counts the sessions being opened on a program a driver shares between
@@ -2783,15 +3106,35 @@ pub const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Everything GoshCoder knows about the agents it drives.
 pub struct Bridge {
     drivers: Vec<Arc<dyn Driver>>,
+    /// R29-P0-03: Provider IDs cached ONCE at `Bridge::new()` construction (outside all ranked
+    /// locks) so `Bridge::driver()` and `Bridge::handles_provider()` NEVER invoke external
+    /// `Driver::provider()` callbacks while holding Auto/Advisor locks!
+    driver_providers: Vec<String>,
     live: Mutex<BTreeMap<String, Arc<Mutex<Live>>>>,
     /// Per-coding-session live context state, indexed by `provider|coding|session`.
     /// Separate from `live` so UI frames can read without locking a running turn.
     contexts: Mutex<BTreeMap<String, Arc<Mutex<SessionContext>>>>,
-    /// Tool calls handed to the agent loop, by the id they were given.
-    calls: Mutex<BTreeMap<String, Arc<Turn>>>,
+    /// Tool calls handed to the agent loop, mapped directly to their owning turn & tool index
+    /// (R26-P1-10: eliminates lossy identifier collisions and enforces ownership-checked removal).
+    calls: Mutex<BTreeMap<String, PendingCall>>,
+    /// Monotonic counter disambiguating colliding external tool IDs across the bridge.
+    next_call_seq: std::sync::atomic::AtomicU64,
+    /// Last persistence error recorded when saving remembered agent sessions (R26-P1-12).
+    last_memory_error: Mutex<Option<String>>,
     /// Active coding-agent turns (weak refs so lock ordering never nests
     /// `self.live` when checking for finished unobserved tool calls).
     coding_turns: Mutex<BTreeMap<String, std::sync::Weak<Turn>>>,
+    /// R27-P1-08 + R29-P1-08: Strong references to failed coding turns that still have
+    /// unresolved/unobserved tool completions. Stored per turn instance rather than keyed by
+    /// session string so starting a 2nd turn on the same `(provider, role, session_id)` NEVER
+    /// evicts an earlier unfinished failed turn from `has_finished_unobserved_call()`!
+    retained_unobserved_turns: Mutex<Vec<(String, Arc<Turn>)>>,
+    /// R29-P1-03: External coding session IDs quarantined after an aborted/rolled-back external
+    /// compaction so they can NEVER be silently resumed from remembered-session storage!
+    quarantined_session_ids: Arc<Mutex<BTreeSet<String>>>,
+    /// R29-P1-03: Session keys/suffixes quarantined until replaced by a genuinely fresh external
+    /// session ID.
+    quarantined_keys: Mutex<BTreeSet<String>>,
     asker: Mutex<Option<Asker>>,
     /// Where agent session ids are remembered between runs.
     memory: Mutex<Option<PathBuf>>,
@@ -2837,12 +3180,19 @@ pub type BillingNote = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 impl Bridge {
     pub fn new(drivers: Vec<Arc<dyn Driver>>) -> Self {
+        let driver_providers = drivers.iter().map(|d| d.provider().to_owned()).collect();
         Self {
             drivers,
+            driver_providers,
             live: Mutex::new(BTreeMap::new()),
             contexts: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(BTreeMap::new()),
+            next_call_seq: std::sync::atomic::AtomicU64::new(0),
+            last_memory_error: Mutex::new(None),
             coding_turns: Mutex::new(BTreeMap::new()),
+            retained_unobserved_turns: Mutex::new(Vec::new()),
+            quarantined_session_ids: Arc::new(Mutex::new(BTreeSet::new())),
+            quarantined_keys: Mutex::new(BTreeSet::new()),
             asker: Mutex::new(None),
             memory: Mutex::new(None),
             workspace: Mutex::new(None),
@@ -2869,6 +3219,8 @@ impl Bridge {
         let mut turns = lock(&self.coding_turns);
         match turn {
             Some(turn) if turn.role == Role::Coding => {
+                // R29-P1-08: Do NOT evict earlier unfinished failed turns in
+                // `retained_unobserved_turns` when a new turn starts on the same key!
                 turns.insert(key.to_owned(), Arc::downgrade(turn));
             }
             _ => {
@@ -2883,7 +3235,7 @@ impl Bridge {
     /// advisor relay so an immediate `consult_advisor` call cannot race ahead
     /// of freshly finished edits or checks.
     pub fn has_finished_unobserved_call(&self, in_flight: &BTreeSet<String>) -> bool {
-        let turns: Vec<Arc<Turn>> = {
+        let mut turns: Vec<Arc<Turn>> = {
             let mut turns = lock(&self.coding_turns);
             turns.retain(|_, weak| weak.strong_count() > 0);
             turns
@@ -2891,17 +3243,90 @@ impl Bridge {
                 .filter_map(std::sync::Weak::upgrade)
                 .collect()
         };
-        let pending: BTreeSet<String> = lock(&self.calls).keys().cloned().collect();
-        turns.into_iter().any(|turn| {
+        let retained_snapshot: Vec<Arc<Turn>> = {
+            let retained = lock(&self.retained_unobserved_turns);
+            retained.iter().map(|(_, t)| Arc::clone(t)).collect()
+        };
+        for t in &retained_snapshot {
+            if !turns.iter().any(|existing| Arc::ptr_eq(existing, t)) {
+                turns.push(Arc::clone(t));
+            }
+        }
+        // R25-P1-08: Read `turn.state` BEFORE `self.calls` (strict reverse of writer order:
+        // `publishing_tools += N` under `turn.state` -> insert into `self.calls` ->
+        // `publishing_tools -= N` under `turn.state`). If we observe `publishing_tools == 0`
+        // and `tool.handed == true`, the `self.calls` insert strictly happened-before our
+        // subsequent `lock(&self.calls)` check, closing the publication gap completely!
+        let mut handed_finished_entries: Vec<(Arc<Turn>, usize, String)> = Vec::new();
+        let mut fully_drained_finished_turns: Vec<Arc<Turn>> = Vec::new();
+        for turn in turns {
             let state = lock(&turn.state);
-            state.tools.iter().any(|tool| {
+            if state.publishing_tools > 0 {
+                return true;
+            }
+            let mut has_unhanded = false;
+            let mut turn_handed_ids: Vec<(usize, String)> = Vec::new();
+            for (idx, tool) in state.tools.iter().enumerate() {
                 if tool.end.is_none() {
-                    return false;
+                    if !tool.handed {
+                        has_unhanded = true;
+                    }
+                    continue;
                 }
-                let id = call_id(&tool.start.id);
-                !tool.handed || pending.contains(&id) || in_flight.contains(&id)
-            })
-        })
+                if !tool.handed {
+                    return true;
+                }
+                let id = tool
+                    .published_id
+                    .clone()
+                    .unwrap_or_else(|| call_id(&tool.start.id));
+                if in_flight.contains(&id) {
+                    return true;
+                }
+                turn_handed_ids.push((idx, id));
+            }
+            let all_done = state.finish.is_some() && state.publishing_tools == 0 && !has_unhanded;
+            for (idx, id) in turn_handed_ids {
+                handed_finished_entries.push((Arc::clone(&turn), idx, id));
+            }
+            if all_done {
+                fully_drained_finished_turns.push(Arc::clone(&turn));
+            }
+        }
+        let pending = lock(&self.calls);
+        let has_pending = handed_finished_entries.iter().any(|(turn, idx, id)| {
+            pending
+                .get(id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.turn, turn) && entry.tool_index == *idx)
+        });
+        if has_pending {
+            return true;
+        }
+        // Lazily prune retained failed turns ONLY once finished AND completely drained/observed
+        // (zero pending calls in `self.calls`, zero unhanded tools, zero in-flight IDs).
+        if !fully_drained_finished_turns.is_empty() && !retained_snapshot.is_empty() {
+            let prunable: Vec<Arc<Turn>> = fully_drained_finished_turns
+                .into_iter()
+                .filter(|turn| !pending.values().any(|entry| Arc::ptr_eq(&entry.turn, turn)))
+                .collect();
+            drop(pending);
+            if !prunable.is_empty() {
+                let mut dropped_turns = Vec::new();
+                {
+                    let mut retained = lock(&self.retained_unobserved_turns);
+                    let mut i = 0;
+                    while i < retained.len() {
+                        if prunable.iter().any(|p| Arc::ptr_eq(p, &retained[i].1)) {
+                            dropped_turns.push(retained.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                drop(dropped_turns);
+            }
+        }
+        false
     }
 
     /// How long the end of a command an agent left running is waited for
@@ -2911,9 +3336,10 @@ impl Bridge {
     }
 
     pub fn driver(&self, provider: &str) -> Option<&Arc<dyn Driver>> {
-        self.drivers
+        self.driver_providers
             .iter()
-            .find(|driver| driver.provider() == provider)
+            .position(|p| p == provider)
+            .map(|idx| &self.drivers[idx])
     }
 
     pub fn drivers(&self) -> &[Arc<dyn Driver>] {
@@ -2937,7 +3363,8 @@ impl Bridge {
 
     /// Who answers what agents ask. `None` declines everything.
     pub fn set_asker(&self, asker: Option<Asker>) {
-        *lock(&self.asker) = asker;
+        let prev = std::mem::replace(&mut *lock(&self.asker), asker);
+        drop(prev);
     }
 
     /// The file agent session ids are kept in, so a continued GoshCoder
@@ -2966,7 +3393,8 @@ impl Bridge {
     /// own sign-in. It is said once for each provider, in the first reply
     /// of its agent.
     pub fn set_billing_note(&self, note: Option<BillingNote>) {
-        *lock(&self.billing) = note;
+        let prev = std::mem::replace(&mut *lock(&self.billing), note);
+        drop(prev);
     }
 
     /// The directory agents work in; the process's own when unset.
@@ -3070,20 +3498,216 @@ impl Bridge {
         }
     }
 
-    /// Closes all currently live coding-agent sessions (e.g. during an atomic
-    /// lifecycle/profile handover so the destination phase never reuses an
-    /// external agent session with stale permissions or context ownership).
-    pub fn close_live_coding_sessions(&self) {
+    /// R26-P1-02: Detaches all live coding-agent sessions under `Live` WITHOUT invoking
+    /// `Session::close()` so callers holding ranked Auto/Advisor locks can perform external
+    /// teardown strictly AFTER releasing all ranked locks!
+    pub(crate) fn detach_live_coding_sessions(&self) -> Vec<DetachedLive> {
         let handles: Vec<Arc<Mutex<Live>>> = lock(&self.live)
             .iter()
             .filter(|(k, _)| k.contains("|coding|"))
             .map(|(_, v)| Arc::clone(v))
             .collect();
+        let mut detached = Vec::with_capacity(handles.len());
         for handle in handles {
             let mut live = lock(&handle);
-            live.close();
+            detached.push(live.detach_for_close());
             live.rested = false;
         }
+        lock(&self.coding_turns).retain(|k, _| !k.contains("|coding|"));
+        let mut displaced_retained = Vec::new();
+        {
+            let mut retained = lock(&self.retained_unobserved_turns);
+            let mut i = 0;
+            while i < retained.len() {
+                if retained[i].0.contains("|coding|") {
+                    displaced_retained.push(retained.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // R31-P0-02A: Carry displaced retained `Arc<Turn>` (owning external `Arc<dyn Control>`)
+        // out through `DetachedLive` so callers holding Rank 3 / `LifecycleTransitionGuard` drop
+        // them strictly AFTER releasing all locks!
+        if !displaced_retained.is_empty() {
+            detached.push(DetachedLive {
+                displaced_retained_turns: displaced_retained,
+                ..DetachedLive::none()
+            });
+        }
+        detached
+    }
+
+    /// R29-P1-03 + R30-P1-05: Detaches live coding-agent sessions scoped strictly to
+    /// `source_session_id` (when provided) AND permanently quarantines their external session
+    /// identities, returning `(detached_handles, extracted_external_ids)` so callers can persist a
+    /// durable quarantine obligation in workspace state BEFORE retiring their transaction marker!
+    pub(crate) fn detach_and_quarantine_coding_sessions(
+        &self,
+        source_session_id: Option<&str>,
+    ) -> (Vec<DetachedLive>, Vec<String>) {
+        let suffix = source_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|sid| format!("|{}|{sid}", Role::Coding.as_str()));
+        let matches_scope = |key: &str| -> bool {
+            if let Some(ref suf) = suffix {
+                key.ends_with(suf)
+            } else {
+                key.contains("|coding|")
+            }
+        };
+        let handles: Vec<(String, Arc<Mutex<Live>>)> = lock(&self.live)
+            .iter()
+            .filter(|(k, _)| matches_scope(k))
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut detached = Vec::with_capacity(handles.len() + 1);
+        let mut quarantined_keys: Vec<String> = Vec::new();
+        let mut quarantined_ids: Vec<String> = Vec::new();
+        for (key, handle) in handles {
+            let mut live = lock(&handle);
+            let ext_id = std::mem::take(&mut live.agent_session);
+            if !ext_id.trim().is_empty() {
+                quarantined_ids.push(ext_id);
+            }
+            live.forgotten = true;
+            detached.push(live.detach_for_close());
+            live.rested = false;
+            quarantined_keys.push(key);
+        }
+        {
+            let mut q_ids = lock(&self.quarantined_session_ids);
+            for id in &quarantined_ids {
+                q_ids.insert(id.clone());
+            }
+        }
+        {
+            let mut q_keys = lock(&self.quarantined_keys);
+            for k in &quarantined_keys {
+                q_keys.insert(k.clone());
+            }
+            if let Some(ref suf) = suffix {
+                q_keys.insert(suf.clone());
+            }
+        }
+        if let Some(path) = lock(&self.memory).clone() {
+            detached.push(DetachedLive {
+                quarantine_cleanup: Some(QuarantineMemoryCleanup {
+                    path,
+                    keys: quarantined_keys,
+                    source_session_suffix: suffix.clone(),
+                    agent_session_ids: quarantined_ids.clone(),
+                    quarantined_ids_sink: Arc::clone(&self.quarantined_session_ids),
+                }),
+                ..DetachedLive::none()
+            });
+        }
+        lock(&self.coding_turns).retain(|k, _| !matches_scope(k));
+        let mut displaced_retained = Vec::new();
+        {
+            let mut retained = lock(&self.retained_unobserved_turns);
+            let mut i = 0;
+            while i < retained.len() {
+                if matches_scope(&retained[i].0) {
+                    displaced_retained.push(retained.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // R31-P0-02A: Defer dropping displaced retained turns (and their external `Arc<dyn Control>`)
+        // until `DetachedLive::finish_unlocked_checked()` runs strictly outside all caller locks!
+        if !displaced_retained.is_empty() {
+            detached.push(DetachedLive {
+                displaced_retained_turns: displaced_retained,
+                ..DetachedLive::none()
+            });
+        }
+        (detached, quarantined_ids)
+    }
+
+    /// R30-P1-05: Seeds persisted workspace quarantine obligations into this [`Bridge`] on
+    /// startup or recovery and retries durable remembered-sessions cleanup strictly outside locks!
+    pub(crate) fn reconcile_persisted_quarantine(
+        &self,
+        external_ids: &BTreeSet<String>,
+        source_session_ids: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let mut suffixes: Vec<String> = Vec::new();
+        {
+            let mut q_ids = lock(&self.quarantined_session_ids);
+            for id in external_ids {
+                let t = id.trim();
+                if !t.is_empty() {
+                    q_ids.insert(t.to_owned());
+                }
+            }
+        }
+        {
+            let mut q_keys = lock(&self.quarantined_keys);
+            for sid in source_session_ids {
+                let t = sid.trim();
+                if !t.is_empty() {
+                    let suf = format!("|{}|{t}", Role::Coding.as_str());
+                    q_keys.insert(suf.clone());
+                    suffixes.push(suf);
+                }
+            }
+        }
+        let Some(path) = lock(&self.memory).clone() else {
+            return Ok(());
+        };
+        let ids_vec: Vec<String> = external_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if suffixes.is_empty() {
+            if !ids_vec.is_empty() {
+                let cleanup = QuarantineMemoryCleanup {
+                    path,
+                    keys: Vec::new(),
+                    source_session_suffix: None,
+                    agent_session_ids: ids_vec,
+                    quarantined_ids_sink: Arc::clone(&self.quarantined_session_ids),
+                };
+                persist_quarantined_coding_sessions(&cleanup)
+                    .map_err(|e| format!("reconcile persisted quarantine: {e}"))?;
+            }
+            return Ok(());
+        }
+        for (idx, suf) in suffixes.into_iter().enumerate() {
+            let cleanup = QuarantineMemoryCleanup {
+                path: path.clone(),
+                keys: Vec::new(),
+                source_session_suffix: Some(suf),
+                agent_session_ids: if idx == 0 {
+                    ids_vec.clone()
+                } else {
+                    Vec::new()
+                },
+                quarantined_ids_sink: Arc::clone(&self.quarantined_session_ids),
+            };
+            persist_quarantined_coding_sessions(&cleanup)
+                .map_err(|e| format!("reconcile persisted quarantine: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Closes all currently live coding-agent sessions (e.g. during an atomic
+    /// lifecycle/profile handover so the destination phase never reuses an
+    /// external agent session with stale permissions or context ownership).
+    pub fn close_live_coding_sessions(&self) {
+        for d in self.detach_live_coding_sessions() {
+            d.finish_unlocked();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_memory_error(&self) -> Option<String> {
+        lock(&self.last_memory_error).clone()
     }
 
     /// The tool families to register with the agent loop: one per driver.
@@ -3140,12 +3764,16 @@ impl Bridge {
             session_id
         };
         let key = format!("{provider}|{}|{session_key}", Role::Consult.as_str());
-        let Some(live) = lock(&self.live).get(&key).cloned() else {
+        let Some(live_arc) = lock(&self.live).get(&key).cloned() else {
             return;
         };
-        let mut live = lock(&live);
-        let Some(turn) = live.turn.take() else {
-            return;
+        let (turn, expected_gen, expected_rev) = {
+            let mut live = lock(&live_arc);
+            let Some(turn) = live.turn.take() else {
+                return;
+            };
+            live.turn_revision = live.turn_revision.wrapping_add(1);
+            (turn, live.generation, live.turn_revision)
         };
         let finished = {
             let mut state = lock(&turn.state);
@@ -3159,10 +3787,29 @@ impl Bridge {
             }
             state.finish.is_some()
         };
-        lock(&self.calls).retain(|_, held| !Arc::ptr_eq(held, &turn));
+        let dropped_calls = {
+            let mut calls = lock(&self.calls);
+            let keys: Vec<String> = calls
+                .iter()
+                .filter(|(_, held)| Arc::ptr_eq(&held.turn, &turn))
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| calls.remove(&k))
+                .collect::<Vec<_>>()
+        };
+        drop(dropped_calls);
         if !finished {
             turn.abandoned.store(true, Ordering::Release);
-            live.close();
+            let detached = {
+                let mut live = lock(&live_arc);
+                if live.generation == expected_gen && live.turn_revision == expected_rev {
+                    live.detach_for_close()
+                } else {
+                    DetachedLive::none()
+                }
+            };
+            detached.finish_unlocked();
         }
     }
 
@@ -3173,6 +3820,7 @@ impl Bridge {
     pub fn rest_idle(&self, limit: Duration) -> usize {
         let sessions = lock(&self.live).values().cloned().collect::<Vec<_>>();
         let mut rested = 0;
+        let mut detached = Vec::new();
         for live in sessions {
             // One in use right now is not waited for.
             let Ok(mut live) = live.try_lock() else {
@@ -3184,25 +3832,45 @@ impl Bridge {
                 && !live.busy()
                 && lock(&live.background).is_empty()
             {
-                live.rest();
+                detached.push(live.detach_for_rest());
                 rested += 1;
             }
+        }
+        // R25-P0-01: Run all `LiveContext::context()` snapshots and `Session::close()` calls
+        // strictly AFTER dropping every `Live` mutex so reentrant bridge calls never deadlock!
+        for d in detached {
+            d.finish_unlocked();
         }
         if rested > 0 {
             for driver in &self.drivers {
                 driver.rest();
             }
             // Keep Bridge.contexts bounded across long sessions by dropping entries
-            // whose Live session is no longer registered.
+            // whose Live session is no longer registered (strictly OUTSIDE `self.contexts`!).
             let live_keys: BTreeSet<String> = lock(&self.live).keys().cloned().collect();
-            let mut contexts = lock(&self.contexts);
-            contexts.retain(|k, _| live_keys.contains(k));
-            while contexts.len() > 128 {
-                let Some(first) = contexts.keys().next().cloned() else {
-                    break;
-                };
-                contexts.remove(&first);
+            let mut evicted_contexts: Vec<Arc<Mutex<SessionContext>>> = Vec::new();
+            {
+                let mut contexts = lock(&self.contexts);
+                let stale_keys: Vec<String> = contexts
+                    .keys()
+                    .filter(|k| !live_keys.contains(*k))
+                    .cloned()
+                    .collect();
+                for k in stale_keys {
+                    if let Some(ev) = contexts.remove(&k) {
+                        evicted_contexts.push(ev);
+                    }
+                }
+                while contexts.len() > 128 {
+                    let Some(first) = contexts.keys().next().cloned() else {
+                        break;
+                    };
+                    if let Some(ev) = contexts.remove(&first) {
+                        evicted_contexts.push(ev);
+                    }
+                }
             }
+            drop(evicted_contexts);
         }
         rested
     }
@@ -3217,11 +3885,21 @@ impl Bridge {
     /// Ends every agent session, stopping what runs. For leaving GoshCoder.
     pub fn close_all(&self) {
         let sessions = std::mem::take(&mut *lock(&self.live));
+        let mut detached = Vec::with_capacity(sessions.len());
         for live in sessions.into_values() {
-            lock(&live).close();
+            detached.push(lock(&live).detach_for_close());
         }
-        lock(&self.contexts).clear();
-        lock(&self.calls).clear();
+        let evicted_contexts = std::mem::take(&mut *lock(&self.contexts));
+        let evicted_calls = std::mem::take(&mut *lock(&self.calls));
+        // R28-P2-02: Clear retained failed-turn observation references alongside live sessions
+        // (dropping all `SessionContext`/`Turn` handles strictly outside bridge mutexes!).
+        let evicted_retained = std::mem::take(&mut *lock(&self.retained_unobserved_turns));
+        drop(evicted_contexts);
+        drop(evicted_calls);
+        drop(evicted_retained);
+        for d in detached {
+            d.finish_unlocked();
+        }
     }
 
     /// Serves one request for a model of a driven agent: starts the agent's
@@ -3268,243 +3946,450 @@ impl Bridge {
             options.session_id.as_str()
         };
         let key = format!("{}|{}|{session_key}", model.provider, role.as_str());
-        let live = Arc::clone(
+        let live_arc = Arc::clone(
             lock(&self.live)
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(Live::new()))),
         );
-        let mut live = lock(&live);
-        live.used = Instant::now();
-        // Sessions other conversations left unused are put to rest here
-        // too, for a caller that has no clock of its own to do it by.
+        // Sessions other conversations left unused are put to rest strictly
+        // BEFORE locking `live_arc` so `live_arc -> self.live` / `driver.rest()`
+        // lock inversion can never occur.
         self.rest_idle(IDLE_LIMIT);
-
         let users = said(context);
-        // A turn left over from an earlier run. One the agent never ended
-        // after being interrupted is closed with its session; one that is
-        // over is dropped once the conversation has moved on or it has
-        // nothing left to hand over.
-        if let Some(turn) = live.turn.clone() {
-            let (finished, interrupted, drained, completed) = {
-                let mut state = lock(&turn.state);
-                // An agent that was told to stop is given its time to end
-                // the turn: one that is ending it this moment has not
-                // failed to, and its session is not closed over that.
-                while state.finish.is_none()
-                    && state.interrupted_at.is_some()
-                    && !Turn::overdue(&state, self.interrupt_grace)
-                {
-                    state = turn.wait(state);
-                }
-                (
-                    state.finish.is_some(),
-                    state.interrupted_at.is_some(),
-                    state.drained(),
-                    state
-                        .finish
-                        .as_ref()
-                        .is_some_and(|finish| finish.outcome == Outcome::Completed),
-                )
-            };
-            // Whether this is still the conversation the turn belongs to,
-            // and whether something was said since.
-            let continues =
-                users.len() >= live.users && digest(&users[..live.users]) == live.digest;
-            let moved_on = users.len() > live.users;
-            if !finished && interrupted {
-                live.close();
-            } else if finished && (drained || !continues || (moved_on && !completed)) {
-                // What a turn that ended well still has to say is said
-                // first; one that was stopped or failed is not carried into
-                // the next message.
-                if completed && let Some(ended) = lock(&turn.resumes).take() {
-                    live.resumes_with = Some(ended);
-                }
-                live.turn = None;
-            }
-        }
+        // R24-P0-02 + R25-P0-01 + R25-P1-07: Acquire `live_arc` ONLY for short state transitions;
+        // release it strictly BEFORE invoking ANY external operation (`driver.open`, `session.send`,
+        // `session.close`, `LiveContext::context`, `billing_note`, `sink.*`, `has_steering`, `steer`)
+        // and validate BOTH `(live.generation, live.turn_revision)` at every reacquisition!
+        let (existing_or_start, detached_initial) = {
+            let mut live = lock(&live_arc);
+            live.used = Instant::now();
+            // R27-P1-02: Reject competing startup or compaction ownership IMMEDIATELY upon
+            // acquiring `Live`, strictly BEFORE inspecting/clearing any finished turn or bumping
+            // `turn_revision`, so a concurrent runner can NEVER invalidate an active compaction
+            // guard or strand `live.starting = true`!
+            if live.starting {
+                (Err(Stop::Cancelled), DetachedLive::none())
+            } else {
+                let mut detached_initial = DetachedLive::none();
 
-        let mut turn = match live.turn.clone() {
-            Some(turn) => {
-                // The turn is running: anything the user added goes into it.
-                if users.len() > live.users
-                    && digest(&users[..live.users]) == live.digest
-                    && !turn.later.load(Ordering::Acquire)
-                    && lock(&turn.state).finish.is_none()
-                {
-                    let added = &users[live.users..];
-                    // Pictures go with a message of their own: one that has
-                    // some waits for the turn's end and is sent whole.
-                    let steered = if added.iter().all(|said| said.images.is_empty()) {
-                        turn.control.steer(&words(added))
-                    } else {
-                        Err(Failure::new(
-                            FailureKind::Later,
-                            "a message with pictures is sent when the turn is over",
-                        ))
+                // A turn left over from an earlier run. One the agent never ended
+                // after being interrupted is closed with its session; one that is
+                // over is dropped once the conversation has moved on or it has
+                // nothing left to hand over.
+                if let Some(turn) = live.turn.clone() {
+                    let (finished, interrupted, drained, completed) = {
+                        let mut state = lock(&turn.state);
+                        while state.finish.is_none()
+                            && state.interrupted_at.is_some()
+                            && !Turn::overdue(&state, self.interrupt_grace)
+                        {
+                            state = turn.wait(state);
+                        }
+                        (
+                            state.finish.is_some(),
+                            state.interrupted_at.is_some(),
+                            state.drained(),
+                            state
+                                .finish
+                                .as_ref()
+                                .is_some_and(|finish| finish.outcome == Outcome::Completed),
+                        )
                     };
-                    match steered {
-                        Ok(()) => {
-                            live.users = users.len();
-                            live.digest = digest(&users);
+                    let continues =
+                        users.len() >= live.users && digest(&users[..live.users]) == live.digest;
+                    let moved_on = users.len() > live.users;
+                    if !finished && interrupted {
+                        detached_initial = live.detach_for_close();
+                    } else if finished && (drained || !continues || (moved_on && !completed)) {
+                        if completed && let Some(ended) = lock(&turn.resumes).take() {
+                            live.resumes_with = Some(ended);
                         }
-                        // An agent that takes one message at a time is
-                        // given it when this turn is over.
-                        Err(failure) if failure.kind == FailureKind::Later => {
-                            turn.later.store(true, Ordering::Release);
-                        }
-                        Err(failure) => {
-                            turn.apply(Event::Notice(format!(
-                                "{} did not take the added message: {failure}",
-                                driver.name()
-                            )));
-                            live.users = users.len();
-                            live.digest = digest(&users);
+                        detached_initial.displaced_turn = live.turn.take();
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                    }
+                }
+
+                let out = match live.turn.clone() {
+                    Some(turn) => {
+                        let steer_payload = if users.len() > live.users
+                            && digest(&users[..live.users]) == live.digest
+                            && !turn.later.load(Ordering::Acquire)
+                            && lock(&turn.state).finish.is_none()
+                        {
+                            let added = &users[live.users..];
+                            if added.iter().all(|said| said.images.is_empty()) {
+                                Some(Ok(words(added)))
+                            } else {
+                                Some(Err(Failure::new(
+                                    FailureKind::Later,
+                                    "a message with pictures is sent when the turn is over",
+                                )))
+                            }
+                        } else {
+                            None
+                        };
+                        Ok((
+                            Some((turn, live.generation, live.turn_revision, steer_payload)),
+                            None,
+                        ))
+                    }
+                    None => {
+                        // R26-P0-02: Atomically reserve `live.starting` inside the SAME `Live`
+                        // critical section that observed `live.turn == None`, so no concurrent
+                        // same-key runner can race in and install a turn before `start_turn_unlocked`!
+                        live.starting = true;
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        let guard = StartingGuard {
+                            live: Arc::clone(&live_arc),
+                            reserve_gen: live.generation,
+                            reserve_rev: live.turn_revision,
+                            committed: false,
+                        };
+                        Ok((None, Some(guard)))
+                    }
+                };
+                (out, detached_initial)
+            }
+        };
+        detached_initial.finish_unlocked();
+
+        let (mut turn, mut live_gen, mut live_rev) = match existing_or_start {
+            Err(stop) => return Err(stop),
+            Ok((Some((turn, g, r, steer_payload)), _)) => {
+                if let Some(payload) = steer_payload {
+                    let steered = match payload {
+                        Ok(text) => turn.control.steer(&text),
+                        Err(failure) => Err(failure),
+                    };
+                    // R28-P1-10: Format any steering failure notice using `driver.name()` strictly
+                    // OUTSIDE `Live` so a reentrant driver callback can never deadlock `Live`!
+                    let failure_notice = match &steered {
+                        Err(failure) if failure.kind != FailureKind::Later => Some(format!(
+                            "{} did not take the added message: {failure}",
+                            driver.name()
+                        )),
+                        _ => None,
+                    };
+                    let mut live = lock(&live_arc);
+                    if live.generation == g
+                        && live.turn_revision == r
+                        && live.turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn))
+                    {
+                        match steered {
+                            Ok(()) => {
+                                live.users = users.len();
+                                live.digest = digest(&users);
+                            }
+                            Err(failure) if failure.kind == FailureKind::Later => {
+                                turn.later.store(true, Ordering::Release);
+                            }
+                            Err(_) => {
+                                if let Some(msg) = failure_notice {
+                                    turn.apply(Event::Notice(msg));
+                                }
+                                live.users = users.len();
+                                live.digest = digest(&users);
+                            }
                         }
                     }
                 }
-                turn
+                (turn, g, r)
             }
-            None => self.start_turn(
-                driver,
-                &mut live,
-                &key,
-                (role, permissions),
-                model,
-                context,
-                options,
-                &users,
-            )?,
+            Ok((None, Some(starting_guard))) => {
+                let (started, g, r) = self.start_turn_unlocked(
+                    driver,
+                    &live_arc,
+                    starting_guard,
+                    &key,
+                    (role, permissions),
+                    model,
+                    context,
+                    options,
+                    &users,
+                )?;
+                let t = Arc::clone(&started.turn);
+                self.launch_started_turn_unlocked(started);
+                (t, g, r)
+            }
+            Ok((None, None)) => return Err(Stop::Cancelled),
         };
+
         let mut step = self.next_step(&turn, &options.cancellation, sink);
         loop {
-            // The agent no longer has the session GoshCoder remembered: it
-            // starts another, told the conversation so far.
-            let lost_session = matches!(step, Err(Stop::Failed(_)))
-                && live.resumed
-                && lock(&turn.state).finish.as_ref().is_some_and(|finish| {
-                    matches!(&finish.outcome, Outcome::Failed(failure)
-                        if failure.kind == FailureKind::NoSession)
-                });
-            // What was said while the agent was busy and could not take it.
-            let waiting = matches!(step, Ok(Step::Done))
-                && users.len() > live.users
-                && digest(&users[..live.users]) == live.digest;
-            if lost_session {
-                live.close();
-                self.track_turn(&key, None);
-                live.forgotten = true;
-            } else if waiting {
-                if let Some(ended) = lock(&turn.resumes).take() {
-                    live.resumes_with = Some(ended);
+            let (action, expected_g, expected_r, detached_lost) = {
+                let mut live = lock(&live_arc);
+                let still_same = live.generation == live_gen
+                    && live.turn_revision == live_rev
+                    && live.turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn));
+                if !still_same {
+                    // Session or turn was closed or replaced concurrently during an unlocked callback!
+                    return step;
                 }
-                live.turn = None;
-                self.track_turn(&key, None);
-                if sink.any {
-                    sink.text("\n\n").map_err(Stop::Failed)?;
+                let lost_session = matches!(step, Err(Stop::Failed(_)))
+                    && live.resumed
+                    && lock(&turn.state).finish.as_ref().is_some_and(|finish| {
+                        matches!(&finish.outcome, Outcome::Failed(failure)
+                            if failure.kind == FailureKind::NoSession)
+                    });
+                let waiting = matches!(step, Ok(Step::Done))
+                    && users.len() > live.users
+                    && digest(&users[..live.users]) == live.digest;
+                if lost_session {
+                    let detached = live.detach_for_close();
+                    self.track_turn(&key, None);
+                    live.forgotten = true;
+                    (1u8, live.generation, live.turn_revision, detached)
+                } else if waiting {
+                    if let Some(ended) = lock(&turn.resumes).take() {
+                        live.resumes_with = Some(ended);
+                    }
+                    let mut d = DetachedLive::none();
+                    d.displaced_turn = live.turn.take();
+                    live.turn_revision = live.turn_revision.wrapping_add(1);
+                    self.track_turn(&key, None);
+                    (2u8, live.generation, live.turn_revision, d)
+                } else {
+                    (
+                        0u8,
+                        live.generation,
+                        live.turn_revision,
+                        DetachedLive::none(),
+                    )
                 }
-            } else {
+            };
+            detached_lost.finish_unlocked();
+            if action == 0 {
                 break;
             }
-            turn = self.start_turn(
+            if action == 2 && sink.any {
+                sink.text("\n\n").map_err(Stop::Failed)?;
+            }
+            let starting_guard = {
+                let mut live = lock(&live_arc);
+                if live.generation != expected_g
+                    || live.turn_revision != expected_r
+                    || live.starting
+                    || live.turn.is_some()
+                {
+                    if action == 2 {
+                        return step;
+                    }
+                    return Err(Stop::Cancelled);
+                }
+                live.starting = true;
+                live.turn_revision = live.turn_revision.wrapping_add(1);
+                StartingGuard {
+                    live: Arc::clone(&live_arc),
+                    reserve_gen: live.generation,
+                    reserve_rev: live.turn_revision,
+                    committed: false,
+                }
+            };
+            let (started, next_g, next_r) = match self.start_turn_unlocked(
                 driver,
-                &mut live,
+                &live_arc,
+                starting_guard,
                 &key,
                 (role, permissions),
                 model,
                 context,
                 options,
                 &users,
-            )?;
+            ) {
+                Ok(pair) => pair,
+                Err(Stop::Cancelled) if action == 2 => {
+                    // R25-P1-07: Intervening same-key turn or close superseded continuation.
+                    return step;
+                }
+                Err(err) => return Err(err),
+            };
+            turn = Arc::clone(&started.turn);
+            live_gen = next_g;
+            live_rev = next_r;
+            self.launch_started_turn_unlocked(started);
             step = self.next_step(&turn, &options.cancellation, sink);
         }
         // What a finished turn of the work leads to, when it does not end
         // the request. Each of these begins another turn and is looked at
         // again when that one is over.
         while matches!(step, Ok(Step::Done)) && role == Role::Coding {
-            // If the user queued a message while waiting on a background
-            // command, stop waiting here so the agent loop delivers it at
-            // once (carrying along any background summary already gathered).
-            if options.has_steering.as_ref().is_some_and(|check| check()) {
-                if let Some(ended) = lock(&turn.resumes).take() {
-                    live.resumes_with = Some(ended);
+            // Invoke external `has_steering` strictly OUTSIDE `live_arc`!
+            let has_steer = options.has_steering.as_ref().is_some_and(|check| check());
+            let decided = {
+                let mut live = lock(&live_arc);
+                let still_same = live.generation == live_gen
+                    && live.turn_revision == live_rev
+                    && live.turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn));
+                if !still_same {
+                    return step;
                 }
-                break;
-            }
-            let next = if let Some(ended) = lock(&turn.resumes).take() {
-                // A wait on what the agent left running is over, with
-                // something to tell it: its next turn is started for it.
-                // (Looked at here and not only when the next request
-                // comes: the wait may end a moment after its last result
-                // was handed on, inside this very request.)
-                live.resumes_with = Some(ended);
-                None
-            } else if users.len() > live.users && digest(&users[..live.users]) == live.digest {
-                // The user said something while a wait was on: it is sent.
-                None
-            } else if let Some(watch) = self.watch(&mut live, &turn, options.has_steering.clone()) {
-                // The agent's turn is over and it left a command running
-                // whose end it will report: the turn's last words are a
-                // report on the way, not the end of the work. The run
-                // waits for the result.
-                Some(watch)
-            } else {
+                if has_steer {
+                    if let Some(ended) = lock(&turn.resumes).take() {
+                        live.resumes_with = Some(ended);
+                    }
+                    None
+                } else if let Some(ended) = lock(&turn.resumes).take() {
+                    live.resumes_with = Some(ended);
+                    Some((None, live.generation, live.turn_revision))
+                } else if users.len() > live.users && digest(&users[..live.users]) == live.digest {
+                    Some((None, live.generation, live.turn_revision))
+                } else {
+                    self.watch(&mut live, &turn, options.has_steering.clone())
+                        .map(|watch| (Some(watch), live.generation, live.turn_revision))
+                }
+            };
+            let Some((next, expected_gen, expected_rev)) = decided else {
                 break;
             };
             // Set apart from what this request has already said, if it has
-            // said anything.
+            // said anything (strictly OUTSIDE `live_arc`!).
             if sink.any {
                 sink.text("\n\n").map_err(Stop::Failed)?;
             }
-            turn = match next {
+            match next {
                 Some(watch) => {
-                    live.turn = Some(Arc::clone(&watch));
-                    self.track_turn(&key, Some(&watch));
-                    watch
+                    let installed = {
+                        let mut live = lock(&live_arc);
+                        if live.generation != expected_gen || live.turn_revision != expected_rev {
+                            return step;
+                        }
+                        live.turn = Some(Arc::clone(&watch));
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        self.track_turn(&key, Some(&watch));
+                        (live.generation, live.turn_revision)
+                    };
+                    turn = watch;
+                    live_gen = installed.0;
+                    live_rev = installed.1;
                 }
                 None => {
-                    live.turn = None;
-                    self.track_turn(&key, None);
-                    self.start_turn(
+                    let (starting_guard, displaced_turn) = {
+                        let mut live = lock(&live_arc);
+                        if live.generation != expected_gen
+                            || live.turn_revision != expected_rev
+                            || live.starting
+                        {
+                            return step;
+                        }
+                        let displaced_turn = live.turn.take();
+                        live.starting = true;
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        self.track_turn(&key, None);
+                        (
+                            StartingGuard {
+                                live: Arc::clone(&live_arc),
+                                reserve_gen: live.generation,
+                                reserve_rev: live.turn_revision,
+                                committed: false,
+                            },
+                            displaced_turn,
+                        )
+                    };
+                    drop(displaced_turn);
+                    let (started, next_g, next_r) = match self.start_turn_unlocked(
                         driver,
-                        &mut live,
+                        &live_arc,
+                        starting_guard,
                         &key,
                         (role, permissions),
                         model,
                         context,
                         options,
                         &users,
-                    )?
+                    ) {
+                        Ok(pair) => pair,
+                        Err(Stop::Cancelled) => return step,
+                        Err(err) => return Err(err),
+                    };
+                    turn = Arc::clone(&started.turn);
+                    live_gen = next_g;
+                    live_rev = next_r;
+                    self.launch_started_turn_unlocked(started);
                 }
-            };
+            }
             step = self.next_step(&turn, &options.cancellation, sink);
         }
-        match &step {
-            Ok(Step::Done) => {
-                live.turn = None;
-                self.track_turn(&key, None);
-            }
-            Ok(Step::Tools) => {}
-            Err(Stop::Cancelled) => {
-                // An agent that did not stop in time is closed; the next
-                // message starts it again with the conversation so far.
-                let stopped = lock(&turn.state).finish.is_some();
-                if stopped {
-                    live.turn = None;
-                } else {
-                    live.close();
+        let detached_final = {
+            let mut live = lock(&live_arc);
+            let still_same = live.generation == live_gen
+                && live.turn_revision == live_rev
+                && live.turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn));
+            if still_same {
+                match &step {
+                    Ok(Step::Done) => {
+                        let mut d = DetachedLive::none();
+                        d.displaced_turn = live.turn.take();
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        self.track_turn(&key, None);
+                        d
+                    }
+                    Ok(Step::Tools) => DetachedLive::none(),
+                    Err(Stop::Cancelled) => {
+                        let stopped = lock(&turn.state).finish.is_some();
+                        let d = if stopped {
+                            let mut d = DetachedLive::none();
+                            d.displaced_turn = live.turn.take();
+                            live.turn_revision = live.turn_revision.wrapping_add(1);
+                            d
+                        } else {
+                            live.detach_for_close()
+                        };
+                        self.track_turn(&key, None);
+                        d
+                    }
+                    Err(Stop::Failed(_)) => {
+                        let displaced_turn = live.turn.take();
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        let mut d = if turn.abandoned.load(Ordering::Acquire) {
+                            live.detach_for_close()
+                        } else {
+                            DetachedLive::none()
+                        };
+                        if d.displaced_turn.is_none() {
+                            d.displaced_turn = displaced_turn;
+                        }
+                        // R27-P1-08 + R28-P1-09: Retain failed coding turns BEFORE untracking
+                        // `coding_turns` (eliminating any observation gap!) whenever the turn is
+                        // NOT yet finished OR has ANY unhanded/in-flight/unobserved tool — so a
+                        // tool that finishes AFTER `Bridge::run()` returns `Err(Stop::Failed(_))`
+                        // is STILL observed by `has_finished_unobserved_call()`!
+                        if role == Role::Coding {
+                            let should_retain = {
+                                let st = lock(&turn.state);
+                                st.finish.is_none()
+                                    || st.publishing_tools > 0
+                                    || st.tools.iter().any(|t| !t.handed)
+                                    || {
+                                        let calls = lock(&self.calls);
+                                        st.tools.iter().enumerate().any(|(idx, t)| {
+                                            t.published_id.as_ref().is_some_and(|id| {
+                                                calls.get(id).is_some_and(|e| {
+                                                    Arc::ptr_eq(&e.turn, &turn)
+                                                        && e.tool_index == idx
+                                                })
+                                            })
+                                        })
+                                    }
+                            };
+                            if should_retain {
+                                let mut retained = lock(&self.retained_unobserved_turns);
+                                if !retained
+                                    .iter()
+                                    .any(|(_, existing)| Arc::ptr_eq(existing, &turn))
+                                {
+                                    retained.push((key.clone(), Arc::clone(&turn)));
+                                }
+                            }
+                        }
+                        self.track_turn(&key, None);
+                        d
+                    }
                 }
-                self.track_turn(&key, None);
+            } else {
+                DetachedLive::none()
             }
-            Err(Stop::Failed(_)) => {
-                live.turn = None;
-                // A lost agent cannot be talked to again.
-                if turn.abandoned.load(Ordering::Acquire) {
-                    live.close();
-                }
-                self.track_turn(&key, None);
-            }
-        }
+        };
+        detached_final.finish_unlocked();
         step
     }
 
@@ -3522,7 +4407,9 @@ impl Bridge {
         ended: &Arc<Turn>,
         has_steering: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Option<Arc<Turn>> {
-        let ends = live.session.as_ref()?.background()?;
+        // R26-P0-01: Use cached `background_ends` fetched unlocked when the session opened/reused
+        // rather than calling external `Session::background()` under `Live`!
+        let ends = live.background_ends.clone()?;
         let running = lock(&live.background)
             .values()
             .filter(|entry| entry.wait)
@@ -3552,6 +4439,7 @@ impl Bridge {
             model: ended.model.clone(),
             windows: Arc::clone(&ended.windows),
             context: None,
+            context_generation: std::sync::atomic::AtomicU64::new(0),
             background: Arc::clone(&live.background),
             resumes: Mutex::new(None),
         });
@@ -3701,11 +4589,16 @@ impl Bridge {
         };
         let key = format!("{provider}|{}|{session_key}", Role::Coding.as_str());
         let entry = lock(&self.contexts).get(&key).cloned()?;
-        let ctx = lock(&entry);
-        if ctx.model != model {
-            return None;
-        }
-        let usage = ctx.current();
+        // Section 3.1: Clone `source` and `fallback` and drop `entry` BEFORE calling
+        // external `LiveContext::context()` so no context mutex is held across callbacks!
+        let (source, fallback) = {
+            let ctx = lock(&entry);
+            if ctx.model != model {
+                return None;
+            }
+            (ctx.source.clone(), ctx.fallback)
+        };
+        let usage = SessionContext::merge_live(source.as_deref(), fallback);
         (usage.occupancy != ContextOccupancy::Unreported || usage.window.is_some()).then_some(usage)
     }
 
@@ -3730,8 +4623,10 @@ impl Bridge {
     }
 
     /// Whether this bridge has a registered driver for `provider`.
+    /// R29-P0-03: Reads the construction-time cached provider list (zero `Driver::provider()`
+    /// callbacks while holding Auto/Advisor ranked locks!).
     pub fn handles_provider(&self, provider: &str) -> bool {
-        self.driver(provider).is_some()
+        self.driver_providers.iter().any(|p| p == provider)
     }
 
     /// Cached subscription allowance or rate-limit snapshot for `provider`
@@ -3824,40 +4719,194 @@ impl Bridge {
                 "{name} has no session open in this conversation yet, so there is nothing of its to compact. One opens with your next message."
             )
         };
-        let live = lock(&self.live).get(&key).cloned().ok_or_else(nothing)?;
-        let mut live = lock(&live);
-        if live
-            .turn
-            .as_ref()
-            .is_some_and(|turn| lock(&turn.state).finish.is_none())
-        {
-            return Err(format!("Wait for {name} to finish before compacting."));
+        let live_arc = lock(&self.live).get(&key).cloned().ok_or_else(nothing)?;
+        // R26-P0-01: Reserve compaction ownership & extract the `Session` under `Live`, then
+        // release `Live` strictly BEFORE calling `session.compact()`, event waits,
+        // `control.reply()`, `cancelled()`, `control.interrupt()`, `Session::close()`, or
+        // `driver.compaction_takes_instructions()`!
+        struct CompactSessionGuard {
+            live_arc: Arc<Mutex<Live>>,
+            reserve_gen: u64,
+            reserve_rev: u64,
+            session: Option<Box<dyn Session>>,
+            bg_ends: Option<Arc<dyn BackgroundEnds>>,
         }
-        let session = live.session.as_mut().ok_or_else(nothing)?;
+        impl CompactSessionGuard {
+            fn finish_restore(mut self) -> bool {
+                let Some(mut sess) = self.session.take() else {
+                    return false;
+                };
+                let bg_ends = self.bg_ends.take();
+                let restored = {
+                    let mut live = lock(&self.live_arc);
+                    if live.generation == self.reserve_gen && live.turn_revision == self.reserve_rev
+                    {
+                        live.session = Some(sess);
+                        live.background_ends = bg_ends;
+                        live.starting = false;
+                        live.turn_revision = live.turn_revision.wrapping_add(1);
+                        return true;
+                    }
+                    // R27-P1-02: Never leave `live.starting` permanently stranded if our
+                    // generation is still active while revision drifted unexpectedly!
+                    if live.generation == self.reserve_gen && live.starting {
+                        live.starting = false;
+                    }
+                    false
+                };
+                if !restored {
+                    sess.close();
+                }
+                false
+            }
+            fn close_discarded(&mut self) {
+                let stale = self.session.take();
+                let stale_bg_ends = self.bg_ends.take();
+                let detached = {
+                    let mut live = lock(&self.live_arc);
+                    if live.generation == self.reserve_gen && live.turn_revision == self.reserve_rev
+                    {
+                        live.detach_for_close()
+                    } else {
+                        if live.generation == self.reserve_gen && live.starting {
+                            live.starting = false;
+                        }
+                        DetachedLive::none()
+                    }
+                };
+                detached.finish_unlocked();
+                drop(stale_bg_ends);
+                if let Some(mut sess) = stale {
+                    sess.close();
+                }
+            }
+        }
+        impl Drop for CompactSessionGuard {
+            fn drop(&mut self) {
+                if let Some(mut sess) = self.session.take() {
+                    let bg_ends = self.bg_ends.take();
+                    let restored = {
+                        let mut live = lock(&self.live_arc);
+                        if live.generation == self.reserve_gen
+                            && live.turn_revision == self.reserve_rev
+                        {
+                            live.session = Some(sess);
+                            live.background_ends = bg_ends;
+                            live.starting = false;
+                            live.turn_revision = live.turn_revision.wrapping_add(1);
+                            return;
+                        }
+                        if live.generation == self.reserve_gen && live.starting {
+                            live.starting = false;
+                        }
+                        false
+                    };
+                    if !restored {
+                        sess.close();
+                    }
+                }
+            }
+        }
+        let (mut guard, live_model, live_context_arc, expected_ctx_gen) = {
+            let mut live = lock(&live_arc);
+            if live.starting
+                || live
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| lock(&turn.state).finish.is_none())
+            {
+                return Err(format!("Wait for {name} to finish before compacting."));
+            }
+            let session = live.session.take().ok_or_else(nothing)?;
+            let bg_ends = live.background_ends.take();
+            live.starting = true;
+            live.turn_revision = live.turn_revision.wrapping_add(1);
+            let reserve_gen = live.generation;
+            let reserve_rev = live.turn_revision;
+            let live_model = live.model.clone();
+            let live_context_arc = Arc::clone(&live.context);
+            let expected_ctx_gen = lock(&live_context_arc).generation;
+            (
+                CompactSessionGuard {
+                    live_arc: Arc::clone(&live_arc),
+                    reserve_gen,
+                    reserve_rev,
+                    session: Some(session),
+                    bg_ends,
+                },
+                live_model,
+                live_context_arc,
+                expected_ctx_gen,
+            )
+        };
         let instructions = instructions.trim();
-        let running = match session.compact(instructions) {
+        let running = match guard
+            .session
+            .as_mut()
+            .expect("session held by guard")
+            .compact(instructions)
+        {
             Ok(Some(running)) => running,
             Ok(None) => {
+                if !guard.finish_restore() {
+                    return Err("compaction cancelled".to_owned());
+                }
                 return Ok(format!(
                     "{name} keeps its own context and compacts it when it needs to; it cannot be asked to. Nothing was changed."
                 ));
             }
-            Err(failure) => return Err(failure.message),
+            Err(failure) => {
+                let _ = guard.finish_restore();
+                return Err(failure.message);
+            }
         };
         let mut notes = Vec::new();
         let mut interrupted: Option<Instant> = None;
+        let check_cancel_and_ownership = |interrupted: &mut Option<Instant>,
+                                          guard: &mut CompactSessionGuard|
+         -> Option<Result<String, String>> {
+            let invalidated = {
+                let live = lock(&live_arc);
+                live.generation != guard.reserve_gen || live.turn_revision != guard.reserve_rev
+            };
+            if interrupted.is_none() && (invalidated || cancelled()) {
+                *interrupted = Some(Instant::now());
+                let _ = running.control.interrupt();
+            }
+            // An agent that does not stop is closed; the next
+            // message starts it again with the conversation so far.
+            if invalidated || interrupted.is_some_and(|at| at.elapsed() >= self.interrupt_grace) {
+                guard.close_discarded();
+                return Some(Err("compaction cancelled".to_owned()));
+            }
+            None
+        };
         loop {
+            // R27-P2-05: Always inspect cancellation and reservation ownership on EVERY loop
+            // iteration so continuous event traffic can NEVER starve cancellation or invalidation!
+            if let Some(res) = check_cancel_and_ownership(&mut interrupted, &mut guard) {
+                return res;
+            }
             match running.events.recv_timeout(TICK) {
                 Ok(Event::Notice(text)) => notes.push(text),
                 Ok(Event::Window(tokens)) if tokens > 0 => {
-                    lock(&self.windows).insert(format!("{provider}/{}", live.model), tokens);
-                    lock(&live.context).fallback.window = Some(tokens);
+                    // R29-P2-01: Hold `ctx` lock across generation verification AND `self.windows`
+                    // insertion (strict lock order `context -> windows`) so stale compaction
+                    // events can NEVER overwrite a newer session's window cache!
+                    let mut ctx = lock(&live_context_arc);
+                    if ctx.generation == expected_ctx_gen {
+                        ctx.fallback.window = Some(tokens);
+                        lock(&self.windows).insert(format!("{provider}/{live_model}"), tokens);
+                    }
                 }
                 Ok(Event::Context(usage)) => {
-                    if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
-                        lock(&self.windows).insert(format!("{provider}/{}", live.model), window);
+                    let mut ctx = lock(&live_context_arc);
+                    if ctx.generation == expected_ctx_gen {
+                        ctx.apply_event(usage);
+                        if let Some(window) = usage.window.filter(|&tokens| tokens > 0) {
+                            lock(&self.windows).insert(format!("{provider}/{live_model}"), window);
+                        }
                     }
-                    lock(&live.context).apply_event(usage);
                 }
                 // Compacting changes nothing outside the agent; anything it
                 // asks on the way is not for this.
@@ -3868,27 +4917,29 @@ impl Bridge {
                 }
                 Ok(Event::Finished(finish)) => match finish.outcome {
                     Outcome::Completed => break,
-                    Outcome::Cancelled => return Err("compaction cancelled".to_owned()),
-                    Outcome::Failed(failure) => return Err(failure.message),
+                    Outcome::Cancelled => {
+                        let _ = guard.finish_restore();
+                        return Err("compaction cancelled".to_owned());
+                    }
+                    Outcome::Failed(failure) => {
+                        let _ = guard.finish_restore();
+                        return Err(failure.message);
+                    }
                 },
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if interrupted.is_none() && cancelled() {
-                        interrupted = Some(Instant::now());
-                        let _ = running.control.interrupt();
-                    }
-                    // An agent that does not stop is closed; the next
-                    // message starts it again with the conversation so far.
-                    if interrupted.is_some_and(|at| at.elapsed() >= self.interrupt_grace) {
-                        live.close();
-                        return Err("compaction cancelled".to_owned());
+                    if let Some(res) = check_cancel_and_ownership(&mut interrupted, &mut guard) {
+                        return res;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    live.close();
+                    guard.close_discarded();
                     return Err(format!("{name} stopped answering while compacting."));
                 }
             }
+        }
+        if !guard.finish_restore() {
+            return Err("compaction cancelled".to_owned());
         }
         let mut told = if notes.is_empty() {
             format!("{name} compacted its context.")
@@ -3903,24 +4954,27 @@ impl Bridge {
         Ok(told)
     }
 
+    /// R25-P0-01 + R25-P1-07: Starts a turn without holding `live_arc` across ANY external
+    /// driver/session call (`driver.open`, `session.close`, `set_permissions_with`, `session.send`).
+    /// Reserves `(live.generation, live.turn_revision)` before unlocking and revalidates before
+    /// committing the opened session and turn back into `Live`.
     #[allow(clippy::too_many_arguments)]
-    fn start_turn(
+    fn start_turn_unlocked(
         &self,
         driver: &Arc<dyn Driver>,
-        live: &mut Live,
+        live_arc: &Arc<Mutex<Live>>,
+        mut starting_guard: StartingGuard,
         key: &str,
         (role, permissions): (Role, Permissions),
         model: &llm::Model,
         context: &llm::Context,
         options: &agent::RequestOptions,
         users: &[Said<'_>],
-    ) -> Result<Arc<Turn>, Stop> {
+    ) -> Result<(StartedTurn, u64, u64), Stop> {
         let failed = |failure: Failure| Stop::Failed(failure.message);
         if options.cancellation.is_cancelled() {
             return Err(Stop::Cancelled);
         }
-        // The user's MCP servers go with the work itself, where it may act
-        // and the agent has a documented way to be given them.
         let configured = lock(&self.mcp_servers).clone();
         let acts = role == Role::Coding && permissions != Permissions::ReadOnly;
         let mut servers = if acts && driver.takes_mcp_servers() {
@@ -3928,10 +4982,6 @@ impl Bridge {
         } else {
             Vec::new()
         };
-        // With the advisor or Auto Mode structured audit/hardening tools on,
-        // the GoshCoder MCP helper goes with coding turns (including read-only
-        // audits for structured result submission and read-only advisor review,
-        // never for advisor consultations and never carrying user write MCPs).
         let audit_relay = role == Role::Coding
             && self.auto_tools.load(Ordering::Acquire)
             && self.audit_read_only.load(Ordering::Acquire);
@@ -3944,89 +4994,91 @@ impl Bridge {
                     servers.push(helper);
                     include_advisor
                 });
-        // What the session may do without asking changed (the user's
-        // choice, or planning began or ended), or the servers that go with
-        // it did: the agent is told, or, where it cannot change a session
-        // that exists, another is opened.
         let audit_ro = role == Role::Coding
             && self.audit_read_only.load(Ordering::Acquire)
             && audit_read_only_enforcement(&model.provider).uses_read_only_permission();
-        let mut widened = false;
-        if live.session.is_some()
-            && (live.permissions != permissions
-                || live.servers != servers
-                || live.audit_read_only != audit_ro)
-        {
-            if live.audit_read_only != audit_ro {
-                // Crossing the Independent Audit read-only boundary (e.g.
-                // Audit <-> Hardening or Implementation) MUST NOT reuse the
-                // prior external agent session in place; close cleanly so a
-                // fresh session opens with the exact destination permissions
-                // and MCP server set.
-                live.close();
-                live.rested = false;
-                live.forgotten = true;
-            } else {
-                let allowed_more = live.permissions != permissions;
-                let switched = live
-                    .session
-                    .as_mut()
-                    .expect("checked above")
-                    .set_permissions_with(permissions, &servers);
-                match switched {
-                    Ok(true) => {
-                        live.permissions = permissions;
-                        live.audit_read_only = audit_ro;
-                        live.servers.clone_from(&servers);
-                        widened = allowed_more && permissions == Permissions::Full;
-                    }
-                    Ok(false) => {
-                        live.close();
-                        live.forgotten = true;
-                    }
-                    Err(failure) => {
-                        live.close();
-                        return Err(failed(failure));
-                    }
-                }
-            }
-        }
         let workspace = lock(&self.workspace)
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let servers_sig = servers_digest(&servers);
-        // Is this still the conversation the agent session has been in?
-        let same = live.session.is_some()
-            && live.model == model.id
-            && live.permissions == permissions
-            && live.servers == servers
-            && users.len() >= live.users
-            && digest(&users[..live.users]) == live.digest;
-        let model_changed = live.session.is_some() && live.model != model.id;
-        // A session put to rest for sitting unused is taken up where it was
-        // left, when this is still the conversation it was in and it would
-        // be allowed what it was (matching permissions, model, AND MCP servers).
-        let mut resume = (live.session.is_none()
-            && live.rested
-            && role == Role::Coding
-            && !live.agent_session.is_empty()
-            && live.permissions == permissions
-            && live.model == model.id
-            && live.servers == servers
-            && users.len() >= live.users
-            && digest(&users[..live.users]) == live.digest)
-            .then(|| (live.agent_session.clone(), live.users));
-        let kept_context = (live.session.is_none()
-            && live.rested
-            && role == Role::Coding
-            && live.model == model.id)
-            .then(|| lock(&live.context).current());
-        if !same {
-            // A change of model continues the agent's session under the new
-            // one ONLY when permissions and MCP servers remained compatible;
-            // a permission/server change or different conversation starts fresh.
-            if model_changed
+
+        // Phase 1: Snapshot & detach `Live` session under short lock, reserving ownership!
+        struct Phase1Plan {
+            reserve_gen: u64,
+            reserve_rev: u64,
+            existing_session: Option<Box<dyn Session>>,
+            close_existing_immediately: bool,
+            try_switch_perms: bool,
+            allowed_more: bool,
+            resume: Option<(String, usize)>,
+            kept_context: Option<ContextUsage>,
+            agent_session: String,
+            users_count: usize,
+            resumed: bool,
+            forgotten: bool,
+            warned: bool,
+            told_of_advisor: bool,
+            resumes_with: Option<String>,
+            live_permissions: Permissions,
+            live_audit_ro: bool,
+            live_servers: Vec<McpServer>,
+            live_model: String,
+            live_digest: String,
+            live_context_arc: Arc<Mutex<SessionContext>>,
+            live_background: Book,
+        }
+        let (mut plan, need_kept_context) = {
+            let mut live = lock(live_arc);
+            // R26-P0-02: Caller atomically reserved `(reserve_gen, reserve_rev)` with
+            // `live.starting = true` when observing `live.turn == None`. Validate that our
+            // reservation is STILL intact and no turn has been installed!
+            if live.generation != starting_guard.reserve_gen
+                || live.turn_revision != starting_guard.reserve_rev
+                || !live.starting
+                || live.turn.is_some()
+            {
+                return Err(Stop::Cancelled);
+            }
+            let reserve_gen = starting_guard.reserve_gen;
+            let reserve_rev = starting_guard.reserve_rev;
+
+            let had_session = live.session.is_some();
+            let perms_or_servers_changed = had_session
+                && (live.permissions != permissions
+                    || live.servers != servers
+                    || live.audit_read_only != audit_ro);
+            let audit_boundary_crossed =
+                perms_or_servers_changed && live.audit_read_only != audit_ro;
+            let try_switch_perms = perms_or_servers_changed && !audit_boundary_crossed;
+            let allowed_more = live.permissions != permissions;
+
+            let same_after_perm = had_session
+                && !audit_boundary_crossed
+                && live.model == model.id
+                && (live.permissions == permissions || try_switch_perms)
+                && (live.servers == servers || try_switch_perms)
+                && users.len() >= live.users
+                && digest(&users[..live.users]) == live.digest;
+            let model_changed = had_session && !audit_boundary_crossed && live.model != model.id;
+
+            let mut resume = (live.session.is_none()
+                && live.rested
+                && role == Role::Coding
+                && !live.agent_session.is_empty()
+                && live.permissions == permissions
+                && live.model == model.id
+                && live.servers == servers
+                && users.len() >= live.users
+                && digest(&users[..live.users]) == live.digest)
+                .then(|| (live.agent_session.clone(), live.users));
+            let need_kept_context = live.session.is_none()
+                && live.rested
+                && role == Role::Coding
+                && live.model == model.id;
+            let kept_context = None;
+            if !same_after_perm
+                && model_changed
                 && live.permissions == permissions
                 && live.servers == servers
                 && users.len() >= live.users
@@ -4035,294 +5087,385 @@ impl Bridge {
             {
                 resume = Some((live.agent_session.clone(), live.users));
             }
-            live.close();
-        }
-        if live.session.is_none() {
-            // A GoshCoder session continued in a later run continues the
-            // agent's, when the conversation still begins as it did.
-            if resume.is_none() && role == Role::Coding && !live.forgotten {
-                // A session is continued with what it was allowed when it
-                // was left, never with more or with less, and never across
-                // incompatible MCP server sets.
-                resume = self.remembered(key).and_then(|memory| {
-                    let servers_ok = memory
-                        .servers_digest
-                        .as_deref()
-                        .is_none_or(|d| d == servers_sig);
-                    (users.len() >= memory.users
-                        && memory.users > 0
-                        && memory.permissions == permissions
-                        && servers_ok
-                        && digest(&users[..memory.users]) == memory.digest)
-                        .then_some((memory.id, memory.users))
-                });
-            }
-            let mut spec = Spec {
-                cwd: workspace.clone(),
-                model: model.id.clone(),
-                role,
-                permissions,
-                resume: resume.as_ref().map(|(id, _)| id.clone()),
-                instructions: match role {
-                    Role::Consult => context.system_prompt.clone(),
-                    Role::Coding => String::new(),
+            let close_existing_immediately =
+                had_session && (audit_boundary_crossed || !same_after_perm);
+            let existing_session = live.session.take();
+            let forgotten = if audit_boundary_crossed {
+                true
+            } else {
+                live.forgotten
+            };
+            (
+                Phase1Plan {
+                    reserve_gen,
+                    reserve_rev,
+                    existing_session,
+                    close_existing_immediately,
+                    try_switch_perms: try_switch_perms && !close_existing_immediately,
+                    allowed_more,
+                    resume,
+                    kept_context,
+                    agent_session: live.agent_session.clone(),
+                    users_count: if close_existing_immediately {
+                        0
+                    } else {
+                        live.users
+                    },
+                    resumed: if close_existing_immediately {
+                        false
+                    } else {
+                        live.resumed
+                    },
+                    forgotten,
+                    warned: live.warned,
+                    told_of_advisor: if close_existing_immediately {
+                        false
+                    } else {
+                        live.told_of_advisor
+                    },
+                    resumes_with: if close_existing_immediately {
+                        None
+                    } else {
+                        live.resumes_with.take()
+                    },
+                    live_permissions: live.permissions,
+                    live_audit_ro: live.audit_read_only,
+                    live_servers: live.servers.clone(),
+                    live_model: live.model.clone(),
+                    live_digest: if close_existing_immediately {
+                        String::new()
+                    } else {
+                        live.digest.clone()
+                    },
+                    live_context_arc: Arc::clone(&live.context),
+                    live_background: Arc::clone(&live.background),
                 },
-                mcp_servers: servers.clone(),
-            };
-            let mut session = match driver.open(&spec) {
-                Ok(session) => {
-                    live.users = resume.as_ref().map_or(0, |(_, users)| *users);
-                    live.resumed = resume.is_some();
-                    live.forgotten = false;
-                    session
+                need_kept_context,
+            )
+        };
+        if need_kept_context {
+            plan.kept_context = Some(SessionContext::snapshot_unlocked(&plan.live_context_arc));
+        }
+
+        // Phase 2: ALL external session close / permission switch / driver open / send calls
+        // execute strictly OUTSIDE `live_arc`!
+        let mut widened = false;
+        let mut active_session = plan.existing_session.take();
+        let mut reset_session_state = plan.close_existing_immediately;
+        if plan.close_existing_immediately {
+            if let Some(mut old) = active_session.take() {
+                old.close();
+            }
+        } else if plan.try_switch_perms
+            && let Some(ref mut sess) = active_session
+        {
+            match sess.set_permissions_with(permissions, &servers) {
+                Ok(true) => {
+                    plan.live_permissions = permissions;
+                    plan.live_audit_ro = audit_ro;
+                    plan.live_servers.clone_from(&servers);
+                    widened = plan.allowed_more && permissions == Permissions::Full;
                 }
-                // The remembered session is gone: start over.
-                Err(_) if spec.resume.is_some() => {
-                    spec.resume = None;
-                    live.users = 0;
-                    live.resumed = false;
-                    live.forgotten = false;
-                    driver.open(&spec).map_err(failed)?
+                Ok(false) => {
+                    if let Some(mut old) = active_session.take() {
+                        old.close();
+                    }
+                    reset_session_state = true;
+                    plan.users_count = 0;
+                    plan.resumed = false;
+                    plan.forgotten = true;
+                    plan.told_of_advisor = false;
+                    plan.resumes_with = None;
+                    plan.live_digest.clear();
                 }
-                Err(failure) => return Err(failed(failure)),
-            };
+                Err(failure) => {
+                    if let Some(mut old) = active_session.take() {
+                        old.close();
+                    }
+                    return Err(failed(failure));
+                }
+            }
+        }
+
+        // Loop at most twice: initial attempt + single NoSession retry when a resumed session vanished.
+        let mut live_context_new: Option<Option<Arc<dyn LiveContext>>> = None;
+        let mut opened_fresh_session = false;
+        let mut attempt_idx = 0u8;
+        let (
+            session,
+            running,
+            about_servers,
+            unheld,
+            unsent,
+            final_users_count,
+            final_resumed,
+            final_forgotten,
+            final_told_of_advisor,
+            final_agent_session,
+        ) = loop {
+            attempt_idx += 1;
+            if active_session.is_none() {
+                if plan.resume.is_none() && role == Role::Coding && !plan.forgotten {
+                    plan.resume = self.remembered(key).and_then(|memory| {
+                        let servers_ok = memory
+                            .servers_digest
+                            .as_deref()
+                            .is_none_or(|d| d == servers_sig);
+                        (users.len() >= memory.users
+                            && memory.users > 0
+                            && memory.permissions == permissions
+                            && servers_ok
+                            && digest(&users[..memory.users]) == memory.digest)
+                            .then_some((memory.id, memory.users))
+                    });
+                }
+                let mut spec = Spec {
+                    cwd: workspace.clone(),
+                    model: model.id.clone(),
+                    role,
+                    permissions,
+                    resume: plan.resume.as_ref().map(|(id, _)| id.clone()),
+                    instructions: match role {
+                        Role::Consult => context.system_prompt.clone(),
+                        Role::Coding => String::new(),
+                    },
+                    mcp_servers: servers.clone(),
+                };
+                let mut opened = match driver.open(&spec) {
+                    Ok(sess) => {
+                        plan.users_count = plan.resume.as_ref().map_or(0, |(_, u)| *u);
+                        plan.resumed = plan.resume.is_some();
+                        plan.forgotten = false;
+                        sess
+                    }
+                    Err(_) if spec.resume.is_some() => {
+                        spec.resume = None;
+                        plan.users_count = 0;
+                        plan.resumed = false;
+                        plan.forgotten = false;
+                        driver.open(&spec).map_err(failed)?
+                    }
+                    Err(failure) => return Err(failed(failure)),
+                };
+                if role == Role::Consult
+                    && options.session_id.ends_with("-arbitrator")
+                    && !opened.holds_to_reading()
+                {
+                    opened.close();
+                    return Err(Stop::Failed(format!(
+                        "{} cannot guarantee read-only execution through its supported interface and cannot be used as an independent arbitrator.",
+                        driver.name()
+                    )));
+                }
+                plan.agent_session = opened.id();
+                live_context_new = Some(opened.live_context());
+                opened_fresh_session = true;
+                plan.live_permissions = permissions;
+                plan.live_audit_ro = audit_ro;
+                plan.live_servers.clone_from(&servers);
+                widened = permissions == Permissions::Full;
+                plan.live_model = model.id.clone();
+                plan.live_digest = digest(&users[..plan.users_count]);
+                active_session = Some(opened);
+            }
+            let mut sess = active_session.take().expect("session opened above");
             if role == Role::Consult
                 && options.session_id.ends_with("-arbitrator")
-                && !session.holds_to_reading()
+                && !sess.holds_to_reading()
             {
-                session.close();
+                sess.close();
                 return Err(Stop::Failed(format!(
                     "{} cannot guarantee read-only execution through its supported interface and cannot be used as an independent arbitrator.",
                     driver.name()
                 )));
             }
-            live.agent_session = session.id();
-            let live_context = session.live_context();
-            live.session = Some(session);
-            live.permissions = permissions;
-            live.audit_read_only = audit_ro;
-            live.servers.clone_from(&servers);
-            widened = permissions == Permissions::Full;
-            live.model = model.id.clone();
-            live.digest = digest(&users[..live.users]);
-            if role == Role::Coding {
-                let mut ctx = lock(&live.context);
-                ctx.model = model.id.clone();
-                ctx.source = live_context;
-                ctx.fallback = if live.resumed {
-                    kept_context.unwrap_or_default()
-                } else {
-                    ContextUsage::default()
-                };
-                drop(ctx);
-                let mut contexts = lock(&self.contexts);
-                contexts.insert(key.to_owned(), Arc::clone(&live.context));
-                while contexts.len() > 128 {
-                    let Some(first) = contexts.keys().find(|k| k.as_str() != key).cloned() else {
-                        break;
-                    };
-                    contexts.remove(&first);
-                }
-            }
-        }
-        if role == Role::Consult
-            && options.session_id.ends_with("-arbitrator")
-            && live
-                .session
-                .as_ref()
-                .is_some_and(|session| !session.holds_to_reading())
-        {
-            live.close();
-            return Err(Stop::Failed(format!(
-                "{} cannot guarantee read-only execution through its supported interface and cannot be used as an independent arbitrator.",
-                driver.name()
-            )));
-        }
 
-        // What is new to the agent. A session that has the conversation so
-        // far gets what was said since; one that starts in the middle of it
-        // gets the latest request, and the rest as background.
-        let fresh = live.users == 0;
-        let from = if fresh {
-            users.len().saturating_sub(trailing_users(context).max(1))
-        } else {
-            live.users.min(users.len())
-        };
-        // What was said since the agent last heard, and answered by another
-        // model meanwhile, is not the agent's to act on: it is told of it,
-        // and acts on what is still unanswered.
-        let unanswered = users.len().saturating_sub(trailing_users(context));
-        let meanwhile = (!fresh && unanswered > from)
-            .then(|| conversation_between(context, from, unanswered))
-            .flatten();
-        let from = if meanwhile.is_some() {
-            unanswered
-        } else {
-            from
-        };
-        let added = &users[from..];
-        let images = pictures(added);
-        let mut text = match (live.resumes_with.take(), added.is_empty()) {
-            // A run continued without a new message: what the agent left
-            // running has ended, or the run was simply continued.
-            (Some(ended), true) => ended,
-            (None, true) => "Continue.".to_owned(),
-            (Some(ended), false) => {
-                format!("{ended}\n\nThe user has since said:\n\n{}", words(added))
+            let fresh = plan.users_count == 0;
+            let from = if fresh {
+                users.len().saturating_sub(trailing_users(context).max(1))
+            } else {
+                plan.users_count.min(users.len())
+            };
+            let unanswered = users.len().saturating_sub(trailing_users(context));
+            let meanwhile = (!fresh && unanswered > from)
+                .then(|| conversation_between(context, from, unanswered))
+                .flatten();
+            let from = if meanwhile.is_some() {
+                unanswered
+            } else {
+                from
+            };
+            let added = &users[from..];
+            let images = pictures(added);
+            let mut text = match (plan.resumes_with.take(), added.is_empty()) {
+                (Some(ended), true) => ended,
+                (None, true) => "Continue.".to_owned(),
+                (Some(ended), false) => {
+                    format!("{ended}\n\nThe user has since said:\n\n{}", words(added))
+                }
+                (None, false) => words(added),
+            };
+            if let Some(meanwhile) = meanwhile {
+                text = format!(
+                    "While you were out of this conversation, this was said in it, by the user and another model. It is for context only: it has been dealt with.\n\n{meanwhile}\n\nThe message to act on now:\n\n{text}"
+                );
             }
-            (None, false) => words(added),
-        };
-        if let Some(meanwhile) = meanwhile {
-            text = format!(
-                "While you were out of this conversation, this was said in it, by the user and another model. It is for context only: it has been dealt with.\n\n{meanwhile}\n\nThe message to act on now:\n\n{text}"
-            );
-        }
-        // An agent that joins a conversation part-way is told what was said.
-        if fresh && let Some(earlier) = earlier_conversation(context, added.len()) {
-            text = format!(
-                "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
-            );
-        }
-        // An agent given the helper is told what it is for, once: a tool
-        // nobody mentioned is a tool seldom used.
-        if advised && !live.told_of_advisor {
-            live.told_of_advisor = true;
-            text = format!("{text}\n\n{ADVISOR_NOTE}");
-        }
-        // An agent has no plan-submission tool: it is told to answer with
-        // the plan, which GoshCoder then puts up for review — ONLY when
-        // Planner planning mode is actually active (never during read-only
-        // Independent Audit turns, which use their own structured contract).
-        let is_planning = context
-            .tools
-            .iter()
-            .any(|tool| tool.name == crate::plannotator::SUBMIT_TOOL_NAME);
-        if role == Role::Coding
-            && is_planning
-            && permissions == Permissions::ReadOnly
-            && !crate::auto_lifecycle::is_internal_auto_prompt(&text)
-        {
-            text = format!("{}\n\n{text}", crate::plannotator::AGENT_PLANNING_NOTE);
-        }
-        let mut about_servers = Vec::new();
-        let effort_owned: String = if options.thinking_level.is_empty()
-            || options.thinking_level == llm::THINKING_OFF
-        {
-            String::new()
-        } else if model.reasoning || !model.thinking_level_map.is_empty() {
-            let effective = crate::stream::clamp_thinking_level(model, &options.thinking_level);
-            if effective != options.thinking_level {
-                let supported = crate::stream::supported_thinking_levels(model).join(", ");
+            if fresh && let Some(earlier) = earlier_conversation(context, added.len()) {
+                text = format!(
+                    "This conversation was already under way before you joined it. What was said so far, for context only:\n\n{earlier}\n\nThe message to act on now:\n\n{text}"
+                );
+            }
+            let mut told_advisor_now = plan.told_of_advisor;
+            if advised && !told_advisor_now {
+                told_advisor_now = true;
+                text = format!("{text}\n\n{ADVISOR_NOTE}");
+            }
+            let is_planning = context
+                .tools
+                .iter()
+                .any(|tool| tool.name == crate::plannotator::SUBMIT_TOOL_NAME);
+            if role == Role::Coding
+                && is_planning
+                && permissions == Permissions::ReadOnly
+                && !crate::auto_lifecycle::is_internal_auto_prompt(&text)
+            {
+                text = format!("{}\n\n{text}", crate::plannotator::AGENT_PLANNING_NOTE);
+            }
+            let mut about_servers = Vec::new();
+            let effort_owned: String = if options.thinking_level.is_empty()
+                || options.thinking_level == llm::THINKING_OFF
+            {
+                String::new()
+            } else if model.reasoning || !model.thinking_level_map.is_empty() {
+                let effective = crate::stream::clamp_thinking_level(model, &options.thinking_level);
+                if effective != options.thinking_level {
+                    let supported = crate::stream::supported_thinking_levels(model).join(", ");
+                    about_servers.push(format!(
+                        "Requested thinking effort {:?} is not supported by {}/{}; using effective level {:?} (supported: {}).",
+                        options.thinking_level, model.provider, model.id, effective, supported
+                    ));
+                }
+                if effective == llm::THINKING_OFF {
+                    String::new()
+                } else {
+                    model
+                        .thinking_level_map
+                        .get(&effective)
+                        .and_then(|v| v.as_deref())
+                        .unwrap_or(&effective)
+                        .to_owned()
+                }
+            } else {
+                options.thinking_level.clone()
+            };
+            let effort = effort_owned.as_str();
+            if acts && !configured.is_empty() && !driver.takes_mcp_servers() {
                 about_servers.push(format!(
-                    "Requested thinking effort {:?} is not supported by {}/{}; using effective level {:?} (supported: {}).",
-                    options.thinking_level, model.provider, model.id, effective, supported
+                    "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it.",
+                    name = driver.name()
                 ));
             }
-            if effective == llm::THINKING_OFF {
-                String::new()
-            } else {
-                model
-                    .thinking_level_map
-                    .get(&effective)
-                    .and_then(|v| v.as_deref())
-                    .unwrap_or(&effective)
-                    .to_owned()
+            let left_out = sess.mcp_left_out();
+            if !left_out.is_empty() {
+                about_servers.push(format!(
+                    "{} was not given {}: {}.",
+                    driver.name(),
+                    if left_out.len() == 1 {
+                        "this MCP server"
+                    } else {
+                        "these MCP servers"
+                    },
+                    left_out.join(", ")
+                ));
             }
-        } else {
-            options.thinking_level.clone()
-        };
-        let effort = effort_owned.as_str();
-        let session = live.session.as_mut().expect("session opened above");
-        // What the user should hear about their MCP servers and this
-        // agent, each thing once for a session.
-        if acts && !configured.is_empty() && !driver.takes_mcp_servers() {
-            about_servers.push(format!(
-                "{name} uses the MCP servers set up in {name} itself: the ones set up in GoshCoder are not passed to it.",
-                name = driver.name()
-            ));
-        }
-        let left_out = session.mcp_left_out();
-        if !left_out.is_empty() {
-            about_servers.push(format!(
-                "{} was not given {}: {}.",
-                driver.name(),
-                if left_out.len() == 1 {
-                    "this MCP server"
-                } else {
-                    "these MCP servers"
-                },
-                left_out.join(", ")
-            ));
-        }
-        about_servers.retain(|words| lock(&self.told_of_mcp).insert(format!("{key}|{words}")));
-        // A plan is made read-only. An agent that has no way of its own to
-        // be held to that is told to change nothing, and what it asks to
-        // do is refused; the user is told that this is all there is.
-        let unheld = role == Role::Coding
-            && permissions == Permissions::ReadOnly
-            && !session.holds_to_reading()
-            && !live.warned;
-        // Pictures go in the form the agent's interface has for them. One
-        // that has none is told there were pictures, and so is the user.
-        let mut unsent = None;
-        let sent = if images.is_empty() {
-            session.send(&text, effort)
-        } else if session.takes_images() {
-            session.send_with(&text, &images, effort)
-        } else {
-            let count = images.len();
-            let (pictures, were) = if count == 1 {
-                ("picture".to_owned(), "was")
+            about_servers.retain(|words| lock(&self.told_of_mcp).insert(format!("{key}|{words}")));
+            let unheld = role == Role::Coding
+                && permissions == Permissions::ReadOnly
+                && !sess.holds_to_reading()
+                && !plan.warned;
+            // R27-P0-02: Resolve ALL external capability metadata (`sess.takes_images()`,
+            // `driver.name()`, unsupported-image notice/prompt formatting) STRICTLY BEFORE the
+            // final ownership & cancellation validation so ZERO external callbacks intervene
+            // between validation and `sess.send()` / `sess.send_with()`!
+            let mut unsent = None;
+            let use_send_with_images = if images.is_empty() {
+                false
+            } else if sess.takes_images() {
+                true
             } else {
-                (format!("{count} pictures"), "were")
+                let count = images.len();
+                let (pictures, were) = if count == 1 {
+                    ("picture".to_owned(), "was")
+                } else {
+                    (format!("{count} pictures"), "were")
+                };
+                unsent = Some(format!(
+                    "{} takes no pictures over this interface, so the {pictures} with this message {were} not passed on to it.",
+                    driver.name()
+                ));
+                text.push_str(&format!(
+                    "\n\n(The user attached {} to this message, which could not be passed on to you. Say so if you need to see {}.)",
+                    if count == 1 {
+                        "a picture".to_owned()
+                    } else {
+                        pictures
+                    },
+                    if count == 1 { "it" } else { "them" }
+                ));
+                false
             };
-            unsent = Some(format!(
-                "{} takes no pictures over this interface, so the {pictures} with this message {were} not passed on to it.",
-                driver.name()
-            ));
-            text.push_str(&format!(
-                "\n\n(The user attached {} to this message, which could not be passed on to you. Say so if you need to see {}.)",
-                if count == 1 { "a picture".to_owned() } else { pictures },
-                if count == 1 { "it" } else { "them" }
-            ));
-            session.send(&text, effort)
-        };
-        let running = match sent {
-            Ok(running) => running,
-            Err(failure) => {
-                // A session the agent turns out not to have any more is
-                // started over, once, told the conversation so far.
-                let lost = failure.kind == FailureKind::NoSession && live.resumed;
-                live.close();
-                if lost {
-                    live.forgotten = true;
-                    return self.start_turn(
-                        driver,
-                        live,
-                        key,
-                        (role, permissions),
-                        model,
-                        context,
-                        options,
-                        users,
+            // R26-P0-02 + R27-P0-02: Final cancellation & `(reserve_gen, reserve_rev, starting)`
+            // revalidation IMMEDIATELY BEFORE dispatch with ZERO intervening external callbacks!
+            let still_valid_before_send = !options.cancellation.is_cancelled() && {
+                let live = lock(live_arc);
+                live.generation == plan.reserve_gen
+                    && live.turn_revision == plan.reserve_rev
+                    && live.starting
+            };
+            if !still_valid_before_send {
+                sess.close();
+                return Err(Stop::Cancelled);
+            }
+            let sent = if use_send_with_images {
+                sess.send_with(&text, &images, effort)
+            } else {
+                sess.send(&text, effort)
+            };
+            match sent {
+                Ok(running) => {
+                    break (
+                        sess,
+                        running,
+                        about_servers,
+                        unheld,
+                        unsent,
+                        users.len(),
+                        plan.resumed,
+                        plan.forgotten,
+                        told_advisor_now,
+                        plan.agent_session.clone(),
                     );
                 }
-                return Err(failed(failure));
+                Err(failure) => {
+                    let lost =
+                        failure.kind == FailureKind::NoSession && plan.resumed && attempt_idx < 2;
+                    sess.close();
+                    if lost {
+                        reset_session_state = true;
+                        plan.resume = None;
+                        plan.users_count = 0;
+                        plan.resumed = false;
+                        plan.forgotten = true;
+                        plan.told_of_advisor = false;
+                        plan.resumes_with = None;
+                        plan.live_digest.clear();
+                        continue;
+                    }
+                    return Err(failed(failure));
+                }
             }
         };
-        live.users = users.len();
-        live.digest = digest(users);
-        if role == Role::Coding {
-            let s_digest = servers_digest(&live.servers);
-            self.remember(
-                key,
-                &live.agent_session,
-                live.users,
-                &live.digest,
-                live.permissions,
-                &s_digest,
-            );
-        }
+
         let turn = Arc::new(Turn {
             state: Mutex::new(TurnState::default()),
             changed: Condvar::new(),
@@ -4336,33 +5479,31 @@ impl Bridge {
             later: AtomicBool::new(false),
             model: format!("{}/{}", model.provider, model.id),
             windows: Arc::clone(&self.windows),
-            context: (role == Role::Coding).then(|| Arc::clone(&live.context)),
-            background: Arc::clone(&live.background),
+            context: (role == Role::Coding).then(|| Arc::clone(&plan.live_context_arc)),
+            context_generation: std::sync::atomic::AtomicU64::new(
+                lock(&plan.live_context_arc).generation,
+            ),
+            background: Arc::clone(&plan.live_background),
             resumes: Mutex::new(None),
         });
-        // What the session left running and reported the end of while no
-        // turn was open comes first in this one.
-        if let Some(ends) = live
-            .session
-            .as_ref()
-            .and_then(|session| session.background())
-        {
+        // R26-P0-01: Fetch `session.background()` strictly OUTSIDE `Live` so `Bridge::watch`
+        // can reuse the cached handle without ever invoking external callbacks under `Live`!
+        let background_ends_new = session.background();
+        if let Some(ends) = background_ends_new.as_ref() {
             for end in ends.take() {
                 turn.apply(Event::BackgroundFinished(end));
             }
         }
-        // Work that a variable sends to a paid key instead of the agent's
-        // own sign-in is said to be, before any of it is shown.
-        if role == Role::Coding
-            && let Some(note) = lock(&self.billing).clone()
-            && !lock(&self.told_of_billing).contains(driver.provider())
-            && let Some(words) = note(driver.provider())
-        {
-            lock(&self.told_of_billing).insert(driver.provider().to_owned());
-            turn.apply(Event::Notice(words));
-        }
+        // R28-P1-10: Query `driver.provider()` strictly OUTSIDE `self.told_of_billing` mutex!
+        let driver_provider = driver.provider();
+        let billing_note = if role == Role::Coding {
+            let note = lock(&self.billing).clone();
+            let already_told = lock(&self.told_of_billing).contains(driver_provider);
+            if !already_told { note } else { None }
+        } else {
+            None
+        };
         if unheld {
-            live.warned = true;
             turn.apply(Event::Notice(format!(
                 "{} has no read-only mode over this interface. It has been told to change nothing while the plan is made, and anything it asks to do is refused, but a change it makes without asking cannot be stopped from here.",
                 driver.name()
@@ -4374,16 +5515,175 @@ impl Bridge {
         for words in about_servers {
             turn.apply(Event::Notice(words));
         }
-        // Said each time a session starts to run without asking.
         if widened && role == Role::Coding {
             turn.apply(Event::Notice(format!(
                 "{} is running with full permissions: every tool is allowed and nothing is asked first, in its own mode for that, whose safeguards are all there is. `/permissions ask` turns this off.",
                 driver.name()
             )));
         }
+
+        // Phase 3: Reacquire `live_arc` and validate ownership `(reserve_gen, reserve_rev)`!
+        // R30-P0-02C: Collect displaced `Arc<dyn LiveContext>` and evicted `SessionContext`
+        // handles BEFORE releasing `live` so external destructors NEVER run under bridge locks!
+        let mut displaced_live_sources: Vec<Arc<dyn LiveContext>> = Vec::new();
+        let mut evicted_contexts: Vec<Arc<Mutex<SessionContext>>> = Vec::new();
+        let mut displaced_bg_ends: Option<Arc<dyn BackgroundEnds>> = None;
+        let mut displaced_old_turn: Option<Arc<Turn>> = None;
+        let mut displaced_old_session: Option<Box<dyn Session>> = None;
+        let committed_res = {
+            let mut live = lock(live_arc);
+            if live.generation != plan.reserve_gen
+                || live.turn_revision != plan.reserve_rev
+                || !live.starting
+            {
+                Err(session)
+            } else {
+                live.starting = false;
+                if reset_session_state {
+                    lock(&live.background).clear();
+                    if !opened_fresh_session {
+                        let mut ctx = lock(&live.context);
+                        if let Some(old_src) = ctx.source.take() {
+                            displaced_live_sources.push(old_src);
+                        }
+                        let next_gen = ctx.generation.wrapping_add(1);
+                        *ctx = SessionContext {
+                            generation: next_gen,
+                            ..SessionContext::default()
+                        };
+                    }
+                }
+                if let Some(live_ctx_src) = live_context_new
+                    && role == Role::Coding
+                {
+                    let mut ctx = lock(&live.context);
+                    if let Some(old_src) = ctx.source.take() {
+                        displaced_live_sources.push(old_src);
+                    }
+                    // R26-P2-03: Bump context generation whenever a newly opened session assumes
+                    // context ownership so any delayed detached-rest snapshot cannot overwrite it!
+                    ctx.generation = ctx.generation.wrapping_add(1);
+                    ctx.model = model.id.clone();
+                    ctx.source = live_ctx_src;
+                    ctx.fallback = if final_resumed {
+                        plan.kept_context.unwrap_or_default()
+                    } else {
+                        ContextUsage::default()
+                    };
+                    drop(ctx);
+                    let mut contexts = lock(&self.contexts);
+                    contexts.insert(key.to_owned(), Arc::clone(&live.context));
+                    while contexts.len() > 128 {
+                        let Some(first) = contexts.keys().find(|k| k.as_str() != key).cloned()
+                        else {
+                            break;
+                        };
+                        if let Some(evicted) = contexts.remove(&first) {
+                            evicted_contexts.push(evicted);
+                        }
+                    }
+                }
+                // R27-P2-02: Bind the committed turn to the final `SessionContext.generation`
+                // BEFORE launching the event pump so any later session bump isolates stale events!
+                turn.context_generation
+                    .store(lock(&live.context).generation, Ordering::Release);
+                live.agent_session = final_agent_session;
+                displaced_old_session = live.session.replace(session);
+                displaced_bg_ends =
+                    std::mem::replace(&mut live.background_ends, background_ends_new);
+                live.permissions = plan.live_permissions;
+                live.audit_read_only = plan.live_audit_ro;
+                live.servers = plan.live_servers;
+                live.model = plan.live_model;
+                live.users = final_users_count;
+                live.digest = digest(users);
+                live.resumed = final_resumed;
+                live.forgotten = final_forgotten;
+                live.rested = false;
+                live.told_of_advisor = final_told_of_advisor;
+                if unheld {
+                    live.warned = true;
+                }
+                displaced_old_turn = live.turn.replace(Arc::clone(&turn));
+                live.turn_revision = live.turn_revision.wrapping_add(1);
+                let out_gen = live.generation;
+                let out_rev = live.turn_revision;
+                let remember_payload = (role == Role::Coding).then(|| {
+                    (
+                        live.agent_session.clone(),
+                        live.users,
+                        live.digest.clone(),
+                        live.permissions,
+                        servers_digest(&live.servers),
+                    )
+                });
+                self.track_turn(key, Some(&turn));
+                starting_guard.committed = true;
+                Ok((out_gen, out_rev, remember_payload))
+            }
+        };
+        drop(displaced_live_sources);
+        drop(evicted_contexts);
+        drop(displaced_bg_ends);
+        drop(displaced_old_turn);
+        if let Some(mut old_sess) = displaced_old_session {
+            old_sess.close();
+        }
+        let (out_gen, out_rev, remember_payload) = match committed_res {
+            Ok(tuple) => tuple,
+            Err(mut discarded_session) => {
+                // Concurrent close/rest/supersede invalidated our reservation while unlocked!
+                let _ = turn.control.interrupt();
+                discarded_session.close();
+                return Err(Stop::Cancelled);
+            }
+        };
+        if let Some((agent_sess, rem_users, rem_digest, rem_perms, s_digest)) = remember_payload
+            && let Err(err) = self.remember_checked(
+                key,
+                &agent_sess,
+                rem_users,
+                &rem_digest,
+                rem_perms,
+                &s_digest,
+            )
+        {
+            // R26-P1-12: Surface remembered-session persistence failures as an explicit turn notice
+            // instead of silently discarding write/rename/corrupt-file errors!
+            turn.apply(Event::Notice(format!(
+                "Warning: failed to persist remembered agent session ({err})."
+            )));
+        }
+        Ok((
+            StartedTurn {
+                turn,
+                events: running.events,
+                driver_name: driver.name(),
+                driver_provider: driver.provider(),
+                billing_note,
+            },
+            out_gen,
+            out_rev,
+        ))
+    }
+
+    /// R24-P0-02: Completes turn startup strictly OUTSIDE `Live`, invoking any external
+    /// `BillingNote` callback with ZERO per-session mutex held and then spawning the event pump.
+    fn launch_started_turn_unlocked(&self, started: StartedTurn) {
+        let StartedTurn {
+            turn,
+            events,
+            driver_name,
+            driver_provider,
+            billing_note,
+        } = started;
+        if let Some(note) = billing_note
+            && let Some(words) = note(driver_provider)
+        {
+            lock(&self.told_of_billing).insert(driver_provider.to_owned());
+            turn.apply(Event::Notice(words));
+        }
         let pump = Arc::clone(&turn);
-        let events = running.events;
-        let name = driver.name();
         thread::spawn(move || {
             for event in events {
                 let last = matches!(event, Event::Finished(_));
@@ -4395,12 +5695,9 @@ impl Bridge {
             // The channel closed with the turn still open: the agent is gone.
             pump.abandoned.store(true, Ordering::Release);
             pump.apply(Event::Finished(Finish::failed(Failure::other(format!(
-                "{name} stopped answering in the middle of the turn."
+                "{driver_name} stopped answering in the middle of the turn."
             )))));
         });
-        live.turn = Some(Arc::clone(&turn));
-        self.track_turn(key, Some(&turn));
-        Ok(turn)
     }
 
     /// Writes what the turn has produced since the last call, and returns at
@@ -4430,26 +5727,117 @@ impl Bridge {
                     }
                     Piece::Tool(_) => {
                         let mut started = Vec::new();
+                        let mut started_indices = Vec::new();
                         while let Some(Piece::Tool(index)) = state.pieces.get(state.next) {
                             let index = *index;
                             state.tools[index].handed = true;
+                            started_indices.push(index);
                             started.push(state.tools[index].start.clone());
                             state.next += 1;
                         }
                         state.written = 0;
+                        // R25-P1-08 + R26-P1-10: Keep `PublishingToolsGuard` active across
+                        // collision-free ID allocation, `self.calls` insertion, AND the entire
+                        // `sink.tool()` delivery + error rollback so no observer can ever witness
+                        // an unobserved gap during normal publication OR `sink.tool` failure!
+                        let pub_count = started.len();
+                        state.publishing_tools = state.publishing_tools.saturating_add(pub_count);
+                        let existing_turn_ids: BTreeSet<String> = state
+                            .tools
+                            .iter()
+                            .filter_map(|t| t.published_id.clone())
+                            .collect();
                         drop(state);
-                        let mut calls = lock(&self.calls);
-                        for start in started {
-                            let id = call_id(&start.id);
-                            let (name, arguments) = recorded(turn.prefix, &start);
-                            sink.tool(&id, &name, arguments).map_err(Stop::Failed)?;
-                            calls.insert(id, Arc::clone(turn));
+                        let pub_guard = PublishingToolsGuard {
+                            turn,
+                            count: pub_count,
+                            active: true,
+                        };
+                        let mut prepared: Vec<(usize, String, String, BTreeMap<String, Value>)> =
+                            Vec::with_capacity(started.len());
+                        {
+                            let mut calls = lock(&self.calls);
+                            let mut batch_ids = existing_turn_ids;
+                            for (&idx, start) in started_indices.iter().zip(started.iter()) {
+                                let base = call_id(&start.id);
+                                let id = if !calls.contains_key(&base) && !batch_ids.contains(&base)
+                                {
+                                    base
+                                } else {
+                                    loop {
+                                        let seq =
+                                            self.next_call_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let prefix: String = base.chars().take(48).collect();
+                                        let cand = format!("{prefix}_{seq}");
+                                        if !calls.contains_key(&cand) && !batch_ids.contains(&cand)
+                                        {
+                                            break cand;
+                                        }
+                                    }
+                                };
+                                batch_ids.insert(id.clone());
+                                calls.insert(
+                                    id.clone(),
+                                    PendingCall {
+                                        turn: Arc::clone(turn),
+                                        tool_index: idx,
+                                    },
+                                );
+                                let (name, arguments) = recorded(turn.prefix, start);
+                                prepared.push((idx, id, name, arguments));
+                            }
                         }
+                        {
+                            let mut st = lock(&turn.state);
+                            for (idx, id, _, _) in &prepared {
+                                st.tools[*idx].published_id = Some(id.clone());
+                            }
+                        }
+                        for (pos, (_idx, id, name, arguments)) in prepared.iter().enumerate() {
+                            if let Err(err) = sink.tool(id, name, arguments.clone()) {
+                                // R26-P1-10: Reset `handed = false` FIRST (while `pub_guard` is
+                                // STILL alive!), then ownership-checked remove from `self.calls`,
+                                // and ONLY drop `pub_guard` on return!
+                                {
+                                    let mut st = lock(&turn.state);
+                                    for (rem_idx, _, _, _) in &prepared[pos..] {
+                                        st.tools[*rem_idx].handed = false;
+                                        st.tools[*rem_idx].published_id = None;
+                                    }
+                                }
+                                let mut removed_calls = Vec::new();
+                                {
+                                    let mut calls = lock(&self.calls);
+                                    for (rem_idx, rem_id, _, _) in &prepared[pos..] {
+                                        let owned = calls.get(rem_id).is_some_and(|entry| {
+                                            Arc::ptr_eq(&entry.turn, turn)
+                                                && entry.tool_index == *rem_idx
+                                        });
+                                        if owned && let Some(removed) = calls.remove(rem_id) {
+                                            removed_calls.push(removed);
+                                        }
+                                    }
+                                }
+                                drop(removed_calls);
+                                drop(pub_guard);
+                                return Err(Stop::Failed(err));
+                            }
+                        }
+                        drop(pub_guard);
                         return Ok(Step::Tools);
                     }
                 };
                 if !delta.is_empty() {
                     state.written += delta.len();
+                    if !last {
+                        state.next += 1;
+                        state.written = 0;
+                    }
+                    // R23-P0-03 + R24-P0-03: Drop `turn.state` strictly BEFORE invoking
+                    // `sink.thinking` or `sink.text`, and upon reacquiring ALWAYS loop back
+                    // (NEVER break on the stale pre-callback `last`!) so any text/thinking/tool
+                    // events arriving during the unlocked callback are delivered before `finish`!
+                    drop(state);
                     if thinking {
                         sink.thinking(&delta).map_err(Stop::Failed)?;
                     } else {
@@ -4463,6 +5851,8 @@ impl Bridge {
                             sink.text(words).map_err(Stop::Failed)?;
                         }
                     }
+                    state = lock(&turn.state);
+                    continue;
                 }
                 // The last piece may still be growing.
                 if last {
@@ -4472,6 +5862,8 @@ impl Bridge {
                 state.written = 0;
             }
             if let Some(finish) = state.finish.clone() {
+                // R23-P0-03: Drop `turn.state` strictly BEFORE invoking `sink.usage(...)`!
+                drop(state);
                 sink.usage(finish.usage);
                 return match finish.outcome {
                     Outcome::Completed => Ok(Step::Done),
@@ -4505,23 +5897,33 @@ impl Bridge {
         cancellation: &agent::CancellationToken,
         update: &agent::ToolUpdate,
     ) -> Result<agent::ToolResult, String> {
-        let Some(turn) = lock(&self.calls).get(id).cloned() else {
+        let Some(entry) = lock(&self.calls).get(id).cloned() else {
             return Err(
                 "This call was made by an agent session that is no longer running.".to_owned(),
             );
         };
+        let PendingCall { turn, tool_index } = entry;
         let finish = |result: Result<agent::ToolResult, String>| {
-            lock(&self.calls).remove(id);
+            // R26-P1-10: Ownership-checked removal ensures a stale awaiter can never remove a
+            // newer entry sharing an ID slot (dropping `PendingCall` strictly outside `calls`!).
+            let removed = {
+                let mut calls = lock(&self.calls);
+                if calls
+                    .get(id)
+                    .is_some_and(|e| Arc::ptr_eq(&e.turn, &turn) && e.tool_index == tool_index)
+                {
+                    calls.remove(id)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
             result
         };
         let mut shown = 0;
         let mut state = lock(&turn.state);
         loop {
-            let Some(tool) = state
-                .tools
-                .iter()
-                .find(|tool| call_id(&tool.start.id) == id)
-            else {
+            let Some(tool) = state.tools.get(tool_index) else {
                 return finish(Err("The agent no longer knows this call.".to_owned()));
             };
             if let Some(end) = tool.end.clone() {
@@ -4644,12 +6046,35 @@ impl Bridge {
     // -- Remembering agent sessions ------------------------------------------
 
     fn remembered(&self, key: &str) -> Option<Memory> {
+        // R29-P1-03: Refuse to resume any key/source suffix quarantined after mutated external
+        // compaction until a genuinely fresh external session replaces it!
+        {
+            let q_keys = lock(&self.quarantined_keys);
+            if q_keys.contains(key)
+                || q_keys
+                    .iter()
+                    .any(|q| q.starts_with('|') && key.ends_with(q.as_str()))
+            {
+                return None;
+            }
+        }
         let path = lock(&self.memory).clone()?;
         let text = fs::read_to_string(path).ok()?;
         let entries = serde_json::from_str::<Value>(&text).ok()?;
         let entry = entries.get("sessions")?.get(key)?;
+        let id = entry.get("id")?.as_str()?.to_owned();
+        if lock(&self.quarantined_session_ids).contains(&id) {
+            return None;
+        }
+        if entries
+            .get("quarantinedIds")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(id.as_str())))
+        {
+            return None;
+        }
         Some(Memory {
-            id: entry.get("id")?.as_str()?.to_owned(),
+            id,
             users: usize::try_from(entry.get("users")?.as_u64()?).ok()?,
             digest: entry.get("digest")?.as_str()?.to_owned(),
             permissions: Permissions::stored(
@@ -4665,7 +6090,10 @@ impl Bridge {
         })
     }
 
-    fn remember(
+    /// R26-P1-12: Serializes the full read-merge-write per destination path across threads AND
+    /// OS processes, uses unique temporary files, preserves any unreadable/corrupt existing
+    /// document untouched, records the last error, and returns explicit persistence errors.
+    pub(crate) fn remember_checked(
         &self,
         key: &str,
         id: &str,
@@ -4673,48 +6101,196 @@ impl Bridge {
         digest: &str,
         permissions: Permissions,
         servers_digest: &str,
-    ) {
+    ) -> Result<(), String> {
+        if lock(&self.quarantined_session_ids).contains(id) {
+            return Ok(());
+        }
         let Some(path) = lock(&self.memory).clone() else {
-            return;
+            return Ok(());
         };
         if id.is_empty() || key.ends_with("|unsaved") {
-            return;
+            return Ok(());
         }
-        let mut sessions = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|value| value.get("sessions").and_then(Value::as_object).cloned())
-            .unwrap_or_default();
-        sessions.insert(
-            key.to_owned(),
-            json!({
-                "id": id,
-                "users": users,
-                "digest": digest,
-                "at": now_millis(),
-                "permissions": permissions.as_str(),
-                "serversDigest": servers_digest,
-            }),
-        );
-        // Oldest out first.
-        while sessions.len() > REMEMBERED_SESSIONS {
-            let oldest = sessions
-                .iter()
-                .min_by_key(|(_, entry)| entry.get("at").and_then(Value::as_i64).unwrap_or(0))
-                .map(|(key, _)| key.clone());
-            match oldest {
-                Some(key) => sessions.remove(&key),
-                None => break,
+        let res = with_private_file_lock(&path, || {
+            let (mut sessions, quarantined_ids) = match fs::read_to_string(&path) {
+                Ok(text) => {
+                    let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing to overwrite unreadable/corrupt remembered sessions {}: {e}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                    let Some(obj) = parsed.get("sessions").and_then(Value::as_object) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing to overwrite remembered sessions {} missing `sessions` object",
+                                path.display()
+                            ),
+                        ));
+                    };
+                    let q_ids: Vec<String> = parsed
+                        .get("quarantinedIds")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (obj.clone(), q_ids)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Map::new(), Vec::new()),
+                Err(err) => return Err(err),
             };
-        }
-        let document = json!({"version": 1, "sessions": sessions});
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&document) {
-            let _ = write_private(&path, &text);
+            if quarantined_ids.iter().any(|q| q == id) {
+                return Ok(());
+            }
+            sessions.insert(
+                key.to_owned(),
+                json!({
+                    "id": id,
+                    "users": users,
+                    "digest": digest,
+                    "at": now_millis(),
+                    "permissions": permissions.as_str(),
+                    "serversDigest": servers_digest,
+                }),
+            );
+            // Oldest out first.
+            while sessions.len() > REMEMBERED_SESSIONS {
+                let oldest = sessions
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.get("at").and_then(Value::as_i64).unwrap_or(0))
+                    .map(|(key, _)| key.clone());
+                match oldest {
+                    Some(key) => sessions.remove(&key),
+                    None => break,
+                };
+            }
+            // R31-P1-05A: NEVER evict quarantined external session IDs above 256 on ordinary
+            // remembered-session persistence! Every mutated external ID remains durably banned.
+            let document = if quarantined_ids.is_empty() {
+                json!({"version": 1, "sessions": sessions})
+            } else {
+                json!({"version": 1, "sessions": sessions, "quarantinedIds": quarantined_ids})
+            };
+            let text = serde_json::to_string_pretty(&document).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("serialize remembered sessions: {e}"),
+                )
+            })?;
+            write_private_unlocked(&path, &text)
+        })
+        .map_err(|e| format!("persist remembered sessions {}: {e}", path.display()));
+        match res {
+            Ok(()) => {
+                // A genuinely fresh non-quarantined external session has now been established for
+                // `key`; lift only key-level suppression while keeping old mutated IDs quarantined!
+                let mut q_keys = lock(&self.quarantined_keys);
+                q_keys.remove(key);
+                q_keys.retain(|q| !(q.starts_with('|') && key.ends_with(q.as_str())));
+                *lock(&self.last_memory_error) = None;
+                Ok(())
+            }
+            Err(err) => {
+                *lock(&self.last_memory_error) = Some(err.clone());
+                Err(err)
+            }
         }
     }
+}
+
+/// R29-P1-03: Durably removes quarantined coding session keys from the remembered-sessions store
+/// and appends their external session IDs to `quarantinedIds` so even after a restart a mutated
+/// external conversation can never be silently resumed!
+fn persist_quarantined_coding_sessions(cleanup: &QuarantineMemoryCleanup) -> std::io::Result<()> {
+    let mut newly_quarantined_ids = cleanup.agent_session_ids.clone();
+    let res = with_private_file_lock(&cleanup.path, || {
+        let (mut sessions, mut quarantined_ids) = match fs::read_to_string(&cleanup.path) {
+            Ok(text) => {
+                let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("parse remembered sessions {}: {e}", cleanup.path.display()),
+                    )
+                })?;
+                let Some(obj) = parsed.get("sessions").and_then(Value::as_object) else {
+                    return Ok(());
+                };
+                let q_ids: Vec<String> = parsed
+                    .get("quarantinedIds")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (obj.clone(), q_ids)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if newly_quarantined_ids.is_empty() {
+                    return Ok(());
+                }
+                (Map::new(), Vec::new())
+            }
+            Err(err) => return Err(err),
+        };
+        let matching_keys: Vec<String> = sessions
+            .keys()
+            .filter(|k| {
+                cleanup.keys.iter().any(|target| target == *k)
+                    || cleanup
+                        .source_session_suffix
+                        .as_deref()
+                        .is_some_and(|suf| k.ends_with(suf))
+            })
+            .cloned()
+            .collect();
+        for k in matching_keys {
+            if let Some(removed) = sessions.remove(&k)
+                && let Some(ext_id) = removed.get("id").and_then(Value::as_str)
+                && !ext_id.trim().is_empty()
+                && !newly_quarantined_ids
+                    .iter()
+                    .any(|existing| existing == ext_id)
+            {
+                newly_quarantined_ids.push(ext_id.to_owned());
+            }
+        }
+        for id in &newly_quarantined_ids {
+            if !id.trim().is_empty() && !quarantined_ids.iter().any(|q| q == id) {
+                quarantined_ids.push(id.clone());
+            }
+        }
+        // R30-P1-05: Never silently evict quarantined external session IDs!
+        let document = json!({
+            "version": 1,
+            "sessions": sessions,
+            "quarantinedIds": quarantined_ids,
+        });
+        let text = serde_json::to_string_pretty(&document).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("serialize quarantined remembered sessions: {e}"),
+            )
+        })?;
+        write_private_unlocked(&cleanup.path, &text)
+    });
+    if !newly_quarantined_ids.is_empty() {
+        let mut sink = lock(&cleanup.quarantined_ids_sink);
+        for id in newly_quarantined_ids {
+            sink.insert(id);
+        }
+    }
+    res
 }
 
 struct Memory {
@@ -4793,15 +6369,148 @@ pub fn save_permissions(path: &Path, permissions: Permissions) -> std::io::Resul
     )
 }
 
+fn private_file_in_proc_mutex(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let key = match path.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => canonical_parent,
+    };
+    let map_lock = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = lock(map_lock);
+    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn with_private_file_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let in_proc = private_file_in_proc_mutex(path);
+    let _in_proc_guard = lock(&in_proc);
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let mut lock_opts = fs::OpenOptions::new();
+    lock_opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        lock_opts.mode(0o600);
+    }
+    let lock_file = lock_opts.open(&lock_path)?;
+    lock_file.lock()?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, text)?;
+    with_private_file_lock(path, || write_private_unlocked(path, text))
+}
+
+fn write_private_unlocked(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let mut chosen_tmp = None;
+    let mut file = None;
+    for _ in 0..32 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                chosen_tmp = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (temporary, mut tmp_file) = match (chosen_tmp, file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique private temporary file",
+            ));
+        }
+    };
+    if let Err(err) = tmp_file
+        .write_all(text.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    drop(tmp_file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&temporary, path)
+    let rename_res = {
+        #[cfg(windows)]
+        {
+            let mut last_err = None;
+            let mut ok = false;
+            for attempt in 0..10 {
+                match fs::rename(&temporary, path) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::AlreadyExists
+                        ) && attempt < 9 =>
+                    {
+                        last_err = Some(e);
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if ok {
+                Ok(())
+            } else {
+                Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::other("rename private temporary file failed")
+                }))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&temporary, path)
+        }
+    };
+    if let Err(err) = rename_res {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4815,8 +6524,42 @@ pub fn install(bridge: Bridge) -> Arc<Bridge> {
     Arc::clone(BRIDGE.get_or_init(|| Arc::new(bridge)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PROCESS_BRIDGE: std::cell::RefCell<Option<Arc<Bridge>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedTestProcessBridge {
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestProcessBridge {
+    fn drop(&mut self) {
+        TEST_PROCESS_BRIDGE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Installs a thread-scoped override behind [`bridge()`] so parallel unit tests can exercise the
+/// real process-bridge lookup path without mutating the global `OnceLock` or leaking into sibling
+/// test threads.
+#[cfg(test)]
+pub(crate) fn install_scoped_process_bridge_for_test(
+    bridge: Arc<Bridge>,
+) -> ScopedTestProcessBridge {
+    TEST_PROCESS_BRIDGE.with(|slot| *slot.borrow_mut() = Some(bridge));
+    ScopedTestProcessBridge {
+        _not_send: std::marker::PhantomData,
+    }
+}
+
 /// The installed bridge.
 pub fn bridge() -> Option<Arc<Bridge>> {
+    #[cfg(test)]
+    if let Some(b) = TEST_PROCESS_BRIDGE.with(|slot| slot.borrow().clone()) {
+        return Some(b);
+    }
     BRIDGE.get().cloned()
 }
 
@@ -5197,7 +6940,7 @@ pub(crate) fn locate(provider: &str, lookup: &impl Fn(&str) -> Option<String>) -
 }
 
 /// The variable that says where the agent behind `provider` is.
-fn override_variable(provider: &str) -> &'static str {
+pub(crate) fn override_variable(provider: &str) -> &'static str {
     match provider {
         crate::agents_muse::PROVIDER_ID => crate::agents_muse::BINARY_ENVIRONMENT,
         crate::agents_codex::PROVIDER_ID => crate::agents_codex::BINARY_ENVIRONMENT,
@@ -8772,5 +10515,3345 @@ model_reasoning_effort = "xhigh"
         assert_eq!(muse_exp.display_model_name(), "Ember 1.1");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r23_p0_03_reentrant_sink_callbacks_do_not_deadlock() {
+        struct ReentrantSink {
+            bridge: Arc<Bridge>,
+            thinking_hits: usize,
+            text_hits: usize,
+            tool_hits: usize,
+            usage_hits: usize,
+        }
+        impl Sink for ReentrantSink {
+            fn text(&mut self, _delta: &str) -> Result<(), String> {
+                let _ = self.bridge.has_finished_unobserved_call(&BTreeSet::new());
+                self.text_hits += 1;
+                Ok(())
+            }
+            fn thinking(&mut self, _delta: &str) -> Result<(), String> {
+                let _ = self.bridge.has_finished_unobserved_call(&BTreeSet::new());
+                self.thinking_hits += 1;
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                _id: &str,
+                _name: &str,
+                _arguments: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                let _ = self.bridge.has_finished_unobserved_call(&BTreeSet::new());
+                self.tool_hits += 1;
+                Ok(())
+            }
+            fn usage(&mut self, _usage: llm::Usage) {
+                let _ = self.bridge.has_finished_unobserved_call(&BTreeSet::new());
+                self.usage_hits += 1;
+            }
+        }
+
+        let (bridge, _board) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Thinking("Checking...".to_owned()));
+            let _ = events.send(Event::Text("Running command.".to_owned()));
+            let _ = events.send(Event::ToolStarted(shell("t-r23", "echo ok")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t-r23".to_owned(),
+                output: "ok".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text("All done.".to_owned()));
+            let _ = events.send(Event::Finished(Finish {
+                outcome: Outcome::Completed,
+                usage: llm::Usage {
+                    input: 10,
+                    output: 5,
+                    ..llm::Usage::default()
+                },
+            }));
+        })));
+        let context = coding(vec![user("run check")]);
+        let options = options("r23-p0-03-session");
+        let mut sink = ReentrantSink {
+            bridge: Arc::clone(&bridge),
+            thinking_hits: 0,
+            text_hits: 0,
+            tool_hits: 0,
+            usage_hits: 0,
+        };
+        let step1 = bridge.run(&model("default"), &context, &options, &mut sink);
+        assert_eq!(step1, Ok(Step::Tools));
+        // Deliver the tool result and finish the turn so `usage` & post-tool `text` also run.
+        let _tool_res = bridge
+            .await_call(&call_id("t-r23"), &options.cancellation, &no_update())
+            .expect("tool finishes cleanly");
+        let step2 = bridge.run(&model("default"), &context, &options, &mut sink);
+        assert_eq!(step2, Ok(Step::Done));
+        assert!(sink.thinking_hits >= 1);
+        assert!(sink.text_hits >= 2);
+        assert_eq!(sink.tool_hits, 1);
+        assert_eq!(sink.usage_hits, 1);
+    }
+
+    #[test]
+    fn r24_p0_02_p0_03_live_session_callback_and_concurrent_final_event() {
+        use std::sync::Barrier;
+
+        // (1) R24-P0-02: Coding-session `Sink::text` calling `bridge.close_live_coding_sessions()`
+        //     AND billing callback calling `close_live_coding_sessions()` MUST NOT deadlock!
+        let (b1, _board1) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::Text("hi".to_owned()));
+            let _ = events.send(done());
+        })));
+        let b1_bill = Arc::clone(&b1);
+        b1.set_billing_note(Some(Arc::new(move |_| {
+            b1_bill.close_live_coding_sessions();
+            Some("billing-note-ok".to_owned())
+        })));
+        struct ClosingSink {
+            bridge: Arc<Bridge>,
+            closed: bool,
+        }
+        impl Sink for ClosingSink {
+            fn text(&mut self, _delta: &str) -> Result<(), String> {
+                if !self.closed {
+                    self.closed = true;
+                    self.bridge.close_live_coding_sessions();
+                }
+                Ok(())
+            }
+            fn thinking(&mut self, _delta: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                _id: &str,
+                _name: &str,
+                _arguments: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _usage: llm::Usage) {}
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        let b1_run = Arc::clone(&b1);
+        thread::spawn(move || {
+            let ctx = coding(vec![user("trigger close")]);
+            let opts = options("r24-p0-02-sess");
+            let mut sink = ClosingSink {
+                bridge: Arc::clone(&b1_run),
+                closed: false,
+            };
+            let res = b1_run.run(&model("default"), &ctx, &opts, &mut sink);
+            let _ = done_tx.send(res.is_ok() || matches!(res, Err(Stop::Cancelled)));
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).expect(
+                "R24-P0-02: close_live_coding_sessions inside billing/sink MUST NOT deadlock!"
+            ),
+            "R24-P0-02: run must finish cleanly after closing session"
+        );
+
+        // (2) R24-P0-03: Deterministic barrier-controlled concurrent `Event::Text("B")` +
+        //     `Event::Finished` arriving DURING unlocked `sink.text("A")` MUST deliver `"AB"`!
+        let entered_sink_a = Arc::new(Barrier::new(2));
+        let sent_b_and_finish = Arc::new(Barrier::new(2));
+        let ea_drv = Arc::clone(&entered_sink_a);
+        let sb_drv = Arc::clone(&sent_b_and_finish);
+        let (b2, _board2) = bridge(ScriptedDriver::new(Arc::new(move |_, events, _| {
+            let _ = events.send(Event::Text("A".to_owned()));
+            ea_drv.wait();
+            let _ = events.send(Event::Text("B".to_owned()));
+            let _ = events.send(done());
+            sb_drv.wait();
+        })));
+        struct RacingTextSink {
+            bridge: Arc<Bridge>,
+            entered_a: Arc<Barrier>,
+            sent_b: Arc<Barrier>,
+            gated: bool,
+            accumulated: String,
+        }
+        impl Sink for RacingTextSink {
+            fn text(&mut self, delta: &str) -> Result<(), String> {
+                self.accumulated.push_str(delta);
+                if !self.gated && delta == "A" {
+                    self.gated = true;
+                    self.entered_a.wait();
+                    self.sent_b.wait();
+                    // Deterministically wait until pump thread records `Finished` into TurnState.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let mut saw_finished = false;
+                    loop {
+                        let live_arc = lock(&self.bridge.live).values().next().cloned();
+                        let finished = live_arc.is_some_and(|l| {
+                            lock(&l)
+                                .turn
+                                .as_ref()
+                                .is_some_and(|t| lock(&t.state).finish.is_some())
+                        });
+                        if finished {
+                            saw_finished = true;
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    assert!(
+                        saw_finished,
+                        "R25-P2-02: pump thread MUST record TurnState.finish within deadline!"
+                    );
+                }
+                Ok(())
+            }
+            fn thinking(&mut self, _delta: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                _id: &str,
+                _name: &str,
+                _arguments: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _usage: llm::Usage) {}
+        }
+        let ctx2 = coding(vec![user("deliver AB")]);
+        let opts2 = options("r24-p0-03-sess");
+        let mut sink2 = RacingTextSink {
+            bridge: Arc::clone(&b2),
+            entered_a: entered_sink_a,
+            sent_b: sent_b_and_finish,
+            gated: false,
+            accumulated: String::new(),
+        };
+        let step2 = b2.run(&model("default"), &ctx2, &opts2, &mut sink2);
+        assert_eq!(step2, Ok(Step::Done));
+        assert_eq!(
+            sink2.accumulated, "AB",
+            "R24-P0-03: concurrent final text 'B' arriving during sink.text('A') MUST NOT be dropped!"
+        );
+
+        // (3) R24-P0-03: Tool call IDs MUST be registered in `bridge.calls` BEFORE `sink.tool`
+        //     runs, AND rolled back cleanly if `sink.tool` returns `Err`!
+        let (b3, _board3) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::ToolStarted(shell("t-r24-err", "echo hi")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "t-r24-err".to_owned(),
+                output: "hi".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(done());
+        })));
+        struct ToolInspectSink {
+            bridge: Arc<Bridge>,
+            saw_registered: bool,
+            fail: bool,
+        }
+        impl Sink for ToolInspectSink {
+            fn text(&mut self, _delta: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _delta: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                id: &str,
+                _name: &str,
+                _arguments: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                self.saw_registered = lock(&self.bridge.calls).contains_key(id);
+                if self.fail {
+                    Err("sink rejected tool".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            fn usage(&mut self, _usage: llm::Usage) {}
+        }
+        let mut sink3 = ToolInspectSink {
+            bridge: Arc::clone(&b3),
+            saw_registered: false,
+            fail: true,
+        };
+        let step3 = b3.run(
+            &model("default"),
+            &coding(vec![user("tool err")]),
+            &options("r24-p0-03-tool"),
+            &mut sink3,
+        );
+        assert!(
+            matches!(step3, Err(Stop::Failed(_))),
+            "sink.tool error must fail the step: {step3:?}"
+        );
+        assert!(
+            sink3.saw_registered,
+            "R24-P0-03: tool call_id MUST be registered in bridge.calls BEFORE sink.tool executes!"
+        );
+        assert!(
+            lock(&b3.calls).is_empty(),
+            "R24-P0-03: failed sink.tool MUST roll back registered call_id from bridge.calls!"
+        );
+    }
+
+    #[test]
+    fn r25_p0_01_p1_07_p1_08_bridge_reentrancy_continuation_and_tool_observation() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        // Custom driver whose `LiveContext::context()`, `Session::close()`, and `Driver::open()`
+        // can each reenter `bridge.close_live_coding_sessions()` to prove ZERO `Live` mutex is
+        // held across any external callback!
+        struct ReentrantLiveCtx {
+            bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+            hits: Arc<AtomicUsize>,
+        }
+        impl LiveContext for ReentrantLiveCtx {
+            fn context(&self) -> ContextUsage {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                if let Some(b) = lock(&self.bridge_slot).as_ref().cloned() {
+                    b.close_live_coding_sessions();
+                }
+                ContextUsage {
+                    occupancy: ContextOccupancy::Measured(42),
+                    window: Some(1000),
+                }
+            }
+        }
+        struct ReentrantSession {
+            bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+            ctx_hits: Arc<AtomicUsize>,
+            close_hits: Arc<AtomicUsize>,
+            turn_count: Arc<AtomicUsize>,
+            reenter_on_close: bool,
+        }
+        impl Session for ReentrantSession {
+            fn id(&self) -> String {
+                "reentrant-sess".to_owned()
+            }
+            fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+                Some(Arc::new(ReentrantLiveCtx {
+                    bridge_slot: Arc::clone(&self.bridge_slot),
+                    hits: Arc::clone(&self.ctx_hits),
+                }))
+            }
+            fn send(&mut self, _prompt: &str, _effort: &str) -> Result<Running, Failure> {
+                self.turn_count.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                let _ = tx.send(Event::Text("ok".to_owned()));
+                let _ = tx.send(done());
+                Ok(Running {
+                    events: rx,
+                    control: Arc::new(NoopControl),
+                })
+            }
+            fn close(&mut self) {
+                self.close_hits.fetch_add(1, Ordering::SeqCst);
+                if self.reenter_on_close
+                    && let Some(b) = lock(&self.bridge_slot).as_ref().cloned()
+                {
+                    b.close_live_coding_sessions();
+                }
+            }
+        }
+        struct NoopControl;
+        impl Control for NoopControl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Err(Failure::new(FailureKind::Later, "later"))
+            }
+        }
+        struct ReentrantDriver {
+            bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+            ctx_hits: Arc<AtomicUsize>,
+            close_hits: Arc<AtomicUsize>,
+            turn_count: Arc<AtomicUsize>,
+            reenter_on_open: Arc<AtomicBool>,
+            reenter_on_close: bool,
+        }
+        impl Driver for ReentrantDriver {
+            fn provider(&self) -> &'static str {
+                crate::agents_muse::PROVIDER_ID
+            }
+            fn name(&self) -> &'static str {
+                "Scripted"
+            }
+            fn prefix(&self) -> &'static str {
+                "scripted"
+            }
+            fn open(&self, _spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+                if self.reenter_on_open.swap(false, Ordering::SeqCst)
+                    && let Some(b) = lock(&self.bridge_slot).as_ref().cloned()
+                {
+                    b.close_live_coding_sessions();
+                }
+                Ok(Box::new(ReentrantSession {
+                    bridge_slot: Arc::clone(&self.bridge_slot),
+                    ctx_hits: Arc::clone(&self.ctx_hits),
+                    close_hits: Arc::clone(&self.close_hits),
+                    turn_count: Arc::clone(&self.turn_count),
+                    reenter_on_close: self.reenter_on_close,
+                }))
+            }
+        }
+
+        // (1) R25-P0-01: `LiveContext::context()` and `Session::close()` invoked via `rest_idle()`
+        //     reentering `close_live_coding_sessions()` MUST complete within 5s (ZERO deadlock)!
+        let bridge_slot = Arc::new(Mutex::new(None));
+        let ctx_hits = Arc::new(AtomicUsize::new(0));
+        let close_hits = Arc::new(AtomicUsize::new(0));
+        let turn_count = Arc::new(AtomicUsize::new(0));
+        let reenter_on_open = Arc::new(AtomicBool::new(false));
+        let drv = Arc::new(ReentrantDriver {
+            bridge_slot: Arc::clone(&bridge_slot),
+            ctx_hits: Arc::clone(&ctx_hits),
+            close_hits: Arc::clone(&close_hits),
+            turn_count: Arc::clone(&turn_count),
+            reenter_on_open: Arc::clone(&reenter_on_open),
+            reenter_on_close: true,
+        });
+        let b = Arc::new(Bridge::new(vec![drv]));
+        *lock(&bridge_slot) = Some(Arc::clone(&b));
+
+        struct PlainSink;
+        impl Sink for PlainSink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+        assert_eq!(
+            b.run(
+                &model("default"),
+                &coding(vec![user("seed")]),
+                &options("r25-p0-01"),
+                &mut PlainSink
+            ),
+            Ok(Step::Done)
+        );
+        let (tx_rest, rx_rest) = mpsc::channel();
+        let b_rest = Arc::clone(&b);
+        thread::spawn(move || {
+            let n = b_rest.rest_idle(Duration::ZERO);
+            let _ = tx_rest.send(n);
+        });
+        let rested = rx_rest
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R25-P0-01: reentrant LiveContext::context() + Session::close() during rest_idle MUST NOT deadlock!");
+        assert_eq!(rested, 1);
+        assert!(ctx_hits.load(Ordering::SeqCst) >= 1);
+        assert!(close_hits.load(Ordering::SeqCst) >= 1);
+
+        // (2) R25-P0-01 + R26-P0-02: `Driver::open()` reentering `close_live_coding_sessions()`
+        //     completes within 5s, returns `Err(Stop::Cancelled)`, closes the orphaned session
+        //     unlocked, AND NEVER invokes `Session::send()` (send count unchanged)!
+        reenter_on_open.store(true, Ordering::SeqCst);
+        let prev_closes = close_hits.load(Ordering::SeqCst);
+        let prev_sends = turn_count.load(Ordering::SeqCst);
+        let (tx_open, rx_open) = mpsc::channel();
+        let b_open = Arc::clone(&b);
+        thread::spawn(move || {
+            let res = b_open.run(
+                &model("default"),
+                &coding(vec![user("open reenter")]),
+                &options("r25-p0-01-open"),
+                &mut PlainSink,
+            );
+            let _ = tx_open.send(res);
+        });
+        let open_res = rx_open
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R25-P0-01: reentrant Driver::open() MUST NOT deadlock!");
+        assert_eq!(open_res, Err(Stop::Cancelled));
+        assert!(
+            close_hits.load(Ordering::SeqCst) > prev_closes,
+            "R25-P0-01: orphaned session whose reservation was invalidated during Driver::open MUST be closed unlocked!"
+        );
+        assert_eq!(
+            turn_count.load(Ordering::SeqCst),
+            prev_sends,
+            "R26-P0-02: invalidation during Driver::open() MUST abort BEFORE calling Session::send()!"
+        );
+
+        // (3) R25-P1-07: Concurrent same-key `Bridge::run` bumping `turn_revision` during
+        //     Thread 1's unlocked `sink.text("\n\n")` continuation separator MUST stop Thread 1
+        //     from overwriting the session with a competing continuation turn!
+        let turn_seq2 = Arc::new(AtomicUsize::new(0));
+        let ts2 = Arc::clone(&turn_seq2);
+        let (b_cont2, _board_cont2) = bridge(ScriptedDriver::new(Arc::new(move |_, events, _| {
+            ts2.fetch_add(1, Ordering::SeqCst);
+            let _ = events.send(Event::Text("turn".to_owned()));
+            let _ = events.send(done());
+        })));
+        let opts_c2 = options("r25-p1-07-det");
+        assert_eq!(
+            b_cont2.run(
+                &model("default"),
+                &coding(vec![user("first")]),
+                &opts_c2,
+                &mut PlainSink
+            ),
+            Ok(Step::Done)
+        );
+        // Simulate a finished turn carrying `turn.resumes = Some("bg finished")` so `Bridge::run`
+        // runs `sink.text("\n\n")` in the `while matches!(step, Ok(Step::Done))` continuation loop!
+        {
+            let live_arc = lock(&b_cont2.live).values().next().cloned().unwrap();
+            let mut live = lock(&live_arc);
+            let fake_turn = Arc::new(Turn {
+                state: Mutex::new(TurnState {
+                    pieces: vec![Piece::Text("done-1".to_owned())],
+                    finish: Some(Finish {
+                        outcome: Outcome::Completed,
+                        usage: llm::Usage::default(),
+                    }),
+                    ..TurnState::default()
+                }),
+                changed: Condvar::new(),
+                control: Arc::new(NoopControl),
+                prefix: "scripted",
+                role: Role::Coding,
+                permissions: Permissions::Ask,
+                agent: "Scripted",
+                workspace: PathBuf::from("."),
+                abandoned: AtomicBool::new(false),
+                later: AtomicBool::new(false),
+                model: "scripted/default".to_owned(),
+                windows: Arc::new(Mutex::new(BTreeMap::new())),
+                context: None,
+                context_generation: std::sync::atomic::AtomicU64::new(0),
+                background: Book::default(),
+                resumes: Mutex::new(Some("background done".to_owned())),
+            });
+            live.turn = Some(fake_turn);
+            live.turn_revision = live.turn_revision.wrapping_add(1);
+        }
+        let turns_before = turn_seq2.load(Ordering::SeqCst);
+        struct InterveningSink {
+            bridge: Arc<Bridge>,
+            intervened: bool,
+        }
+        impl Sink for InterveningSink {
+            fn text(&mut self, delta: &str) -> Result<(), String> {
+                if delta == "\n\n" && !self.intervened {
+                    self.intervened = true;
+                    // Simulate concurrent same-key run installing a new Turn on the reusable
+                    // session (same `generation`, bumped `turn_revision`!) while Thread 1 is
+                    // unlocked inside `sink.text("\n\n")`!
+                    let live_arc = lock(&self.bridge.live).values().next().cloned().unwrap();
+                    let mut live = lock(&live_arc);
+                    live.turn_revision = live.turn_revision.wrapping_add(1);
+                }
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+        let mut isink = InterveningSink {
+            bridge: Arc::clone(&b_cont2),
+            intervened: false,
+        };
+        let cont_res = b_cont2.run(
+            &model("default"),
+            &coding(vec![user("first")]),
+            &opts_c2,
+            &mut isink,
+        );
+        assert_eq!(cont_res, Ok(Step::Done));
+        assert!(
+            isink.intervened,
+            "precondition: must reach separator callback"
+        );
+        assert_eq!(
+            turn_seq2.load(Ordering::SeqCst),
+            turns_before,
+            "R25-P1-07: intervening same-key turn_revision bump during separator MUST stop continuation from starting a competing turn!"
+        );
+
+        // (4) R25-P1-08: Finished tool remains observable via `has_finished_unobserved_call`
+        //     EVEN while `handed == true` and `self.calls` does NOT yet hold the ID (`publishing_tools > 0`)!
+        let (b_obs, _board_obs) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(done());
+        })));
+        let pub_turn = Arc::new(Turn {
+            state: Mutex::new(TurnState {
+                tools: vec![ToolState {
+                    start: shell("t-pub-gap", "echo ok"),
+                    output: "ok".to_owned(),
+                    end: Some(ToolEnd {
+                        id: "t-pub-gap".to_owned(),
+                        output: "ok".to_owned(),
+                        ..ToolEnd::default()
+                    }),
+                    handed: true,
+                    published_id: Some("ag_t-pub-gap".to_owned()),
+                }],
+                publishing_tools: 1,
+                ..TurnState::default()
+            }),
+            changed: Condvar::new(),
+            control: Arc::new(NoopControl),
+            prefix: "scripted",
+            role: Role::Coding,
+            permissions: Permissions::Ask,
+            agent: "Scripted",
+            workspace: PathBuf::from("."),
+            abandoned: AtomicBool::new(false),
+            later: AtomicBool::new(false),
+            model: "scripted/default".to_owned(),
+            windows: Arc::new(Mutex::new(BTreeMap::new())),
+            context: None,
+            context_generation: std::sync::atomic::AtomicU64::new(0),
+            background: Book::default(),
+            resumes: Mutex::new(None),
+        });
+        b_obs.track_turn("scripted|coding|r25-gap", Some(&pub_turn));
+        assert!(
+            b_obs.has_finished_unobserved_call(&BTreeSet::new()),
+            "R25-P1-08: publishing_tools > 0 MUST keep finished tool observable before self.calls insert!"
+        );
+        lock(&pub_turn.state).publishing_tools = 0;
+        assert!(
+            !b_obs.has_finished_unobserved_call(&BTreeSet::new()),
+            "R25-P1-08 negative control: once publishing_tools == 0 and absent from calls/in_flight, returns false!"
+        );
+    }
+
+    #[test]
+    fn r26_p0_01_p0_02_p1_10_p1_12_p2_03_hardening_regressions() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        struct NoopCtrl;
+        impl Control for NoopCtrl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Err(Failure::new(FailureKind::Later, "later"))
+            }
+        }
+        struct PlainSink;
+        impl Sink for PlainSink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+
+        // (1) R26-P0-01: Reentrant `Bridge::compact()` (calling `close_live_coding_sessions()`
+        //     from `cancelled()` AND checking unlocked `Session::background()` handle caching)
+        //     MUST complete within 5s with ZERO deadlock and MUST NOT call `Session::background()`
+        //     under `Live`!
+        struct BgCheckEnds;
+        impl BackgroundEnds for BgCheckEnds {
+            fn take(&self) -> Vec<ToolEnd> {
+                Vec::new()
+            }
+        }
+        struct CompactReenterSession {
+            bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+            bg_calls: Arc<AtomicUsize>,
+            close_calls: Arc<AtomicUsize>,
+            compact_started_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            _keep_open: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+        }
+        impl Session for CompactReenterSession {
+            fn id(&self) -> String {
+                "compact-sess".to_owned()
+            }
+            fn background(&self) -> Option<Arc<dyn BackgroundEnds>> {
+                self.bg_calls.fetch_add(1, Ordering::SeqCst);
+                // Prove `Live` is NOT held when `Session::background()` executes!
+                if let Some(b) = lock(&self.bridge_slot).as_ref().cloned() {
+                    let lives: Vec<_> = lock(&b.live).values().cloned().collect();
+                    for live_arc in lives {
+                        assert!(
+                            live_arc.try_lock().is_ok(),
+                            "R26-P0-01: Session::background() MUST NOT be called while Live mutex is held!"
+                        );
+                    }
+                }
+                Some(Arc::new(BgCheckEnds))
+            }
+            fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                let (tx, rx) = mpsc::channel();
+                let _ = tx.send(Event::Text("ok".to_owned()));
+                let _ = tx.send(done());
+                Ok(Running {
+                    events: rx,
+                    control: Arc::new(NoopCtrl),
+                })
+            }
+            fn compact(&mut self, _: &str) -> Result<Option<Running>, Failure> {
+                // Prove `Live` is NOT held when `Session::compact()` executes!
+                if let Some(b) = lock(&self.bridge_slot).as_ref().cloned() {
+                    let lives: Vec<_> = lock(&b.live).values().cloned().collect();
+                    for live_arc in lives {
+                        assert!(
+                            live_arc.try_lock().is_ok(),
+                            "R26-P0-01: Session::compact() MUST NOT execute under Live mutex!"
+                        );
+                    }
+                }
+                let (tx, rx) = mpsc::channel();
+                *lock(&self._keep_open) = Some(tx);
+                if let Some(ready) = lock(&self.compact_started_tx).take() {
+                    let _ = ready.send(());
+                }
+                Ok(Some(Running {
+                    events: rx,
+                    control: Arc::new(NoopCtrl),
+                }))
+            }
+            fn close(&mut self) {
+                self.close_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct CompactDriver {
+            bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+            bg_calls: Arc<AtomicUsize>,
+            close_calls: Arc<AtomicUsize>,
+            compact_started_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            keep_open: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+        }
+        impl Driver for CompactDriver {
+            fn provider(&self) -> &'static str {
+                crate::agents_muse::PROVIDER_ID
+            }
+            fn name(&self) -> &'static str {
+                "Scripted"
+            }
+            fn prefix(&self) -> &'static str {
+                "scripted"
+            }
+            fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                Ok(Box::new(CompactReenterSession {
+                    bridge_slot: Arc::clone(&self.bridge_slot),
+                    bg_calls: Arc::clone(&self.bg_calls),
+                    close_calls: Arc::clone(&self.close_calls),
+                    compact_started_tx: Arc::clone(&self.compact_started_tx),
+                    _keep_open: Arc::clone(&self.keep_open),
+                }))
+            }
+        }
+        let b_slot = Arc::new(Mutex::new(None));
+        let bg_calls = Arc::new(AtomicUsize::new(0));
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let (c_start_tx, _c_start_rx) = mpsc::channel();
+        let keep_open = Arc::new(Mutex::new(None));
+        let mut b_cmp = Bridge::new(vec![Arc::new(CompactDriver {
+            bridge_slot: Arc::clone(&b_slot),
+            bg_calls: Arc::clone(&bg_calls),
+            close_calls: Arc::clone(&close_calls),
+            compact_started_tx: Arc::new(Mutex::new(Some(c_start_tx))),
+            keep_open: Arc::clone(&keep_open),
+        })]);
+        b_cmp.interrupt_grace = Duration::from_millis(50);
+        let b_cmp = Arc::new(b_cmp);
+        *lock(&b_slot) = Some(Arc::clone(&b_cmp));
+        assert_eq!(
+            b_cmp.run(
+                &model("default"),
+                &coding(vec![user("seed")]),
+                &options("r26-cmp"),
+                &mut PlainSink
+            ),
+            Ok(Step::Done)
+        );
+        assert_eq!(
+            bg_calls.load(Ordering::SeqCst),
+            1,
+            "R26-P0-01: background handle cached once during unlocked startup"
+        );
+        let (cmp_done_tx, cmp_done_rx) = mpsc::channel();
+        let b_cmp_t = Arc::clone(&b_cmp);
+        thread::spawn(move || {
+            let b_cb = Arc::clone(&b_cmp_t);
+            let res = b_cmp_t.compact(crate::agents_muse::PROVIDER_ID, "r26-cmp", "", &move || {
+                b_cb.close_live_coding_sessions();
+                true
+            });
+            let _ = cmp_done_tx.send(res);
+        });
+        let cmp_res = cmp_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("R26-P0-01: reentrant Bridge::compact() cancellation MUST NOT deadlock!");
+        assert!(
+            cmp_res.is_err(),
+            "cancelled compaction must return Err, got: {cmp_res:?}"
+        );
+        assert!(
+            close_calls.load(Ordering::SeqCst) >= 1,
+            "invalidated/cancelled compaction session must be closed unlocked"
+        );
+
+        // (2) R26-P0-02: Concurrent same-key `Bridge::run` race observing `live.turn == None`
+        //     while Runner A pauses inside `Driver::open()` MUST NOT steal or overwrite A's turn!
+        let (open_entered_tx, open_entered_rx) = mpsc::channel::<()>();
+        let (open_release_tx, open_release_rx) = mpsc::channel::<()>();
+        let open_entered_tx = Arc::new(Mutex::new(Some(open_entered_tx)));
+        let open_release_rx = Arc::new(Mutex::new(open_release_rx));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        struct GatedOpenSession(Arc<AtomicUsize>);
+        impl Session for GatedOpenSession {
+            fn id(&self) -> String {
+                "gated-sess".to_owned()
+            }
+            fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel();
+                let _ = tx.send(Event::Text("ok".to_owned()));
+                let _ = tx.send(done());
+                Ok(Running {
+                    events: rx,
+                    control: Arc::new(NoopCtrl),
+                })
+            }
+            fn close(&mut self) {}
+        }
+        struct GatedOpenDriver {
+            open_calls: Arc<AtomicUsize>,
+            send_calls: Arc<AtomicUsize>,
+            entered_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+        impl Driver for GatedOpenDriver {
+            fn provider(&self) -> &'static str {
+                crate::agents_muse::PROVIDER_ID
+            }
+            fn name(&self) -> &'static str {
+                "Scripted"
+            }
+            fn prefix(&self) -> &'static str {
+                "scripted"
+            }
+            fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                if self.open_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if let Some(tx) = lock(&self.entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = lock(&self.release_rx).recv_timeout(Duration::from_secs(5));
+                }
+                Ok(Box::new(GatedOpenSession(Arc::clone(&self.send_calls))))
+            }
+        }
+        let b_race = Arc::new(Bridge::new(vec![Arc::new(GatedOpenDriver {
+            open_calls: Arc::clone(&open_calls),
+            send_calls: Arc::clone(&send_calls),
+            entered_tx: open_entered_tx,
+            release_rx: open_release_rx,
+        })]));
+        let (a_tx, a_rx) = mpsc::channel();
+        let b_race_a = Arc::clone(&b_race);
+        thread::spawn(move || {
+            let r = b_race_a.run(
+                &model("default"),
+                &coding(vec![user("runner A")]),
+                &options("r26-race"),
+                &mut PlainSink,
+            );
+            let _ = a_tx.send(r);
+        });
+        open_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Runner A must enter Driver::open()");
+        // Runner B tries same key while A holds the atomic startup reservation:
+        // MUST fail fast (not steal or open a competing session)!
+        let b_res = b_race.run(
+            &model("default"),
+            &coding(vec![user("runner B")]),
+            &options("r26-race"),
+            &mut PlainSink,
+        );
+        assert!(
+            matches!(b_res, Err(Stop::Cancelled | Stop::Failed(_))),
+            "R26-P0-02: Runner B MUST be rejected while Runner A holds startup reservation, got: {b_res:?}"
+        );
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            1,
+            "Runner B must not open a competing session"
+        );
+        let _ = open_release_tx.send(());
+        let a_res = a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Runner A must complete cleanly");
+        assert_eq!(a_res, Ok(Step::Done));
+        assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+
+        // (3) R26-P1-10: Colliding sanitized external tool IDs (`call:1` vs `call_1`) MUST get
+        //     distinct bridge-local IDs, coexist in `bridge.calls`, and resolve to their exact
+        //     individual outputs; AND `sink.tool()` failure rollback MUST keep finished tools
+        //     observable across the entire rollback window!
+        let (b_col, _) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(Event::ToolStarted(shell("call:1", "echo first")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "call:1".to_owned(),
+                output: "OUT_COLON".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::ToolStarted(shell("call_1", "echo second")));
+            let _ = events.send(Event::ToolFinished(ToolEnd {
+                id: "call_1".to_owned(),
+                output: "OUT_UNDER".to_owned(),
+                ..ToolEnd::default()
+            }));
+            let _ = events.send(Event::Text("both tools done".to_owned()));
+            let _ = events.send(done());
+        })));
+        struct CaptureToolIdsSink(Vec<String>);
+        impl Sink for CaptureToolIdsSink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                id: &str,
+                _: &str,
+                _: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                self.0.push(id.to_owned());
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+        // R27-P2-06: Collect tool IDs across Step::Tools iterations of the SAME turn (never
+        // assuming both asynchronous tools appear in one Step::Tools!) by feeding each observed
+        // ToolResult back into `col_ctx` until `Step::Done`, then asserting distinct IDs + outputs.
+        let mut cap = CaptureToolIdsSink(Vec::new());
+        let mut results_by_id = BTreeMap::new();
+        let col_opts = options("r26-col");
+        let mut col_ctx = coding(vec![user("collide")]);
+        let mut reached_done = false;
+        for _ in 0..6 {
+            let prev_len = cap.0.len();
+            let step = b_col.run(&model("default"), &col_ctx, &col_opts, &mut cap);
+            match step {
+                Ok(Step::Tools) => {
+                    for id in &cap.0[prev_len..] {
+                        let res = b_col
+                            .await_call(id, &agent::CancellationToken::new(), &no_update())
+                            .expect("tool result");
+                        col_ctx.messages.push(llm::Message::ToolResult(Box::new(
+                            llm::ToolResultMessage {
+                                role: "toolResult".to_owned(),
+                                tool_call_id: id.clone(),
+                                tool_name: "bash".to_owned(),
+                                content: res.content.clone(),
+                                details: res.details.clone(),
+                                usage: None,
+                                added_tool_names: Vec::new(),
+                                is_error: false,
+                                timestamp: 2,
+                            },
+                        )));
+                        results_by_id.insert(id.clone(), res);
+                    }
+                }
+                Ok(Step::Done) => {
+                    reached_done = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected collision step error: {e:?}"),
+            }
+        }
+        assert!(
+            reached_done,
+            "R28-P2-03: colliding tool-ID loop MUST reach Step::Done deterministically"
+        );
+        assert_eq!(cap.0.len(), 2);
+        assert_ne!(
+            cap.0[0], cap.0[1],
+            "R26-P1-10: call:1 and call_1 MUST receive distinct bridge-local IDs: {:?}",
+            cap.0
+        );
+        let tool_text = |res: &agent::ToolResult| -> String {
+            res.content
+                .iter()
+                .filter_map(|c| match c {
+                    llm::ContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let t0 = tool_text(&results_by_id[&cap.0[0]]);
+        let t1 = tool_text(&results_by_id[&cap.0[1]]);
+        assert!(
+            t0.contains("OUT_COLON"),
+            "first call must correlate to call:1, got: {t0}"
+        );
+        assert!(
+            t1.contains("OUT_UNDER"),
+            "second call must correlate to call_1, got: {t1}"
+        );
+
+        let (b_err, _) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(done());
+        })));
+        let err_turn = Arc::new(Turn {
+            state: Mutex::new(TurnState {
+                pieces: vec![Piece::Tool(0)],
+                tools: vec![ToolState {
+                    start: shell("t-fail-rb", "echo boom"),
+                    output: "boom".to_owned(),
+                    end: Some(ToolEnd {
+                        id: "t-fail-rb".to_owned(),
+                        output: "boom".to_owned(),
+                        ..ToolEnd::default()
+                    }),
+                    handed: false,
+                    published_id: None,
+                }],
+                finish: Some(Finish {
+                    outcome: Outcome::Completed,
+                    usage: llm::Usage::default(),
+                }),
+                ..TurnState::default()
+            }),
+            changed: Condvar::new(),
+            control: Arc::new(NoopCtrl),
+            prefix: "scripted",
+            role: Role::Coding,
+            permissions: Permissions::Ask,
+            agent: "Scripted",
+            workspace: PathBuf::from("."),
+            abandoned: AtomicBool::new(false),
+            later: AtomicBool::new(false),
+            model: "scripted/default".to_owned(),
+            windows: Arc::new(Mutex::new(BTreeMap::new())),
+            context: None,
+            context_generation: std::sync::atomic::AtomicU64::new(0),
+            background: Book::default(),
+            resumes: Mutex::new(None),
+        });
+        b_err.track_turn("scripted|coding|r26-fail-rb", Some(&err_turn));
+        struct FailToolObserveSink {
+            bridge: Arc<Bridge>,
+            turn: Arc<Turn>,
+            observed_during_error: bool,
+            pub_guard_active_during_error: bool,
+        }
+        impl Sink for FailToolObserveSink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                self.pub_guard_active_during_error = lock(&self.turn.state).publishing_tools > 0;
+                self.observed_during_error =
+                    self.bridge.has_finished_unobserved_call(&BTreeSet::new());
+                Err("simulated sink.tool failure".to_owned())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+        let mut fsink = FailToolObserveSink {
+            bridge: Arc::clone(&b_err),
+            turn: Arc::clone(&err_turn),
+            observed_during_error: false,
+            pub_guard_active_during_error: false,
+        };
+        let err_step = b_err.next_step(&err_turn, &agent::CancellationToken::new(), &mut fsink);
+        assert!(matches!(err_step, Err(Stop::Failed(_))));
+        assert!(
+            fsink.pub_guard_active_during_error,
+            "R26-P1-10: PublishingToolsGuard MUST remain active across sink.tool()!"
+        );
+        assert!(fsink.observed_during_error);
+        assert!(
+            lock(&b_err.calls).is_empty(),
+            "R26-P1-10: failed sink.tool() must remove rolled-back call IDs from bridge.calls"
+        );
+        assert!(
+            !lock(&err_turn.state).tools[0].handed
+                && lock(&err_turn.state).tools[0].published_id.is_none()
+                && lock(&err_turn.state).publishing_tools == 0,
+            "R26-P1-10: failed sink.tool() rollback must restore handed=false, published_id=None, and drop PublishingToolsGuard"
+        );
+        assert!(
+            b_err.has_finished_unobserved_call(&BTreeSet::new()),
+            "R26-P1-10: after sink.tool failure rollback, finished unobserved tool MUST remain observable!"
+        );
+
+        // (4) R26-P1-12: Concurrent `remember_checked` writes preserve ALL entries without
+        //     clobbering, AND corrupt existing JSON is preserved untouched while reporting error!
+        let mem_dir =
+            std::env::temp_dir().join(format!("goshcoder-r26-p1-12-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let mem_path = mem_dir.join("agent-sessions.json");
+        let (b_mem, _) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+            let _ = events.send(done());
+        })));
+        b_mem.set_memory(Some(mem_path.clone()));
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let b_t = Arc::clone(&b_mem);
+            handles.push(thread::spawn(move || {
+                b_t.remember_checked(
+                    &format!("key-{idx}"),
+                    &format!("agent-{idx}"),
+                    idx + 1,
+                    &format!("digest-{idx}"),
+                    Permissions::Ask,
+                    "srv",
+                )
+            }));
+        }
+        for h in handles {
+            h.join()
+                .expect("worker thread join")
+                .expect("R26-P1-12: concurrent remember_checked must succeed");
+        }
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&mem_path).unwrap()).unwrap();
+        let saved_sessions = saved
+            .get("sessions")
+            .and_then(Value::as_object)
+            .expect("sessions object");
+        assert_eq!(
+            saved_sessions.len(),
+            8,
+            "R26-P1-12: concurrent remember_checked MUST preserve all 8 entries without clobbering: {:?}",
+            saved_sessions.keys().collect::<Vec<_>>()
+        );
+        // Corrupt file must be preserved untouched and return Err + last_memory_error!
+        let corrupt_raw = "{corrupt-remembered-json";
+        std::fs::write(&mem_path, corrupt_raw).unwrap();
+        let corrupt_res = b_mem.remember_checked(
+            "key-corrupt",
+            "agent-corrupt",
+            1,
+            "",
+            Permissions::Ask,
+            "srv",
+        );
+        assert!(
+            corrupt_res.is_err(),
+            "R26-P1-12: corrupt remembered file MUST report error"
+        );
+        assert!(
+            b_mem.last_memory_error().is_some(),
+            "R26-P1-12: last_memory_error must capture persistence failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mem_path).unwrap(),
+            corrupt_raw,
+            "R26-P1-12: corrupt existing remembered file MUST be preserved untouched!"
+        );
+        let _ = std::fs::remove_dir_all(&mem_dir);
+
+        // (5) R26-P2-03: Delayed `DetachedLive::finish_unlocked()` from an earlier rested session
+        //     MUST NOT overwrite a newer session's `SessionContext.fallback`!
+        struct StaticLiveCtx(ContextUsage);
+        impl LiveContext for StaticLiveCtx {
+            fn context(&self) -> ContextUsage {
+                self.0
+            }
+        }
+        let ctx_arc = Arc::new(Mutex::new(SessionContext {
+            model: String::new(),
+            source: Some(Arc::new(StaticLiveCtx(ContextUsage {
+                occupancy: ContextOccupancy::Measured(111),
+                window: Some(1_000),
+            }))),
+            fallback: ContextUsage::default(),
+            session_tokens: SessionTokens::default(),
+            explicit_session_tokens: false,
+            generation: 1,
+        }));
+        let old_detached = DetachedLive {
+            session: None,
+            rest_context: Some((
+                Arc::clone(&ctx_arc),
+                Some(Arc::new(StaticLiveCtx(ContextUsage {
+                    occupancy: ContextOccupancy::Measured(111),
+                    window: Some(1_000),
+                }))),
+                ContextUsage::default(),
+                1,
+            )),
+            displaced_live_context: None,
+            displaced_background_ends: None,
+            displaced_turn: None,
+            displaced_retained_turns: Vec::new(),
+            quarantine_cleanup: None,
+        };
+        // Newer session replaces context generation (gen = 2) with newer fallback:
+        {
+            let mut c = lock(&ctx_arc);
+            c.generation = 2;
+            c.source = None;
+            c.fallback = ContextUsage {
+                occupancy: ContextOccupancy::Measured(999),
+                window: Some(200_000),
+            };
+        }
+        old_detached.finish_unlocked();
+        let after = lock(&ctx_arc).fallback;
+        assert_eq!(
+            after.occupancy,
+            ContextOccupancy::Measured(999),
+            "R26-P2-03: stale detached rest snapshot MUST NOT overwrite newer session's fallback!"
+        );
+        assert_eq!(after.window, Some(200_000));
+    }
+
+    #[test]
+    fn r27_p0_02_p1_02_p1_08_p2_02_p2_05_regressions() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct R27NoopCtrl;
+        impl Control for R27NoopCtrl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Err(Failure::new(FailureKind::Later, "later"))
+            }
+        }
+        #[derive(Default)]
+        struct R27Sink {
+            tools: Vec<(String, String)>,
+        }
+        impl Sink for R27Sink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(
+                &mut self,
+                id: &str,
+                name: &str,
+                _: BTreeMap<String, Value>,
+            ) -> Result<(), String> {
+                self.tools.push((id.to_owned(), name.to_owned()));
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+
+        // =====================================================================
+        // (1) R27-P0-02: Image request where `Session::takes_images()` invalidates
+        //     the session (for BOTH `true` and `false` return values) MUST return
+        //     `Err(Stop::Cancelled)` with ZERO `send()` / `send_with()` dispatch!
+        // =====================================================================
+        for supports_images in [true, false] {
+            let bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>> = Arc::new(Mutex::new(None));
+            let send_hits = Arc::new(AtomicUsize::new(0));
+            struct ImgInvalidateSession {
+                bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+                send_hits: Arc<AtomicUsize>,
+                supports_images: bool,
+                invalidate_next: Arc<AtomicBool>,
+            }
+            impl Session for ImgInvalidateSession {
+                fn id(&self) -> String {
+                    "img-inv-sess".to_owned()
+                }
+                fn takes_images(&self) -> bool {
+                    if self.invalidate_next.swap(false, Ordering::SeqCst)
+                        && let Some(b) = lock(&self.bridge_slot).as_ref().cloned()
+                    {
+                        b.close_live_coding_sessions();
+                    }
+                    self.supports_images
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    self.send_hits.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    })
+                }
+                fn send_with(
+                    &mut self,
+                    _: &str,
+                    _: &[llm::ImageContent],
+                    _: &str,
+                ) -> Result<Running, Failure> {
+                    self.send_hits.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct ImgInvalidateDriver {
+                bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+                send_hits: Arc<AtomicUsize>,
+                supports_images: bool,
+                invalidate_next: Arc<AtomicBool>,
+            }
+            impl Driver for ImgInvalidateDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "ImgInv"
+                }
+                fn prefix(&self) -> &'static str {
+                    "imginv"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(ImgInvalidateSession {
+                        bridge_slot: Arc::clone(&self.bridge_slot),
+                        send_hits: Arc::clone(&self.send_hits),
+                        supports_images: self.supports_images,
+                        invalidate_next: Arc::clone(&self.invalidate_next),
+                    }))
+                }
+            }
+            let invalidate_next = Arc::new(AtomicBool::new(true));
+            let drv: Arc<dyn Driver> = Arc::new(ImgInvalidateDriver {
+                bridge_slot: Arc::clone(&bridge_slot),
+                send_hits: Arc::clone(&send_hits),
+                supports_images,
+                invalidate_next,
+            });
+            let b_img = Arc::new(Bridge::new(vec![drv]));
+            *lock(&bridge_slot) = Some(Arc::clone(&b_img));
+            let mut img_u = llm::UserMessage::text("check image", 1);
+            img_u.content = llm::UserContent::Blocks(vec![
+                llm::ContentBlock::Text(llm::TextContent {
+                    text: "check image".to_owned(),
+                    text_signature: String::new(),
+                }),
+                llm::ContentBlock::Image(llm::ImageContent {
+                    data: "AAAA".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                }),
+            ]);
+            let img_msg = llm::Message::User(img_u);
+            let ctx = coding(vec![img_msg]);
+            let opts = options(&format!("r27-img-{supports_images}"));
+            let mut sink = R27Sink::default();
+            let res = b_img.run(&model("default"), &ctx, &opts, &mut sink);
+            assert!(
+                matches!(res, Err(Stop::Cancelled)),
+                "R27-P0-02 (supports_images={supports_images}): invalidation inside takes_images() MUST cancel BEFORE dispatch: {res:?}"
+            );
+            assert_eq!(
+                send_hits.load(Ordering::SeqCst),
+                0,
+                "R27-P0-02 (supports_images={supports_images}): send()/send_with() MUST NOT execute after takes_images() invalidation!"
+            );
+        }
+
+        // =====================================================================
+        // (2) R27-P1-02: Finished drained turn left installed + concurrent
+        //     `Bridge::compact()` paused inside `Session::compact()` + competing
+        //     same-key `Bridge::run()` -> competing runner MUST return Cancelled
+        //     WITHOUT modifying `live.turn` or `turn_revision`, compaction finishes
+        //     cleanly, and subsequent `Bridge::run()` succeeds (no stranded `starting`)!
+        // =====================================================================
+        {
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            struct CompactRaceSession {
+                entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+                release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+                send_calls: Arc<AtomicUsize>,
+            }
+            impl Session for CompactRaceSession {
+                fn id(&self) -> String {
+                    "compact-race-sess".to_owned()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    self.send_calls.fetch_add(1, Ordering::SeqCst);
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::ToolStarted(shell("t-race", "echo hi")));
+                    let _ = tx.send(Event::ToolFinished(ToolEnd {
+                        id: "t-race".to_owned(),
+                        output: "hi".to_owned(),
+                        ..ToolEnd::default()
+                    }));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    })
+                }
+                fn compact(&mut self, _: &str) -> Result<Option<Running>, Failure> {
+                    if let Some(tx) = lock(&self.entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = lock(&self.release_rx).take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::Text("compacted ok".to_owned()));
+                    let _ = tx.send(done());
+                    Ok(Some(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    }))
+                }
+                fn close(&mut self) {}
+            }
+            struct CompactRaceDriver {
+                entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+                release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+                send_calls: Arc<AtomicUsize>,
+            }
+            impl Driver for CompactRaceDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "CompactRace"
+                }
+                fn prefix(&self) -> &'static str {
+                    "crace"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(CompactRaceSession {
+                        entered_tx: Mutex::new(lock(&self.entered_tx).take()),
+                        release_rx: Mutex::new(lock(&self.release_rx).take()),
+                        send_calls: Arc::clone(&self.send_calls),
+                    }))
+                }
+            }
+            let send_calls = Arc::new(AtomicUsize::new(0));
+            let drv: Arc<dyn Driver> = Arc::new(CompactRaceDriver {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+                send_calls: Arc::clone(&send_calls),
+            });
+            let b_cr = Arc::new(Bridge::new(vec![drv]));
+            let opts = options("r27-compact-race");
+            // Step 1: Run a tool-producing turn and observe its tool so the finished drained turn
+            // remains installed in `live.turn`!
+            let mut sink1 = R27Sink::default();
+            let step1 = b_cr
+                .run(
+                    &model("default"),
+                    &coding(vec![user("first")]),
+                    &opts,
+                    &mut sink1,
+                )
+                .expect("first step");
+            assert_eq!(step1, Step::Tools);
+            assert_eq!(sink1.tools.len(), 1);
+            let _ = b_cr
+                .await_call(
+                    &sink1.tools[0].0,
+                    &agent::CancellationToken::new(),
+                    &no_update(),
+                )
+                .expect("await tool");
+            // Wait briefly for the event pump to mark `finish` on the installed turn.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let done_yet = lock(&b_cr.live)
+                    .values()
+                    .next()
+                    .and_then(|l| lock(l).turn.clone())
+                    .is_some_and(|t| lock(&t.state).finish.is_some());
+                if done_yet {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Start compaction in worker thread; it pauses inside `Session::compact()`.
+            let b_cmp = Arc::clone(&b_cr);
+            let cmp_handle = thread::spawn(move || {
+                b_cmp.compact(
+                    crate::agents_muse::PROVIDER_ID,
+                    "r27-compact-race",
+                    "trim",
+                    &|| false,
+                )
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("compact must enter Session::compact()");
+
+            // While compaction holds `starting == true` with the finished drained turn still in
+            // `live.turn`, invoke a competing same-key `Bridge::run()`.
+            let mut sink_competing = R27Sink::default();
+            let competing_res = b_cr.run(
+                &model("default"),
+                &coding(vec![user("competing")]),
+                &opts,
+                &mut sink_competing,
+            );
+            assert!(
+                matches!(competing_res, Err(Stop::Cancelled)),
+                "R27-P1-02: competing run during active compact MUST return Cancelled immediately: {competing_res:?}"
+            );
+
+            // Release compaction: MUST complete cleanly and clear `starting`!
+            let _ = release_tx.send(());
+            let cmp_res = cmp_handle.join().expect("compact thread join");
+            assert!(
+                cmp_res.is_ok(),
+                "R27-P1-02: compact MUST succeed (competing run must NOT have bumped turn_revision): {cmp_res:?}"
+            );
+
+            // Subsequent same-key run MUST succeed (proving `starting` is NOT stranded!).
+            let mut sink_after = R27Sink::default();
+            let after_res = b_cr.run(
+                &model("default"),
+                &coding(vec![user("after compact")]),
+                &opts,
+                &mut sink_after,
+            );
+            assert!(
+                after_res.is_ok(),
+                "R27-P1-02: subsequent same-key run MUST succeed after compaction (no stranded starting): {after_res:?}"
+            );
+        }
+
+        // =====================================================================
+        // (3) R27-P1-08: Public `Bridge::run()` failing in `sink.tool()` on
+        //     BOTH item 0 (complete batch failure) AND item 1 (partial batch
+        //     failure) MUST retain finished unobserved call observability AFTER
+        //     `Bridge::run()` returns `Err(Stop::Failed(_))`, and clear cleanly
+        //     on `close_live_coding_sessions()`!
+        // =====================================================================
+        for fail_on_idx in [0usize, 1usize] {
+            let (b_obs, _) = bridge(ScriptedDriver::new(Arc::new(|_, events, _| {
+                let _ = events.send(Event::ToolStarted(shell("t-obs-0", "echo 0")));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "t-obs-0".to_owned(),
+                    output: "zero".to_owned(),
+                    ..ToolEnd::default()
+                }));
+                let _ = events.send(Event::ToolStarted(shell("t-obs-1", "echo 1")));
+                let _ = events.send(Event::ToolFinished(ToolEnd {
+                    id: "t-obs-1".to_owned(),
+                    output: "one".to_owned(),
+                    ..ToolEnd::default()
+                }));
+                let _ = events.send(done());
+            })));
+            struct FailAtIdxSink {
+                fail_at: usize,
+                seen: usize,
+            }
+            impl Sink for FailAtIdxSink {
+                fn text(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn thinking(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn tool(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: BTreeMap<String, Value>,
+                ) -> Result<(), String> {
+                    let cur = self.seen;
+                    self.seen += 1;
+                    if cur == self.fail_at {
+                        Err(format!("injected sink.tool failure at index {cur}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                fn usage(&mut self, _: llm::Usage) {}
+            }
+            let opts = options(&format!("r27-obs-{fail_on_idx}"));
+            let ctx = coding(vec![user("run two tools")]);
+            let mut fsink = FailAtIdxSink {
+                fail_at: fail_on_idx,
+                seen: 0,
+            };
+            let mut got_err = false;
+            for _ in 0..4 {
+                match b_obs.run(&model("default"), &ctx, &opts, &mut fsink) {
+                    Ok(Step::Tools) => continue,
+                    Ok(Step::Done) => break,
+                    Err(Stop::Failed(_)) => {
+                        got_err = true;
+                        break;
+                    }
+                    Err(other) => panic!("unexpected stop: {other:?}"),
+                }
+            }
+            assert!(
+                got_err,
+                "R27-P1-08 (fail_on_idx={fail_on_idx}): Bridge::run() must return Err(Stop::Failed)"
+            );
+            assert!(
+                b_obs.has_finished_unobserved_call(&BTreeSet::new()),
+                "R27-P1-08 (fail_on_idx={fail_on_idx}): finished unobserved tool MUST remain observable via has_finished_unobserved_call() AFTER public Bridge::run() fails!"
+            );
+            b_obs.close_live_coding_sessions();
+            assert!(
+                !b_obs.has_finished_unobserved_call(&BTreeSet::new()),
+                "R27-P1-08 (fail_on_idx={fail_on_idx}): closing live coding sessions must clear retained unobserved evidence"
+            );
+        }
+
+        // =====================================================================
+        // (4) R27-P2-02: Late `Event::Context` / `Event::SessionTokens` on an
+        //     abandoned turn after a newer session bumped `SessionContext.generation`
+        //     MUST NOT overwrite the newer session's context!
+        // =====================================================================
+        {
+            let shared_ctx = Arc::new(Mutex::new(SessionContext {
+                model: "newer".to_owned(),
+                source: None,
+                fallback: ContextUsage {
+                    occupancy: ContextOccupancy::Measured(777),
+                    window: Some(128_000),
+                },
+                session_tokens: SessionTokens {
+                    input: 500,
+                    output: 250,
+                    ..SessionTokens::default()
+                },
+                explicit_session_tokens: true,
+                generation: 2,
+            }));
+            let old_turn = Turn {
+                state: Mutex::new(TurnState::default()),
+                changed: Condvar::new(),
+                control: Arc::new(R27NoopCtrl),
+                prefix: "scripted",
+                role: Role::Coding,
+                permissions: Permissions::Ask,
+                agent: "Scripted",
+                workspace: PathBuf::from("."),
+                abandoned: AtomicBool::new(false),
+                later: AtomicBool::new(false),
+                model: "old".to_owned(),
+                windows: Arc::new(Mutex::new(BTreeMap::new())),
+                context: Some(Arc::clone(&shared_ctx)),
+                context_generation: std::sync::atomic::AtomicU64::new(1), // Stale generation 1!
+                background: Book::default(),
+                resumes: Mutex::new(None),
+            };
+            old_turn.apply(Event::Window(4_096));
+            old_turn.apply(Event::Context(ContextUsage {
+                occupancy: ContextOccupancy::Measured(12),
+                window: Some(4_096),
+            }));
+            old_turn.apply(Event::SessionTokens(SessionTokens {
+                input: 1,
+                output: 1,
+                ..SessionTokens::default()
+            }));
+            let guard = lock(&shared_ctx);
+            assert_eq!(
+                guard.fallback.occupancy,
+                ContextOccupancy::Measured(777),
+                "R27-P2-02: stale generation turn Event::Context MUST NOT overwrite newer session!"
+            );
+            assert_eq!(guard.fallback.window, Some(128_000));
+            assert_eq!(
+                guard.session_tokens.input, 500,
+                "R27-P2-02: stale generation turn Event::SessionTokens MUST NOT overwrite newer session!"
+            );
+        }
+
+        // =====================================================================
+        // (5) R27-P2-05: Continuous event traffic during `Bridge::compact()`
+        //     while `cancelled()` becomes true MUST still cancel within < 2s!
+        // =====================================================================
+        {
+            let stop_spam = Arc::new(AtomicBool::new(false));
+            let stop_spam_drv = Arc::clone(&stop_spam);
+            struct FloodCompactSession {
+                stop_spam: Arc<AtomicBool>,
+            }
+            impl Session for FloodCompactSession {
+                fn id(&self) -> String {
+                    "flood-compact-sess".to_owned()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    })
+                }
+                fn compact(&mut self, _: &str) -> Result<Option<Running>, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let stop = Arc::clone(&self.stop_spam);
+                    thread::spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            if tx.send(Event::Text("x".to_owned())).is_err() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                    Ok(Some(Running {
+                        events: rx,
+                        control: Arc::new(R27NoopCtrl),
+                    }))
+                }
+                fn close(&mut self) {}
+            }
+            struct FloodCompactDriver {
+                stop_spam: Arc<AtomicBool>,
+            }
+            impl Driver for FloodCompactDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "FloodCompact"
+                }
+                fn prefix(&self) -> &'static str {
+                    "fcmp"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(FloodCompactSession {
+                        stop_spam: Arc::clone(&self.stop_spam),
+                    }))
+                }
+            }
+            let mut b_fc_raw = Bridge::new(vec![Arc::new(FloodCompactDriver {
+                stop_spam: stop_spam_drv,
+            })]);
+            b_fc_raw.interrupt_grace = Duration::from_millis(80);
+            let b_fc = Arc::new(b_fc_raw);
+            let opts = options("r27-flood-compact");
+            let mut s0 = R27Sink::default();
+            let _ = b_fc
+                .run(
+                    &model("default"),
+                    &coding(vec![user("seed")]),
+                    &opts,
+                    &mut s0,
+                )
+                .expect("open session");
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_setter = Arc::clone(&cancel_flag);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(40));
+                cancel_setter.store(true, Ordering::Release);
+            });
+            let (done_tx, done_rx) = mpsc::channel();
+            let b_fc_run = Arc::clone(&b_fc);
+            let cf_run = Arc::clone(&cancel_flag);
+            thread::spawn(move || {
+                let r = b_fc_run.compact(
+                    crate::agents_muse::PROVIDER_ID,
+                    "r27-flood-compact",
+                    "trim",
+                    &|| cf_run.load(Ordering::Acquire),
+                );
+                let _ = done_tx.send(r);
+            });
+            let r = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("R27-P2-05: Bridge::compact() MUST cancel promptly even under continuous event traffic!");
+            stop_spam.store(true, Ordering::Release);
+            assert!(
+                r.is_err(),
+                "R27-P2-05: cancelled compact under continuous event stream must return Err: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r28_p1_09_p1_10_p2_01_p2_02_regressions() {
+        use std::sync::atomic::AtomicUsize;
+        struct R28NoopCtrl;
+        impl Control for R28NoopCtrl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Ok(())
+            }
+        }
+        #[derive(Default)]
+        struct R28Sink;
+        impl Sink for R28Sink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+
+        // =====================================================================
+        // (1) R28-P1-09 + R28-P2-02: Tool started (unfinished) when `sink.tool()`
+        //     fails -> public `Bridge::run()` returns `Err(Stop::Failed(_))` ->
+        //     `ToolFinished` + `Finished` arrive AFTER return ->
+        //     `has_finished_unobserved_call()` MUST observe it, and `close_all()`
+        //     MUST clear the retained unobserved turn cleanly!
+        // =====================================================================
+        {
+            let (sender_tx, sender_rx) = mpsc::channel::<mpsc::Sender<Event>>();
+            let sender_tx = Arc::new(Mutex::new(Some(sender_tx)));
+            let (b_late, _) = bridge(ScriptedDriver::new(Arc::new(move |_, events, _| {
+                let _ = events.send(Event::ToolStarted(shell("t-late-r28", "echo late")));
+                if let Some(ch) = lock(&sender_tx).take() {
+                    let _ = ch.send(events.clone());
+                }
+            })));
+            struct FailFirstToolSink;
+            impl Sink for FailFirstToolSink {
+                fn text(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn thinking(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn tool(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: BTreeMap<String, Value>,
+                ) -> Result<(), String> {
+                    Err("injected fail on unfinished tool start".to_owned())
+                }
+                fn usage(&mut self, _: llm::Usage) {}
+            }
+            let opts = options("r28-p1-09-late-tool");
+            let ctx = coding(vec![user("run late finishing tool")]);
+            let mut fsink = FailFirstToolSink;
+            let run_res = b_late.run(&model("default"), &ctx, &opts, &mut fsink);
+            assert!(
+                matches!(run_res, Err(Stop::Failed(_))),
+                "R28-P1-09: Bridge::run() must return Err(Stop::Failed) on sink.tool failure: {run_res:?}"
+            );
+            let late_tx = sender_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("driver must pass event sender");
+            // Deliver ToolFinished + Finished strictly AFTER Bridge::run() already returned!
+            late_tx
+                .send(Event::ToolFinished(ToolEnd {
+                    id: "t-late-r28".to_owned(),
+                    output: "completed late".to_owned(),
+                    ..ToolEnd::default()
+                }))
+                .expect("send late ToolFinished");
+            late_tx.send(done()).expect("send late Finished");
+            drop(late_tx);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut observed = false;
+            while std::time::Instant::now() < deadline {
+                if b_late.has_finished_unobserved_call(&BTreeSet::new()) {
+                    observed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                observed,
+                "R28-P1-09: tool finishing AFTER Bridge::run() returned Err(Stop::Failed) MUST remain observable via has_finished_unobserved_call()!"
+            );
+            // R28-P2-02: `close_all()` MUST clear `retained_unobserved_turns` too!
+            b_late.close_all();
+            assert!(
+                !b_late.has_finished_unobserved_call(&BTreeSet::new()),
+                "R28-P2-02: close_all() MUST clear retained_unobserved_turns!"
+            );
+        }
+
+        // =====================================================================
+        // (2) R28-P1-10: Steering non-`Later` failure invoking `driver.name()`
+        //     which calls `bridge.close_live_coding_sessions()` MUST complete
+        //     within 5s with ZERO same-thread `Live` mutex deadlock!
+        // =====================================================================
+        {
+            struct FailSteerCtrl;
+            impl Control for FailSteerCtrl {
+                fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                    Ok(())
+                }
+                fn interrupt(&self) -> Result<(), Failure> {
+                    Ok(())
+                }
+                fn steer(&self, _: &str) -> Result<(), Failure> {
+                    Err(Failure::other("non-later steering error"))
+                }
+            }
+            struct SteerHoldSession {
+                held_tx: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+            }
+            impl Session for SteerHoldSession {
+                fn id(&self) -> String {
+                    "r28-steer-sess".to_owned()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::ToolStarted(shell("t-hold", "echo hold")));
+                    *lock(&self.held_tx) = Some(tx);
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(FailSteerCtrl),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct SteerCloseOnNameDriver {
+                bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+                arm_close: Arc<AtomicBool>,
+                name_close_hits: Arc<AtomicUsize>,
+                held_tx: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+            }
+            impl Driver for SteerCloseOnNameDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    if self.arm_close.load(Ordering::Acquire) {
+                        self.name_close_hits.fetch_add(1, Ordering::SeqCst);
+                        if let Some(b) = lock(&self.bridge_slot).clone() {
+                            b.close_live_coding_sessions();
+                        }
+                    }
+                    "SteerCloseDriver"
+                }
+                fn prefix(&self) -> &'static str {
+                    "scdrv"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(SteerHoldSession {
+                        held_tx: Arc::clone(&self.held_tx),
+                    }))
+                }
+            }
+            let bridge_slot = Arc::new(Mutex::new(None));
+            let arm_close = Arc::new(AtomicBool::new(false));
+            let name_close_hits = Arc::new(AtomicUsize::new(0));
+            let held_tx = Arc::new(Mutex::new(None));
+            let b_steer = Arc::new(Bridge::new(vec![Arc::new(SteerCloseOnNameDriver {
+                bridge_slot: Arc::clone(&bridge_slot),
+                arm_close: Arc::clone(&arm_close),
+                name_close_hits: Arc::clone(&name_close_hits),
+                held_tx: Arc::clone(&held_tx),
+            })]));
+            *lock(&bridge_slot) = Some(Arc::clone(&b_steer));
+
+            let opts = options("r28-p1-10-steer");
+            let mut s1 = R28Sink;
+            let step1 = b_steer
+                .run(
+                    &model("default"),
+                    &coding(vec![user("first message")]),
+                    &opts,
+                    &mut s1,
+                )
+                .expect("turn 1 yields Step::Tools while unfinished");
+            assert!(matches!(step1, Step::Tools));
+
+            // Arm driver.name() to re-enter `bridge.close_live_coding_sessions()` and trigger
+            // steering with a second plain-text user message!
+            arm_close.store(true, Ordering::Release);
+            let (done_tx, done_rx) = mpsc::channel();
+            let b_run = Arc::clone(&b_steer);
+            let held_for_end = Arc::clone(&held_tx);
+            thread::spawn(move || {
+                // Close held sender shortly after so turn finishes once steer notice is emitted.
+                let held_fin = Arc::clone(&held_for_end);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(60));
+                    if let Some(tx) = lock(&held_fin).take() {
+                        let _ = tx.send(done());
+                    }
+                });
+                let mut s2 = R28Sink;
+                let res = b_run.run(
+                    &model("default"),
+                    &coding(vec![user("first message"), user("steer plain text")]),
+                    &opts,
+                    &mut s2,
+                );
+                let _ = done_tx.send(res);
+            });
+            let _res = done_rx.recv_timeout(Duration::from_secs(5)).expect(
+                "R28-P1-10: steering error calling driver.name() -> close_live_coding_sessions() MUST NOT deadlock `Live`!",
+            );
+            assert!(
+                name_close_hits.load(Ordering::SeqCst) >= 1,
+                "R28-P1-10: driver.name() callback must have executed on steering failure"
+            );
+            arm_close.store(false, Ordering::Release);
+            *lock(&bridge_slot) = None;
+        }
+
+        // =====================================================================
+        // (3) R28-P2-01: Stale-generation `Event::Finished` with
+        //     `explicit_session_tokens = false` AND `Event::Window` MUST NOT
+        //     increment newer session's cumulative usage or overwrite `windows`!
+        // =====================================================================
+        {
+            let shared_ctx = Arc::new(Mutex::new(SessionContext {
+                model: "newer".to_owned(),
+                source: None,
+                fallback: ContextUsage {
+                    occupancy: ContextOccupancy::Measured(777),
+                    window: Some(128_000),
+                },
+                session_tokens: SessionTokens {
+                    input: 500,
+                    output: 250,
+                    ..SessionTokens::default()
+                },
+                explicit_session_tokens: false,
+                generation: 2,
+            }));
+            let shared_windows = Arc::new(Mutex::new(BTreeMap::new()));
+            let old_turn = Turn {
+                state: Mutex::new(TurnState::default()),
+                changed: Condvar::new(),
+                control: Arc::new(R28NoopCtrl),
+                prefix: "scripted",
+                role: Role::Coding,
+                permissions: Permissions::Ask,
+                agent: "Scripted",
+                workspace: PathBuf::from("."),
+                abandoned: AtomicBool::new(false),
+                later: AtomicBool::new(false),
+                model: "old-model".to_owned(),
+                windows: Arc::clone(&shared_windows),
+                context: Some(Arc::clone(&shared_ctx)),
+                context_generation: std::sync::atomic::AtomicU64::new(1), // Stale generation 1!
+                background: Book::default(),
+                resumes: Mutex::new(None),
+            };
+            old_turn.apply(Event::Window(4_096));
+            old_turn.apply(Event::Context(ContextUsage {
+                occupancy: ContextOccupancy::Measured(12),
+                window: Some(4_096),
+            }));
+            old_turn.apply(Event::Finished(Finish {
+                outcome: Outcome::Completed,
+                usage: llm::Usage {
+                    input: 99,
+                    output: 88,
+                    ..llm::Usage::default()
+                },
+            }));
+            let ctx_g = lock(&shared_ctx);
+            assert_eq!(
+                ctx_g.session_tokens.input, 500,
+                "R28-P2-01: stale-generation Event::Finished MUST NOT increment newer session input tokens!"
+            );
+            assert_eq!(
+                ctx_g.session_tokens.output, 250,
+                "R28-P2-01: stale-generation Event::Finished MUST NOT increment newer session output tokens!"
+            );
+            assert!(
+                !lock(&shared_windows).contains_key("old-model"),
+                "R28-P2-01: stale-generation Event::Window MUST NOT write into shared model window cache!"
+            );
+        }
+    }
+
+    /// Round 29 regressions:
+    /// - R29-P1-08: Starting a 2nd turn on the same `(provider, role, session)` key MUST NOT
+    ///   evict an earlier unfinished failed turn from `retained_unobserved_turns`!
+    /// - R29-P1-03: `detach_and_quarantine_coding_sessions()` removes remembered session keys and
+    ///   persists `quarantinedIds` so a mutated external conversation is NEVER silently resumed
+    ///   (neither in-process nor after restart!).
+    /// - R29-P0-03B + R29-P2-02: `handles_provider()` uses construction-time cached provider IDs
+    ///   (never invoking armed `driver.provider()`), AND `driver.provider()` in billing runs
+    ///   outside bridge billing locks (zero deadlock on reentrant `set_billing`!).
+    /// - R29-P2-01 + R29-P2-02: Atomic generation validation + `self.windows` publication in BOTH
+    ///   `Bridge::compact()` loop and concurrent `Turn::apply()` under mid-validation generation bump!
+    #[test]
+    fn r29_p1_03_p1_08_p2_01_p2_02_regressions() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct R29NoopCtrl;
+        impl Control for R29NoopCtrl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Ok(())
+            }
+        }
+        struct R29Sink;
+        impl Sink for R29Sink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+        struct R29FailToolSink;
+        impl Sink for R29FailToolSink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Err("injected tool sink failure".to_owned())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+
+        // =====================================================================
+        // (1) R29-P1-08: Starting a 2nd turn on the same `(provider, role, session)`
+        //     key MUST NOT remove an earlier unfinished failed turn from observation!
+        // =====================================================================
+        {
+            struct MultiTurnSession {
+                senders: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+                turn_count: Arc<AtomicUsize>,
+            }
+            impl Session for MultiTurnSession {
+                fn id(&self) -> String {
+                    "r29-multi-ext".to_owned()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let idx = self.turn_count.fetch_add(1, Ordering::SeqCst);
+                    if idx == 0 {
+                        // Turn 1: emit ToolStarted (not yet finished); sink will fail!
+                        let _ = tx.send(Event::ToolStarted(shell("t1-late-tool", "cargo test")));
+                    } else {
+                        // Turn 2: emit its own unfinished tool so it registers and yields cleanly!
+                        let _ = tx.send(Event::ToolStarted(shell("t2-active-tool", "echo hi")));
+                    }
+                    lock(&self.senders).push(tx);
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R29NoopCtrl),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct MultiTurnDriver {
+                senders: Arc<Mutex<Vec<mpsc::Sender<Event>>>>,
+                turn_count: Arc<AtomicUsize>,
+            }
+            impl Driver for MultiTurnDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "Scripted"
+                }
+                fn prefix(&self) -> &'static str {
+                    "scripted"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(MultiTurnSession {
+                        senders: Arc::clone(&self.senders),
+                        turn_count: Arc::clone(&self.turn_count),
+                    }))
+                }
+            }
+            let senders = Arc::new(Mutex::new(Vec::new()));
+            let turn_count = Arc::new(AtomicUsize::new(0));
+            let bridge = Bridge::new(vec![Arc::new(MultiTurnDriver {
+                senders: Arc::clone(&senders),
+                turn_count: Arc::clone(&turn_count),
+            })]);
+            let opts = options("sess-r29-p1-08");
+            // Turn 1 fails inside `sink.tool()` while its tool is still unfinished -> retained!
+            let mut fail_sink = R29FailToolSink;
+            let err1 = bridge.run(
+                &model("default"),
+                &coding(vec![user("turn 1 prompt")]),
+                &opts,
+                &mut fail_sink,
+            );
+            assert!(
+                matches!(err1, Err(Stop::Failed(_))),
+                "turn 1 must fail in sink.tool(), got {err1:?}"
+            );
+            // Start Turn 2 on the EXACT SAME `(provider, role, session_id)` key!
+            let mut ok_sink = R29Sink;
+            let step2 = bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("turn 1 prompt"), user("turn 2 prompt")]),
+                    &opts,
+                    &mut ok_sink,
+                )
+                .expect("turn 2 registers and yields Step::Tools");
+            assert!(matches!(step2, Step::Tools));
+            assert_eq!(turn_count.load(Ordering::SeqCst), 2);
+            // Now deliver Turn 1's late ToolFinished while Turn 2 is active on the SAME key!
+            let tx1 = lock(&senders)[0].clone();
+            tx1.send(Event::ToolFinished(ToolEnd {
+                id: "t1-late-tool".to_owned(),
+                output: "late result from turn 1".to_owned(),
+                ..ToolEnd::default()
+            }))
+            .unwrap();
+            let mut observed = false;
+            for _ in 0..80 {
+                if bridge.has_finished_unobserved_call(&BTreeSet::new()) {
+                    observed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                observed,
+                "R29-P1-08: starting a 2nd turn on the same key MUST NOT evict Turn 1's late ToolFinished observability!"
+            );
+            // Cleanup: finish senders and close_all()
+            for tx in lock(&senders).drain(..) {
+                let _ = tx.send(done());
+            }
+            bridge.close_all();
+            assert!(!bridge.has_finished_unobserved_call(&BTreeSet::new()));
+        }
+
+        // =====================================================================
+        // (2) R29-P1-03: `detach_and_quarantine_coding_sessions()` removes
+        //     remembered keys AND durably quarantines the mutated external ID
+        //     across both same-process reuse AND fresh Bridge restart!
+        // =====================================================================
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "goshcoder-r29-p1-03-quarantine-{}",
+                uuid::Uuid::now_v7()
+            ));
+            let _ = fs::create_dir_all(&tmp);
+            let mem_path = tmp.join("agent-sessions.json");
+            struct ResumeTrackSession {
+                ext_id: String,
+            }
+            impl Session for ResumeTrackSession {
+                fn id(&self) -> String {
+                    self.ext_id.clone()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::Text("ok".to_owned()));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R29NoopCtrl),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct ResumeTrackDriver {
+                seen_resumes: Arc<Mutex<Vec<Option<String>>>>,
+                next_id: Arc<AtomicUsize>,
+            }
+            impl Driver for ResumeTrackDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "Scripted"
+                }
+                fn prefix(&self) -> &'static str {
+                    "scripted"
+                }
+                fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    lock(&self.seen_resumes).push(spec.resume.clone());
+                    let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(Box::new(ResumeTrackSession {
+                        ext_id: format!("ext-mutated-r29-{n}"),
+                    }))
+                }
+            }
+            let seen_resumes = Arc::new(Mutex::new(Vec::new()));
+            let next_id = Arc::new(AtomicUsize::new(0));
+            let drv = Arc::new(ResumeTrackDriver {
+                seen_resumes: Arc::clone(&seen_resumes),
+                next_id: Arc::clone(&next_id),
+            });
+            let bridge = Bridge::new(vec![Arc::clone(&drv) as Arc<dyn Driver>]);
+            bridge.set_memory(Some(mem_path.clone()));
+            let opts = options("sess-r29-quarantine");
+            let mut sink = R29Sink;
+            let _ = bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("initial turn")]),
+                    &opts,
+                    &mut sink,
+                )
+                .expect("turn 1 succeeds");
+            let saved_before = fs::read_to_string(&mem_path).expect("memory file created");
+            assert!(
+                saved_before.contains("ext-mutated-r29-1"),
+                "expected remembered external session ID before quarantine"
+            );
+
+            // Quarantine mutated coding session and run unlocked cleanup:
+            let (detached, q_ids) =
+                bridge.detach_and_quarantine_coding_sessions(Some("sess-r29-quarantine"));
+            assert!(
+                q_ids.iter().any(|id| id == "ext-mutated-r29-1"),
+                "expected extracted quarantined ID"
+            );
+            for d in detached {
+                d.finish_unlocked_checked()
+                    .expect("quarantine cleanup persists");
+            }
+            let saved_after = fs::read_to_string(&mem_path).expect("memory file updated");
+            let parsed_after: Value = serde_json::from_str(&saved_after).unwrap();
+            let full_key = format!(
+                "{}|coding|sess-r29-quarantine",
+                crate::agents_muse::PROVIDER_ID
+            );
+            assert!(
+                parsed_after["sessions"]
+                    .as_object()
+                    .unwrap()
+                    .get(&full_key)
+                    .is_none(),
+                "R29-P1-03: quarantined key MUST be removed from remembered sessions: {saved_after}"
+            );
+            assert!(
+                parsed_after["quarantinedIds"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("ext-mutated-r29-1"))),
+                "R29-P1-03: mutated external ID MUST be persisted in quarantinedIds: {saved_after}"
+            );
+
+            // Same-process next turn MUST NOT resume `ext-mutated-r29-1`:
+            let _ = bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("initial turn"), user("follow up")]),
+                    &opts,
+                    &mut sink,
+                )
+                .expect("fresh turn after quarantine succeeds");
+            assert_eq!(
+                lock(&seen_resumes).last().cloned().flatten(),
+                None,
+                "R29-P1-03: same-process next turn MUST open fresh session (resume=None)!"
+            );
+
+            // Even if someone manually re-inserts the old external ID into `sessions` on disk
+            // before restart, a freshly constructed Bridge MUST STILL refuse to resume it via
+            // persisted `quarantinedIds`!
+            let mut tampered = parsed_after;
+            tampered["sessions"][&full_key] = json!({
+                "id": "ext-mutated-r29-1",
+                "users": 1,
+                "digest": digest(&[Said {
+                    text: "initial turn".to_owned(),
+                    images: Vec::new(),
+                }]),
+                "at": now_millis(),
+                "permissions": "ask",
+            });
+            fs::write(&mem_path, serde_json::to_string_pretty(&tampered).unwrap()).unwrap();
+            let bridge_restarted = Bridge::new(vec![Arc::clone(&drv) as Arc<dyn Driver>]);
+            bridge_restarted.set_memory(Some(mem_path.clone()));
+            let _ = bridge_restarted
+                .run(
+                    &model("default"),
+                    &coding(vec![user("initial turn"), user("after restart")]),
+                    &opts,
+                    &mut sink,
+                )
+                .expect("restarted bridge turn succeeds");
+            assert_eq!(
+                lock(&seen_resumes).last().cloned().flatten(),
+                None,
+                "R29-P1-03: restarted Bridge MUST refuse to resume persisted quarantined external ID!"
+            );
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        // =====================================================================
+        // (3) R29-P0-03B + R29-P2-02: Reentrant `driver.provider()` during
+        //     billing runs OUTSIDE `told_of_billing` (zero deadlock!), AND
+        //     `handles_provider()` uses cached IDs without invoking `provider()`!
+        // =====================================================================
+        {
+            struct ReentrantProviderDriver {
+                armed: Arc<AtomicBool>,
+                bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+                billing_reentry_ok: Arc<AtomicUsize>,
+            }
+            impl Driver for ReentrantProviderDriver {
+                fn provider(&self) -> &'static str {
+                    if self.armed.load(Ordering::Acquire)
+                        && let Some(b) = lock(&self.bridge_slot).clone()
+                    {
+                        // R30-P2-01: Assert directly that NEITHER `told_of_billing` NOR `billing`
+                        // is held across ANY `driver.provider()` invocation!
+                        assert!(
+                            b.told_of_billing.try_lock().is_ok(),
+                            "R30-P2-01: told_of_billing MUST NOT be held while calling driver.provider()!"
+                        );
+                        assert!(
+                            b.billing.try_lock().is_ok(),
+                            "R30-P2-01: billing MUST NOT be held while calling driver.provider()!"
+                        );
+                        let (tx, rx) = mpsc::channel();
+                        thread::spawn(move || {
+                            // Re-enter BOTH `told_of_billing` AND `billing` + `live` from a worker
+                            // without clobbering the installed `BillingNote` probe!
+                            let _ = lock(&b.told_of_billing).len();
+                            let _ = lock(&b.billing).is_some();
+                            let _ = b.has_open_session_for(crate::agents_muse::PROVIDER_ID);
+                            let _ = tx.send(());
+                        });
+                        if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                            self.billing_reentry_ok.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "Scripted"
+                }
+                fn prefix(&self) -> &'static str {
+                    "scripted"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    struct QuickSession;
+                    impl Session for QuickSession {
+                        fn id(&self) -> String {
+                            "quick-r29".to_owned()
+                        }
+                        fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                            let (tx, rx) = mpsc::channel();
+                            let _ = tx.send(Event::Text("hi".to_owned()));
+                            let _ = tx.send(done());
+                            Ok(Running {
+                                events: rx,
+                                control: Arc::new(R29NoopCtrl),
+                            })
+                        }
+                        fn close(&mut self) {}
+                    }
+                    Ok(Box::new(QuickSession))
+                }
+            }
+            let armed = Arc::new(AtomicBool::new(false));
+            let bridge_slot = Arc::new(Mutex::new(None));
+            let billing_reentry_ok = Arc::new(AtomicUsize::new(0));
+            let b_prov = Arc::new(Bridge::new(vec![Arc::new(ReentrantProviderDriver {
+                armed: Arc::clone(&armed),
+                bridge_slot: Arc::clone(&bridge_slot),
+                billing_reentry_ok: Arc::clone(&billing_reentry_ok),
+            })]));
+            *lock(&bridge_slot) = Some(Arc::clone(&b_prov));
+            let billing_note_reentry_ok = Arc::new(AtomicBool::new(false));
+            let b_note = Arc::clone(&b_prov);
+            let ok_flag = Arc::clone(&billing_note_reentry_ok);
+            // Have `driver.provider()` probe `told_of_billing` + `billing` lock availability WITHOUT
+            // replacing our probe `BillingNote` closure so BOTH `driver.provider()` AND `BillingNote`
+            // are verified unlocked in the same `Bridge::run()`!
+            b_prov.set_billing_note(Some(Arc::new(move |_| {
+                assert!(
+                    b_note.told_of_billing.try_lock().is_ok(),
+                    "R30-P2-01: told_of_billing MUST NOT be held while invoking BillingNote callback!"
+                );
+                assert!(
+                    b_note.billing.try_lock().is_ok(),
+                    "R30-P2-01: billing MUST NOT be held while invoking BillingNote callback!"
+                );
+                ok_flag.store(true, Ordering::SeqCst);
+                Some("api key billing".to_owned())
+            })));
+            armed.store(true, Ordering::Release);
+
+            // 3a: `handles_provider()` MUST NOT invoke armed `driver.provider()`!
+            assert!(b_prov.handles_provider(crate::agents_muse::PROVIDER_ID));
+            assert_eq!(
+                billing_reentry_ok.load(Ordering::SeqCst),
+                0,
+                "R29-P0-03B: handles_provider() MUST use cached provider IDs without invoking driver.provider()!"
+            );
+
+            // 3b: `Bridge::run()` invokes `tell_of_billing()` -> `driver.provider()` OUTSIDE
+            // `told_of_billing` so worker `set_billing_note()` completes with ZERO deadlock!
+            let (tx_run, rx_run) = mpsc::channel();
+            let b_run = Arc::clone(&b_prov);
+            thread::spawn(move || {
+                let mut sink = R29Sink;
+                let opts = options("sess-r29-billing");
+                let _ = tx_run.send(b_run.run(
+                    &model("default"),
+                    &coding(vec![user("billing check")]),
+                    &opts,
+                    &mut sink,
+                ));
+            });
+            let run_res = rx_run
+                .recv_timeout(Duration::from_secs(5))
+                .expect("R29-P2-02: reentrant driver.provider() in billing MUST NOT deadlock!");
+            assert!(run_res.is_ok(), "billing run failed: {run_res:?}");
+            assert!(
+                billing_reentry_ok.load(Ordering::SeqCst) >= 1,
+                "R29-P2-02: reentrant driver.provider() worker MUST have completed!"
+            );
+            assert!(
+                billing_note_reentry_ok.load(Ordering::SeqCst),
+                "R30-P2-01: BillingNote callback MUST have executed with BOTH billing and told_of_billing unlocked!"
+            );
+            armed.store(false, Ordering::Release);
+            *lock(&bridge_slot) = None;
+        }
+
+        // =====================================================================
+        // (4) R29-P2-01 + R29-P2-02: Atomic generation validation + `windows`
+        //     publication in BOTH `Bridge::compact()` loop AND `Turn::apply()`!
+        // =====================================================================
+        {
+            // 4a: Compaction loop receives stale `Event::Window` & `Event::Context` AFTER
+            // `SessionContext.generation` has been bumped -> MUST NOT overwrite `self.windows`!
+            struct CompactWindowSession {
+                ev_tx: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+                compact_started: Arc<AtomicBool>,
+            }
+            impl Session for CompactWindowSession {
+                fn id(&self) -> String {
+                    "r29-compact-win".to_owned()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::Text("initial".to_owned()));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R29NoopCtrl),
+                    })
+                }
+                fn compact(&mut self, _: &str) -> Result<Option<Running>, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    *lock(&self.ev_tx) = Some(tx);
+                    self.compact_started.store(true, Ordering::Release);
+                    Ok(Some(Running {
+                        events: rx,
+                        control: Arc::new(R29NoopCtrl),
+                    }))
+                }
+                fn close(&mut self) {}
+            }
+            struct CompactWindowDriver {
+                ev_tx: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+                compact_started: Arc<AtomicBool>,
+            }
+            impl Driver for CompactWindowDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "Scripted"
+                }
+                fn prefix(&self) -> &'static str {
+                    "scripted"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    Ok(Box::new(CompactWindowSession {
+                        ev_tx: Arc::clone(&self.ev_tx),
+                        compact_started: Arc::clone(&self.compact_started),
+                    }))
+                }
+            }
+            let ev_tx = Arc::new(Mutex::new(None));
+            let compact_started = Arc::new(AtomicBool::new(false));
+            let b_cmp = Arc::new(Bridge::new(vec![Arc::new(CompactWindowDriver {
+                ev_tx: Arc::clone(&ev_tx),
+                compact_started: Arc::clone(&compact_started),
+            })]));
+            let opts = options("sess-r29-compact-win");
+            let mut sink = R29Sink;
+            let _ = b_cmp
+                .run(
+                    &model("default"),
+                    &coding(vec![user("seed")]),
+                    &opts,
+                    &mut sink,
+                )
+                .unwrap();
+
+            let b_thr = Arc::clone(&b_cmp);
+            let (cmp_tx, cmp_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = cmp_tx.send(b_thr.compact(
+                    crate::agents_muse::PROVIDER_ID,
+                    "sess-r29-compact-win",
+                    "",
+                    &|| false,
+                ));
+            });
+            for _ in 0..100 {
+                if compact_started.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(compact_started.load(Ordering::Acquire));
+
+            // Advance `SessionContext.generation` and publish newer window `200_000`!
+            let ctx_key = format!(
+                "{}|coding|sess-r29-compact-win",
+                crate::agents_muse::PROVIDER_ID
+            );
+            let win_key = format!("{}/default", crate::agents_muse::PROVIDER_ID);
+            let ctx_arc = lock(&b_cmp.contexts)
+                .get(&ctx_key)
+                .cloned()
+                .expect("coding context registered");
+            {
+                let mut ctx = lock(&ctx_arc);
+                ctx.generation = ctx.generation.wrapping_add(1);
+                lock(&b_cmp.windows).insert(win_key.clone(), 200_000);
+            }
+            // Now emit stale Window(4_096) and Context(window: Some(4_096)) from compaction!
+            if let Some(tx) = lock(&ev_tx).take() {
+                let _ = tx.send(Event::Window(4_096));
+                let _ = tx.send(Event::Context(ContextUsage {
+                    occupancy: ContextOccupancy::Measured(99),
+                    window: Some(4_096),
+                }));
+                let _ = tx.send(done());
+            }
+            let _ = cmp_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("compact finishes");
+            assert_eq!(
+                lock(&b_cmp.windows).get(&win_key).copied(),
+                Some(200_000),
+                "R29-P2-01: compaction loop MUST NOT overwrite windows with stale generation!"
+            );
+
+            // 4b: Mid-validation generation bump race on `Turn::apply()` — holding `ctx` lock
+            // while bumping generation & publishing newer window `200_000` proves `Turn::apply`
+            // validates generation + inserts `self.windows` atomically under `ctx`!
+            let shared_ctx = Arc::new(Mutex::new(SessionContext {
+                model: "r29-model".to_owned(),
+                source: None,
+                fallback: ContextUsage::default(),
+                session_tokens: SessionTokens::default(),
+                explicit_session_tokens: false,
+                generation: 1,
+            }));
+            let shared_windows = Arc::new(Mutex::new(BTreeMap::new()));
+            let old_turn = Arc::new(Turn {
+                state: Mutex::new(TurnState::default()),
+                changed: Condvar::new(),
+                control: Arc::new(R29NoopCtrl),
+                prefix: "scripted",
+                role: Role::Coding,
+                permissions: Permissions::Ask,
+                agent: "Scripted",
+                workspace: PathBuf::from("."),
+                abandoned: AtomicBool::new(false),
+                later: AtomicBool::new(false),
+                model: "r29-model".to_owned(),
+                windows: Arc::clone(&shared_windows),
+                context: Some(Arc::clone(&shared_ctx)),
+                context_generation: std::sync::atomic::AtomicU64::new(1),
+                background: Book::default(),
+                resumes: Mutex::new(None),
+            });
+            // R30-P2-01: Prove atomicity of generation check + `windows` publication with an
+            // explicit barrier right between `ctx.generation == expected_ctx_gen` and
+            // `windows.insert(...)`: a check-unlock-insert implementation would let the peer
+            // thread acquire `shared_ctx` and bump generation before `windows.insert()`, whereas
+            // the atomic `ctx -> windows` implementation MUST hold `shared_ctx` across the hook!
+            let hook_entered = Arc::new(std::sync::Barrier::new(2));
+            let hook_release = Arc::new(std::sync::Barrier::new(2));
+            let saw_ctx_locked_in_hook = Arc::new(AtomicBool::new(false));
+            {
+                let shared_ctx_probe = Arc::clone(&shared_ctx);
+                let entered_c = Arc::clone(&hook_entered);
+                let release_c = Arc::clone(&hook_release);
+                let locked_c = Arc::clone(&saw_ctx_locked_in_hook);
+                let t_probe = Arc::clone(&old_turn);
+                let h_probe = thread::spawn(move || {
+                    TEST_BEFORE_WINDOW_PUBLISH_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            entered_c.wait();
+                            release_c.wait();
+                        }));
+                    });
+                    t_probe.apply(Event::Window(8_192));
+                });
+                hook_entered.wait();
+                // While `Turn::apply` is paused strictly AFTER generation validation and BEFORE
+                // `windows.insert`, `shared_ctx` MUST still be held (try_lock fails)!
+                let is_held = shared_ctx_probe.try_lock().is_err();
+                locked_c.store(is_held, Ordering::SeqCst);
+                hook_release.wait();
+                h_probe
+                    .join()
+                    .expect("atomic window publish probe completes");
+            }
+            assert!(
+                saw_ctx_locked_in_hook.load(Ordering::SeqCst),
+                "R30-P2-01: Turn::apply() MUST hold SessionContext mutex continuously across generation validation and windows publication!"
+            );
+            assert_eq!(
+                lock(&shared_windows).get("r29-model").copied(),
+                Some(8_192),
+                "matching-generation window publication succeeded"
+            );
+
+            // Now bump generation to 2 + publish newer 200_000 window, then verify stale turn
+            // cannot overwrite `windows` for either `Event::Window` or `Event::Context`:
+            {
+                let mut ctx_guard = lock(&shared_ctx);
+                ctx_guard.generation = 2;
+                lock(&shared_windows).insert("r29-model".to_owned(), 200_000);
+            }
+            old_turn.apply(Event::Window(4_096));
+            old_turn.apply(Event::Context(ContextUsage {
+                occupancy: ContextOccupancy::Measured(50),
+                window: Some(4_096),
+            }));
+            assert_eq!(
+                lock(&shared_windows).get("r29-model").copied(),
+                Some(200_000),
+                "R29-P2-01: Turn::apply() MUST NOT overwrite newer window after atomic generation bump!"
+            );
+        }
+    }
+
+    #[test]
+    fn r30_p0_02c_p1_05_external_context_drop_and_scoped_durable_quarantine() {
+        use std::sync::atomic::AtomicUsize;
+        struct R30NoopCtrl;
+        impl Control for R30NoopCtrl {
+            fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn interrupt(&self) -> Result<(), Failure> {
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> Result<(), Failure> {
+                Ok(())
+            }
+        }
+        struct R30Sink;
+        impl Sink for R30Sink {
+            fn text(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn thinking(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn tool(&mut self, _: &str, _: &str, _: BTreeMap<String, Value>) -> Result<(), String> {
+                Ok(())
+            }
+            fn usage(&mut self, _: llm::Usage) {}
+        }
+
+        // =====================================================================
+        // (1) R30-P0-02C: External `Arc<dyn LiveContext>` whose destructor
+        //     reenters `Bridge::context_usage()` on the SAME key during BOTH
+        //     `detach_for_close()` AND session replacement in `Bridge::run()`!
+        // =====================================================================
+        {
+            struct ReentrantDropContext {
+                bridge: Arc<Bridge>,
+                session_id: String,
+                drop_reentry_count: Arc<AtomicUsize>,
+            }
+            impl LiveContext for ReentrantDropContext {
+                fn context(&self) -> ContextUsage {
+                    ContextUsage {
+                        occupancy: ContextOccupancy::Measured(42),
+                        window: Some(100_000),
+                    }
+                }
+            }
+            impl Drop for ReentrantDropContext {
+                fn drop(&mut self) {
+                    // Reenter `Bridge::context_usage()` on the EXACT same key!
+                    // If dropped while holding `live`, `ctx`, or `contexts` mutexes, this deadlocks!
+                    let _ = self.bridge.context_usage(
+                        crate::agents_muse::PROVIDER_ID,
+                        "default",
+                        &self.session_id,
+                    );
+                    // Also verify `live` and `contexts` locks are unlocked!
+                    assert!(
+                        self.bridge.live.try_lock().is_ok(),
+                        "R30-P0-02C: external LiveContext destructor MUST run outside bridge.live!"
+                    );
+                    assert!(
+                        self.bridge.contexts.try_lock().is_ok(),
+                        "R30-P0-02C: external LiveContext destructor MUST run outside bridge.contexts!"
+                    );
+                    self.drop_reentry_count.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            struct CtxSession {
+                ext_id: String,
+                ctx: Arc<dyn LiveContext>,
+            }
+            impl Session for CtxSession {
+                fn id(&self) -> String {
+                    self.ext_id.clone()
+                }
+                fn live_context(&self) -> Option<Arc<dyn LiveContext>> {
+                    Some(Arc::clone(&self.ctx))
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::Text("ok".to_owned()));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R30NoopCtrl),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct CtxDriver {
+                bridge_slot: Arc<Mutex<Option<Arc<Bridge>>>>,
+                drop_reentry_count: Arc<AtomicUsize>,
+                next_id: Arc<AtomicUsize>,
+                session_id: String,
+            }
+            impl Driver for CtxDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "CtxDriver"
+                }
+                fn prefix(&self) -> &'static str {
+                    "ctx"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    let b = lock(&self.bridge_slot).clone().expect("bridge wired");
+                    let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                    let lc: Arc<dyn LiveContext> = Arc::new(ReentrantDropContext {
+                        bridge: b,
+                        session_id: self.session_id.clone(),
+                        drop_reentry_count: Arc::clone(&self.drop_reentry_count),
+                    });
+                    Ok(Box::new(CtxSession {
+                        ext_id: format!("ext-ctx-{n}"),
+                        ctx: lc,
+                    }))
+                }
+            }
+
+            let bridge_slot = Arc::new(Mutex::new(None));
+            let drop_reentry_count = Arc::new(AtomicUsize::new(0));
+            let next_id = Arc::new(AtomicUsize::new(0));
+            let bridge = Arc::new(Bridge::new(vec![Arc::new(CtxDriver {
+                bridge_slot: Arc::clone(&bridge_slot),
+                drop_reentry_count: Arc::clone(&drop_reentry_count),
+                next_id: Arc::clone(&next_id),
+                session_id: "sess-r30-drop".to_owned(),
+            })]));
+            *lock(&bridge_slot) = Some(Arc::clone(&bridge));
+
+            let opts = options("sess-r30-drop");
+            let mut sink = R30Sink;
+            bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("turn 1")]),
+                    &opts,
+                    &mut sink,
+                )
+                .expect("turn 1 succeeds");
+            assert_eq!(drop_reentry_count.load(Ordering::SeqCst), 0);
+
+            // (1a) Replace live session in `Bridge::run()` (change model to force new session) ->
+            // old `Arc<dyn LiveContext>` MUST drop strictly OUTSIDE `live`/`ctx`/`contexts`!
+            let (tx1, rx1) = mpsc::channel();
+            let b1 = Arc::clone(&bridge);
+            thread::spawn(move || {
+                let mut s = R30Sink;
+                let o = options("sess-r30-drop");
+                let _ = tx1.send(b1.run(
+                    &model("other-model"),
+                    &coding(vec![user("turn 2")]),
+                    &o,
+                    &mut s,
+                ));
+            });
+            rx1.recv_timeout(Duration::from_secs(5))
+                .expect("R30-P0-02C: session replacement in Bridge::run() MUST NOT deadlock!")
+                .expect("turn 2 succeeds");
+            assert!(
+                drop_reentry_count.load(Ordering::SeqCst) >= 1,
+                "R30-P0-02C: displaced LiveContext destructor MUST have run cleanly during replacement!"
+            );
+
+            // (1b) `detach_and_quarantine_coding_sessions()` (`Live::detach_for_close()`) ->
+            // `Arc<dyn LiveContext>` MUST be carried inside `DetachedLive` and dropped strictly
+            // OUTSIDE `live`/`ctx`/`contexts` in `finish_unlocked_checked()`!
+            let before_detach_drops = drop_reentry_count.load(Ordering::SeqCst);
+            let (tx2, rx2) = mpsc::channel();
+            let b2 = Arc::clone(&bridge);
+            thread::spawn(move || {
+                let (detached, _qids) =
+                    b2.detach_and_quarantine_coding_sessions(Some("sess-r30-drop"));
+                for d in detached {
+                    let _ = d.finish_unlocked_checked();
+                }
+                let _ = tx2.send(());
+            });
+            rx2.recv_timeout(Duration::from_secs(5)).expect(
+                "R30-P0-02C: detach_for_close() MUST NOT deadlock when dropping LiveContext!",
+            );
+            assert!(
+                drop_reentry_count.load(Ordering::SeqCst) > before_detach_drops,
+                "R30-P0-02C: detached LiveContext destructor MUST have run cleanly outside locks!"
+            );
+            *lock(&bridge_slot) = None;
+        }
+
+        // =====================================================================
+        // (2) R30-P1-05: Scoped quarantine preserves unrelated session B,
+        //     `finish_unlocked_checked()` propagates write failures, unbounded
+        //     quarantine set (>256 IDs never evicted), and `reconcile_persisted_quarantine`
+        //     enforces quarantine after crash / restart!
+        // =====================================================================
+        {
+            let tmp =
+                std::env::temp_dir().join(format!("goshcoder-r30-p1-05-{}", uuid::Uuid::now_v7()));
+            fs::create_dir_all(&tmp).unwrap();
+            let mem_path = tmp.join("agent-sessions.json");
+
+            struct TrackSession {
+                ext_id: String,
+                closes: Arc<AtomicUsize>,
+            }
+            impl Session for TrackSession {
+                fn id(&self) -> String {
+                    self.ext_id.clone()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::Text("ok".to_owned()));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(R30NoopCtrl),
+                    })
+                }
+                fn close(&mut self) {
+                    self.closes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            struct TrackDriver {
+                next_id: Arc<AtomicUsize>,
+                closes_by_id: Arc<Mutex<BTreeMap<String, Arc<AtomicUsize>>>>,
+                seen_resumes: Arc<Mutex<Vec<Option<String>>>>,
+            }
+            impl Driver for TrackDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "Track"
+                }
+                fn prefix(&self) -> &'static str {
+                    "track"
+                }
+                fn open(&self, spec: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    lock(&self.seen_resumes).push(spec.resume.clone());
+                    let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                    let ext_id = format!("ext-r30-s-{n}");
+                    let c = Arc::new(AtomicUsize::new(0));
+                    lock(&self.closes_by_id).insert(ext_id.clone(), Arc::clone(&c));
+                    Ok(Box::new(TrackSession { ext_id, closes: c }))
+                }
+            }
+
+            let next_id = Arc::new(AtomicUsize::new(0));
+            let closes_by_id = Arc::new(Mutex::new(BTreeMap::new()));
+            let seen_resumes = Arc::new(Mutex::new(Vec::new()));
+            let drv = Arc::new(TrackDriver {
+                next_id: Arc::clone(&next_id),
+                closes_by_id: Arc::clone(&closes_by_id),
+                seen_resumes: Arc::clone(&seen_resumes),
+            });
+            let bridge = Bridge::new(vec![Arc::clone(&drv) as Arc<dyn Driver>]);
+            bridge.set_memory(Some(mem_path.clone()));
+
+            let opts_a = options("sess-r30-A");
+            let opts_b = options("sess-r30-B");
+            let mut sink = R30Sink;
+            bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("A1")]),
+                    &opts_a,
+                    &mut sink,
+                )
+                .unwrap();
+            bridge
+                .run(
+                    &model("default"),
+                    &coding(vec![user("B1")]),
+                    &opts_b,
+                    &mut sink,
+                )
+                .unwrap();
+
+            // Block `mem_path` with a directory so `finish_unlocked_checked()` fails persistence!
+            let original_mem_bytes = fs::read(&mem_path).unwrap();
+            fs::remove_file(&mem_path).unwrap();
+            fs::create_dir_all(&mem_path).unwrap();
+
+            // Scoped quarantine of session A ONLY:
+            let (detached, q_ids) =
+                bridge.detach_and_quarantine_coding_sessions(Some("sess-r30-A"));
+            assert_eq!(
+                q_ids,
+                vec!["ext-r30-s-1".to_owned()],
+                "R30-P1-05: scoped quarantine MUST extract ONLY session A's external ID!"
+            );
+            assert_eq!(
+                detached.iter().filter(|d| d.session.is_some()).count(),
+                1,
+                "R30-P1-05: MUST detach ONLY session A (1 live session), leaving session B live!"
+            );
+            let mut saw_persist_err = false;
+            for d in detached {
+                if d.finish_unlocked_checked().is_err() {
+                    saw_persist_err = true;
+                }
+            }
+            assert!(
+                saw_persist_err,
+                "R30-P1-05: finish_unlocked_checked() MUST propagate remembered-session persistence failure!"
+            );
+            assert_eq!(
+                lock(&closes_by_id)["ext-r30-s-2"].load(Ordering::SeqCst),
+                0,
+                "R30-P1-05: unrelated session B MUST remain open and untouched!"
+            );
+            assert_eq!(
+                lock(&closes_by_id)["ext-r30-s-1"].load(Ordering::SeqCst),
+                1,
+                "session A closed"
+            );
+
+            // Restore pre-quarantine memory file (simulating crash / failed write before persistence!),
+            // then instantiate fresh restarted Bridge and run `reconcile_persisted_quarantine` with
+            // >260 quarantined IDs (proving NO 256-entry eviction cap!):
+            fs::remove_dir_all(&mem_path).unwrap();
+            fs::write(&mem_path, &original_mem_bytes).unwrap();
+            let bridge_restarted = Bridge::new(vec![Arc::clone(&drv) as Arc<dyn Driver>]);
+            bridge_restarted.set_memory(Some(mem_path.clone()));
+            let mut large_q: BTreeSet<String> = (0..270).map(|i| format!("old-q-{i:03}")).collect();
+            large_q.insert("ext-r30-s-1".to_owned());
+            let mut pending_sids = BTreeSet::new();
+            pending_sids.insert("sess-r30-A".to_owned());
+            bridge_restarted
+                .reconcile_persisted_quarantine(&large_q, &pending_sids)
+                .expect("persisted quarantine reconciliation succeeds once disk is writable");
+            let saved_json: Value =
+                serde_json::from_str(&fs::read_to_string(&mem_path).unwrap()).unwrap();
+            let q_arr = saved_json["quarantinedIds"].as_array().unwrap();
+            assert!(
+                q_arr.len() >= 271,
+                "R30-P1-05: quarantine persistence MUST NOT evict entries above 256! len={}",
+                q_arr.len()
+            );
+            // Session A MUST NOT resume `ext-r30-s-1`:
+            bridge_restarted
+                .run(
+                    &model("default"),
+                    &coding(vec![user("A1"), user("A2")]),
+                    &opts_a,
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(
+                lock(&seen_resumes).last().cloned().flatten(),
+                None,
+                "R30-P1-05: restarted Bridge MUST NOT resume quarantined session A ID!"
+            );
+            // R31-P1-05A + R31-P2-01: Ordinary `remember_checked` persistence triggered by
+            // `bridge_restarted.run()` MUST ALSO preserve all >=271 quarantined IDs on disk AND
+            // across a subsequent Bridge restart (ZERO 256-entry eviction cap in `remember_checked`)!
+            let saved_after_run: Value =
+                serde_json::from_str(&fs::read_to_string(&mem_path).unwrap()).unwrap();
+            let q_after_run = saved_after_run["quarantinedIds"].as_array().unwrap();
+            assert!(
+                q_after_run.len() >= 271,
+                "R31-P1-05A: ordinary remember_checked persistence MUST NOT evict quarantined IDs above 256! len={}",
+                q_after_run.len()
+            );
+            assert!(
+                q_after_run.iter().any(|v| v.as_str() == Some("old-q-000"))
+                    && q_after_run
+                        .iter()
+                        .any(|v| v.as_str() == Some("ext-r30-s-1")),
+                "R31-P1-05A: oldest and newest quarantined IDs must BOTH survive ordinary remember_checked!"
+            );
+            let bridge_restarted_2 = Bridge::new(vec![Arc::clone(&drv) as Arc<dyn Driver>]);
+            bridge_restarted_2.set_memory(Some(mem_path.clone()));
+            let _ = bridge_restarted_2
+                .run(
+                    &model("default"),
+                    &coding(vec![user("A3")]),
+                    &opts_a,
+                    &mut sink,
+                )
+                .unwrap();
+            let saved_after_restart_2: Value =
+                serde_json::from_str(&fs::read_to_string(&mem_path).unwrap()).unwrap();
+            assert!(
+                saved_after_restart_2["quarantinedIds"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    >= 271,
+                "R31-P1-05A: quarantined IDs >= 271 MUST survive restart + remember_checked!"
+            );
+            // Session B's remembered entry was preserved cleanly and CAN resume `ext-r30-s-2`!
+            bridge_restarted
+                .run(
+                    &model("default"),
+                    &coding(vec![user("B1"), user("B2")]),
+                    &opts_b,
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(
+                lock(&seen_resumes).last().cloned().flatten().as_deref(),
+                Some("ext-r30-s-2"),
+                "R30-P1-05: unrelated session B MUST retain its remembered external session!"
+            );
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn r31_p0_02a_retained_control_dropped_strictly_outside_caller_rank3_lock() {
+        // R31-P0-02A: When a failed coding turn with an unresolved/unobserved tool call sits in
+        // `Bridge.retained_unobserved_turns` and owns the FINAL strong reference to an external
+        // `Arc<dyn Control>` whose `Drop` acquires a caller-side lock (simulating Rank 3
+        // `AutoRuntime.transition_lock` / `reload_trust`), BOTH `detach_live_coding_sessions()`
+        // AND `detach_and_quarantine_coding_sessions()` MUST carry that `Arc<Turn>` out inside
+        // `DetachedLive.displaced_retained_turns` WITHOUT dropping it while the caller still holds
+        // its lock, and drop it strictly AFTER the caller releases its lock in
+        // `DetachedLive::finish_unlocked_checked()`!
+        for mode in ["detach_live", "detach_and_quarantine"] {
+            use std::sync::atomic::AtomicUsize;
+            struct Rank3DropControl {
+                caller_rank3_lock: Arc<Mutex<()>>,
+                dropped: Arc<AtomicBool>,
+            }
+            impl Control for Rank3DropControl {
+                fn reply(&self, _: &Ask, _: &Reply) -> Result<(), Failure> {
+                    Ok(())
+                }
+                fn interrupt(&self) -> Result<(), Failure> {
+                    Ok(())
+                }
+                fn steer(&self, _: &str) -> Result<(), Failure> {
+                    Ok(())
+                }
+            }
+            impl Drop for Rank3DropControl {
+                fn drop(&mut self) {
+                    // Attempting to acquire the caller's Rank 3 lock here would IMMEDIATELY
+                    // self-deadlock if `detach_*` dropped `Arc<Turn>` before returning!
+                    let _guard = lock(&self.caller_rank3_lock);
+                    self.dropped.store(true, Ordering::SeqCst);
+                }
+            }
+            struct FailedToolSession {
+                ext_id: String,
+                caller_rank3_lock: Arc<Mutex<()>>,
+                dropped: Arc<AtomicBool>,
+            }
+            impl Session for FailedToolSession {
+                fn id(&self) -> String {
+                    self.ext_id.clone()
+                }
+                fn send(&mut self, _: &str, _: &str) -> Result<Running, Failure> {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Event::ToolStarted(shell("r31-tool-1", "echo hi")));
+                    let _ = tx.send(Event::ToolFinished(ToolEnd {
+                        id: "r31-tool-1".to_owned(),
+                        output: "hi".to_owned(),
+                        is_error: false,
+                        background: false,
+                        diff: String::new(),
+                    }));
+                    let _ = tx.send(done());
+                    Ok(Running {
+                        events: rx,
+                        control: Arc::new(Rank3DropControl {
+                            caller_rank3_lock: Arc::clone(&self.caller_rank3_lock),
+                            dropped: Arc::clone(&self.dropped),
+                        }),
+                    })
+                }
+                fn close(&mut self) {}
+            }
+            struct FailedToolDriver {
+                caller_rank3_lock: Arc<Mutex<()>>,
+                dropped: Arc<AtomicBool>,
+                seq: AtomicUsize,
+            }
+            impl Driver for FailedToolDriver {
+                fn provider(&self) -> &'static str {
+                    crate::agents_muse::PROVIDER_ID
+                }
+                fn name(&self) -> &'static str {
+                    "FailedToolDriver"
+                }
+                fn prefix(&self) -> &'static str {
+                    "ft"
+                }
+                fn open(&self, _: &Spec) -> Result<Box<dyn Session>, Failure> {
+                    let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(Box::new(FailedToolSession {
+                        ext_id: format!("ext-r31-ctrl-{n}"),
+                        caller_rank3_lock: Arc::clone(&self.caller_rank3_lock),
+                        dropped: Arc::clone(&self.dropped),
+                    }))
+                }
+            }
+            struct NoopSink;
+            impl Sink for NoopSink {
+                fn text(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn thinking(&mut self, _: &str) -> Result<(), String> {
+                    Ok(())
+                }
+                fn tool(
+                    &mut self,
+                    _: &str,
+                    _: &str,
+                    _: BTreeMap<String, Value>,
+                ) -> Result<(), String> {
+                    Err("injected tool sink failure so turn is retained in retained_unobserved_turns".to_owned())
+                }
+                fn usage(&mut self, _: llm::Usage) {}
+            }
+
+            let caller_rank3_lock = Arc::new(Mutex::new(()));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let bridge = Arc::new(Bridge::new(vec![Arc::new(FailedToolDriver {
+                caller_rank3_lock: Arc::clone(&caller_rank3_lock),
+                dropped: Arc::clone(&dropped),
+                seq: AtomicUsize::new(0),
+            })]));
+            let opts = options("sess-r31-ctrl");
+            let mut sink = NoopSink;
+            let res = bridge.run(
+                &model("default"),
+                &coding(vec![user("trigger retained turn")]),
+                &opts,
+                &mut sink,
+            );
+            assert!(
+                res.is_err(),
+                "mode={mode}: turn must fail to populate retained_unobserved_turns"
+            );
+            assert!(
+                !lock(&bridge.retained_unobserved_turns).is_empty(),
+                "mode={mode}: precondition failed — retained_unobserved_turns must contain the failed turn!"
+            );
+            // Clear `live.turn` so `retained_unobserved_turns` holds the FINAL strong ref to `Turn`!
+            {
+                let handles: Vec<Arc<Mutex<Live>>> = lock(&bridge.live).values().cloned().collect();
+                for h in handles {
+                    let mut live = lock(&h);
+                    live.turn = None;
+                }
+            }
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "mode={mode}: precondition failed — Control must still be alive inside retained_unobserved_turns!"
+            );
+
+            let (tx_done, rx_done) = mpsc::channel();
+            let b_run = Arc::clone(&bridge);
+            let lk_run = Arc::clone(&caller_rank3_lock);
+            let drop_run = Arc::clone(&dropped);
+            thread::spawn(move || {
+                // Hold caller's Rank 3 lock across `detach_*()`!
+                let rank3_guard = lock(&lk_run);
+                let detached = if mode == "detach_live" {
+                    b_run.detach_live_coding_sessions()
+                } else {
+                    b_run
+                        .detach_and_quarantine_coding_sessions(Some("sess-r31-ctrl"))
+                        .0
+                };
+                assert!(
+                    !drop_run.load(Ordering::SeqCst),
+                    "R31-P0-02A ({mode}): Control MUST NOT be dropped while caller holds Rank 3 lock!"
+                );
+                // Release caller's Rank 3 lock BEFORE running `finish_unlocked_checked()`!
+                drop(rank3_guard);
+                for d in detached {
+                    let _ = d.finish_unlocked_checked();
+                }
+                let _ = tx_done.send(());
+            });
+            rx_done.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+                panic!("R31-P0-02A ({mode}): detach_* DEADLOCKED by dropping retained Control under Rank 3 lock!")
+            });
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "R31-P0-02A ({mode}): Control MUST be dropped cleanly once finish_unlocked_checked() runs!"
+            );
+        }
     }
 }

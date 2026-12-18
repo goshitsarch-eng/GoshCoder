@@ -1460,6 +1460,9 @@ pub struct AutoSettings {
     /// Intelligent subscription exhaustion and provider failover policy (2.4.0).
     #[serde(default)]
     pub failover: crate::failover::FailoverSettings,
+    /// Persistent mission scope & roadmap authorization defaults (2.4.0).
+    #[serde(default)]
+    pub mission_scope: crate::mission_scope::MissionScopeSettings,
     /// Bounded autonomous continuation turns allowed within a single hardening
     /// cycle before explicitly pausing (default 32).
     #[serde(default = "default_max_hardening_continuation_turns")]
@@ -1494,6 +1497,7 @@ impl Default for AutoSettings {
             preset: None,
             git: crate::git_auto::GitAutomationSettings::default(),
             failover: crate::failover::FailoverSettings::default(),
+            mission_scope: crate::mission_scope::MissionScopeSettings::default(),
             max_hardening_continuation_turns: default_max_hardening_continuation_turns(),
         }
     }
@@ -1531,6 +1535,7 @@ impl AutoSettings {
             .filter(|s| !s.is_empty());
         self.git = self.git.sanitized();
         self.failover = self.failover.sanitized();
+        self.mission_scope = self.mission_scope.sanitized();
         self.background_max_wait_seconds = self.background_max_wait_seconds.clamp(10, 86_400);
         self.max_hardening_continuation_turns = self.max_hardening_continuation_turns.clamp(1, 200);
         self.default_profile = self
@@ -1754,7 +1759,42 @@ pub(crate) fn contains_forbidden_secret_fields(value: &Value) -> bool {
                 "BEGIN RSA PRIVATE KEY",
                 "BEGIN OPENSSH PRIVATE KEY",
             ];
-            prefixes.iter().any(|prefix| text.contains(prefix))
+            if prefixes.iter().any(|prefix| text.contains(prefix)) {
+                return true;
+            }
+            // R11-01: Also catch URL query/fragment credentials (`?token=...`, `&api_key=...`,
+            // `?key=...`, `?secret=...`, `?auth=...`, `?password=...`, `?access_token=...`)
+            // and embedded URL userinfo (`://user:pass@`).
+            let lower = text.to_ascii_lowercase();
+            let query_secret_markers = [
+                "?token=",
+                "&token=",
+                "?api_key=",
+                "&api_key=",
+                "?apikey=",
+                "&apikey=",
+                "?access_token=",
+                "&access_token=",
+                "?secret=",
+                "&secret=",
+                "?auth=",
+                "&auth=",
+                "?key=",
+                "&key=",
+                "?password=",
+                "&password=",
+            ];
+            if query_secret_markers.iter().any(|m| lower.contains(m)) {
+                return true;
+            }
+            if let Some(pos) = lower.find("://") {
+                let after = &lower[pos + 3..];
+                let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.contains('@') && authority.contains(':') {
+                    return true;
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -2042,14 +2082,32 @@ pub fn validate_settings(settings: &AutoSettings, catalog: &Catalog) -> Vec<Vali
         }
         if profile.advisor_enabled {
             match profile.advisor.as_ref() {
-                Some(adv) => validate_role_target(
-                    catalog,
-                    &format!("{prefix}.advisor"),
-                    adv,
-                    false,
-                    true,
-                    &mut issues,
-                ),
+                Some(adv) => {
+                    validate_role_target(
+                        catalog,
+                        &format!("{prefix}.advisor"),
+                        adv,
+                        false,
+                        true,
+                        &mut issues,
+                    );
+                    if profile.executor.is_configured()
+                        && adv
+                            .provider
+                            .eq_ignore_ascii_case(&profile.executor.provider)
+                        && adv.model.eq_ignore_ascii_case(&profile.executor.model)
+                    {
+                        issues.push(ValidationIssue {
+                            severity: ValidationSeverity::Error,
+                            path: format!("{prefix}.advisor"),
+                            message: format!(
+                                "advisor ({}) cannot be the same model as executor ({}): self-review violates TAIE independence",
+                                adv.reference(),
+                                profile.executor.reference()
+                            ),
+                        });
+                    }
+                }
                 None => issues.push(ValidationIssue {
                     severity: ValidationSeverity::Error,
                     path: format!("{prefix}.advisor"),
@@ -2304,7 +2362,16 @@ pub struct AutoStore {
     project_trusted: bool,
     global: Map<String, Value>,
     project: Map<String, Value>,
+    /// R42A-06: Exact UTF-8 file bytes observed when each layer was originally loaded or last
+    /// persisted through this `AutoStore` (`None` = file was absent), so standalone checked
+    /// commits compare against the original preview baseline rather than re-reading live disk!
+    loaded_global_raw: Option<String>,
+    loaded_project_raw: Option<String>,
     warnings: Vec<String>,
+    /// Fatal layer parse/schema/version load errors tracked per scope (S04).
+    global_load_errors: Vec<String>,
+    project_load_errors: Vec<String>,
+    merge_load_errors: Vec<String>,
 }
 
 impl AutoStore {
@@ -2314,10 +2381,15 @@ impl AutoStore {
         let global_path = agent_dir.join(CONFIG_FILE);
         let project_path = project_root.map(|root| root.join(config::DIR_NAME).join(CONFIG_FILE));
         let mut warnings = Vec::new();
-        let global = read_layer(&global_path, &mut warnings);
-        let project = match (&project_path, project_trusted) {
-            (Some(path), true) => read_layer(path, &mut warnings),
-            _ => Map::new(),
+        let mut global_load_errors = Vec::new();
+        let mut project_load_errors = Vec::new();
+        let (global, loaded_global_raw) =
+            read_layer_with_raw(&global_path, &mut warnings, &mut global_load_errors);
+        let (project, loaded_project_raw) = match (&project_path, project_trusted) {
+            (Some(path), true) => {
+                read_layer_with_raw(path, &mut warnings, &mut project_load_errors)
+            }
+            _ => (Map::new(), None),
         };
         let mut store = Self {
             global_path,
@@ -2325,12 +2397,102 @@ impl AutoStore {
             project_trusted,
             global,
             project,
+            loaded_global_raw,
+            loaded_project_raw,
             warnings,
+            global_load_errors,
+            project_load_errors,
+            merge_load_errors: Vec::new(),
         };
         if let Err(err) = store.try_settings() {
-            store.warnings.push(format!(
+            let msg = format!(
                 "merged Auto Mode configuration failed schema validation ({err}); falling back safely to Manual defaults"
+            );
+            store.warnings.push(msg.clone());
+            store.merge_load_errors.push(msg);
+        }
+        store
+    }
+
+    /// R24-P1-06: Fallible authoritative load for transactional edits — refuses to allow
+    /// incremental edits over an existing global or trusted project layer that failed to load
+    /// cleanly (e.g., oversized JSON > MAX_CONFIG_BYTES, unreadable I/O error, or corrupt JSON)!
+    pub fn load_strict(
+        agent_dir: &Path,
+        project_root: Option<&Path>,
+        project_trusted: bool,
+    ) -> Result<Self, String> {
+        let store = Self::load(agent_dir, project_root, project_trusted);
+        let mut errs = Vec::new();
+        errs.extend(store.global_load_errors.iter().cloned());
+        errs.extend(store.project_load_errors.iter().cloned());
+        errs.extend(store.merge_load_errors.iter().cloned());
+        if !errs.is_empty() {
+            return Err(format!(
+                "refusing to edit Auto Mode configuration because existing layer(s) could not be loaded safely: {}",
+                errs.join("; ")
             ));
+        }
+        Ok(store)
+    }
+
+    /// Constructs an [`AutoStore`] strictly from already-read, cryptographically verified
+    /// layer byte buffers WITHOUT re-reading either layer from disk (R10-05).
+    ///
+    /// Pass `None` for a layer that is legitimately absent (or untrusted project layer).
+    pub fn load_from_verified_layers(
+        agent_dir: &Path,
+        project_root: Option<&Path>,
+        project_trusted: bool,
+        global_bytes: Option<&[u8]>,
+        project_bytes: Option<&[u8]>,
+    ) -> Self {
+        let global_path = agent_dir.join(CONFIG_FILE);
+        let project_path = project_root.map(|root| root.join(config::DIR_NAME).join(CONFIG_FILE));
+        let mut warnings = Vec::new();
+        let mut global_load_errors = Vec::new();
+        let mut project_load_errors = Vec::new();
+        let global = match global_bytes {
+            Some(bytes) => {
+                parse_layer_bytes(&global_path, bytes, &mut warnings, &mut global_load_errors)
+            }
+            None => Map::new(),
+        };
+        let project = match (&project_path, project_trusted, project_bytes) {
+            (Some(path), true, Some(bytes)) => {
+                parse_layer_bytes(path, bytes, &mut warnings, &mut project_load_errors)
+            }
+            _ => Map::new(),
+        };
+        let loaded_global_raw = global_bytes
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_owned);
+        let loaded_project_raw = if project_trusted {
+            project_bytes
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let mut store = Self {
+            global_path,
+            project_path,
+            project_trusted,
+            global,
+            project,
+            loaded_global_raw,
+            loaded_project_raw,
+            warnings,
+            global_load_errors,
+            project_load_errors,
+            merge_load_errors: Vec::new(),
+        };
+        if let Err(err) = store.try_settings() {
+            let msg = format!(
+                "merged Auto Mode configuration failed schema validation ({err}); falling back safely to Manual defaults"
+            );
+            store.warnings.push(msg.clone());
+            store.merge_load_errors.push(msg);
         }
         store
     }
@@ -2347,12 +2509,65 @@ impl AutoStore {
         self.project_trusted
     }
 
+    /// R42A-06: Returns the exact UTF-8 layer contents observed when this `AutoStore` was loaded
+    /// or last durably updated (`None` when the layer file did not exist).
+    pub fn loaded_layer_raw(&self, scope: Scope) -> Option<&str> {
+        match scope {
+            Scope::Global => self.loaded_global_raw.as_deref(),
+            Scope::Project => self.loaded_project_raw.as_deref(),
+        }
+    }
+
+    fn set_loaded_layer_raw(&mut self, scope: Scope, raw: Option<String>) {
+        match scope {
+            Scope::Global => self.loaded_global_raw = raw,
+            Scope::Project => self.loaded_project_raw = raw,
+        }
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
 
+    /// Fatal layer loading/parsing/schema errors across all loaded scopes (S04).
+    pub fn load_errors(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            self.global_load_errors.len()
+                + self.project_load_errors.len()
+                + self.merge_load_errors.len(),
+        );
+        out.extend(self.global_load_errors.iter().cloned());
+        out.extend(self.project_load_errors.iter().cloned());
+        out.extend(self.merge_load_errors.iter().cloned());
+        out
+    }
+
+    /// Fatal layer loading errors strictly for `scope` (S04).
+    pub fn load_errors_for_scope(&self, scope: Scope) -> &[String] {
+        match scope {
+            Scope::Global => &self.global_load_errors,
+            Scope::Project => &self.project_load_errors,
+        }
+    }
+
+    /// Returns settings for the requested scope WITHOUT cross-polluting global
+    /// with project overrides (S02). For `Scope::Global`, returns global-only
+    /// settings; for `Scope::Project`, returns merged effective settings (and
+    /// saving back to `Scope::Project` writes only the project-specific delta).
+    pub fn layer_settings(&self, scope: Scope) -> AutoSettings {
+        match scope {
+            Scope::Global => merge_layers_to_settings(&self.global, None).unwrap_or_default(),
+            Scope::Project => self.settings(),
+        }
+    }
+
     pub fn has_project_overrides(&self) -> bool {
         !self.project.is_empty()
+    }
+
+    /// R31-P0-04: True when the trusted project layer explicitly sets `mode`.
+    pub fn project_sets_mode(&self) -> bool {
+        self.project_trusted && self.project.contains_key("mode")
     }
 
     /// Computes effective [`AutoSettings`] by merging defaults -> global -> project,
@@ -2368,39 +2583,416 @@ impl AutoStore {
     }
 
     /// Saves a complete [`AutoSettings`] into the requested scope while
-    /// preserving any unknown forward-compatible top-level keys already present.
+    /// recursively preserving genuinely unknown forward-compatible fields
+    /// (without resurrecting intentionally cleared optional schema keys; S03)
+    /// and writing a minimal delta when targeting `Scope::Project` (S02).
     pub fn save_settings(&mut self, scope: Scope, settings: &AutoSettings) -> Result<(), String> {
         self.save_settings_preserving_unknown(scope, settings, &BTreeMap::new())
     }
 
-    /// Saves [`AutoSettings`] into `scope`, preserving both existing unknown
-    /// top-level keys in that layer and any validated `extra_unknown` fields.
+    /// Builds a single frozen `(layer_object, serialized_json)` pair for `scope`
+    /// without mutating `self` or touching the filesystem so preview, transaction
+    /// recording, and atomic commit operate on ONE byte-identical payload (R7-10).
+    pub fn prepare_frozen_candidate(
+        &self,
+        scope: Scope,
+        settings: &AutoSettings,
+        extra_unknown: &BTreeMap<String, Value>,
+    ) -> Result<(Map<String, Value>, String), String> {
+        let target_obj = self.build_validated_target_layer(scope, settings, extra_unknown)?;
+        let raw_json = if scope == Scope::Project && target_obj.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string_pretty(&Value::Object(target_obj.clone()))
+                .map_err(|e| format!("serialize candidate Auto Mode settings: {e}"))?
+        };
+        if raw_json.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "refusing to prepare configuration: encoded size is {} bytes (exceeds {MAX_CONFIG_BYTES}-byte limit)",
+                raw_json.len()
+            ));
+        }
+        Ok((target_obj, raw_json))
+    }
+
+    /// Commits a previously frozen `(target_obj, candidate_raw_json)` to `scope` ONLY
+    /// if the file currently on disk still equals `expected_prior_raw` (preventing
+    /// silent overwrite of concurrent external edits and eliminating preview/save
+    /// divergence; R7-10).
+    pub fn commit_frozen_candidate_checked(
+        &mut self,
+        scope: Scope,
+        target_obj: Map<String, Value>,
+        candidate_raw_json: &str,
+        expected_prior_raw: Option<&str>,
+    ) -> Result<(), String> {
+        self.commit_frozen_candidate_checked_detailed(
+            scope,
+            target_obj,
+            candidate_raw_json,
+            expected_prior_raw,
+        )
+        .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R39-P0-06: Detailed ownership-checked frozen candidate commit preserving typed
+    /// `BeforePublish` vs `PublishedButDirSyncFailed` publication outcomes.
+    pub fn commit_frozen_candidate_checked_detailed(
+        &mut self,
+        scope: Scope,
+        target_obj: Map<String, Value>,
+        candidate_raw_json: &str,
+        expected_prior_raw: Option<&str>,
+    ) -> Result<(), ConfigCommitError> {
+        let (path, mode) = match scope {
+            Scope::Global => (self.global_path.clone(), 0o600),
+            Scope::Project => {
+                let path = self.project_path.clone().ok_or_else(|| {
+                    ConfigCommitError::BeforePublish("no project workspace is open".to_owned())
+                })?;
+                if !self.project_trusted {
+                    return Err(ConfigCommitError::BeforePublish(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    ));
+                }
+                (path, 0o644)
+            }
+        };
+        let current_disk = match fs::read_to_string(&path) {
+            Ok(raw) => Some(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(ConfigCommitError::BeforePublish(format!(
+                    "failed verifying current `{}` before atomic install: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if current_disk.as_deref() != expected_prior_raw {
+            return Err(ConfigCommitError::BeforePublish(format!(
+                "configuration file `{}` was modified concurrently on disk; refusing to overwrite external changes",
+                path.display()
+            )));
+        }
+        if scope == Scope::Project && target_obj.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|e| {
+                    ConfigCommitError::BeforePublish(format!(
+                        "remove empty {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if let Err(first_err) = config::sync_parent_dir_for_path(&path)
+                    && let Err(retry_err) = config::sync_parent_dir_for_path(&path)
+                {
+                    *self
+                        .layer_mut(scope)
+                        .map_err(ConfigCommitError::BeforePublish)? = target_obj;
+                    self.set_loaded_layer_raw(scope, None);
+                    self.project_load_errors.clear();
+                    self.merge_load_errors.clear();
+                    return Err(ConfigCommitError::PublishedButDirSyncFailed(format!(
+                        "removed empty configuration {} on disk but parent directory durability sync failed ({first_err}; retry: {retry_err})",
+                        path.display()
+                    )));
+                }
+            }
+            *self
+                .layer_mut(scope)
+                .map_err(ConfigCommitError::BeforePublish)? = target_obj;
+            self.set_loaded_layer_raw(scope, None);
+            self.project_load_errors.clear();
+            self.merge_load_errors.clear();
+            return Ok(());
+        } else {
+            if scope == Scope::Global
+                && let Some(parent) = path.parent()
+            {
+                ensure_private_dir(parent).map_err(|e| {
+                    ConfigCommitError::BeforePublish(format!(
+                        "create directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            if candidate_raw_json.len() > MAX_CONFIG_BYTES {
+                return Err(ConfigCommitError::BeforePublish(format!(
+                    "refusing to write {}: encoded configuration is {} bytes (exceeds {MAX_CONFIG_BYTES}-byte limit)",
+                    path.display(),
+                    candidate_raw_json.len()
+                )));
+            }
+            match config::atomic_write_checked(&path, candidate_raw_json.as_bytes(), mode) {
+                Ok(()) => {}
+                Err(config::AtomicWriteError::BeforePublish(e)) => {
+                    return Err(ConfigCommitError::BeforePublish(format!(
+                        "write {}: {e}",
+                        path.display()
+                    )));
+                }
+                Err(config::AtomicWriteError::AfterPublishDirSync(first_err)) => {
+                    if let Err(retry_err) = config::sync_parent_dir_for_path(&path) {
+                        *self
+                            .layer_mut(scope)
+                            .map_err(ConfigCommitError::BeforePublish)? = target_obj;
+                        self.set_loaded_layer_raw(scope, Some(candidate_raw_json.to_owned()));
+                        match scope {
+                            Scope::Global => self.global_load_errors.clear(),
+                            Scope::Project => self.project_load_errors.clear(),
+                        }
+                        self.merge_load_errors.clear();
+                        return Err(ConfigCommitError::PublishedButDirSyncFailed(format!(
+                            "configuration {} published on disk but parent directory durability sync failed ({first_err}; retry: {retry_err})",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        *self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)? = target_obj;
+        self.set_loaded_layer_raw(scope, Some(candidate_raw_json.to_owned()));
+        match scope {
+            Scope::Global => self.global_load_errors.clear(),
+            Scope::Project => self.project_load_errors.clear(),
+        }
+        self.merge_load_errors.clear();
+        Ok(())
+    }
+}
+
+/// R39-P0-06: Separates pre-publication configuration commit failures (disk file untouched)
+/// from post-rename parent-directory sync failures (candidate config IS already published on
+/// disk, so callers MUST preserve recovery markers and fence progression instead of discarding
+/// the transaction marker!).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigCommitError {
+    BeforePublish(String),
+    PublishedButDirSyncFailed(String),
+}
+
+impl ConfigCommitError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::BeforePublish(msg) | Self::PublishedButDirSyncFailed(msg) => msg,
+        }
+    }
+}
+
+impl AutoStore {
+    /// Computes the exact validated serialized JSON bytes that
+    /// [`Self::save_settings_preserving_unknown`] will write to disk WITHOUT
+    /// mutating `self` or touching the filesystem (R6-13).
+    pub fn preview_serialized_settings_json(
+        &self,
+        scope: Scope,
+        settings: &AutoSettings,
+        extra_unknown: &BTreeMap<String, Value>,
+    ) -> Result<String, String> {
+        let (_, raw_json) = self.prepare_frozen_candidate(scope, settings, extra_unknown)?;
+        Ok(raw_json)
+    }
+
+    fn build_validated_target_layer(
+        &self,
+        scope: Scope,
+        settings: &AutoSettings,
+        extra_unknown: &BTreeMap<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
+        let clean = settings.clone().sanitized();
+        let encoded = serde_json::to_value(&clean)
+            .map_err(|e| format!("serialize Auto Mode settings: {e}"))?;
+        let Some(obj) = encoded.as_object().cloned() else {
+            return Err("Auto Mode settings did not serialize to an object".to_owned());
+        };
+        let mut target_obj = match scope {
+            Scope::Global => obj,
+            Scope::Project => {
+                // Compute a minimal project delta against the effective global
+                // settings so unmodified global budgets/profiles are NOT frozen
+                // into `.goshcoder/auto.json` (S02).
+                let global_effective =
+                    merge_layers_to_settings(&self.global, None).unwrap_or_default();
+                let global_val = serde_json::to_value(&global_effective)
+                    .map_err(|e| format!("serialize global baseline: {e}"))?;
+                let empty_map = Map::new();
+                let global_obj = global_val.as_object().unwrap_or(&empty_map);
+                let mut delta = compute_project_delta_object(&obj, global_obj, "");
+                delta.insert("version".to_owned(), Value::from(SCHEMA_VERSION));
+                delta
+            }
+        };
+        let existing_layer = match scope {
+            Scope::Global => self.global.clone(),
+            Scope::Project => {
+                if self.project_path.is_none() {
+                    return Err("no project workspace is open".to_owned());
+                }
+                if !self.project_trusted {
+                    return Err(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    );
+                }
+                self.project.clone()
+            }
+        };
+        preserve_unknown_fields_recursive(&mut target_obj, &existing_layer, "");
+        for (k, v) in extra_unknown {
+            if !target_obj.contains_key(k)
+                && !is_known_schema_key("", k)
+                && !contains_forbidden_secret_fields(v)
+            {
+                target_obj.insert(k.clone(), v.clone());
+            }
+        }
+        // Validate merged result BEFORE mutating in-memory layers or writing disk.
+        let (cand_global, cand_project) = match scope {
+            Scope::Global => (&target_obj, self.project_trusted.then_some(&self.project)),
+            Scope::Project => (&self.global, Some(&target_obj)),
+        };
+        merge_layers_to_settings(cand_global, cand_project)
+            .map_err(|e| format!("updated Auto Mode settings failed validation: {e}"))?;
+        Ok(target_obj)
+    }
+
+    /// Saves [`AutoSettings`] into `scope`, recursively preserving both existing
+    /// unknown fields in that layer and any validated `extra_unknown` fields,
+    /// without resurrecting cleared known optional fields (S03) or materializing
+    /// unmodified global settings into a project override file (S02).
     pub fn save_settings_preserving_unknown(
         &mut self,
         scope: Scope,
         settings: &AutoSettings,
         extra_unknown: &BTreeMap<String, Value>,
     ) -> Result<(), String> {
-        let clean = settings.clone().sanitized();
-        let encoded = serde_json::to_value(&clean)
-            .map_err(|e| format!("serialize Auto Mode settings: {e}"))?;
-        let Some(mut obj) = encoded.as_object().cloned() else {
-            return Err("Auto Mode settings did not serialize to an object".to_owned());
-        };
-        let layer = self.layer_mut(scope)?;
-        // Preserve unknown forward-compatible fields that are not known schema keys.
-        for (k, v) in layer.iter() {
-            if !obj.contains_key(k) {
-                obj.insert(k.clone(), v.clone());
-            }
+        let target_obj = self.build_validated_target_layer(scope, settings, extra_unknown)?;
+        *self.layer_mut(scope)? = target_obj;
+        // S04: Clear ONLY the saved scope's loader errors (NEVER erase another scope's errors!).
+        match scope {
+            Scope::Global => self.global_load_errors.clear(),
+            Scope::Project => self.project_load_errors.clear(),
         }
-        for (k, v) in extra_unknown {
-            if !obj.contains_key(k) && !contains_forbidden_secret_fields(v) {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        *layer = obj;
+        self.merge_load_errors.clear();
         self.persist(scope)
+    }
+
+    /// Validates a candidate raw layer object against `scope` **100% IN MEMORY**
+    /// (zero disk writes, zero mutations to `self`), returning the merged
+    /// effective [`AutoSettings`] if valid (S06).
+    pub fn validate_layer_candidate_in_memory(
+        &self,
+        scope: Scope,
+        raw: &Map<String, Value>,
+    ) -> Result<AutoSettings, String> {
+        if scope == Scope::Project {
+            if self.project_path.is_none() {
+                return Err("no project workspace is open".to_owned());
+            }
+            if !self.project_trusted {
+                return Err(
+                    "project is not trusted; run /trust before modifying project Auto Mode settings"
+                        .to_owned(),
+                );
+            }
+        }
+        if let Some(v) = raw.get("version") {
+            let Some(ver) = v.as_u64() else {
+                return Err(format!("invalid non-integer schema version {v}"));
+            };
+            if ver > u64::from(SCHEMA_VERSION) {
+                return Err(format!(
+                    "unsupported schema version {ver} (maximum supported is {SCHEMA_VERSION})"
+                ));
+            }
+        }
+        let (cand_global, cand_project) = match scope {
+            Scope::Global => (raw, self.project_trusted.then_some(&self.project)),
+            Scope::Project => (&self.global, Some(raw)),
+        };
+        merge_layers_to_settings(cand_global, cand_project)
+            .map_err(|e| format!("candidate layer failed merged validation: {e}"))
+    }
+
+    /// Scoped mutation of ONLY the `git` section in the requested layer (`Global`
+    /// or `Project`) without touching profiles, budgets, or copying unmodified
+    /// global Git settings into project scope (S02).
+    pub fn edit_git_settings(
+        &mut self,
+        scope: Scope,
+        edit: impl FnOnce(&mut crate::git_auto::GitAutomationSettings) -> Result<(), String>,
+    ) -> Result<crate::git_auto::GitAutomationSettings, String> {
+        self.edit_git_settings_detailed(scope, edit)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::edit_git_settings`].
+    pub fn edit_git_settings_detailed(
+        &mut self,
+        scope: Scope,
+        edit: impl FnOnce(&mut crate::git_auto::GitAutomationSettings) -> Result<(), String>,
+    ) -> Result<crate::git_auto::GitAutomationSettings, ConfigCommitError> {
+        let mut git = self.layer_settings(scope).git;
+        edit(&mut git).map_err(ConfigCommitError::BeforePublish)?;
+        let clean_git = git.sanitized();
+        let encoded = serde_json::to_value(&clean_git).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize Git automation settings: {e}"))
+        })?;
+        let Some(mut git_obj) = encoded.as_object().cloned() else {
+            return Err(ConfigCommitError::BeforePublish(
+                "Git settings did not serialize to an object".to_owned(),
+            ));
+        };
+        let mut candidate_layer = match scope {
+            Scope::Global => self.global.clone(),
+            Scope::Project => {
+                if self.project_path.is_none() {
+                    return Err(ConfigCommitError::BeforePublish(
+                        "no project workspace is open".to_owned(),
+                    ));
+                }
+                if !self.project_trusted {
+                    return Err(ConfigCommitError::BeforePublish(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    ));
+                }
+                // S02: Compute a minimal delta relative to global Git settings so
+                // global repository authorizations and defaults are NEVER materialized
+                // into `.goshcoder/auto.json`!
+                let global_git = self.layer_settings(Scope::Global).git;
+                let global_git_val = serde_json::to_value(&global_git).map_err(|e| {
+                    ConfigCommitError::BeforePublish(format!("serialize global Git baseline: {e}"))
+                })?;
+                let empty_map = Map::new();
+                let global_git_obj = global_git_val.as_object().unwrap_or(&empty_map);
+                git_obj = compute_project_delta_object(&git_obj, global_git_obj, "git");
+                self.project.clone()
+            }
+        };
+        if let Some(existing_git) = candidate_layer.get("git").and_then(Value::as_object) {
+            preserve_unknown_fields_recursive(&mut git_obj, existing_git, "git");
+        }
+        candidate_layer.insert("version".to_owned(), Value::from(SCHEMA_VERSION));
+        if git_obj.is_empty() && scope == Scope::Project {
+            candidate_layer.remove("git");
+        } else {
+            candidate_layer.insert("git".to_owned(), Value::Object(git_obj));
+        }
+        self.validate_layer_candidate_in_memory(scope, &candidate_layer)
+            .map_err(ConfigCommitError::BeforePublish)?;
+        *self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)? = candidate_layer;
+        match scope {
+            Scope::Global => self.global_load_errors.clear(),
+            Scope::Project => self.project_load_errors.clear(),
+        }
+        self.merge_load_errors.clear();
+        self.persist_detailed(scope)?;
+        Ok(clean_git)
     }
 
     /// Replaces the raw JSON object for `scope` (used by validated backup rollback).
@@ -2409,13 +3001,13 @@ impl AutoStore {
         scope: Scope,
         raw: Map<String, Value>,
     ) -> Result<(), String> {
-        let (cand_global, cand_project) = match scope {
-            Scope::Global => (&raw, self.project_trusted.then_some(&self.project)),
-            Scope::Project => (&self.global, Some(&raw)),
-        };
-        merge_layers_to_settings(cand_global, cand_project)
-            .map_err(|e| format!("backup layer failed validation: {e}"))?;
+        self.validate_layer_candidate_in_memory(scope, &raw)?;
         *self.layer_mut(scope)? = raw;
+        match scope {
+            Scope::Global => self.global_load_errors.clear(),
+            Scope::Project => self.project_load_errors.clear(),
+        }
+        self.merge_load_errors.clear();
         self.persist(scope)
     }
 
@@ -2423,6 +3015,92 @@ impl AutoStore {
     /// in the requested scope layer and persists atomically.
     /// Rejects invalid values BEFORE mutating in-memory layers or writing to disk.
     pub fn set(&mut self, scope: Scope, key: &str, value: Value) -> Result<(), String> {
+        self.set_detailed(scope, key, value)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::set`] preserving `BeforePublish` vs
+    /// `PublishedButDirSyncFailed`.
+    pub fn set_detailed(
+        &mut self,
+        scope: Scope,
+        key: &str,
+        value: Value,
+    ) -> Result<(), ConfigCommitError> {
+        match scope {
+            Scope::Global if !self.global_load_errors.is_empty() => {
+                return Err(ConfigCommitError::BeforePublish(format!(
+                    "refusing to update global Auto Mode setting {key:?} over unreadable/oversized global layer: {}",
+                    self.global_load_errors.join("; ")
+                )));
+            }
+            Scope::Project if !self.project_load_errors.is_empty() => {
+                return Err(ConfigCommitError::BeforePublish(format!(
+                    "refusing to update project Auto Mode setting {key:?} over unreadable/oversized project layer: {}",
+                    self.project_load_errors.join("; ")
+                )));
+            }
+            _ => {}
+        }
+        let mut candidate_layer = match scope {
+            Scope::Global => self.global.clone(),
+            Scope::Project => {
+                if self.project_path.is_none() {
+                    return Err(ConfigCommitError::BeforePublish(
+                        "no project workspace is open".to_owned(),
+                    ));
+                }
+                if !self.project_trusted {
+                    return Err(ConfigCommitError::BeforePublish(
+                        "project is not trusted; run /trust before saving project Auto Mode settings"
+                            .to_owned(),
+                    ));
+                }
+                self.project.clone()
+            }
+        };
+        set_dotted(&mut candidate_layer, key, value).map_err(ConfigCommitError::BeforePublish)?;
+        // Validate merged result BEFORE mutating self or writing to disk.
+        let (cand_global, cand_project) = match scope {
+            Scope::Global => (
+                &candidate_layer,
+                self.project_trusted.then_some(&self.project),
+            ),
+            Scope::Project => (&self.global, Some(&candidate_layer)),
+        };
+        merge_layers_to_settings(cand_global, cand_project).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("invalid Auto Mode setting {key:?}: {e}"))
+        })?;
+        *self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)? = candidate_layer;
+        self.persist_detailed(scope)
+    }
+
+    /// R41A-P1-01: Prepares and validates a single dotted-key mutation in memory without mutating
+    /// `self` or writing to disk, returning the exact target layer map and frozen canonical JSON
+    /// bytes for [`Self::commit_frozen_candidate_checked_detailed`].
+    pub fn prepare_set_frozen_candidate(
+        &self,
+        scope: Scope,
+        key: &str,
+        value: Value,
+    ) -> Result<(Map<String, Value>, String), String> {
+        match scope {
+            Scope::Global if !self.global_load_errors.is_empty() => {
+                return Err(format!(
+                    "refusing to update global Auto Mode setting {key:?} over unreadable/oversized global layer: {}",
+                    self.global_load_errors.join("; ")
+                ));
+            }
+            Scope::Project if !self.project_load_errors.is_empty() => {
+                return Err(format!(
+                    "refusing to update project Auto Mode setting {key:?} over unreadable/oversized project layer: {}",
+                    self.project_load_errors.join("; ")
+                ));
+            }
+            _ => {}
+        }
         let mut candidate_layer = match scope {
             Scope::Global => self.global.clone(),
             Scope::Project => {
@@ -2439,7 +3117,6 @@ impl AutoStore {
             }
         };
         set_dotted(&mut candidate_layer, key, value)?;
-        // Validate merged result BEFORE mutating self or writing to disk.
         let (cand_global, cand_project) = match scope {
             Scope::Global => (
                 &candidate_layer,
@@ -2449,15 +3126,30 @@ impl AutoStore {
         };
         merge_layers_to_settings(cand_global, cand_project)
             .map_err(|e| format!("invalid Auto Mode setting {key:?}: {e}"))?;
-        *self.layer_mut(scope)? = candidate_layer;
-        self.persist(scope)
+        let raw_json = serde_json::to_string_pretty(&Value::Object(candidate_layer.clone()))
+            .map_err(|e| format!("serialize Auto Mode setting {key:?}: {e}"))?;
+        if raw_json.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "updated Auto Mode configuration ({} bytes) exceeds {MAX_CONFIG_BYTES}-byte limit",
+                raw_json.len()
+            ));
+        }
+        Ok((candidate_layer, raw_json))
     }
 
     /// Removes one dotted key from the requested scope layer.
     pub fn unset(&mut self, scope: Scope, key: &str) -> Result<(), String> {
-        let layer = self.layer_mut(scope)?;
+        self.unset_detailed(scope, key)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::unset`].
+    pub fn unset_detailed(&mut self, scope: Scope, key: &str) -> Result<(), ConfigCommitError> {
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         unset_dotted(layer, key);
-        self.persist(scope)
+        self.persist_detailed(scope)
     }
 
     /// Inserts or updates one named engineering profile in the requested scope.
@@ -2466,13 +3158,28 @@ impl AutoStore {
         scope: Scope,
         profile: EngineeringProfile,
     ) -> Result<EngineeringProfile, String> {
+        self.upsert_profile_detailed(scope, profile)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::upsert_profile`].
+    pub fn upsert_profile_detailed(
+        &mut self,
+        scope: Scope,
+        profile: EngineeringProfile,
+    ) -> Result<EngineeringProfile, ConfigCommitError> {
         let clean = profile.sanitized();
         if clean.name.is_empty() {
-            return Err("profile name must contain ASCII letters, digits, '-' or '_'".to_owned());
+            return Err(ConfigCommitError::BeforePublish(
+                "profile name must contain ASCII letters, digits, '-' or '_'".to_owned(),
+            ));
         }
-        let val = serde_json::to_value(&clean)
-            .map_err(|e| format!("serialize profile {:?}: {e}", clean.name))?;
-        let layer = self.layer_mut(scope)?;
+        let val = serde_json::to_value(&clean).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize profile {:?}: {e}", clean.name))
+        })?;
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         let profiles = layer
             .entry("profiles".to_owned())
             .or_insert_with(|| Value::Object(Map::new()));
@@ -2481,24 +3188,38 @@ impl AutoStore {
         }
         if let Some(map) = profiles.as_object_mut() {
             if !map.contains_key(&clean.name) && map.len() >= MAX_PROFILES {
-                return Err(format!("maximum of {MAX_PROFILES} profiles reached"));
+                return Err(ConfigCommitError::BeforePublish(format!(
+                    "maximum of {MAX_PROFILES} profiles reached"
+                )));
             }
             map.insert(clean.name.clone(), val);
         }
-        self.persist(scope)?;
+        self.persist_detailed(scope)?;
         Ok(clean)
     }
 
     /// Removes a named engineering profile from the requested scope.
     pub fn remove_profile(&mut self, scope: Scope, name: &str) -> Result<bool, String> {
+        self.remove_profile_detailed(scope, name)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::remove_profile`].
+    pub fn remove_profile_detailed(
+        &mut self,
+        scope: Scope,
+        name: &str,
+    ) -> Result<bool, ConfigCommitError> {
         let key = sanitize_profile_name(name);
-        let layer = self.layer_mut(scope)?;
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         let removed = layer
             .get_mut("profiles")
             .and_then(Value::as_object_mut)
             .is_some_and(|map| map.remove(&key).is_some());
         if removed {
-            self.persist(scope)?;
+            self.persist_detailed(scope)?;
         }
         Ok(removed)
     }
@@ -2506,29 +3227,59 @@ impl AutoStore {
     /// Adds a rubric mapping rule strictly inside the target scope layer
     /// without copying settings across Global and Project scopes.
     pub fn add_rubric_rule(&mut self, scope: Scope, rule: RubricRule) -> Result<(), String> {
-        let mut scope_settings = self.scope_only_settings(scope)?;
+        self.add_rubric_rule_detailed(scope, rule)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::add_rubric_rule`].
+    pub fn add_rubric_rule_detailed(
+        &mut self,
+        scope: Scope,
+        rule: RubricRule,
+    ) -> Result<(), ConfigCommitError> {
+        let mut scope_settings = self
+            .scope_only_settings(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         scope_settings.rubric.rules.push(rule);
         scope_settings.rubric = scope_settings.rubric.sanitized();
-        let rules_val = serde_json::to_value(&scope_settings.rubric.rules)
-            .map_err(|e| format!("serialize rubric rules: {e}"))?;
-        let layer = self.layer_mut(scope)?;
-        set_dotted(layer, "rubric.rules", rules_val)?;
-        self.persist(scope)
+        let rules_val = serde_json::to_value(&scope_settings.rubric.rules).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize rubric rules: {e}"))
+        })?;
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
+        set_dotted(layer, "rubric.rules", rules_val).map_err(ConfigCommitError::BeforePublish)?;
+        self.persist_detailed(scope)
     }
 
     /// Removes a rubric mapping rule by name strictly from the target scope layer.
     pub fn remove_rubric_rule(&mut self, scope: Scope, name: &str) -> Result<bool, String> {
-        let mut scope_settings = self.scope_only_settings(scope)?;
+        self.remove_rubric_rule_detailed(scope, name)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::remove_rubric_rule`].
+    pub fn remove_rubric_rule_detailed(
+        &mut self,
+        scope: Scope,
+        name: &str,
+    ) -> Result<bool, ConfigCommitError> {
+        let mut scope_settings = self
+            .scope_only_settings(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         let before = scope_settings.rubric.rules.len();
         scope_settings.rubric.rules.retain(|r| r.name != name);
         if scope_settings.rubric.rules.len() == before {
             return Ok(false);
         }
-        let rules_val = serde_json::to_value(&scope_settings.rubric.rules)
-            .map_err(|e| format!("serialize rubric rules: {e}"))?;
-        let layer = self.layer_mut(scope)?;
-        set_dotted(layer, "rubric.rules", rules_val)?;
-        self.persist(scope)?;
+        let rules_val = serde_json::to_value(&scope_settings.rubric.rules).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize rubric rules: {e}"))
+        })?;
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
+        set_dotted(layer, "rubric.rules", rules_val).map_err(ConfigCommitError::BeforePublish)?;
+        self.persist_detailed(scope)?;
         Ok(true)
     }
 
@@ -2540,7 +3291,19 @@ impl AutoStore {
         scope: Scope,
         bundle: &PortableAutoBundle,
     ) -> Result<usize, String> {
-        let mut scoped = self.scope_only_settings(scope)?;
+        self.import_bundle_detailed(scope, bundle)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::import_bundle`].
+    pub fn import_bundle_detailed(
+        &mut self,
+        scope: Scope,
+        bundle: &PortableAutoBundle,
+    ) -> Result<usize, ConfigCommitError> {
+        let mut scoped = self
+            .scope_only_settings(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         let mut count = 0usize;
         for (name, profile) in &bundle.profiles {
             if scoped.profiles.len() >= MAX_PROFILES && !scoped.profiles.contains_key(name) {
@@ -2554,25 +3317,32 @@ impl AutoStore {
         scoped.audit = bundle.audit.clone().sanitized();
         scoped.escalation = bundle.escalation.clone().sanitized();
 
-        let profiles_val = serde_json::to_value(&scoped.profiles)
-            .map_err(|e| format!("serialize imported profiles: {e}"))?;
-        let rubric_val = serde_json::to_value(&scoped.rubric)
-            .map_err(|e| format!("serialize imported rubric: {e}"))?;
-        let rotation_val = serde_json::to_value(&scoped.rotation)
-            .map_err(|e| format!("serialize imported rotation: {e}"))?;
-        let audit_val = serde_json::to_value(&scoped.audit)
-            .map_err(|e| format!("serialize imported audit: {e}"))?;
-        let escalation_val = serde_json::to_value(&scoped.escalation)
-            .map_err(|e| format!("serialize imported escalation: {e}"))?;
+        let profiles_val = serde_json::to_value(&scoped.profiles).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize imported profiles: {e}"))
+        })?;
+        let rubric_val = serde_json::to_value(&scoped.rubric).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize imported rubric: {e}"))
+        })?;
+        let rotation_val = serde_json::to_value(&scoped.rotation).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize imported rotation: {e}"))
+        })?;
+        let audit_val = serde_json::to_value(&scoped.audit).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize imported audit: {e}"))
+        })?;
+        let escalation_val = serde_json::to_value(&scoped.escalation).map_err(|e| {
+            ConfigCommitError::BeforePublish(format!("serialize imported escalation: {e}"))
+        })?;
 
-        let layer = self.layer_mut(scope)?;
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         layer.insert("version".to_owned(), json!(SCHEMA_VERSION));
         layer.insert("profiles".to_owned(), profiles_val);
         layer.insert("rubric".to_owned(), rubric_val);
         layer.insert("rotation".to_owned(), rotation_val);
         layer.insert("audit".to_owned(), audit_val);
         layer.insert("escalation".to_owned(), escalation_val);
-        self.persist(scope)?;
+        self.persist_detailed(scope)?;
         Ok(count)
     }
 
@@ -2596,9 +3366,17 @@ impl AutoStore {
 
     /// Clears all overrides in the requested scope (deleting the file if Project).
     pub fn clear(&mut self, scope: Scope) -> Result<(), String> {
-        let layer = self.layer_mut(scope)?;
+        self.clear_detailed(scope)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed-publication variant of [`Self::clear`].
+    pub fn clear_detailed(&mut self, scope: Scope) -> Result<(), ConfigCommitError> {
+        let layer = self
+            .layer_mut(scope)
+            .map_err(ConfigCommitError::BeforePublish)?;
         layer.clear();
-        self.persist(scope)
+        self.persist_detailed(scope)
     }
 
     /// Lists all keys present in the project layer for UI origin hints.
@@ -2626,34 +3404,104 @@ impl AutoStore {
         }
     }
 
-    fn persist(&self, scope: Scope) -> Result<(), String> {
-        let (path, layer, mode) = match scope {
-            Scope::Global => (&self.global_path, &self.global, 0o600),
+    fn persist(&mut self, scope: Scope) -> Result<(), String> {
+        self.persist_detailed(scope)
+            .map_err(ConfigCommitError::into_message)
+    }
+
+    /// R42A-07: Typed configuration persistence preserving `BeforePublish` vs
+    /// `PublishedButDirSyncFailed` across BOTH atomic writes AND empty project-file removal,
+    /// while updating `loaded_*_raw` on published disk bytes.
+    pub fn persist_detailed(&mut self, scope: Scope) -> Result<(), ConfigCommitError> {
+        let (path, encoded_opt, mode) = match scope {
+            Scope::Global => {
+                let encoded = serde_json::to_string_pretty(&Value::Object(self.global.clone()))
+                    .map_err(|e| {
+                        ConfigCommitError::BeforePublish(format!(
+                            "encode {}: {e}",
+                            self.global_path.display()
+                        ))
+                    })?;
+                (self.global_path.clone(), Some(encoded), 0o600)
+            }
             Scope::Project => {
-                let path = self
-                    .project_path
-                    .as_ref()
-                    .ok_or_else(|| "no project workspace is open".to_owned())?;
-                (path, &self.project, 0o644)
+                let path = self.project_path.clone().ok_or_else(|| {
+                    ConfigCommitError::BeforePublish("no project workspace is open".to_owned())
+                })?;
+                if self.project.is_empty() {
+                    (path, None, 0o644)
+                } else {
+                    let encoded =
+                        serde_json::to_string_pretty(&Value::Object(self.project.clone()))
+                            .map_err(|e| {
+                                ConfigCommitError::BeforePublish(format!(
+                                    "encode {}: {e}",
+                                    path.display()
+                                ))
+                            })?;
+                    (path, Some(encoded), 0o644)
+                }
             }
         };
-        if scope == Scope::Project && layer.is_empty() {
+        let Some(encoded) = encoded_opt else {
             if path.exists() {
-                fs::remove_file(path)
-                    .map_err(|e| format!("remove empty {}: {e}", path.display()))?;
+                fs::remove_file(&path).map_err(|e| {
+                    ConfigCommitError::BeforePublish(format!(
+                        "remove empty {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if let Err(first_err) = config::sync_parent_dir_for_path(&path)
+                    && let Err(retry_err) = config::sync_parent_dir_for_path(&path)
+                {
+                    self.set_loaded_layer_raw(scope, None);
+                    return Err(ConfigCommitError::PublishedButDirSyncFailed(format!(
+                        "removed empty configuration {} on disk but parent directory durability sync failed ({first_err}; retry: {retry_err})",
+                        path.display()
+                    )));
+                }
             }
+            self.set_loaded_layer_raw(scope, None);
             return Ok(());
-        }
+        };
         if scope == Scope::Global
             && let Some(parent) = path.parent()
         {
-            ensure_private_dir(parent)
-                .map_err(|e| format!("create directory {}: {e}", parent.display()))?;
+            ensure_private_dir(parent).map_err(|e| {
+                ConfigCommitError::BeforePublish(format!(
+                    "create directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
-        let encoded = serde_json::to_vec_pretty(&Value::Object(layer.clone()))
-            .map_err(|e| format!("encode {}: {e}", path.display()))?;
-        config::atomic_write(path, &encoded, mode)
-            .map_err(|e| format!("write {}: {e}", path.display()))
+        // R3-03: Enforce the reader's 512 KiB limit BEFORE replacing the existing file!
+        if encoded.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigCommitError::BeforePublish(format!(
+                "refusing to write {}: encoded configuration is {} bytes (exceeds {MAX_CONFIG_BYTES}-byte limit)",
+                path.display(),
+                encoded.len()
+            )));
+        }
+        match config::atomic_write_checked(&path, encoded.as_bytes(), mode) {
+            Ok(()) => {
+                self.set_loaded_layer_raw(scope, Some(encoded));
+                Ok(())
+            }
+            Err(config::AtomicWriteError::BeforePublish(e)) => Err(
+                ConfigCommitError::BeforePublish(format!("write {}: {e}", path.display())),
+            ),
+            Err(config::AtomicWriteError::AfterPublishDirSync(first_err)) => {
+                if let Err(retry_err) = config::sync_parent_dir_for_path(&path) {
+                    self.set_loaded_layer_raw(scope, Some(encoded));
+                    return Err(ConfigCommitError::PublishedButDirSyncFailed(format!(
+                        "configuration {} published on disk but parent directory durability sync failed ({first_err}; retry: {retry_err})",
+                        path.display()
+                    )));
+                }
+                self.set_loaded_layer_raw(scope, Some(encoded));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2689,65 +3537,559 @@ fn merge_layers_to_settings(
         .map_err(|e| e.to_string())
 }
 
-fn read_layer(path: &Path, warnings: &mut Vec<String>) -> Map<String, Value> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Map::new();
+fn read_layer_with_raw(
+    path: &Path,
+    warnings: &mut Vec<String>,
+    load_errors: &mut Vec<String>,
+) -> (Map<String, Value>, Option<String>) {
+    // S04: Distinguish truly absent files (`NotFound`) from permission / IO errors!
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (Map::new(), None),
+        Err(err) => {
+            let msg = format!("could not inspect {}: {err}", path.display());
+            warnings.push(msg.clone());
+            load_errors.push(msg);
+            return (Map::new(), None);
+        }
     };
     if meta.len() > MAX_CONFIG_BYTES as u64 {
-        warnings.push(format!(
+        let msg = format!(
             "ignored {}: exceeds {MAX_CONFIG_BYTES} bytes",
             path.display()
-        ));
-        return Map::new();
+        );
+        warnings.push(msg.clone());
+        load_errors.push(msg);
+        return (Map::new(), None);
     }
-    let Ok(bytes) = fs::read(path) else {
-        warnings.push(format!("could not read {}", path.display()));
-        return Map::new();
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = format!("could not read {}: {err}", path.display());
+            warnings.push(msg.clone());
+            load_errors.push(msg);
+            return (Map::new(), None);
+        }
     };
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        warnings.push(format!("ignored empty {}", path.display()));
+    let raw_utf8 = std::str::from_utf8(&bytes).ok().map(str::to_owned);
+    (
+        parse_layer_bytes(path, &bytes, warnings, load_errors),
+        raw_utf8,
+    )
+}
+
+fn parse_layer_bytes(
+    path: &Path,
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+    load_errors: &mut Vec<String>,
+) -> Map<String, Value> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        let msg = format!(
+            "ignored {}: exceeds {MAX_CONFIG_BYTES} bytes",
+            path.display()
+        );
+        warnings.push(msg.clone());
+        load_errors.push(msg);
         return Map::new();
     }
-    match serde_json::from_slice::<Value>(&bytes) {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        let msg = format!("ignored empty {}", path.display());
+        warnings.push(msg.clone());
+        load_errors.push(msg);
+        return Map::new();
+    }
+    match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(map)) => {
-            if let Some(ver) = map.get("version").and_then(Value::as_u64)
-                && ver > u64::from(SCHEMA_VERSION)
-            {
-                warnings.push(format!(
-                    "ignored {}: unsupported schema version {ver} (maximum supported is {SCHEMA_VERSION}); staying safely in Manual defaults",
-                    path.display()
-                ));
-                return Map::new();
+            // S04: Validate `version` type strictly BEFORE any migration!
+            if let Some(ver_val) = map.get("version") {
+                match ver_val.as_u64() {
+                    Some(ver) if ver > u64::from(SCHEMA_VERSION) => {
+                        let msg = format!(
+                            "ignored {}: unsupported schema version {ver} (maximum supported is {SCHEMA_VERSION}); staying safely in Manual defaults",
+                            path.display()
+                        );
+                        warnings.push(msg.clone());
+                        load_errors.push(msg);
+                        return Map::new();
+                    }
+                    Some(_) => {}
+                    None => {
+                        let msg = format!(
+                            "ignored {}: invalid non-integer schema version {ver_val}; staying safely in Manual defaults",
+                            path.display()
+                        );
+                        warnings.push(msg.clone());
+                        load_errors.push(msg);
+                        return Map::new();
+                    }
+                }
             }
             if let Err(err) = merge_layers_to_settings(&map, None) {
-                warnings.push(format!(
+                let msg = format!(
                     "ignored invalid Auto Mode settings in {} ({err}); staying safely in Manual defaults",
                     path.display()
-                ));
+                );
+                warnings.push(msg.clone());
+                load_errors.push(msg);
                 return Map::new();
             }
             map
         }
         Ok(_) => {
-            warnings.push(format!(
-                "ignored {}: root must be a JSON object",
-                path.display()
-            ));
+            let msg = format!("ignored {}: root must be a JSON object", path.display());
+            warnings.push(msg.clone());
+            load_errors.push(msg);
             Map::new()
         }
         Err(err) => {
-            warnings.push(format!("ignored malformed {}: {err}", path.display()));
+            let msg = format!("ignored malformed {}: {err}", path.display());
+            warnings.push(msg.clone());
+            load_errors.push(msg);
             Map::new()
         }
     }
 }
 
-/// Recursively deep-merges `overlay` onto `base` for nested config sections
-/// (`decision`, `summarizer`, `profiles`, `rubric`, `rotation`, `audit`,
-/// `escalation`, `budgets`), preserving sibling keys (such as global spend caps
-/// when a trusted project overrides only a call limit).
-fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
-    const DEEP_KEYS: [&str; 11] = [
+/// Returns true when `(path, key)` is a known schema field (including optional
+/// `skip_serializing_if` keys) so clearing an optional field never resurrects
+/// its prior value, while genuinely unknown forward-compatible keys ARE preserved (S03).
+fn is_known_schema_key(path: &str, key: &str) -> bool {
+    match path {
+        "" => matches!(
+            key,
+            "version"
+                | "mode"
+                | "decision"
+                | "summarizer"
+                | "profiles"
+                | "rubric"
+                | "rotation"
+                | "audit"
+                | "escalation"
+                | "budgets"
+                | "rateLimitRecovery"
+                | "defaultProfile"
+                | "nonInteractive"
+                | "backgroundMaxWaitSeconds"
+                | "preset"
+                | "git"
+                | "failover"
+                | "missionScope"
+                | "maxHardeningContinuationTurns"
+        ),
+        "missionScope" => matches!(
+            key,
+            "policy"
+                | "onScopeExpansion"
+                | "allowRelatedCorrectiveWork"
+                | "allowBoundedImprovements"
+                | "useJevForAmbiguousScope"
+                | "defaultRoadmapPaths"
+                | "defaultExclusions"
+        ),
+        "decision" => matches!(
+            key,
+            "provider"
+                | "surface"
+                | "model"
+                | "auth"
+                | "endpoint"
+                | "timeoutSeconds"
+                | "maxRetries"
+                | "cacheEnabled"
+                | "longContext"
+                | "maxDecisionsPerTask"
+                | "maxDecisionsPerSession"
+                | "maxDecisionSpendUsd"
+                | "decisionCooldownSeconds"
+                | "onFailure"
+                | "conservativeFallbackProfile"
+                | "minConfidence"
+                | "minProfileSwitchConfidence"
+                | "minContextRotationConfidence"
+                | "minAuditConfidence"
+                | "minEscalationConfidence"
+        ),
+        "summarizer" => matches!(
+            key,
+            "enabled"
+                | "provider"
+                | "model"
+                | "auth"
+                | "thinking"
+                | "timeoutSeconds"
+                | "maxRetries"
+                | "maxInputTokens"
+                | "maxOutputTokens"
+                | "maxCallsPerTask"
+                | "maxCallsPerSession"
+                | "maxSpendUsd"
+                | "onFailure"
+        ),
+        "profiles.*" => matches!(
+            key,
+            "name"
+                | "role"
+                | "description"
+                | "enabled"
+                | "executor"
+                | "advisorEnabled"
+                | "advisorPolicy"
+                | "advisor"
+                | "advisorMaxPerTask"
+                | "advisorFallback"
+                | "advisorTimeoutSeconds"
+                | "advisorRetries"
+                | "advisorRetryOnTimeout"
+                | "advisorOnUnavailable"
+                | "allowArbitratorAsSubstituteAdvisor"
+                | "arbitratorEnabled"
+                | "arbitrator"
+                | "arbitratorMaxPerTask"
+                | "arbitratorMaySubstituteAdvisor"
+                | "ralphEnabled"
+                | "ralphMaxIterations"
+                | "ralphReflectEvery"
+                | "contextPolicy"
+                | "verificationRequired"
+                | "readOnly"
+                | "budget"
+                | "fallbackProfiles"
+                | "allowBillingChangeOnFallback"
+        ),
+        "profiles.*.budget" => matches!(key, "maxCalls" | "maxTokens" | "maxSpendUsd"),
+        "profiles.*.executor"
+        | "profiles.*.advisor"
+        | "profiles.*.advisorFallback"
+        | "profiles.*.arbitrator"
+        | "failover.approvedFallbackModels[]"
+        | "failover.roleOverrides.*.approvedFallbacks[]"
+        | "failover.profileOverrides.*.approvedExecutorFallbacks[]"
+        | "failover.profileOverrides.*.approvedAdvisorFallbacks[]"
+        | "failover.profileOverrides.*.approvedArbitratorFallbacks[]" => {
+            matches!(key, "provider" | "model" | "thinking" | "auth")
+        }
+        "rotation" => matches!(
+            key,
+            "enabled"
+                | "rotateAtPercent"
+                | "hardRotateAtPercent"
+                | "minTurnsBetweenRotations"
+                | "minMinutesBetweenRotations"
+                | "preserveRecentMessages"
+                | "includeHandoverSummary"
+                | "archiveSession"
+        ),
+        "rateLimitRecovery" => matches!(
+            key,
+            "enabled"
+                | "maxRetries"
+                | "initialBackoffSeconds"
+                | "maxBackoffSeconds"
+                | "respectRetryAfter"
+                | "maxTotalWaitSeconds"
+                | "autoContinueAfterWait"
+                | "neverFallbackToMetered"
+        ),
+        "rubric" => matches!(
+            key,
+            "defaultProfile"
+                | "rules"
+                | "allowMultiPhase"
+                | "allowAutomaticProfileSwitching"
+                | "allowAutomaticContextRotation"
+                | "allowAutomaticAudit"
+                | "allowAutomaticSpecialistEscalation"
+                | "allowAutomaticMeteredApiFallback"
+                | "allowAutomaticBillingChange"
+        ),
+        "rubric.rules[]" | "rubric.rules.*" => matches!(
+            key,
+            "name"
+                | "categories"
+                | "minComplexity"
+                | "maxComplexity"
+                | "minRisk"
+                | "maxRisk"
+                | "projectTypes"
+                | "targetProfile"
+                | "requireAdvisor"
+                | "requireRalph"
+                | "contextStrategy"
+                | "requireAudit"
+                | "escalationProfile"
+        ),
+        "audit" => matches!(
+            key,
+            "enabled"
+                | "twoStageIndependent"
+                | "auditProfile"
+                | "hardeningProfile"
+                | "returnProfile"
+                | "everyNRalphIterations"
+                | "everyNSubstantiveTurns"
+                | "everyNMinutes"
+                | "onMilestoneCompletion"
+                | "onReleaseReadiness"
+                | "maxAuditsPerTask"
+                | "maxHardeningCycles"
+                | "minMinutesBetweenAudits"
+                | "minChangedFilesForPeriodicAudit"
+                | "requireAdvisorReview"
+        ),
+        "escalation" => matches!(
+            key,
+            "enabled"
+                | "specialistProfile"
+                | "consecutiveFailuresThreshold"
+                | "unproductiveTurnsThreshold"
+                | "maxEscalationsPerTask"
+                | "cooldownTurns"
+        ),
+        "budgets" => matches!(
+            key,
+            "executor"
+                | "advisor"
+                | "arbitrator"
+                | "decisionEngine"
+                | "summarizer"
+                | "specialist"
+                | "audits"
+                | "totalTask"
+                | "onExhausted"
+        ),
+        "budgets.executor"
+        | "budgets.advisor"
+        | "budgets.arbitrator"
+        | "budgets.decisionEngine"
+        | "budgets.summarizer"
+        | "budgets.specialist"
+        | "budgets.audits"
+        | "budgets.totalTask" => matches!(key, "maxCalls" | "maxTokens" | "maxSpendUsd"),
+        "git" => matches!(
+            key,
+            "mode"
+                | "triggers"
+                | "checkpointOnRalphIteration"
+                | "checkpointOnVerifiedMilestone"
+                | "checkpointOnCorrectiveWork"
+                | "checkpointOnHardeningComplete"
+                | "checkpointOnContextRotation"
+                | "allowUnverifiedLocalCheckpoints"
+                | "allowIntermediateLocalCheckpoints"
+                | "scanForSecrets"
+                | "secretScanning"
+                | "preserveDirtyWorktree"
+                | "requireCleanUserWorktree"
+                | "blockOnAmbiguousOwnership"
+                | "publishCadence"
+                | "allowHardeningFastForward"
+                | "commandTimeoutSeconds"
+                | "authorizedRepositories"
+        ),
+        "git.triggers" => matches!(
+            key,
+            "ralphIteration"
+                | "verifiedMilestone"
+                | "correctiveWork"
+                | "hardeningComplete"
+                | "contextRotation"
+        ),
+        "git.authorizedRepositories[]" => matches!(
+            key,
+            "repoId"
+                | "repoRoot"
+                | "remoteName"
+                | "remoteUrl"
+                | "destinationBranch"
+                | "allowPublish"
+                | "allowHardeningFastForward"
+                | "requireVerification"
+                | "requireAdvisorApproval"
+                | "authorizedAtMs"
+        ),
+        "failover" => matches!(
+            key,
+            "strategy"
+                | "billingPolicy"
+                | "restorationPolicy"
+                | "requireProviderFamilyDiversity"
+                | "minCapabilityTier"
+                | "minAuditCapabilityTier"
+                | "maxFailoverAttemptsPerTask"
+                | "minHoldBeforeRestoreSeconds"
+                | "antiFlappingMinHoldSeconds"
+                | "availabilityProbeIntervalSeconds"
+                | "defaultCooldownSeconds"
+                | "jevUnavailablePolicy"
+                | "authorizedMeteredProviders"
+                | "approvedFallbackModels"
+                | "roleOverrides"
+                | "profileOverrides"
+        ),
+        "failover.roleOverrides.*" => matches!(
+            key,
+            "strategy" | "billingPolicy" | "minCapabilityTier" | "approvedFallbacks"
+        ),
+        "failover.profileOverrides.*" => matches!(
+            key,
+            "strategy"
+                | "billingPolicy"
+                | "requireProviderFamilyDiversity"
+                | "minCapabilityTier"
+                | "approvedExecutorFallbacks"
+                | "approvedAdvisorFallbacks"
+                | "approvedArbitratorFallbacks"
+        ),
+        _ => false,
+    }
+}
+
+/// True when `path` is a user-editable dynamic map (deleting an entry must NOT
+/// resurrect it as an "unknown key").
+fn is_dynamic_map_path(path: &str) -> bool {
+    matches!(
+        path,
+        "profiles" | "failover.roleOverrides" | "failover.profileOverrides"
+    )
+}
+
+fn child_schema_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else if is_dynamic_map_path(parent) {
+        format!("{parent}.*")
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+/// Recursively preserves genuinely unknown forward-compatible fields from
+/// `existing` into `new_obj` (including inside nested objects AND arrays of
+/// objects) without resurrecting intentionally cleared optional schema keys or
+/// deleted dynamic map entries (S03).
+fn preserve_unknown_fields_recursive(
+    new_obj: &mut Map<String, Value>,
+    existing: &Map<String, Value>,
+    path: &str,
+) {
+    for (k, existing_val) in existing {
+        if let Some(new_val) = new_obj.get_mut(k) {
+            let child_path = child_schema_path(path, k);
+            match (new_val, existing_val) {
+                (Value::Object(new_child), Value::Object(existing_child)) => {
+                    preserve_unknown_fields_recursive(new_child, existing_child, &child_path);
+                }
+                (Value::Array(new_arr), Value::Array(existing_arr)) => {
+                    let elem_path = format!("{child_path}[]");
+                    let new_arr_snapshot = new_arr.clone();
+                    for (idx, new_elem) in new_arr.iter_mut().enumerate() {
+                        if let Value::Object(new_elem_obj) = new_elem {
+                            // S03: Match object arrays strictly by unambiguous composite keys
+                            // (never ambiguous single-field `model` or positional fallback that
+                            // could attach unknown fields to a reordered/unrelated item!).
+                            let matched_existing = if child_path == "git.authorizedRepositories" {
+                                existing_arr.iter().filter_map(Value::as_object).find(|ex| {
+                                    ["repoId", "remoteName", "destinationBranch"].iter().all(
+                                        |id_k| {
+                                            new_elem_obj
+                                                .get(*id_k)
+                                                .is_some_and(|nv| ex.get(*id_k) == Some(nv))
+                                        },
+                                    )
+                                })
+                            } else if child_path == "failover.approvedFallbackModels"
+                                || child_path.ends_with(".approvedFallbacks")
+                                || child_path.ends_with(".approvedExecutorFallbacks")
+                                || child_path.ends_with(".approvedAdvisorFallbacks")
+                                || child_path.ends_with(".approvedArbitratorFallbacks")
+                            {
+                                existing_arr.iter().filter_map(Value::as_object).find(|ex| {
+                                    new_elem_obj
+                                        .get("provider")
+                                        .is_some_and(|nv| ex.get("provider") == Some(nv))
+                                        && new_elem_obj
+                                            .get("model")
+                                            .is_some_and(|nv| ex.get("model") == Some(nv))
+                                        && new_elem_obj.get("thinking") == ex.get("thinking")
+                                        && new_elem_obj.get("auth") == ex.get("auth")
+                                })
+                            } else if child_path == "rubric.rules" {
+                                // R6-22 + R7-23: Require strict 1-to-1 bijection across BOTH
+                                // `existing_arr` AND `new_arr` using the ACTUAL serialized
+                                // `RubricRule` composite identity fields so two newly duplicated
+                                // rules can NEVER both inherit one predecessor's unknown fields!
+                                const RUBRIC_ID_KEYS: &[&str] = &[
+                                    "name",
+                                    "categories",
+                                    "minComplexity",
+                                    "maxComplexity",
+                                    "minRisk",
+                                    "maxRisk",
+                                    "projectTypes",
+                                    "targetProfile",
+                                ];
+                                let new_same_id_count = new_arr_snapshot
+                                    .iter()
+                                    .filter_map(Value::as_object)
+                                    .filter(|cand| {
+                                        RUBRIC_ID_KEYS
+                                            .iter()
+                                            .all(|id_k| new_elem_obj.get(*id_k) == cand.get(*id_k))
+                                    })
+                                    .count();
+                                let matches: Vec<&Map<String, Value>> = existing_arr
+                                    .iter()
+                                    .filter_map(Value::as_object)
+                                    .filter(|ex| {
+                                        RUBRIC_ID_KEYS
+                                            .iter()
+                                            .all(|id_k| new_elem_obj.get(*id_k) == ex.get(*id_k))
+                                    })
+                                    .collect();
+                                (new_same_id_count == 1 && matches.len() == 1).then(|| matches[0])
+                            } else {
+                                let matches: Vec<&Map<String, Value>> = existing_arr
+                                    .iter()
+                                    .filter_map(Value::as_object)
+                                    .filter(|ex| {
+                                        new_elem_obj
+                                            .get("name")
+                                            .is_some_and(|nv| ex.get("name") == Some(nv))
+                                    })
+                                    .collect();
+                                (matches.len() == 1).then(|| matches[0])
+                            };
+                            let _ = idx;
+                            if let Some(ex_obj) = matched_existing {
+                                preserve_unknown_fields_recursive(new_elem_obj, ex_obj, &elem_path);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !is_dynamic_map_path(path)
+            && !is_known_schema_key(path, k)
+            && !contains_forbidden_secret_fields(existing_val)
+        {
+            new_obj.insert(k.clone(), existing_val.clone());
+        }
+    }
+}
+
+/// Computes a minimal project-layer delta object relative to `global_obj` so
+/// saving project settings never materializes unmodified global budgets,
+/// profiles, or policies into `.goshcoder/auto.json` (S02), AND emits explicit
+/// `null` overrides when the project intentionally clears an optional property
+/// inherited from global scope (S03).
+fn compute_project_delta_object(
+    desired: &Map<String, Value>,
+    global: &Map<String, Value>,
+    path: &str,
+) -> Map<String, Value> {
+    const DEEP_TOP: [&str; 12] = [
         "decision",
         "summarizer",
         "profiles",
@@ -2759,8 +4101,83 @@ fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
         "rateLimitRecovery",
         "git",
         "failover",
+        "missionScope",
+    ];
+    let mut delta = Map::new();
+    for (k, desired_val) in desired {
+        if path.is_empty() && k == "version" {
+            continue;
+        }
+        match global.get(k) {
+            Some(global_val) if global_val == desired_val => {
+                // Identical to global baseline: inherit from global rather than duplicating.
+            }
+            Some(Value::Object(global_child)) if desired_val.is_object() => {
+                // S02/S03: Recurse into BOTH top-level sections AND individual `profiles.<name>`
+                // objects so project overrides write minimal per-field deltas and emit explicit
+                // `null` markers when clearing inherited optional profile properties (budgets,
+                // auth pins, advisor, arbitrator)!
+                let can_recurse = if path.is_empty() {
+                    DEEP_TOP.contains(&k.as_str())
+                } else {
+                    true
+                };
+                if can_recurse {
+                    let child_path = child_schema_path(path, k);
+                    let child_delta = compute_project_delta_object(
+                        desired_val.as_object().expect("checked"),
+                        global_child,
+                        &child_path,
+                    );
+                    if !child_delta.is_empty() {
+                        delta.insert(k.clone(), Value::Object(child_delta));
+                    }
+                } else {
+                    delta.insert(k.clone(), desired_val.clone());
+                }
+            }
+            _ => {
+                delta.insert(k.clone(), desired_val.clone());
+            }
+        }
+    }
+    // S03: If a known optional field exists in global (`Some(...)`) and was
+    // explicitly cleared (`None` / omitted) in the project draft, record an
+    // explicit `null` override so merging clears the inherited global property!
+    if !is_dynamic_map_path(path) {
+        for (k, global_val) in global {
+            if !desired.contains_key(k) && !global_val.is_null() && is_known_schema_key(path, k) {
+                delta.insert(k.clone(), Value::Null);
+            }
+        }
+    }
+    delta
+}
+
+/// Recursively deep-merges `overlay` onto `base` for nested config sections
+/// (`decision`, `summarizer`, `profiles`, `rubric`, `rotation`, `audit`,
+/// `escalation`, `budgets`), preserving sibling keys (such as global spend caps
+/// when a trusted project overrides only a call limit).
+fn merge_layer(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
+    const DEEP_KEYS: [&str; 12] = [
+        "decision",
+        "summarizer",
+        "profiles",
+        "rubric",
+        "rotation",
+        "audit",
+        "escalation",
+        "budgets",
+        "rateLimitRecovery",
+        "git",
+        "failover",
+        "missionScope",
     ];
     for (key, value) in overlay {
+        if value.is_null() {
+            base.remove(key);
+            continue;
+        }
         if DEEP_KEYS.contains(&key.as_str())
             && let (Some(Value::Object(base_sub)), Value::Object(overlay_sub)) =
                 (base.get_mut(key), value)
@@ -2778,6 +4195,10 @@ fn merge_objects_recursive(
     depth_remaining: usize,
 ) {
     for (key, value) in overlay {
+        if value.is_null() {
+            base.remove(key);
+            continue;
+        }
         if depth_remaining > 0
             && let (Some(Value::Object(base_child)), Value::Object(overlay_child)) =
                 (base.get_mut(key), value)
@@ -2790,11 +4211,19 @@ fn merge_objects_recursive(
 }
 
 fn migrate_config_object(mut obj: Map<String, Value>) -> Map<String, Value> {
-    let ver = obj.get("version").and_then(Value::as_u64).unwrap_or(0);
-    if ver < u64::from(SCHEMA_VERSION) {
-        // Seamlessly migrate v0/v1 (2.3.x) configurations to v2 while preserving
-        // every existing setting, profile, rubric, budget, and unknown field.
-        obj.insert("version".to_owned(), json!(SCHEMA_VERSION));
+    // S04: Only migrate absent or valid integer versions < SCHEMA_VERSION; never
+    // silently overwrite a malformed non-integer `version` value!
+    match obj.get("version") {
+        None => {
+            obj.insert("version".to_owned(), json!(SCHEMA_VERSION));
+        }
+        Some(v) => {
+            if let Some(ver) = v.as_u64()
+                && ver < u64::from(SCHEMA_VERSION)
+            {
+                obj.insert("version".to_owned(), json!(SCHEMA_VERSION));
+            }
+        }
     }
     obj
 }

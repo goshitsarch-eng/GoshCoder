@@ -2218,12 +2218,20 @@ fn v233_bounded_mandatory_review_respects_max_revision_rounds() {
         "exhausted revision rounds must pause explicitly:\n{err}"
     );
     let total_adv = adv_calls.load(Ordering::SeqCst);
-    assert!(
-        total_adv <= 3,
-        "mandatory audit review MUST be bounded by maxRevisionRounds=2 (got {total_adv} advisor calls)"
+    assert_eq!(
+        total_adv, 2,
+        "mandatory audit review MUST execute EXACTLY 2 revision rounds bounded by maxRevisionRounds=2 (got {total_adv} advisor calls)"
     );
     let st = sb.read_auto_state();
     assert_eq!(st["paused"].as_bool(), Some(true));
+    let pause_reason = st["pauseReason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        pause_reason.contains("arbitration #1") || pause_reason.contains("standoff"),
+        "expected pauseReason to document bounded standoff/arbitration escalation (not an unrelated advisor failure), got: {pause_reason:?}"
+    );
 }
 
 // ===========================================================================
@@ -2499,8 +2507,13 @@ fn v233_background_job_failure_and_session_restart_during_hardening() {
     )
     .unwrap();
 
-    // Inspecting status after restart reconciles the dead PID WITHOUT fabricating `passed`
-    // and WITHOUT duplicating `bg-1`!
+    // Write-capable startup (`auto history`) reconciles the dead PID WITHOUT fabricating `passed`
+    // and WITHOUT duplicating `bg-1`, while read-only `auto status` reports the reconciled state!
+    let (ok_rec, _, err_rec) = sb.run_cli(&["auto", "history"], &[]);
+    assert!(
+        ok_rec,
+        "auto history restart reconciliation failed: {err_rec}"
+    );
     let (ok_st, out_st, err_st) = sb.run_cli(&["auto", "status"], &[]);
     assert!(ok_st, "auto status after restart failed: {err_st}");
     assert!(out_st.contains("Persisted lifecycle phase: Hardening"));

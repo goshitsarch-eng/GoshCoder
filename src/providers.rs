@@ -1702,6 +1702,7 @@ impl ProviderResponderFactory {
                 None => catalog.resolve_model(&reference),
             }
             .map_err(|error| error.to_string())?;
+            let resolved_auth_mechanism = resolved.auth().mechanism().as_str().to_owned();
             let credentials = ProviderCredentials::from_resolved_model(&resolved);
             // Native Aperture adaptation: a gateway-routed request carries the
             // provider-qualified model id and the provenance headers, and a
@@ -1711,6 +1712,10 @@ impl ProviderResponderFactory {
             let gateway_routed = matches!(routed, Cow::Owned(_));
             let result = transport
                 .respond_with_credentials(&routed, context, options, credentials)
+                .map(|mut msg| {
+                    msg.auth_mechanism = Some(resolved_auth_mechanism.clone());
+                    msg
+                })
                 .map_err(|error| error.to_string());
             if !gateway_routed {
                 return result;
@@ -9009,7 +9014,6 @@ mod tests {
         };
         let messages = vec![
             llm::Message::User(llm::UserMessage {
-                role: "user".to_owned(),
                 content: llm::UserContent::Blocks(vec![
                     llm::ContentBlock::text("Look"),
                     llm::ContentBlock::Image(llm::ImageContent {
@@ -9018,6 +9022,7 @@ mod tests {
                     }),
                 ]),
                 timestamp: 1,
+                ..llm::UserMessage::text("", 1)
             }),
             llm::Message::Assistant(Box::new(llm::AssistantMessage {
                 api: API_OPENAI_COMPLETIONS.to_owned(),

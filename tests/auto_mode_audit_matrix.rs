@@ -2153,9 +2153,60 @@ fn matrix_restart_recovery_231_session_migration_and_cli_thinking_validation() {
     assert!(!ok_bad_flag, "unknown CLI flag MUST fail");
     assert!(err_bad_flag.contains("unknown option"), "{err_bad_flag}");
 
-    // 2. Restart recovery during audit-to-hardening transition (Item 36):
+    // 2. Restart recovery during audit-to-hardening transition (Item 36 + R30-P0-05 + R33-P0-09/11):
+    // Point `hardening` at an available provider (`openai/gpt-5.4`, authorized via OPENAI_API_KEY
+    // in `env`) and create a valid verified, handover-seeded destination session file matching
+    // `destinationSessionId` on disk so attached crash recovery can verify its session header,
+    // ID, and effective handover seed before promoting `hardening`!
+    let (ok_hard_avail, _, err_hard_avail) = sb.run_cli(
+        &[
+            "auto",
+            "profiles",
+            "add",
+            "hardening",
+            "openai/gpt-5.4",
+            "--role",
+            "hardening",
+            "--thinking",
+            "high",
+        ],
+        &env,
+    );
+    assert!(
+        ok_hard_avail,
+        "updating hardening profile to available openai/gpt-5.4 failed: {err_hard_avail}"
+    );
+    let dest_session_path = sb.agent_dir.join("sessions").join("sess-harden-2.jsonl");
+    fs::create_dir_all(dest_session_path.parent().unwrap()).unwrap();
+    fs::write(
+        &dest_session_path,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-harden-2\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\".\"}\n",
+            "{\"type\":\"model_change\",\"id\":\"mc-1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"provider\":\"openai\",\"modelId\":\"gpt-5.4\"}\n",
+            "{\"type\":\"thinking_level_change\",\"id\":\"tc-1\",\"parentId\":\"mc-1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"thinkingLevel\":\"high\"}\n",
+            "{\"type\":\"message\",\"id\":\"seed-1\",\"parentId\":\"tc-1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"Hardening handover for GoshDOS F-01\",\"timestamp\":1767225601000}}\n"
+        ),
+    )
+    .unwrap();
     let state_path = sb.auto_state_path();
     fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let canonical_audit = json!({
+        "auditId": "audit-7-2",
+        "stage": 2,
+        "sourceRevision": "",
+        "status": "completed-with-confirmed-findings",
+        "requiresHardening": true,
+        "scopeReviewed": ["kernel/nvme.c"],
+        "confirmedFindings": [],
+        "suspectedFindings": [],
+        "roadmapRecommendations": [],
+        "requiredCorrectiveWork": [],
+        "verificationRequirements": [],
+    });
+    let audit_hash: String = Sha256::digest(serde_json::to_vec(&canonical_audit).unwrap())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     fs::write(
         &state_path,
         serde_json::to_string_pretty(&json!({
@@ -2164,6 +2215,16 @@ fn matrix_restart_recovery_231_session_migration_and_cli_thinking_validation() {
             "phase": "independent-audit-stage-2",
             "activeProfile": "audit",
             "originalObjective": "Harden GoshDOS",
+            "activeAudit": {
+                "auditId": "audit-7-2",
+                "stage": 2,
+                "status": "completed-with-confirmed-findings",
+                "revisionNumber": 1,
+                "contentHash": audit_hash,
+                "submittedVia": "submit_audit_result",
+                "requiresHardening": true,
+                "scopeReviewed": ["kernel/nvme.c"]
+            },
             "auditFindings": [{
                 "id": 1,
                 "findingId": "F-01",
@@ -2183,16 +2244,68 @@ fn matrix_restart_recovery_231_session_migration_and_cli_thinking_validation() {
                 "toProfile": "hardening",
                 "contextStrategy": "fresh_session",
                 "sourceSessionId": "sess-audit-1",
-                "destinationSessionId": "sess-harden-2"
+                "destinationSessionId": "sess-harden-2",
+                "destinationSessionPath": dest_session_path.to_string_lossy(),
+                "recoveryCommitSpec": {
+                    "fromTaskId": 7,
+                    "expectedPauseGeneration": 0,
+                    "expectedAuditExit": {
+                        "policyVersion": 2,
+                        "auditId": "audit-7-2",
+                        "stage": 2,
+                        "revisionNumber": 1,
+                        "status": "completed-with-confirmed-findings",
+                        "contentHash": audit_hash,
+                        "hasBlockingFindings": false,
+                        "requiresHardening": true,
+                        "requireAdvisorApproval": false
+                    }
+                }
             }
         }))
         .unwrap(),
     )
     .unwrap();
-    let (ok_rec_tx, _, err_rec_tx) = sb.run_cli(&["auto", "status"], &env);
-    assert!(ok_rec_tx, "tx crash recovery status failed: {err_rec_tx}");
+    // R22-P1-05: External `auto status` is strictly read-only and MUST NOT mutate disk state!
+    let (ok_ro_tx, _, err_ro_tx) = sb.run_cli(&["auto", "status"], &env);
+    assert!(ok_ro_tx, "read-only auto status failed: {err_ro_tx}");
+    let st_after_ro = sb.read_auto_state();
+    assert!(
+        !st_after_ro["inFlightTx"].is_null(),
+        "R22-P1-05: read-only `auto status` MUST NOT mutate disk state!"
+    );
+    // R33-P0-11: Unattached CLI utility (`auto history`) MUST NOT silently promote a
+    // session-bound `DestinationInitialized` transaction without attaching to the destination!
+    let (ok_hist_tx, _, err_hist_tx) = sb.run_cli(&["auto", "history"], &env);
+    assert!(ok_hist_tx, "unattached auto history failed: {err_hist_tx}");
+    let st_after_hist = sb.read_auto_state();
+    assert!(
+        !st_after_hist["inFlightTx"].is_null(),
+        "R33-P0-11: unattached `auto history` MUST retain DestinationInitialized for attached session recovery!"
+    );
+    // Attached session startup (`chat -fullscreen=false -tools=false -session <dest>`) verifies
+    // the destination file + handover seed and promotes deterministically to `hardening`!
+    let dest_session_str = dest_session_path.to_string_lossy().into_owned();
+    let (ok_rec_tx, _, err_rec_tx) = sb.run_cli(
+        &[
+            "chat",
+            "-fullscreen=false",
+            "-tools=false",
+            "-session",
+            &dest_session_str,
+        ],
+        &env,
+    );
+    assert!(
+        ok_rec_tx,
+        "attached session tx crash recovery startup failed: {err_rec_tx}"
+    );
     let st_after_tx = sb.read_auto_state();
-    assert_eq!(st_after_tx["phase"].as_str(), Some("hardening"));
+    assert_eq!(
+        st_after_tx["phase"].as_str(),
+        Some("hardening"),
+        "unexpected recovered state: {st_after_tx}"
+    );
     assert_eq!(st_after_tx["activeProfile"].as_str(), Some("hardening"));
     assert!(st_after_tx["inFlightTx"].is_null());
     assert_eq!(

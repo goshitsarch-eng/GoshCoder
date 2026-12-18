@@ -305,6 +305,8 @@ pub struct AuthoritativeState {
     /// Non-secret summary of auth & billing arrangement per role.
     pub auth_billing_pins: BTreeMap<String, String>,
     pub permission_boundaries: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_scope_summary: Option<String>,
     pub cancellation_state: String,
     pub captured_at_ms: i64,
 }
@@ -378,6 +380,10 @@ impl AuthoritativeState {
             .map(|s| redactor.redact(&s))
             .collect();
         copy.permission_boundaries = redactor.redact(&copy.permission_boundaries);
+        copy.mission_scope_summary = copy
+            .mission_scope_summary
+            .as_deref()
+            .map(|s| redactor.redact(s));
         copy.cancellation_state = redactor.redact(&copy.cancellation_state);
         copy
     }
@@ -597,6 +603,11 @@ impl HandoverV1 {
                 "- Permission boundaries: {}\n",
                 self.authoritative.permission_boundaries
             ));
+        }
+        if let Some(ref ms) = self.authoritative.mission_scope_summary
+            && !ms.trim().is_empty()
+        {
+            out.push_str(&format!("- Authorized mission scope: {}\n", ms.trim()));
         }
 
         if let Some(narrative) = &self.narrative {
@@ -1277,12 +1288,112 @@ pub enum SummarizerError {
     Cancelled,
 }
 
+/// Typed failure classification returned by the summarizer so failover never has to
+/// rely solely on free-text error parsing (S09).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SummarizerFailureKind {
+    RateLimit,
+    SubscriptionExhausted,
+    AuthExpired,
+    Timeout,
+    Network,
+    ServiceOutage,
+    UnsupportedModel,
+    InvalidOutput,
+    Cancelled,
+    Unknown,
+}
+
+impl SummarizerFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate-limited",
+            Self::SubscriptionExhausted => "subscription-exhausted",
+            Self::AuthExpired => "auth-expired",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::ServiceOutage => "provider",
+            Self::UnsupportedModel => "unknown-model",
+            Self::InvalidOutput => "invalid-output",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Usage recorded for ONE individual executed summarizer LLM attempt (S14, R19-P0-06/P0-07).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SummarizerAttemptUsage {
+    /// Stable per-attempt identifier shared across lease settlement, durable journal,
+    /// and workspace state reconciliation so restarts never lose or double-charge attempts.
+    #[serde(default)]
+    pub attempt_id: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub metered_cost_usd: f64,
+    pub auth_mechanism: Option<crate::catalog::AuthMechanism>,
+}
+
 impl SummarizerError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
             Self::InvalidSchema(_) | Self::Contradiction(_) | Self::Provider(_) | Self::Timeout(_)
         )
+    }
+
+    /// Classifies this summarizer error into a typed failure kind and optional HTTP status (S09).
+    pub fn failure_kind_and_status(&self) -> (SummarizerFailureKind, Option<u16>) {
+        match self {
+            Self::Timeout(_) => (SummarizerFailureKind::Timeout, Some(408)),
+            Self::Cancelled => (SummarizerFailureKind::Cancelled, None),
+            Self::InvalidTarget(_) => (SummarizerFailureKind::UnsupportedModel, None),
+            Self::InvalidSchema(_)
+            | Self::Contradiction(_)
+            | Self::TruncatedOutput
+            | Self::ToolAccessAttempted => (SummarizerFailureKind::InvalidOutput, None),
+            Self::NotConfigured(_) | Self::BudgetExceeded(_) => {
+                (SummarizerFailureKind::Unknown, None)
+            }
+            Self::Provider(msg) => {
+                let low = msg.to_ascii_lowercase();
+                if low.contains("429") || low.contains("rate limit") || low.contains("too many") {
+                    (SummarizerFailureKind::RateLimit, Some(429))
+                } else if low.contains("usage limit")
+                    || low.contains("quota exhausted")
+                    || low.contains("allowance exhausted")
+                {
+                    (SummarizerFailureKind::SubscriptionExhausted, None)
+                } else if low.contains("401")
+                    || low.contains("403")
+                    || low.contains("unauthorized")
+                    || low.contains("expired")
+                    || low.contains("invalid api key")
+                {
+                    (SummarizerFailureKind::AuthExpired, Some(401))
+                } else if low.contains("500")
+                    || low.contains("502")
+                    || low.contains("503")
+                    || low.contains("504")
+                    || low.contains("overloaded")
+                    || low.contains("outage")
+                    || low.contains("service unavailable")
+                    || low.contains("bad gateway")
+                {
+                    (SummarizerFailureKind::ServiceOutage, Some(503))
+                } else if low.contains("connection")
+                    || low.contains("dns")
+                    || low.contains("network")
+                {
+                    (SummarizerFailureKind::Network, None)
+                } else {
+                    (SummarizerFailureKind::Unknown, None)
+                }
+            }
+        }
     }
 }
 
@@ -1315,7 +1426,7 @@ impl std::error::Error for SummarizerError {}
 
 pub type Result<T> = std::result::Result<T, SummarizerError>;
 
-/// Result of one summarization invocation with usage accounting.
+/// Result of one summarization invocation with per-attempt usage accounting (S14).
 #[derive(Clone, Debug)]
 pub struct SummarizationOutcome {
     pub handover: HandoverV1,
@@ -1324,6 +1435,48 @@ pub struct SummarizationOutcome {
     pub metered_cost_usd: f64,
     pub duration_ms: u64,
     pub attempts: u32,
+    pub auth_mechanism: Option<crate::catalog::AuthMechanism>,
+    /// S14: Per-attempt billable usage carrying each request's exact credential mechanism.
+    pub attempt_usages: Vec<SummarizerAttemptUsage>,
+    /// S09: Typed failure kind when `handover` fell back to `authoritative-only`.
+    pub fallback_failure_kind: Option<SummarizerFailureKind>,
+    pub fallback_http_status: Option<u16>,
+}
+
+/// RAII budget reservation lease held across one individual summarizer provider attempt
+/// so concurrent advisor/arbitrator/decision/executor/summarizer calls share a single atomic
+/// `total_task` budget ceiling (P0-08 Round 18).
+#[allow(clippy::type_complexity)]
+pub struct SummarizerBudgetLease {
+    on_settle: Option<Box<dyn FnOnce(Option<&SummarizerAttemptUsage>) + Send>>,
+}
+
+impl SummarizerBudgetLease {
+    pub fn noop() -> Self {
+        Self { on_settle: None }
+    }
+
+    pub fn new_with_settlement(
+        on_settle: impl FnOnce(Option<&SummarizerAttemptUsage>) + Send + 'static,
+    ) -> Self {
+        Self {
+            on_settle: Some(Box::new(on_settle)),
+        }
+    }
+
+    pub fn settle(mut self, usage: Option<&SummarizerAttemptUsage>) {
+        if let Some(f) = self.on_settle.take() {
+            f(usage);
+        }
+    }
+}
+
+impl Drop for SummarizerBudgetLease {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_settle.take() {
+            f(None);
+        }
+    }
 }
 
 /// Independent, tool-less context summarization service.
@@ -1424,8 +1577,8 @@ impl SummarizerService {
     }
 
     /// Generates a validated [`HandoverV1`] using the independently configured
-    /// inexpensive summarization model.
-    pub fn generate_handover(
+    /// inexpensive summarization model, returning per-attempt usage even on terminal errors (S14).
+    pub fn generate_handover_with_usage(
         &self,
         settings: &SummarizerSettings,
         handover_id: &str,
@@ -1433,10 +1586,74 @@ impl SummarizerService {
         authoritative: &AuthoritativeState,
         extra_instructions: &str,
         cancel: &CancellationToken,
-    ) -> Result<SummarizationOutcome> {
+    ) -> (Result<SummarizationOutcome>, Vec<SummarizerAttemptUsage>) {
+        self.generate_handover_with_budget_gate(
+            settings,
+            handover_id,
+            messages,
+            authoritative,
+            extra_instructions,
+            cancel,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Generates a validated [`HandoverV1`] enforcing a per-attempt expenditure gate BEFORE
+    /// EVERY billable attempt (including retries) and preserving usage from returned
+    /// responses even on cancellation or timeout (R6-15).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_handover_with_budget_gate<F>(
+        &self,
+        settings: &SummarizerSettings,
+        handover_id: &str,
+        messages: &[llm::Message],
+        authoritative: &AuthoritativeState,
+        extra_instructions: &str,
+        cancel: &CancellationToken,
+        mut before_attempt: F,
+    ) -> (Result<SummarizationOutcome>, Vec<SummarizerAttemptUsage>)
+    where
+        F: FnMut(u32, &[SummarizerAttemptUsage]) -> std::result::Result<(), String>,
+    {
+        self.generate_handover_with_budget_leases(
+            settings,
+            handover_id,
+            messages,
+            authoritative,
+            extra_instructions,
+            cancel,
+            |attempt, prior| {
+                before_attempt(attempt, prior)?;
+                Ok(SummarizerBudgetLease::noop())
+            },
+        )
+    }
+
+    /// Lease-backed variant of [`Self::generate_handover_with_budget_gate`] (P0-08 Round 18):
+    /// holds an atomic RAII [`SummarizerBudgetLease`] across every individual provider attempt
+    /// and settles incurred usage immediately upon completion so concurrent advisor/executor/
+    /// decision/summarizer calls share a single atomic `total_task` budget ceiling!
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_handover_with_budget_leases<F>(
+        &self,
+        settings: &SummarizerSettings,
+        handover_id: &str,
+        messages: &[llm::Message],
+        authoritative: &AuthoritativeState,
+        extra_instructions: &str,
+        cancel: &CancellationToken,
+        mut reserve_attempt: F,
+    ) -> (Result<SummarizationOutcome>, Vec<SummarizerAttemptUsage>)
+    where
+        F: FnMut(
+            u32,
+            &[SummarizerAttemptUsage],
+        ) -> std::result::Result<SummarizerBudgetLease, String>,
+    {
+        let mut attempt_usages = Vec::new();
         let clean_auth = authoritative.redacted(&self.redactor);
         if cancel.is_cancelled() {
-            return Err(SummarizerError::Cancelled);
+            return (Err(SummarizerError::Cancelled), attempt_usages);
         }
 
         // Handle explicit fallback when summarizer is disabled or unavailable.
@@ -1444,24 +1661,32 @@ impl SummarizerService {
             Ok(m) => m,
             Err(err) => {
                 if settings.on_failure == SummarizerFailurePolicy::AuthoritativeStateOnly {
-                    return Ok(SummarizationOutcome {
-                        handover: HandoverV1::new(
-                            handover_id,
-                            "authoritative-only",
-                            clean_auth,
-                            None,
-                            vec![format!(
-                                "Summarizer unavailable ({err}); continuing with authoritative state only."
-                            )],
-                        ),
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        metered_cost_usd: 0.0,
-                        duration_ms: 0,
-                        attempts: 0,
-                    });
+                    let (fk, status) = err.failure_kind_and_status();
+                    return (
+                        Ok(SummarizationOutcome {
+                            handover: HandoverV1::new(
+                                handover_id,
+                                "authoritative-only",
+                                clean_auth,
+                                None,
+                                vec![format!(
+                                    "Summarizer unavailable ({err}); continuing with authoritative state only."
+                                )],
+                            ),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            metered_cost_usd: 0.0,
+                            duration_ms: 0,
+                            attempts: 0,
+                            auth_mechanism: settings.auth,
+                            attempt_usages: Vec::new(),
+                            fallback_failure_kind: Some(fk),
+                            fallback_http_status: status,
+                        }),
+                        attempt_usages,
+                    );
                 }
-                return Err(err);
+                return (Err(err), attempt_usages);
             }
         };
 
@@ -1479,8 +1704,18 @@ impl SummarizerService {
 
         for attempt in 1..=max_attempts {
             if cancel.is_cancelled() {
-                return Err(SummarizerError::Cancelled);
+                return (Err(SummarizerError::Cancelled), attempt_usages);
             }
+            // R6-15 + P0-08 (Round 18): Reserve atomic shared budget lease BEFORE EVERY attempt!
+            let attempt_lease = match reserve_attempt(attempt, &attempt_usages) {
+                Ok(lease) => lease,
+                Err(budget_reason) => {
+                    return (
+                        Err(SummarizerError::BudgetExceeded(budget_reason)),
+                        attempt_usages,
+                    );
+                }
+            };
             let prompt = build_handover_prompt(
                 &clean_auth,
                 &bounded_source,
@@ -1489,8 +1724,18 @@ impl SummarizerService {
             );
             let reply = match self.call_once(&model, settings, &prompt, cancel) {
                 Ok(reply) => reply,
-                Err(SummarizerError::Cancelled) => return Err(SummarizerError::Cancelled),
-                Err(err) => {
+                Err(boxed) => {
+                    let (err, maybe_usage) = *boxed;
+                    attempt_lease.settle(maybe_usage.as_ref());
+                    if let Some(u) = maybe_usage {
+                        total_in = total_in.saturating_add(u.input_tokens);
+                        total_out = total_out.saturating_add(u.output_tokens);
+                        total_cost += u.metered_cost_usd;
+                        attempt_usages.push(u);
+                    }
+                    if matches!(err, SummarizerError::Cancelled) {
+                        return (Err(SummarizerError::Cancelled), attempt_usages);
+                    }
                     let retryable = matches!(
                         err,
                         SummarizerError::Provider(_) | SummarizerError::Timeout(_)
@@ -1500,11 +1745,11 @@ impl SummarizerService {
                             Duration::from_millis(50 * u64::from(attempt)),
                             cancel,
                         ) {
-                            return Err(SummarizerError::Cancelled);
+                            return (Err(SummarizerError::Cancelled), attempt_usages);
                         }
                         continue;
                     }
-                    return handle_terminal_failure(
+                    let res = handle_terminal_failure(
                         settings,
                         handover_id,
                         clean_auth,
@@ -1514,24 +1759,57 @@ impl SummarizerService {
                         total_cost,
                         started.elapsed().as_millis() as u64,
                         attempt,
+                        attempt_usages.clone(),
                     );
+                    return (res, attempt_usages);
                 }
             };
-            total_in = total_in.saturating_add(reply.usage.input);
+            let reply_cost = if reply.usage.cost.total.is_finite() && reply.usage.cost.total >= 0.0
+            {
+                reply.usage.cost.total
+            } else {
+                0.0
+            };
+            let reply_auth = reply
+                .auth_mechanism
+                .as_deref()
+                .and_then(crate::catalog::AuthMechanism::parse)
+                .or(settings.auth);
+            // R20-P1-04: Include cached input (`cache_read` + `cache_write`) in summarizer
+            // effective input token accounting consistently with executor/advisor/arbitrator!
+            let reply_eff_input = reply
+                .usage
+                .input
+                .saturating_add(reply.usage.cache_read)
+                .saturating_add(reply.usage.cache_write);
+            total_in = total_in.saturating_add(reply_eff_input);
             total_out = total_out.saturating_add(reply.usage.output);
-            if reply.usage.cost.total.is_finite() && reply.usage.cost.total >= 0.0 {
-                total_cost += reply.usage.cost.total;
-            }
+            total_cost += reply_cost;
+            // S14 + P0-08 + R19-P0-06 + R20-P1-04: Record EVERY executed provider attempt (even
+            // when the provider reported 0 tokens / $0.00 cost!) including cached input tokens,
+            // and settle its atomic lease into unsettled call counters + durable summarizer
+            // attempt journal immediately!
+            let u = SummarizerAttemptUsage {
+                attempt_id: uuid::Uuid::now_v7().to_string(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                input_tokens: reply_eff_input,
+                output_tokens: reply.usage.output,
+                metered_cost_usd: reply_cost,
+                auth_mechanism: reply_auth,
+            };
+            attempt_usages.push(u.clone());
+            attempt_lease.settle(Some(&u));
 
             if reply.stop_reason == stream::STOP_ABORTED || cancel.is_cancelled() {
-                return Err(SummarizerError::Cancelled);
+                return (Err(SummarizerError::Cancelled), attempt_usages);
             }
             if reply
                 .content
                 .iter()
                 .any(|block| matches!(block, llm::ContentBlock::ToolCall(_)))
             {
-                return Err(SummarizerError::ToolAccessAttempted);
+                return (Err(SummarizerError::ToolAccessAttempted), attempt_usages);
             }
             if reply.stop_reason == stream::STOP_LENGTH {
                 if attempt < max_attempts {
@@ -1541,7 +1819,7 @@ impl SummarizerService {
                     );
                     continue;
                 }
-                return handle_terminal_failure(
+                let res = handle_terminal_failure(
                     settings,
                     handover_id,
                     clean_auth,
@@ -1551,7 +1829,9 @@ impl SummarizerService {
                     total_cost,
                     started.elapsed().as_millis() as u64,
                     attempt,
+                    attempt_usages.clone(),
                 );
+                return (res, attempt_usages);
             }
             if reply.stop_reason == stream::STOP_ERROR {
                 let err = SummarizerError::Provider(if reply.error_message.trim().is_empty() {
@@ -1561,11 +1841,11 @@ impl SummarizerService {
                 });
                 if attempt < max_attempts && stream::is_retryable_assistant_error(&reply) {
                     if !sleep_cancellable(Duration::from_millis(50 * u64::from(attempt)), cancel) {
-                        return Err(SummarizerError::Cancelled);
+                        return (Err(SummarizerError::Cancelled), attempt_usages);
                     }
                     continue;
                 }
-                return handle_terminal_failure(
+                let res = handle_terminal_failure(
                     settings,
                     handover_id,
                     clean_auth,
@@ -1575,7 +1855,9 @@ impl SummarizerService {
                     total_cost,
                     started.elapsed().as_millis() as u64,
                     attempt,
+                    attempt_usages.clone(),
                 );
+                return (res, attempt_usages);
             }
 
             let text = reply
@@ -1593,7 +1875,7 @@ impl SummarizerService {
                         ));
                         continue;
                     }
-                    return handle_terminal_failure(
+                    let res = handle_terminal_failure(
                         settings,
                         handover_id,
                         clean_auth,
@@ -1603,7 +1885,9 @@ impl SummarizerService {
                         total_cost,
                         started.elapsed().as_millis() as u64,
                         attempt,
+                        attempt_usages.clone(),
                     );
+                    return (res, attempt_usages);
                 }
             };
 
@@ -1616,7 +1900,7 @@ impl SummarizerService {
                     ));
                     continue;
                 }
-                return handle_terminal_failure(
+                let res = handle_terminal_failure(
                     settings,
                     handover_id,
                     clean_auth,
@@ -1626,7 +1910,9 @@ impl SummarizerService {
                     total_cost,
                     started.elapsed().as_millis() as u64,
                     attempt,
+                    attempt_usages.clone(),
                 );
+                return (res, attempt_usages);
             }
 
             let handover = HandoverV1::new(
@@ -1636,19 +1922,51 @@ impl SummarizerService {
                 Some(parsed),
                 Vec::new(),
             );
-            return Ok(SummarizationOutcome {
-                handover,
-                input_tokens: total_in,
-                output_tokens: total_out,
-                metered_cost_usd: total_cost,
-                duration_ms: started.elapsed().as_millis() as u64,
-                attempts: attempt,
-            });
+            return (
+                Ok(SummarizationOutcome {
+                    handover,
+                    input_tokens: total_in,
+                    output_tokens: total_out,
+                    metered_cost_usd: total_cost,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    attempts: attempt,
+                    auth_mechanism: reply_auth,
+                    attempt_usages: attempt_usages.clone(),
+                    fallback_failure_kind: None,
+                    fallback_http_status: None,
+                }),
+                attempt_usages,
+            );
         }
 
-        Err(SummarizerError::Provider(
-            "summarizer exhausted attempts without a valid handover".to_owned(),
-        ))
+        (
+            Err(SummarizerError::Provider(
+                "summarizer exhausted attempts without a valid handover".to_owned(),
+            )),
+            attempt_usages,
+        )
+    }
+
+    /// Generates a validated [`HandoverV1`] using the independently configured
+    /// inexpensive summarization model.
+    pub fn generate_handover(
+        &self,
+        settings: &SummarizerSettings,
+        handover_id: &str,
+        messages: &[llm::Message],
+        authoritative: &AuthoritativeState,
+        extra_instructions: &str,
+        cancel: &CancellationToken,
+    ) -> Result<SummarizationOutcome> {
+        self.generate_handover_with_usage(
+            settings,
+            handover_id,
+            messages,
+            authoritative,
+            extra_instructions,
+            cancel,
+        )
+        .0
     }
 
     /// Generates a formatted compaction summary string using the independent
@@ -1678,16 +1996,20 @@ impl SummarizerService {
     }
 
     /// Executes a single strictly tool-less request against the configured
-    /// summarizer model with timeout watchdog and cancellation support.
+    /// summarizer model with timeout watchdog and cancellation support, preserving
+    /// any usage returned by the provider even on timeout or cancellation (R6-15).
     fn call_once(
         &self,
         model: &llm::Model,
         settings: &SummarizerSettings,
         prompt: &str,
         cancel: &CancellationToken,
-    ) -> Result<llm::AssistantMessage> {
+    ) -> std::result::Result<
+        llm::AssistantMessage,
+        Box<(SummarizerError, Option<SummarizerAttemptUsage>)>,
+    > {
         if cancel.is_cancelled() {
-            return Err(SummarizerError::Cancelled);
+            return Err(Box::new((SummarizerError::Cancelled, None)));
         }
         let context = llm::Context {
             system_prompt: SUMMARIZER_SYSTEM_PROMPT.to_owned(),
@@ -1756,16 +2078,71 @@ impl SummarizerService {
         finished.store(true, Ordering::Release);
         let _ = watcher.join();
 
+        let zero_usage = || SummarizerAttemptUsage {
+            attempt_id: uuid::Uuid::now_v7().to_string(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            input_tokens: 0,
+            output_tokens: 0,
+            metered_cost_usd: 0.0,
+            auth_mechanism: settings.auth,
+        };
+        let extract_usage = |msg: &llm::AssistantMessage| -> SummarizerAttemptUsage {
+            let cost = if msg.usage.cost.total.is_finite() && msg.usage.cost.total >= 0.0 {
+                msg.usage.cost.total
+            } else {
+                0.0
+            };
+            let auth_mechanism = msg
+                .auth_mechanism
+                .as_deref()
+                .and_then(crate::catalog::AuthMechanism::parse)
+                .or(settings.auth);
+            // R20-P1-04: Preserve cache_read + cache_write input tokens on timeout/cancellation too!
+            let eff_input = msg
+                .usage
+                .input
+                .saturating_add(msg.usage.cache_read)
+                .saturating_add(msg.usage.cache_write);
+            SummarizerAttemptUsage {
+                attempt_id: uuid::Uuid::now_v7().to_string(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                input_tokens: eff_input,
+                output_tokens: msg.usage.output,
+                metered_cost_usd: cost,
+                auth_mechanism,
+            }
+        };
+
         if cancel.is_cancelled() {
-            return Err(SummarizerError::Cancelled);
+            let preserved = reply
+                .as_ref()
+                .ok()
+                .map(extract_usage)
+                .unwrap_or_else(zero_usage);
+            return Err(Box::new((SummarizerError::Cancelled, Some(preserved))));
         }
         if timed_out.load(Ordering::Acquire) {
-            return Err(SummarizerError::Timeout(format!(
-                "summarizer exceeded {}s timeout",
-                timeout.as_secs()
+            let preserved = reply
+                .as_ref()
+                .ok()
+                .map(extract_usage)
+                .unwrap_or_else(zero_usage);
+            return Err(Box::new((
+                SummarizerError::Timeout(format!(
+                    "summarizer exceeded {}s timeout",
+                    timeout.as_secs()
+                )),
+                Some(preserved),
             )));
         }
-        reply.map_err(|e| SummarizerError::Provider(self.redactor.redact(&e)))
+        reply.map_err(|e| {
+            Box::new((
+                SummarizerError::Provider(self.redactor.redact(&e)),
+                Some(zero_usage()),
+            ))
+        })
     }
 }
 
@@ -1780,8 +2157,10 @@ fn handle_terminal_failure(
     metered_cost_usd: f64,
     duration_ms: u64,
     attempts: u32,
+    attempt_usages: Vec<SummarizerAttemptUsage>,
 ) -> Result<SummarizationOutcome> {
     if settings.on_failure == SummarizerFailurePolicy::AuthoritativeStateOnly {
+        let (fk, status) = err.failure_kind_and_status();
         return Ok(SummarizationOutcome {
             handover: HandoverV1::new(
                 handover_id,
@@ -1797,6 +2176,10 @@ fn handle_terminal_failure(
             metered_cost_usd,
             duration_ms,
             attempts,
+            auth_mechanism: settings.auth,
+            attempt_usages,
+            fallback_failure_kind: Some(fk),
+            fallback_http_status: status,
         });
     }
     Err(err)

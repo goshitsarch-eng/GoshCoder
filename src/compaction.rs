@@ -96,8 +96,24 @@ pub type Result<T> = std::result::Result<T, CompactionError>;
 /// The summary request uses a separate, unrecorded agent. It therefore cannot
 /// leak the summary prompt or response into the user's conversation.
 pub fn compact(agent: &agent::Agent, instructions: &str) -> Result<Outcome> {
-    let summaries = agent.state().compactions;
-    compact_with_summaries(agent, instructions, &summaries)
+    compact_inner(agent, instructions, None, None)
+}
+
+/// R49A2-F08: Compacts ONLY if `agent` STILL owns `(expected_session_id, expected_generation)`
+/// captured BEFORE the compaction worker was spawned (preventing `/resume B` queued before the
+/// worker reads state from compacting session B with session A's instructions!).
+pub fn compact_for_session(
+    agent: &agent::Agent,
+    expected_session_id: &str,
+    expected_generation: u64,
+    instructions: &str,
+) -> Result<Outcome> {
+    compact_inner(
+        agent,
+        instructions,
+        None,
+        Some((expected_session_id, expected_generation)),
+    )
 }
 
 /// Compacts with the persisted summaries that precede the current transcript.
@@ -109,12 +125,32 @@ pub fn compact_with_summaries(
     instructions: &str,
     summaries: &[agent::CompactionInfo],
 ) -> Result<Outcome> {
+    compact_inner(agent, instructions, Some(summaries), None)
+}
+
+fn compact_inner(
+    agent: &agent::Agent,
+    instructions: &str,
+    explicit_summaries: Option<&[agent::CompactionInfo]>,
+    expected_identity: Option<(&str, u64)>,
+) -> Result<Outcome> {
     // Checked before the summary request rather than after: the agent would
     // refuse the cut anyway, and the request is the expensive part.
     if !agent.can_compact() {
         return Err(CompactionError::Busy);
     }
-    let state = agent.state();
+    // R49A2-F08: Sample state, historical compaction summaries, session ID, AND generation in ONE
+    // atomic snapshot so summary costs and transcript can never originate from different sessions!
+    let (state, origin_session_id, origin_generation) = agent.state_with_identity();
+    if let Some((exp_sid, exp_gen)) = expected_identity
+        && (origin_session_id != exp_sid || origin_generation != exp_gen)
+    {
+        return Err(CompactionError::Agent(agent::AgentError::StaleSnapshot {
+            expected: state.messages.len(),
+            actual: state.messages.len(),
+        }));
+    }
+    let summaries = explicit_summaries.unwrap_or(&state.compactions);
     let cut = cut_index(&state.messages, state.model.context_window);
     if cut == 0 {
         return Err(CompactionError::InsufficientHistory);
@@ -129,10 +165,15 @@ pub fn compact_with_summaries(
 
     let summary = generate_summary(agent, &state.model, &source, instructions)?;
     let tokens_before = estimate_messages_tokens(&state.messages);
-    let marker = summary_message(&summary, now_millis());
-    // The summary request took a while; a turn that landed meanwhile would
-    // be silently discarded by applying the cut computed from the old state.
-    agent.compact_if_unchanged(
+    // R43A-2-08: Sample one timestamp per compaction so live in-memory marker and persisted
+    // metadata produce identical serialized contexts across restarts.
+    let compaction_ts = now_millis();
+    let marker = summary_message(&summary, compaction_ts);
+    // The summary request took a while; a turn or `/resume` session switch that landed meanwhile
+    // would corrupt or silently discard context if we only checked message count (R48A-2-08).
+    agent.compact_if_unchanged_for_session(
+        &origin_session_id,
+        origin_generation,
         state.messages.len(),
         marker,
         retained.clone(),
@@ -141,7 +182,7 @@ pub fn compact_with_summaries(
             tokens_before,
             cost_before: conversation_cost(&state.messages, summaries),
             retained_messages: retained.len(),
-            timestamp: now_millis(),
+            timestamp: compaction_ts,
         },
     )?;
     // Steering and follow-ups typed while the summary was written stay
@@ -163,7 +204,41 @@ pub fn compact_with_precomputed_summary(
     summary: String,
     summaries: &[agent::CompactionInfo],
 ) -> Result<Outcome> {
-    if !agent.can_compact() {
+    compact_with_precomputed_summary_inner(agent, None, summary, summaries)
+        .map(|(outcome, _, _)| outcome)
+}
+
+/// R26-P1-04: Same as [`compact_with_precomputed_summary`] when the caller already holds
+/// an active [`agent::LifecycleTransitionGuard`] for `agent` across an outer transition.
+pub fn compact_with_precomputed_summary_reserved(
+    agent: &agent::Agent,
+    guard: &agent::LifecycleTransitionGuard,
+    summary: String,
+    summaries: &[agent::CompactionInfo],
+) -> Result<Outcome> {
+    compact_with_precomputed_summary_inner(agent, Some(guard), summary, summaries)
+        .map(|(outcome, _, _)| outcome)
+}
+
+/// R29-P1-04: Same as [`compact_with_precomputed_summary_reserved`], also returning the exact
+/// committed [`agent::CompactionInfo`] and retained messages so Auto Mode Stage 7 can record
+/// the compaction durably to the originating session while `_lifecycle_guard` is still held.
+pub(crate) fn compact_with_precomputed_summary_reserved_with_record(
+    agent: &agent::Agent,
+    guard: &agent::LifecycleTransitionGuard,
+    summary: String,
+    summaries: &[agent::CompactionInfo],
+) -> Result<(Outcome, agent::CompactionInfo, Vec<llm::Message>)> {
+    compact_with_precomputed_summary_inner(agent, Some(guard), summary, summaries)
+}
+
+fn compact_with_precomputed_summary_inner(
+    agent: &agent::Agent,
+    guard: Option<&agent::LifecycleTransitionGuard>,
+    summary: String,
+    summaries: &[agent::CompactionInfo],
+) -> Result<(Outcome, agent::CompactionInfo, Vec<llm::Message>)> {
+    if guard.is_none() && !agent.can_compact() {
         return Err(CompactionError::Busy);
     }
     if summary.trim().is_empty() {
@@ -171,31 +246,54 @@ pub fn compact_with_precomputed_summary(
             "precomputed summary must not be empty".to_owned(),
         ));
     }
-    let state = agent.state();
+    let (state, origin_session_id, origin_generation) = agent.state_with_identity();
+    if state.is_streaming {
+        return Err(CompactionError::Busy);
+    }
     let cut = cut_index(&state.messages, state.model.context_window);
     if cut == 0 {
         return Err(CompactionError::InsufficientHistory);
     }
     let retained = state.messages[cut..].to_vec();
     let tokens_before = estimate_messages_tokens(&state.messages);
-    let marker = summary_message(&summary, now_millis());
-    agent.compact_if_unchanged(
-        state.messages.len(),
-        marker,
-        retained.clone(),
-        agent::CompactionInfo {
-            summary,
-            tokens_before,
-            cost_before: conversation_cost(&state.messages, summaries),
-            retained_messages: retained.len(),
-            timestamp: now_millis(),
-        },
-    )?;
-    Ok(Outcome {
-        messages_before: state.messages.len(),
-        retained_messages: retained.len(),
+    // R43A-2-08: Sample one timestamp per compaction so live in-memory marker and persisted
+    // metadata produce identical serialized contexts across restarts.
+    let compaction_ts = now_millis();
+    let marker = summary_message(&summary, compaction_ts);
+    let info = agent::CompactionInfo {
+        summary,
         tokens_before,
-    })
+        cost_before: conversation_cost(&state.messages, summaries),
+        retained_messages: retained.len(),
+        timestamp: compaction_ts,
+    };
+    if let Some(g) = guard {
+        agent.compact_if_unchanged_with_guard(
+            g,
+            state.messages.len(),
+            marker,
+            retained.clone(),
+            info.clone(),
+        )?;
+    } else {
+        agent.compact_if_unchanged_for_session(
+            &origin_session_id,
+            origin_generation,
+            state.messages.len(),
+            marker,
+            retained.clone(),
+            info.clone(),
+        )?;
+    }
+    Ok((
+        Outcome {
+            messages_before: state.messages.len(),
+            retained_messages: retained.len(),
+            tokens_before,
+        },
+        info,
+        retained,
+    ))
 }
 
 /// Returns true when automatic threshold compaction would run on `agent`.
@@ -218,7 +316,31 @@ pub fn needs_auto_compact(agent: &agent::Agent) -> bool {
 /// Usable before a prompt and, from an [`agent::PrepareNextTurn`] hook,
 /// between the turns of a run.
 pub fn maybe_auto_compact(agent: &agent::Agent) -> Result<Option<Outcome>> {
-    let state = agent.state();
+    maybe_auto_compact_inner(agent, None)
+}
+
+/// R49A2-F08: Session- and generation-bound variant of [`maybe_auto_compact`].
+pub fn maybe_auto_compact_for_session(
+    agent: &agent::Agent,
+    expected_session_id: &str,
+    expected_generation: u64,
+) -> Result<Option<Outcome>> {
+    maybe_auto_compact_inner(agent, Some((expected_session_id, expected_generation)))
+}
+
+fn maybe_auto_compact_inner(
+    agent: &agent::Agent,
+    expected_identity: Option<(&str, u64)>,
+) -> Result<Option<Outcome>> {
+    let (state, origin_sid, origin_gen) = agent.state_with_identity();
+    if let Some((exp_sid, exp_gen)) = expected_identity
+        && (origin_sid != exp_sid || origin_gen != exp_gen)
+    {
+        return Err(CompactionError::Agent(agent::AgentError::StaleSnapshot {
+            expected: state.messages.len(),
+            actual: state.messages.len(),
+        }));
+    }
     // A coding agent GoshCoder runs keeps its own context and compacts it
     // itself. GoshCoder's record of the conversation is not what it works
     // from: summarising that would spend a request, make the conversation
@@ -235,7 +357,7 @@ pub fn maybe_auto_compact(agent: &agent::Agent) -> Result<Option<Outcome>> {
     if used <= context_window.saturating_sub(reserve) {
         return Ok(None);
     }
-    compact_with_summaries(agent, "", &state.compactions).map(Some)
+    compact_inner(agent, "", None, Some((&origin_sid, origin_gen))).map(Some)
 }
 
 /// Finds the boundary before the most recent complete user turn.
@@ -822,17 +944,17 @@ mod tests {
             })
         };
         let text_only = llm::Message::User(llm::UserMessage {
-            role: "user".to_owned(),
             content: llm::UserContent::Blocks(vec![llm::ContentBlock::text("look at this")]),
             timestamp: 1,
+            ..llm::UserMessage::text("", 1)
         });
         let with_image = llm::Message::User(llm::UserMessage {
-            role: "user".to_owned(),
             content: llm::UserContent::Blocks(vec![
                 llm::ContentBlock::text("look at this"),
                 image(),
             ]),
             timestamp: 1,
+            ..llm::UserMessage::text("", 1)
         });
         assert_eq!(
             estimate_message_tokens(&with_image),

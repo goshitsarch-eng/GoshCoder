@@ -788,8 +788,13 @@ fn cli_crash_recovery_and_zero_budget_enforcement() {
     )
     .unwrap();
 
+    // R22-P1-05: Read-only `auto status` preserves disk state; write-capable `auto history` recovers!
+    let (ok_ro, _, err_ro) = sb.run_cli(&["auto", "status"], &[]);
+    assert!(ok_ro, "auto status failed: {err_ro}");
+    let (ok_rec, _, err_rec) = sb.run_cli(&["auto", "history"], &[]);
+    assert!(ok_rec, "auto history recovery failed: {err_rec}");
     let (ok, out, err) = sb.run_cli(&["auto", "status"], &[]);
-    assert!(ok, "auto status failed: {err}");
+    assert!(ok, "auto status after recovery failed: {err}");
     assert!(out.contains("Implementation"), "stdout: {out}");
     let recovered_pre: Value =
         serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
@@ -797,7 +802,20 @@ fn cli_crash_recovery_and_zero_budget_enforcement() {
     assert_eq!(recovered_pre["phase"].as_str(), Some("implementation"));
     assert_eq!(recovered_pre["activeProfile"].as_str(), Some("sustained"));
 
-    // 2. Post-archive crash (`destination-initialized`): must complete destination adoption cleanly.
+    // 2. Post-archive crash (`destination-initialized`): unattached `auto history` MUST NOT
+    // silently promote a session-bound destination transition (`R33-P0-11`), while attaching a
+    // real session to the verified handover-seeded destination file completes adoption cleanly
+    // (`R30-P0-05` + `R33-P0-09`)!
+    let dest_sess_path = sb.agent_dir.join("sessions").join("sess-2.jsonl");
+    fs::create_dir_all(dest_sess_path.parent().unwrap()).unwrap();
+    fs::write(
+        &dest_sess_path,
+        concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-2\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\".\"}\n",
+            "{\"type\":\"message\",\"id\":\"seed-2\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"Hardening handover seed for crash recovery\",\"timestamp\":1767225601000}}\n"
+        ),
+    )
+    .unwrap();
     fs::write(
         &state_path,
         serde_json::to_string_pretty(&json!({
@@ -815,12 +833,40 @@ fn cli_crash_recovery_and_zero_budget_enforcement() {
                 "toProfile": "hardening",
                 "contextStrategy": "fresh_session",
                 "sourceSessionId": "sess-1",
-                "destinationSessionId": "sess-2"
+                "destinationSessionId": "sess-2",
+                "destinationSessionPath": dest_sess_path.to_string_lossy(),
+                "recoveryCommitSpec": {
+                    "fromTaskId": 4,
+                    "expectedPauseGeneration": 0
+                }
             }
         }))
         .unwrap(),
     )
     .unwrap();
+    let (ok_hist2, _, err_hist2) = sb.run_cli(&["auto", "history"], &[]);
+    assert!(ok_hist2, "unattached auto history failed: {err_hist2}");
+    let after_hist2: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(
+        !after_hist2["inFlightTx"].is_null(),
+        "R33-P0-11: unattached `auto history` MUST retain DestinationInitialized for real attached session recovery!"
+    );
+    let dest_sess_str = dest_sess_path.to_string_lossy().into_owned();
+    let (ok_rec2, _, err_rec2) = sb.run_cli(
+        &[
+            "chat",
+            "-fullscreen=false",
+            "-tools=false",
+            "-session",
+            &dest_sess_str,
+        ],
+        &[],
+    );
+    assert!(
+        ok_rec2,
+        "attached session post-archive recovery failed: {err_rec2}"
+    );
     let (ok2, out2, err2) = sb.run_cli(&["auto", "status"], &[]);
     assert!(ok2, "auto status post-archive failed: {err2}");
     assert!(out2.contains("Hardening"), "stdout: {out2}");

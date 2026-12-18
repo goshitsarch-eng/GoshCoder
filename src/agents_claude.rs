@@ -425,7 +425,7 @@ impl Shared {
                         self.allowance.set(snapshot);
                     } else {
                         self.allowance.update(|slot| {
-                            merge_claude_allowance(slot, snapshot);
+                            merge_claude_allowance(slot, snapshot.clone());
                         });
                     }
                 }

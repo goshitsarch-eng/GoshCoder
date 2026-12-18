@@ -360,9 +360,11 @@ impl Relay {
                     .get("cancel")
                     .and_then(|cancel| cancel.get("id"))
                     .and_then(Value::as_u64)
-                    && let Some(cancellation) = lock(&consulting).remove(&id)
                 {
-                    cancellation.cancel();
+                    let removed = lock(&consulting).remove(&id);
+                    if let Some(cancellation) = removed {
+                        cancellation.cancel();
+                    }
                 }
                 continue;
             };
@@ -387,7 +389,8 @@ impl Relay {
                 .and_then(Value::as_u64)
             {
                 lock(&open).retain(|open| *open != id);
-                match lock(&consulting).remove(&id) {
+                let removed = lock(&consulting).remove(&id);
+                match removed {
                     Some(cancellation) => cancellation.cancel(),
                     None => asked.cancel(id),
                 }
@@ -400,7 +403,8 @@ impl Relay {
                 asked.cancel(id);
             }
         }
-        for cancellation in std::mem::take(&mut *lock(&consulting)).into_values() {
+        let remaining = std::mem::take(&mut *lock(&consulting));
+        for cancellation in remaining.into_values() {
             cancellation.cancel();
         }
     }

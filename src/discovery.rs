@@ -19,11 +19,39 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static ACTIVE_DISCOVERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_DISCOVERY_READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct AtomicScopeGuard(&'static AtomicUsize);
+impl AtomicScopeGuard {
+    fn enter(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for AtomicScopeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Returns the number of live background discovery/connection-test worker threads (R6-19).
+pub fn active_discovery_workers() -> usize {
+    ACTIVE_DISCOVERY_WORKERS.load(Ordering::Acquire)
+}
+
+/// Returns the number of live version-probe pipe-reader threads (R6-19).
+#[cfg(test)]
+pub(crate) fn active_discovery_reader_threads() -> usize {
+    ACTIVE_DISCOVERY_READERS.load(Ordering::Acquire)
+}
 
 use reqwest::{
     blocking::Client,
@@ -89,6 +117,14 @@ pub enum AuthDiscoveryStatus {
         #[serde(default)]
         environment_shadowed: bool,
     },
+    /// Coding-agent binary is installed on PATH, but account sign-in & subscription
+    /// allowance have not been verified by a live probe (S14).
+    InstalledUnverified {
+        mechanism: AuthMechanism,
+        source: String,
+        #[serde(default)]
+        environment_shadowed: bool,
+    },
     Expired {
         detail: String,
     },
@@ -101,7 +137,23 @@ pub enum AuthDiscoveryStatus {
 }
 
 impl AuthDiscoveryStatus {
+    /// Returns true ONLY when authentication is genuinely verified (S14:
+    /// an installed CLI binary whose account sign-in has NOT been verified
+    /// is NOT reported as verified-ready!).
     pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Authenticated { .. })
+    }
+
+    /// Returns true when the provider is either verified-ready OR an installed
+    /// coding-agent CLI whose account sign-in is verified at execution time.
+    pub const fn is_installed_or_ready(&self) -> bool {
+        matches!(
+            self,
+            Self::Authenticated { .. } | Self::InstalledUnverified { .. }
+        )
+    }
+
+    pub const fn is_verified_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated { .. })
     }
 
@@ -122,6 +174,17 @@ impl AuthDiscoveryStatus {
                 }
                 out
             }
+            Self::InstalledUnverified {
+                source,
+                environment_shadowed,
+                ..
+            } => {
+                let mut out = source.clone();
+                if *environment_shadowed {
+                    out.push_str(" · env shadowed");
+                }
+                out
+            }
             Self::Expired { detail } => format!("expired: {detail}"),
             Self::Retired { detail } => format!("retired: {detail}"),
             Self::Unconfigured { hint } => hint.clone(),
@@ -130,7 +193,9 @@ impl AuthDiscoveryStatus {
 
     pub const fn mechanism(&self) -> Option<AuthMechanism> {
         match self {
-            Self::Authenticated { mechanism, .. } => Some(*mechanism),
+            Self::Authenticated { mechanism, .. } | Self::InstalledUnverified { mechanism, .. } => {
+                Some(*mechanism)
+            }
             _ => None,
         }
     }
@@ -190,6 +255,14 @@ pub enum ConnectionTestStatus {
         detail: String,
         source: CapabilitySource,
     },
+    /// Coding-agent binary responded (`--version`), but account authentication
+    /// has NOT been verified yet (S14: never misrepresented as `Ok`!).
+    BinaryReachableUnverified {
+        latency_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_model: Option<String>,
+        detail: String,
+    },
     Failed {
         detail: String,
     },
@@ -204,6 +277,9 @@ impl ConnectionTestStatus {
             Self::Ok {
                 latency_ms, detail, ..
             } => format!("ok ({latency_ms} ms) · {detail}"),
+            Self::BinaryReachableUnverified {
+                latency_ms, detail, ..
+            } => format!("CLI reachable ({latency_ms} ms, sign-in unverified) · {detail}"),
             Self::Failed { detail } => format!("failed: {detail}"),
             Self::Cancelled => "cancelled".to_owned(),
         }
@@ -264,8 +340,14 @@ pub struct DiscoveredProvider {
 }
 
 impl DiscoveredProvider {
+    /// True ONLY when credentials/sign-in are verified ready (S14).
     pub fn is_ready(&self) -> bool {
         self.auth_status.is_ready() && (!self.is_agent_bridge || self.installed)
+    }
+
+    /// True when the provider is selectable (verified ready OR installed coding-agent CLI).
+    pub fn is_selectable(&self) -> bool {
+        self.auth_status.is_installed_or_ready() && (!self.is_agent_bridge || self.installed)
     }
 
     pub fn is_subscription_or_agent(&self) -> bool {
@@ -463,8 +545,20 @@ pub fn spawn_provider_discovery(
     probe_versions: bool,
     cancel: CancellationToken,
 ) -> Receiver<DiscoveryEvent> {
+    spawn_provider_discovery_tracked(catalog, workspace, probe_versions, cancel).0
+}
+
+/// Runs provider discovery on a background worker thread, returning both the event
+/// receiver and the worker [`JoinHandle`] so callers can account for worker lifetime (R6-19).
+pub fn spawn_provider_discovery_tracked(
+    catalog: Arc<Catalog>,
+    workspace: Option<PathBuf>,
+    probe_versions: bool,
+    cancel: CancellationToken,
+) -> (Receiver<DiscoveryEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
+        let _guard = AtomicScopeGuard::enter(&ACTIVE_DISCOVERY_WORKERS);
         let report = discover_providers_with_sink(
             &catalog,
             workspace.as_deref(),
@@ -476,7 +570,7 @@ pub fn spawn_provider_discovery(
         );
         let _ = tx.send(DiscoveryEvent::Finished(report));
     });
-    rx
+    (rx, handle)
 }
 
 /// Synchronous provider discovery suitable for CLI commands and deterministic tests.
@@ -581,16 +675,30 @@ fn discover_one_provider(
         match overview.active {
             Some(mechanism) => {
                 let b = advisor::billing(&provider.id, mechanism, &overview.environment);
-                (
-                    AuthDiscoveryStatus::Authenticated {
-                        mechanism,
-                        source: format!("installed · {}", b.label),
-                        ambient: false,
-                        environment_shadowed: overview.environment_shadowed,
-                    },
-                    Some(b.kind),
-                    b.label,
-                )
+                // S14: Distinguish installed CLI (sign-in unverified) from API-key metered
+                // or verified subscription state rather than overclaiming verified auth!
+                if b.kind == BillingKind::ApiUsage {
+                    (
+                        AuthDiscoveryStatus::Authenticated {
+                            mechanism,
+                            source: format!("installed · {} (API key)", b.label),
+                            ambient: false,
+                            environment_shadowed: overview.environment_shadowed,
+                        },
+                        Some(b.kind),
+                        b.label,
+                    )
+                } else {
+                    (
+                        AuthDiscoveryStatus::InstalledUnverified {
+                            mechanism,
+                            source: format!("CLI installed · sign-in unverified ({})", b.label),
+                            environment_shadowed: overview.environment_shadowed,
+                        },
+                        Some(b.kind),
+                        format!("{} (unverified)", b.label),
+                    )
+                }
             }
             None => (
                 AuthDiscoveryStatus::Unconfigured {
@@ -909,8 +1017,9 @@ fn provider_setup_hint_text(provider: &Provider) -> String {
     }
 }
 
-/// Runs `<binary> --version` with a bounded timeout and responsive cancellation.
-fn probe_binary_version(binary: &Path, cancel: &CancellationToken) -> Option<String> {
+/// Runs `<binary> --version` with a bounded timeout, pre-descendant process-tree
+/// containment, bounded pipe-reader joins, and responsive cancellation (R6-19).
+pub(crate) fn probe_binary_version(binary: &Path, cancel: &CancellationToken) -> Option<String> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -933,35 +1042,114 @@ fn probe_binary_version(binary: &Path, cancel: &CancellationToken) -> Option<Str
         .stderr(Stdio::piped());
     crate::process::detach_console(&mut cmd);
 
-    let mut child = cmd.spawn().ok()?;
+    let (mut child, mut tree_guard) =
+        crate::process::ProcessTreeGuard::spawn_contained(&mut cmd).ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (err_tx, err_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let reader_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let out_cancel = std::sync::Arc::clone(&reader_cancel);
+    let err_cancel = std::sync::Arc::clone(&reader_cancel);
+    let out_handle = thread::spawn(move || {
+        let _reader_guard = AtomicScopeGuard::enter(&ACTIVE_DISCOVERY_READERS);
+        let buf = match stdout_pipe {
+            Some(r) => crate::process::read_pipe_interruptible(r, 16 * 1024, false, &out_cancel)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let _ = out_tx.send(buf);
+    });
+    let err_handle = thread::spawn(move || {
+        let _reader_guard = AtomicScopeGuard::enter(&ACTIVE_DISCOVERY_READERS);
+        let buf = match stderr_pipe {
+            Some(r) => crate::process::read_pipe_interruptible(r, 16 * 1024, false, &err_cancel)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let _ = err_tx.send(buf);
+    });
+    let join_both = |out_rx: &mpsc::Receiver<Vec<u8>>,
+                     err_rx: &mpsc::Receiver<Vec<u8>>,
+                     h1: thread::JoinHandle<()>,
+                     h2: thread::JoinHandle<()>| {
+        reader_cancel.store(true, Ordering::Release);
+        let _ = crate::process::join_readers_bounded(
+            out_rx,
+            err_rx,
+            h1,
+            h2,
+            Duration::from_millis(500),
+        );
+    };
+
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
     loop {
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            tree_guard.terminate_tree(&mut child);
+            join_both(&out_rx, &err_rx, out_handle, err_handle);
             return None;
         }
         match child.try_wait() {
             Ok(Some(_status)) => break,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree_guard.terminate_tree(&mut child);
+                    join_both(&out_rx, &err_rx, out_handle, err_handle);
                     return None;
                 }
                 thread::sleep(CANCEL_POLL_STEP);
             }
             Err(_) => {
-                let _ = child.kill();
+                tree_guard.terminate_tree(&mut child);
+                join_both(&out_rx, &err_rx, out_handle, err_handle);
                 return None;
             }
         }
     }
-    let output = child.wait_with_output().ok()?;
-    let combined = if !output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stdout).into_owned()
+    let hard_deadline = deadline.max(Instant::now() + Duration::from_millis(200));
+    let mut stdout_opt: Option<Vec<u8>> = None;
+    let mut stderr_opt: Option<Vec<u8>> = None;
+    while stdout_opt.is_none() || stderr_opt.is_none() {
+        if cancel.is_cancelled() || Instant::now() >= hard_deadline {
+            tree_guard.terminate_descendants();
+            join_both(&out_rx, &err_rx, out_handle, err_handle);
+            return None;
+        }
+        if stdout_opt.is_none() {
+            match out_rx.try_recv() {
+                Ok(b) => stdout_opt = Some(b),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    tree_guard.terminate_descendants();
+                    join_both(&out_rx, &err_rx, out_handle, err_handle);
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stderr_opt.is_none() {
+            match err_rx.try_recv() {
+                Ok(b) => stderr_opt = Some(b),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    tree_guard.terminate_descendants();
+                    join_both(&out_rx, &err_rx, out_handle, err_handle);
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stdout_opt.is_none() || stderr_opt.is_none() {
+            thread::sleep(CANCEL_POLL_STEP);
+        }
+    }
+    tree_guard.mark_clean_exit();
+    join_both(&out_rx, &err_rx, out_handle, err_handle);
+    let stdout = stdout_opt?;
+    let stderr = stderr_opt?;
+    let combined = if !stdout.is_empty() {
+        String::from_utf8_lossy(&stdout).into_owned()
     } else {
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        String::from_utf8_lossy(&stderr).into_owned()
     };
     let line = combined
         .lines()
@@ -983,8 +1171,20 @@ pub fn spawn_connection_test(
     workspace: Option<PathBuf>,
     cancel: CancellationToken,
 ) -> Receiver<ConnectionTestEvent> {
+    spawn_connection_test_tracked(catalog, provider_id, workspace, cancel).0
+}
+
+/// Runs an asynchronous, cancellable connection test returning both the event receiver
+/// and the worker [`JoinHandle`] so callers can account for worker completion (R6-19).
+pub fn spawn_connection_test_tracked(
+    catalog: Arc<Catalog>,
+    provider_id: String,
+    workspace: Option<PathBuf>,
+    cancel: CancellationToken,
+) -> (Receiver<ConnectionTestEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
+        let _guard = AtomicScopeGuard::enter(&ACTIVE_DISCOVERY_WORKERS);
         let _ = tx.send(ConnectionTestEvent::Started {
             provider_id: provider_id.clone(),
         });
@@ -995,7 +1195,7 @@ pub fn spawn_connection_test(
             status,
         });
     });
-    rx
+    (rx, handle)
 }
 
 /// Performs a lightweight, honest connection test for a provider.
@@ -1038,21 +1238,22 @@ pub fn test_provider_connection_sync(
         }
         let ident = agents::resolve_agent_model_identity(provider_id, "default", workspace);
         let detail = match version {
-            Some(ver) => format!("{ver} ({})", binary.display()),
+            Some(ver) => format!(
+                "{ver} ({}) — binary reachable; account sign-in verified on execution",
+                binary.display()
+            ),
             None => format!(
-                "binary present at {} (version unavailable)",
+                "binary present at {} (version & account sign-in unverified)",
                 binary.display()
             ),
         };
-        return ConnectionTestStatus::Ok {
+        // S14: A binary/version probe proves the CLI binary runs, NOT that an
+        // authenticated account session is active — report `BinaryReachableUnverified`
+        // rather than claiming `ConnectionTestStatus::Ok`!
+        return ConnectionTestStatus::BinaryReachableUnverified {
             latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             resolved_model: ident.resolved_id,
             detail,
-            source: if ident.source == ModelIdentitySource::VerifiedRuntime {
-                CapabilitySource::Verified
-            } else {
-                CapabilitySource::Inferred
-            },
         };
     }
 
@@ -1144,14 +1345,23 @@ fn probe_bearer_get(
     }
     let url_owned = url.to_owned();
     let key_owned = api_key.to_owned();
+    let cancel_worker = cancel.clone();
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let worker_handle = thread::spawn(move || {
+        let _guard = AtomicScopeGuard::enter(&ACTIVE_DISCOVERY_WORKERS);
+        if cancel_worker.is_cancelled() {
+            return;
+        }
         let result = (|| -> Result<String, String> {
             let client = Client::builder()
+                .connect_timeout(Duration::from_secs(2))
                 .timeout(CONNECTION_PROBE_TIMEOUT)
                 .redirect(RedirectPolicy::none())
                 .build()
                 .map_err(|e| format!("http client: {e}"))?;
+            if cancel_worker.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
             let mut headers = HeaderMap::new();
             let auth_val = HeaderValue::from_str(&format!("Bearer {key_owned}"))
                 .map_err(|_| "invalid API key header characters".to_owned())?;
@@ -1180,10 +1390,18 @@ fn probe_bearer_get(
 
     loop {
         if cancel.is_cancelled() {
+            // R7-22: Never drop an unfinished probe worker handle untracked; join within
+            // a short grace window or park it in the supervised retiring pool.
+            if rx.recv_timeout(Duration::from_millis(50)).is_ok() || worker_handle.is_finished() {
+                let _ = worker_handle.join();
+            } else {
+                crate::process::park_retiring_worker(worker_handle);
+            }
             return ConnectionTestStatus::Cancelled;
         }
         match rx.recv_timeout(CANCEL_POLL_STEP) {
             Ok(Ok(detail)) => {
+                let _ = worker_handle.join();
                 return ConnectionTestStatus::Ok {
                     latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                     resolved_model: None,
@@ -1191,9 +1409,13 @@ fn probe_bearer_get(
                     source: CapabilitySource::Verified,
                 };
             }
-            Ok(Err(detail)) => return ConnectionTestStatus::Failed { detail },
+            Ok(Err(detail)) => {
+                let _ = worker_handle.join();
+                return ConnectionTestStatus::Failed { detail };
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = worker_handle.join();
                 return ConnectionTestStatus::Failed {
                     detail: "connection probe worker exited".to_owned(),
                 };
@@ -1339,6 +1561,86 @@ pub fn validate_target_for_role(
     Ok(())
 }
 
+/// Builds a pure in-memory [`ProviderDiscoveryReport`] snapshot from `catalog`
+/// ONCE without any PATH/filesystem/network probes so the interactive wizard's
+/// model picker never rebuilds `catalog.providers()` repeatedly on every keypress (W02).
+pub fn build_static_catalog_report(catalog: &Catalog) -> ProviderDiscoveryReport {
+    let providers: Vec<DiscoveredProvider> = catalog
+        .providers()
+        .into_iter()
+        .map(|p| {
+            let is_agent = p.auth_kind == AuthKind::Agent;
+            let available_models = p
+                .models()
+                .into_iter()
+                .map(|m| {
+                    let supported_thinking = stream::supported_thinking_levels(&m);
+                    let cost_summary = if is_agent {
+                        "agent CLI (discovering…)".to_owned()
+                    } else if m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0 {
+                        format!(
+                            "${:.2}/${:.2} per 1M",
+                            m.cost.rates.input, m.cost.rates.output
+                        )
+                    } else {
+                        "see provider".to_owned()
+                    };
+                    DiscoveredModel {
+                        provider: m.provider.clone(),
+                        id: m.id.clone(),
+                        display_name: if m.name.trim().is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.name.clone()
+                        },
+                        effective_resolved_model: None,
+                        effective_source: CapabilitySource::Inferred,
+                        is_rolling_alias: m.id == "default"
+                            || m.id.ends_with("-latest")
+                            || m.id == "jev-latest",
+                        supported_thinking,
+                        effective_thinking: None,
+                        context_window: m.context_window,
+                        max_tokens: m.max_tokens,
+                        cost_summary,
+                        supports_read_only_audit: advisor::arbitrator_read_only_limitation(
+                            &m.provider,
+                        )
+                        .is_none(),
+                        is_agent_bridge: is_agent,
+                        capability_source: CapabilitySource::Inferred,
+                    }
+                })
+                .collect();
+            DiscoveredProvider {
+                provider_id: p.id.clone(),
+                name: p.name.clone(),
+                is_agent_bridge: is_agent,
+                installed: !is_agent,
+                binary_path: None,
+                version: None,
+                version_source: CapabilitySource::Unavailable,
+                auth_status: AuthDiscoveryStatus::Unconfigured {
+                    hint: "discovering…".to_owned(),
+                },
+                billing_kind: None,
+                billing_label: "discovering…".to_owned(),
+                available_models,
+                subscription_availability: SubscriptionAvailability::NotApplicable,
+                connection_status: ConnectionTestStatus::Untested,
+                known_limitations: Vec::new(),
+                setup_hint: String::new(),
+            }
+        })
+        .collect();
+    ProviderDiscoveryReport {
+        providers,
+        scanned_at_ms: 0,
+        duration_ms: 0,
+        cancelled: false,
+    }
+}
+
 /// Searches models across the catalog + optional live discovery report.
 pub fn search_models(
     catalog: &Catalog,
@@ -1375,7 +1677,11 @@ pub fn search_models(
             {
                 continue;
             }
-            let auth_ready = catalog.auth_overview(prov).active.is_some();
+            // W02: Never run synchronous `catalog.auth_overview` probes on the UI thread
+            // when async discovery has not reported yet; read strictly from `discovery`!
+            let auth_ready = discovery
+                .and_then(|d| d.provider(prov))
+                .is_some_and(DiscoveredProvider::is_selectable);
             if query.ready_only && !auth_ready {
                 continue;
             }
@@ -1403,11 +1709,77 @@ pub fn search_models(
         return results;
     }
 
+    // Wizard #2: NEVER run synchronous filesystem/PATH or auth probes inside
+    // `search_models` when the async discovery report has not arrived yet — use
+    // pure in-memory catalog metadata and refresh the open picker incrementally
+    // as `DiscoveryEvent::ProviderUpdated` / `Finished` arrives!
     let providers_iter: Vec<DiscoveredProvider> = match discovery {
         Some(rep) => rep.providers.clone(),
-        None => {
-            discover_providers_sync(catalog, None, false, &CancellationToken::default()).providers
-        }
+        None => catalog
+            .providers()
+            .into_iter()
+            .map(|p| {
+                let is_agent = p.auth_kind == AuthKind::Agent;
+                let available_models = p
+                    .models()
+                    .into_iter()
+                    .map(|m| {
+                        let supported_thinking = stream::supported_thinking_levels(&m);
+                        let cost_summary = if is_agent {
+                            "agent CLI (discovering…)".to_owned()
+                        } else if m.cost.rates.input > 0.0 || m.cost.rates.output > 0.0 {
+                            format!(
+                                "${:.2}/${:.2} per 1M",
+                                m.cost.rates.input, m.cost.rates.output
+                            )
+                        } else {
+                            "see provider".to_owned()
+                        };
+                        DiscoveredModel {
+                            provider: m.provider.clone(),
+                            id: m.id.clone(),
+                            display_name: if m.name.trim().is_empty() {
+                                m.id.clone()
+                            } else {
+                                m.name.clone()
+                            },
+                            effective_resolved_model: None,
+                            effective_source: CapabilitySource::Unavailable,
+                            is_rolling_alias: m.id == "default" || m.id.ends_with("-latest"),
+                            supported_thinking,
+                            effective_thinking: None,
+                            context_window: m.context_window,
+                            max_tokens: m.max_tokens,
+                            cost_summary,
+                            supports_read_only_audit: !is_agent
+                                || agents::audit_read_only_enforcement(&p.id)
+                                    .uses_read_only_permission(),
+                            is_agent_bridge: is_agent,
+                            capability_source: CapabilitySource::Inferred,
+                        }
+                    })
+                    .collect();
+                DiscoveredProvider {
+                    provider_id: p.id.clone(),
+                    name: p.name.clone(),
+                    is_agent_bridge: is_agent,
+                    installed: !is_agent,
+                    binary_path: None,
+                    version: None,
+                    version_source: CapabilitySource::Unavailable,
+                    auth_status: AuthDiscoveryStatus::Unconfigured {
+                        hint: "discovering…".to_owned(),
+                    },
+                    billing_kind: None,
+                    billing_label: "discovering…".to_owned(),
+                    subscription_availability: SubscriptionAvailability::NotApplicable,
+                    connection_status: ConnectionTestStatus::Untested,
+                    available_models,
+                    known_limitations: Vec::new(),
+                    setup_hint: String::new(),
+                }
+            })
+            .collect(),
     };
 
     for prov in providers_iter {
@@ -1416,7 +1788,7 @@ pub fn search_models(
         {
             continue;
         }
-        if query.ready_only && !prov.is_ready() {
+        if query.ready_only && !prov.is_selectable() {
             continue;
         }
         match query.billing_filter {

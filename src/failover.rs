@@ -24,20 +24,22 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::{
     advisor::{self, BillingKind},
     agent::CancellationToken,
     agents::{self, FailureKind},
     auto_config::{AutoSettings, EngineeringProfile, ProfileRole, RoleTarget},
-    auto_lifecycle::{DecisionAuthority, LifecyclePhase},
-    catalog::Catalog,
+    auto_lifecycle::{DecisionAuthority, LifecyclePhase, check_total_budget},
+    catalog::{AuthMechanism, Catalog},
     decision::{
         Answer, DecisionBackend, DecisionProvider, DecisionRequest, OPENROUTER_DEFAULT_MODEL,
         Question, TYPESAFE_DEFAULT_MODEL, is_jev_router_model,
     },
     discovery::is_jev_model,
     providers, stream,
+    summarizer::BudgetSnapshot,
 };
 
 /// Default anti-flapping hold window in seconds (5 minutes).
@@ -912,6 +914,10 @@ pub struct ProviderAvailabilityRecord {
     pub provider_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
+    /// Authentication mechanism bound to this failure record when known so success on
+    /// authentication B can NEVER falsely clear a failure recorded on authentication A (R8-18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mechanism: Option<AuthMechanism>,
     pub failure_class: ProviderFailureClass,
     pub detected_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -927,6 +933,11 @@ pub struct ProviderAvailabilityRecord {
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderAvailabilityTracker {
     pub records: BTreeMap<String, ProviderAvailabilityRecord>,
+    /// R5-06/S12: Timestamps of positively observed provider recovery events
+    /// (succeeded live provider call or explicit recovery probe) so automatic
+    /// restoration NEVER fires from elapsed timers, `note_probe`, or record eviction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_confirmed_recovery_ms: BTreeMap<String, i64>,
 }
 
 impl ProviderAvailabilityTracker {
@@ -943,14 +954,39 @@ impl ProviderAvailabilityTracker {
         }
     }
 
+    /// R9-10: Auth-scoped storage key (`provider[::model][@auth]`) so concurrent failures
+    /// on distinct authentication mechanisms (e.g. `OauthLogin` vs `Environment`) NEVER
+    /// overwrite each other and legacy unscoped (`None`) records stay cleanly separate!
+    fn record_key(
+        provider_id: &str,
+        model_id: Option<&str>,
+        auth: Option<AuthMechanism>,
+    ) -> String {
+        let base = Self::key(provider_id, model_id);
+        match auth {
+            Some(a) => format!("{base}@{}", a.as_str()),
+            None => base,
+        }
+    }
+
     /// Records a classified provider failure and computes a bounded cooldown so
     /// GoshCoder never repeatedly hammers an exhausted provider.
     pub fn record_failure(&mut self, report: &ProviderFailureReport, now_ms: i64) {
+        self.record_failure_with_auth(report, None, now_ms);
+    }
+
+    /// Authentication-bound variant of [`Self::record_failure`] (R8-18, R9-10).
+    pub fn record_failure_with_auth(
+        &mut self,
+        report: &ProviderFailureReport,
+        auth_mechanism: Option<AuthMechanism>,
+        now_ms: i64,
+    ) {
         let model_scope = report
             .class
             .is_model_scoped()
             .then_some(report.model_id.as_str());
-        let key = Self::key(&report.provider_id, model_scope);
+        let key = Self::record_key(&report.provider_id, model_scope, auth_mechanism);
         let prev_failures = self.records.get(&key).map_or(0, |r| r.consecutive_failures);
         let next_failures = prev_failures.saturating_add(1);
 
@@ -994,6 +1030,7 @@ impl ProviderAvailabilityTracker {
             ProviderAvailabilityRecord {
                 provider_id: report.provider_id.clone(),
                 model_id: model_scope.map(str::to_owned),
+                auth_mechanism,
                 failure_class: report.class,
                 detected_at_ms: now_ms,
                 reset_at_ms: report.reset_at_ms,
@@ -1005,37 +1042,343 @@ impl ProviderAvailabilityTracker {
         );
     }
 
-    /// Marks a provider (and optional model pool) healthy again after recovery.
-    pub fn mark_recovered(&mut self, provider_id: &str, model_id: Option<&str>) {
-        self.records.remove(&Self::key(provider_id, None));
-        if let Some(m) = model_id {
-            self.records.remove(&Self::key(provider_id, Some(m)));
+    /// Marks a provider (or exact `(provider, model)` target) healthy again after a
+    /// positively observed recovery event at `now_ms` (R5-06/S12/R6-17).
+    ///
+    /// When `model_id` is `Some(m)`, records target-specific recovery ONLY for `(provider, m)`
+    /// (never marking unrelated models on the same provider recovered!).
+    pub fn mark_recovered_at(&mut self, provider_id: &str, model_id: Option<&str>, now_ms: i64) {
+        self.mark_recovered_with_auth_at(provider_id, model_id, None, now_ms);
+    }
+
+    /// Authentication-bound recovery recording (R8-18, R9-10): removes ONLY the exact
+    /// `(provider, model, auth)` failure record matching `auth_mechanism` so a positive
+    /// terminal response on authentication B NEVER clears or credits authentication A's
+    /// failure record, and NEVER mutates unrelated legacy unscoped records!
+    pub fn mark_recovered_with_auth_at(
+        &mut self,
+        provider_id: &str,
+        model_id: Option<&str>,
+        auth_mechanism: Option<AuthMechanism>,
+        now_ms: i64,
+    ) {
+        let m_opt = model_id.map(str::trim).filter(|m| !m.is_empty());
+        let exact_key = Self::record_key(provider_id, m_opt, auth_mechanism);
+        // Legacy compatibility: if an older persisted record stored under the bare key carries
+        // a DIFFERENT auth_mechanism, refuse to overwrite/clear it!
+        if auth_mechanism.is_none()
+            && let Some(existing) = self.records.get(&exact_key)
+            && existing.auth_mechanism.is_some()
+        {
+            return;
         }
+        self.records.remove(&exact_key);
+        // R10-10: Temporary rate limits are tracked at provider scope (`provider::auth`).
+        // Once a model succeeds on that same `(provider, auth)`, clear the matching
+        // provider-level `TemporaryRateLimit` streak so a later independent 429 episode
+        // starts fresh (without clearing distinct auths or non-rate-limit outages!).
+        if m_opt.is_some() {
+            let prov_key = Self::record_key(provider_id, None, auth_mechanism);
+            let clear_rl = self.records.get(&prov_key).is_some_and(|rec| {
+                rec.failure_class == ProviderFailureClass::TemporaryRateLimit
+                    && (auth_mechanism.is_some() || rec.auth_mechanism.is_none())
+            });
+            if clear_rl {
+                self.records.remove(&prov_key);
+            }
+        }
+        let recovery_key = exact_key;
+        if self.last_confirmed_recovery_ms.len() >= 64
+            && !self.last_confirmed_recovery_ms.contains_key(&recovery_key)
+            && let Some(oldest) = self
+                .last_confirmed_recovery_ms
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.last_confirmed_recovery_ms.remove(&oldest);
+        }
+        self.last_confirmed_recovery_ms.insert(recovery_key, now_ms);
+    }
+
+    /// Marks a provider (or exact `(provider, model)` target) healthy again after confirmed recovery.
+    pub fn mark_recovered(&mut self, provider_id: &str, model_id: Option<&str>) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(1);
+        self.mark_recovered_at(provider_id, model_id, now_ms);
+    }
+
+    /// Returns true ONLY when a positive recovery event was recorded for the EXACT target
+    /// `(provider_id, model_id)` at or after `since_ms` AND no newer unresolved failure record
+    /// remains active (R5-06/S12/R6-17).
+    ///
+    /// When `model_id` is non-empty, requires model-specific recovery evidence (so a different
+    /// model succeeding on the same provider can NEVER satisfy model-specific restoration!),
+    /// while allowing an exact model's confirmed success AT OR AFTER a provider-wide failure
+    /// timestamp to confirm recovery for that exact model without clearing unrelated models.
+    pub fn has_confirmed_recovery_since(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        since_ms: i64,
+    ) -> bool {
+        self.has_confirmed_recovery_with_auth_since(provider_id, model_id, None, since_ms)
+    }
+
+    /// Authentication-bound positive recovery query (R8-18, R9-10): when `expected_auth` is
+    /// `Some(a)`, ONLY a confirmed recovery recorded under that EXACT authentication
+    /// mechanism `a` satisfies the query AND any active failure under `a` (model-scoped OR
+    /// provider-wide) blocks recovery!
+    pub fn has_confirmed_recovery_with_auth_since(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        expected_auth: Option<AuthMechanism>,
+        since_ms: i64,
+    ) -> bool {
+        let m_trim = model_id.trim();
+        let p_exact = Self::record_key(provider_id, None, expected_auth);
+        let p_bare = Self::key(provider_id, None);
+        let lookup_ts = |base_key: &str| -> Option<i64> {
+            match expected_auth {
+                Some(a) => self
+                    .last_confirmed_recovery_ms
+                    .get(&format!("{base_key}@{}", a.as_str()))
+                    .copied(),
+                None => {
+                    let prefix = format!("{base_key}@");
+                    self.last_confirmed_recovery_ms
+                        .get(base_key)
+                        .copied()
+                        .into_iter()
+                        .chain(
+                            self.last_confirmed_recovery_ms
+                                .iter()
+                                .filter(|(k, _)| k.starts_with(&prefix))
+                                .map(|(_, &ts)| ts),
+                        )
+                        .max()
+                }
+            }
+        };
+        let has_blocking_provider_rec_after = |rec_ts: i64| -> bool {
+            if let Some(p_rec) = self.records.get(&p_exact)
+                && p_rec.detected_at_ms > rec_ts
+            {
+                return true;
+            }
+            if expected_auth.is_some()
+                && let Some(p_rec) = self.records.get(&p_bare)
+                && p_rec.auth_mechanism.is_none()
+                && p_rec.detected_at_ms > rec_ts
+            {
+                return true;
+            }
+            if expected_auth.is_none() {
+                let p_pref = format!("{p_bare}@");
+                if self
+                    .records
+                    .iter()
+                    .any(|(k, r)| k.starts_with(&p_pref) && r.detected_at_ms > rec_ts)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        if !m_trim.is_empty() {
+            let m_bare = Self::key(provider_id, Some(m_trim));
+            let m_exact = Self::record_key(provider_id, Some(m_trim), expected_auth);
+            if self.records.contains_key(&m_exact) {
+                return false;
+            }
+            if expected_auth.is_some()
+                && let Some(legacy_m) = self.records.get(&m_bare)
+                && legacy_m.auth_mechanism == expected_auth
+            {
+                return false;
+            }
+            if expected_auth.is_none() {
+                let m_pref = format!("{m_bare}@");
+                if self.records.keys().any(|k| k.starts_with(&m_pref)) {
+                    return false;
+                }
+            }
+            let Some(rec_ts) = lookup_ts(&m_bare) else {
+                return false;
+            };
+            if rec_ts < since_ms {
+                return false;
+            }
+            if has_blocking_provider_rec_after(rec_ts) {
+                return false;
+            }
+            return true;
+        }
+        if self.records.contains_key(&p_exact) {
+            return false;
+        }
+        if expected_auth.is_none() {
+            let p_pref = format!("{p_bare}@");
+            if self.records.keys().any(|k| k.starts_with(&p_pref)) {
+                return false;
+            }
+        }
+        lookup_ts(&p_bare).is_some_and(|ts| ts >= since_ms)
+    }
+
+    /// R10-10: Auth-aware consecutive rate-limit failure count lookup so auth-scoped
+    /// rate-limit records (`provider@auth`) increment exponential backoff and exhaust
+    /// retry caps accurately instead of restarting from 0 on bare-key lookup!
+    pub fn consecutive_rate_limit_failures(
+        &self,
+        provider_id: &str,
+        auth: Option<AuthMechanism>,
+    ) -> u32 {
+        let exact_key = Self::record_key(provider_id, None, auth);
+        if let Some(rec) = self.records.get(&exact_key)
+            && rec.failure_class == ProviderFailureClass::TemporaryRateLimit
+        {
+            return rec.consecutive_failures;
+        }
+        if auth.is_none() {
+            let bare = Self::key(provider_id, None);
+            let pref = format!("{bare}@");
+            if let Some(max_rl) = self
+                .records
+                .iter()
+                .filter(|(k, r)| {
+                    (k.as_str() == bare || k.starts_with(&pref))
+                        && r.failure_class == ProviderFailureClass::TemporaryRateLimit
+                })
+                .map(|(_, r)| r.consecutive_failures)
+                .max()
+            {
+                return max_rl;
+            }
+        }
+        0
     }
 
     /// Returns the active unavailability record if `(provider_id, model_id)` is
-    /// currently in cooldown or exhausted at `now_ms`.
+    /// currently in cooldown or exhausted at `now_ms` (checking unscoped records and,
+    /// when `expected_auth` is specified via [`Self::unavailable_record_with_auth`],
+    /// strictly honoring auth isolation; R9-10).
     pub fn unavailable_record(
         &self,
         provider_id: &str,
         model_id: &str,
         now_ms: i64,
     ) -> Option<&ProviderAvailabilityRecord> {
-        // Check model-scoped block first, then provider-wide block.
-        if let Some(rec) = self.records.get(&Self::key(provider_id, Some(model_id)))
-            && now_ms < rec.cooldown_until_ms
-        {
-            return Some(rec);
+        self.unavailable_record_with_auth(provider_id, model_id, None, now_ms)
+    }
+
+    /// Auth-aware unavailability lookup (R9-10): checks model-scoped and provider-wide
+    /// cooldowns matching `expected_auth` (or any active cooldown when `expected_auth` is `None`).
+    pub fn unavailable_record_with_auth(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        expected_auth: Option<AuthMechanism>,
+        now_ms: i64,
+    ) -> Option<&ProviderAvailabilityRecord> {
+        let m_trim = model_id.trim();
+        let m_opt = (!m_trim.is_empty()).then_some(m_trim);
+        let auth_matches = |rec: &ProviderAvailabilityRecord| -> bool {
+            match (expected_auth, rec.auth_mechanism) {
+                (Some(exp), Some(actual)) => exp == actual,
+                _ => true,
+            }
+        };
+        let is_unrecovered_provider_rec = |rec: &ProviderAvailabilityRecord| -> bool {
+            if now_ms >= rec.cooldown_until_ms || !auth_matches(rec) {
+                return false;
+            }
+            if let Some(m) = m_opt
+                && self.has_confirmed_recovery_with_auth_since(
+                    provider_id,
+                    m,
+                    rec.auth_mechanism,
+                    rec.detected_at_ms,
+                )
+            {
+                return false;
+            }
+            true
+        };
+        // 1. Check model-scoped block first (exact auth key, then bare key, then any auth if None).
+        if let Some(m) = m_opt {
+            if let Some(a) = expected_auth {
+                if let Some(rec) =
+                    self.records
+                        .get(&Self::record_key(provider_id, Some(m), Some(a)))
+                    && now_ms < rec.cooldown_until_ms
+                {
+                    return Some(rec);
+                }
+                if let Some(rec) = self
+                    .records
+                    .get(&Self::record_key(provider_id, Some(m), None))
+                    && now_ms < rec.cooldown_until_ms
+                    && auth_matches(rec)
+                {
+                    return Some(rec);
+                }
+            } else {
+                let m_bare = Self::key(provider_id, Some(m));
+                let m_prefix = format!("{m_bare}@");
+                if let Some(rec) = self.records.get(&m_bare)
+                    && now_ms < rec.cooldown_until_ms
+                {
+                    return Some(rec);
+                }
+                if let Some((_, rec)) = self
+                    .records
+                    .iter()
+                    .find(|(k, r)| k.starts_with(&m_prefix) && now_ms < r.cooldown_until_ms)
+                {
+                    return Some(rec);
+                }
+            }
         }
-        if let Some(rec) = self.records.get(&Self::key(provider_id, None))
-            && now_ms < rec.cooldown_until_ms
-        {
-            return Some(rec);
+        // 2. Check provider-wide block.
+        if let Some(a) = expected_auth {
+            if let Some(rec) = self
+                .records
+                .get(&Self::record_key(provider_id, None, Some(a)))
+                && is_unrecovered_provider_rec(rec)
+            {
+                return Some(rec);
+            }
+            if let Some(rec) = self.records.get(&Self::record_key(provider_id, None, None))
+                && is_unrecovered_provider_rec(rec)
+            {
+                return Some(rec);
+            }
+        } else {
+            let p_bare = Self::key(provider_id, None);
+            let p_prefix = format!("{p_bare}@");
+            if let Some(rec) = self.records.get(&p_bare)
+                && is_unrecovered_provider_rec(rec)
+            {
+                return Some(rec);
+            }
+            if let Some((_, rec)) = self
+                .records
+                .iter()
+                .find(|(k, r)| k.starts_with(&p_prefix) && is_unrecovered_provider_rec(r))
+            {
+                return Some(rec);
+            }
         }
         None
     }
 
-    /// Returns true if enough time has elapsed to probe a previously unavailable provider.
+    /// Returns true if enough time has elapsed to probe a previously unavailable provider,
+    /// OR if THIS exact `(provider_id, model_id, auth)` target already confirmed positive
+    /// recovery at or after the failure record was detected (R6-17, R9-10).
     pub fn ready_for_probe(
         &self,
         provider_id: &str,
@@ -1043,13 +1386,71 @@ impl ProviderAvailabilityTracker {
         now_ms: i64,
         probe_interval_secs: u64,
     ) -> bool {
-        let Some(rec) = self
-            .records
-            .get(&Self::key(provider_id, Some(model_id)))
-            .or_else(|| self.records.get(&Self::key(provider_id, None)))
-        else {
+        self.ready_for_probe_with_auth(provider_id, model_id, None, now_ms, probe_interval_secs)
+    }
+
+    pub fn ready_for_probe_with_auth(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        expected_auth: Option<AuthMechanism>,
+        now_ms: i64,
+        probe_interval_secs: u64,
+    ) -> bool {
+        let m_trim = model_id.trim();
+        let m_opt = (!m_trim.is_empty()).then_some(m_trim);
+        let rec = if let Some(a) = expected_auth {
+            m_opt
+                .and_then(|m| {
+                    self.records
+                        .get(&Self::record_key(provider_id, Some(m), Some(a)))
+                })
+                .or_else(|| {
+                    self.records
+                        .get(&Self::record_key(provider_id, None, Some(a)))
+                })
+                .or_else(|| {
+                    m_opt.and_then(|m| {
+                        self.records
+                            .get(&Self::record_key(provider_id, Some(m), None))
+                    })
+                })
+                .or_else(|| self.records.get(&Self::record_key(provider_id, None, None)))
+        } else {
+            let m_bare = m_opt.map(|m| Self::key(provider_id, Some(m)));
+            let p_bare = Self::key(provider_id, None);
+            m_bare
+                .as_deref()
+                .and_then(|k| {
+                    let pref = format!("{k}@");
+                    self.records.get(k).or_else(|| {
+                        self.records
+                            .iter()
+                            .find(|(rk, _)| rk.starts_with(&pref))
+                            .map(|(_, r)| r)
+                    })
+                })
+                .or_else(|| {
+                    let pref = format!("{p_bare}@");
+                    self.records.get(&p_bare).or_else(|| {
+                        self.records
+                            .iter()
+                            .find(|(rk, _)| rk.starts_with(&pref))
+                            .map(|(_, r)| r)
+                    })
+                })
+        };
+        let Some(rec) = rec else {
             return true;
         };
+        if self.has_confirmed_recovery_with_auth_since(
+            provider_id,
+            model_id,
+            rec.auth_mechanism,
+            rec.detected_at_ms,
+        ) {
+            return true;
+        }
         if let Some(reset) = rec.reset_at_ms
             && now_ms < reset
         {
@@ -1063,14 +1464,44 @@ impl ProviderAvailabilityTracker {
     }
 
     pub fn note_probe(&mut self, provider_id: &str, model_id: &str, now_ms: i64) {
-        if let Some(rec) = self
-            .records
-            .get_mut(&Self::key(provider_id, Some(model_id)))
-        {
-            rec.last_probe_at_ms = now_ms;
-        }
-        if let Some(rec) = self.records.get_mut(&Self::key(provider_id, None)) {
-            rec.last_probe_at_ms = now_ms;
+        self.note_probe_with_auth(provider_id, model_id, None, now_ms);
+    }
+
+    pub fn note_probe_with_auth(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        expected_auth: Option<AuthMechanism>,
+        now_ms: i64,
+    ) {
+        let m_trim = model_id.trim();
+        let m_opt = (!m_trim.is_empty()).then_some(m_trim);
+        if let Some(a) = expected_auth {
+            if let Some(m) = m_opt
+                && let Some(rec) =
+                    self.records
+                        .get_mut(&Self::record_key(provider_id, Some(m), Some(a)))
+            {
+                rec.last_probe_at_ms = now_ms;
+            }
+            if let Some(rec) = self
+                .records
+                .get_mut(&Self::record_key(provider_id, None, Some(a)))
+            {
+                rec.last_probe_at_ms = now_ms;
+            }
+        } else {
+            let m_bare = m_opt.map(|m| Self::key(provider_id, Some(m)));
+            let p_bare = Self::key(provider_id, None);
+            for (k, rec) in &mut self.records {
+                let is_m = m_bare
+                    .as_deref()
+                    .is_some_and(|mb| k == mb || k.starts_with(&format!("{mb}@")));
+                let is_p = k == &p_bare || k.starts_with(&format!("{p_bare}@"));
+                if is_m || is_p {
+                    rec.last_probe_at_ms = now_ms;
+                }
+            }
         }
     }
 }
@@ -1154,6 +1585,40 @@ impl TeamAssignment {
 }
 
 /// Active temporary team replacement state persisted separately from permanent config.
+/// R26-P1-09: Planning-time snapshot of the live installed primary team, failed role
+/// authentication mechanism, active failover identity, and task failover attempt count.
+/// Revalidated under `transition_lock` before installing a freshly planned primary failover
+/// so concurrent plans prepared from Team A cannot overwrite Team B or consume another attempt.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PrimaryPredecessorBinding {
+    /// Fingerprint of the live installed `(session, advisor, arbitrator)` bindings in-process.
+    pub team_fingerprint: String,
+    /// Durable fingerprint of the committed primary team (active failover or configured profile),
+    /// stable across process restarts for persisted `RequestUserApproval` proposals.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub committed_team_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_role_auth: Option<AuthMechanism>,
+    /// Effective authentication mechanism resolved for the failed role on the committed team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_failed_role_auth: Option<AuthMechanism>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_failover_id: Option<String>,
+    pub attempts_in_task: u32,
+    /// R27-P1-07: Unique `AutoRuntime` process-instance ID recorded when staging a proposal so
+    /// same-process approvals enforce exact live `(session, advisor)` predecessor equality while
+    /// genuine post-restart approvals validate durable committed team + startup executor identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_runtime_instance_id: Option<String>,
+    /// R43A-2-04: Exact undispatched, non-indeterminate `pending_stage_dispatch.dispatch_id` that
+    /// failed before tool execution and triggered this proposal so explicit operator approval can
+    /// atomically supersede ONLY that exact failed predecessor instead of rejecting its own
+    /// recovery dispatch!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_dispatch_id: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ActiveFailoverState {
@@ -1164,6 +1629,10 @@ pub struct ActiveFailoverState {
     pub failed_role: FailoverRole,
     pub failed_provider: String,
     pub failed_model: String,
+    /// R9-13: Frozen authentication mechanism of the failed predecessor captured once at
+    /// planning time (NEVER reconstructed against the current catalog at commit time!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_auth: Option<AuthMechanism>,
     pub failure_class: ProviderFailureClass,
     pub reason: String,
     pub authority: DecisionAuthority,
@@ -1179,6 +1648,58 @@ pub struct ActiveFailoverState {
     /// True when the advisor model changed and fresh independent review is owed
     /// (existing approvals are NEVER transferred to a different model!).
     pub requires_fresh_independent_review: bool,
+    /// Task ID this temporary team is scoped to (retires cleanly on new task — S13).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    /// Lifecycle phase this temporary team is scoped to (never restored across phase changes — B11).
+    #[serde(default)]
+    pub phase: LifecyclePhase,
+    /// Configuration generation hash/counter when planned (revalidated on approval/restart — S11).
+    #[serde(default)]
+    pub config_generation: u64,
+    /// Durable SHA-256 fingerprint of the active `AutoSettings` when planned (S11).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_fingerprint: String,
+    /// R10-07 (Round 14): Immutable canonical arbitration dispute snapshot bound when
+    /// staging/applying an Arbitrator replacement proposal so approval can NEVER validate
+    /// dispute A and later invoke a concurrently installed dispute B.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_arbitration_dispute: Option<serde_json::Value>,
+    /// R26-P1-09: Planning-time predecessor team/auth/active-failover/attempt snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_binding: Option<PrimaryPredecessorBinding>,
+}
+
+/// Independent workspace-wide auxiliary role failover record (`DecisionEngine` / `Summarizer`)
+/// stored separately from primary engineering team failover so chained auxiliary
+/// failovers NEVER overwrite primary-team state or fresh-review obligations (N03).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AuxiliaryRoleFailover {
+    pub failover_id: String,
+    pub role: FailoverRole,
+    pub original_target: RoleTarget,
+    pub effective_target: RoleTarget,
+    pub failed_provider: String,
+    pub failed_model: String,
+    pub failure_class: ProviderFailureClass,
+    pub reason: String,
+    pub authority: DecisionAuthority,
+    pub activated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_reset_at_ms: Option<i64>,
+    pub restoration_eligible_after_ms: i64,
+    pub restoration_pending: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_fingerprint: String,
+}
+
+/// Computes a durable SHA-256 fingerprint of an `AutoSettings` configuration for
+/// restart-safe failover and approval revalidation (S11).
+pub fn settings_config_fingerprint(settings: &AutoSettings) -> String {
+    let bytes = serde_json::to_vec(settings).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl ActiveFailoverState {
@@ -1329,17 +1850,44 @@ pub fn infer_capability_tier(catalog: &Catalog, target: &RoleTarget) -> Capabili
     CapabilityTier::Standard
 }
 
-/// Returns whether `target` uses a subscription / coding-agent sign-in rather than metered API.
+/// Pins an unpinned [`RoleTarget`]'s `auth` field to the provider's currently active
+/// catalog mechanism so transport resolution can NEVER drift to a different credential
+/// after failover validation (B07).
+pub fn pin_target_auth(catalog: &Catalog, target: &mut RoleTarget) {
+    if target.auth.is_none() && !target.provider.trim().is_empty() {
+        target.auth = catalog.auth_overview(&target.provider).active;
+    }
+}
+
+/// Pins resolved auth mechanisms across every populated role of a [`TeamAssignment`] (B07).
+pub fn pin_team_auth(catalog: &Catalog, team: &mut TeamAssignment) {
+    pin_target_auth(catalog, &mut team.executor);
+    if let Some(ref mut a) = team.advisor {
+        pin_target_auth(catalog, a);
+    }
+    if let Some(ref mut a) = team.arbitrator {
+        pin_target_auth(catalog, a);
+    }
+    if let Some(ref mut a) = team.summarizer {
+        pin_target_auth(catalog, a);
+    }
+    if let Some(ref mut a) = team.decision_engine {
+        pin_target_auth(catalog, a);
+    }
+}
+
+/// Returns whether `target` uses a verified subscription / coding-agent sign-in
+/// rather than a metered API key (S14: never falls back to assuming an agent
+/// provider is subscription-backed when no active auth mechanism is resolved).
 pub fn target_is_subscription_or_agent(catalog: &Catalog, target: &RoleTarget) -> bool {
     let overview = catalog.auth_overview(&target.provider);
-    let mech = target.auth.or(overview.active);
-    match mech {
-        Some(m) => matches!(
-            advisor::billing(&target.provider, m, &overview.environment).kind,
-            BillingKind::Subscription | BillingKind::AgentSignIn
-        ),
-        None => agents::is_agent_provider(&target.provider),
-    }
+    let Some(mech) = target.auth.or(overview.active) else {
+        return false;
+    };
+    matches!(
+        advisor::billing(&target.provider, mech, &overview.environment).kind,
+        BillingKind::Subscription | BillingKind::AgentSignIn
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1905,9 @@ pub struct FailoverRequest<'a> {
     pub task_complexity: u8,
     pub risk_level: &'a str,
     pub remaining_task_budget_usd: Option<f64>,
+    /// Full live per-role and total budget counters (B07: enforces role call/token/USD
+    /// and per-profile budgets in addition to remaining task monetary spend!).
+    pub budgets: Option<&'a BudgetSnapshot>,
     pub attempts_in_task: u32,
     pub active_standoff: bool,
     pub retry_budget_remaining: bool,
@@ -1390,6 +1941,119 @@ pub enum FailoverOutcome {
     },
 }
 
+/// Revalidates an existing or pending [`ActiveFailoverState`] against the current
+/// live policy, strategy, original baseline team, phase, profile, billing rules,
+/// complete role/task budgets, and attempt allowance (B11/S11).
+#[allow(clippy::too_many_arguments)]
+pub fn revalidate_active_failover_team(
+    catalog: &Catalog,
+    settings: &AutoSettings,
+    tracker: &ProviderAvailabilityTracker,
+    phase: LifecyclePhase,
+    profile_name: &str,
+    profile: &EngineeringProfile,
+    active: &ActiveFailoverState,
+    current_installed_team: &TeamAssignment,
+    remaining_task_budget_usd: Option<f64>,
+    budgets: Option<&BudgetSnapshot>,
+    attempts_in_task: u32,
+    active_standoff: bool,
+    now_ms: i64,
+) -> Result<(), String> {
+    // S11: Enforce current failover strategy (if user disabled failover, reject!).
+    if settings
+        .failover
+        .effective_strategy(profile_name, active.failed_role)
+        == FailoverStrategy::Disabled
+    {
+        return Err("failover strategy is now disabled by configuration".to_owned());
+    }
+    // S11: Verify durable configuration fingerprint matches if recorded.
+    let current_fp = settings_config_fingerprint(settings);
+    if !active.config_fingerprint.is_empty() && active.config_fingerprint != current_fp {
+        return Err("active configuration changed since failover was planned".to_owned());
+    }
+    // S11: Verify the configured profile's baseline team still matches `original_team`
+    // for primary engineering roles.
+    let expected_orig = TeamAssignment::from_profile(profile, settings);
+    if !matches!(
+        active.failed_role,
+        FailoverRole::DecisionEngine | FailoverRole::Summarizer
+    ) && (expected_orig.executor != active.original_team.executor
+        || expected_orig.advisor != active.original_team.advisor
+        || expected_orig.arbitrator != active.original_team.arbitrator)
+    {
+        return Err(
+            "configured profile team changed since failover was planned; re-plan required"
+                .to_owned(),
+        );
+    }
+    // B09/S11: Enforce attempt budget whenever installing/approving a new failover
+    // (including right after approval clears `awaiting_user_approval`, where
+    // `active.attempt_count > attempts_in_task`), while still allowing already-installed
+    // persisted failovers (`active.attempt_count <= attempts_in_task`) to revalidate on restart.
+    let is_new_installation =
+        active.awaiting_user_approval || active.attempt_count > attempts_in_task;
+    if is_new_installation && attempts_in_task >= settings.failover.max_failover_attempts_per_task {
+        return Err(format!(
+            "failover attempt budget ({}) already reached for this task",
+            settings.failover.max_failover_attempts_per_task
+        ));
+    }
+
+    let dummy_failure = ProviderFailureReport {
+        provider_id: active.failed_provider.clone(),
+        model_id: active.failed_model.clone(),
+        class: active.failure_class,
+        retry_after_ms: None,
+        reset_at_ms: active.known_reset_at_ms,
+        detail: active.reason.clone(),
+    };
+    // Exclude the candidate's own fingerprint from `visited_chain` during self-revalidation.
+    let cand_fp = active.effective_team.fingerprint();
+    let prior_chain: Vec<String> = active
+        .visited_chain
+        .iter()
+        .filter(|fp| fp.as_str() != cand_fp.as_str())
+        .cloned()
+        .collect();
+    let req = FailoverRequest {
+        phase,
+        profile_name,
+        profile,
+        current_team: current_installed_team,
+        failed_role: active.failed_role,
+        failure: &dummy_failure,
+        task_complexity: 3,
+        risk_level: "moderate",
+        remaining_task_budget_usd,
+        budgets,
+        attempts_in_task,
+        active_standoff,
+        retry_budget_remaining: false,
+        visited_chain: &prior_chain,
+        now_ms,
+    };
+    validate_candidate_team_with_failed_logical(
+        catalog,
+        settings,
+        tracker,
+        &req,
+        &active.effective_team,
+        failed_role_target(&active.original_team, active.failed_role),
+    )
+}
+
+fn failed_role_target(team: &TeamAssignment, role: FailoverRole) -> Option<&RoleTarget> {
+    match role {
+        FailoverRole::Executor => Some(&team.executor),
+        FailoverRole::Advisor => team.advisor.as_ref(),
+        FailoverRole::Arbitrator => team.arbitrator.as_ref(),
+        FailoverRole::Summarizer => team.summarizer.as_ref(),
+        FailoverRole::DecisionEngine => team.decision_engine.as_ref(),
+    }
+}
+
 /// Strictly validates a candidate replacement team against EVERY safety,
 /// billing, budget, capability, independence, and anti-cycle invariant.
 #[allow(clippy::too_many_arguments)]
@@ -1400,8 +2064,26 @@ pub fn validate_candidate_team(
     req: &FailoverRequest<'_>,
     candidate: &TeamAssignment,
 ) -> Result<(), String> {
+    validate_candidate_team_with_failed_logical(
+        catalog,
+        settings,
+        tracker,
+        req,
+        candidate,
+        failed_role_target(req.current_team, req.failed_role),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_candidate_team_with_failed_logical(
+    catalog: &Catalog,
+    settings: &AutoSettings,
+    tracker: &ProviderAvailabilityTracker,
+    req: &FailoverRequest<'_>,
+    candidate: &TeamAssignment,
+    failed_role_logical: Option<&RoleTarget>,
+) -> Result<(), String> {
     let failover = &settings.failover;
-    let billing_policy = failover.effective_billing_policy(req.profile_name, req.failed_role);
     let require_diversity = failover.effective_family_diversity(req.profile_name);
     let in_audit = req.phase.is_audit() || req.profile.role == ProfileRole::Audit;
 
@@ -1411,7 +2093,36 @@ pub fn validate_candidate_team(
         return Err(format!("circular failover chain detected for team {fp}"));
     }
 
+    // 1b. R25-P1-05: Explicitly exclude the actively failing logical target for the failed
+    //     role (matching EITHER `req.failure.{provider_id,model_id}` OR, for model-scoped
+    //     failures, the failing role's configured logical `(provider, model)` even if a
+    //     gateway rewrote the wire model name!). When revalidating an already-installed
+    //     failover on restart, `failed_role_logical` comes from `active.original_team` so the
+    //     installed replacement is NOT falsely compared against itself.
+    let failed_role_cand = failed_role_target(candidate, req.failed_role);
+    if let Some(cand_t) = failed_role_cand {
+        let same_as_reported = cand_t
+            .provider
+            .eq_ignore_ascii_case(&req.failure.provider_id)
+            && (cand_t.model.eq_ignore_ascii_case(&req.failure.model_id)
+                || !req.failure.class.is_model_scoped());
+        let same_as_failed_logical = req.failure.class.is_model_scoped()
+            && failed_role_logical.is_some_and(|cur| {
+                cand_t.provider.eq_ignore_ascii_case(&cur.provider)
+                    && cand_t.model.eq_ignore_ascii_case(&cur.model)
+            });
+        if same_as_reported || same_as_failed_logical {
+            return Err(format!(
+                "{} is the currently failing {} target and cannot be selected as its own replacement",
+                cand_t.reference(),
+                req.failed_role.title()
+            ));
+        }
+    }
+
     // 2. Role-specific validation for the replaced role + all active team roles.
+    // B07: Resolve billing policy INDEPENDENTLY for EVERY changed role — NEVER reuse
+    // the failed role's more permissive billing policy on another rebalanced role!
     if req.failed_role == FailoverRole::DecisionEngine {
         let Some(dec) = candidate.decision_engine.as_ref() else {
             return Err("missing decision engine replacement".to_owned());
@@ -1427,8 +2138,11 @@ pub fn validate_candidate_team(
                 dec.provider
             ));
         }
+        let dec_auth = dec
+            .auth
+            .or_else(|| catalog.auth_overview(&dec.provider).active);
         if tracker
-            .unavailable_record(&dec.provider, &dec.model, req.now_ms)
+            .unavailable_record_with_auth(&dec.provider, &dec.model, dec_auth, req.now_ms)
             .is_some()
         {
             return Err(format!(
@@ -1442,14 +2156,19 @@ pub fn validate_candidate_team(
                 dec.provider
             ));
         }
+        let dec_billing =
+            failover.effective_billing_policy(req.profile_name, FailoverRole::DecisionEngine);
         check_billing_and_budget(
             catalog,
-            failover,
-            billing_policy,
+            settings,
+            dec_billing,
             req.profile,
+            FailoverRole::DecisionEngine,
+            req.failed_role,
             req.current_team.decision_engine.as_ref(),
             dec,
             req.remaining_task_budget_usd,
+            req.budgets,
         )?;
         return Ok(());
     }
@@ -1468,14 +2187,19 @@ pub fn validate_candidate_team(
             CapabilityTier::Basic,
             req.now_ms,
         )?;
+        let sum_billing =
+            failover.effective_billing_policy(req.profile_name, FailoverRole::Summarizer);
         check_billing_and_budget(
             catalog,
-            failover,
-            billing_policy,
+            settings,
+            sum_billing,
             req.profile,
+            FailoverRole::Summarizer,
+            req.failed_role,
             req.current_team.summarizer.as_ref(),
             sum,
             req.remaining_task_budget_usd,
+            req.budgets,
         )?;
         return Ok(());
     }
@@ -1510,14 +2234,18 @@ pub fn validate_candidate_team(
         min_exec_tier,
         req.now_ms,
     )?;
+    let exec_billing = failover.effective_billing_policy(req.profile_name, FailoverRole::Executor);
     check_billing_and_budget(
         catalog,
-        failover,
-        billing_policy,
+        settings,
+        exec_billing,
         req.profile,
+        FailoverRole::Executor,
+        req.failed_role,
         Some(&req.current_team.executor),
         &candidate.executor,
         req.remaining_task_budget_usd,
+        req.budgets,
     )?;
 
     // Validate Advisor when profile enables advisor
@@ -1546,14 +2274,19 @@ pub fn validate_candidate_team(
             min_adv_tier,
             req.now_ms,
         )?;
+        let adv_billing =
+            failover.effective_billing_policy(req.profile_name, FailoverRole::Advisor);
         check_billing_and_budget(
             catalog,
-            failover,
-            billing_policy,
+            settings,
+            adv_billing,
             req.profile,
+            FailoverRole::Advisor,
+            req.failed_role,
             req.current_team.advisor.as_ref(),
             adv,
             req.remaining_task_budget_usd,
+            req.budgets,
         )?;
 
         // HARD INVARIANT: Never permit an executor to review its own work!
@@ -1580,6 +2313,21 @@ pub fn validate_candidate_team(
         }
     }
 
+    // S07: When failing over Arbitrator during an active standoff, an actual
+    // validated replacement arbitrator is REQUIRED (never silently drop to None!).
+    if req.failed_role == FailoverRole::Arbitrator
+        && req.active_standoff
+        && candidate
+            .arbitrator
+            .as_ref()
+            .is_none_or(|t| !t.is_configured())
+    {
+        return Err(
+            "active standoff requires an eligible replacement arbitrator (cannot drop arbitrator)"
+                .to_owned(),
+        );
+    }
+
     // Validate optional Arbitrator when present
     if let Some(arb) = candidate.arbitrator.as_ref().filter(|t| t.is_configured()) {
         validate_single_role_model(
@@ -1592,14 +2340,19 @@ pub fn validate_candidate_team(
             CapabilityTier::Standard,
             req.now_ms,
         )?;
+        let arb_billing =
+            failover.effective_billing_policy(req.profile_name, FailoverRole::Arbitrator);
         check_billing_and_budget(
             catalog,
-            failover,
-            billing_policy,
+            settings,
+            arb_billing,
             req.profile,
+            FailoverRole::Arbitrator,
+            req.failed_role,
             req.current_team.arbitrator.as_ref(),
             arb,
             req.remaining_task_budget_usd,
+            req.budgets,
         )?;
         if arb
             .reference()
@@ -1634,8 +2387,11 @@ fn validate_single_role_model(
     if is_jev_model(&target.provider, &target.model) {
         return Err(format!("Jev cannot be assigned to {}", role.title()));
     }
+    let effective_auth = target
+        .auth
+        .or_else(|| catalog.auth_overview(&target.provider).active);
     if tracker
-        .unavailable_record(&target.provider, &target.model, now_ms)
+        .unavailable_record_with_auth(&target.provider, &target.model, effective_auth, now_ms)
         .is_some()
     {
         return Err(format!(
@@ -1702,59 +2458,153 @@ fn validate_single_role_model(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_billing_and_budget(
     catalog: &Catalog,
-    failover: &FailoverSettings,
+    settings: &AutoSettings,
     billing_policy: FailoverBillingPolicy,
     profile: &EngineeringProfile,
+    role: FailoverRole,
+    failed_role: FailoverRole,
     original: Option<&RoleTarget>,
     candidate: &RoleTarget,
     remaining_task_budget_usd: Option<f64>,
+    budgets: Option<&BudgetSnapshot>,
 ) -> Result<(), String> {
-    // No change on this role -> always allowed.
-    if let Some(orig) = original
-        && orig.provider == candidate.provider
-        && orig.model == candidate.model
-    {
-        return Ok(());
+    let failover = &settings.failover;
+    let cand_is_sub = target_is_subscription_or_agent(catalog, candidate);
+
+    // B07: Always enforce role-specific call/token/USD budgets and per-profile budgets
+    // when budget telemetry is available — passing `cand_is_sub` so accumulated metered
+    // spend is ALWAYS enforced against a metered candidate even if a previous turn used
+    // a subscription!
+    if let Some(b) = budgets {
+        if let Some(err) = check_total_budget(b, &settings.budgets.total_task) {
+            return Err(err);
+        }
+        let role_err = match role {
+            FailoverRole::Executor => {
+                let (label, counter, limit) = match profile.role {
+                    ProfileRole::Audit => ("audits", &b.audits, &settings.budgets.audits),
+                    ProfileRole::Specialist => {
+                        ("specialist", &b.specialist, &settings.budgets.specialist)
+                    }
+                    _ => ("executor", &b.executor, &settings.budgets.executor),
+                };
+                crate::auto_lifecycle::check_budget_for_billing(label, counter, limit, cand_is_sub)
+                    .or_else(|| {
+                        crate::auto_lifecycle::check_budget_for_billing(
+                            &format!("profile:{}", profile.name),
+                            counter,
+                            &profile.budget,
+                            cand_is_sub,
+                        )
+                    })
+            }
+            FailoverRole::Advisor => crate::auto_lifecycle::check_budget_for_billing(
+                "advisor",
+                &b.advisor,
+                &settings.budgets.advisor,
+                cand_is_sub,
+            ),
+            FailoverRole::Arbitrator => crate::auto_lifecycle::check_budget_for_billing(
+                "arbitrator",
+                &b.arbitrator,
+                &settings.budgets.arbitrator,
+                cand_is_sub,
+            ),
+            FailoverRole::Summarizer => crate::auto_lifecycle::check_budget_for_billing(
+                "summarizer",
+                &b.summarizer,
+                &settings.budgets.summarizer,
+                cand_is_sub,
+            ),
+            FailoverRole::DecisionEngine => crate::auto_lifecycle::check_budget_for_billing(
+                "decisionEngine",
+                &b.decision_engine,
+                &settings.budgets.decision_engine,
+                cand_is_sub,
+            ),
+        };
+        if let Some(err) = role_err {
+            return Err(err);
+        }
     }
 
-    let cand_is_sub = target_is_subscription_or_agent(catalog, candidate);
+    // No change on this role relative to EITHER the live installed team OR the user's
+    // permanently configured profile target -> allowed ONLY if provider, model, AND
+    // effective auth mechanism match! (B07)
+    let cand_eff_auth = candidate
+        .auth
+        .or_else(|| catalog.auth_overview(&candidate.provider).active);
+    let matches_target = |orig: &RoleTarget| {
+        let orig_eff_auth = orig
+            .auth
+            .or_else(|| catalog.auth_overview(&orig.provider).active);
+        orig.provider == candidate.provider
+            && orig.model == candidate.model
+            && orig_eff_auth == cand_eff_auth
+    };
+    if original.is_some_and(matches_target) {
+        return Ok(());
+    }
+    // For a non-failed auxiliary/companion role whose live binding has not yet been
+    // installed (`original.is_none()`), retaining the user's permanently configured
+    // profile target (with exact matching auth) is not a new metered failover!
+    // NEVER bypass billing policy for the failed role itself or for any live role change!
+    if role != failed_role && original.is_none() {
+        let profile_baseline = match role {
+            FailoverRole::Executor => Some(profile.executor.clone()),
+            FailoverRole::Advisor => profile.advisor.clone().filter(|_| profile.advisor_enabled),
+            FailoverRole::Arbitrator => profile
+                .arbitrator
+                .clone()
+                .filter(|_| profile.arbitrator_enabled),
+            FailoverRole::Summarizer => Some(RoleTarget::new(
+                settings.summarizer.provider.clone(),
+                settings.summarizer.model.clone(),
+                settings.summarizer.thinking.clone(),
+                settings.summarizer.auth,
+            )),
+            FailoverRole::DecisionEngine => Some(RoleTarget::new(
+                settings.decision.provider.catalog_provider_id(),
+                settings.decision.model.clone(),
+                String::new(),
+                settings.decision.auth,
+            )),
+        };
+        if profile_baseline.as_ref().is_some_and(matches_target) {
+            return Ok(());
+        }
+    }
+
     if cand_is_sub {
         return Ok(());
     }
 
-    // Candidate is metered API! Enforce billing authorization strictly!
+    // Candidate is metered API! Enforce explicit billing authorization strictly
+    // on EVERY changed metered role — including same-provider model or auth switches! (B07)
     match billing_policy {
         FailoverBillingPolicy::SubscriptionOnly => {
-            // If original was already metered on the same provider, allow only if budget permits;
-            // NEVER allow subscription -> metered under SubscriptionOnly!
-            let orig_was_same_metered = original.is_some_and(|o| {
-                !target_is_subscription_or_agent(catalog, o)
-                    && o.provider.eq_ignore_ascii_case(&candidate.provider)
-            });
-            if !orig_was_same_metered {
-                return Err(format!(
-                    "billing policy SubscriptionOnly rejects metered fallback to {}",
-                    candidate.reference()
-                ));
-            }
+            return Err(format!(
+                "billing policy SubscriptionOnly rejects metered fallback to {}",
+                candidate.reference()
+            ));
         }
-        FailoverBillingPolicy::PreferSubscriptionWithAuthorizedMetered => {
-            let explicitly_authorized = profile.allow_billing_change_on_fallback
-                || failover
-                    .authorized_metered_providers
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&candidate.provider));
+        FailoverBillingPolicy::PreferSubscriptionWithAuthorizedMetered
+        | FailoverBillingPolicy::AnyAuthorizedWithinBudget => {
+            // B07: Require EXPLICIT provider authorization in `authorizedMeteredProviders`
+            // (empty list ALWAYS rejects metered fallback — ZERO silent metered bypass!).
+            let explicitly_authorized = failover
+                .authorized_metered_providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&candidate.provider));
             if !explicitly_authorized {
                 return Err(format!(
-                    "metered provider {:?} is not explicitly authorized for failover",
+                    "metered provider {:?} is not explicitly authorized in authorizedMeteredProviders for failover",
                     candidate.provider
                 ));
             }
-        }
-        FailoverBillingPolicy::AnyAuthorizedWithinBudget => {
-            // Credentials already verified; budget check below applies.
         }
     }
 
@@ -1841,8 +2691,29 @@ pub fn generate_eligible_teams(
                 None,
             ),
         ];
-        for cand in candidates {
+        for mut cand in candidates {
             if cand.provider == req.failure.provider_id {
+                continue;
+            }
+            // B07: Resolve and pin the authorized credential mechanism BEFORE billing
+            // validation; reject any candidate whose mechanism cannot be resolved.
+            pin_target_auth(catalog, &mut cand);
+            let Some(mech) = cand.auth else {
+                diagnostics.push(format!(
+                    "decision engine candidate {} has no resolvable active auth mechanism",
+                    cand.reference()
+                ));
+                continue;
+            };
+            if catalog
+                .resolve_auth_requiring(&cand.provider, mech)
+                .is_err()
+            {
+                diagnostics.push(format!(
+                    "decision engine candidate {} failed pinned auth {:?} resolution",
+                    cand.reference(),
+                    mech.as_str()
+                ));
                 continue;
             }
             let mut team = req.current_team.clone();
@@ -1865,7 +2736,18 @@ pub fn generate_eligible_teams(
 
     if req.failed_role == FailoverRole::Summarizer {
         let pool = collect_candidate_pool(catalog, settings, req, FailoverRole::Summarizer);
-        for cand in pool {
+        for mut cand in pool {
+            // B07: Pin and verify credential mechanism BEFORE billing/budget validation.
+            pin_target_auth(catalog, &mut cand);
+            let Some(mech) = cand.auth else {
+                continue;
+            };
+            if catalog
+                .resolve_auth_requiring(&cand.provider, mech)
+                .is_err()
+            {
+                continue;
+            }
             let mut team = req.current_team.clone();
             team.summarizer = Some(cand);
             match validate_candidate_team(catalog, settings, tracker, req, &team) {
@@ -2031,8 +2913,11 @@ fn pick_independent_arbitrator(
             if cref.eq_ignore_ascii_case(&exec_ref) || cref.eq_ignore_ascii_case(&adv_ref) {
                 continue;
             }
+            let cand_auth = cand
+                .auth
+                .or_else(|| catalog.auth_overview(&cand.provider).active);
             if tracker
-                .unavailable_record(&cand.provider, &cand.model, now_ms)
+                .unavailable_record_with_auth(&cand.provider, &cand.model, cand_auth, now_ms)
                 .is_some()
             {
                 continue;
@@ -2076,10 +2961,14 @@ fn collect_candidate_pool(
                 target.thinking = stream::clamp_thinking_level(&model, &target.thinking);
             }
         }
+        // B07: Pin authorized credential mechanism during candidate planning so
+        // transport time can NEVER drift to a different credential source!
+        pin_target_auth(catalog, &mut target);
         let key = format!(
-            "{}|{}",
+            "{}|{}|{:?}",
             target.reference().to_ascii_lowercase(),
-            target.thinking
+            target.thinking,
+            target.auth
         );
         if seen.insert(key) {
             pool.push(target);
@@ -2165,10 +3054,10 @@ fn collect_candidate_pool(
     let preferred_metered_models: [(&str, &str, &str); 6] = if role == FailoverRole::Summarizer {
         [
             ("openrouter", "anthropic/claude-haiku-5.5", "off"),
-            ("openrouter", "google/gemini-3.8-flash", "off"),
+            ("openrouter", "google/gemini-3.8-flash", "low"),
             ("anthropic", "claude-haiku-5-5", "off"),
             ("openai", "gpt-4.1-mini", "off"),
-            ("google", "gemini-3.8-flash", "off"),
+            ("google", "gemini-3.8-flash", "low"),
             ("openrouter", "openai/gpt-4.1-mini", "off"),
         ]
     } else {
@@ -2199,15 +3088,54 @@ pub fn plan_failover(
     jev_backend: Option<&dyn DecisionBackend>,
     cancel: &CancellationToken,
 ) -> FailoverOutcome {
+    plan_failover_with_usage(catalog, settings, tracker, req, jev_backend, cancel).0
+}
+
+/// Same as [`plan_failover`], also returning any live Jev [`crate::decision::DecisionResponse`]
+/// so [`crate::auto_runtime::AutoRuntime`] can enforce decision budgets and record
+/// exact usage/cost accounting (B08).
+pub fn plan_failover_with_usage(
+    catalog: &Catalog,
+    settings: &AutoSettings,
+    tracker: &mut ProviderAvailabilityTracker,
+    req: &FailoverRequest<'_>,
+    jev_backend: Option<&dyn DecisionBackend>,
+    cancel: &CancellationToken,
+) -> (FailoverOutcome, Option<crate::decision::DecisionResponse>) {
     if cancel.is_cancelled() {
-        return FailoverOutcome::PauseSafe {
-            reason: "failover cancelled before applying replacement".to_owned(),
-            diagnostics: Vec::new(),
-        };
+        return (
+            FailoverOutcome::PauseSafe {
+                reason: "failover cancelled before applying replacement".to_owned(),
+                diagnostics: Vec::new(),
+            },
+            None,
+        );
     }
 
-    // Record availability signal first (prevents hammering exhausted providers).
-    tracker.record_failure(req.failure, req.now_ms);
+    // S09: Never auto-failover on unclassified/ambiguous errors (`UnknownAvailability`),
+    // which may represent non-provider engineering failures or user escalations.
+    if req.failure.class == ProviderFailureClass::UnknownAvailability {
+        return (
+            FailoverOutcome::PauseSafe {
+                reason: format!(
+                    "provider availability failure for {}/{} is unclassified; pausing safely instead of replacing team",
+                    req.failure.provider_id, req.failure.model_id
+                ),
+                diagnostics: vec![req.failure.detail.clone()],
+            },
+            None,
+        );
+    }
+
+    // Record availability signal first (prevents hammering exhausted providers),
+    // pinned to the failed role's exact authentication mechanism — or resolved catalog
+    // active mechanism when unpinned — so failure & recovery share identical auth identity (R8-18, R10-10).
+    let failed_auth = req
+        .current_team
+        .role_target(req.failed_role)
+        .and_then(|t| t.auth)
+        .or_else(|| catalog.auth_overview(&req.failure.provider_id).active);
+    tracker.record_failure_with_auth(req.failure, failed_auth, req.now_ms);
 
     // 1. Temporary rate limiting retries on the SAME provider without unnecessary team switch!
     if req.failure.class == ProviderFailureClass::TemporaryRateLimit && req.retry_budget_remaining {
@@ -2215,9 +3143,8 @@ pub fn plan_failover(
         let max_backoff_ms = rl.max_backoff_seconds.max(1).saturating_mul(1000);
         let init_ms = rl.initial_backoff_seconds.max(1).saturating_mul(1000);
         let consecutive = tracker
-            .records
-            .get(&req.failure.provider_id.to_ascii_lowercase())
-            .map_or(1, |r| r.consecutive_failures.max(1));
+            .consecutive_rate_limit_failures(&req.failure.provider_id, failed_auth)
+            .max(1);
         let exp_ms = init_ms
             .saturating_mul(1u64 << (consecutive.saturating_sub(1).min(6)))
             .min(max_backoff_ms);
@@ -2229,67 +3156,84 @@ pub fn plan_failover(
         } else {
             exp_ms
         };
-        return FailoverOutcome::RetrySameProvider {
-            wait_ms,
-            reason: format!(
-                "{} temporarily rate-limited; waiting {}ms before same-provider retry (attempt {}/{})",
-                req.failure.provider_id, wait_ms, consecutive, rl.max_retries
-            ),
-        };
+        return (
+            FailoverOutcome::RetrySameProvider {
+                wait_ms,
+                reason: format!(
+                    "{} temporarily rate-limited; waiting {}ms before same-provider retry (attempt {}/{})",
+                    req.failure.provider_id, wait_ms, consecutive, rl.max_retries
+                ),
+            },
+            None,
+        );
     }
 
     // 2. Arbitrator unavailability without an active disagreement NEVER triggers arbitration!
     if req.failed_role == FailoverRole::Arbitrator && !req.active_standoff {
-        return FailoverOutcome::DeferOptionalRole {
-            role: FailoverRole::Arbitrator,
-            reason: format!(
-                "optional arbitrator {}/{} unavailable ({}); continuing without invoking arbitration",
-                req.failure.provider_id, req.failure.model_id, req.failure.class
-            ),
-        };
+        return (
+            FailoverOutcome::DeferOptionalRole {
+                role: FailoverRole::Arbitrator,
+                reason: format!(
+                    "optional arbitrator {}/{} unavailable ({}); continuing without invoking arbitration",
+                    req.failure.provider_id, req.failure.model_id, req.failure.class
+                ),
+            },
+            None,
+        );
     }
 
     let strategy = settings
         .failover
         .effective_strategy(req.profile_name, req.failed_role);
     if strategy == FailoverStrategy::Disabled {
-        return FailoverOutcome::Disabled;
+        return (FailoverOutcome::Disabled, None);
     }
 
     if req.attempts_in_task >= settings.failover.max_failover_attempts_per_task {
-        return FailoverOutcome::PauseSafe {
-            reason: format!(
-                "bounded failover attempt limit ({}) reached for this task",
-                settings.failover.max_failover_attempts_per_task
-            ),
-            diagnostics: Vec::new(),
-        };
+        return (
+            FailoverOutcome::PauseSafe {
+                reason: format!(
+                    "bounded failover attempt limit ({}) reached for this task",
+                    settings.failover.max_failover_attempts_per_task
+                ),
+                diagnostics: Vec::new(),
+            },
+            None,
+        );
     }
 
     if req.failed_role == FailoverRole::DecisionEngine
         && settings.failover.jev_unavailable_policy == JevFailoverFallback::Pause
     {
-        return FailoverOutcome::PauseSafe {
-            reason: "decision engine unavailable and jevUnavailablePolicy=pause (non-recursive)"
-                .to_owned(),
-            diagnostics: Vec::new(),
-        };
+        return (
+            FailoverOutcome::PauseSafe {
+                reason:
+                    "decision engine unavailable and jevUnavailablePolicy=pause (non-recursive)"
+                        .to_owned(),
+                diagnostics: Vec::new(),
+            },
+            None,
+        );
     }
 
     let (candidates, mut diagnostics) = generate_eligible_teams(catalog, settings, tracker, req);
     if candidates.is_empty() {
-        return FailoverOutcome::PauseSafe {
-            reason: format!(
-                "no eligible replacement team available for {} after {} ({})",
-                req.failed_role.title(),
-                req.failure.provider_id,
-                req.failure.class
-            ),
-            diagnostics,
-        };
+        return (
+            FailoverOutcome::PauseSafe {
+                reason: format!(
+                    "no eligible replacement team available for {} after {} ({})",
+                    req.failed_role.title(),
+                    req.failure.provider_id,
+                    req.failure.class
+                ),
+                diagnostics,
+            },
+            None,
+        );
     }
 
     let mut chosen: Option<(TeamAssignment, DecisionAuthority, String)> = None;
+    let mut jev_response_record: Option<crate::decision::DecisionResponse> = None;
     let use_jev = matches!(
         strategy,
         FailoverStrategy::IntelligentRecommendation | FailoverStrategy::RecommendationWithApproval
@@ -2306,7 +3250,6 @@ pub fn plan_failover(
                         && let Ok(one_based) = idx_str.parse::<usize>()
                         && let Some(team) = one_based.checked_sub(1).and_then(|i| candidates.get(i))
                     {
-                        // Independently re-validate Jev's choice in Rust!
                         match validate_candidate_team(catalog, settings, tracker, req, team) {
                             Ok(()) => {
                                 chosen = Some((
@@ -2328,6 +3271,24 @@ pub fn plan_failover(
                             "Jev returned invalid or unrecognized replacement option".to_owned(),
                         );
                     }
+                    jev_response_record = Some(resp);
+                }
+                Err(crate::decision::DecisionError::AccountingPersistence(msg)) => {
+                    // R10-04 D: Durable decision-accounting persistence failures MUST pause
+                    // immediately ahead of cancellation classification AND deterministic
+                    // fallback selection!
+                    diagnostics.push(format!(
+                        "Jev recommendation failed accounting persistence: {msg}"
+                    ));
+                    return (
+                        FailoverOutcome::PauseSafe {
+                            reason: format!(
+                                "Recovery required: failed persisting decision-engine accounting during intelligent failover recommendation ({msg})"
+                            ),
+                            diagnostics,
+                        },
+                        None,
+                    );
                 }
                 Err(err) => {
                     diagnostics.push(format!("Jev recommendation unavailable: {err}"));
@@ -2338,26 +3299,32 @@ pub fn plan_failover(
         }
 
         if cancel.is_cancelled() {
-            return FailoverOutcome::PauseSafe {
-                reason: "failover cancelled during recommendation".to_owned(),
-                diagnostics,
-            };
+            return (
+                FailoverOutcome::PauseSafe {
+                    reason: "failover cancelled during recommendation".to_owned(),
+                    diagnostics,
+                },
+                jev_response_record,
+            );
         }
 
         if chosen.is_none()
             && settings.failover.jev_unavailable_policy == JevFailoverFallback::Pause
         {
-            return FailoverOutcome::PauseSafe {
-                reason: "Jev failover recommendation failed and jevUnavailablePolicy=pause"
-                    .to_owned(),
-                diagnostics,
-            };
+            return (
+                FailoverOutcome::PauseSafe {
+                    reason: "Jev failover recommendation failed and jevUnavailablePolicy=pause"
+                        .to_owned(),
+                    diagnostics,
+                },
+                jev_response_record,
+            );
         }
     }
 
     // Deterministic fallback (also used directly for DecisionEngine failover so
     // Jev never recursively approves its own recovery!).
-    let (effective_team, authority, reason) = chosen.unwrap_or_else(|| {
+    let (mut effective_team, authority, reason) = chosen.unwrap_or_else(|| {
         (
             candidates[0].clone(),
             DecisionAuthority::DeterministicFallback,
@@ -2367,6 +3334,22 @@ pub fn plan_failover(
             ),
         )
     });
+    // B07: Pin the authorized credential mechanism on the active failover role(s) so
+    // transport & accounting use the exact planned credential without mutating untouched
+    // primary role targets during auxiliary-only failovers (`DecisionEngine` / `Summarizer`)!
+    match req.failed_role {
+        FailoverRole::DecisionEngine => {
+            if let Some(ref mut de) = effective_team.decision_engine {
+                pin_target_auth(catalog, de);
+            }
+        }
+        FailoverRole::Summarizer => {
+            if let Some(ref mut sum) = effective_team.summarizer {
+                pin_target_auth(catalog, sum);
+            }
+        }
+        _ => pin_team_auth(catalog, &mut effective_team),
+    }
 
     let mut visited_chain = req.visited_chain.to_vec();
     let cur_fp = req.current_team.fingerprint();
@@ -2389,6 +3372,10 @@ pub fn plan_failover(
         failed_role: req.failed_role,
         failed_provider: req.failure.provider_id.clone(),
         failed_model: req.failure.model_id.clone(),
+        failed_auth: req
+            .current_team
+            .role_target(req.failed_role)
+            .and_then(|t| t.auth),
         failure_class: req.failure.class,
         reason: reason.clone(),
         authority,
@@ -2400,6 +3387,12 @@ pub fn plan_failover(
         visited_chain,
         attempt_count: req.attempts_in_task.saturating_add(1),
         requires_fresh_independent_review,
+        task_id: String::new(),
+        phase: req.phase,
+        config_generation: 0,
+        config_fingerprint: settings_config_fingerprint(settings),
+        bound_arbitration_dispute: None,
+        predecessor_binding: None,
     };
 
     let summary = format!(
@@ -2410,11 +3403,12 @@ pub fn plan_failover(
         reason
     );
 
-    if awaiting_approval {
+    let outcome = if awaiting_approval {
         FailoverOutcome::RequestUserApproval { state, summary }
     } else {
         FailoverOutcome::ApplyTemporaryTeam { state, summary }
-    }
+    };
+    (outcome, jev_response_record)
 }
 
 // ---------------------------------------------------------------------------
@@ -2488,9 +3482,16 @@ pub fn evaluate_restoration(
             };
         }
 
-        if !tracker.ready_for_probe(
+        let expected_auth = active.failed_auth.or_else(|| {
+            active
+                .original_team
+                .role_target(active.failed_role)
+                .and_then(|t| t.auth)
+        });
+        if !tracker.ready_for_probe_with_auth(
             &active.failed_provider,
             &active.failed_model,
+            expected_auth,
             now_ms,
             settings.availability_probe_interval_seconds,
         ) {
@@ -2501,12 +3502,36 @@ pub fn evaluate_restoration(
                 ),
             };
         }
-        tracker.note_probe(&active.failed_provider, &active.failed_model, now_ms);
-    } else {
-        tracker.mark_recovered(&active.failed_provider, Some(&active.failed_model));
+        tracker.note_probe_with_auth(
+            &active.failed_provider,
+            &active.failed_model,
+            expected_auth,
+            now_ms,
+        );
+
+        // R5-06/S12/R9-10: NEVER infer automatic recovery from elapsed reset windows,
+        // `note_probe`, missing/evicted failure records, or temporary rate-limit timers!
+        // Automatic restoration REQUIRES a positively observed recovery event recorded
+        // via `tracker.mark_recovered_with_auth_at(...)` at or after `active.activated_at_ms`
+        // matching `expected_auth` (with no unresolved failure record remaining).
+        if !tracker.has_confirmed_recovery_with_auth_since(
+            &active.failed_provider,
+            &active.failed_model,
+            expected_auth,
+            active.activated_at_ms,
+        ) {
+            return RestorationDecision::OriginalStillUnavailable {
+                reason: format!(
+                    "{} ({}) has no confirmed post-failure recovery signal yet (verify provider recovery or run `/failover restore`)",
+                    active.failed_provider,
+                    active.failure_class.label()
+                ),
+            };
+        }
     }
 
-    // Verify original failed provider still has active credentials & catalog model.
+    // S12: Verify original failed provider still has active credentials BEFORE restoring
+    // (and NEVER mutate `tracker` to look "recovered" before validation succeeds!).
     if catalog
         .auth_overview(&active.failed_provider)
         .active
@@ -2517,7 +3542,6 @@ pub fn evaluate_restoration(
         };
     }
 
-    tracker.mark_recovered(&active.failed_provider, Some(&active.failed_model));
     RestorationDecision::RestoreOriginalTeam {
         original_profile: active.original_profile.clone(),
         original_team: Box::new(active.original_team.clone()),
@@ -2735,6 +3759,12 @@ mod tests {
         let mut settings = AutoSettings::default();
         settings.failover.strategy = FailoverStrategy::IntelligentRecommendation;
         settings.failover.billing_policy = FailoverBillingPolicy::AnyAuthorizedWithinBudget;
+        settings.failover.authorized_metered_providers = vec![
+            "anthropic".to_owned(),
+            "openai".to_owned(),
+            "google".to_owned(),
+            "openrouter".to_owned(),
+        ];
         settings.failover.require_provider_family_diversity = true;
         settings.failover.approved_fallback_models = vec![
             RoleTarget::new("anthropic", "claude-sonnet-5-5", "high", None),
@@ -2778,6 +3808,7 @@ mod tests {
             task_complexity: 3,
             risk_level: "moderate",
             remaining_task_budget_usd: Some(25.0),
+            budgets: None,
             attempts_in_task: 0,
             active_standoff: false,
             retry_budget_remaining: false,
@@ -2856,6 +3887,7 @@ mod tests {
             task_complexity: 3,
             risk_level: "moderate",
             remaining_task_budget_usd: Some(50.0),
+            budgets: None,
             attempts_in_task: 0,
             active_standoff: false,
             retry_budget_remaining: false,
@@ -2929,7 +3961,23 @@ mod tests {
             ),
             RestorationDecision::HoldAntiFlapping { .. }
         ));
-        // After hold + reset -> restores cleanly!
+        // R5-06/S12: Elapsed reset + hold WITHOUT positive observed recovery evidence
+        // MUST NOT restore automatically!
+        assert!(matches!(
+            evaluate_restoration(
+                &catalog,
+                &settings,
+                &mut tracker,
+                Some(&active),
+                true,
+                false,
+                false,
+                1_500_000
+            ),
+            RestorationDecision::OriginalStillUnavailable { .. }
+        ));
+        // After hold + reset + positively observed recovery event -> restores cleanly!
+        tracker.mark_recovered_at("openai", Some("gpt-6.2-astra"), 1_500_000);
         assert!(matches!(
             evaluate_restoration(
                 &catalog,
