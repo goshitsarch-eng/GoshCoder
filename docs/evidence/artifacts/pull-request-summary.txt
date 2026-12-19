@@ -1,0 +1,57 @@
+# Documentation rewrite: GoshDocs adoption and verification
+
+## Purpose
+
+Rewrite GoshCoder's documentation around the implemented 2.4.1 behavior, using GoshDocs standard 1.0 and the `cli` profile. The branch preserves useful technical and historical material while making installation, configuration, operation, troubleshooting, architecture, security, testing, and evidence easier to find.
+
+## Main changes
+
+- Rebuilt `README.md` around a verified overview, supported platforms, installation, quick start, configuration, documentation map, limitations, and license.
+- Reorganized `docs/guide.md` into a task-oriented user manual with installation, initial configuration, common workflows, settings, backup/recovery, accessibility, and troubleshooting.
+- Rewrote `docs/auto-mode-guide.md` as a current 2.4.x, wizard-first guide with safe evaluation, lifecycle, Git, failover, mission scope, and recovery, retaining older recovery procedures as historical notes.
+- Added required technical sections and navigation to `docs/reference.md`; corrected schema names, defaults, state-size behavior, Windows claims, and verification boundaries while preserving detailed protocol and lifecycle material.
+- Added `docs/testing/`, `docs/limitations/`, `docs/evidence/`, `SECURITY.md`, and `CONTRIBUTING.md`.
+- Updated the handbook metadata and maintenance content, rebuilt it, and added documentation consistency checks in `scripts/check-docs.sh` and `scripts/check_doc_examples.py`.
+- Kept `CHANGELOG.md` chronological and historically accurate, with qualified 2.4.1 state-preservation wording. Kept `CONTINUE.md` as a handoff record with clearer release headings.
+- Added evidence records that distinguish source inspection, CLI/configuration checks, documentation validation, screenshot inventory, and test outcomes.
+
+## Validation results
+
+| Check | Observed result |
+| --- | --- |
+| `goshdocs scan` | 13 documentation files discovered; required 2/2 and recommended 5/5 present |
+| `goshdocs check --strict` | 0 errors, 0 warnings, 0 suggestions |
+| Historical baseline | 0 active findings; all 203 original baseline entries resolved |
+| `goshdocs evidence check` | Valid records and artifacts; 3 verified, 1 implemented-unverified |
+| GoshDocs MCP `check_project` | 0 errors, 0 warnings, 0 suggestions across 13 files |
+| `scripts/check-docs.sh` | Passed GoshDocs checks, example checks, version consistency, and handbook freshness |
+| `python scripts/check_doc_examples.py` | Both auto.json examples are valid schema v2 with no unresolved profile references |
+| `goshcoder config validate --json` | Both examples valid with dummy credentials; no model request made |
+| `cargo build --locked --bin goshcoder` | Passed; binary reports 2.4.1 |
+| CLI help surface | `setup`, `config`, `git`, `failover`, `scope`, `auto`, and `ralph` help captured and checked |
+| Handbook build | Passed; no missing anchors, screenshots, or duplicate IDs |
+| Windows Rust tests, default parallelism | 1,535 passed, 3 timing-related failures, 7 ignored, 1 long stress test excluded |
+| Isolated reruns of the 3 failures | All passed with `--test-threads=1` |
+| Windows Rust tests, 4 threads | 1,567 passed, 0 failed, 7 ignored, 1 long stress test excluded |
+
+The three default-parallel failures were timeouts in cancellation/deadlock tests. Each passed in isolation, and a bounded four-thread run completed cleanly with 1,567 passes and zero failures. The default-parallel run still is not a clean pass. The complete results are recorded in `docs/evidence/cargo-tests.evidence.yaml` and the raw summaries in `docs/evidence/artifacts/cargo-test.txt` and `cargo-test-4threads.txt`.
+
+## Evidence
+
+- `docs/evidence/index.md` explains evidence states and links the records.
+- `docs/evidence/artifacts/documentation-inventory.md` records the starting gap analysis and changes.
+- `docs/evidence/artifacts/implementation-inventory.md` records source-level verification.
+- `docs/evidence/artifacts/config-examples.txt` and `cli-help.txt` record executable CLI/configuration checks.
+- `docs/evidence/artifacts/documentation-tree.sha256` identifies the validated documentation content.
+- `docs/evidence/artifacts/cargo-test.txt`, `cargo-test-4threads.txt`, `cargo-test-initial.txt`, and `cargo-test-ci-stack.txt` preserve all test outcomes, including the clean four-thread run, the default-parallel timing failures, and the initial stack overflow.
+
+## Known limitations and remaining recommendations
+
+- Recapture screenshots against a running 2.4.1 session. Existing screenshots are 2.4.0 artifacts and are explicitly labeled.
+- Keep both the clean four-thread result and the default-parallel timing failures visible. Re-run with a documented thread/timeout configuration when validating future changes on a contended machine.
+- Run the 85-minute `s41_extended_stress_100_complete_engineering_cycles_measured_events` test separately when long-duration verification is required.
+- Re-run live-provider acceptance for the specific agent versions, accounts, and platforms being claimed. Historical release results are not current verification.
+- Consider adding separate API and operations documents if the project grows beyond the current reference and guides.
+- Perform an independent accessibility review before making accessibility claims.
+
+Do not merge automatically.

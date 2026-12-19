@@ -1,1 +1,50 @@
-Test execution in progress. The final command output replaces this placeholder.
+Final ordinary-suite command (85-minute stress test excluded):
+
+  $env:RUST_MIN_STACK='16777216'
+  cargo test --locked --all-targets -- --skip s41_extended_stress_100_complete_engineering_cycles_measured_events
+
+Environment: Windows 11, Rust 1.100.1, Cargo.lock locked.
+Result: FAILED (exit code 1) after 483.91 seconds.
+Summary: 1535 passed; 3 failed; 7 ignored; 1 filtered out.
+
+Failures and exact assertions:
+
+- advisor_runtime::tests::arbitration_cancellation_stops_cleanly_with_no_followup_turn
+  src\advisor_runtime.rs:15405:9:
+  test must cancel while arbitration is actively running
+- v240_tests::round18_p0_p1_hardening_regressions
+  src\v240_tests.rs:33348:72:
+  committed reapply_active_profile with state_snapshot listener MUST NOT deadlock!: Timeout
+- v240_tests::round28_p0_p1_p2_hardening_regressions
+  src\v240_tests.rs:45505:65:
+  R28-P0-01: post-commit sync_live_snapshot MUST run outside Rank 3 (ZERO deadlock)!: Timeout
+
+Isolated reruns, each with --test-threads=1 and the same CI stack setting:
+
+- arbitration_cancellation_stops_cleanly_with_no_followup_turn: PASS, 0.56 s
+- round18_p0_p1_hardening_regressions: PASS, 3.78 s
+- round28_p0_p1_p2_hardening_regressions: PASS, 8.73 s
+
+Interpretation:
+
+The full parallel run is not a clean pass. The three failures are timing or
+contention failures in tests that use 3-5 second waits; each passed in
+isolation. This does not prove a deterministic product defect, and it does not
+prove the complete suite passes. A clean full run would require a less
+contended environment or a documented thread/timeout configuration.
+
+Not covered by this run:
+
+- s41_extended_stress_100_complete_engineering_cycles_measured_events, an
+  85-minute stress test excluded explicitly.
+- macOS and Linux. This is a Windows-only result.
+- Live providers, external coding-agent accounts, and network-dependent
+  behavior. The suite uses fixtures and stand-ins.
+- Security, accessibility, production readiness, and long-duration soak
+  behavior.
+
+Earlier runs are recorded separately:
+
+- cargo-test-initial.txt: no RUST_MIN_STACK override, stack overflow.
+- cargo-test-ci-stack.txt: CI stack setting, incomplete run with timing
+  failures before the long stress test was stopped.

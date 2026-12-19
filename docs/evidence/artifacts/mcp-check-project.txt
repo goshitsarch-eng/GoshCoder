@@ -1,0 +1,3 @@
+GoshDocs MCP check_project, 2026-12-19
+Server: goshdocs 0.1.0, standard 1.0, stdio transport
+"summary": "0 errors, 0 warnings, 0 suggestions across 13 files."

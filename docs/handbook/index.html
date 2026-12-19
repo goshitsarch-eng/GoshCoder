@@ -1647,7 +1647,7 @@ make test           # cargo test --workspace --all-targets --locked
 make lint           # Clippy with -D warnings
 make tools          # cargo-audit, cargo-llvm-cov, cargo-zigbuild
 make cover          # coverage when cargo-llvm-cov is installed</code></pre>
-<p>At the 0.7.0 update (2026-12-19) <code>make check</code> is clean with cargo-audit installed: rustfmt, Clippy under <code>-D warnings</code> and the whole suite pass, and <code>.cargo/audit.toml</code> ignores nothing. The toolchain is pinned to Rust 1.100.1 (pinned in rust-toolchain.toml).</p>
+<p>At the 0.7.0 update, <code>make check</code> was clean with cargo-audit installed: rustfmt, Clippy under <code>-D warnings</code> and the whole suite passed, and <code>.cargo/audit.toml</code> ignored nothing. The 0.7.0 audit toolchain was rustc 1.97.0 / cargo 1.97.0; the current toolchain is Rust 1.100.1 (pinned in rust-toolchain.toml).</p>
 <p>Ports are written against local clones of pi and of each adapted extension under <code>reference/</code> (gitignored); <code>CONTINUE.md</code> lists the upstream version each adaptation follows.</p>
 <pre class="code" data-lang="sh"><code>git clone https://github.com/earendil-works/pi reference/earendil-works_pi</code></pre>
 <p>Conventions (from <code>CONTINUE.md</code>): name the pi source file at the top of a ported file; comments explain why; tests assert observable behaviour with injected environments, temporary agent directories and loopback fake servers; no new crate without a reason that survives <code>cargo audit</code> and the licence collection.</p>

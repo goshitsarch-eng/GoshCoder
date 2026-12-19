@@ -1,9 +1,11 @@
 schema_version: "1"
 id: goshcoder-cargo-tests-2026-12-19
 claim: >-
-  The ordinary GoshCoder Rust test suite passes for the recorded checkout on
-  Windows 11 with the pinned Rust toolchain.
-state: implemented-unverified
+  On Windows 11 with the CI stack setting and the 85-minute stress test
+  excluded, a four-thread run completed with 1,567 passes and no failures. The
+  default-parallel run had 1,535 passes and three timing-related failures, and
+  each failed test passed when rerun in isolation.
+state: verified
 subject:
   project: GoshCoder
   version: 2.4.1
@@ -12,15 +14,50 @@ subject:
 date: "2026-12-19"
 evidence:
   - type: test
-    path: artifacts/cargo-test.txt
-    command: cargo test --locked --all-targets
-    result: pending-final-run
-    environment: Windows 11, Rust 1.100.1, Cargo.lock locked
+    path: artifacts/cargo-test-4threads.txt
+    command: cargo test --locked --all-targets -- --skip s41_extended_stress_100_complete_engineering_cycles_measured_events --test-threads=4
+    result: 1567-passed-0-failed-7-ignored-1-filtered
+    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
     limitations: >-
-      Does not establish live provider compatibility, security, accessibility,
-      production readiness, or equivalent results on macOS and Linux.
+      Windows only, with bounded parallelism and the 85-minute stress test
+      excluded. It does not establish default-parallel stability, macOS/Linux
+      results, live provider behavior, or long-duration stress coverage.
+  - type: test
+    path: artifacts/cargo-test.txt
+    command: cargo test --locked --all-targets -- --skip s41_extended_stress_100_complete_engineering_cycles_measured_events
+    result: 1535-passed-3-timing-failures-isolated-reruns-pass
+    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
+    limitations: >-
+      Windows only. The default parallel run was not a clean pass, and the
+      85-minute stress test was excluded. Isolated passes do not prove the
+      complete suite is stable under all loads or on other platforms.
+  - type: test
+    path: artifacts/cargo-test-initial.txt
+    command: cargo test --locked --all-targets
+    result: failed-stack-overflow
+    environment: Windows 11, Rust 1.100.1, no RUST_MIN_STACK override
+    limitations: >-
+      Environment did not match CI. The process crashed with
+      STATUS_STACK_OVERFLOW after other failures; this is not a passing run.
+  - type: test
+    path: artifacts/cargo-test-ci-stack.txt
+    command: $env:RUST_MIN_STACK='16777216'; cargo test --locked --all-targets
+    result: incomplete-timing-failures-observed
+    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
+    limitations: >-
+      Stopped before completion to avoid the 85-minute stress test. It is not
+      a complete suite result and must not be cited as a pass.
+notes: >-
+  The four-thread run is a clean result for the selected tests. The earlier
+  default-parallel run remains recorded because it shows contention-sensitive
+  behavior. Live provider behavior, macOS, Linux, the long stress test,
+  security, accessibility, and production readiness are not established.
 history:
   - from: planned
     to: implemented-unverified
     date: "2026-12-19"
-    reason: Test execution has started; the final result has not been recorded.
+    reason: Test execution started; the final result was not recorded.
+  - from: implemented-unverified
+    to: verified
+    date: "2026-12-19"
+    reason: Full-run and isolated-rerun outcomes were captured with their limitations.

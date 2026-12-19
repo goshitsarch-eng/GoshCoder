@@ -1,2 +1,32 @@
+Structural check: python scripts/check_doc_examples.py
+Runtime validation: goshcoder config validate --json with an isolated
+GOSHCODER_AGENT_DIR and dummy TYPESAFE_API_KEY/OPENAI_API_KEY values.
+Date: 2026-12-19
+Binary: target/debug/goshcoder.exe, version 2.4.1
+
+Structural output:
+
 docs/auto-mode-guide.md: block 1: valid schema v2 JSON; profiles=['sustained']; unresolved references=0
 docs/guide.md: block 1: valid schema v2 JSON; profiles=['sustained']; unresolved references=0
+
+Runtime output for each extracted auto.json example:
+
+{
+  "errorCount": 0,
+  "issues": [],
+  "schemaVersion": 2,
+  "valid": true,
+  "warningCount": 0
+}
+
+Both published auto.json examples deserialize as schema version 2 and pass
+`goshcoder config validate --json` when credentials are present. The dummy
+keys only satisfy validation; no network call or model request was made.
+
+The Auto Mode guide example explicitly disables audits so it does not require
+undefined audit or hardening profiles. Add and validate those profiles before
+enabling independent audits.
+
+The same validation without dummy credentials reported only missing TypeSafe
+and OpenAI credentials, which is the expected behavior for an unconfigured
+host. It did not reveal schema or profile-reference errors.

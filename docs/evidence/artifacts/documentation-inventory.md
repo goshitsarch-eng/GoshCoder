@@ -55,6 +55,10 @@ The final GoshDocs check reports zero errors, warnings, or suggestions across 13
 
 The evidence records distinguish source inspection, documentation validation, screenshot inventory, and test execution. Raw outputs are in `artifacts/goshdocs-scan.txt`, `artifacts/goshdocs-check.txt`, and `artifacts/cargo-test.txt`.
 
+The ordinary Windows test run with default parallelism, the CI stack setting, and the 85-minute stress test excluded reported 1,535 passes and three timing-related failures. All three failed tests passed in isolation. A second run with four test threads completed cleanly with 1,567 passes, zero failures, seven ignored, and the stress test excluded. Both results are recorded with their configurations.
+
+The debug binary built successfully and reported version 2.4.1. Its `setup`, `config`, `git`, `failover`, `scope`, `auto`, and `ralph` help surfaces were captured in `artifacts/cli-help.txt`. Both published auto.json examples pass `goshcoder config validate --json` in an isolated agent directory with dummy credentials; no model request was made.
+
 ## Remaining gaps
 
 - The optional API and operations document types are not present. The reference covers the application's public command/configuration surface, but a separate operations guide may become useful if deployment scenarios grow.

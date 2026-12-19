@@ -1,0 +1,98 @@
+GoshCoder CLI verification, 2026-12-19
+Binary: target/debug/goshcoder.exe (cargo build --locked --bin goshcoder)
+
+===== goshcoder version =====
+goshcoder 2.4.1
+
+===== goshcoder setup --help =====
+Usage: goshcoder setup [flags]
+
+Interactive 10-stage configuration wizard for GoshCoder engineering teams,
+providers, Auto Mode, Git automation, provider failover, and budgets.
+
+Flags:
+  --advanced        Show all advanced TAIE, audit, Git, failover, and budget settings
+  --project         Edit project-scoped configuration (<repo>/.goshcoder/auto.json)
+  --edit            Jump straight into editing existing engineering team profiles
+  -C <dir>          Workspace directory to inspect for Git & project settings
+
+===== goshcoder config --help =====
+Usage: goshcoder config <subcommand> [options]
+
+  validate [--json]              Validate merged global + project configuration
+  export [--scope <scope>] [--profile <name>] [path]
+                                 Export a secret-free portable configuration bundle
+                                 (scopes: global, project, team, preset, profile)
+  import <path> [--project] [--dry-run] [--yes]
+                                 Validate, preview diff, and import a portable bundle
+                                 (never silently authorizes billing or Git destinations)
+  backups [--project]            List recoverable atomic configuration backups
+  rollback <backup-path> [--project] [--yes]
+                                 Roll back configuration from a saved backup
+
+===== goshcoder git --help =====
+Usage: goshcoder git <subcommand> [options]
+
+  status                         Show Git automation mode, authorization, checkpoints, and publication
+  checkpoint [message] [--allow-unverified]
+                                 Create a deterministic local checkpoint for agent-owned changes
+  publish [--dry-run]            Publish verified commits to the explicitly authorized remote
+  authorize --remote <name> --branch <branch> [--project] [--allow-hardening-ff] [--local-only]
+                                 Explicitly authorize this repository/remote/branch for automation
+  revoke [--project]             Revoke automated remote publication for this repository
+
+===== goshcoder failover --help =====
+Usage: goshcoder failover <subcommand> [options]
+
+  status                         Show failover strategy, temporary team, and provider availability
+  test [role] [class]            Simulate provider failure (non-mutating) and preview failover plan
+                                 (roles: executor, advisor, arbitrator, summarizer, jev)
+                                 (classes: exhaustion, rate-limit, outage, auth-expired, budget)
+  approve                        Approve a pending recommendation-with-approval replacement team
+  restore                        Safely restore the original configured engineering team
+
+===== goshcoder scope --help =====
+Usage: goshcoder scope <subcommand> [options]
+
+  status [--json]                Show authorized mission scope, roadmap integrity, and pending decisions
+  authorize [--roadmap <path>]... [--policy <policy>] [--objective <text>]... [--phase <title>]... [--exclude <text>]...
+                                 Explicitly authorize a mission roadmap and pin document digests
+  decide <approve-action|approve-phase|approve-roadmap|reject|pause> [--note <text>]
+                                 Persist an explicit user decision on a pending scope clarification
+  policy <strict-task-scope|approved-roadmap-progression|approved-roadmap-with-bounded-improvements|ask-before-material-expansion>
+                                 Update mission scope autonomy policy for this workspace
+
+===== goshcoder auto --help =====
+Usage: goshcoder auto <subcommand>
+
+  status                       Show Auto Mode state, active profile, and budgets
+  on | assisted | full | off   Switch operating mode (Manual is default)
+  profiles [list|add|rm|export|import ...]
+                               Manage reusable engineering profiles (--thinking,
+                               --advisor-thinking, --arbitrator-thinking,
+                               --advisor-fallback, --allow-arbitrator-substitute)
+  rubric [list|add|rm ...]     Inspect or edit classification rubrics
+  audit [status|recover|submit <file.json>]
+                               Inspect audit status, recover 2.3.1 audit state,
+                               or submit a validated structured audit result
+  test [prompt]                Test Jev & summarizer connectivity, or dry-run a prompt
+  shadow [max-prompts]         Shadow-evaluate recent session prompts (no mutations)
+  history [count]              Show recent Auto Mode decision history
+  explain [id]                 Explain a recorded orchestration decision
+  pause [reason] | resume      Pause or resume automatic transitions
+  override <p|phase:X|clear>   Pin explicit profile/phase override over Jev
+  set <key> <value>            Set a global Auto Mode setting
+  unset <key>                  Remove a global Auto Mode setting
+  reset [state|config]         Reset workspace lifecycle state or global config
+
+===== goshcoder ralph --help =====
+Usage: goshcoder ralph <subcommand>
+
+  start <name> <task>  Start a loop; the next chat session here picks it up
+  list [--archived]    Loops in this workspace
+  status [name]        Progress of a loop (the active one without a name)
+  resume <name>        Resume a paused loop at its next iteration
+  stop [name]          Pause a loop (alias: pause)
+  complete [name]      Mark a loop finished (alias: finish)
+  archive <name>       Archive a loop that is not active
+  delete <name>        Delete a loop

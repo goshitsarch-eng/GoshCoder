@@ -56,6 +56,17 @@ This sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, and `AWS_P
 
 For a more direct check that no credential leaked into test output, inspect the test logs and compare a run in a clean environment. The hermeticity probe does not cover every provider environment variable, so a credential-dependent failure should still be treated as a test isolation defect.
 
+### Windows stack and timing
+
+CI sets `RUST_MIN_STACK=16777216`. A Windows run without that setting overflowed the stack in `round12_p0_p1_hardening_regressions`; rerunning with the CI value avoided that crash. Match CI before investigating a Windows failure:
+
+```powershell
+$env:RUST_MIN_STACK = "16777216"
+cargo test --locked --all-targets
+```
+
+Some tests use short timing windows for cancellation and deadlock detection. They can fail under heavy parallel load on a slower or contended machine even when the behavior passes in isolation. Rerun a suspected timing failure with a test-name filter and `--test-threads=1`, and record both results rather than treating the first failure as proof of a product defect.
+
 ## Formatting, lint, and dependency checks
 
 ```sh

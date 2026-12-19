@@ -1,1 +1,24 @@
-Validation artifact is written after the final documentation check.
+GoshDocs standard 1.0, profile cli
+Checked 13 documentation files.
+0 errors, 0 warnings, 0 suggestions.
+
+Documentation coverage:
+  readme           required     present (README.md)
+  user             recommended  present (docs/guide.md)
+  technical        recommended  present (docs/reference.md)
+  api              optional     missing (docs/api)
+  operations       optional     missing (docs/operations)
+  testing          recommended  present (docs/testing)
+  evidence         recommended  present (docs/evidence)
+  releases         required     present (CHANGELOG.md)
+  limitations      recommended  present (docs/limitations)
+  security         optional     present (SECURITY.md)
+  contributing     optional     present (CONTRIBUTING.md)
+Required: 2 of 2 present. Recommended: 5 of 5 present.
+
+Evidence records by state:
+  implemented-unverified: 1
+  verified: 3
+Evidence checks validate structure and references, not the truth of claims.
+
+Baseline: 0 existing findings are reported separately. 203 baseline entries no longer appear.

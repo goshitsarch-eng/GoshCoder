@@ -23,7 +23,7 @@ A state applies to the exact claim in its record, not to the whole product. For 
 | Record | Claim scope |
 | --- | --- |
 | [documentation-validation.evidence.yaml](documentation-validation.evidence.yaml) | Documentation structure, links, editorial rules, and evidence references for the recorded checkout |
-| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Observed result of the ordinary Rust test suite for the recorded checkout, when available |
+| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Observed Windows test results: a four-thread run passed 1,567 tests with no failures; the default-parallel run had three timing failures, each passing in isolation |
 | [cli-surface.evidence.yaml](cli-surface.evidence.yaml) | Implementation inspection of the documented CLI command surface |
 | [screenshots.evidence.yaml](screenshots.evidence.yaml) | Screenshot file inventory and the limits of visual verification |
 

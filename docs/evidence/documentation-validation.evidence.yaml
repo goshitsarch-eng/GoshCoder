@@ -2,31 +2,59 @@ schema_version: "1"
 id: goshcoder-documentation-validation-2026-12-19
 claim: >-
   The GoshCoder documentation in the recorded working tree passes GoshDocs
-  standard 1.0 cli-profile validation, including structure, local links and
-  anchors, image alternatives, editorial checks, and evidence references.
-state: implemented-unverified
+  standard 1.0 cli-profile validation across 13 files, including structure,
+  local links and anchors, image alternatives, editorial checks, and evidence
+  references, with no active findings from the 203-entry historical baseline.
+state: verified
 subject:
   project: GoshCoder
   version: 2.4.1
-  commit: 74a6cf2
+  commit: d994bd2
   platform: Windows 11 amd64
 date: "2026-12-19"
 evidence:
   - type: test
     path: artifacts/goshdocs-check.txt
-    command: goshdocs check
-    result: pending-final-run
+    command: goshdocs check --strict
+    result: pass-0-errors-0-warnings-0-suggestions
     environment: GoshDocs 0.1.0, standard 1.0, Windows 11 amd64
     limitations: >-
       Validates deterministic document structure and references. It does not
       establish factual accuracy, readability, screenshot currency, or
       production readiness.
+  - type: test
+    path: artifacts/mcp-check-project.txt
+    command: goshdocs MCP tool check_project
+    result: pass-0-errors-0-warnings-0-suggestions
+    environment: GoshDocs 0.1.0 stdio MCP server, Windows 11 amd64
+    limitations: >-
+      Confirms the same engine is reachable through MCP. It does not prove
+      interoperability with other MCP clients or the truth of any claim.
+  - type: artifact
+    path: artifacts/goshdocs-scan.txt
+    result: pass
+    environment: GoshDocs 0.1.0, standard 1.0
+    limitations: >-
+      Inventory only; it does not assess document quality.
+  - type: artifact
+    path: artifacts/documentation-tree.sha256
+    result: content-digest
+    environment: SHA-256 over the listed product documentation and handbook inputs
+    limitations: >-
+      Identifies the validated working-tree content because the evidence
+      record itself is committed after the validation run. It is not a digital
+      signature.
 notes: >-
-  The final check output replaces this preliminary record's artifact and state
-  after all evidence files exist. The configured baseline preserves 203
-  historical findings; the final result is also compared against that baseline.
+  The commit field identifies the base of the final validation working tree.
+  The SHA-256 manifest identifies the exact documentation inputs. The
+  historical baseline remains in place so the 203 resolved findings stay
+  visible; no rule was disabled and no new exception was added.
 history:
   - from: planned
     to: implemented-unverified
     date: "2026-12-19"
-    reason: Documentation rewrite is in progress; final validation has not completed.
+    reason: Documentation rewrite was in progress; final validation had not completed.
+  - from: implemented-unverified
+    to: verified
+    date: "2026-12-19"
+    reason: CLI and MCP checks passed with zero findings and a content digest was recorded.

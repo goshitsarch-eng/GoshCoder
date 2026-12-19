@@ -53,6 +53,7 @@ The following claims do not have current, independently reproduced acceptance ev
 - Production behavior in any specific deployment, including uptime, data integrity, security, accessibility, or fitness for a particular purpose.
 - Screenshot currency for 2.4.1 and behavior of every supported external coding-agent version.
 - Live MCP interoperability with every client and agent. GoshDocs MCP validation is performed through the GoshDocs CLI and stdio protocol, which does not prove compatibility with other clients.
+- A single default-parallel Windows test result. Three timing-sensitive tests failed under default parallelism and passed in isolation; a bounded four-thread run completed with 1,567 passes and no failures. See the [cargo test evidence](../evidence/cargo-tests.evidence.yaml).
 
 Evidence records must not be promoted to `verified` without an artifact that directly supports the claim. Where no artifact exists, the state remains `implemented-unverified`, `partially-implemented`, `experimental`, `unsupported`, or `unknown`.
 
