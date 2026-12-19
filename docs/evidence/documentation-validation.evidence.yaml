@@ -1,0 +1,32 @@
+schema_version: "1"
+id: goshcoder-documentation-validation-2026-12-19
+claim: >-
+  The GoshCoder documentation in the recorded working tree passes GoshDocs
+  standard 1.0 cli-profile validation, including structure, local links and
+  anchors, image alternatives, editorial checks, and evidence references.
+state: implemented-unverified
+subject:
+  project: GoshCoder
+  version: 2.4.1
+  commit: 74a6cf2
+  platform: Windows 11 amd64
+date: "2026-12-19"
+evidence:
+  - type: test
+    path: artifacts/goshdocs-check.txt
+    command: goshdocs check
+    result: pending-final-run
+    environment: GoshDocs 0.1.0, standard 1.0, Windows 11 amd64
+    limitations: >-
+      Validates deterministic document structure and references. It does not
+      establish factual accuracy, readability, screenshot currency, or
+      production readiness.
+notes: >-
+  The final check output replaces this preliminary record's artifact and state
+  after all evidence files exist. The configured baseline preserves 203
+  historical findings; the final result is also compared against that baseline.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-19"
+    reason: Documentation rewrite is in progress; final validation has not completed.

@@ -1,0 +1,30 @@
+schema_version: "1"
+id: goshcoder-screenshots-2026-12-19
+claim: >-
+  Handbook and Markdown screenshot files referenced by the documentation exist
+  and the handbook build passes its integrity checks, but the images have not
+  been recaptured against a running GoshCoder 2.4.1 session.
+state: implemented-unverified
+subject:
+  project: GoshCoder
+  version: 2.4.1
+  commit: 74a6cf2
+  platform: Windows 11
+date: "2026-12-19"
+evidence:
+  - type: manual
+    path: artifacts/screenshot-inventory.md
+    result: inventory-complete
+    environment: Windows 11, Python handbook build
+    limitations: >-
+      Does not compare pixels with the running application, verify visual
+      currency, or assess accessibility. Historical images remain identified
+      by their original release where known.
+notes: >-
+  The record intentionally remains implemented-unverified. Recapture the
+  current terminal interface before promoting visual-currency claims.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-19"
+    reason: Screenshot files and build integrity can be checked without proving current visual accuracy.

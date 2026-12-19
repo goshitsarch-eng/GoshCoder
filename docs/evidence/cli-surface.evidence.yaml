@@ -1,0 +1,34 @@
+schema_version: "1"
+id: goshcoder-cli-surface-2026-12-19
+claim: >-
+  The documented GoshCoder 2.4.1 CLI command surface, provider and agent
+  catalog counts, configuration schema version, installer behavior, and CI
+  platform matrix match the inspected implementation.
+state: verified
+subject:
+  project: GoshCoder
+  version: 2.4.1
+  commit: 74a6cf2
+  platform: Source inspection on Windows 11
+date: "2026-12-19"
+evidence:
+  - type: manual
+    path: artifacts/implementation-inventory.md
+    result: source-confirmed
+    environment: Windows 11, GoshCoder checkout at 74a6cf2
+    limitations: >-
+      Confirms implementation structure only. It does not execute commands,
+      contact providers, or establish runtime behavior for every platform and
+      external coding-agent version.
+notes: >-
+  Use this record to support documentation of the command and configuration
+  surface. Runtime claims require separate test or live-provider evidence.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-19"
+    reason: Implementation exists; source inspection is required.
+  - from: implemented-unverified
+    to: verified
+    date: "2026-12-19"
+    reason: Direct source inspection completed against the listed implementation files.

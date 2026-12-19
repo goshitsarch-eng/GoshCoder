@@ -1,0 +1,1 @@
+Validation artifact is written after the final documentation check.

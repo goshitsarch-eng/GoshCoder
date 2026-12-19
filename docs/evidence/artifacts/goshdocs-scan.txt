@@ -1,0 +1,13 @@
+CHANGELOG.md                             releases
+CONTRIBUTING.md                          contributing
+README.md                                readme
+SECURITY.md                              security
+docs/auto-mode-guide.md                  unknown
+docs/evidence/artifacts/implementation-inventory.md evidence
+docs/evidence/artifacts/screenshot-inventory.md evidence
+docs/evidence/index.md                   evidence
+docs/guide.md                            user
+docs/limitations/index.md                limitations
+docs/reference.md                        technical
+docs/testing/index.md                    testing
+12 documentation files.
