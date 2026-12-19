@@ -1,7 +1,7 @@
 """Helpers, styles and scripts for the GoshCoder handbook generator.
 
-The generated page is a single self-contained HTML file. Everything here is
-inlined into it; nothing is fetched at runtime, so it opens from disk."""
+The generated manual is one HTML file with local screenshot assets. It needs
+no server, network connection or build step to read, so it opens from disk."""
 
 import html as _html
 import re
@@ -15,11 +15,11 @@ META = {
     "branch": "claude/brave-babbage-rkr6ob",
     "audit_date": "2026-10-08",
     "toolchain": "rustc 1.97.0 / cargo 1.97.0",
-    # The 2.4.0 update: what this edition of the handbook describes. The audit
+    # The 2.4.1 update: what this edition of the handbook describes. The audit
     # fields above stay as they were, since the findings chapter is the record
     # of that audit.
-    "current_version": "2.4.0",
-    "current_date": "2026-12-18",
+    "current_version": "2.4.1",
+    "current_date": "2026-12-19",
     "current_toolchain": "Rust 1.100.1 (pinned in rust-toolchain.toml)",
 }
 

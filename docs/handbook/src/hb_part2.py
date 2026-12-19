@@ -959,6 +959,16 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 {fig("tui-240-sidebar", "Updated GoshCoder 2.4.0 TUI showing Engineering Team, Git automation status, and Provider Usage sidebar.", "GoshCoder 2.4.0 TUI Sidebar")}
 """, topic="config interface providers security reference", platform="linux macos windows", status="runtime"))
 
+    u.append(unit("v241-state-persistence", "Large workspace-state persistence (2.4.1)", f"""
+<p>GoshCoder 2.4.1 fixes the 2.4.0 regression that refused legitimate long-running workspace state above 64 KiB and destructively trimmed state before writing. The current model separates a <strong>64 KiB preferred size</strong> from the <strong>4 MiB mandatory safety limit</strong>.</p>
+<ul>
+<li>Above the preferred target, GoshCoder uses lossless compaction: billing digests and executor identities move to the integrity-checked <code>billing-digests-&lt;hex&gt;.jsonl</code> sidecar, configuration recovery payloads move to SHA-256-verified <code>cfg-blobs/</code> files, ledger-covered caches are compacted, and JSON is written compactly.</li>
+<li>The removed 2.4.0 pre-write pass no longer truncates audit results, history, archives, handovers, background jobs, budgets, or Ralph state. Ordinary collection caps still apply: 200 history entries, 200 archived-session index entries, and 100 audit findings.</li>
+<li>Git provenance can overflow into its dedicated sidecar above 4 MiB. State above the mandatory limit is refused rather than silently truncated. Interrupted durability-fenced migrations reconcile on restart.</li>
+</ul>
+<p>The exact state contract and recovery commands are in <a href="../reference.md#configuration-files-and-trust-boundary">the reference</a>. The production-shaped regression record is in <a href="../../CHANGELOG.md">the changelog</a>. Screenshots in this handbook remain 2.4.0 captures and were not recaptured for 2.4.1.</p>
+""", topic="config state recovery reference", platform="linux macos windows", status="source"))
+
     u.append(unit("platforms", "Platform differences", f"""
 {table(["Area", "Linux / macOS", "Windows"], [
  ["Signals", "SIGTERM/SIGHUP end chat cleanly (exit 128+n); verified on Linux", "No handling; closing the console skips the session close"],
