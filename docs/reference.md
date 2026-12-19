@@ -7,14 +7,165 @@ security notes, known gaps and deviations from pi. The
 
 
 **GoshCoder is a derivative work, not an original one.** It is a Rust
-reimplementation of [pi](https://github.com/earendil-works/pi) — Mario
-Zechner's TypeScript coding agent — and the design it is good at is pi's.
+reimplementation of [pi](https://github.com/earendil-works/pi), Mario
+Zechner's TypeScript coding agent, and the design it is good at is pi's.
 Its interactive interface is built with
 [Ratatui](https://ratatui.rs/) and Crossterm.
 
 [Relationship to pi](#relationship-to-pi) explains what that means in
 practice. [`NOTICE`](../NOTICE) credits every project adapted here, and
 [`LICENSE`](../LICENSE) covers GoshCoder itself.
+
+## Overview
+
+This reference describes GoshCoder 2.4.x. It is the detailed companion to the
+[README](../README.md), [user guide](guide.md), and
+[Auto Mode guide](auto-mode-guide.md). It records command behavior,
+configuration fields, storage formats, lifecycle contracts, security
+boundaries, and known gaps. Where a statement applies only to an earlier
+release, the release is named.
+
+The current configuration schema is `auto.json` version 2. The current
+application version is 2.4.1, which separates the 64 KiB preferred workspace
+state size from the mandatory 4 MiB safety limit and removes the 2.4.0
+destructive 64 KiB pre-write trimming pass.
+
+### Document map
+
+| Area | Sections |
+| --- | --- |
+| Installation and everyday use | [Install](#install), [Use](#use), [Provider coverage](#provider-coverage), [Coding agents](#coding-agents-goshcoder-runs-for-you) |
+| Implementation | [Repository structure](#repository-structure), [Build and test](#build-and-test), [Architecture](#architecture), [Data and interfaces](#data-and-interfaces), [Error handling](#error-handling) |
+| Review and automation | [Model advisor](#model-advisor), [Intelligent Auto Mode](#intelligent-auto-mode-typesafe-jev), [Configuration wizard, Git, failover, and mission scope](#goshcoder-24x-configuration-wizard-git-automation-failover-and-mission-scope) |
+| Operations and maintenance | [Security boundaries](#security-boundaries), [Testing and verification](#testing-and-verification), [Known gaps](#known-gaps), [Development](#development) |
+| Supporting documents | [Testing guide](testing/index.md), [limitations](limitations/index.md), [evidence](evidence/index.md), [changelog](../CHANGELOG.md) |
+
+## Repository structure
+
+GoshCoder is a single Rust binary crate. `src/main.rs` contains command-line
+entry points and the interactive runtime. Provider adapters, external-agent
+drivers, configuration, lifecycle, terminal UI, and persistence are separate
+modules under `src/`. The [Layout](#layout) section gives the detailed module
+map.
+
+`data/` contains the generated provider catalog and its local additions.
+`tests/` contains integration suites and stand-in agents. `docs/` contains the
+user documentation, technical reference, evidence, and the generated handbook
+sources. `docs/handbook/index.html` is generated from Python modules in
+`docs/handbook/src/`; edit those modules rather than the HTML. Installer scripts
+are `install.sh` and `install.ps1`, and `Makefile` defines the local build,
+test, lint, and release targets.
+
+## Build and test
+
+Rust 1.100 or later is required, with 1.100.1 pinned in
+`rust-toolchain.toml`. The ordinary local gate is:
+
+```sh
+make fmt-check
+make vet
+make lint
+make test
+make test-hermetic
+```
+
+`make check` runs these checks and `cargo audit` when installed. `make build`
+produces `bin/goshcoder`; `make dist` builds host-appropriate release archives.
+The Makefile targets require a POSIX shell. Native Windows users should run the
+underlying Cargo commands directly, such as
+`cargo build --release --locked --bin goshcoder`; CI does this rather than
+invoking the Makefile. The [testing guide](testing/index.md) explains each
+suite, platform dependency, and verification limitation.
+
+## Architecture
+
+The terminal UI and line-mode interface share the same session and runtime
+state. Provider modules implement direct HTTP protocols; external-agent modules
+launch vendor CLIs and translate their protocols into a common event stream.
+The runtime owns tool execution, sessions, advisors, Ralph loops, and provider
+usage accounting. Auto Mode adds a policy and lifecycle layer over those
+primitives. TypeSafe Jev and the summarizer are external model calls; neither
+can directly mutate authoritative lifecycle state.
+
+Persistence uses pi-compatible session JSONL and `auth.json`, plus
+GoshCoder-specific `auto.json`, workspace state, live snapshots, and sidecar
+files. Configuration and transitions are written atomically with backups
+where recovery requires them. The [Structured handovers](#structured-handovers-handoverv1-and-transactional-switching)
+section describes the transactional transition pipeline, and
+[Security boundaries](#security-boundaries) describes trust and privilege
+separation.
+
+## Data and interfaces
+
+The main data contracts are:
+
+| Contract | Format and purpose |
+| --- | --- |
+| Sessions | pi v3 JSONL transcripts, including tool calls, model events, and session metadata |
+| Credentials | pi-compatible `auth.json`; mode `0600` on Unix, inherited user-profile access controls on Windows |
+| Configuration | `auto.json` schema version 2, with layered global and trusted-project overrides |
+| Portable configuration | Versioned secret-free JSON bundles with validation and diff preview |
+| Provider protocols | OpenAI-compatible, Anthropic, Google, Mistral, Bedrock, gateway, and ambient-credential adapters |
+| External agents | Native Claude, Codex, and Muse protocols plus Agent Client Protocol agents |
+| MCP | Model Context Protocol tools from user-configured local or remote servers |
+| Auto Mode handovers | Schema-validated `HandoverV1` narratives alongside authoritative Rust state |
+| Audits | Structured `goshcoder-audit-result-v1` and `goshcoder-hardening-resolution-v1` records |
+
+These formats distinguish public compatibility contracts from internal state.
+Internal workspace state files are not stable user-editing interfaces; use the
+CLI or wizard instead.
+
+## Error handling
+
+Interactive errors are shown in the terminal with the affected provider,
+profile, or operation. `goshcoder run` exits nonzero when a turn fails. Network
+operations run off the UI thread, and `Esc` cancels active probes, retries,
+reviews, and decision calls.
+
+Provider failures are classified rather than flattened into one retry policy.
+Authentication and validation failures stop immediately; transient rate limits
+and server failures use bounded retries with `Retry-After` handling where
+available. Auto Mode applies the configured failure policy after retries are
+exhausted. Deterministic Hardening completion can still proceed when its
+required evidence and approvals already exist.
+
+Configuration parse failures, unsupported schema versions, invalid profile
+combinations, and untrusted project files are reported explicitly. Unsupported
+future configuration falls back to safe Manual defaults rather than partially
+loading the file. Interrupted Auto Mode transitions use a write-ahead journal
+and restart reconciliation. See [Known gaps](#known-gaps) for cases that remain
+unhandled or partially verified.
+
+## Security boundaries
+
+GoshCoder's built-in tools operate in the selected workspace. External agents
+are separate processes with their own permissions and credentials. Project
+prompts, skills, configuration, and MCP servers require repository trust before
+loading. Credentials are protected by filesystem permissions, not encryption.
+Direct provider calls, external agents, summarizers, and decision providers
+receive data under their respective protocols and terms.
+
+Auto Mode adds lifecycle, budget, billing, and approval constraints, but these
+controls do not prove that a change is safe or that an external service is
+trustworthy. Git publication requires explicit authorization and never
+force-pushes. The [security policy](../SECURITY.md) and
+[Security notes](#security-notes) give the full boundary and reporting model.
+
+## Testing and verification
+
+CI builds and tests on Ubuntu, macOS, and Windows, then builds release archives
+for the documented platform matrix. Local tests include unit tests, terminal
+and lifecycle state-machine tests, protocol stand-ins, and compiled-binary
+integration suites. Most compiled-binary integration suites are Unix-only;
+Windows CI runs unit tests and cross-platform code, while Unix runners exercise
+the process-level suites. `make test-hermetic` repeats the suite with
+deliberately invalid AWS credentials to expose accidental use of host identity.
+
+The [testing guide](testing/index.md) gives exact commands and suite scope. The
+[evidence index](evidence/index.md) records observed checks for the
+current documentation pass, while [CHANGELOG.md](../CHANGELOG.md) preserves
+release-time acceptance results. Passing tests do not establish security,
+accessibility, production readiness, or live behavior for every provider.
 
 **API keys, and the coding agents you already have.** As of 2.0.0 GoshCoder
 reaches a model in two ways and no others:
@@ -36,20 +187,20 @@ behind, and how to move on, is under
 ## Handbook
 
 The full user manual, architecture guide and audit report is
-[`docs/handbook/index.html`](handbook/index.html). It is one
-self-contained page: open the file in any browser (double-click it, or
+[`docs/handbook/index.html`](handbook/index.html), an offline HTML page with
+local screenshot assets. Open the file in any browser (double-click it, or
 `xdg-open docs/handbook/index.html`, `open …` on macOS, `start …` on Windows).
-It needs no server, network connection or build step. It has search, filters,
-light and dark themes, and screenshots of the running program. It also lists
+It needs no server, network connection or build step to read. It has search,
+filters, light and dark themes, and screenshots of the running program. It also lists
 the defects found when version 0.6.0 (revision `3870a05`) was audited on
 2026-10-08, with evidence, and marks which of them version 0.7.0 fixed. This
-README is the short version.
+reference is the detailed text companion; the README is the short introduction.
 
 ## Relationship to pi
 
-GoshCoder is a **fork in substance**. It is not a git fork — the two share no
+GoshCoder is a **fork in substance**. It is not a git fork: the two share no
 source language, and every file here was written against pi's source rather
-than branched from it — but the lineage is not incidental. The wire protocols,
+than branched from it; but the lineage is not incidental. The wire protocols,
 the session format, the tool surface, the resource conventions, the credential
 layout and the model catalog are all pi's, and the project would not exist
 without it.
@@ -72,11 +223,11 @@ What that means concretely:
 Several pi extensions are reimplemented here as native Rust built-ins rather
 than loaded as npm packages. Each is an adaptation with no upstream code
 bundled, and each is credited with its author, repository and licence in
-[`NOTICE`](../NOTICE) — see [Extensions](#extensions).
+[`NOTICE`](../NOTICE): see [Extensions](#extensions).
 
 GoshCoder is not affiliated with, sponsored by, or endorsed by the pi project,
 its author, or any other project named in `NOTICE`. **Bugs you find here are
-GoshCoder's own — please report them on this repository, not upstream.**
+GoshCoder's own; please report them on this repository, not upstream.**
 
 ## Install
 
@@ -446,7 +597,7 @@ so `-sessions-dir ~/.pi/agent/sessions` reads and writes the same files pi does.
 | `src/{btw,btw_runtime}.rs` | Ephemeral context-aware side threads and settings |
 | `src/{advisor,advisor_policy,advisor_runtime,advisor_ui}.rs` | The model advisor and independent arbitrator: settings and requests, the deterministic gates, session wiring, the settings panel and commands |
 | `src/{activity,background,provider_usage}.rs` | 25-state live activity tracking across all 8 roles, persisted 4-hour background verification job watcher, and `ProviderUsageView` resource visibility model (deduplicated subscriptions, per-model metered API spend, task budget vs. official key balance, freshness/status) |
-| `src/{decision,auto_config,summarizer,auto_lifecycle,auto_runtime,auto_ui}.rs` | Intelligent Auto Mode (2.3.0–2.3.5): TypeSafe Jev structured decision client (`POST /v1/systemone` and OpenRouter `/api/alpha/decisions`), layered `auto.json` profiles, rubrics & `rateLimitRecovery`, independent tool-less `HandoverV1` context summarizer, 16-state lifecycle + 11-state `StageLifecycleState`, unified `reconcile_lifecycle` across native tools and external MCP relays, audit-specific `AdvisorAuditApproval` binding, durable `PendingStageDispatch` exactly-once recovery, anti-audit-loop scheduling & deterministic stage/hardening completion, 13-stage transactional switching, safe profile reassignment & crash recovery, 4-tab TUI panel & `/auto` commands |
+| `src/{decision,auto_config,summarizer,auto_lifecycle,auto_runtime,auto_ui}.rs` | Intelligent Auto Mode (2.3.0-2.4.x): TypeSafe Jev structured decision client (`POST /v1/systemone` and OpenRouter `/api/alpha/decisions`), layered `auto.json` profiles, rubrics & `rateLimitRecovery`, independent tool-less `HandoverV1` context summarizer, 16-state lifecycle + 11-state `StageLifecycleState`, unified `reconcile_lifecycle` across native tools and external MCP relays, audit-specific `AdvisorAuditApproval` binding, durable `PendingStageDispatch` exactly-once recovery, anti-audit-loop scheduling & deterministic stage/hardening completion, 13-stage transactional switching, safe profile reassignment & crash recovery, 4-tab TUI panel & `/auto` commands |
 | `src/{omniroute,omni_cli}.rs` | OmniRoute setup, catalog synchronization, and command adapter |
 | `src/{aperture,aperture_cli,aperture_mcp,aperture_tools}.rs` | Tailscale Aperture routing, cache, wizard, connector MCP client and tools |
 | `src/{agents,agents_rpc,agents_relay}.rs` | Coding agents GoshCoder runs: the bridge between an agent's turn and the agent loop (including non-secret config/runtime model identity resolution, idle rest, and background command waits), the JSON-RPC transport all but Claude Code share, and the helper that brings permission prompts back |
@@ -534,10 +685,10 @@ generated asset or npm dependency bundled; each author, repository and licence
 is recorded in [`NOTICE`](../NOTICE).
 
 - [`pi-web-access`](https://github.com/nicobailon/pi-web-access) by Nico Bailon
-  — **Web Search** (native adaptation of the package's v0.48 line): the
+  - **Web Search** (native adaptation of the package's v0.48 line): the
   `web_search` tool is enabled with the coding tools and supports single or
   batched queries (run three at a time; a failed query is reported in its own
-  section without discarding the others), result counts (1–20), recency/domain
+  section without discarding the others), result counts (1-20), recency/domain
   filters, an Exa `category` and `objective`, cited output, zero-config Exa
   (its keyless MCP endpoint), direct Exa API keys, OpenAI's hosted search
   with an OpenAI API key, and Kagi Search. It reads `web-search.json` from
@@ -573,7 +724,7 @@ is recorded in [`NOTICE`](../NOTICE).
   `source_check`, browser curator, summary workflows, `searchRouting`,
   video/PDF handling, and providers not listed above are not ported.
 - [`omniroute-agent-extension`](https://github.com/md-riaz/omniroute-agent-extension)
-  by Oscar Andrea / md-riaz — **OmniRoute** (native adaptation of the
+  by Oscar Andrea / md-riaz: **OmniRoute** (native adaptation of the
   `shared.ts` extension core as of 3.2.3): `/omni setup [url]` validates a
   local or remote gateway against `/v1/models`, stores it, and imports the
   models (a URL argument skips the URL prompt; without a terminal,
@@ -614,7 +765,7 @@ is recorded in [`NOTICE`](../NOTICE).
   telemetry display, `OMNIROUTE_PROVIDER_NAME` (the provider is always `omni`),
   and the `omniroute_status`/`omniroute_sync` agent tools.
 - [`@narumitw/pi-btw`](https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-btw)
-  by narumiruna — **BTW** (native adaptation of version 0.50.0, with the
+  by narumiruna: **BTW** (native adaptation of version 0.50.0, with the
   session-lifetime, request-routing and "Same as main thread" behaviour of
   0.65.0): `/btw <question>` opens a context-aware side thread without adding
   the question or answer to the main transcript. Answers appear as cards in the
@@ -644,7 +795,7 @@ is recorded in [`NOTICE`](../NOTICE).
   bring-preview menus are not ported; the `latest`, `all`, and `from:N`
   selections replace the selector.
 - [`@tmustier/pi-ralph-wiggum`](https://github.com/tmustier/pi-extensions) by Thomas
-  Mustier — **Ralph** (native adaptation of version 0.2.3, with 0.2.5's
+  Mustier: **Ralph** (native adaptation of version 0.2.3, with 0.2.5's
   exclusive activation): persistent iterative loops and completion tools.
   Ralph is enabled by default in chat; use `/ralph start <name> <task>` or ask
   the model to start a loop. Loop state is kept in the workspace-local
@@ -716,7 +867,7 @@ is recorded in [`NOTICE`](../NOTICE).
   adopted before the next turn); the session entry remains as the fallback
   for `-continue`.
 - [`@aliou/pi-ts-aperture`](https://github.com/aliou/pi-ts-aperture) by Aliou
-  Diallo — **Aperture (Tailscale)** (native adaptation of version 0.21.1):
+  Diallo: **Aperture (Tailscale)** (native adaptation of version 0.21.1):
   route LLM providers and connector tools through
   [Tailscale Aperture](https://tailscale.com/docs/features/aperture), a managed
   AI gateway on your tailnet, so GoshCoder never needs upstream provider
@@ -737,8 +888,8 @@ is recorded in [`NOTICE`](../NOTICE).
     and OpenAI-shaped providers `/v1` unless their upstream ends in a
     non-`/v1` version segment. Token limits come from the gateway when it
     reports them; other capabilities come from the first source that knows
-    the model — GoshCoder's catalog, then [models.dev](https://models.dev),
-    then safe defaults — and costs come from the gateway. Chat-completions
+    the model: GoshCoder's catalog, then [models.dev](https://models.dev),
+    then safe defaults. Costs come from the gateway. Chat-completions
     models default to the `system` role unless metadata says the host accepts
     `developer`. The catalog is cached (`extensions/aperture-cache.json`)
     under a gateway/selection identity key, so models load instantly on
@@ -769,10 +920,10 @@ is recorded in [`NOTICE`](../NOTICE).
     [MCP servers](#mcp-servers) is separate from this and for servers you
     set up yourself.
 
-  `/aperture onboarding` (also `/aperture:onboarding`) is the first-run wizard
-  — URL with inline health check, capability choice, provider selection,
-  whether to enable connector tools (off by default), recap — and
-  `/aperture settings` (also `/aperture:settings`) shows or changes every
+  `/aperture onboarding` (also `/aperture:onboarding`) is the first-run wizard:
+  - URL with inline health check, capability choice, provider selection,
+    whether to enable connector tools (off by default), and recap;
+  - `/aperture settings` (also `/aperture:settings`) shows or changes every
   setting, including per-provider toggles, API overrides, and gateway ids.
   `/aperture sync`, `status`, `providers`, and `connectors` cover refresh and
   diagnostics; the catalog also revalidates in the background at session
@@ -790,9 +941,9 @@ is recorded in [`NOTICE`](../NOTICE).
   instead), the provenance-header toggle, classifier models, and the
   standalone provider entry point.
 - [`@avifen/computer-use-linux`](https://github.com/agent-sh/computer-use-linux)
-  (formerly `@agent-sh/computer-use-linux`) by Avi Fenesh — **Desktop control
+  (formerly `@agent-sh/computer-use-linux`) by Avi Fenesh: **Desktop control
   / Screenshots** (native adaptation of version 0.7.67): Linux desktop
-  observation and control through the `computer-use-linux` MCP server —
+  observation and control through the `computer-use-linux` MCP server:
   accessibility trees, window targeting, screenshots, and input synthesis.
   The upstream Pi extension starts its own MCP client; GoshCoder's is native
   too. Binary discovery: `COMPUTER_USE_LINUX_BIN` (only an absolute path to an
@@ -819,11 +970,11 @@ is recorded in [`NOTICE`](../NOTICE).
   unconfirmed call) is folded into the tool description.
   `COMPUTER_USE_LINUX_TIMEOUT_MS` overrides the 60 s start-up and 120 s call
   deadlines. Linux only, like the upstream package; the server binary itself
-  is not bundled — install it with `npm install -g @avifen/computer-use-linux`
+  is not bundled: install it with `npm install -g @avifen/computer-use-linux`
   or `cargo install computer-use-linux` and check readiness with
   `computer-use-linux doctor | jq .readiness`.
 - [`pi-claude-code-tui`](https://pi.dev/packages/pi-claude-code-tui) by Phoobobo
-  — the right-hand sidebar of the fullscreen interface follows its
+  - the right-hand sidebar of the fullscreen interface follows its
   OpenCode-inspired design: session title, model, thinking level and mode,
   whether the session is recorded, a context bar with tokens and cost, an
   activity block (turns, tools, changed files, last tool), the Planner
@@ -1308,7 +1459,7 @@ from GoshCoder's. GoshCoder sends it only what is new.
   a session that has been put to rest (see **Sessions**) until your next
   message takes it up.
 - **The context gauge** shows **active context occupancy** as reported by the
-  agent against its effective context window — kept strictly separate from
+  agent against its effective context window: kept strictly separate from
   cumulative **session tokens** and from **subscription allowance**:
   - **Muse Code** pushes live active context occupancy and effective context
     window via `session/contextUsage` notifications (refreshed after both
@@ -1664,7 +1815,7 @@ GoshCoder only reads official protocol frames, documented RPC status calls, and
 standard HTTP response headers. It never queries undocumented provider
 endpoints, extracts stored agent credentials, scrapes account pages, or
 invents remaining percentages or reset times. Missing quota values are shown as
-`Allowance unavailable` — never as `0% remaining`.
+`Allowance unavailable`, never as `0% remaining`.
 
 | Agent / Provider | Subscription allowance / rate limits / balance | Official interface | Polling & refresh behavior | Unavailable fields |
 | --- | --- | --- | --- | --- |
@@ -1729,7 +1880,7 @@ switch of their own that GoshCoder sets. Kimi Code CLI, Mistral Vibe, Grok
 Build and Devin are held by their own asking, which GoshCoder answers no
 (for Mistral Vibe: yes once to a read or a search, no to everything else).
 That holds as far as those agents ask as their vendors document; Grok
-Build's documented plan mode "gates edit tools, not the shell—bash can still
+Build's documented plan mode "gates edit tools, not the shell; bash can still
 write via redirection", and its ask mode, in which "File edits, deletes, and
 shell commands are refused", is not documented as something a client can
 choose.
@@ -1868,7 +2019,7 @@ are theirs.
   the Antigravity service directly within third-party software" and
   "repurposing the Antigravity harness to act as a raw model proxy for an
   external agent loop or inference backend", and name as supported "running
-  the unmodified Antigravity harness through its supported interfaces—such as
+  the unmodified Antigravity harness through its supported interfaces, such as
   wrapping it with a third-party user interface (e.g., via agent client
   protocol)".
 - **OpenAI.** "If you've built a local or open-source application using Codex
@@ -2194,14 +2345,14 @@ build output is not, though a risk its path carries still counts (see
 | `planning` | the task is about to make this many file changes and has not consulted at all | `substantialEdits` 4 / 1 |
 | `multiSubsystem` | the task's changes reach this many areas of the project | `subsystemSpread` 3 / 2 |
 | `debugging` | the same check has failed this many times in a row | `failureStreak` 3 / 2 |
-| `regression` | a check that passed earlier in the task now fails | — |
-| `highRisk` | a high-risk command or path is next (below) | — |
+| `regression` | a check that passed earlier in the task now fails | - |
+| `highRisk` | a high-risk command or path is next (below) | - |
 | `finalReview` | the task has made at least this many file changes and its turn ends with no final review, or with files changed since one | `substantialEdits` 4 / 1 |
-| `planReview` | the Planner submits a plan the advisor has not seen since it last changed | — |
+| `planReview` | the Planner submits a plan the advisor has not seen since it last changed | - |
 | `ralphCheckpoint` | this many Ralph iterations in a row ended without progress (no file change, or a failing check) | `ralphStall` 2 / 1 |
 | `stageCheckpoint` (strict) | this many file changes since the last consultation | `stageInterval` 12 / 8 |
-| `response` | an advisor's `revise` or `escalate` has not been answered | — |
-| `architecture` | not detected: it only changes what the primary model is told | — |
+| `response` | an advisor's `revise` or `escalate` has not been answered | - |
+| `architecture` | not detected: it only changes what the primary model is told | - |
 
 So under Balanced the primary model is told to consult before it starts on
 anything non-trivial, and is made to before its fourth file change; under
@@ -2315,7 +2466,7 @@ An adopted recommendation, a `proceed`, or any message from you resets the
 count. At `maxRevisionRounds` (default 3):
 
 - **When the Independent Arbitrator is off (the default):** the exchange stops
-  as before — nothing more is sent to the advisor, gated work is held, the
+  as before: nothing more is sent to the advisor, gated work is held, the
   primary model is told to stop, and you are shown both positions, the
   advisor's unresolved risks and requested verification, the evidence GoshCoder
   itself recorded, and your options:
@@ -2333,7 +2484,7 @@ count. At `maxRevisionRounds` (default 3):
 
 Since 2.2.0, GoshCoder supports an optional third model role: **Independent
 Arbitrator**, designed so extended autonomous sessions (such as overnight
-8–12 hour Ralph loops) do not halt on routine technical disagreements between
+8-12 hour Ralph loops) do not halt on routine technical disagreements between
 the primary executor and the advisor.
 
 #### Three-role architecture
@@ -2342,12 +2493,12 @@ the primary executor and the advisor.
 | --- | --- | --- |
 | **Primary executor** | Implementation, tool execution, testing, debugging, documentation, delivery | Yes |
 | **Advisor** | Plan review, architectural guidance, risk checks, debugging help, final verification | At policy checkpoints |
-| **Independent arbitrator** | Exclusively resolves genuine unresolved technical deadlocks between executor and advisor | **No — strictly dormant** |
+| **Independent arbitrator** | Exclusively resolves genuine unresolved technical deadlocks between executor and advisor | **No; strictly dormant** |
 
 The arbitrator is never a continuously running coding agent. It does not edit
 files, execute arbitrary shell commands, or expand project scope. It reuses
 GoshCoder's catalog, provider protocols, external agent bridges, credential
-redactor, and auth/billing pinning — supporting native API models, gateways,
+redactor, and auth/billing pinning; supporting native API models, gateways,
 and read-only-enforced coding agents across any provider family without
 hardcoded model names.
 
@@ -2394,7 +2545,7 @@ strict JSON object with the same fields, choosing one of six outcomes:
 | Outcome | Effect when valid and within safety boundaries |
 | --- | --- |
 | `uphold_advisor` | Lifts standoff pause, keeps `Gate::FinalReview` and fresh verification required, queues corrective actions to executor |
-| `uphold_executor` | Records justification; proceeds **only** if no failed, stale, or unverified checks and no additional verification are pending — otherwise preserves mandatory verification |
+| `uphold_executor` | Records justification; proceeds **only** if no failed, stale, or unverified checks and no additional verification are pending; otherwise preserves mandatory verification |
 | `require_corrective_work` | Lifts standoff pause, sends concrete corrective actions and required verification to executor, requires fresh review before completion |
 | `recommend_alternative` | Lifts standoff pause, sends bounded alternative approach and required verification to executor, requires fresh review |
 | `require_additional_evidence` | Lifts standoff pause, sends required tests/evidence collection to executor, requires fresh review |
@@ -2786,13 +2937,13 @@ variables are not sent.
 
 | Setting | Default | Range |
 | --- | --- | --- |
-| `maxPerTask` | 8 | 1–100 |
-| `maxPerSession` | 40 | 1–1,000 |
-| `maxRevisionRounds` | 3 | 1–10 |
-| `maxContextTokens` | 24,000 | 2,000–400,000 |
-| `maxResponseTokens` | 2,000 | 256–32,000 |
-| `timeoutSeconds` | 180 | 10–1,800 |
-| `retries` | 2 | 0–5 |
+| `maxPerTask` | 8 | 1-100 |
+| `maxPerSession` | 40 | 1-1,000 |
+| `maxRevisionRounds` | 3 | 1-10 |
+| `maxContextTokens` | 24,000 | 2,000-400,000 |
+| `maxResponseTokens` | 2,000 | 256-32,000 |
+| `timeoutSeconds` | 180 | 10-1,800 |
+| `retries` | 2 | 0-5 |
 
 A consultation runs off the interface thread; Esc or `/advisor cancel` stops
 it. Transient failures (rate limits, network errors, timeouts, 5xx) are
@@ -2916,8 +3067,8 @@ here; `auth` names a kind of credential, not a secret.
   since the end of the agent's turn is all there is to hold: see
   [Ralph loops on an agent](#ralph-loops-on-an-agent). For either, the
   completion marker closes a loop only when nothing the policy requires is
-  owed — including any unresolved arbitration, arbitrator-ordered corrective
-  work, or required verification — and a held completion claim
+  owed: including any unresolved arbitration, arbitrator-ordered corrective
+  work, or required verification, and a held completion claim
   (`claimedIteration`) persists across application restart.
 - **Sessions.** Every consultation, the independent assessment, each answer,
   override, disagreement/standoff, arbitration first step, arbitration verdict,
@@ -3054,7 +3205,7 @@ system backed by the actual **TypeSafe Jev** structured decision model
 step-by-step setup walkthrough, validated Windows PowerShell script,
 deterministic lifecycle invariants (`2.3.5`), Engineering Team & Provider Usage
 sidebar guide, safe profile reassignment commands, Tiered AI Engineering
-methodology, `2.3.1`–`2.3.4` GoshDOS session recovery commands, live-provider
+methodology, `2.3.1`-`2.3.4` GoshDOS session recovery commands, live-provider
 acceptance checklist, and GoshDOS readiness assessment, see
 [docs/auto-mode-guide.md](auto-mode-guide.md).
 
@@ -3063,7 +3214,7 @@ acceptance checklist, and GoshDOS readiness assessment, see
 - **Jev classifies and recommends:** Jev receives compact, redacted structured
   engineering state (including authoritative open/blocking audit finding counts
   and summaries) and batched questions (`choice`, `score`, `noul`). It returns
-  discrete selections, scores, probabilities, and confidence metrics — never
+  discrete selections, scores, probabilities, and confidence metrics; never
   prose, never free-form context summaries, and never `typesafe/jev-router`.
 - **Rust enforces policy:** `auto_lifecycle.rs` validates every Jev answer
   against allowed lifecycle state transitions (16-state strict matrix),
@@ -3175,9 +3326,10 @@ immediately without retry.
 
 ### Configuration files and trust boundary
 
-- **Global configuration:** `~/.goshcoder/agent/auto.json` (`0o600` file, `0o700` directory, atomic write, max `512 KiB`, pre-mutation validation, safe fallback to `Manual` on unsupported future `version > 1`).
+- **Global configuration:** `~/.goshcoder/agent/auto.json` (`0o600` file, `0o700` directory, atomic write, max `512 KiB`, pre-mutation validation, safe fallback to `Manual` on unsupported future `version > 2`).
 - **Project override:** `<workspace>/.goshcoder/auto.json`, loaded **only after `/trust`** and deep-merged over global settings without losing nested fields. Untrusted project overrides are ignored completely (identical to `.goshcoder/advisor.json` and `.mcp.json`).
-- **Workspace lifecycle state & live snapshot:** `~/.goshcoder/agent/auto/state-<workspace-hash>.json` (`0o600`, atomic write, bounded decision history `MAX_HISTORY_ENTRIES = 200`, bounded archive index `MAX_ARCHIVED_SESSIONS = 200`, bounded audit findings `MAX_AUDIT_FINDINGS = 100`, persisted `backgroundJobs`, explicit 11-state `stageState`, `auditStage1Result`, `activeContextProfile`, explicit `UserProfileOverrideState` (`pending` / `validated` / `applied` / `rejected`), durable `pendingStageDispatch` + `lastDispatchedTransitionId`, bounded `processedEventIds` for idempotent event deduplication, `advisorApproval` / `hardeningAdvisorApproval` bindings, active/last `AuditResultRecord`, automatic detection of legacy `2.3.1` unvalidated audits, `2.3.2` `paused-low-confidence` verified hardening recovery, `2.3.4` completed Stage 1 / Stage 2 recovery, and `2.3.5` Hardening/`audit` profile mismatch recovery) plus `~/.goshcoder/agent/auto/live-<workspace-hash>.json` (atomic PID-checked live runtime snapshot with `stageState`, `unmetPrerequisite`, and `ralphStatus` for truthful external `goshcoder auto status`).
+- **Workspace lifecycle state & live snapshot:** `~/.goshcoder/agent/auto/state-<workspace-hash>.json` (`0o600`, atomic write, bounded decision history `MAX_HISTORY_ENTRIES = 200`, bounded archive index `MAX_ARCHIVED_SESSIONS = 200`, bounded audit findings `MAX_AUDIT_FINDINGS = 100`, persisted `backgroundJobs`, explicit 11-state `stageState`, `auditStage1Result`, `activeContextProfile`, explicit `UserProfileOverrideState` (`pending` / `validated` / `applied` / `rejected`), durable `pendingStageDispatch` + `lastDispatchedTransitionId`, bounded `processedEventIds` for idempotent event deduplication, `advisorApproval` / `hardeningAdvisorApproval` bindings, active/last `AuditResultRecord`, automatic detection of legacy `2.3.1` unvalidated audits, `2.3.2` `paused-low-confidence` verified hardening recovery, `2.3.4` completed Stage 1 / Stage 2 recovery, `2.3.5` Hardening/`audit` profile mismatch recovery, and `2.4.1` large-state migration recovery) plus `~/.goshcoder/agent/auto/live-<workspace-hash>.json` (atomic PID-checked live runtime snapshot with `stageState`, `unmetPrerequisite`, and `ralphStatus` for truthful external `goshcoder auto status`).
+- **Workspace state size (`2.4.1`):** `STATE_PREFERRED_MAX_BYTES = 64 KiB` is a lossless compaction target, not a write refusal. `MAX_STATE_FILE_BYTES = 4 MiB` is the mandatory load/write safety limit. Above the preferred target, GoshCoder externalizes billing digests to the integrity-verified `billing-digests-<hex>.jsonl` sidecar ledger, externalizes configuration recovery payloads and snapshots to SHA-256-verified `cfg-blobs/` files, compacts only ledger-covered caches, and switches from pretty to compact JSON. It does not run the removed 2.4.0 destructive 64 KiB trimming pass. The ordinary collection caps remain in force: history and archived-session indexes are bounded at 200 entries, audit findings at 100. Git provenance can overflow into its dedicated sidecar above 4 MiB; state above the mandatory limit is refused rather than silently truncated.
 - **Portable import/export:** `/auto profiles export [path]` and `/auto profiles import <path>` (`goshcoder auto profiles export|import`) export/import profiles, rubric, rotation, audit, and escalation policies with pinned auth stripped and strict embedded-secret rejection (never exports API keys or credentials; imports remain isolated to their target scope).
 
 ### Key `auto.json` configuration blocks
@@ -3187,14 +3339,14 @@ immediately without retry.
 - **`nonInteractive`:** `bool` (default `false`). `goshcoder run` only activates Auto Mode when `-auto=...` is explicitly passed or `nonInteractive: true`, preventing unexpected orchestration in unattended scripts. Non-interactive `goshcoder run` exits non-zero when Auto Mode stops in `Paused` or `Blocked`.
 - **`maxHardeningContinuationTurns`:** `u32` (default `32`, bounded `1..=200`). Maximum autonomous continuation turns in `Hardening` while Ralph stays suspended; pauses explicitly after `3` consecutive turns with no observable progress.
 - **`backgroundMaxWaitSeconds`:** `u64` (default `14400` / 4 hours, bounded `60..=86400`). Maximum tracked wait window for long-running background verification jobs.
-- **`decision`:** `provider` (`"typesafe"` | `"openrouter"`), `openrouterSurface` (`"decisions"` | `"system-one"`), `model`, optional `auth`, optional custom `endpoint`, `longContext` (`false`), `timeoutSeconds` (2–120, default 15), `maxRetries` (0–5, default 2), `confidenceThreshold` (default 0.65; strict `<` rejected, `>=` accepted), `highImpactConfidenceThreshold` (default 0.80; enforced on discretionary high-impact transitions; never vetoes fully validated deterministic hardening completion), `noulYesThreshold` (0.70), `noulNoThreshold` (0.30), `maxDecisionsPerTask` (0–500, default 24; explicit `0` blocks all calls), `maxDecisionsPerSession` (0–2000, default 120), `maxDecisionSpendUsd`, `minIntervalSeconds` (0–3600, default 5), `maxInputBytes` (4096–524288, default 28672), `onFailure` (`"retain-current"` | `"conservative-fallback"` | `"pause"`), `conservativeFallbackProfile`, `cacheEnabled` (`true`; bounded LRU `MAX_DECISION_CACHE_ENTRIES = 64` with generation-epoch race protection), `allowShadowExternal` (`false`; required before `/auto shadow` sends historical session turns to non-loopback endpoints).
-- **`summarizer`:** `enabled` (`false`), `provider`, `model`, optional `auth`, `thinking` (default `"off"`), `maxInputBytes` (8 KiB–2 MiB, default 256 KiB), `targetSummaryTokens` (300–8000, default 1500), `timeoutSeconds` (10–300, default 90), `maxRetries` (0–5, default 2), `maxCallsPerTask` (0–200, default 12), `maxCallsPerSession` (0–1000, default 60), `maxSpendUsd`, `allowAgentBridge` (`false`), `onFailure` (`"pause"` | `"abort-transition"` | `"authoritative-state-only"`). Rejects Jev models (`typesafe` / `jev-*`) and unsupported external coding-agent bridges that cannot enforce tool-less summarization.
-- **`profiles`:** Named reusable `EngineeringProfile` map (max `64` profiles). Each profile configures `name`, `description`, `role` (`simple`, `sustained`, `architecture`, `specialist`, `audit`, `hardening`, `custom`), `categories` (15 task categories), `minComplexity`/`maxComplexity` (1–5), `executor` (`RoleTarget`; rejects Jev models; provider-validated `thinking`), `advisorEnabled`/`advisor` (independent `thinking`)/`advisorPolicy`/`advisorMaxPerTask`/`advisorFallback` (independent `thinking`)/`advisorTimeoutSeconds`/`advisorRetries`/`advisorRetryOnTimeout` (default `false`)/`allowArbitratorAsSubstituteAdvisor` (default `false`), `arbitratorEnabled`/`arbitrator` (independent `thinking`)/`arbitratorMaxPerTask`, `ralphEnabled`/`ralphMaxIterations` (default 50, `0` = unlimited, exact ceiling enforced)/`ralphReflectEvery` (5)/`ralphItemsPerIteration` (1), `contextPolicy` (`continue` | `compact` | `fresh_session`), `verificationRequired` (`true`), `auditEligible` (`true`), `completionPolicy` (`standard` | `verified-evidence` | `audit-required`), `budget` (`RoleBudget`), `fallbackProfiles` (DFS-checked against cycles), and `allowBillingChangeOnFallback` (`false`). Only reasoning levels actually supported by the resolved catalog model or bridge are permitted; requested vs. effective effort is reported explicitly whenever clamped.
-- **`rubric`:** Customizable descriptions for all 15 `TaskCategory` values, L1–L5 `ComplexityRubricLevel` entries, 4 `RiskLevel` entries (`low`, `moderate`, `high`, `critical`), and ordered `RubricRule` rows (max `128`) matching category, complexity range, risk range, and project types (`rust`, `web`, `os`, `cli`, etc.) with optional `requireAdvisor`, `requireRalph`, `contextStrategy`, `requireAudit`, and `escalationProfile` overrides.
-- **`rotation`:** `enabled` (`true`), `compactAtPercent` (30–95, default 70), `freshSessionAtPercent` (default 85), `hysteresisPercent` (2–30, default 10), `cooldownTurns` (1–100, default 3), `cooldownSeconds` (default 120), `maxRotationsPerTask` (1–200, default 8), `rotateOnPhaseChange` (`true`), `rotateOnProfileChange` (`false`), `staleDebuggingTurns` (2–100, default 6). Driven by **active context occupancy** — never triggered solely by high cumulative processed tokens.
-- **`audit`:** `enabled` (`true`), `auditProfile`, `hardeningProfile`, `returnProfile`, `everyNRalphIterations` (default 10; user configurations such as 15 are preserved), `everyNMinutes` (default 0; user configurations such as 180 are preserved), `minVerifiedChangedFiles` (default 6), `minDevelopmentTurnsBetweenAudits` (default `3`, `0`–`500`), `minDevelopmentMinutesBetweenAudits` (default `15`, `0`–`1440`), `onMajorMilestone` (`true`), `onReleaseReadiness` (`true`), `twoStageIndependent` (`true`), `suspendFeatureDevelopment` (`true`), `maxAuditsPerTask` (0–50, default 5), `maxHardeningCycles` (0–20, default 3). Enforces `IndependentAuditStage1` (prior narrative withheld) -> `IndependentAuditStage2` (prior handover restored + validated structured `submit_audit_result` / `goshcoder-audit-result-v1`, also accepted directly in Stage 1 when `twoStageIndependent: false`) -> mandatory audit-phase advisor review (complete actionable feedback, bounded revisions) -> deterministic `Hardening` with autonomous continuation -> deterministic verified return to `returnProfile` resuming/activating the single Ralph mission loop. On **both** clean audit completion and hardening completion, GoshCoder resets periodic timers (`lastAuditCompletedAtMs`), Ralph iteration checkpoints (`lastAuditCompletedRalphIteration`), development turn counters (`developmentTurnsSinceLastAudit`), and baseline Git commit (`lastAuditGitCommit`), counts unique audit cycles (`auditsInTask`) separately from attempts/restarts (`auditAttemptsInTask`, `auditRestartsInTask`), deduplicates milestone/release triggers by commit/key, ignores docs-only/routine commits, and exposes `NextAuditSchedule` (next scheduled audit, trigger conditions, previous audit reason).
-- **`rateLimitRecovery` (`2.3.4`):** Configurable bounded recovery policy for temporary provider rate limits (`HTTP 429` / RPM / TPM / overload) without ever silently switching providers or falling back to metered APIs: `enabled` (`true`), `maxRetries` (0–20, default `6`), `initialBackoffSeconds` (1–300, default `5`), `maxBackoffSeconds` (up to `1800`, default `300`), `respectRetryAfter` (`true`), `maxTotalWaitSeconds` (up to `7200`, default `900`), `autoContinueAfterWait` (`true`), `neverFallbackToMetered` (`true`). Displays live countdowns, cancels immediately on `Esc`, continues on the exact same provider once recovered, and pauses explicitly with actionable notice if the wait budget or retry cap is exhausted. Ordinary non-rate-limit 5xx/network errors remain on the fast bounded transient retry budget (3 retries, 2 s doubling, max 60 s).
-- **`escalation`:** `enabled` (`true`), `specialistProfile`, `consecutiveFailuresThreshold` (2–20, default 3), `unproductiveTurnsThreshold` (2–30, default 4), `maxEscalationsPerTask` (0–20, default 3), `cooldownTurns` (1–50, default 3), `returnAfterResolved` (`true`). Distinguishes genuine repeated stalls from productive edits, active background tests, missing permissions, or provider outages.
+- **`decision`:** `provider` (`"typesafe"` | `"openrouter"`), `openrouterSurface` (`"decisions"` | `"system-one"`), `model`, optional `auth`, optional custom `endpoint`, `longContext` (`false`), `timeoutSeconds` (2-120, default 15), `maxRetries` (0-5, default 2), `confidenceThreshold` (default 0.65; strict `<` rejected, `>=` accepted), `highImpactConfidenceThreshold` (default 0.80; enforced on discretionary high-impact transitions; never vetoes fully validated deterministic hardening completion), `noulYesThreshold` (0.70), `noulNoThreshold` (0.30), `maxDecisionsPerTask` (0-500, default 24; explicit `0` blocks all calls), `maxDecisionsPerSession` (0-2000, default 120), `maxDecisionSpendUsd`, `minIntervalSeconds` (0-3600, default 5), `maxInputBytes` (4096-524288, default 28672), `onFailure` (`"retain-current"` | `"conservative-fallback"` | `"pause"`), `conservativeFallbackProfile`, `cacheEnabled` (`true`; bounded LRU `MAX_DECISION_CACHE_ENTRIES = 64` with generation-epoch race protection), `allowShadowExternal` (`false`; required before `/auto shadow` sends historical session turns to non-loopback endpoints).
+- **`summarizer`:** `enabled` (`false`), `provider`, `model`, optional `auth`, `thinking` (default `"off"`), `maxInputBytes` (8 KiB-2 MiB, default 256 KiB), `targetSummaryTokens` (300-8000, default 1500), `timeoutSeconds` (10-300, default 90), `maxRetries` (0-5, default 2), `maxCallsPerTask` (0-200, default 12), `maxCallsPerSession` (0-1000, default 60), `maxSpendUsd`, `allowAgentBridge` (`false`), `onFailure` (`"pause"` | `"abort-transition"` | `"authoritative-state-only"`). Rejects Jev models (`typesafe` / `jev-*`) and unsupported external coding-agent bridges that cannot enforce tool-less summarization.
+- **`profiles`:** Named reusable `EngineeringProfile` map (max `64` profiles). Each profile configures `name`, `description`, `role` (`simple`, `sustained`, `architecture`, `specialist`, `audit`, `hardening`, `custom`), `categories` (15 task categories), `minComplexity`/`maxComplexity` (1-5), `executor` (`RoleTarget`; rejects Jev models; provider-validated `thinking`), `advisorEnabled`/`advisor` (independent `thinking`)/`advisorPolicy`/`advisorMaxPerTask`/`advisorFallback` (independent `thinking`)/`advisorTimeoutSeconds`/`advisorRetries`/`advisorRetryOnTimeout` (default `false`)/`allowArbitratorAsSubstituteAdvisor` (default `false`), `arbitratorEnabled`/`arbitrator` (independent `thinking`)/`arbitratorMaxPerTask`, `ralphEnabled`/`ralphMaxIterations` (default 50, `0` = unlimited, exact ceiling enforced)/`ralphReflectEvery` (5)/`ralphItemsPerIteration` (1), `contextPolicy` (`continue` | `compact` | `fresh_session`), `verificationRequired` (`true`), `auditEligible` (`true`), `completionPolicy` (`standard` | `verified-evidence` | `audit-required`), `budget` (`RoleBudget`), `fallbackProfiles` (DFS-checked against cycles), and `allowBillingChangeOnFallback` (`false`). Only reasoning levels actually supported by the resolved catalog model or bridge are permitted; requested vs. effective effort is reported explicitly whenever clamped.
+- **`rubric`:** Customizable descriptions for all 15 `TaskCategory` values, L1-L5 `ComplexityRubricLevel` entries, 4 `RiskLevel` entries (`low`, `moderate`, `high`, `critical`), and ordered `RubricRule` rows (max `128`) matching category, complexity range, risk range, and project types (`rust`, `web`, `os`, `cli`, etc.) with optional `requireAdvisor`, `requireRalph`, `contextStrategy`, `requireAudit`, and `escalationProfile` overrides.
+- **`rotation`:** `enabled` (`true`), `compactAtPercent` (30-95, default 70), `freshSessionAtPercent` (default 85), `hysteresisPercent` (2-30, default 10), `cooldownTurns` (1-100, default 3), `cooldownSeconds` (default 120), `maxRotationsPerTask` (1-200, default 8), `rotateOnPhaseChange` (`true`), `rotateOnProfileChange` (`false`), `staleDebuggingTurns` (2-100, default 6). Driven by **active context occupancy**; never triggered solely by high cumulative processed tokens.
+- **`audit`:** `enabled` (`true`), `auditProfile`, `hardeningProfile`, `returnProfile`, `everyNRalphIterations` (default 10; user configurations such as 15 are preserved), `everyNMinutes` (default 0; user configurations such as 180 are preserved), `minVerifiedChangedFiles` (default 6), `minDevelopmentTurnsBetweenAudits` (default `3`, `0`-`500`), `minDevelopmentMinutesBetweenAudits` (default `15`, `0`-`1440`), `onMajorMilestone` (`true`), `onReleaseReadiness` (`true`), `twoStageIndependent` (`true`), `suspendFeatureDevelopment` (`true`), `maxAuditsPerTask` (0-50, default 5), `maxHardeningCycles` (0-20, default 3). Enforces `IndependentAuditStage1` (prior narrative withheld) -> `IndependentAuditStage2` (prior handover restored + validated structured `submit_audit_result` / `goshcoder-audit-result-v1`, also accepted directly in Stage 1 when `twoStageIndependent: false`) -> mandatory audit-phase advisor review (complete actionable feedback, bounded revisions) -> deterministic `Hardening` with autonomous continuation -> deterministic verified return to `returnProfile` resuming/activating the single Ralph mission loop. On **both** clean audit completion and hardening completion, GoshCoder resets periodic timers (`lastAuditCompletedAtMs`), Ralph iteration checkpoints (`lastAuditCompletedRalphIteration`), development turn counters (`developmentTurnsSinceLastAudit`), and baseline Git commit (`lastAuditGitCommit`), counts unique audit cycles (`auditsInTask`) separately from attempts/restarts (`auditAttemptsInTask`, `auditRestartsInTask`), deduplicates milestone/release triggers by commit/key, ignores docs-only/routine commits, and exposes `NextAuditSchedule` (next scheduled audit, trigger conditions, previous audit reason).
+- **`rateLimitRecovery` (`2.3.4`):** Configurable bounded recovery policy for temporary provider rate limits (`HTTP 429` / RPM / TPM / overload) without ever silently switching providers or falling back to metered APIs: `enabled` (`true`), `maxRetries` (0-20, default `6`), `initialBackoffSeconds` (1-300, default `5`), `maxBackoffSeconds` (up to `1800`, default `300`), `respectRetryAfter` (`true`), `maxTotalWaitSeconds` (up to `7200`, default `900`), `autoContinueAfterWait` (`true`), `neverFallbackToMetered` (`true`). Displays live countdowns, cancels immediately on `Esc`, continues on the exact same provider once recovered, and pauses explicitly with actionable notice if the wait budget or retry cap is exhausted. Ordinary non-rate-limit 5xx/network errors remain on the fast bounded transient retry budget (3 retries, 2 s doubling, max 60 s).
+- **`escalation`:** `enabled` (`true`), `specialistProfile`, `consecutiveFailuresThreshold` (2-20, default 3), `unproductiveTurnsThreshold` (2-30, default 4), `maxEscalationsPerTask` (0-20, default 3), `cooldownTurns` (1-50, default 3), `returnAfterResolved` (`true`). Distinguishes genuine repeated stalls from productive edits, active background tests, missing permissions, or provider outages.
 - **`budgets`:** Eight independent `RoleBudget` objects (`executor`, `advisor`, `arbitrator`, `decisionEngine`, `summarizer`, `specialist`, `audits`, `totalTask`) plus per-model metered breakdown (`byModel`) aggregated across all roles without double-counting and surviving context rotations and restarts. Each budget supports `maxCalls` (explicit `0` blocks all calls), `maxTokens`, and `maxSpendUsd`, plus `onExhausted` (`"pause"` | `"apply-authorized-fallback"`). Metered USD spend limits are strictly skipped for subscription/coding-agent sessions (`is_subscription_or_agent = true`), and fallback never silently switches billing arrangements unless `allowBillingChangeOnFallback: true`.
 
 ### Structured handovers (`HandoverV1`) and transactional switching
@@ -3216,12 +3368,12 @@ write-ahead `TransitionJournal`:
 
 | Slash Command | CLI Equivalent | Purpose |
 | --- | --- | --- |
-| `/auto` | — | Open the 4-tab interactive Auto Mode panel (`Settings`, `Profiles`, `Rubric`, `History`) |
+| `/auto` | - | Open the 4-tab interactive Auto Mode panel (`Settings`, `Profiles`, `Rubric`, `History`) |
 | `/auto on` / `/auto assisted` | `goshcoder auto on` / `assisted` | Switch to Assisted Auto (Jev recommends; you approve consequential transitions) |
 | `/auto full` | `goshcoder auto full` | Switch to Full Auto (permitted transitions apply within policy and budgets) |
 | `/auto off` / `/auto manual` | `goshcoder auto off` / `manual` | Switch back to Manual Mode (disabled) |
 | `/auto status` | `goshcoder auto status` | Show live or persisted mode (`Status source: LIVE session` vs `PERSISTED`), phase, classification, profile, resolved model identities, configured vs. effective runtime drift, next scheduled audit (`NextAuditSchedule`), separated budgets, decision scopes (`task X/Y · sess A/B`), background jobs, and recovery notices |
-| `/auto settings` | — | Open Settings tab (or print status in line mode) |
+| `/auto settings` | - | Open Settings tab (or print status in line mode) |
 | `/auto profiles [list\|add\|rm]` | `goshcoder auto profiles [list\|add\|rm]` | Open Profiles tab, list profiles (`[ACTIVE]`, role thinking levels, `[sub]` marker), add, or remove profiles (rejects unknown flags and unsupported thinking levels) |
 | `/auto profile reapply [--resume]` / `/auto reload-profile [--resume]` | `goshcoder auto profile reapply [--resume]` / `reload-profile [--resume]` | Safely validate and reapply updated profile assignments (provider, model, reasoning, auth, binary) to an active or paused mission, preserving budgets, findings, consultations, Git state, and Ralph iterations. If replacing an interrupted auditor, archives incomplete evidence and opens a fresh isolated Stage 1 session without double-counting unique audits or silently falling back to the previous provider |
 | `/auto profiles export [path]` / `import <path>` | `goshcoder auto profiles export\|import ...` | Export or import credential-free portable profile/rubric bundles |
@@ -3236,7 +3388,7 @@ write-ahead `TransitionJournal`:
 | `/auto audit [status\|recover\|submit <file>]` | `goshcoder auto audit [status\|recover\|submit <file>]` | Trigger an independent two-stage audit, inspect audit status/findings/next schedule, recover an unvalidated `2.3.1` audit transition to Stage 2, or submit a validated structured audit JSON |
 | `/auto set <key> <value>` / `/auto unset <key>` | `goshcoder auto set\|unset ...` | Set or remove a global dotted Auto Mode setting (including `rateLimitRecovery.*` and `audit.minDevelopment*`) |
 | `/auto reset [state\|config]` | `goshcoder auto reset [state\|config]` | Clear workspace Auto Mode runtime state (default) or global config |
-| `/sidebar [compact\|expanded\|focus\|overlay\|toggle]` | — | Switch Engineering Team & Provider Usage sidebar mode (also `F2`/`Alt+E`, `F3`/`Alt+S`, `F4`/`Alt+T`) |
+| `/sidebar [compact\|expanded\|focus\|overlay\|toggle]` | - | Switch Engineering Team & Provider Usage sidebar mode (also `F2`/`Alt+E`, `F3`/`Alt+S`, `F4`/`Alt+T`) |
 
 Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assisted`, `-auto=full` on `goshcoder` / `goshcoder chat` / `goshcoder run`. When resuming an active workspace mission with `-continue` or `-resume`, GoshCoder (`2.3.6`) automatically restores the session's persisted active Auto Mode (`lastEffectiveMode`, such as `Full Auto`) even when global `auto.json` defaults to `Assisted Auto`, while strictly respecting explicit `-auto=manual` and deliberate user mode switches (never silently elevating permissions or autonomy).
 
@@ -3246,7 +3398,7 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 - **Native Windows Codex CLI MCP approval rejection (`approval policy is never`):** `2.3.6` attaches MCP read-only annotations to GoshCoder relay tools and configures selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` on the trusted `goshcoder` relay while retaining `sandboxPolicy: readOnly` (and excluding `resolve_audit_findings` during read-only audits). Structured fenced JSON fallback (`goshcoder-audit-result-v1`) + host-managed mandatory review remains active if a provider declines MCP calls.
 - **Advisor timeouts during mandatory audit/hardening approval:** Mandatory review gates never interpret a timeout as `proceed` and never lift a feature freeze. Per-profile `advisorTimeoutSeconds`, `advisorRetries`, `advisorRetryOnTimeout`, and `allowArbitratorAsSubstituteAdvisor` are isolated per profile, 60-second unavailable cooldowns prevent repetitive consultation loops, and authorized substitute advisors enforce strict self-review and self-arbitration bans.
 - **Completed Stage 1 audit stayed idle in `2.3.4` (or `/auto resume` repeated Stage 1):** In `2.3.5`+, `goshcoder -continue`, `goshcoder auto resume`, and `/auto resume` all reconcile persisted audit state through `reconcile_lifecycle` before dispatching work. Completed Stage 1 results (`audit-1-5`, findings, spend, archived attempts) are preserved verbatim; missing audit-specific advisor approval is obtained automatically (rejecting unrelated general `proceed` verdicts); Jev retention cannot block mandatory Stage 1 -> Stage 2 progression; and durable `PendingStageDispatch` prevents duplicate Stage 1 or Stage 2 execution.
-- **Configured profile updated while a mission or audit is paused (profile drift):** Run `goshcoder auto status` to inspect configured vs. effective runtime assignments, then run `goshcoder auto profile reapply --resume` (or `/auto profile reapply --resume` in chat). GoshCoder validates the new provider/model/reasoning/auth/binary before switching, preserves budgets, findings, consultations, Git state, and Ralph iterations, preserves already-completed Stage 1 results (`2.3.5`), and — when replacing an incomplete auditor — archives incomplete evidence and opens a fresh isolated Stage 1 session without double-counting unique audits or silently falling back to the old provider or metered API.
+- **Configured profile updated while a mission or audit is paused (profile drift):** Run `goshcoder auto status` to inspect configured vs. effective runtime assignments, then run `goshcoder auto profile reapply --resume` (or `/auto profile reapply --resume` in chat). GoshCoder validates the new provider/model/reasoning/auth/binary before switching, preserves budgets, findings, consultations, Git state, and Ralph iterations, preserves already-completed Stage 1 results (`2.3.5`), and, when replacing an incomplete auditor, archives incomplete evidence and opens a fresh isolated Stage 1 session without double-counting unique audits or silently falling back to the old provider or metered API.
 - **Session resumed in Manual mode during an active audit:** In `2.3.4`, `-continue` / `-resume` automatically restores the persisted active Auto Mode (`lastEffectiveMode`) unless `-auto=manual` is explicitly passed, and warns explicitly if opened in Manual mode while an independent audit is active.
 - **Repeated rate limits (`HTTP 429` / RPM / TPM / overload):** GoshCoder waits boundedly using `rateLimitRecovery` (honoring `Retry-After` headers and showing live countdowns, cancellable with `Esc`) and continues on the same provider without silently switching to a metered API. Tune via `/auto set rateLimitRecovery.maxTotalWaitSeconds <n>` or pause explicitly when exhausted.
 - **Existing `2.3.2` session paused with `paused-low-confidence` after completing hardening:** Run `goshcoder auto status` (confirms `Recovery available`), then `goshcoder auto resume` (or `/auto resume` in chat) to complete the deterministic transition into `sustained` and resume your suspended Ralph loop at its exact prior iteration without repeating hardening.
@@ -3260,18 +3412,26 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 
 ### Auto Mode verification and known limitations
 
-- **Automated, PTY, stress & 2-hour soak verification (`2.3.6`):** Verified via **1,318 passing tests** across standard (`make test`) and hermetic (`make test-hermetic`) runs (`1,203` unit/UI + `30` Aperture + `7` `auto_mode` + `10` `auto_mode_audit_matrix` + `3` `auto_mode_hardening` + `11` `auto_mode_v233` + `25` `driven_agents` + `10` `lifecycle_reliability_v235` + `2` `live_reassignment_audit_v234` + `2` `mcp_servers` + `5` `provider_usage_v234` + `10` `runtime_integration_v236` covering all 43 mandatory regression scenarios, negative controls, and exact sanitized `2.3.5` GoshDOS migration — proven to fail `8/10` against unmodified `2.3.5` baseline `a04843ea` and pass `10/10` on `2.3.6`; `0` failures; `3` unchanged ignored artifact/timing helpers), `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit` (`0` vulnerabilities), `install.sh`/`install.ps1` syntax validation, compiled-binary stress testing (`102.71 s`, `verdict=PASS`, `1,308` reconciliations, `105` complete cycles, `210` atomic profile transitions, `210` role exchanges, `210` permission transitions, `104` advisor timeout/recovery scenarios, `52` authorized substitutions, `52` unauthorized rejections, `52` interrupted-transition rollbacks, `52` restart recoveries, `52` pending overrides, `104` external tool correlations, `104` stale approval cleanups, `105` Ralph suspend/restore cycles, `0` anomalies, `0` orphans), and an uninterrupted **121.2-minute (`7,271.88 s`) compiled `2.3.6` release-binary PTY + lifecycle soak** (`verdict=PASS`, `718` samples, `28.18 MB` initial / `30.23 MB` median / `31.02 MB` max & HWM RSS, `0.2%` median / `0.6%` max CPU, `6` threads, `14` FDs, `0.0 FPS` idle redraws, `3.95 ms` median / `21.74 ms` p95 `F2` latency across `39` probes, `234` complete cycles, `468` atomic profile transitions, `117` advisor recovery events including `59` authorized substitutions and `58` unauthorized rejections, `78` HTTP `429` recoveries, `77` restart recoveries, `77` external tool correlations, `234` Ralph restorations with `0` drift, `$1.209000` expected == `$1.209000` observed / `0.0` USD drift, `39` resizes, `3/3` clean restarts, `0` anomalies, `0` leaked/orphaned child processes).
-- **Live workstation verification vs. fixture boundaries (`2.3.6`):** Automated, stress, and soak suites use deterministic loopback HTTP fixtures and stand-in agent bridges. Separately, real workstation live testing on native Windows (disposable Git repository, isolated `GOSHCODER_AGENT_DIR`, API keys stripped, `$0.00` metered spend, loopback Jev/Summarizer fixture) verified the real installed **Codex CLI (`0.177.4`)**, **Claude Code (`2.1.302`)**, and **Muse Code (`1.4.28`)** binaries across all 24 autonomous lifecycle steps (including live native Windows Codex read-only `mcp-relay` Stage 1 & 2 submissions, `thread/compact/start` compaction, atomic `Hardening` team switch with `Opus High` fixing `RingBuffer.drain()`, `Astra XHigh` hardening review, atomic `Sustained` return resuming `Ember 1.1 Max` + Ralph `2/20 -> 3/20` + `15/15` passing unit tests + `0` orphans), plus a mixed-mode authorized substitute-advisor run (`503` primary stub + real `Claude Code Opus High` + real `Muse Code Wonder Full 1.0 Max`, `113.2 s`, `$0.00` spend, self-arbitration bar enforced). Live TypeSafe Jev / OpenRouter Decisions accuracy and live OpenRouter credit balance polling remain workstation-verified via [docs/auto-mode-guide.md](auto-mode-guide.md#6-reproducible-live-evaluation--workstation-verification-236).
+- **Current 2.4.x verification boundary:** The repository test suite contains
+  regression coverage for 2.4.x configuration, Git, failover, mission scope,
+  wizard behavior, state migration, and the 2.4.1 large-state hotfix. The
+  [testing guide](testing/index.md) describes how to run it, and the
+  [evidence index](evidence/index.md) records the documentation-time result.
+  Release-time 2.4.0 native Windows live-provider, ConPTY, performance, and
+  soak results remain in [CHANGELOG.md](../CHANGELOG.md); they are historical
+  evidence, not tests automatically rerun for every later commit.
+- **Automated, PTY, stress & 2-hour soak verification (`2.3.6`, historical):** Verified via **1,318 passing tests** across standard (`make test`) and hermetic (`make test-hermetic`) runs (`1,203` unit/UI + `30` Aperture + `7` `auto_mode` + `10` `auto_mode_audit_matrix` + `3` `auto_mode_hardening` + `11` `auto_mode_v233` + `25` `driven_agents` + `10` `lifecycle_reliability_v235` + `2` `live_reassignment_audit_v234` + `2` `mcp_servers` + `5` `provider_usage_v234` + `10` `runtime_integration_v236` covering all 43 mandatory regression scenarios, negative controls, and exact sanitized `2.3.5` GoshDOS migration: proven to fail `8/10` against unmodified `2.3.5` baseline `a04843ea` and pass `10/10` on `2.3.6`; `0` failures; `3` unchanged ignored artifact/timing helpers), `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit` (`0` vulnerabilities), `install.sh`/`install.ps1` syntax validation, compiled-binary stress testing (`102.71 s`, `verdict=PASS`, `1,308` reconciliations, `105` complete cycles, `210` atomic profile transitions, `210` role exchanges, `210` permission transitions, `104` advisor timeout/recovery scenarios, `52` authorized substitutions, `52` unauthorized rejections, `52` interrupted-transition rollbacks, `52` restart recoveries, `52` pending overrides, `104` external tool correlations, `104` stale approval cleanups, `105` Ralph suspend/restore cycles, `0` anomalies, `0` orphans), and an uninterrupted **121.2-minute (`7,271.88 s`) compiled `2.3.6` release-binary PTY + lifecycle soak** (`verdict=PASS`, `718` samples, `28.18 MB` initial / `30.23 MB` median / `31.02 MB` max & HWM RSS, `0.2%` median / `0.6%` max CPU, `6` threads, `14` FDs, `0.0 FPS` idle redraws, `3.95 ms` median / `21.74 ms` p95 `F2` latency across `39` probes, `234` complete cycles, `468` atomic profile transitions, `117` advisor recovery events including `59` authorized substitutions and `58` unauthorized rejections, `78` HTTP `429` recoveries, `77` restart recoveries, `77` external tool correlations, `234` Ralph restorations with `0` drift, `$1.209000` expected == `$1.209000` observed / `0.0` USD drift, `39` resizes, `3/3` clean restarts, `0` anomalies, `0` leaked/orphaned child processes).
+- **Live workstation verification vs. fixture boundaries (`2.3.6`):** Automated, stress, and soak suites use deterministic loopback HTTP fixtures and stand-in agent bridges. Separately, real workstation live testing on native Windows (disposable Git repository, isolated `GOSHCODER_AGENT_DIR`, API keys stripped, `$0.00` metered spend, loopback Jev/Summarizer fixture) verified the real installed **Codex CLI (`0.177.4`)**, **Claude Code (`2.1.302`)**, and **Muse Code (`1.4.28`)** binaries across all 24 autonomous lifecycle steps (including live native Windows Codex read-only `mcp-relay` Stage 1 & 2 submissions, `thread/compact/start` compaction, atomic `Hardening` team switch with `Opus High` fixing `RingBuffer.drain()`, `Astra XHigh` hardening review, atomic `Sustained` return resuming `Ember 1.1 Max` + Ralph `2/20 -> 3/20` + `15/15` passing unit tests + `0` orphans), plus a mixed-mode authorized substitute-advisor run (`503` primary stub + real `Claude Code Opus High` + real `Muse Code Wonder Full 1.0 Max`, `113.2 s`, `$0.00` spend, self-arbitration bar enforced). This 2.3.6 run used a loopback Jev/Summarizer fixture; it did not measure live Jev classification accuracy or live OpenRouter credit balance polling. The later 2.4.0 native Windows acceptance entry in [CHANGELOG.md](../CHANGELOG.md) records live OpenRouter Jev connectivity/classification and replacement execution.
 - **External CLI read-only audit enforcement & Codex MCP approval posture (`2.3.6`):** External agents with official read-only enforcement (`codex-cli` `sandboxPolicy=readOnly` with selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` + MCP read-only annotations on the trusted `goshcoder` relay while excluding `resolve_audit_findings` during audit, verified live on native Windows `codex.exe 0.177.4`; `claude-code` `--tools Read,Glob,Grep` + relay-only `--allowedTools mcp__goshcoder__*`; `muse-code` `:read-only` + `denyUnmatched`; `copilot-cli` `--deny-tool=shell --deny-tool=write`; `mistral-vibe` `ask`) run read-only during Independent Audit while keeping GoshCoder's relay tools attached; agents with soft plan/mode requests (`antigravity`, `kimi-cli`, `opencode-cli`, `devin-cli`) request plan mode honestly; agents without enforceable read-only flags (`kiro-cli`, `grok-build`) accurately report the limitation and retain the user's explicit permissions policy. External coding sessions close cleanly when crossing permission or profile boundaries so stale read-only sessions are never reused in Hardening or Implementation.
 - **External CLI background-job visibility:** Native `bash` and Muse Code expose trackable background completion; Claude Code `stream-json` (`run_in_background`) and generic ACP agents do not expose OS PIDs or out-of-turn background exit events and are explicitly labeled `UnmonitoredExternal` until confirmed by fresh verification output.
 - **External coding-agent context clearing:** Where a vendor CLI manages its own internal context without an official export/compact primitive, Auto Mode opens a fresh supported agent session seeded with GoshCoder's `HandoverV1` rather than claiming to have compacted opaque vendor-managed history.
 - **Confidence calibration:** Raw Jev probabilities are not assumed perfectly calibrated; use `/auto test <prompt>` and `/auto shadow` to tune `confidenceThreshold` and `highImpactConfidenceThreshold` for discretionary routing before enabling Full Auto.
 
-### GoshCoder `2.4.0` — Configuration Wizard, Portable Configs, Git Automation, Provider Failover & Mission Scope
+## GoshCoder 2.4.x: Configuration Wizard, Git Automation, Failover, and Mission Scope
 
 > **Jev recommends discretionary engineering decisions. Rust enforces mandatory lifecycle and safety rules.**
 
-#### New CLI and slash commands (`2.4.0`)
+### New CLI and slash commands
 
 | Slash command (chat) | CLI subcommand | Purpose |
 | --- | --- | --- |
@@ -3279,9 +3439,9 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 | `/config validate` | `goshcoder config validate [--json]` | Validate merged global + project configuration, schema version, and catalog/auth eligibility |
 | `/config export [path]` | `goshcoder config export [--scope global\|project\|team\|preset\|profile] [--profile <name>] [path]` | Export a secret-free portable JSON bundle (`schemaVersion: 2`); strips all credentials and tokens |
 | `/config import <path> [--global\|--project] [--yes]` | `goshcoder config import <path> [--project] [--dry-run] [--yes]` | Validate, preview exact diff, and apply a portable bundle without silently granting billing, Git, trust, or scope authorization |
-| `/config backups` | `goshcoder config backups [--project]` | List recoverable timestamped atomic configuration backups |
+| `/config backups` | `goshcoder config backups [--project]` | List recoverable timestamped atomic configuration backups. The `--project` option is accepted but currently does not filter the common backup listing |
 | `/config rollback <backup> [--global\|--project] [--yes]` | `goshcoder config rollback <backup-path> [--project] [--yes]` | Preview and atomically restore a saved configuration backup |
-| `/config abort` | — | Safely unwind a pending deferred configuration activation/transaction without losing active mission state |
+| `/config abort` | - | Safely unwind a pending deferred configuration activation/transaction without losing active mission state |
 | `/git status` | `goshcoder git status` | Show Git automation mode, repository/remote/branch authorization, worktree provenance, last checkpoint, and publication state |
 | `/git checkpoint [msg] [--allow-unverified]` | `goshcoder git checkpoint [message] [--allow-unverified]` | Create a deterministic provenance-verified local checkpoint commit preserving unrelated dirty user files |
 | `/git publish [--dry-run]` | `goshcoder git publish [--dry-run]` | Publish verified commits to the explicitly authorized remote/branch after all mandatory gates pass |
@@ -3295,7 +3455,7 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 | `/scope decide <action> --request-id <id> [--note <text>]` (aliases: `/scope approve-action\|approve-phase\|approve-roadmap\|reject\|pause`) | `goshcoder scope decide <approve-action\|approve-phase\|approve-roadmap\|reject\|pause> [--request-id <id>] [--fingerprint <fp>] [--note <text>]` | Persist an explicit user decision bound to the reviewed pending clarification request |
 | `/scope policy <policy>` | `goshcoder scope policy <strict-task-scope\|approved-roadmap-progression\|approved-roadmap-with-bounded-improvements\|ask-before-material-expansion>` | Update the workspace mission scope autonomy policy |
 
-#### `auto.json` Schema `version: 2` Additions & `2.3.x` Migration
+### `auto.json` schema version 2 additions and 2.3.x migration
 
 - **Automatic non-destructive `v1 -> v2` migration:** Existing `2.3.x` (`version: 1`) configurations load seamlessly into `AutoSettings` (`version: 2`) preserving all custom profiles, rubric rules, budgets, advisor/arbitrator settings, and unknown forward-compatible fields (`#[serde(flatten)]`).
 - **Atomic writes, backups, deferred activation & trust quarantine:** Every configuration write uses atomic temp-file + fsync + replace with timestamped backups (`backups/`). Edits during active turns or lifecycle transactions defer cleanly via `pendingConfigActivation` / `pendingConfigTransaction` without mutating active Ralph, audit, approval, budget, usage, background, or Git state. Revoking project trust (`/trust off` or `goshcoder trust off`) immediately reconciles live settings to global-only and quarantines unapproved project candidates across restarts.
@@ -3659,8 +3819,14 @@ the reason. What remains worth knowing:
 - Bedrock cannot use SSO, assume-role or web-identity profiles (see
   **Provider coverage**).
 - The Windows-specific code (Git Bash discovery, console Ctrl-C, AltGr input)
-  builds and passes the test suite on Windows in CI, but the interactive
-  parts were not tried by hand; `install.ps1` is only parse-checked.
+  builds and passes the test suite on Windows in CI. Native Windows 11
+  workstation acceptance has also exercised ConPTY wizard layouts, external
+  coding-agent sessions, Git automation, failover, and long-running lifecycle
+  soaks, as recorded in [CHANGELOG.md](../CHANGELOG.md). Those runs are
+  specific to their release, workstation, and installed agent versions; CI
+  still parse-checks `install.ps1` and the release workflow exercises
+  `install.sh` through a local archive round trip, while other Windows
+  versions, terminals, and agent versions remain unverified.
 - `/tree` still records a synthetic branch summary where pi writes one only
   on request.
 - The coding agents GoshCoder runs, and the advisor with them: Muse Code
@@ -3903,13 +4069,16 @@ tools use Rust workspace confinement, planning mode disables shell execution,
 local callback servers bind only to loopback, and network, disk, and subprocess
 inputs have explicit resource limits.
 
-Ports are written against a local clone of the upstream source, which lives at
-`reference/pi` and is gitignored — it is pi's code, not GoshCoder's, and is
-never committed here:
+Ports are written against a local clone of the upstream source. The
+conventional location is `reference/earendil-works_pi`, which is gitignored;
+it is pi's code, not GoshCoder's, and is never committed here:
 
 ```sh
-git clone https://github.com/earendil-works/pi reference/pi
+git clone https://github.com/earendil-works/pi reference/earendil-works_pi
 ```
+
+The directory name is arbitrary. Use the same path consistently in your local
+notes so file references remain easy to follow.
 
 Read the TypeScript before porting anything, and name the file you read in a
 comment at the top of the Rust file. That comment is what lets the next person
@@ -3919,18 +4088,18 @@ The [handbook](handbook/index.html) has the architecture, data-flow
 diagrams, module map and a way to exercise the interface without a provider
 account. `docs/handbook/index.html` is generated: edit the Python modules in
 `docs/handbook/src/` and run `python3 docs/handbook/src/build.py` (standard
-library only), and keep it in step with this README.
+library only), and keep it in step with this reference and the user guides.
 
 ## License
 
-GoshCoder is MIT-licensed — see [`LICENSE`](../LICENSE).
+GoshCoder is MIT-licensed: see [`LICENSE`](../LICENSE).
 
 It is a derivative work of [pi](https://github.com/earendil-works/pi),
 Copyright (c) 2025 Mario Zechner, used under the MIT License.
 [`NOTICE`](../NOTICE) reproduces that copyright and credits every other project
-adapted here — `pi-web-access`, Plannotator, `pi-ralph-wiggum`,
+adapted here: `pi-web-access`, Plannotator, `pi-ralph-wiggum`,
 `pi-claude-code-tui`, OmniRoute, `pi-btw`, Aperture and
-computer-use-linux — with its author, repository and
+computer-use-linux: with its author, repository and
 licence. If you redistribute GoshCoder or a build of it, carry `NOTICE` with
 it: that is the condition every one of those licences attaches. (`pi-grok-cli`
 was credited there until 1.2.0; its adaptation was removed in 1.3.0, and the
