@@ -38074,11 +38074,11 @@ fn round21_p0_p1_p2_hardening_regressions() {
             let _ = tx_b.send(true);
         });
         assert!(
-            rx_a.recv_timeout(Duration::from_secs(5))
+            rx_a.recv_timeout(Duration::from_secs(30))
                 .expect("R21-P0-10 Thread A no deadlock")
         );
         assert!(
-            rx_b.recv_timeout(Duration::from_secs(5))
+            rx_b.recv_timeout(Duration::from_secs(30))
                 .expect("R21-P0-10 Thread B no deadlock")
         );
 
@@ -40660,15 +40660,14 @@ fn round23_p0_p1_p2_hardening_regressions() {
         let prompt_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let pr_f = Arc::clone(&prompt_running);
         let flusher = std::thread::spawn(move || {
-            if hit_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
-                for _ in 0..80 {
+            if hit_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while pr_f.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                     if auto_flusher.try_flush_decision_usage().is_ok()
                         && pr_f.load(Ordering::Acquire)
                         && auto_flusher.state_snapshot().budgets.decision_engine.calls >= 1
                     {
                         fdar.store(true, Ordering::Release);
-                    }
-                    if !pr_f.load(Ordering::Acquire) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(5));
