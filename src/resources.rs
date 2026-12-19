@@ -208,13 +208,37 @@ pub struct ResourcePaths {
 }
 
 impl ResourcePaths {
+    /// Canonicalizes `path`, or — when `path` does not yet exist on disk — canonicalizes its
+    /// deepest existing ancestor and re-appends the remaining relative components. This prevents
+    /// false drift on macOS (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`) when a workspace
+    /// directory is created after [`ResourcePaths::new`].
+    fn canonicalize_best_effort(path: &Path) -> PathBuf {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = path;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(mut base) = fs::canonicalize(parent) {
+                for comp in tail.into_iter().rev() {
+                    base.push(comp);
+                }
+                return base;
+            }
+            cursor = parent;
+        }
+        path.to_path_buf()
+    }
+
     /// Builds paths from caller-provided workspace and agent directories.
     pub fn new(workspace: impl AsRef<Path>, agent_dir: impl AsRef<Path>) -> Result<Self> {
         let workspace = absolute_path(workspace.as_ref())?;
         let agent_dir = absolute_path(agent_dir.as_ref())?;
         let bound_root = Self::discover_project_root_for(&workspace);
-        let bound_root_canonical =
-            fs::canonicalize(&bound_root).unwrap_or_else(|_| bound_root.clone());
+        let bound_root_canonical = Self::canonicalize_best_effort(&bound_root);
         let bound_trust_key = crate::config::trust_key_for_path(&bound_root_canonical);
         let bound_is_repository = is_repository_root(&bound_root);
         Ok(Self {
@@ -307,10 +331,7 @@ impl ResourcePaths {
     pub fn bound_project_root_canonical(&self) -> PathBuf {
         self.bound_project_root_canonical
             .clone()
-            .unwrap_or_else(|| {
-                let root = self.project_root();
-                fs::canonicalize(&root).unwrap_or(root)
-            })
+            .unwrap_or_else(|| Self::canonicalize_best_effort(&self.project_root()))
     }
 
     /// R49A2-F12: Immutable encoded trust key frozen at startup.
@@ -328,9 +349,8 @@ impl ResourcePaths {
             return false;
         };
         let live_root = self.discover_live_project_root();
-        let live_canonical = fs::canonicalize(&live_root).unwrap_or(live_root);
-        let ws_canonical =
-            fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        let live_canonical = Self::canonicalize_best_effort(&live_root);
+        let ws_canonical = Self::canonicalize_best_effort(&self.workspace);
         live_canonical != *bound_canonical || !ws_canonical.starts_with(bound_canonical)
     }
 

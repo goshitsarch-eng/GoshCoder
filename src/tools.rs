@@ -2659,27 +2659,51 @@ fn publish_temp_noreplace(temporary: &Path, destination: &Path) -> io::Result<()
     }
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::{CString, c_char};
+        use std::ffi::{CString, c_long};
         use std::os::unix::ffi::OsStrExt as _;
-        const AT_FDCWD: i32 = -100;
-        const RENAME_NOREPLACE: u32 = 1;
+        const AT_FDCWD: c_long = -100;
+        const RENAME_NOREPLACE: c_long = 1;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(316);
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))]
+        const SYS_RENAMEAT2: Option<c_long> = Some(276);
+        #[cfg(target_arch = "x86")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(353);
+        #[cfg(target_arch = "arm")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(382);
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "x86",
+            target_arch = "arm"
+        )))]
+        const SYS_RENAMEAT2: Option<c_long> = None;
+
+        let Some(sys_num) = SYS_RENAMEAT2 else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "renameat2 syscall number unavailable on this Linux architecture",
+            ));
+        };
         unsafe extern "C" {
-            fn renameat2(
-                olddirfd: i32,
-                oldpath: *const c_char,
-                newdirfd: i32,
-                newpath: *const c_char,
-                flags: u32,
-            ) -> i32;
+            fn syscall(number: c_long, ...) -> c_long;
         }
         let src = CString::new(temporary.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in temp path"))?;
         let dst = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in destination path")
         })?;
-        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall;
+        // invoking `syscall(SYS_renameat2, ...)` links cleanly on both glibc and static musl.
         let rc = unsafe {
-            renameat2(
+            syscall(
+                sys_num,
                 AT_FDCWD,
                 src.as_ptr(),
                 AT_FDCWD,
@@ -3702,7 +3726,7 @@ fn exchange_paths_atomic(a: &Path, b: &Path) -> io::Result<()> {
             "test-injected atomic exchange unsupported",
         ));
     }
-    use std::ffi::{CString, c_char};
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     let src = CString::new(a.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
@@ -3710,30 +3734,56 @@ fn exchange_paths_atomic(a: &Path, b: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
     #[cfg(target_os = "linux")]
     let rc = {
-        const AT_FDCWD: i32 = -100;
-        const RENAME_EXCHANGE: u32 = 2;
+        use std::ffi::c_long;
+        const AT_FDCWD: c_long = -100;
+        const RENAME_EXCHANGE: c_long = 2;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(316);
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))]
+        const SYS_RENAMEAT2: Option<c_long> = Some(276);
+        #[cfg(target_arch = "x86")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(353);
+        #[cfg(target_arch = "arm")]
+        const SYS_RENAMEAT2: Option<c_long> = Some(382);
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "x86",
+            target_arch = "arm"
+        )))]
+        const SYS_RENAMEAT2: Option<c_long> = None;
+
+        let Some(sys_num) = SYS_RENAMEAT2 else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "renameat2 syscall number unavailable on this Linux architecture",
+            ));
+        };
         unsafe extern "C" {
-            fn renameat2(
-                olddirfd: i32,
-                oldpath: *const c_char,
-                newdirfd: i32,
-                newpath: *const c_char,
-                flags: u32,
-            ) -> i32;
+            fn syscall(number: c_long, ...) -> c_long;
         }
-        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall.
+        // SAFETY: Both C strings are valid NUL-terminated paths for the duration of the syscall;
+        // invoking `syscall(SYS_renameat2, ...)` links cleanly on both glibc and static musl.
         unsafe {
-            renameat2(
+            syscall(
+                sys_num,
                 AT_FDCWD,
                 src.as_ptr(),
                 AT_FDCWD,
                 dst.as_ptr(),
                 RENAME_EXCHANGE,
-            )
+            ) as i32
         }
     };
     #[cfg(target_os = "macos")]
     let rc = {
+        use std::ffi::c_char;
         const RENAME_SWAP: u32 = 0x0000_0002;
         unsafe extern "C" {
             fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;

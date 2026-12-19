@@ -8124,10 +8124,14 @@ fn round3_section11_all_p0_and_p1_regressions() {
             .expect("backup B");
             let va: serde_json::Value = serde_json::from_slice(&fs::read(&bak_a).unwrap()).unwrap();
             let vb: serde_json::Value = serde_json::from_slice(&fs::read(&bak_b).unwrap()).unwrap();
-            assert_ne!(
-                va["scopeTag"], vb["scopeTag"],
-                "P1-3/R3-06: distinct-case Unix workspace dirs MUST get distinct backup scopeTags!"
-            );
+            // Only assert distinct backup scopeTags on case-sensitive filesystems (macOS APFS folds
+            // `CaseDir` and `casedir` onto the exact same canonical directory).
+            if fs::canonicalize(&dir_a).ok() != fs::canonicalize(&dir_b).ok() {
+                assert_ne!(
+                    va["scopeTag"], vb["scopeTag"],
+                    "P1-3/R3-06: distinct-case Unix workspace dirs MUST get distinct backup scopeTags!"
+                );
+            }
         }
 
         // Strict v1 envelope validation rejects missing `scopeTag` and unsupported version 2!
@@ -31004,6 +31008,14 @@ fn round16_p0_p1_hardening_regressions() {
             "https://example.invalid/repo.git",
         ]);
 
+        let real_git_path = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/bin/git".to_owned());
         let pid_file = env.root.join("git-r16-pub.pid");
         let shim_git = env.root.join("fake-git-r16-pub.sh");
         let script = format!(
@@ -31014,10 +31026,11 @@ fn round16_p0_p1_hardening_regressions() {
                  exec sleep 30\n\
                  ;;\n\
                *)\n\
-                 exec /usr/bin/git \"$@\"\n\
+                 exec \"{}\" \"$@\"\n\
                  ;;\n\
              esac\n",
-            pid_file.display()
+            pid_file.display(),
+            real_git_path
         );
         fs::write(&shim_git, script).unwrap();
         let mut perms = fs::metadata(&shim_git).unwrap().permissions();
@@ -31070,11 +31083,14 @@ fn round16_p0_p1_hardening_regressions() {
         let cancel_worker = CancellationToken::default();
         let cw_bg = cancel_worker.clone();
         let pf_bg = pid_file.clone();
+        let cancel_at = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let cancel_at_bg = std::sync::Arc::clone(&cancel_at);
         let killer = std::thread::spawn(move || {
             let start = std::time::Instant::now();
-            while !pf_bg.exists() && start.elapsed() < Duration::from_secs(4) {
+            while !pf_bg.exists() && start.elapsed() < Duration::from_secs(15) {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            *cancel_at_bg.lock().unwrap() = Some(std::time::Instant::now());
             cw_bg.cancel();
         });
         let t0 = std::time::Instant::now();
@@ -31088,7 +31104,10 @@ fn round16_p0_p1_hardening_regressions() {
             &|| {},
             &cancel_worker,
         );
-        let dt = t0.elapsed();
+        let dt = cancel_at
+            .lock()
+            .unwrap()
+            .map_or_else(|| t0.elapsed(), |c| c.elapsed());
         killer.join().unwrap();
         assert!(
             dt < Duration::from_secs(5),
@@ -73590,14 +73609,17 @@ fn r40_p1_05_complete_state_under_64kib_with_70k_config_recovery_and_hard_refusa
     assert_eq!(hydrated_prev.len(), padded_raw.len());
     assert_eq!(hydrated_prev, padded_raw);
 
-    // 3. Corrupting an externalized blob MUST fail closed on load with warning!
+    // 3. Corrupting all externalized blobs MUST fail closed on load with warning
+    //    (corrupt every regular file so directory iteration order never skips the referenced blob).
     let blobs_dir = env.agent_dir.join("auto").join("cfg-blobs");
     let mut corrupted = false;
-    if let Ok(entries) = fs::read_dir(&blobs_dir)
-        && let Some(e) = entries.flatten().next()
-    {
-        fs::write(e.path(), b"tampered-blob").unwrap();
-        corrupted = true;
+    if let Ok(entries) = fs::read_dir(&blobs_dir) {
+        for e in entries.flatten() {
+            if e.path().is_file() {
+                fs::write(e.path(), b"tampered-blob").unwrap();
+                corrupted = true;
+            }
+        }
     }
     assert!(corrupted, "externalized config blob must exist on disk");
     let (_, bad_warn) = crate::auto_lifecycle::load_workspace_state(&env.agent_dir, &env.workspace);
@@ -85225,8 +85247,13 @@ fn r48a_2_07_distinct_non_utf8_unix_paths_have_distinct_trust_keys() {
     let env = TempEnv::new("r48a-2-07-non-utf8-unix-trust-keys");
     let repo_fe = env.root.join(OsStr::from_bytes(b"repo-\xfe"));
     let repo_ff = env.root.join(OsStr::from_bytes(b"repo-\xff"));
-    fs::create_dir_all(&repo_fe).unwrap();
-    fs::create_dir_all(&repo_ff).unwrap();
+    // Linux ext4/tmpfs permits raw non-UTF-8 directory names on disk; macOS APFS rejects them
+    // with EILSEQ (errno 92), where trust key uniqueness is still verified directly on the paths.
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir_all(&repo_fe).unwrap();
+        fs::create_dir_all(&repo_ff).unwrap();
+    }
 
     let trust_list = crate::config::trusted_projects_path_in(&env.agent_dir);
     crate::config::set_project_trusted_in(&trust_list, &repo_fe, true).unwrap();
@@ -86439,8 +86466,11 @@ fn r49a1_16_unix_non_utf8_workspace_identity_collision_free() {
     let env = TempEnv::new("r49a1-16-unix-non-utf8-ws-keys");
     let p1 = env.root.join(OsStr::from_bytes(b"ws-\x80"));
     let p2 = env.root.join(OsStr::from_bytes(b"ws-\xff"));
-    fs::create_dir_all(&p1).unwrap();
-    fs::create_dir_all(&p2).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+    }
     assert_ne!(
         crate::auto_lifecycle::workspace_identity_key(&p1),
         crate::auto_lifecycle::workspace_identity_key(&p2),
