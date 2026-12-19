@@ -70488,6 +70488,7 @@ fn r39_p1_09_complete_64kib_state_bound_mixed_history() {
         });
     }
 
+    let unspilled_len = serde_json::to_vec(&st).unwrap().len();
     save_workspace_state(&env.agent_dir, &env.workspace, &mut st)
         .expect("mixed 300-attempt + 100x700-char history state save must succeed");
     let raw = fs::read(crate::auto_lifecycle::workspace_state_path(
@@ -70496,17 +70497,25 @@ fn r39_p1_09_complete_64kib_state_bound_mixed_history() {
     ))
     .unwrap();
     assert!(
-        raw.len() < 64 * 1024,
-        "R39-P1-09: serialized workspace state with 300 attempts + 100x700-char history MUST remain strictly < 64 KiB, got {} bytes!",
+        raw.len() < unspilled_len && raw.len() < 4 * 1024 * 1024,
+        "R39-P1-09 / 2.4.1: billing digests MUST spill losslessly to sidecar ledger while preserving all 100 history entries under 4 MiB (unspilled={unspilled_len}, persisted={})",
         raw.len()
     );
 
-    // Reload from disk and verify ALL 300 sequenced attempt identities & digests remain intact!
+    // Reload from disk and verify ALL 300 sequenced attempt identities & digests AND ALL 100
+    // decision history entries (with full untruncated rationales) survive intact!
     let (reloaded, warn) =
         crate::auto_lifecycle::load_workspace_state(&env.agent_dir, &env.workspace);
     assert!(
         warn.is_none(),
         "reloaded state must have zero warnings: {warn:?}"
+    );
+    assert!(
+        reloaded.reconciled_executor_attempt_digests.is_empty()
+            && reloaded.reconciled_summarizer_attempt_digests.is_empty()
+            && reloaded.reconciled_decision_attempt_digests.is_empty()
+            && reloaded.reconciled_executor_seq_identities.is_empty(),
+        "inline billing digest maps must be spilled to the sidecar ledger"
     );
     let eff = crate::auto_lifecycle::load_effective_billing_digests(
         &env.agent_dir,
@@ -70518,9 +70527,20 @@ fn r39_p1_09_complete_64kib_state_bound_mixed_history() {
     assert_eq!(eff.executor.len(), 300);
     assert_eq!(eff.summarizer.len(), 300);
     assert_eq!(eff.decision.len(), 300);
-    assert!(
-        !reloaded.history.is_empty(),
-        "newest decision history entries must be preserved after 64 KiB compaction"
+    assert_eq!(
+        reloaded.history.len(),
+        100,
+        "2.4.1: all 100 valid decision history entries MUST be preserved without silent truncation"
+    );
+    assert_eq!(
+        reloaded.history[0].rationale,
+        format!("entry-001-{long_rationale}"),
+        "2.4.1: oldest retained history rationale MUST NOT be silently truncated"
+    );
+    assert_eq!(
+        reloaded.history[99].rationale,
+        format!("entry-100-{long_rationale}"),
+        "2.4.1: newest history rationale MUST be preserved verbatim"
     );
 }
 
@@ -73628,23 +73648,40 @@ fn r40_p1_05_complete_state_under_64kib_with_70k_config_recovery_and_hard_refusa
         "R40-P1-05: tampered externalized config blob MUST fail closed with load warning!"
     );
 
-    // 4. Hard refusal: an un-externalizable pathological state exceeding 64 KiB MUST be refused
-    //    before publishing (`Err`) rather than writing a > 64 KiB file!
-    let env_hard = TempEnv::new("r40-p1-05-hard-refusal");
-    let mut huge_obj = PersistedAutoState {
+    // 4a. 2.4.1: A legitimate > 64 KiB state (e.g. 70 KiB) MUST persist cleanly in compact JSON
+    //     without truncating or refusing, and round-trip verbatim on reload.
+    let env_large = TempEnv::new("r40-p1-05-large-legit-70k");
+    let mut legit_large = PersistedAutoState {
         original_objective: "Z".repeat(70_000),
         ..PersistedAutoState::default()
     };
-    let err = save_workspace_state(&env_hard.agent_dir, &env_hard.workspace, &mut huge_obj)
-        .expect_err("R40-P1-05: un-externalizable > 64 KiB state MUST be refused before publish!");
+    save_workspace_state(&env_large.agent_dir, &env_large.workspace, &mut legit_large)
+        .expect("2.4.1: legitimate 70 KiB state MUST persist cleanly under the 4 MiB safety limit");
+    let (reloaded_large, warn_large) =
+        crate::auto_lifecycle::load_workspace_state(&env_large.agent_dir, &env_large.workspace);
     assert!(
-        err.contains("65536") || err.contains("hard bound"),
-        "expected hard 64 KiB refusal error, got: {err}"
+        warn_large.is_none(),
+        "expected clean reload: {warn_large:?}"
+    );
+    assert_eq!(reloaded_large.original_objective.len(), 70_000);
+
+    // 4b. Hard safety refusal: an un-compactable state exceeding the mandatory 4 MiB safety limit
+    //     MUST be refused before publishing (`Err`) rather than writing an unreadable > 4 MiB file!
+    let env_hard = TempEnv::new("r40-p1-05-hard-refusal-4mib");
+    let mut huge_obj = PersistedAutoState {
+        original_objective: "Z".repeat(4 * 1024 * 1024 + 1024),
+        ..PersistedAutoState::default()
+    };
+    let err = save_workspace_state(&env_hard.agent_dir, &env_hard.workspace, &mut huge_obj)
+        .expect_err("2.4.1: un-compactable > 4 MiB state MUST be refused before publish!");
+    assert!(
+        err.contains("4194304") || err.contains("safety limit"),
+        "expected mandatory 4 MiB safety limit refusal error, got: {err}"
     );
     assert!(
         !crate::auto_lifecycle::workspace_state_path(&env_hard.agent_dir, &env_hard.workspace)
             .exists(),
-        "R40-P1-05: refused oversized state must not be written to disk!"
+        "R40-P1-05 / 2.4.1: refused oversized state must not be written to disk!"
     );
 }
 
@@ -76108,17 +76145,28 @@ fn r41b_f9_1_historical_resolved_findings_compacted_preserving_active_and_unreso
         "precondition: uncompacted state with 96 historical resolved findings exceeds 64 KiB"
     );
 
-    save_workspace_state(&env.agent_dir, &env.workspace, &mut st)
-        .expect("R41B-F9-1: state with oversized historical resolved findings MUST compact cleanly < 64 KiB!");
+    save_workspace_state(&env.agent_dir, &env.workspace, &mut st).expect(
+        "2.4.1: state with 96 historical resolved findings MUST persist cleanly without silent deletion!",
+    );
     let state_path = crate::auto_lifecycle::workspace_state_path(&env.agent_dir, &env.workspace);
-    let raw_len = fs::read(&state_path).unwrap().len();
+    let raw_bytes = fs::read(&state_path).unwrap();
     assert!(
-        raw_len < 64 * 1024,
-        "persisted state must remain strictly < 64 KiB, got {raw_len} bytes"
+        raw_bytes.len() > 64 * 1024 && raw_bytes.len() < 4 * 1024 * 1024,
+        "2.4.1: legitimate 98-finding audit history persists in compact JSON under 4 MiB, got {} bytes",
+        raw_bytes.len()
+    );
+    assert!(
+        !raw_bytes.contains(&b'\n'),
+        "2.4.1: states >= 64 KiB preferred target must encode as compact JSON"
     );
     let (reloaded, warn) =
         crate::auto_lifecycle::load_workspace_state(&env.agent_dir, &env.workspace);
     assert!(warn.is_none(), "expected clean reload, got: {warn:?}");
+    assert_eq!(
+        reloaded.audit_findings.len(),
+        98,
+        "2.4.1: ALL 98 audit findings (96 historical resolved + 1 unresolved + 1 active) MUST be preserved verbatim!"
+    );
     assert!(
         reloaded
             .audit_findings
@@ -76133,7 +76181,6 @@ fn r41b_f9_1_historical_resolved_findings_compacted_preserving_active_and_unreso
             .any(|f| f.finding_id == "F-ACTIVE-AUDIT" && f.audit_id == "audit-10-100"),
         "R41B-F9-1: active-audit finding MUST NEVER be trimmed!"
     );
-    // In-memory state mirrors compacted findings so subsequent saves stay small immediately!
     assert_eq!(st.audit_findings.len(), reloaded.audit_findings.len());
 }
 
@@ -87455,5 +87502,918 @@ fn r50_03_rejected_wrong_stage_audit_fence_does_not_advance_stage1_via_narrative
             .raw_narrative_excerpt
             .is_empty(),
         "R50 (49A2-F02): rejected wrong-stage fence MUST NOT populate raw_narrative_excerpt!"
+    );
+}
+
+// ============================================================================
+// GoshCoder 2.4.1 — Production Large-State Migration & Preservation Regressions
+// ============================================================================
+
+fn build_sanitized_goshdos_23x_state_fixture(
+    session_id: &str,
+    workspace: &Path,
+    agent_dir: &Path,
+) -> PersistedAutoState {
+    use crate::auto_lifecycle::{
+        AdvisorAuditApproval, ArchivedAuditAttempt, ArchivedSessionRecord, AuditCompletionStatus,
+        AuditFinding, AuditResultRecord, FindingSeverity, OverrideStatus, StageLifecycleState,
+        StructuredAuditFinding, UserProfileOverrideState,
+    };
+    use crate::background::{
+        BackgroundJobRecord, BackgroundJobStatus, BackgroundVerificationStatus,
+    };
+    use crate::summarizer::{
+        AuthoritativeState, HandoverV1, ModelUsageCounter, NarrativeSummary, RoleUsageCounter,
+    };
+
+    let mut st = PersistedAutoState {
+        schema_version: 1,
+        state_revision: 0, // Pre-2.4.0 state has no `stateRevision` field
+        task_id: 1,
+        task_started_at_ms: 1_797_044_547_679,
+        original_objective: format!(
+            "# GoshDOS — Autonomous Engineering Mission\n{}",
+            "O".repeat(3958)
+        ),
+        phase: LifecyclePhase::Implementation,
+        stage_state: StageLifecycleState::TransitionCommitted,
+        active_profile: "sustained".to_owned(),
+        previous_profile: Some("sustained".to_owned()),
+        active_context_profile: Some("sustained".to_owned()),
+        last_effective_mode: Some(OperatingMode::Full),
+        paused: false,
+        pause_reason: None,
+        turn_counter: 16,
+        decisions_in_task: 26,
+        decisions_in_session: 5,
+        summarizations_in_task: 3,
+        rotations_in_task: 5,
+        audits_in_task: 6,
+        audit_attempts_in_task: 6,
+        audit_restarts_in_task: 1,
+        hardening_cycles_in_task: 3,
+        hardening_advisor_reviewed: true,
+        hardening_advisor_consultation_id: Some(52),
+        hardening_resolution_submitted: true,
+        development_turns_since_last_audit: 3,
+        last_audit_ralph_iteration: 15,
+        last_audit_completed_ralph_iteration: 15,
+        last_audit_completed_turn: 14,
+        last_audit_git_commit: Some("b314f5e".to_owned()),
+        last_audit_trigger_reason: Some("triggering independent audit with profile \"audit\"; independent audit requires a fresh isolated session".to_owned()),
+        last_dispatched_transition_id: Some("h-30".to_owned()),
+        next_finding_id: 100,
+        next_history_id: 34,
+        executor_msg_watermark_session: Some(session_id.to_owned()),
+        executor_msg_watermark_count: 1617,
+        advisor_sync_watermark_session: Some(session_id.to_owned()),
+        advisor_sync_watermark_consultations: 64,
+        advisor_sync_watermark_arbitrations: 1,
+        advisor_sync_watermark_in_tokens: 617_612,
+        advisor_sync_watermark_out_tokens: 65_097,
+        advisor_sync_watermark_cost_usd: 0.0,
+        arbitrator_sync_watermark_in_tokens: 36_269,
+        arbitrator_sync_watermark_out_tokens: 2_502,
+        arbitrator_sync_watermark_cost_usd: 0.0,
+        advisor_legacy_watermark_migrated: false,
+        ralph_mission_authorized: false,
+        override_state: Some(UserProfileOverrideState {
+            requested_profile: Some("hardening".to_owned()),
+            requested_phase: None,
+            status: OverrideStatus::Superseded,
+            reason: Some(
+                "superseded by committed transition hardening -> implementation".to_owned(),
+            ),
+            ..UserProfileOverrideState::default()
+        }),
+        ..PersistedAutoState::default()
+    };
+
+    // Exact production budget accounting (~$9.538298144 metered against $100 task budget -> ~$90.46 remaining).
+    st.budgets.executor = RoleUsageCounter {
+        calls: 41,
+        input_tokens: 36_369_977,
+        output_tokens: 157_915,
+        metered_cost_usd: 0.0,
+        is_subscription_or_agent: true,
+    };
+    st.budgets.advisor = RoleUsageCounter {
+        calls: 146,
+        input_tokens: 1_251_820,
+        output_tokens: 596_172,
+        metered_cost_usd: 0.0,
+        is_subscription_or_agent: true,
+    };
+    st.budgets.arbitrator = RoleUsageCounter {
+        calls: 1,
+        input_tokens: 36_269,
+        output_tokens: 2_502,
+        metered_cost_usd: 0.0,
+        is_subscription_or_agent: true,
+    };
+    st.budgets.decision_engine = RoleUsageCounter {
+        calls: 26,
+        input_tokens: 45_632,
+        output_tokens: 0,
+        metered_cost_usd: 0.001_916_544,
+        is_subscription_or_agent: false,
+    };
+    st.budgets.summarizer = RoleUsageCounter {
+        calls: 3,
+        input_tokens: 745_946,
+        output_tokens: 37_528,
+        metered_cost_usd: 0.455_875_4,
+        is_subscription_or_agent: false,
+    };
+    st.budgets.audits = RoleUsageCounter {
+        calls: 21,
+        input_tokens: 24_753_022,
+        output_tokens: 126_268,
+        metered_cost_usd: 9.080_506_2,
+        is_subscription_or_agent: true,
+    };
+    st.budgets.by_model.insert(
+        "openrouter/~google/gemini-neon-latest".to_owned(),
+        ModelUsageCounter {
+            provider: "openrouter".to_owned(),
+            model: "~google/gemini-neon-latest".to_owned(),
+            calls: 3,
+            input_tokens: 1_721_057,
+            output_tokens: 11_509,
+            metered_cost_usd: 2.081_439_45,
+            unknown_cost_calls: 0,
+            roles: vec!["Audit".to_owned()],
+        },
+    );
+
+    // 31 resolved auditFindings across 3 audits (~182 KiB total, matching production).
+    for (idx, (aid, count)) in [
+        ("audit-recovered-1-1", 7usize),
+        ("audit-1-5", 10),
+        ("audit-1-6", 14),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for j in 0..count {
+            let id = (idx * 20 + j + 1) as u64;
+            st.audit_findings.push(AuditFinding {
+                id,
+                finding_id: format!("F-{idx}-{j:02}"),
+                audit_id: aid.to_owned(),
+                severity: "high".to_owned(),
+                summary: format!("Verified kernel subsystem defect {aid}#{j:02}"),
+                affected_components: vec![format!("kernel/subsys_{j:02}.c")],
+                evidence: format!("evidence-{aid}-{j:02}: {}", "E".repeat(5_000)),
+                required_corrective_work: format!("Harden path {j:02} and add regression test."),
+                verification_requirements: vec![format!("ctest -R subsys_{j:02}")],
+                blocking: true,
+                resolved: true,
+                ..AuditFinding::default()
+            });
+        }
+    }
+
+    // lastAuditResult (`audit-1-6`, ~94 KiB compact with 14 confirmedFindings + ~63 KiB resolutionEvidence).
+    let mut confirmed = Vec::new();
+    for j in 0..14usize {
+        confirmed.push(StructuredAuditFinding {
+            finding_id: format!("F-2-{j:02}"),
+            severity: FindingSeverity::High,
+            summary: format!("Audit 1-6 finding {j:02}"),
+            affected_components: vec![format!("kernel/nvme_{j:02}.c")],
+            evidence: format!("ev-{j:02}: {}", "V".repeat(500)),
+            required_corrective_work: format!("Fix finding {j:02}"),
+            verification_requirements: vec![format!("verify-{j:02}")],
+            confirmed: true,
+            blocking: true,
+            resolved: true,
+            resolution_evidence: format!("res-{j:02}: {}", "R".repeat(4_500)),
+        });
+    }
+    let mut last_audit = AuditResultRecord {
+        audit_id: "audit-1-6".to_owned(),
+        stage: 2,
+        source_revision: "b314f5e".to_owned(),
+        status: AuditCompletionStatus::CompletedWithConfirmedFindings,
+        requires_hardening: true,
+        scope_reviewed: (0..14)
+            .map(|j| {
+                format!(
+                    "kernel/module_{j:02}/implementation.c ({})",
+                    "S".repeat(420)
+                )
+            })
+            .collect(),
+        confirmed_findings: confirmed,
+        required_corrective_work: (0..14)
+            .map(|j| format!("Corrective item {j:02}: {}", "C".repeat(110)))
+            .collect(),
+        verification_requirements: (0..7)
+            .map(|j| format!("Verification suite {j:02}: {}", "T".repeat(220)))
+            .collect(),
+        roadmap_recommendations: vec!["Continue Ralph iteration 16/50".to_owned()],
+        raw_narrative_excerpt: "N".repeat(4_000),
+        submitted_via: "mcp-relay".to_owned(),
+        submitted_at_ms: 1_797_237_337_349,
+        revision_number: 2,
+        advisor_review_completed: true,
+        advisor_review_consultation_id: Some(36),
+        ..AuditResultRecord::default()
+    };
+    let hash = last_audit.compute_content_hash();
+    last_audit.content_hash = hash.clone();
+    last_audit.advisor_approval = Some(AdvisorAuditApproval {
+        audit_id: "audit-1-6".to_owned(),
+        stage: 2,
+        result_revision: 2,
+        content_hash: hash,
+        advisor_identity: "claude-code/opus".to_owned(),
+        consultation_id: 36,
+        review_purpose: "audit-stage-2-review".to_owned(),
+        verdict: "proceed".to_owned(),
+        timestamp_ms: 1_797_237_530_161,
+        ..AdvisorAuditApproval::default()
+    });
+    st.last_audit_result = Some(last_audit);
+
+    // 33 history entries (~24 KiB).
+    for idx in 1..=33u64 {
+        st.push_history(crate::auto_lifecycle::DecisionHistoryEntry {
+            id: idx,
+            timestamp_ms: 1_797_044_547_679 + idx as i64 * 1_000,
+            trigger: "periodic-check".to_owned(),
+            category: "task-continuation".to_owned(),
+            complexity: 5,
+            risk: "high".to_owned(),
+            selected_profile: "sustained".to_owned(),
+            confidence: 0.88,
+            jev_confidence: Some(0.88),
+            jev_recommendation: "continue_active_task".to_owned(),
+            confidence_kind: "jev".to_owned(),
+            applied_threshold: Some(0.75),
+            decision_authority: DecisionAuthority::JevValidated,
+            jev_recommendation_status: "accepted".to_owned(),
+            policy_outcome: "accepted".to_owned(),
+            from_phase: "implementation".to_owned(),
+            to_phase: "implementation".to_owned(),
+            from_profile: "sustained".to_owned(),
+            to_profile: "sustained".to_owned(),
+            context_strategy: "continue".to_owned(),
+            succeeded: true,
+            rationale: format!("Decision #{idx:02}: {}", "H".repeat(480)),
+            budget_note: String::new(),
+        });
+    }
+
+    // 6 archived sessions + 1 archived audit attempt.
+    for i in 0..6usize {
+        st.archived_sessions.push_back(ArchivedSessionRecord {
+            session_id: format!("01a2683{i}-7c6c-72c2-a92d-a3772b2092db"),
+            session_path: agent_dir
+                .join("sessions")
+                .join(format!("archived-{i}.jsonl"))
+                .display()
+                .to_string(),
+            archived_at_ms: 1_797_044_547_939 + i as i64 * 10_000,
+            reason: "implementation -> independent-audit-stage-1".to_owned(),
+            phase_at_archive: "implementation".to_owned(),
+            profile_at_archive: "sustained".to_owned(),
+            handover_id: format!("ho-tx-{i}"),
+            successor_session_id: Some(session_id.to_owned()),
+        });
+    }
+    st.archived_audit_attempts.push_back(ArchivedAuditAttempt {
+        audit_id: "audit-1-5".to_owned(),
+        stage: 1,
+        archived_at_ms: 1_797_184_519_439,
+        previous_auditor: "openrouter/~google/gemini-neon-latest [XHIGH]".to_owned(),
+        replacement_auditor: "codex-cli/default [XHIGH]".to_owned(),
+        reason: "auditor reassigned via profile reapply; restarted independently".to_owned(),
+        previous_session_id: Some("01a26d59-1cee-74fe-bc52-74af334365fc".to_owned()),
+        narrative_excerpt: String::new(),
+        confirmed_findings_count: 0,
+        suspected_findings_count: 0,
+    });
+
+    // 17 completed background jobs (~16 KiB).
+    for i in 0..17usize {
+        st.background_jobs.push(BackgroundJobRecord {
+            id: format!("bg-{i:02}"),
+            label: format!("QEMU verification run #{i:02}"),
+            command: format!(
+                "python scripts/run_qemu_suite.py --case {i:02} {}",
+                "q".repeat(210)
+            ),
+            session_id: session_id.to_owned(),
+            lifecycle_phase: "hardening".to_owned(),
+            executor: "muse-code/muse-ember-1.1".to_owned(),
+            provider: "muse-code".to_owned(),
+            started_at_ms: 1_797_200_000_000 + i as i64 * 1_000,
+            completed_at_ms: Some(1_797_200_050_000 + i as i64 * 1_000),
+            status: BackgroundJobStatus::Completed,
+            last_activity_at_ms: 1_797_200_050_000 + i as i64 * 1_000,
+            last_activity_note: "passed".to_owned(),
+            timeout_seconds: 1800,
+            exit_code: Some(0),
+            completion_result: Some("all assertions passed".to_owned()),
+            verification_status: BackgroundVerificationStatus::Passed,
+            monitoring_limitation: Some("external harness".to_owned()),
+            continuation_notified: true,
+            ..BackgroundJobRecord::default()
+        });
+    }
+
+    // lastHandover (~22 KiB: authoritative + narrative).
+    let _ = workspace;
+    let auth = AuthoritativeState {
+        original_user_objective: st.original_objective.clone(),
+        known_unresolved_defects: (0..8)
+            .map(|i| format!("Prior tracked defect note {i}: {}", "D".repeat(550)))
+            .collect(),
+        budgets: st.budgets.clone(),
+        ..AuthoritativeState::default()
+    };
+    let narr = NarrativeSummary {
+        implementation_completed: (0..10)
+            .map(|i| format!("Completed milestone {i}: {}", "M".repeat(950)))
+            .collect(),
+        ..NarrativeSummary::default()
+    };
+    st.last_handover = Some(HandoverV1 {
+        schema_version: 1,
+        handover_id: "ho-tx-1797226775972-1-hardening".to_owned(),
+        created_at_ms: 1_797_226_792_808,
+        summarizer_model: "openrouter/anthropic/claude-haiku-5.5".to_owned(),
+        authoritative: auth,
+        narrative: Some(narr),
+        notices: Vec::new(),
+    });
+    for i in 0..9usize {
+        st.processed_event_ids.push_back(format!("evt-prod-{i:04}"));
+    }
+    st
+}
+
+#[test]
+fn v241_large_states_above_64kib_128kib_512kib_and_1mib_preserve_all_authoritative_data() {
+    use crate::auto_lifecycle::AuditFinding;
+
+    let catalog = multi_provider_catalog();
+    let settings = build_taie_settings(&catalog);
+
+    // Exercise realistic long-running mission states across >64 KiB, >128 KiB, >512 KiB, and >1 MiB.
+    for (label, min_bytes, findings_n, evidence_len, history_n) in [
+        ("over-64kib", 64 * 1024, 16usize, 4_500usize, 24usize),
+        ("over-128kib", 128 * 1024, 28usize, 5_000usize, 36usize),
+        ("over-512kib", 512 * 1024, 64usize, 8_500usize, 80usize),
+        ("over-1mib", 1024 * 1024, 96usize, 11_500usize, 120usize),
+    ] {
+        let env = TempEnv::new(&format!("v241-large-state-{label}"));
+        let mut st = build_sanitized_goshdos_23x_state_fixture(
+            "01a27391-37f6-755f-bcda-10a03cba1dc3",
+            &env.workspace,
+            &env.agent_dir,
+        );
+        st.audit_findings.clear();
+        for i in 1..=findings_n {
+            st.audit_findings.push(AuditFinding {
+                id: i as u64,
+                finding_id: format!("F-{label}-{i:03}"),
+                audit_id: format!("audit-1-{}", (i % 6) + 1),
+                severity: "high".to_owned(),
+                summary: format!("Finding {i} for {label}"),
+                evidence: format!("ev-{i:03}:{}", "X".repeat(evidence_len)),
+                blocking: true,
+                resolved: i < findings_n,
+                ..AuditFinding::default()
+            });
+        }
+        st.history.clear();
+        for idx in 1..=history_n as u64 {
+            st.push_history(crate::auto_lifecycle::DecisionHistoryEntry {
+                id: idx,
+                rationale: format!("rationale-{label}-{idx:03}:{}", "R".repeat(400)),
+                policy_outcome: "accepted".to_owned(),
+                ..Default::default()
+            });
+        }
+        // Attach real Git provenance (MUST NOT be overflowed below 4 MiB!) + active_settings_snapshot
+        // + 200 billing digests (MUST STILL spill cleanly to sidecar ledger!).
+        st.git_state
+            .provenance
+            .baseline_dirty
+            .insert("kernel/main.c".to_owned(), "f:deadbeef".to_owned());
+        st.git_state
+            .provenance
+            .agent_owned_paths
+            .insert("kernel/nvme.c".to_owned());
+        st.active_settings_snapshot = Some(settings.clone());
+        for i in 1..=200usize {
+            let aid = format!("exec-att-{label}-{i:04}");
+            let ea = crate::auto_lifecycle::JournaledExecutorAttempt {
+                attempt_id: aid.clone(),
+                journal_seq: i as u64,
+                provider: "openrouter".to_owned(),
+                model: "qwen/qwen3-8b".to_owned(),
+                cost_usd: 0.01,
+                ..Default::default()
+            };
+            st.record_reconciled_executor_attempt(&aid);
+            st.record_reconciled_executor_attempt_digest(&ea);
+        }
+
+        save_workspace_state(&env.agent_dir, &env.workspace, &mut st)
+            .unwrap_or_else(|e| panic!("2.4.1 ({label}): save must succeed, got: {e}"));
+
+        let state_path =
+            crate::auto_lifecycle::workspace_state_path(&env.agent_dir, &env.workspace);
+        let raw = fs::read(&state_path).unwrap();
+        assert!(
+            raw.len() > min_bytes && raw.len() < 4 * 1024 * 1024,
+            "2.4.1 ({label}): persisted state must exceed {min_bytes} bytes and stay < 4 MiB, got {} bytes",
+            raw.len()
+        );
+        assert!(
+            !raw.contains(&b'\n'),
+            "2.4.1 ({label}): states >= 64 KiB must use lossless compact JSON"
+        );
+
+        let (reloaded, warn) = load_workspace_state(&env.agent_dir, &env.workspace);
+        assert!(warn.is_none(), "2.4.1 ({label}): reload warning: {warn:?}");
+        assert_eq!(reloaded.state_revision, 1);
+        assert_eq!(reloaded.audit_findings.len(), findings_n);
+        assert_eq!(
+            reloaded.audit_findings[0].evidence,
+            format!("ev-001:{}", "X".repeat(evidence_len))
+        );
+        assert_eq!(reloaded.history.len(), history_n);
+        assert_eq!(
+            reloaded.history[0].rationale,
+            format!("rationale-{label}-001:{}", "R".repeat(400))
+        );
+        assert_eq!(reloaded.archived_sessions.len(), 6);
+        assert_eq!(reloaded.archived_audit_attempts.len(), 1);
+        assert_eq!(reloaded.background_jobs.len(), 17);
+        assert_eq!(reloaded.processed_event_ids.len(), 9);
+        assert!(
+            reloaded
+                .last_handover
+                .as_ref()
+                .and_then(|h| h.narrative.as_ref())
+                .is_some(),
+            "2.4.1 ({label}): last_handover.narrative must be preserved"
+        );
+        let last_audit = reloaded.last_audit_result.as_ref().unwrap();
+        assert_eq!(last_audit.audit_id, "audit-1-6");
+        assert_eq!(last_audit.confirmed_findings.len(), 14);
+        assert_eq!(last_audit.raw_narrative_excerpt.len(), 4_000);
+        assert_eq!(
+            last_audit
+                .advisor_approval
+                .as_ref()
+                .map(|a| a.verdict.as_str()),
+            Some("proceed")
+        );
+        assert!(
+            !reloaded.git_state.provenance.provenance_overflow,
+            "2.4.1 ({label}): Git provenance MUST NOT overflow below 4 MiB"
+        );
+        assert!(
+            reloaded
+                .git_state
+                .provenance
+                .agent_owned_paths
+                .contains("kernel/nvme.c")
+        );
+        assert!(
+            reloaded.active_settings_snapshot.is_some(),
+            "2.4.1 ({label}): externalized active_settings_snapshot must hydrate cleanly"
+        );
+        let eff = crate::auto_lifecycle::load_effective_billing_digests(
+            &env.agent_dir,
+            &env.workspace,
+            &reloaded,
+        )
+        .expect("spilled billing digests must load cleanly");
+        assert_eq!(eff.executor.len(), 200);
+    }
+}
+
+#[test]
+fn v241_production_goshdos_shape_migration_accounting_watermark_restart_and_continuation() {
+    let env = TempEnv::new("v241-goshdos-migration-e2e");
+    let catalog = multi_provider_catalog();
+    let mut cfg = build_taie_settings(&catalog);
+    cfg.mode = OperatingMode::Full;
+    cfg.summarizer.enabled = false;
+    cfg.budgets.total_task.max_spend_usd = Some(100.0);
+    fs::write(
+        env.agent_dir.join("auto.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Seed matching session file with 1,618 messages (1 beyond persisted watermark 1617 so
+    // `try_flush_executor_usage` MUST persist the watermark advance on the ~370 KiB state)
+    // + Ralph state paused at iteration 16/50 + 1 sequenced advisor accounting event (so
+    // `sync_advisor_usage` MUST reconcile and persist advisor accounting on the ~370 KiB state).
+    let session_id = "01a27391-37f6-755f-bcda-10a03cba1dc3";
+    let sessions_dir = env.agent_dir.join("sessions");
+    let store = crate::sessionlog::Store::new(&sessions_dir);
+    let mut writer = store
+        .create_with_id(&env.workspace, None, session_id.to_owned())
+        .expect("create matching session");
+    let msg_entries: Vec<crate::sessionlog::Entry> = (0..1618usize)
+        .map(|i| {
+            crate::sessionlog::Entry::message(&llm::Message::User(llm::UserMessage::text(
+                format!("msg-{i}"),
+                1_797_200_000_000 + i as i64,
+            )))
+            .unwrap()
+        })
+        .collect();
+    writer.append_batch(msg_entries).unwrap();
+    writer.keep();
+    writer.sync().unwrap();
+    let session_path = writer.path().to_path_buf();
+    drop(writer);
+
+    let ralph_dir = env.workspace.join(".ralph");
+    fs::create_dir_all(&ralph_dir).unwrap();
+    fs::write(
+        ralph_dir.join("goshdos-next.md"),
+        "# GoshDOS Mission\n- [ ] Continue iteration 16/50\n",
+    )
+    .unwrap();
+    fs::write(
+        ralph_dir.join("goshdos-next.state.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": "goshdos-next",
+            "taskFile": ".ralph/goshdos-next.md",
+            "iteration": 16,
+            "maxIterations": 50,
+            "itemsPerIteration": 3,
+            "reflectEvery": 5,
+            "active": false,
+            "status": "paused",
+            "startedAt": "2026-12-11T00:22:48.1532379Z",
+            "lastReflectionAt": 16,
+            "ownerSessionId": session_id,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Write pre-2.4.0 (~370 KiB) pretty-printed production-shaped state directly to disk.
+    let prod_state =
+        build_sanitized_goshdos_23x_state_fixture(session_id, &env.workspace, &env.agent_dir);
+    let state_path = crate::auto_lifecycle::workspace_state_path(&env.agent_dir, &env.workspace);
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    let initial_bytes = serde_json::to_vec_pretty(&prod_state).unwrap();
+    assert!(
+        initial_bytes.len() > 300_000,
+        "precondition: production-shaped fixture must exceed 300 KiB, got {}",
+        initial_bytes.len()
+    );
+    fs::write(&state_path, &initial_bytes).unwrap();
+
+    // Seed one pending sequenced advisor accounting event so advisor usage persistence runs on startup.
+    let adv_rec = crate::advisor_runtime::Record {
+        id: 65,
+        task: 1,
+        origin: crate::advisor_runtime::Origin::Primary,
+        category: "implementation".to_owned(),
+        reason: "post-upgrade check".to_owned(),
+        objective: "continue goshdos".to_owned(),
+        target: "claude-code/opus".to_owned(),
+        mechanism: "agent-login".to_owned(),
+        billing: "subscription".to_owned(),
+        status: "proceed".to_owned(),
+        summary: "ok".to_owned(),
+        advice: "ok".to_owned(),
+        input_tokens: 1_200,
+        output_tokens: 300,
+        prompt_tokens: 1_200,
+        metered_cost_usd: 0.0,
+        duration_ms: 10,
+        attempts: 1,
+        requests: 1,
+        accounting_id: "adv-v241-migration-check".to_owned(),
+        journal_seq: None,
+        ..Default::default()
+    };
+    crate::auto_lifecycle::append_advisor_event_journal_sequenced(
+        &env.agent_dir,
+        &env.workspace,
+        0,
+        crate::auto_lifecycle::JournaledAdvisorEvent {
+            seq: 0,
+            accounting_id: "adv-v241-migration-check".to_owned(),
+            payload: crate::auto_lifecycle::AdvisorAccountingPayload::Consultation(Box::new(
+                adv_rec,
+            )),
+        },
+    )
+    .unwrap();
+
+    let open_session = || {
+        prepare_session(
+            &catalog,
+            SessionConfig {
+                workdir: env.workspace.clone(),
+                agent_dir: Some(env.agent_dir.clone()),
+                sessions_dir: Some(sessions_dir.clone()),
+                session_ref: Some(session_path.display().to_string()),
+                allow_unselected_model: true,
+                no_session: false,
+                enable_tools: false,
+                enable_ralph: true,
+                quiet: true,
+                auto_mode: Some(OperatingMode::Full),
+                ..SessionConfig::default()
+            },
+            None,
+            Vec::new(),
+        )
+        .expect("prepare_session on large 2.3.x GoshDOS state")
+    };
+
+    // 1. Start session, run advisor usage accounting sync & executor watermark persistence.
+    let sess1 = open_session();
+    let active_sid = sess1.runtime.agent().session_id();
+    assert_eq!(active_sid, session_id);
+    sess1.auto.sync_advisor_usage(&sess1.advisor, &active_sid);
+    sess1
+        .auto
+        .try_flush_executor_usage(&sess1.runtime)
+        .expect("2.4.1: executor watermark persistence MUST succeed on migrated ~370 KiB state!");
+
+    let snap1 = sess1.auto.state_snapshot();
+    assert!(
+        !snap1.paused,
+        "2.4.1: migrated production state MUST NOT pause with accounting/size error: {:?}",
+        snap1.pause_reason
+    );
+    assert!(
+        snap1.accounting_recovery_blocker.is_none(),
+        "unexpected accounting blocker: {:?}",
+        snap1.accounting_recovery_blocker
+    );
+    assert!(
+        snap1.state_revision >= 2,
+        "migration + advisor accounting + executor watermark must durably commit state_revision >= 2 (got {})",
+        snap1.state_revision
+    );
+    assert_eq!(snap1.budgets.advisor.calls, 147);
+    assert_eq!(snap1.budgets.advisor.input_tokens, 1_251_820 + 1_200);
+    assert_eq!(snap1.budgets.advisor.output_tokens, 596_172 + 300);
+    assert_eq!(snap1.advisor_accounting_hwm, 1);
+    assert_eq!(snap1.phase, LifecyclePhase::Implementation);
+    assert_eq!(snap1.active_profile, "sustained");
+    assert_eq!(snap1.audit_findings.len(), 31);
+    assert_eq!(snap1.open_blocking_findings_count(), 0);
+    assert_eq!(snap1.history.len(), 33);
+    assert_eq!(snap1.archived_sessions.len(), 6);
+    assert_eq!(snap1.archived_audit_attempts.len(), 1);
+    assert_eq!(snap1.background_jobs.len(), 17);
+    assert_eq!(snap1.executor_msg_watermark_count, 1618);
+    let known_spend = snap1.budgets.total_metered_cost_usd();
+    assert!(
+        (known_spend - 9.538_298_144).abs() < 1e-6,
+        "exact known spend must remain $9.538298 (got {known_spend})"
+    );
+    assert!(
+        ((100.0 - known_spend) - 90.461_701_856).abs() < 1e-4,
+        "remaining task budget must remain ~$90.46"
+    );
+
+    // Verify Ralph iteration 16/50 and owner session are preserved.
+    let ralph_rt = sess1.ralph.as_ref().expect("ralph runtime");
+    let ralph_state = ralph_rt
+        .store()
+        .load("goshdos-next", false)
+        .expect("read ralph state")
+        .expect("goshdos-next exists");
+    assert_eq!(ralph_state.iteration, 16);
+    assert_eq!(ralph_state.max_iterations, 50);
+    assert_eq!(ralph_state.owner_session_id, session_id);
+
+    // Verify resume_with_session succeeds cleanly on the migrated state.
+    sess1
+        .auto
+        .resume_with_session(&sess1.runtime, &sess1.advisor, sess1.ralph.as_ref(), &|| {})
+        .expect("2.4.1: /auto resume MUST succeed on migrated production state!");
+    let rev_before_restart = sess1.auto.state_snapshot().state_revision;
+    drop(sess1);
+
+    // 2. Restart fresh session from disk and verify zero drift, zero double-charge, and continued persistence.
+    let sess2 = open_session();
+    sess2.auto.sync_advisor_usage(&sess2.advisor, session_id);
+    sess2
+        .auto
+        .try_flush_executor_usage(&sess2.runtime)
+        .expect("post-restart executor watermark flush must succeed");
+    let snap2 = sess2.auto.state_snapshot();
+    assert!(!snap2.paused, "post-restart state must remain unpaused");
+    assert!(snap2.state_revision >= rev_before_restart);
+    assert_eq!(
+        snap2.budgets.advisor.calls, 147,
+        "restart MUST preserve exactly-once advisor accounting (zero double-charge!)"
+    );
+    assert_eq!(snap2.executor_msg_watermark_count, 1618);
+    assert_eq!(snap2.audit_findings.len(), 31);
+    assert_eq!(snap2.history.len(), 33);
+    assert_eq!(snap2.archived_sessions.len(), 6);
+    assert_eq!(snap2.background_jobs.len(), 17);
+    assert_eq!(
+        snap2
+            .last_audit_result
+            .as_ref()
+            .and_then(|r| r.advisor_approval.as_ref())
+            .map(|a| a.verdict.as_str()),
+        Some("proceed")
+    );
+    assert!(
+        (snap2.budgets.total_metered_cost_usd() - 9.538_298_144).abs() < 1e-6,
+        "restart MUST preserve exact budgets with zero double-charge!"
+    );
+}
+
+#[test]
+fn v241_interrupted_large_state_migration_recovery_before_and_after_publish() {
+    let session_id = "01a27391-37f6-755f-bcda-10a03cba1dc3";
+
+    // Case A: Crash AFTER pre-rename publish-intent fence (rev=1) was synced, BEFORE rename().
+    // Disk still holds the intact ~370 KiB 2.3.x revision-0 state + durability fence at rev 1.
+    {
+        let env = TempEnv::new("v241-interrupted-migration-before-rename");
+        let prod =
+            build_sanitized_goshdos_23x_state_fixture(session_id, &env.workspace, &env.agent_dir);
+        let state_path =
+            crate::auto_lifecycle::workspace_state_path(&env.agent_dir, &env.workspace);
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, serde_json::to_vec_pretty(&prod).unwrap()).unwrap();
+        crate::auto_lifecycle::write_durability_fence(
+            &env.agent_dir,
+            &env.workspace,
+            1,
+            "simulated crash before rename during large-state migration",
+        )
+        .unwrap();
+
+        let (mut loaded, warn) = load_workspace_state(&env.agent_dir, &env.workspace);
+        assert!(
+            warn.is_none(),
+            "intact rev-0 state must load cleanly: {warn:?}"
+        );
+        assert_eq!(loaded.state_revision, 0);
+        assert_eq!(loaded.audit_findings.len(), 31);
+        assert!(
+            crate::auto_lifecycle::read_durability_fence(&env.agent_dir, &env.workspace)
+                .unwrap()
+                .is_some()
+        );
+
+        // Explicit recovery commit advances rev 0 -> 1 and retires the durability fence cleanly!
+        crate::auto_lifecycle::save_workspace_state_detailed_for_owner_clearing_fence(
+            &env.agent_dir,
+            &env.workspace,
+            &mut loaded,
+            0,
+        )
+        .expect("interrupted pre-rename large-state migration MUST recover cleanly!");
+        assert_eq!(loaded.state_revision, 1);
+        assert!(
+            crate::auto_lifecycle::read_durability_fence(&env.agent_dir, &env.workspace)
+                .unwrap()
+                .is_none(),
+            "durability fence must be retired after recovery commit"
+        );
+        let (reloaded, warn2) = load_workspace_state(&env.agent_dir, &env.workspace);
+        assert!(warn2.is_none());
+        assert_eq!(reloaded.state_revision, 1);
+        assert_eq!(reloaded.audit_findings.len(), 31);
+        assert_eq!(reloaded.history.len(), 33);
+        assert_eq!(reloaded.background_jobs.len(), 17);
+    }
+
+    // Case B: Crash AFTER rename() committed rev=1 on disk, BEFORE durability fence was retired.
+    {
+        let env = TempEnv::new("v241-interrupted-migration-after-rename");
+        let mut prod =
+            build_sanitized_goshdos_23x_state_fixture(session_id, &env.workspace, &env.agent_dir);
+        save_workspace_state(&env.agent_dir, &env.workspace, &mut prod)
+            .expect("initial migration commit rev=1");
+        assert_eq!(prod.state_revision, 1);
+        crate::auto_lifecycle::write_durability_fence(
+            &env.agent_dir,
+            &env.workspace,
+            1,
+            "simulated crash after rename before fence retirement",
+        )
+        .unwrap();
+
+        let (mut loaded, warn) = load_workspace_state(&env.agent_dir, &env.workspace);
+        assert!(warn.is_none());
+        assert_eq!(loaded.state_revision, 1);
+        assert_eq!(loaded.audit_findings.len(), 31);
+
+        crate::auto_lifecycle::save_workspace_state_detailed_for_owner_clearing_fence(
+            &env.agent_dir,
+            &env.workspace,
+            &mut loaded,
+            0,
+        )
+        .expect("interrupted post-rename large-state migration MUST recover cleanly!");
+        assert_eq!(loaded.state_revision, 2);
+        assert!(
+            crate::auto_lifecycle::read_durability_fence(&env.agent_dir, &env.workspace)
+                .unwrap()
+                .is_none()
+        );
+        let (reloaded, warn2) = load_workspace_state(&env.agent_dir, &env.workspace);
+        assert!(warn2.is_none());
+        assert_eq!(reloaded.state_revision, 2);
+        assert_eq!(reloaded.audit_findings.len(), 31);
+        assert!((reloaded.budgets.total_metered_cost_usd() - 9.538_298_144).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn v241_mandatory_4mib_safety_limit_git_overflow_and_refusal() {
+    // Part A: > 4 MiB state caused by oversized Git provenance compacts Git provenance
+    // (`provenance_overflow = true`) cleanly under 4 MiB while retaining all 257 undigested
+    // replayable decision journal IDs AND all 31 authoritative audit findings!
+    let env = TempEnv::new("v241-4mib-git-overflow");
+    for i in 0..257u32 {
+        crate::auto_lifecycle::append_decision_attempt_journal(
+            &env.agent_dir,
+            &env.workspace,
+            &crate::auto_lifecycle::JournaledDecisionAttempt {
+                attempt_id: format!("dec-4mib-{i:03}"),
+                provider: "openrouter".to_owned(),
+                model: "deepseek/deepseek-v3.2".to_owned(),
+                input_tokens: 10,
+                output_tokens: 5,
+                metered_cost_usd: 0.01,
+                succeeded: true,
+                timestamp_ms: crate::now_millis(),
+            },
+        )
+        .unwrap();
+    }
+    let mut st = build_sanitized_goshdos_23x_state_fixture(
+        "01a27391-37f6-755f-bcda-10a03cba1dc3",
+        &env.workspace,
+        &env.agent_dir,
+    );
+    for i in 0..257u32 {
+        st.record_reconciled_decision_attempt(&format!("dec-4mib-{i:03}"));
+    }
+    let big_val = "f:".to_owned() + &"a".repeat(512);
+    for i in 0..8_500usize {
+        let p = format!("bulk/dir_{:02}/artifact_{i:05}.dat", i % 50);
+        st.git_state
+            .provenance
+            .baseline_dirty
+            .insert(p.clone(), big_val.clone());
+        st.git_state.provenance.agent_owned_paths.insert(p);
+    }
+    assert!(
+        serde_json::to_vec(&st).unwrap().len() > 4 * 1024 * 1024,
+        "precondition: fixture must exceed 4 MiB before provenance overflow compaction"
+    );
+    save_workspace_state(&env.agent_dir, &env.workspace, &mut st)
+        .expect("> 4 MiB Git provenance must compact cleanly under 4 MiB");
+    let (reloaded, warn) = load_workspace_state(&env.agent_dir, &env.workspace);
+    assert!(warn.is_none());
+    assert!(reloaded.git_state.provenance.provenance_overflow);
+    assert_eq!(reloaded.reconciled_decision_attempt_ids.len(), 257);
+    assert_eq!(reloaded.audit_findings.len(), 31);
+
+    // Part B: Attempting to overwrite a valid disk state with an un-compactable > 4 MiB payload
+    // MUST refuse cleanly (`BeforePublish`) leaving the existing disk state untouched!
+    let prev_bytes = fs::read(crate::auto_lifecycle::workspace_state_path(
+        &env.agent_dir,
+        &env.workspace,
+    ))
+    .unwrap();
+    let mut bad = reloaded.clone();
+    bad.original_objective = "Q".repeat(4 * 1024 * 1024 + 2048);
+    let err = save_workspace_state(&env.agent_dir, &env.workspace, &mut bad)
+        .expect_err("un-compactable > 4 MiB payload MUST be refused");
+    assert!(
+        err.contains("4194304") || err.contains("safety limit"),
+        "expected 4 MiB safety limit refusal, got: {err}"
+    );
+    let after_bytes = fs::read(crate::auto_lifecycle::workspace_state_path(
+        &env.agent_dir,
+        &env.workspace,
+    ))
+    .unwrap();
+    assert_eq!(
+        prev_bytes, after_bytes,
+        "refused > 4 MiB write MUST leave prior committed disk state completely untouched"
     );
 }

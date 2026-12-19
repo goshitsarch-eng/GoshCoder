@@ -10892,6 +10892,7 @@ struct StateSpillAndCompactOutcome {
     compacted_exec_ids: Option<VecDeque<String>>,
     compacted_sum_ids: Option<VecDeque<String>>,
     compacted_dec_ids: Option<VecDeque<String>>,
+    compacted_adv_ids: Option<VecDeque<String>>,
 }
 
 #[inline(never)]
@@ -11234,13 +11235,17 @@ fn compact_oversized_workspace_state(
             &keep,
             256,
         );
+        out.compacted_adv_ids = Some(bounded.reconciled_advisor_event_ids.clone());
     }
-    let bytes = serde_json::to_vec_pretty(bounded)
+    let mut bytes = serde_json::to_vec_pretty(bounded)
         .map_err(|e| format!("serialize bounded Auto Mode state: {e}"))?;
+    if bytes.len() >= STATE_PREFERRED_MAX_BYTES {
+        bytes = serde_json::to_vec(bounded)
+            .map_err(|e| format!("serialize compact bounded Auto Mode state: {e}"))?;
+    }
     if bytes.len() > MAX_STATE_FILE_BYTES {
         return Err(format!(
-            "refusing to write Auto Mode state exceeding {} bytes ({} bytes) without discarding required accounting recovery identities",
-            MAX_STATE_FILE_BYTES,
+            "refusing to write Auto Mode state exceeding {MAX_STATE_FILE_BYTES}-byte safety limit ({} bytes) without discarding required accounting or mission state",
             bytes.len()
         ));
     }
@@ -11374,228 +11379,17 @@ fn write_publish_intent_fence_synced(
     Ok(())
 }
 
-/// R39-P1-09: Post-serialization complete-state byte-budget enforcement keeping serialized
-/// `auto_state.json` strictly `< 64 KiB` (`STATE_SOFT_TARGET_BYTES`) even when narrative decision
-/// history rationales or archived lists grow large, WITHOUT discarding authoritative lifecycle,
-/// audit, budget, recovery, or billing-digest invariants!
-const STATE_HARD_TARGET_BYTES: usize = 64 * 1024;
-
-fn enforce_complete_64kib_state_budget(
-    sanitized_state: &mut PersistedAutoState,
-    bytes: &mut Vec<u8>,
-) -> Result<(), String> {
-    if bytes.len() < STATE_HARD_TARGET_BYTES {
-        return Ok(());
-    }
-    // Step 1: Compact JSON encoding (zero data loss; saves ~25-35% whitespace).
-    *bytes = serde_json::to_vec(sanitized_state)
-        .map_err(|e| format!("serialize compact Auto Mode state: {e}"))?;
-    if bytes.len() < STATE_HARD_TARGET_BYTES {
-        return Ok(());
-    }
-    // Step 2: Truncate verbose narrative rationales on older decision history entries (> 160 chars),
-    // keeping the most recent 16 entries and any legacy 2.3.2 recovery markers intact.
-    let hist_len = sanitized_state.history.len();
-    for (idx, entry) in sanitized_state.history.iter_mut().enumerate() {
-        let keep_full = idx.saturating_add(16) >= hist_len
-            || entry
-                .policy_outcome
-                .eq_ignore_ascii_case("paused-low-confidence");
-        if !keep_full && entry.rationale.len() > 160 {
-            let mut end = 160usize;
-            while end > 0 && !entry.rationale.is_char_boundary(end) {
-                end -= 1;
-            }
-            entry.rationale.truncate(end);
-            entry.rationale.push_str("...");
-        }
-    }
-    *bytes = serde_json::to_vec(sanitized_state)
-        .map_err(|e| format!("serialize rationale-compacted Auto Mode state: {e}"))?;
-    if bytes.len() < STATE_HARD_TARGET_BYTES {
-        return Ok(());
-    }
-    // Step 3: Trim oldest non-legacy history entries until strictly < 64 KiB (preserving at least
-    // the newest 16 entries AND any legacy `paused-low-confidence` recovery anchor).
-    while bytes.len() >= STATE_HARD_TARGET_BYTES && sanitized_state.history.len() > 16 {
-        let remove_idx = sanitized_state
-            .history
-            .iter()
-            .enumerate()
-            .take(sanitized_state.history.len().saturating_sub(16))
-            .find(|(_, e)| {
-                !e.policy_outcome
-                    .eq_ignore_ascii_case("paused-low-confidence")
-            })
-            .map(|(i, _)| i);
-        let Some(idx) = remove_idx else {
-            break;
-        };
-        sanitized_state.history.remove(idx);
-        if sanitized_state.history.len().is_multiple_of(8) || sanitized_state.history.len() <= 24 {
-            *bytes = serde_json::to_vec(sanitized_state)
-                .map_err(|e| format!("serialize history-trimmed Auto Mode state: {e}"))?;
-        }
-    }
-    *bytes = serde_json::to_vec(sanitized_state)
-        .map_err(|e| format!("serialize final bounded Auto Mode state: {e}"))?;
-    if bytes.len() < STATE_HARD_TARGET_BYTES {
-        return Ok(());
-    }
-    // Step 4: If even the newest 16 rationales exceed 64 KiB, cap their narrative fields at 200
-    // chars, trim older archived session metadata (> 32), and trim non-legacy history further down
-    // to 4 if still above 64 KiB.
-    for entry in &mut sanitized_state.history {
-        for field in [
-            &mut entry.rationale,
-            &mut entry.jev_recommendation,
-            &mut entry.budget_note,
-        ] {
-            if field.len() > 200 {
-                let mut end = 200usize;
-                while end > 0 && !field.is_char_boundary(end) {
-                    end -= 1;
-                }
-                field.truncate(end);
-                field.push_str("...");
-            }
-        }
-    }
-    while sanitized_state.archived_sessions.len() > 32 {
-        sanitized_state.archived_sessions.pop_front();
-    }
-    *bytes = serde_json::to_vec(sanitized_state)
-        .map_err(|e| format!("serialize archive-trimmed Auto Mode state: {e}"))?;
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
-        while bytes.len() >= STATE_HARD_TARGET_BYTES && sanitized_state.history.len() > 4 {
-            let remove_idx = sanitized_state
-                .history
-                .iter()
-                .enumerate()
-                .take(sanitized_state.history.len().saturating_sub(4))
-                .find(|(_, e)| {
-                    !e.policy_outcome
-                        .eq_ignore_ascii_case("paused-low-confidence")
-                })
-                .map(|(i, _)| i);
-            let Some(idx) = remove_idx else {
-                break;
-            };
-            sanitized_state.history.remove(idx);
-            *bytes = serde_json::to_vec(sanitized_state)
-                .map_err(|e| format!("serialize compact-history Auto Mode state: {e}"))?;
-        }
-    }
-    // Step 5 (R40-P1-05 + R42B-9A): Trim non-authoritative archived session metadata (32 -> 8),
-    // then trim HISTORICAL resolved `audit_findings` (strictly completed prior audits — NEVER
-    // dropping unresolved findings OR active-audit findings!) and `archived_audit_attempts`
-    // BEFORE clearing the last 8 `archived_sessions` (preserving Ralph mission lineage whenever
-    // possible!).
-    if bytes.len() >= STATE_HARD_TARGET_BYTES && sanitized_state.archived_sessions.len() > 8 {
-        while sanitized_state.archived_sessions.len() > 8 {
-            sanitized_state.archived_sessions.pop_front();
-        }
-        *bytes = serde_json::to_vec(sanitized_state)
-            .map_err(|e| format!("serialize compact-archive-8 Auto Mode state: {e}"))?;
-    }
-    // Step 6a (R41/F9-1 + R42B-9A): Trim HISTORICAL resolved `audit_findings` belonging strictly
-    // to completed prior audits and older `archived_audit_attempts`.
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
-        let active_aid = sanitized_state
-            .active_audit
-            .as_ref()
-            .map(|a| a.audit_id.clone());
-        let is_historical_resolved = |f: &AuditFinding| -> bool {
-            f.resolved
-                && active_aid
-                    .as_deref()
-                    .is_none_or(|aid| aid != f.audit_id.as_str())
-        };
-        let hist_count = sanitized_state
-            .audit_findings
-            .iter()
-            .filter(|f| is_historical_resolved(f))
-            .count();
-        if hist_count > 16 {
-            let mut drop_n = hist_count - 16;
-            sanitized_state.audit_findings.retain(|f| {
-                if drop_n > 0 && is_historical_resolved(f) {
-                    drop_n -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            *bytes = serde_json::to_vec(sanitized_state)
-                .map_err(|e| format!("serialize findings-trimmed Auto Mode state: {e}"))?;
-        }
-        if bytes.len() >= STATE_HARD_TARGET_BYTES {
-            let before = sanitized_state.audit_findings.len();
-            sanitized_state
-                .audit_findings
-                .retain(|f| !is_historical_resolved(f));
-            if sanitized_state.audit_findings.len() < before {
-                *bytes = serde_json::to_vec(sanitized_state)
-                    .map_err(|e| format!("serialize findings-compacted Auto Mode state: {e}"))?;
-            }
-        }
-    }
-    if bytes.len() >= STATE_HARD_TARGET_BYTES && sanitized_state.archived_audit_attempts.len() > 8 {
-        while sanitized_state.archived_audit_attempts.len() > 8 {
-            sanitized_state.archived_audit_attempts.pop_front();
-        }
-        *bytes = serde_json::to_vec(sanitized_state)
-            .map_err(|e| format!("serialize audit-attempts-8 Auto Mode state: {e}"))?;
-    }
-    if bytes.len() >= STATE_HARD_TARGET_BYTES && !sanitized_state.archived_audit_attempts.is_empty()
-    {
-        sanitized_state.archived_audit_attempts.clear();
-        *bytes = serde_json::to_vec(sanitized_state)
-            .map_err(|e| format!("serialize audit-attempts-0 Auto Mode state: {e}"))?;
-    }
-    // Step 6b (R42B-9A): Only clear the last 8 `archived_sessions` if STILL >= 64 KiB after
-    // trimming historical resolved findings and archived audit attempts.
-    if bytes.len() >= STATE_HARD_TARGET_BYTES && !sanitized_state.archived_sessions.is_empty() {
-        sanitized_state.archived_sessions.clear();
-        *bytes = serde_json::to_vec(sanitized_state)
-            .map_err(|e| format!("serialize compact-archive-0 Auto Mode state: {e}"))?;
-    }
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
-        let mut trimmed_narrative = false;
-        if let Some(ref mut ho) = sanitized_state.last_handover
-            && ho.narrative.take().is_some()
-        {
-            trimmed_narrative = true;
-        }
-        for res_opt in [
-            &mut sanitized_state.last_audit_result,
-            &mut sanitized_state.audit_stage1_result,
-        ] {
-            if let Some(res) = res_opt
-                && res.raw_narrative_excerpt.len() > 256
-            {
-                let mut end = 256usize;
-                while end > 0 && !res.raw_narrative_excerpt.is_char_boundary(end) {
-                    end -= 1;
-                }
-                res.raw_narrative_excerpt.truncate(end);
-                res.raw_narrative_excerpt.push_str("...");
-                trimmed_narrative = true;
-            }
-        }
-        if sanitized_state.processed_event_ids.len() > 64 {
-            while sanitized_state.processed_event_ids.len() > 64 {
-                sanitized_state.processed_event_ids.pop_front();
-            }
-            trimmed_narrative = true;
-        }
-        if trimmed_narrative {
-            *bytes = serde_json::to_vec(sanitized_state)
-                .map_err(|e| format!("serialize narrative-trimmed Auto Mode state: {e}"))?;
-        }
-    }
-    Ok(())
-}
+/// Preferred serialized workspace-state size (64 KiB).
+///
+/// Crossing this soft threshold triggers strictly lossless size reduction:
+/// spilling remaining inline billing digests to the integrity-verified sidecar
+/// ledger, externalizing configuration recovery payloads and settings snapshots
+/// to SHA-256-verified sidecar blobs, and switching from pretty-printed to compact
+/// JSON encoding. Legitimate long-running mission states above 64 KiB are preserved
+/// intact without silent truncation or discarding of authoritative state, up to the
+/// mandatory [`MAX_STATE_FILE_BYTES`] (4 MiB) safety limit enforced symmetrically
+/// on both load and write.
+const STATE_PREFERRED_MAX_BYTES: usize = 64 * 1024;
 
 #[inline(never)]
 pub fn save_workspace_state(
@@ -11652,9 +11446,10 @@ pub fn save_workspace_state_detailed(
     save_workspace_state_detailed_for_owner(agent_dir, workspace_root, state, 0)
 }
 
-/// R37-P0-10 + R39-P0-01 + R39-P0-03 + R39-P1-09: Ownership-verified, write-ahead-fenced,
-/// 64 KiB-bounded transactional persistence separating pre-publication failure from post-rename
-/// parent-directory durability uncertainty.
+/// R37-P0-10 + R39-P0-01 + R39-P0-03: Ownership-verified, write-ahead-fenced,
+/// transactional persistence using lossless optimization past [`STATE_PREFERRED_MAX_BYTES`]
+/// (64 KiB) and enforcing the mandatory [`MAX_STATE_FILE_BYTES`] (4 MiB) safety limit,
+/// separating pre-publication failure from post-rename parent-directory durability uncertainty.
 #[inline(never)]
 pub fn save_workspace_state_detailed_for_owner(
     agent_dir: &Path,
@@ -11896,32 +11691,30 @@ fn save_workspace_state_detailed_for_owner_inner(
             };
         }
     }
-    // R39-P1-09 + R40-P1-05: Enforce a HARD `< 64 KiB` serialized workspace-state bound across
-    // ALL authoritative recovery payloads, billing ledgers, archived sessions, and history:
-    // 1. Externalize remaining config recovery payloads & snapshots to SHA-256 sidecar blobs.
-    // 2. Compact narrative rationales, history, and archived sessions.
-    // 3. Compact oversized Git provenance if still >= 64 KiB.
-    // 4. Refuse cleanly (`BeforePublish`) if STILL >= 64 KiB so oversized state is NEVER committed!
-    let mut compacted_narrative_state = false;
-    let mut compacted_provenance_state = false;
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
-        match externalize_config_recovery_payloads(agent_dir, sanitized_state.as_mut(), true) {
-            Ok(true) => {
-                bytes = serde_json::to_vec(sanitized_state.as_ref()).map_err(|e| {
-                    SaveWorkspaceStateError::BeforePublish(format!(
-                        "serialize blob-externalized Auto Mode state: {e}"
-                    ))
-                })?;
-            }
-            Ok(false) => {}
-            Err(err) => return Err(SaveWorkspaceStateError::BeforePublish(err)),
+    // Preferred serialized-state target (`STATE_PREFERRED_MAX_BYTES`, 64 KiB):
+    // apply strictly lossless size reductions ONLY — externalizing remaining config recovery
+    // payloads/snapshots to SHA-256-verified sidecar blobs and switching from pretty-printed
+    // to compact JSON. Never silently truncate or discard authoritative mission, audit,
+    // handover, history, session, or Git provenance data to chase a 64 KiB target.
+    if bytes.len() >= STATE_PREFERRED_MAX_BYTES {
+        if let Err(err) =
+            externalize_config_recovery_payloads(agent_dir, sanitized_state.as_mut(), true)
+        {
+            return Err(SaveWorkspaceStateError::BeforePublish(err));
         }
+        bytes = serde_json::to_vec(sanitized_state.as_ref()).map_err(|e| {
+            SaveWorkspaceStateError::BeforePublish(format!(
+                "serialize compact Auto Mode state: {e}"
+            ))
+        })?;
     }
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
-        enforce_complete_64kib_state_budget(sanitized_state.as_mut(), &mut bytes)
-            .map_err(SaveWorkspaceStateError::BeforePublish)?;
-        compacted_narrative_state = true;
-    }
+    // Mandatory safety limit (`MAX_STATE_FILE_BYTES`, 4 MiB, symmetric with load & CAS):
+    // if serialized state STILL exceeds 4 MiB after lossless billing spill, lossless config-blob
+    // externalization, and compact JSON encoding, run bounded Git provenance overflow compaction
+    // (which explicitly sets `provenance_overflow = true` so Git gates fail closed until recovered),
+    // and refuse cleanly (`BeforePublish`) if still above 4 MiB so an unreadable oversized file is
+    // never written and authoritative mission/audit/accounting data is never silently discarded.
+    let mut compacted_provenance_state = false;
     let has_git_provenance = !sanitized_state
         .git_state
         .provenance
@@ -11947,7 +11740,7 @@ fn save_workspace_state_detailed_for_owner_inner(
             .provenance
             .ambiguous_paths
             .is_empty();
-    if bytes.len() >= STATE_HARD_TARGET_BYTES && has_git_provenance {
+    if bytes.len() > MAX_STATE_FILE_BYTES && has_git_provenance {
         match compact_oversized_workspace_state(
             agent_dir,
             workspace_root,
@@ -11955,27 +11748,18 @@ fn save_workspace_state_detailed_for_owner_inner(
             next_revision,
             &mut outcome,
         ) {
-            Ok(_) => {
+            Ok(compacted_bytes) => {
                 compacted_provenance_state = true;
-                bytes = serde_json::to_vec(sanitized_state.as_ref()).map_err(|e| {
-                    SaveWorkspaceStateError::BeforePublish(format!(
-                        "serialize provenance-compacted Auto Mode state: {e}"
-                    ))
-                })?;
-                if bytes.len() >= STATE_HARD_TARGET_BYTES {
-                    enforce_complete_64kib_state_budget(sanitized_state.as_mut(), &mut bytes)
-                        .map_err(SaveWorkspaceStateError::BeforePublish)?;
-                    compacted_narrative_state = true;
-                }
+                bytes = compacted_bytes;
             }
             Err(err) => {
                 return Err(SaveWorkspaceStateError::BeforePublish(err));
             }
         }
     }
-    if bytes.len() >= STATE_HARD_TARGET_BYTES {
+    if bytes.len() > MAX_STATE_FILE_BYTES {
         return Err(SaveWorkspaceStateError::BeforePublish(format!(
-            "refusing to persist Auto Mode workspace state exceeding {STATE_HARD_TARGET_BYTES}-byte hard bound ({} bytes after bounded externalization and compaction)",
+            "refusing to persist Auto Mode workspace state exceeding {MAX_STATE_FILE_BYTES}-byte safety limit ({} bytes after lossless externalization and overflow compaction)",
             bytes.len()
         )));
     }
@@ -12009,15 +11793,8 @@ fn save_workspace_state_detailed_for_owner_inner(
             if let Some(ids) = outcome.compacted_dec_ids {
                 state.reconciled_decision_attempt_ids = ids;
             }
-            if compacted_narrative_state {
-                state.history = sanitized_state.history.clone();
-                state.archived_sessions = sanitized_state.archived_sessions.clone();
-                state.audit_findings = sanitized_state.audit_findings.clone();
-                state.archived_audit_attempts = sanitized_state.archived_audit_attempts.clone();
-                state.processed_event_ids = sanitized_state.processed_event_ids.clone();
-                state.last_handover = sanitized_state.last_handover.clone();
-                state.last_audit_result = sanitized_state.last_audit_result.clone();
-                state.audit_stage1_result = sanitized_state.audit_stage1_result.clone();
+            if let Some(ids) = outcome.compacted_adv_ids {
+                state.reconciled_advisor_event_ids = ids;
             }
             if compacted_provenance_state {
                 state.git_state.provenance = sanitized_state.git_state.provenance.clone();

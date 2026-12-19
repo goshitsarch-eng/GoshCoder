@@ -3,6 +3,23 @@
 All notable changes to GoshCoder are documented in this file.
 For detailed technical handoff notes and earlier release history back to `0.7.0`, see [`CONTINUE.md`](CONTINUE.md) and [`docs/reference.md`](docs/reference.md).
 
+## [2.4.1] - 2026-12-19
+
+Targeted maintenance hotfix resolving the `2.4.0` workspace-state persistence regression that blocked resumption of legitimate long-running production missions (such as GoshDOS at Ralph iteration `16/50`, `370,484` bytes on disk) due to an inappropriate 64 KiB hard write refusal and destructive pre-write trimming.
+
+### Fixed
+
+- **Preferred vs. Mandatory Workspace-State Size Limits (`src/auto_lifecycle.rs`):**
+  - Replaced the `2.4.0` hard `65,536`-byte write refusal (`STATE_HARD_TARGET_BYTES`) and destructive `enforce_complete_64kib_state_budget` truncation/pruning pass with a clean separation between a **64 KiB preferred size (`STATE_PREFERRED_MAX_BYTES`)** and the **4 MiB mandatory safety limit (`MAX_STATE_FILE_BYTES`)** enforced symmetrically across load, CAS revision checks, and write.
+  - Crossing 56–64 KiB now applies **strictly lossless** optimizations only: spilling inline billing digests and sequenced executor identities into the integrity-verified `billing-digests-<hex>.jsonl` sidecar ledger, compacting only ledger-covered recent-ID caches, externalizing configuration recovery payloads and snapshots to SHA-256-verified `cfg-blobs/` sidecar files, and switching from pretty-printed to compact JSON.
+  - Preserves all authoritative mission state verbatim without silent truncation or discarding: `auditFindings`, `lastAuditResult` (including `confirmedFindings`, `resolutionEvidence`, `advisorApproval`, and `rawNarrativeExcerpt`), `history`, `archivedSessions`, `archivedAuditAttempts`, `lastHandover` (both `authoritative` and `narrative`), `backgroundJobs`, `budgets`, `processedEventIds`, `overrideState`, `originalObjective`, Ralph ownership/iteration state, and `gitState.provenance` (which now overflows only above the mandatory 4 MiB safety limit rather than 64 KiB).
+  - Preserves all existing `2.4.0` durability, monotonic CAS `state_revision`, write-ahead publish-intent durability fence, interrupted-migration recovery, and exactly-once accounting guarantees.
+
+### Verification
+
+- **Real Production Regression & Native Windows Acceptance:** Reproduced the exact `2.4.0` failures (`refusing to persist Auto Mode workspace state exceeding 65536-byte hard bound`, `advisor usage accounting persistence failed`, `failed persisting executor watermark`, `/auto resume` stuck paused) on an isolated, sanitized copy of the actual production GoshDOS state (`370,484` bytes) with the released `v2.4.0` binary, and verified `v2.4.1` migrates cleanly (`375,185 B -> 355,050 B` compact JSON), persists advisor accounting and executor watermarks across restarts and `transcript_reset`, resumes Ralph loop `goshdos-next` at iteration `16/50`, recovers cleanly from interrupted durability-fenced migrations, and preserves all 31 `auditFindings`, `lastAuditResult` (`audit-1-6`, 14 `confirmedFindings`, advisor approval `#36`), 33 `history` entries, 17 `backgroundJobs`, 6 `archivedSessions`, `lastHandover`, and exact `$9.538298` metered spend (`~$90.46` remaining task budget) byte-for-byte without touching the original production state or installed binary.
+- **Automated Regression Suite (`src/v240_tests.rs`):** Added targeted `v241_` regression coverage for legitimate long-running states above 64 KiB, 128 KiB, 512 KiB, and 1 MiB, production GoshDOS-shaped migration + advisor/executor accounting + restart continuation, pre-rename and post-rename interrupted migration durability-fence recovery, and mandatory 4 MiB safety limit Git overflow compaction + refusal, verified alongside `cargo fmt`, `cargo clippy -D warnings`, `cargo audit`, and full cross-platform CI.
+
 ## [2.4.0] - 2026-12-18
 
 Major release delivering interactive configuration, capability-driven engineering team presets & portable configs, deterministic automated Git checkpointing & verified remote publication, intelligent limit-respecting subscription/provider failover, and persistent Mission Scope & Roadmap Authorization — while preserving the entire Tiered AI Engineering (TAIE) architecture and all `2.3.1`–`2.3.6` lifecycle reliability guarantees.
