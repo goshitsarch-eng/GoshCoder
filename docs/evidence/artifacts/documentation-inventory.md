@@ -51,7 +51,7 @@ The review inspected the Rust source, tests, configuration schema, CI workflows,
 
 ## Final validation
 
-The final GoshDocs check reports zero errors, warnings, or suggestions across 12 documentation files. Required coverage is 2 of 2 and recommended coverage is 5 of 5. All 203 baseline entries are resolved, and no baseline entries remain active. `goshdocs check --strict` also passes, and `goshdocs evidence check` validates the evidence records and artifact references.
+The final GoshDocs check reports zero errors, warnings, or suggestions across 13 documentation files. Required coverage is 2 of 2 and recommended coverage is 5 of 5. All 203 baseline entries are resolved, and no baseline entries remain active. `goshdocs check --strict` also passes, and `goshdocs evidence check` validates the evidence records and artifact references.
 
 The evidence records distinguish source inspection, documentation validation, screenshot inventory, and test execution. Raw outputs are in `artifacts/goshdocs-scan.txt`, `artifacts/goshdocs-check.txt`, and `artifacts/cargo-test.txt`.
 

@@ -1,0 +1,21 @@
+Command: $env:RUST_MIN_STACK='16777216'; cargo test --locked --all-targets
+Environment: Windows 11, Rust 1.100.1, CI stack setting
+Result: INCOMPLETE / FAILING TESTS OBSERVED
+
+The CI stack setting eliminated the initial STATUS_STACK_OVERFLOW. The run
+continued until it was terminated to avoid the 85-minute
+s41_extended_stress_100_complete_engineering_cycles_measured_events test.
+Before termination, these tests reported FAILED:
+
+- advisor_runtime::tests::arbitration_cancellation_stops_cleanly_with_no_followup_turn
+- v240_tests::round28_p0_p1_p2_hardening_regressions
+
+The run also showed that two tests which failed in the initial run,
+round18_p0_p1_hardening_regressions and round31_p0_p1_p2_hardening_regressions,
+passed in this run. This variation must be considered when interpreting the
+final suite result; it is not proof of a deterministic product defect or of a
+clean suite.
+
+A complete run was then started with only the 85-minute s41 stress test
+excluded. The final result is recorded in cargo-test.txt and
+cargo-tests.evidence.yaml. This file must not be cited as a passing run.

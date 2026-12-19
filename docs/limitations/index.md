@@ -8,7 +8,7 @@ This document covers GoshCoder 2.4.1 as represented by the current source tree a
 
 ### Provider and model availability
 
-The catalog contains 43 non-agent API, gateway, and decision-provider definitions and 11 external coding-agent providers. A catalog entry is not a guarantee that an account can use a particular model. Availability depends on the vendor, region, subscription, gateway routing, account policy, and installed agent version. Live provider behavior is not exercised by the ordinary test suite.
+The catalog contains 42 model API and gateway providers, the TypeSafe decision provider, and 11 external coding-agent providers. A catalog entry is not a guarantee that an account can use a particular model. Availability depends on the vendor, region, subscription, gateway routing, account policy, and installed agent version. Live provider behavior is not exercised by the ordinary test suite.
 
 GoshCoder does not sign in to Claude, ChatGPT, GitHub Copilot, Grok, Kimi, Muse, or other subscriptions directly. Those subscriptions are used through the vendor's own CLI. If a vendor changes its CLI protocol, authentication flow, or automation terms, the corresponding integration may stop working until GoshCoder is updated.
 

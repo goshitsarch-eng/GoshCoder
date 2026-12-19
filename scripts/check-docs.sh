@@ -35,6 +35,7 @@ grep -q "^## \[$version\]" CHANGELOG.md || {
 
 goshdocs check
 goshdocs evidence check
+"$python_bin" scripts/check_doc_examples.py
 
 handbook_tmp=$(mktemp)
 trap 'rm -f "$handbook_tmp"' EXIT HUP INT TERM

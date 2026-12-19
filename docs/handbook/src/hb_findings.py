@@ -28,7 +28,7 @@ FINDINGS = [
 
 ("F-04", "Medium", "<code>cargo audit</code> fails: rustls 0.23.43 is affected by RUSTSEC-2026-0285",
  "Dependencies, CI lint job, release verify step", "build security", "all", "runtime",
- f"Running <code>cargo audit</code> (cargo-audit 0.22.2, 1,295 advisories, {META['audit_date']}) on the lockfile reported <code>rustls 0.23.43 — TLS 1.3 handshake messages incorrectly accepted across encryption level boundaries — RUSTSEC-2026-0285, severity 5.3 (medium), solution: upgrade to &gt;=0.23.45</code> and exited 1. {S('.cargo/audit.toml')} ignores only RUSTSEC-2023-0071.",
+ f"Running <code>cargo audit</code> (cargo-audit 0.22.2, 1,295 advisories, {META['audit_date']}) on the lockfile reported <code>rustls 0.23.43: TLS 1.3 handshake messages incorrectly accepted across encryption level boundaries: RUSTSEC-2026-0285, severity 5.3 (medium), solution: upgrade to &gt;=0.23.45</code> and exited 1. {S('.cargo/audit.toml')} ignores only RUSTSEC-2023-0071.",
  "rustls is the TLS stack for every provider request. CI's <code>cargo audit</code> step, <code>make vuln</code> (when cargo-audit is installed) and the release workflow's verify step fail until the lockfile moves.",
  "<code>cargo install cargo-audit --locked &amp;&amp; cargo audit</code> in the repository.",
  "Run <code>cargo update -p rustls</code> to 0.23.45 or later, re-run the gate, and cut a patch release."),

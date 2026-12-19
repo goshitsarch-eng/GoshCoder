@@ -19,6 +19,8 @@ Auto Mode also preserves user authority. `/auto pause`, `/auto override`, `/auto
 
 ## First-time setup
 
+Obtain API credentials from the relevant provider's account console before starting. Decision-engine and summarizer calls are metered API usage even when your executor uses a subscription-backed coding agent; they are separate services with separate billing. The wizard can help select models, but it cannot create provider accounts.
+
 ### 1. Choose a decision provider
 
 GoshCoder supports TypeSafe Direct and OpenRouter decision surfaces:
@@ -70,6 +72,8 @@ goshcoder auto profiles list
 ```
 
 Use model names that your configured providers actually offer. GoshCoder rejects unsupported reasoning levels and invalid role combinations instead of silently choosing a different model.
+
+On Windows PowerShell, enter each command on one line. The backslashes in the examples are Unix shell line continuations.
 
 The six standard profile roles are:
 
@@ -130,13 +134,7 @@ Eight independent budget ledgers are available: executor, advisor, arbitrator, d
     "cooldownTurns": 4
   },
   "audit": {
-    "enabled": true,
-    "auditProfile": "audit",
-    "hardeningProfile": "hardening",
-    "returnProfile": "sustained",
-    "everyNRalphIterations": 25,
-    "everyNMinutes": 90,
-    "maxAuditsPerTask": 8
+    "enabled": false
   },
   "budgets": {
     "totalTask": {
@@ -172,14 +170,13 @@ Eight independent budget ledgers are available: executor, advisor, arbitrator, d
       "ralphReflectEvery": 5,
       "contextPolicy": "compact",
       "verificationRequired": true,
-      "fallbackProfiles": ["simple"],
       "allowBillingChangeOnFallback": false
     }
   }
 }
 ```
 
-The provider and model choices are illustrative. This example does not define a `simple` profile even though `sustained` lists it as a fallback; add and validate every referenced profile before use. `goshcoder config validate --json` reports unresolved references and invalid combinations.
+The provider and model choices are illustrative. This minimal example defines only the `sustained` profile and disables independent audits so it is self-contained. Before enabling audits, define compatible `audit` and `hardening` profiles and set their names in the `audit` block. `goshcoder config validate --json` reports unresolved references and invalid combinations.
 
 ## Safe initial evaluation
 
@@ -306,7 +303,7 @@ GoshCoder never force-pushes or rewrites published history. Remote divergence pa
 
 Failover classifies a failure before replacing a team. The classes include confirmed subscription exhaustion, temporary HTTP 429 rate limiting, service outage, expired or revoked authentication, unsupported model, provider model limit, network failure, metered budget exhaustion, and unknown.
 
-Temporary rate limits normally remain on the same provider with bounded exponential backoff and `Retry-After` handling. Team replacement is for failures that make the current role unavailable, not for every transient error.
+Failover is disabled by default. When enabled, temporary rate limits normally remain on the same provider with bounded exponential backoff and `Retry-After` handling. Team replacement is for failures that make the current role unavailable, not for every transient error.
 
 ```sh
 goshcoder failover status
@@ -325,11 +322,11 @@ Failover covers all five roles across all profiles. Self-review bans, provider-f
 | `prefer-subscription-with-authorized-metered` | Prefer subscription capacity but permit explicitly authorized metered fallback |
 | `any-authorized-within-budget` | Allow any authorized candidate within budget |
 
-Approvals stay bound to their original reviewer and content. An unavailable Advisor never triggers arbitration. Restoration policies include `restore-at-next-safe-checkpoint`, `restore-after-milestone`, and `retain-until-manual`, with anti-flapping hold windows.
+Approvals stay bound to their original reviewer and content. An unavailable Advisor never triggers arbitration. Restoration policies include `next-safe-checkpoint`, `after-current-milestone`, and `manual-only`, with anti-flapping hold windows.
 
 ## Mission scope and roadmap authorization
 
-Long missions need an authoritative distinction between approved phases and new work. Mission scope provides that boundary and survives restarts, context rotation, audits, hardening, failover, and Advisor replacement.
+Long missions need an authoritative distinction between approved phases and new work. No roadmap is authorized until you run `scope authorize`. Mission scope then provides that boundary and survives restarts, context rotation, audits, hardening, failover, and Advisor replacement.
 
 ```sh
 goshcoder scope authorize --roadmap ROADMAP.md \
@@ -378,9 +375,10 @@ When GoshCoder needs a decision, it presents the proposed work and why it is out
 goshcoder config validate --json
 goshcoder config backups
 goshcoder config rollback <backup-path>
+goshcoder config rollback <backup-path> --yes
 ```
 
-`/config abort` cancels a pending configuration activation. Saving or importing during active work defers activation to a safe checkpoint rather than resetting Ralph, audits, approvals, budgets, or usage history. If a durability recovery fence is reported, resolve it before applying new configuration.
+The first rollback command previews the restore; `--yes` applies it. `/config abort` cancels a pending configuration activation. Saving or importing during active work defers activation to a safe checkpoint rather than resetting Ralph, audits, approvals, budgets, or usage history. If a durability recovery fence is reported, resolve it before applying new configuration.
 
 ### Historical 2.3.x session recovery
 

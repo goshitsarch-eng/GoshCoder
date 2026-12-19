@@ -254,6 +254,7 @@ A replacement team can cover the executor, advisor, arbitrator, summarizer, and 
 Mission Scope separates approved roadmap progression from new scope:
 
 ```sh
+# On Windows PowerShell, enter the next command on one line without backslashes.
 goshcoder scope authorize --roadmap ROADMAP.md \
   --policy approved-roadmap-progression \
   --exclude "Do not add external network services"
@@ -298,6 +299,9 @@ The setup wizard is preferred for routine changes. For automation and review, `a
     "auth": "environment",
     "onFailure": "authoritative-state-only"
   },
+  "audit": {
+    "enabled": false
+  },
   "profiles": {
     "sustained": {
       "name": "sustained",
@@ -323,7 +327,7 @@ The setup wizard is preferred for routine changes. For automation and review, `a
 }
 ```
 
-This example is illustrative, not a recommended vendor combination. GoshCoder validates the configured models against your catalog and connected providers. Missing fields receive defaults, and unknown forward-compatible fields are preserved. A configuration with an unsupported future schema version is not loaded; GoshCoder falls back to safe Manual defaults and reports the problem.
+This example is illustrative, not a recommended vendor combination. It defines only the `sustained` profile and disables independent audits so it is self-contained. Before enabling audits, define compatible `audit` and `hardening` profiles. GoshCoder validates the configured models against your catalog and connected providers. Missing fields receive defaults, and unknown forward-compatible fields are preserved. A configuration with an unsupported future schema version is not loaded; GoshCoder falls back to safe Manual defaults and reports the problem.
 
 The [reference](reference.md#intelligent-auto-mode-typesafe-jev) documents the full schema, including rotation, audit, escalation, rate-limit recovery, Git, failover, and mission scope settings.
 
@@ -337,9 +341,10 @@ Configuration writes create timestamped backups. Inspect and restore them with:
 goshcoder config backups
 goshcoder config validate
 goshcoder config rollback <backup-path>
+goshcoder config rollback <backup-path> --yes
 ```
 
-A rollback also validates the resulting configuration. Exported configuration bundles deliberately exclude credentials, so importing one does not restore API keys or agent sign-ins.
+The first rollback command previews the restore. Add `--yes` to apply it. A rollback also validates the resulting configuration. Exported configuration bundles deliberately exclude credentials, so importing one does not restore API keys or agent sign-ins.
 
 To recover an interrupted Auto Mode transition, restart with `goshcoder -continue` and inspect `goshcoder auto status`. The write-ahead transaction journal either rolls back the uncommitted transition or completes adoption of an archived session. Do not delete state files while the runtime is active. The [Auto Mode recovery section](auto-mode-guide.md#recovery-and-troubleshooting) gives symptom-specific steps.
 

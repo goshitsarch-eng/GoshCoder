@@ -1,0 +1,25 @@
+Initial command: cargo test --locked --all-targets
+Environment: Windows 11, Rust 1.100.1, no RUST_MIN_STACK override
+Result: FAILED, exit code 1, test process terminated with 0xc00000fd
+(STATUS_STACK_OVERFLOW).
+
+Observed excerpt:
+
+thread 'v240_tests::round12_p0_p1_hardening_regressions' (23556) has overflowed its stack
+error: test failed, to rerun pass `--bin goshcoder`
+
+Caused by:
+  process didn't exit successfully: `C:\Users\Gosh\gosh-workspace\GoshCoder\target\debug\build\goshcoder/f61da4b5a8516cc4\out\goshcoder-f61da4b5a8516cc4.exe` (exit code: 0xc00000fd, STATUS_STACK_OVERFLOW)
+note: test exited abnormally; to see the full output pass --no-capture to the harness.
+
+Before the stack overflow, these tests reported FAILED:
+- advisor_runtime::tests::arbitration_cancellation_stops_cleanly_with_no_followup_turn
+- v240_tests::round18_p0_p1_hardening_regressions
+- v240_tests::round28_p0_p1_p2_hardening_regressions
+- v240_tests::round31_p0_p1_p2_hardening_regressions
+
+This was not a clean verification run. The repository CI sets
+RUST_MIN_STACK=16777216, so the verification run was repeated with that
+environment to match CI. The complete first-run output is retained in the
+session shell log; this file records the failure signature and the reason for
+the rerun. It must not be cited as evidence that the suite passes.

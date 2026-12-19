@@ -14,7 +14,7 @@ Method: direct inspection of the Rust source, build configuration, installer scr
 
 ## Provider and agent surface
 
-`src/catalog.rs` defines `PROVIDER_DEFINITIONS`. Inspection of that table found 43 non-agent API, gateway, and decision-provider definitions and 11 definitions with `AuthKind::Agent`. The agent IDs are:
+`src/catalog.rs` defines `PROVIDER_DEFINITIONS`. Inspection of that table found 54 definitions: 42 model API/gateway providers, the TypeSafe decision provider, and 11 definitions with `AuthKind::Agent`. The agent IDs are:
 
 | Agent provider | Implementation |
 | --- | --- |

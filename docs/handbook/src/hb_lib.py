@@ -466,7 +466,7 @@ JS = r"""
       var ol = doc.createElement('ol');
       hits.slice(0, 60).forEach(function(u){
         var li = doc.createElement('li'), a = doc.createElement('a'); a.href = '#' + u.id; a.textContent = titleOf(u);
-        var w = doc.createElement('span'); w.className = 'where'; w.textContent = ' — ' + chapterTitle(u);
+        var w = doc.createElement('span'); w.className = 'where'; w.textContent = ': ' + chapterTitle(u);
         li.appendChild(a); li.appendChild(w); ol.appendChild(li);
       });
       resultsEl.innerHTML = '<strong>Results</strong>' + (hits.length > 60 ? ' (first 60 shown)' : '');
@@ -542,8 +542,8 @@ def page(title, description, nav_html, filters_html, body_html, intro_html=""):
 <header class="topbar">
   <button class="btn" id="nav-toggle" type="button" aria-controls="side" aria-expanded="false">Contents</button>
   <span class="brand"><span class="g">GOSH</span><span class="c">CODER</span><span class="hb"> Handbook</span></span>
-  <span class="meta-pill">v{m['version']} · {m['revision']}</span>
-  <span class="meta-pill opt">Audited {m['audit_date']}</span>
+  <span class="meta-pill">v{m['current_version']}</span>
+  <span class="meta-pill opt">Historical audit: v{m['version']} · {m['revision']} · {m['audit_date']}</span>
   <span class="spacer"></span>
   <button class="btn" id="theme-toggle" type="button">Theme: auto</button>
   <button class="btn" id="print-btn" type="button">Print</button>
@@ -559,7 +559,7 @@ def page(title, description, nav_html, filters_html, body_html, intro_html=""):
 {filters_html}
 {body_html}
 <footer class="foot">
-<p>GoshCoder handbook for version {m['version']} (<code>{m['describe']}</code>, commit <code>{m['revision_full']}</code> on <code>{m['branch']}</code>). Audit and screenshots taken {m['audit_date']} on Linux with {m['toolchain']}. GoshCoder is MIT-licensed and a derivative of pi; see <a href="{REPO_ROOT}NOTICE">NOTICE</a> and <a href="{REPO_ROOT}LICENSE">LICENSE</a>.</p>
+<p>GoshCoder handbook for current version {m['current_version']}. The historical audit is <code>{m['describe']}</code> (commit <code>{m['revision_full']}</code> on <code>{m['branch']}</code>), with audit screenshots taken {m['audit_date']} on Linux with {m['toolchain']}. GoshCoder is MIT-licensed and a derivative of pi; see <a href="{REPO_ROOT}NOTICE">NOTICE</a> and <a href="{REPO_ROOT}LICENSE">LICENSE</a>.</p>
 </footer>
 </div>
 </main>

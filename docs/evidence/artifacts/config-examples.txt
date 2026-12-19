@@ -1,0 +1,2 @@
+docs/auto-mode-guide.md: block 1: valid schema v2 JSON; profiles=['sustained']; unresolved references=0
+docs/guide.md: block 1: valid schema v2 JSON; profiles=['sustained']; unresolved references=0

@@ -101,7 +101,9 @@ goshdocs check --strict
 sh scripts/check-docs.sh
 ```
 
-`check` validates structure, local links and anchors, image alternatives, editorial rules, and configured terminology. `scripts/check-docs.sh` additionally compares the Cargo version with the changelog and handbook metadata, then rebuilds the handbook and fails if the generated HTML changes. `evidence check` validates evidence metadata, state transitions, and artifact references. `--strict` treats warnings as blocking. The configured baseline records historical documentation debt so new findings remain visible without hiding the old ones.
+`check` validates structure, local links and anchors, image alternatives, editorial rules, and configured terminology. `scripts/check-docs.sh` additionally compares the Cargo version with the changelog and handbook metadata, then rebuilds the handbook and fails if the generated HTML changes.
+
+The generated handbook and its historical audit records are excluded from GoshDocs editorial checks in `.goshdocs.yaml`. Its build instead checks anchors, screenshot references, and duplicate IDs, and the source modules are reviewed separately for current-version accuracy. `evidence check` validates evidence metadata, state transitions, and artifact references. `--strict` treats warnings as blocking. The configured baseline records historical documentation debt so new findings remain visible without hiding the old ones.
 
 A documentation change should also be reviewed for factual accuracy against the implementation. GoshDocs cannot prove that a claim is true, that a command works in every environment, or that a screenshot reflects the running application.
 

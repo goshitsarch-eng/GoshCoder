@@ -81,9 +81,9 @@ def main():
     repo = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
     chapter_html = {cid: fn() for cid, _, fn, _ in CHAPTERS}
     intro = f"""<h1>GoshCoder Handbook</h1>
-<p class="lead">How GoshCoder {META['version']} is built, how it works and how to use it — with the results of a source and runtime audit of revision <code>{META['revision']}</code> ({META['audit_date']}).</p>"""
+<p class="lead">How GoshCoder {META['current_version']} is built, how it works and how to use it, with the historical source and runtime audit of revision <code>{META['revision']}</code> ({META['audit_date']}) kept separate from current behavior.</p>"""
     body = "\n".join(chapter_html[c] for c, *_ in CHAPTERS)
-    out = page("GoshCoder Handbook", f"User manual, architecture guide and audit for GoshCoder {META['version']} ({META['revision']}).",
+    out = page("GoshCoder Handbook", f"User manual, architecture guide and historical audit for GoshCoder {META['current_version']} (audit revision {META['revision']}).",
                build_nav(chapter_html), build_filters(), body, intro)
     path = os.path.join(repo, "docs", "handbook", "index.html")
     with open(path, "w", encoding="utf-8") as f:

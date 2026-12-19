@@ -10,7 +10,7 @@ The screenshot shows the 2.4.0 interface. Later maintenance releases may differ.
 
 GoshCoder supports two ways of reaching a model:
 
-1. Configure an API key, gateway, or ambient cloud credentials for one of 43 non-agent provider definitions. The catalog includes direct vendors, gateways such as OpenRouter and OmniRoute, Tailscale Aperture, and the TypeSafe decision provider.
+1. Configure an API key, gateway, or ambient cloud credentials for one of 42 model API and gateway providers. The catalog also includes TypeSafe for Auto Mode decisions and 11 external coding-agent providers.
 2. Select an installed coding agent and use its existing sign-in. GoshCoder drives Claude Code, Codex, Muse Code, GitHub Copilot CLI, Grok Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, and Antigravity as child processes.
 
 The second option keeps subscription credentials inside each vendor's own command line interface (CLI). GoshCoder does not sign in to those subscriptions itself. The only built-in subscription-style sign-in is `goshcoder auth login openrouter`, which uses OpenRouter's flow to create an ordinary metered OpenRouter API key.
