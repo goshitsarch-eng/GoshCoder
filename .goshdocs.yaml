@@ -1,0 +1,66 @@
+schema_version: "1"
+standard_version: "1.0"
+profile: cli
+
+# Existing GoshCoder files are mapped to GoshDocs types. Do not move files
+# to fit the tool. Types with no existing file keep their planned location
+# so the gap stays visible in every check.
+documentation:
+  readme: README.md
+  user: docs/guide.md
+  technical: docs/reference.md
+  releases: CHANGELOG.md
+  testing: docs/testing
+  evidence: docs/evidence
+  limitations: docs/limitations
+  api: docs/api
+  operations: docs/operations
+  security: SECURITY.md
+  contributing: CONTRIBUTING.md
+
+validation:
+  editorial: true
+  structure: true
+  links: true
+  evidence: true
+  fail_on: error
+
+terminology:
+  terms:
+    - preferred: GoshCoder
+      variants:
+        - Gosh Coder
+        - gosh coder
+      case_sensitive: false
+      whole_word: true
+    - preferred: GoshDocs
+      variants:
+        - Gosh Docs
+        - gosh docs
+      case_sensitive: false
+      whole_word: true
+
+rules: {}
+
+exceptions: []
+
+# Excluded paths are not product documentation:
+# - CONTINUE.md is the maintainer handoff record, not a user manual.
+# - data/catalog_sources.md is an evidence record for bundled catalog data.
+# - docs/handbook is the generated HTML handbook and its build sources.
+# - tests holds fixtures. target is Rust build output.
+exclude:
+  - .git
+  - .opencode
+  - .agents
+  - node_modules
+  - vendor
+  - dist
+  - build
+  - target
+  - tests
+  - data
+  - docs/handbook
+  - CONTINUE.md
+
+baseline: ".goshdocs-baseline.json"

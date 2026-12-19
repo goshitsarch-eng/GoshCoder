@@ -1,0 +1,1427 @@
+{
+  "version": "1",
+  "created_at": "2026-12-19T19:09:40.256233Z",
+  "entries": [
+    {
+      "fingerprint": "e122482cfa41d1f1e8a137ae069078188c434c5648aec74a32c882e0d3dfd72e",
+      "rule_id": "GD-STRUCT-002",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Missing required section: Summary."
+    },
+    {
+      "fingerprint": "a8a9abe236127d7e5bb46119a9097fd6eb3146e39d938c044aa8c042388d0869",
+      "rule_id": "GD-STRUCT-002",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Missing required section: Known issues."
+    },
+    {
+      "fingerprint": "692cceea843dd7bb106a5aed7ea2982c89f03b826f212dfd7da2d4056a502f5c",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4956ca85f0f4e703fc5555eb065af9d8ff6fd2d5a174d09524b334061d70f1e3",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1b8f830646f5aa4eb4552ff666b8390374ac4cd5d13c8ced617523ea6d3549ed",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "606b2b087d16b2e4520eda9afd1db3dc0930f3fb84054d5d4e436202d4369220",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c2368784ef74e7f2825d46208ccc8503b5685fa1c22ad5b293b7c6a5102481e7",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a95431c14b781be2c961e770f03cbe6e965cc8a3f3fd1fa08a1335ba85632c96",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "26e59c5e1bf00eea7689c36dc11db6413bbd979a30099fa06c7cb67cb2a9e815",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c8bb1b2f65b8485118320c10656a7468dd5393551c3da41e7e41e1618ea94b2c",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "9e33e81358fa8d8f036c5398e88c1bc109a7434d6f889bf12d96103bb4e38629",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a7fc26f945db291a78bbbc65aaf911baec71b164985f95f7b899bc2388270a15",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "170d84697ca4d5ca72779e2054302eaf8c56df79044a5ed62362f1fd42407500",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4dd19e7613d7e11eeecf5647a2f231ebd2508db4626ed6da3f6f333086cecee5",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f7c49d4fc5cf99cb73d2924651c6b7f51e6fcc4fddf2324e54caf162e6013b09",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "9d957980871f4b2c512bc497f027b0ce1a87e5669adb9db49daa5db6cd2ca89e",
+      "rule_id": "GD-EDIT-001",
+      "path": "CHANGELOG.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fae70dbfe54a18a10b5e8b5f70aa62499c488160322fe8a04f89ea5fb5313093",
+      "rule_id": "GD-EDIT-007",
+      "path": "README.md",
+      "severity": "suggestion",
+      "message": "Many paragraphs use the same bold introductory pattern."
+    },
+    {
+      "fingerprint": "292388f46542869c8351c2bb6f3f4d79b5b98cae98a1706e7bade986fbead06b",
+      "rule_id": "GD-STRUCT-002",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Missing required section: Supported platforms."
+    },
+    {
+      "fingerprint": "34ae4cd2613bf61a24b488246f43f71abcdfc8fee9d15bc1d3a83ef028684763",
+      "rule_id": "GD-STRUCT-002",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Missing required section: License."
+    },
+    {
+      "fingerprint": "3c377fff1f73a5911c48cd4585c2f0507860cde86d883e8df1b1890ed88c3290",
+      "rule_id": "GD-TERM-002",
+      "path": "README.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"API\" is used without an expansion."
+    },
+    {
+      "fingerprint": "0549a060edff455f9e16649da1a568c58f7a37ea81fc7cc4002abdf2fdbedf54",
+      "rule_id": "GD-TERM-002",
+      "path": "README.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"CI\" is used without an expansion."
+    },
+    {
+      "fingerprint": "5bc23b2094ab2f59e34600875e611ce721936de99ae1401fba1345f60d956584",
+      "rule_id": "GD-TERM-002",
+      "path": "README.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"CLI\" is used without an expansion."
+    },
+    {
+      "fingerprint": "8d2a7919dc220db33f60115bbd7da44d421cd89430462c726ee31896dcb4d0b3",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ceada9ae7cfac493ba666f2c4ce703c5c5aeb92dbe7b4e3ae2481484ca81ffe6",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "3866739c7b8078ca48096614725357806e4ff7034fa46e897f1c968ea6055b35",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "cf2cc9a210e8f11a8f098a7286b6b01f4cf0d9be6aaa60f8610b4b330bc7ba40",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "aa92e14e502bab10d2d7580074bf163dd54381af6de05bb704430336025b0c95",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f6c9475a300138693a278e714b8e268d152847d501676318aa1541e9960b795d",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e1437a718328d20f2d6fcc1221182ab77cb95cd661c3713bfb38774af3de4b3e",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "9f21fdde269b196cc713bbbb2fd8de55a25c6ed3edb45b2cd0b57bd96f51be1d",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a29e89ffd4fc03ccbd327d2aa40f85a2450016f4680682ff22e20c2c779fa228",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "47784a2901567e6bf4033743f7d4d84d88ea96ace83eb52828dcfc1b7ac10444",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "20a6a4281ea355a0280a5598c019878c2c987f725612513c0887ab13b53e13ff",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fd5ffb265734c33308e132d7173484e46d097a4937f150f10934e7dce6aea608",
+      "rule_id": "GD-TERM-002",
+      "path": "README.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"MCP\" is used without an expansion."
+    },
+    {
+      "fingerprint": "7a54290f2dac947c69b249372c7c3fc17266cf57bb7b758c834bd1e54c9672a2",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e93359a1bdaed631689a30b41bea7c454ecc978d191c2efa0f2fe54a7ec5c185",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "282e15c522adf1afb6c8032f6655683abb2e1c8c443c69a7efc651ca07725a30",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "3d0a745cb74edc873a18e2367612506655ce29bea64d1788b6ffccf1d97dfb2a",
+      "rule_id": "GD-EDIT-001",
+      "path": "README.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "dec319e3956e294dee773c5e8ec9b6c19fe61b6ea71a54bb51e33f226b6e9deb",
+      "rule_id": "GD-EDIT-007",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "suggestion",
+      "message": "Many paragraphs use the same bold introductory pattern."
+    },
+    {
+      "fingerprint": "abf3349bfecfc5d3bd109335df23b50c4e16e9473c296c25ebbe10be04b3a8f2",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d1565096b31f8ed8593b183b19843b8971eb34dc6503c6b4756fc7d7d5e939d1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e7eb7e2b46036df6b7a4d5ce157d79895080dc537cf7a555a887e60f146eb8cf",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "39d06828245c5259f9757b74101c317d6634a65b443f673ea4bb83fa3cd57e7b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f83cea1c72ec0f679f790c6ff5aaf8055d36d7acfa0adfac90bc38252d7e90f4",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "32ae92c1c56608fc59c91d70ae511cfec5b9cfcbdf5ae0c442d7f436bcfd637f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "47b299a72c4b5c0a16e2e1234d1fada5f05e8e2644e40d420123bb5c03b2bf21",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a0a0e7f1b12d4946e16e506971b13a61101cc91b1178fc2796d84a8ae232f437",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d38e60224592842ae7eb6d950ea5f2c03534f5e25f37482eb0814c8ae252e59b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e086a038bff467dd3c735fe7c36b126d25685e4dc120c2357baf1e7d02e892ca",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "3836dbdd82b0d291c40547125f67325abf9de430b9c99e1f1815ffd463b2b473",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c07e1817109eb6475c3f95ca20de0961b405b236792e84880efd591f8e9253d5",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "0967eaa9ba1f90f204a316308c795e0860fd09b3eb7c8fcc3a1274ecfe15309b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "dfecf1827b13cb0ee58d4c3ce24302f9b548ca94dc010f08172ad2106749c09d",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c7b515a1ef65034911568f69d9646ec00de0ffa1c3f928eab55ae7f82b4c2ffa",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "088eb76742635b2cce57ed8a33f219e8b5695096565364f4150af1eff6a41ef1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "9713bfea00464b16c6eb7f57209724d6a5ce24b1d4f14978ef33d5b99f2e2b65",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "b893d087c0b2d8926ea4dc6988382c6929a87dae38e9502956def9bd3de44a27",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "de78d53a9fac6ba64e0beeebb361dbfdac933a1de1119b78f4cf243f1e805b1b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ee1d527a14b282f4e1b5f098d0fdf9a546a2f29be04f868b51997cbb4a231ac1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4f356a2d8abf3b9ac2fb79bb44c8a9f9deef3929009080abeb320e1810992329",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "de24f748da22982b36a0dad7e9ff5794b3e6a6de34130f6f1016cd176ddcfcd9",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "af2fb82085f75b5bc06993098b84e68a29642b6d7ffd0c1c9b955f587cace0f0",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "abc9dd400b8335c677a60da2cf8b733d4c9a28b2a999114f0c8a82b983c5edba",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "0464b1f9d8b623e76f747ef04faf40d6fe38646cf0a8ecb424f53fc5875917e1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4aab8d5518b60506ef1105434441f7563ac1711d08c045502421655824719726",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "7159f54ef971622eaa25aa15c095f35eaac0057f8d0180a73f296d488fe897e3",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4c08201f764cfba58f523ebe998183a9ec9a8dd014d096bb3e793c90442eeac3",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2bfefca172d5aba5992eb02a3c9cf5517ef5fd3aad49f31a5ab17abd365cd700",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4b2afddd8263d9c9c5518243a8b98d1990e8c53b70a8bf8a98b64d8f8b83d74d",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/auto-mode-guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1dbee3ef5b7bf1215e60242d5e92ce3cfaec53b4e6ec1b909375c9a87367d162",
+      "rule_id": "GD-STRUCT-001",
+      "path": "docs/evidence",
+      "severity": "suggestion",
+      "message": "Recommended evidence documentation is missing for the cli profile."
+    },
+    {
+      "fingerprint": "45233aed3593f5314e139daac31d2ea2e64701cac30108a206eb5ccc8d5847d0",
+      "rule_id": "GD-EDIT-007",
+      "path": "docs/guide.md",
+      "severity": "suggestion",
+      "message": "Many paragraphs use the same bold introductory pattern."
+    },
+    {
+      "fingerprint": "6538d3209cc7d110143c6895adb1005bb5f6189ecbd9857031e403935544c15b",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Missing required section: Introduction."
+    },
+    {
+      "fingerprint": "8a67758edb3333d4ef3646bb011839c071c30388e275931e7f76855b38e5b07f",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Missing required section: Installation."
+    },
+    {
+      "fingerprint": "c8f7362df385218a5b443f70f9bed35ce8b8de2b28fae90a6240bc291f295007",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Missing required section: Troubleshooting."
+    },
+    {
+      "fingerprint": "d2565379335f00311ae89140095552f594f243cfb93fcb5e5b9972d463d6f4dd",
+      "rule_id": "GD-TERM-002",
+      "path": "docs/guide.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"CLI\" is used without an expansion."
+    },
+    {
+      "fingerprint": "ece5ff0b9a92af5a3719da37a148bbb56d5a0fcc6c4cf529372fceb0a21e7407",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5b4c41dfa607eef490063098b2e6ee82c4d118c4d34d29de9fbb794daa392e3c",
+      "rule_id": "GD-TERM-002",
+      "path": "docs/guide.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"MCP\" is used without an expansion."
+    },
+    {
+      "fingerprint": "91ce5caa0e7520cbae3bbb467734bf9eca9755b80a9fb0c5f669946fbdb06ca2",
+      "rule_id": "GD-TERM-002",
+      "path": "docs/guide.md",
+      "severity": "suggestion",
+      "message": "Abbreviation \"API\" is used without an expansion."
+    },
+    {
+      "fingerprint": "57053735dbf9a4d5fad319854803dddea4e9221ea6bb03b784ab6fd517380451",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "179d5196eee4b31e4fb5069e7c69348141a4f0f265e1f9cf668f478d1acc988b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2d83b2b112cc53a5f9901e8212b12bd8c072affe045a6d9843b64b4345d1ea9f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "074bb2e584ea9edf0780631194c6397285e316115c75e6dfa1498744b1365e56",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4024f57feb92a6225401666675ebe53692e21ae17ca092142630a4e984ceb3fe",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a1ac85089347caae684707d4ed2f0ecc9b99bbf5f350925b019c92bd9450c53e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "87534fc67f721aff195052028dab61097af7a6fea684b2843308a247966bb617",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8c578d00f32dcdf5c5d2bec5847627ef006e6fd55e26aaa4e37bfa9e18825fa8",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1e177b06accf80650d68aa280b3000c9a76d458e67cdd2ceba7ec380bf5e3291",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8683bd765fe75108591a4696bab899b8299628fd0f66b8ca1063d79ff41a6a5f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "b82e391300cefc05a53f49f29cd42121b3249889a14375c086a08e57b8d8f135",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2991d5da76954ad2a418344ebb903e6ca07d85455320c1fef2f3c40163c59cbc",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2951063e937ebf6ac5b624510850d4d50ab4e4463bb020ed66b093f184def427",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f82fe25086de1ffe523aa87e42e833ab987edef3c81f79a1d8ece050f52836b3",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8cf71fdda7999a9e07cf7ba854c7923ae4d11572e54f3561c2612ab9903c1168",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e4ed263d8a1a90efea63bd42ff877497979f6740753fc382d2cd3a5b60fae1dc",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "cdc8a5b28bc214e32e9c4d08b78bc14ab1c40a9685ef1318b6dd9f107d6a7442",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "6a552af6b1fd23d6e29c13ec50a3e6c23d260e7812056e41e0482b839e7da30a",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5950e370ea0c4c70fecf496b562e1de565afbbfa14fd60c27ac8b749bc3bf314",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "88e3fe9a26a35a6a20ff42aeaf19682a062fbb63664e79bb8a826237af6897ac",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a210598a69a01cc767233b0f4d5cc9d9852e28c47b9b1e679ed2794d3d62f571",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "70b3d031e2eac3c791d4a4a0aefb5437d8213bdc65a13890991ecf3b747c8de8",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8844a8d71da97c26b6130abd9f1144e0d42fa294ad0f63b17468926af49e2b25",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5a08074bcb25a618436ea3934ad555537aeec34cd738169dbd573d710c23d258",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f4a76246f36fc04b112819ed346263c42a33b29c5f6f9f920cb41d2dd4fb354c",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "73f49c16fb2f200e5e2b7cb1f105f6b5fbff8fdedcb1d8a6f1b0811f711a8924",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "bcecb13f30e4cf5d6429df49d912749c3a037e371759670300fb5ba594134793",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "68a7bf73c23933bfdaf33333c32ace1718de1c0afe5fc2b8ee6bd7f73abadb3f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "52205198c07278a868423be0f707354688594cfd5f7c868a3a137a51e28463ad",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/guide.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "762d974d57c682b83be51b8e16bbfce8ffe6174d8f4878e6987f6e8fea214dd5",
+      "rule_id": "GD-STRUCT-001",
+      "path": "docs/limitations",
+      "severity": "suggestion",
+      "message": "Recommended limitations documentation is missing for the cli profile."
+    },
+    {
+      "fingerprint": "a1d76e208202141441b282a03a0f6c05a4de645f2a973f6bf8d009be2f29468f",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Overview."
+    },
+    {
+      "fingerprint": "d9b435b1c8a1978a40d030a4bc395efe73bcfaa701c7c7e03c75f66fc5c3588f",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Repository structure."
+    },
+    {
+      "fingerprint": "8acb7b501c81e3e549578f83ac2d506cf9b3c86a5a7a37f231d959f12a448cfc",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Build and test."
+    },
+    {
+      "fingerprint": "d50880ce2f57983e98e83d4783a83312b8d4b4ac11a9ed18a0a8f620d1347649",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Architecture."
+    },
+    {
+      "fingerprint": "3e6efb9983b619cd04e6e668e6cda9381a9f3d3f208a8b6b6fcc59c717270ef1",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Error handling."
+    },
+    {
+      "fingerprint": "5bad1f73f059a9300b2039c9a33260817a5d48e158777cd2920f4775bcf0b66a",
+      "rule_id": "GD-STRUCT-002",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Missing required section: Testing and verification."
+    },
+    {
+      "fingerprint": "1d06e2e136468e6f045889d07e31eb41299543b31e2b4c3f583f9ba924da8d8d",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e8c0cbe0b8d2efa28171d5d42cdc833bfbfd03124f77f2446da537211efa6e03",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fa53dbd03374fc92bf7bdfe0663db1733a4d3ed88568e4b5c87a2b42751f2cbc",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "778aa243b63f29cb324fd4eef6d90eddca51e70a5b2ad516f2623a8561d80646",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "717de21496f919aaa1981e034131a45dcd1bebeeba3d54215983abf58fb719b8",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "33c15e8010fed59424e0c5e6499ca6964027cca35316af3e25c1dc0f228ab0a8",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "6c10dd4b172c9129d274a7f68da32c13d901dbf958b8d1c33d38b1f1701f1da9",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "92740ab8ae85a9f70c48eae5801fa2fb79eeabc2fe2f2b83896556505634c7ae",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fe11e75a1427f96d6d1302f83fb5dc883a2e5396b3a916c650d963282688aff0",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a67c865d9fe999b37e8e2d41ebbdf3768dd1eebdd727a9b029caadd5569f69b5",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c1d2cf104ada35360e0b9f6ef6c617d60c0814fb2a05a5348546d900c662db9b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8c06bd250db6254c897ac4a51031ec9f2d921a8cd6311ebb95c7517a4c391fa1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "028e74cffc68278f1aabcc734784e748eaeeb3ab4ef5a46063aefa8e2362f493",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1dbb36d3418d34a94b62f1c93aa2052bdb82199a166cb429f43fb0a319c46a57",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "661526c73c12ce2afe4c4e77b133a000df1bcf02dc2274169eb3b61c8ac99a15",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "76262260e02ea12d697b629d5dfea25c22970ffdccefcc835e4b92f26082cd26",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "167992e337dba95f976e185bac367a30aee5114be7cd5fa30027464f17a465db",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fdfea352d61549590fc37dcae75a27a599e4dc6b2158d140ddc2efc1543a3840",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c10e89eeeaed05a86916d5e272210546f51a54578568089232a7962708388956",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "20881ad7996877fc74c601a384fc0c15544970d3962c68c1d990ea0b1090e255",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "6e444e275f86bbda54dd52d008e3b885641a11b746fca6de1ddf57f94bd8ff7c",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "b0e69cb06d1aae139fd98e9b49d90eb5822836429787040de998d5729b4c7b14",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "b1493e78ff38b6844877b2548fad5e66fcbb8dcd5a40146f80287df3176ffdad",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f92defe545ef1c730530e958e276cddbc855e43ac5c3006944199de8abb06a6c",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d575525bf941c7df46604c85e784e384b3f6f6629a044fc96c7af41a21c6b5f9",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2b80c5776748b1906f73ab6134f0a27699854c58cee246c41a5029bee92b1966",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "3411f37e563ad5cf21bae0195b46760eb1df38d55b401b21d1e1d15e682e557f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1f9510c6d6aed98aade4f76cb090066897075226347c05eccdab1967f4b7a584",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "7ce60b41ab583f919e0b206de94fa014e2093bb7b3eb7e38f4863d100ac033ea",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4d337c7a4982d978fb55f064ac038f9b1a70beb76b1db5901a7f219f4d8eaf91",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "b7e99c5f58f95f4bbc71357b2188d89888d9d01ab8b3159d017c8a449e5c3fbe",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f8aed6808abd42aea6403d992dd871540f193b36d175f0c2919617dcc895d5a9",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "3bcc9e2a7bab574720920528b1a6ffdc81920c3bc77584c0545e973adcd0301d",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fcb45a7b522ae598062f2c247593af363e1ea31534f822a342719c3ac7be092b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "6b55baa9832461690858b4cd463c321e962bc44bcbcdef1cb3fb2ce4d86fdc7f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5cbc242520a6029345f546060c79c3ef0fbd5126f2c70b451436965c4a5c9fff",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "bd1c7b4c95ef6d087bff0a119e321a0ce68f8e03b0dad60479a324b24f3e912e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f215ff720410de1050e5e32bbf0eeb6c45d19b3e208507da97a6d159333c69aa",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "7b7705839f98614751f28d7db4a546609e3b007a1487c9bea371909c97deecb7",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "4385e5432f941de0f4ae62b34ceb775422df9fd683bb69b0f491f948e41cc817",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "7df6bc3e9ffe928f4e25d2bc8b0e96dd98819195b503620a55fabe959891ca4f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d46816e59246fe23d4dab3211449996366f9d876e8f98bc2c405ae58c31e6a2d",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ca5907ff2b088e51e5b801ca5d5ba98f05db69a672ea92187c929e358cf45a29",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2cf0b726b9cfd24b4cc513f576aa006842d424996c4d9367dc64a950d17414f5",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c9dbb9e133940e92c479ce6540d3cdf394775ed39afe403ab4ab5e2871aabcfd",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2970d3cea40df8dc4d1fb01536c5bc6b2322151b12045ce96b1c46f985a6e861",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8e1da4fbf5f02c98e92b9f6126b0f60596c5b48c7ed2c1117dbc93bdc12a35e6",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "683363a5c7e657ae7d6e7b2ce0ceb7b95266ec836f68bdee778c53cf97012b6e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "20ce9b54417df01aff6b94807caf8e01ba4c2d55dfcf64062cee2085a8138b7f",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "0cdd1f63760ff5e07deb41cc7e193fd62250ecff4b193a0d02cc5a5ab9db1234",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "2aa2b83af624235f8578543f92370c5c174044eee92dd10ab7dfb2481328d26e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "02743a3a9b6d531de9ebf61c26833356137bf717269d54e2edac0ee449f94361",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e5e5baf8fba2793de30e188431e3fdfeb38a641bc080414ae2d2f2884a75b5bf",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "51cc23324edf76ca5cef405f64335564e5b25559aee1412778dfb0614d174e31",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "6ec8e4db5fd15f32277954ae2a74cfc5091a6e70434648fa454db5884b3929a7",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5a7fa3381b32fb45920156fd9fee71948bbf94d08fe6dad8290deb99be60a99e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "c60fb743da47d9029ed650dfe7d027ce012a2a9492adec482220b85a5c8488ae",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d6531d94ec231ca72ec959ca846c03abbc35ece272989f8684a6097a3fbd7052",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "97ad1aa7cd7ff458b8cc19b1ed99d63fabf2b66ada380a8353003026196d9c56",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8a282699bf89b1569cca3c57420b696fbca4b0eae7363ba4ccc4bd1d27301248",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "acd278c95fea651eb08bca1ca4cf810d455a097cf0d05231fb310e128c57076e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e6db4f649a8125eaf8c7feac6dd47edcafd054ed2c8e1e02d76f00e583d5ea19",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "d383d0cf321717ae586628e4ab2a52bdce8ce3574c752339048b2be497c01988",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ca61ce02b92a8b882a75f6c1f0648cae60db5723a0708179420278be8dc81f87",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "f4414a7e6f61cf3757529fc2dcbb31c7c6279e76b180087b223e7bdd4881777e",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "e6087623a221c92a24b6dd49cd82049091a05ee17ac672e5b60da5bfbab4dc22",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "aaca376344326b1acb21e42ff62ffaf4129536d046978d438be9af569e51c2f1",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1247331b16480bec4d108bb341d3cd1444fa0385931400dbedc6814a7d788d53",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "cb5f7bee27994d4b14fd22d99f2cabb8823df77b5e0ca5e20a68f4c6101d918b",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "0db1ab6b3da6cb85a2802bc5212840766f7ccb0b6d84c9cfdd27fc470a5379bf",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "5e6370a2099f0ade4a39055fe9d268ddfbb0d7df1db6dcbb5a3b70436440f1a0",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "913be942e4f03c6083e8de0b257d2fe4ba8e0b038f2870429df5d8552eed1603",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "979cfbf1703f3f1b77970d028c645d3c4a24754b47efbef549aa4738e8041f03",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ed49336a896a213abaa2c1d87e1ee7af59f6bc2e16476ba0bf4924830b01fddf",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1401fbb0d18149f5cc9ee95c91feab1dc5d89409659e269a7d97eef7ef7aeb64",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "770b2fb8ee902ddf4effa6a202e7466391d28b664cf5a5f4f63fcc7dad8727b5",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1bf071fa9b36e399e0179ce70a6315e09c100527f373ca27aa0739841bd02534",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ffe290c7cacbe1198097ab0952f0279216e12499c619d2178ecad12cf739edf8",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "1d7e74890c9f140264816e5e163aa4bc8353dd35ad2c266c6055d9cd73f9d0bc",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8bcd19db43920d98f52dd02bf1030f2b109888f631c3eeb74a3c490440a312b6",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "7a68677c505fe2e06b886de611437c4603f5b3f00011d2e38cd3076b6ec77c89",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "677e72857754035c23b5cad47983e5c2fec6e35006ea3d7c74feb1403e3273ad",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "ca3ce418b7452383c31d8d19570c2aa08a253204b4972cdffb53fedd2140bbde",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fd6e1ebc717c15043d9a242234639c23051ed33985dedfa5349aa7fcb8d94f46",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "35c00bcc964f70d46ea1314283db3c00e4425544490392bf5a39baa01b69a880",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "fac2c1820a2dbc3add945324a3c1c6ed2dd1a127f20379ec7c399bba3201841a",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "8ea2f2bcd661541ed4697df90184c93dbf64aa5c748334b7db2be20aa3921946",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "942821a015bb92f5f3606216907a814ee04656d137b650c2c4099efa5a6452f7",
+      "rule_id": "GD-EDIT-001",
+      "path": "docs/reference.md",
+      "severity": "error",
+      "message": "Em dash or en dash used as prose punctuation."
+    },
+    {
+      "fingerprint": "a30e60cb92263bc6fc11f859dc25edd06d7874a1d199e117a496aba8e89d9bd8",
+      "rule_id": "GD-STRUCT-001",
+      "path": "docs/testing",
+      "severity": "suggestion",
+      "message": "Recommended testing documentation is missing for the cli profile."
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openrouter/amazon/ergo-1.0",
+  "mcp": {
+    "servers": {
+      "goshdocs": {
+        "type": "local",
+        "command": ["goshdocs", "mcp", "serve", "--root", "."]
+      }
+    }
+  }
+}
