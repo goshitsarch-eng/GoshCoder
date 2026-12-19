@@ -939,6 +939,26 @@ goshcoder run -continue -tools "keep going"     # continue (and record) the last
 </ul>
 """, topic="accessibility interface", status="source"))
 
+    u.append(unit("v240-configuration-git-failover-scope", "Configuration Wizard, Git Automation, Provider Failover & Mission Scope (2.4.0)", f"""
+<p><strong>Jev recommends discretionary engineering decisions. Rust enforces mandatory lifecycle and safety rules.</strong></p>
+<p>GoshCoder 2.4.0 preserves the full Tiered AI Engineering (TAIE) architecture and all 2.3.1–2.3.6 lifecycle guarantees while adding five first-class governance capabilities across both the standalone CLI and in-session TUI:</p>
+<ul>
+<li><strong>Interactive 10-Stage Configuration Wizard</strong> (<code>goshcoder setup [--advanced] [--project] [--edit]</code>, <code>/setup</code>, <code>/settings</code>): guided Basic and full Advanced editing directly over <code>auto.json</code> (schema v2) with async cancellable host provider discovery, searchable model &amp; reasoning pickers, capability-driven presets (Single-agent, Economical, TAIE, Balanced, Maximum Assurance, Custom), live diffs, atomic backups/rollbacks, deferred activation during active turns, and secret-free portable JSON bundles (<code>goshcoder config validate|export|import|backups|rollback</code>, <code>/config</code>).</li>
+<li><strong>Deterministic Automated Git Management</strong> (<code>goshcoder git status|checkpoint|publish|authorize|revoke</code>, <code>/git</code>): Manual, Automatic Local Checkpoints, and Automatic Verified Publication modes backed by content-fingerprinted file provenance (<code>f:&lt;sha256&gt;</code> + Git blob OIDs) to preserve dirty user worktrees, pre-commit/pre-push secret scanning, explicit per-repository/remote/branch authorization, verification + bound advisor gates, idempotent push reconciliation, and safe divergence pauses (never force-pushing).</li>
+<li><strong>Intelligent Subscription &amp; Provider Failover</strong> (<code>goshcoder failover status|test|approve|restore</code>, <code>/failover</code>): respects provider limits rather than bypassing them. Classifies subscription exhaustion vs. temporary HTTP 429 rate limits (<code>Retry-After</code> backoff), outages, expired auth, and budget caps; supports temporary team failover across all 5 roles (Executor, Advisor, Arbitrator, Summarizer, Jev) while keeping permanent profiles untouched, enforcing self-review bans, 3-way provider-family diversity, and billing policies (<code>subscription-only</code> default), and restoring original teams safely with anti-flapping holds.</li>
+<li><strong>Persistent Mission Scope &amp; Roadmap Authorization</strong> (<code>goshcoder scope authorize|status|decide|policy</code>, <code>/scope</code>): pins roadmap document SHA-256 digests and phase structures into workspace state so Ralph progresses automatically across approved roadmap phases without repeated user prompts while detecting unauthorized roadmap drift and escalating genuine scope expansions with explicit <code>--request-id</code> decision binding.</li>
+<li><strong>Seamless 2.3.x Migration</strong>: existing v1 <code>auto.json</code> files upgrade non-destructively to v2 with atomic backups without resetting Ralph missions, audit findings, advisor approvals, budgets, usage history, background verification jobs, or pending Git operations.</li>
+</ul>
+{fig("wizard-stage1-welcome", "Configuration Wizard Stage 1 — Basic/Advanced mode, Global/Project scope, and capability-driven engineering presets.", "GoshCoder 2.4.0 Setup Wizard Stage 1")}
+{fig("wizard-stage3-team", "Configuration Wizard Stage 3 — Engineering Team assignments across all six TAIE profiles.", "GoshCoder 2.4.0 Setup Wizard Stage 3")}
+{fig("wizard-model-picker", "Searchable Model &amp; Reasoning Picker with provider filtering, billing filter, pricing, and supported reasoning efforts.", "GoshCoder 2.4.0 Searchable Model Picker")}
+{fig("wizard-stage4-mission-scope", "Configuration Wizard Stage 4 — Auto Mode, TypeSafe Jev thresholds, and Mission Scope &amp; Roadmap Authorization.", "GoshCoder 2.4.0 Setup Wizard Stage 4")}
+{fig("wizard-stage6-git", "Configuration Wizard Stage 6 — Deterministic Git automation modes, secret scanning, and explicit repository authorization.", "GoshCoder 2.4.0 Setup Wizard Stage 6")}
+{fig("wizard-stage7-failover", "Configuration Wizard Stage 7 — Limit-respecting subscription &amp; provider failover, billing boundaries, and rate-limit recovery.", "GoshCoder 2.4.0 Setup Wizard Stage 7")}
+{fig("wizard-stage9-validation", "Configuration Wizard Stage 9 — Live validation diagnostics, configuration diff, secret-free export/import, and rollback.", "GoshCoder 2.4.0 Setup Wizard Stage 9")}
+{fig("tui-240-sidebar", "Updated GoshCoder 2.4.0 TUI showing Engineering Team, Git automation status, and Provider Usage sidebar.", "GoshCoder 2.4.0 TUI Sidebar")}
+""", topic="config interface providers security reference", platform="linux macos windows", status="runtime"))
+
     u.append(unit("platforms", "Platform differences", f"""
 {table(["Area", "Linux / macOS", "Windows"], [
  ["Signals", "SIGTERM/SIGHUP end chat cleanly (exit 128+n); verified on Linux", "No handling; closing the console skips the session close"],

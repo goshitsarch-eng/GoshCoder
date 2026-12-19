@@ -3267,6 +3267,54 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 - **External coding-agent context clearing:** Where a vendor CLI manages its own internal context without an official export/compact primitive, Auto Mode opens a fresh supported agent session seeded with GoshCoder's `HandoverV1` rather than claiming to have compacted opaque vendor-managed history.
 - **Confidence calibration:** Raw Jev probabilities are not assumed perfectly calibrated; use `/auto test <prompt>` and `/auto shadow` to tune `confidenceThreshold` and `highImpactConfidenceThreshold` for discretionary routing before enabling Full Auto.
 
+### GoshCoder `2.4.0` — Configuration Wizard, Portable Configs, Git Automation, Provider Failover & Mission Scope
+
+> **Jev recommends discretionary engineering decisions. Rust enforces mandatory lifecycle and safety rules.**
+
+#### New CLI and slash commands (`2.4.0`)
+
+| Slash command (chat) | CLI subcommand | Purpose |
+| --- | --- | --- |
+| `/setup` / `/settings` | `goshcoder setup [--advanced] [--project] [--edit] [-C <dir>]` | Launch the interactive 10-stage Ratatui configuration wizard (`AutoSettings` schema v2, async cancellable provider discovery, searchable model/reasoning picker, unsaved-change guard) |
+| `/config validate` | `goshcoder config validate [--json]` | Validate merged global + project configuration, schema version, and catalog/auth eligibility |
+| `/config export [path]` | `goshcoder config export [--scope global\|project\|team\|preset\|profile] [--profile <name>] [path]` | Export a secret-free portable JSON bundle (`schemaVersion: 2`); strips all credentials and tokens |
+| `/config import <path> [--global\|--project] [--yes]` | `goshcoder config import <path> [--project] [--dry-run] [--yes]` | Validate, preview exact diff, and apply a portable bundle without silently granting billing, Git, trust, or scope authorization |
+| `/config backups` | `goshcoder config backups [--project]` | List recoverable timestamped atomic configuration backups |
+| `/config rollback <backup> [--global\|--project] [--yes]` | `goshcoder config rollback <backup-path> [--project] [--yes]` | Preview and atomically restore a saved configuration backup |
+| `/config abort` | — | Safely unwind a pending deferred configuration activation/transaction without losing active mission state |
+| `/git status` | `goshcoder git status` | Show Git automation mode, repository/remote/branch authorization, worktree provenance, last checkpoint, and publication state |
+| `/git checkpoint [msg] [--allow-unverified]` | `goshcoder git checkpoint [message] [--allow-unverified]` | Create a deterministic provenance-verified local checkpoint commit preserving unrelated dirty user files |
+| `/git publish [--dry-run]` | `goshcoder git publish [--dry-run]` | Publish verified commits to the explicitly authorized remote/branch after all mandatory gates pass |
+| `/git authorize ...` / `/git revoke` | `goshcoder git authorize --remote <name> --branch <branch> [--project] [--allow-hardening-ff] [--local-only]` / `goshcoder git revoke [--project]` | Explicitly grant or revoke automated Git publication authorization for the current repository |
+| `/failover status` | `goshcoder failover status` | Show failover strategy, billing policy, configured profile vs. effective temporary team, active reason, provider availability, and pending restoration |
+| `/failover test [role] [class]` | `goshcoder failover test [role] [class]` | Non-mutating simulation across roles (`executor`, `advisor`, `arbitrator`, `summarizer`, `jev`) and failure classes (`exhaustion`, `rate-limit`, `outage`, `auth-expired`, `budget`) |
+| `/failover approve` | `goshcoder failover approve` | Approve a pending `recommendation-with-approval` temporary team switch |
+| `/failover restore` | `goshcoder failover restore` | Safely restore the original configured engineering team at a safe boundary |
+| `/scope status [--json]` | `goshcoder scope status [--json]` | Show authoritative mission scope authorization, pinned roadmap digest integrity, drift diagnostics, and pending clarification requests |
+| `/scope authorize [ROADMAP.md ...]` | `goshcoder scope authorize [--roadmap <path>]... [--policy <policy>] [--objective <text>]... [--phase <title>]... [--exclude <text>]...` | Explicitly authorize a workspace mission roadmap, parsing approved phases and pinning document SHA-256 + structural fingerprints |
+| `/scope decide <action> --request-id <id> [--note <text>]` (aliases: `/scope approve-action\|approve-phase\|approve-roadmap\|reject\|pause`) | `goshcoder scope decide <approve-action\|approve-phase\|approve-roadmap\|reject\|pause> [--request-id <id>] [--fingerprint <fp>] [--note <text>]` | Persist an explicit user decision bound to the reviewed pending clarification request |
+| `/scope policy <policy>` | `goshcoder scope policy <strict-task-scope\|approved-roadmap-progression\|approved-roadmap-with-bounded-improvements\|ask-before-material-expansion>` | Update the workspace mission scope autonomy policy |
+
+#### `auto.json` Schema `version: 2` Additions & `2.3.x` Migration
+
+- **Automatic non-destructive `v1 -> v2` migration:** Existing `2.3.x` (`version: 1`) configurations load seamlessly into `AutoSettings` (`version: 2`) preserving all custom profiles, rubric rules, budgets, advisor/arbitrator settings, and unknown forward-compatible fields (`#[serde(flatten)]`).
+- **Atomic writes, backups, deferred activation & trust quarantine:** Every configuration write uses atomic temp-file + fsync + replace with timestamped backups (`backups/`). Edits during active turns or lifecycle transactions defer cleanly via `pendingConfigActivation` / `pendingConfigTransaction` without mutating active Ralph, audit, approval, budget, usage, background, or Git state. Revoking project trust (`/trust off` or `goshcoder trust off`) immediately reconciles live settings to global-only and quarantines unapproved project candidates across restarts.
+- **`preset`:** Optional capability-driven preset ID (`single-agent`, `economical`, `taie`, `balanced`, `maximum-assurance`, `custom`).
+- **`git` (`GitAutomationSettings`):**
+  - `mode`: `"manual"` (default), `"local-checkpoints"`, or `"verified-publish"`.
+  - `secretScanEnabled` (`true`), `allowIntermediateLocalCheckpoints` (`false`), trigger booleans (`checkpointOnRalphIteration`, `checkpointOnVerifiedMilestone`, `checkpointOnHardening`, `checkpointOnCorrectiveWork`, `checkpointOnContextRotation`).
+  - `authorizedRepositories`: explicit per-repository records binding canonical repository identity, remote name, normalized push URL, destination branch, `allowHardeningFastForward`, `requireVerification`, and `requireAdvisorApproval`. Never populated automatically by imports.
+- **`failover` (`FailoverSettings`):**
+  - **Failover respects provider limits rather than bypassing them.**
+  - `strategy`: `"disabled"`, `"ordered-deterministic"`, `"intelligent-recommendation"`, or `"recommendation-with-approval"`.
+  - `billingPolicy`: `"subscription-only"` (default), `"prefer-subscription-with-authorized-metered"`, or `"any-authorized-within-budget"`.
+  - `authorizedMeteredProviders`, `approvedFallbackModels`, `requireProviderFamilyDiversity` (`true`), `minimumAuditCapability` (`"advanced"`), `whenJevUnavailable`, `restorationPolicy` (`"restore-at-next-safe-checkpoint"`, `"restore-after-milestone"`, `"retain-until-manual"`), `maxFailoverAttemptsPerTask` (`6`), `antiFlappingMinHoldSeconds` (`300`), `availabilityProbeIntervalSeconds` (`120`).
+  - Enforces 3-way independence (an executor can never review its own work), preserves permanent `auto.json` profiles untouched, never invokes arbitration solely due to advisor outage, and never transfers existing bound approvals to a replacement reviewer.
+- **`missionScope` (`MissionScopeSettings` & persisted `MissionScopeAuthorization`):**
+  - `policy`: `"strict-task-scope"`, `"approved-roadmap-progression"`, `"approved-roadmap-with-bounded-improvements"`, or `"ask-before-material-expansion"`.
+  - `allowRelatedCorrectiveWork`, `allowBoundedRelatedImprovements`, `useJevForAmbiguousClassification`, `onScopeExpansion`, `defaultRoadmapPaths`.
+  - Authoritative per-workspace `MissionScopeAuthorization` stores `missionId`, `authorizationRevision`, `scopeEpoch`, `approvedObjectives`, `roadmapDocuments` (pinned `authorizedSha256`, `authorizedCanonicalContentSha256`, `structuralFingerprint`, `authorizedPhaseKeys`), `approvedPhases`, `activePhaseId`, `permittedCorrectiveWork`, `explicitExclusions`, `workspaceBoundaries`, `approvedOneOffActions`, `rejectedExpansions`, `pendingClarification` (bound by `requestId` + `questionFingerprint`), and `decisionHistory`.
+
 ## MCP servers
 
 GoshCoder can use Model Context Protocol servers you set up: their tools are
