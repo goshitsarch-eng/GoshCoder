@@ -2571,18 +2571,53 @@ impl LiveHardeningGateObservation {
                     has_completed_passing_job = true;
                 }
             }
-            if matches!(
-                job.status,
-                crate::background::BackgroundJobStatus::Failed
-                    | crate::background::BackgroundJobStatus::TimedOut
-                    | crate::background::BackgroundJobStatus::Cancelled
-            ) || job.verification_status
-                == crate::background::BackgroundVerificationStatus::Failed
-                || (job.verification_status
-                    == crate::background::BackgroundVerificationStatus::Unconfirmed
-                    && !has_confirmed_followup_verification)
-            {
-                has_failed_or_unconfirmed_verification_jobs = true;
+        }
+        let has_fresh_verification_cover =
+            has_confirmed_followup_verification || has_completed_passing_job;
+        for job in jobs {
+            if job.status.is_active() {
+                continue;
+            }
+            if min_timestamp_ms > 0 && job.started_at_ms < min_timestamp_ms {
+                continue;
+            }
+            let is_verif = job.is_verification_job();
+            let superseded = job.is_superseded() && has_fresh_verification_cover;
+            match job.status {
+                crate::background::BackgroundJobStatus::Failed => {
+                    if !superseded {
+                        has_failed_or_unconfirmed_verification_jobs = true;
+                    }
+                }
+                crate::background::BackgroundJobStatus::TimedOut => {
+                    if is_verif && !superseded {
+                        has_failed_or_unconfirmed_verification_jobs = true;
+                    }
+                }
+                crate::background::BackgroundJobStatus::Cancelled => {
+                    if is_verif && !has_fresh_verification_cover {
+                        has_failed_or_unconfirmed_verification_jobs = true;
+                    }
+                }
+                crate::background::BackgroundJobStatus::Unverifiable => {
+                    if is_verif && !has_fresh_verification_cover {
+                        has_failed_or_unconfirmed_verification_jobs = true;
+                    }
+                }
+                crate::background::BackgroundJobStatus::Completed => {
+                    if (job.verification_status
+                        == crate::background::BackgroundVerificationStatus::Failed
+                        && !superseded)
+                        || (is_verif
+                            && job.verification_status
+                                == crate::background::BackgroundVerificationStatus::Unconfirmed
+                            && !has_fresh_verification_cover)
+                    {
+                        has_failed_or_unconfirmed_verification_jobs = true;
+                    }
+                }
+                crate::background::BackgroundJobStatus::Running
+                | crate::background::BackgroundJobStatus::UnmonitoredExternal => {}
             }
         }
         Self {
@@ -3543,6 +3578,10 @@ pub struct PersistedAutoState {
     /// Consecutive hardening continuation turns with no observable progress.
     #[serde(default)]
     pub consecutive_no_progress_continuations: u32,
+    /// Evidence/gate fingerprint captured on the last hardening continuation turn
+    /// so repeated unsuccessful reconciliation loops without new evidence stop promptly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hardening_continuation_fingerprint: Option<String>,
     /// Whether structured hardening resolutions have been submitted via `resolve_audit_findings`.
     #[serde(default)]
     pub hardening_resolution_submitted: bool,
@@ -4309,6 +4348,7 @@ impl Default for PersistedAutoState {
             background_jobs: Vec::new(),
             hardening_continuation_turns: 0,
             consecutive_no_progress_continuations: 0,
+            last_hardening_continuation_fingerprint: None,
             hardening_resolution_submitted: false,
             hardening_advisor_reviewed: false,
             hardening_advisor_consultation_id: None,
@@ -5541,6 +5581,7 @@ impl PersistedAutoState {
             self.return_profile = None;
             self.hardening_continuation_turns = 0;
             self.consecutive_no_progress_continuations = 0;
+            self.last_hardening_continuation_fingerprint = None;
             if let Some(rec) = self.active_audit.take() {
                 self.last_audit_result = Some(rec);
             }
@@ -5631,6 +5672,7 @@ impl PersistedAutoState {
             self.hardening_started_at_ms = input.now_ms;
             self.hardening_continuation_turns = 0;
             self.consecutive_no_progress_continuations = 0;
+            self.last_hardening_continuation_fingerprint = None;
             self.hardening_resolution_submitted = false;
             self.hardening_advisor_reviewed = false;
             self.hardening_advisor_consultation_id = None;

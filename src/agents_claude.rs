@@ -257,6 +257,10 @@ struct Fold {
     tools: BTreeMap<String, String>,
     /// Tool call IDs explicitly launched in the background (`run_in_background`).
     background_tools: std::collections::BTreeSet<String>,
+    /// Claude Code external background `task_id` -> originating `tool_use_id`.
+    external_task_calls: BTreeMap<String, String>,
+    /// External `task_id`s whose `task_notification` was already emitted.
+    completed_external_tasks: std::collections::BTreeSet<String>,
     pending: BTreeMap<String, Pending>,
     /// The asks' ids by the relay's number for them.
     asked: BTreeMap<u64, String>,
@@ -414,6 +418,104 @@ impl Shared {
                         }
                         None => format!("{NAME} compacted its context."),
                     }));
+                }
+                "task_started" => {
+                    let task_id = text(Some(line), "task_id");
+                    let call_id = text(Some(line), "tool_use_id");
+                    if !task_id.is_empty() && !call_id.is_empty() {
+                        lock(&self.fold)
+                            .external_task_calls
+                            .insert(task_id, call_id);
+                    }
+                }
+                "task_notification" => {
+                    let task_id = text(Some(line), "task_id");
+                    let mut call_id = text(Some(line), "tool_use_id");
+                    let status = text(Some(line), "status").to_ascii_lowercase();
+                    let output_file = text(Some(line), "output_file");
+                    let summary = text(Some(line), "summary");
+                    let should_emit = {
+                        let mut fold = lock(&self.fold);
+                        if call_id.is_empty() && !task_id.is_empty() {
+                            call_id = fold
+                                .external_task_calls
+                                .get(&task_id)
+                                .cloned()
+                                .unwrap_or_default();
+                        }
+                        if !task_id.is_empty() {
+                            fold.completed_external_tasks.insert(task_id.clone())
+                        } else {
+                            true
+                        }
+                    };
+                    if should_emit && !call_id.is_empty() {
+                        let mut cancelled = matches!(
+                            status.as_str(),
+                            "stopped" | "killed" | "cancelled" | "canceled"
+                        );
+                        // Fail closed: ONLY explicit `status == "completed"` can succeed;
+                        // `failed`, `error`, `timed_out`, `timeout`, `interrupted`, `aborted`,
+                        // or empty/unknown non-cancelled statuses MUST fail closed.
+                        let mut is_error = !cancelled && status != "completed";
+                        let mut output = String::new();
+                        if !output_file.is_empty() {
+                            match crate::background::inspect_external_task_output(
+                                Path::new(&output_file),
+                                std::time::Duration::from_secs(30),
+                            ) {
+                                crate::background::ExternalOutputEvidence::Exited {
+                                    exit_code,
+                                    output_tail,
+                                    has_failure_markers,
+                                } => {
+                                    if exit_code != 0 || has_failure_markers {
+                                        is_error = true;
+                                    }
+                                    output = output_tail;
+                                }
+                                crate::background::ExternalOutputEvidence::Cancelled { marker } => {
+                                    cancelled = true;
+                                    is_error = false;
+                                    output = marker;
+                                }
+                                crate::background::ExternalOutputEvidence::ActiveWithoutTerminal {
+                                    ..
+                                } => {
+                                    if let Some(tail) = crate::background::read_file_tail_bounded(
+                                        Path::new(&output_file),
+                                        16 * 1024,
+                                    ) {
+                                        if crate::background::is_cancelled_output_marker(&tail) {
+                                            cancelled = true;
+                                            is_error = false;
+                                        } else if crate::advisor_policy::output_reports_failure(
+                                            &tail,
+                                        ) {
+                                            is_error = true;
+                                        }
+                                        output = tail;
+                                    }
+                                }
+                                crate::background::ExternalOutputEvidence::Missing => {}
+                            }
+                        }
+                        if cancelled && !crate::background::is_cancelled_output_marker(&output) {
+                            if !output.is_empty() {
+                                output.push('\n');
+                            }
+                            output.push_str("[killed]");
+                        } else if output.is_empty() && !summary.is_empty() {
+                            output = summary;
+                        }
+                        self.emit(Event::BackgroundFinished(ToolEnd {
+                            id: call_id,
+                            output,
+                            is_error,
+                            background: false,
+                            diff: String::new(),
+                        }));
+                    }
                 }
                 _ => {}
             },
@@ -614,6 +716,12 @@ impl Shared {
                     std::mem::take(change)
                 };
                 let background = !is_error && fold.background_tools.remove(&call);
+                if background {
+                    let (ext_id, _) = crate::background::parse_claude_background_launch(&output);
+                    if let Some(tid) = ext_id {
+                        fold.external_task_calls.insert(tid, call.clone());
+                    }
+                }
                 events.push(Event::ToolFinished(ToolEnd {
                     id: call,
                     output,
@@ -3312,5 +3420,237 @@ mod tests {
                 .display_model_name(),
             "Opus 5.5"
         );
+    }
+
+    #[test]
+    fn v242_task_started_and_task_notification_emit_background_finished() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-claude-task-notif-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_ok = dir.join("task_ok.output");
+        std::fs::write(&out_ok, "VERIFY_OK\n[exited with code 0]\n").unwrap();
+        let out_stop = dir.join("task_stop.output");
+        std::fs::write(&out_stop, "polling...\n[killed]\n").unwrap();
+        let out_fail = dir.join("task_fail.output");
+        std::fs::write(&out_fail, "test result: FAILED\n[exited with code 1]\n").unwrap();
+        let out_ok_str = out_ok.to_string_lossy().into_owned();
+        let out_stop_str = out_stop.to_string_lossy().into_owned();
+        let out_fail_str = out_fail.to_string_lossy().into_owned();
+
+        let fake = fake(
+            Arc::new(move |_, say| {
+                say(assistant(
+                    "msg_bg1",
+                    json!({"type": "tool_use", "id": "toolu_bg1", "name": "Bash",
+                           "input": {"command": "cargo test", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "user",
+                    "session_id": "sess-bg",
+                    "parent_tool_use_id": null,
+                    "message": {
+                        "role": "user",
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_bg1",
+                            "is_error": false,
+                            "content": format!("Command running in background with ID: btask1. Output is being written to: {out_ok_str}.")
+                        }]
+                    }
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "btask1",
+                    "tool_use_id": "toolu_bg1"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "btask1",
+                    "tool_use_id": "toolu_bg1",
+                    "status": "completed",
+                    "output_file": out_ok_str,
+                    "summary": "Background command completed"
+                }));
+                say(assistant(
+                    "msg_bg2",
+                    json!({"type": "tool_use", "id": "toolu_bg2", "name": "Bash",
+                           "input": {"command": "sleep 60", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "btask2",
+                    "tool_use_id": "toolu_bg2"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "btask2",
+                    "tool_use_id": "toolu_bg2",
+                    "status": "stopped",
+                    "output_file": out_stop_str,
+                    "summary": "Background command stopped"
+                }));
+                say(assistant(
+                    "msg_bg3",
+                    json!({"type": "tool_use", "id": "toolu_bg3", "name": "Bash",
+                           "input": {"command": "pytest", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "btask3",
+                    "tool_use_id": "toolu_bg3"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "btask3",
+                    "tool_use_id": "toolu_bg3",
+                    "status": "failed",
+                    "output_file": out_fail_str,
+                    "summary": "Background command failed"
+                }));
+                say(result("success", "Done.", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let events = collect(&session.send("run bg", "").expect("turn").events);
+
+        let bg_done: Vec<&ToolEnd> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::BackgroundFinished(end) => Some(end),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bg_done.len(),
+            3,
+            "expected 3 BackgroundFinished events: {events:?}"
+        );
+        assert_eq!(bg_done[0].id, "toolu_bg1");
+        assert!(!bg_done[0].is_error);
+        assert!(bg_done[0].output.contains("VERIFY_OK"));
+
+        assert_eq!(bg_done[1].id, "toolu_bg2");
+        assert!(!bg_done[1].is_error);
+        assert!(crate::background::is_cancelled_output_marker(
+            &bg_done[1].output
+        ));
+
+        assert_eq!(bg_done[2].id, "toolu_bg3");
+        assert!(bg_done[2].is_error);
+        assert!(bg_done[2].output.contains("FAILED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v242_task_notification_fails_closed_on_unknown_status_and_unterminated_failure_tail() {
+        let dir =
+            std::env::temp_dir().join(format!("goshcoder-claude-failclosed-{}", now_epoch_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_unterminated_fail = dir.join("b_fail_tail.output");
+        std::fs::write(
+            &out_unterminated_fail,
+            "running tests...\nTraceback (most recent call last):\nAssertionError: mismatch\nFAILED (failures=1)\n",
+        )
+        .unwrap();
+        let out_tail_str = out_unterminated_fail.to_string_lossy().into_owned();
+
+        let fake = fake(
+            Arc::new(move |_, say| {
+                say(assistant(
+                    "msg_to",
+                    json!({"type": "tool_use", "id": "toolu_to", "name": "Bash",
+                           "input": {"command": "pytest", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "b_to",
+                    "tool_use_id": "toolu_to"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "b_to",
+                    "tool_use_id": "toolu_to",
+                    "status": "timed_out",
+                    "summary": "Background command timed out"
+                }));
+
+                say(assistant(
+                    "msg_unk",
+                    json!({"type": "tool_use", "id": "toolu_unk", "name": "Bash",
+                           "input": {"command": "cargo test", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "b_unk",
+                    "tool_use_id": "toolu_unk"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "b_unk",
+                    "tool_use_id": "toolu_unk",
+                    "status": "interrupted"
+                }));
+
+                say(assistant(
+                    "msg_tail",
+                    json!({"type": "tool_use", "id": "toolu_tail", "name": "Bash",
+                           "input": {"command": "python -m unittest", "run_in_background": true}}),
+                ));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_started",
+                    "task_id": "b_tail",
+                    "tool_use_id": "toolu_tail"
+                }));
+                say(json!({
+                    "type": "system",
+                    "subtype": "task_notification",
+                    "task_id": "b_tail",
+                    "tool_use_id": "toolu_tail",
+                    "status": "completed",
+                    "output_file": out_tail_str
+                }));
+                say(result("success", "Done.", false));
+            }),
+            None,
+        );
+        let driver = driver(&fake, None);
+        let mut session = driver.open(&spec(Role::Coding)).expect("session");
+        let events = collect(&session.send("run bg", "").expect("turn").events);
+
+        let bg_done: Vec<&ToolEnd> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::BackgroundFinished(end) => Some(end),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bg_done.len(), 3, "expected 3 BackgroundFinished events");
+        assert_eq!(bg_done[0].id, "toolu_to");
+        assert!(bg_done[0].is_error, "timed_out must fail closed");
+        assert_eq!(bg_done[1].id, "toolu_unk");
+        assert!(bg_done[1].is_error, "interrupted must fail closed");
+        assert_eq!(bg_done[2].id, "toolu_tail");
+        assert!(
+            bg_done[2].is_error,
+            "completed notification with failure markers in unterminated output tail must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

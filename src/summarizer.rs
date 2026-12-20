@@ -1006,7 +1006,11 @@ pub fn build_hardening_kickoff_prompt(
         }
     }
     out.push_str(&format!(
-        "\n## Recording Verified Resolutions\n\
+        "\n## Verification Execution Discipline\n\
+         - Prefer running mandatory verification, build, and test commands in the **foreground** (do NOT use background execution flags such as `run_in_background: true` when provider background PID/exit tracking is unavailable).\n\
+         - Do NOT mask verification exit codes through unguarded shell pipes (avoid piping directly into `| tail`, `| grep`, or `| tr` unless `set -o pipefail` is active); run verification commands directly so exit status 0 is trustworthy.\n\
+         - Do NOT spawn separate background polling/wait loops.\n\n\
+         ## Recording Verified Resolutions\n\
          After implementing targeted fixes and running fresh verification checks, call `{tool}` (or emit a ```` ```{fence} ```` JSON block) with `{{\"resolvedFindingIds\": [...], \"resolutionEvidence\": \"...\", \"verificationSummary\": \"...\"}}`.\n",
         tool = crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME,
         fence = crate::auto_lifecycle::HARDENING_RESOLUTION_FENCE,

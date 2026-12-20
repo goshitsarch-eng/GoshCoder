@@ -210,6 +210,9 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   audit [status|recover|submit <file.json>]
                                Inspect audit status, recover 2.3.1 audit state,
                                or submit a validated structured audit result
+  jobs [status|reconcile [id|--all]|recover <id|--all> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]]
+                               Inspect, reconcile, or recover stuck external
+                               background verification jobs (never assumes pass)
   test [prompt]                Test Jev & summarizer connectivity, or dry-run a prompt
   shadow [max-prompts]         Shadow-evaluate recent session prompts (no mutations)
   history [count]              Show recent Auto Mode decision history
@@ -1063,20 +1066,23 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             }
             prepared.sync_extensions()?;
             pending_dispatch_id = post_outcome.dispatch_id;
-            next_message = Some(llm::Message::User(
-                llm::UserMessage::text(prompt_text, now_millis()).with_internal_auto_continuation(),
-            ));
+            let mut msg =
+                llm::UserMessage::text(prompt_text, now_millis()).with_internal_auto_continuation();
+            if post_outcome.follow_up_is_ralph {
+                msg = msg.with_internal_ralph_dispatch();
+            }
+            next_message = Some(llm::Message::User(msg));
         } else if post_outcome.waiting_for_background {
             if !quiet {
                 eprintln!(
                     "{}",
                     dim(
-                        "auto: waiting for active background verification job(s) to finish…",
+                        "auto: waiting for active monitored background verification job(s) to finish…",
                         color
                     )
                 );
             }
-            while prepared.background.has_running() {
+            while !prepared.background.waitable_running_jobs().is_empty() {
                 if termination::requested().is_some() {
                     break;
                 }
@@ -1094,46 +1100,51 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                             )
                         );
                     }
-                    break;
                 }
             }
             if termination::requested().is_some() {
                 break;
             }
-            match prepared.auto.plan_phase_continuation(
+            let sync = || {
+                prepared.sync_auto_runtime();
+            };
+            let bg_rec = prepared.auto.reconcile_lifecycle(
+                auto_runtime::ReconcileSource::BackgroundJobCompleted,
+                "",
+                true,
                 &prepared.runtime,
                 &prepared.advisor,
                 prepared.ralph.as_ref(),
-                true,
-            ) {
-                auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } => {
-                    if let Err(scope_err) =
-                        prepared
-                            .auto
-                            .authorize_final_executor_dispatch(&prompt, true, &run_cancel)
-                    {
-                        post_turn_paused = true;
-                        eprintln!("auto: paused — {scope_err}");
-                        break;
-                    }
-                    if !quiet {
-                        eprintln!("{}", dim(&format!("auto: {reason}"), color));
-                    }
-                    prepared.sync_extensions()?;
-                    next_message = Some(llm::Message::User(
-                        llm::UserMessage::text(prompt, now_millis())
-                            .with_internal_auto_continuation(),
-                    ));
+                &sync,
+                &run_cancel,
+            );
+            for notice in &bg_rec.notices {
+                if !quiet {
+                    eprintln!("{}", dim(&format!("auto: {notice}"), color));
                 }
-                auto_lifecycle::ContinuationAction::PauseWithReason { reason } => {
-                    prepared.auto.pause(Some(reason.clone()));
-                    prepared.auto.sync_session_label(&prepared.runtime);
-                    prepared.sync_auto_runtime();
+            }
+            if bg_rec.paused {
+                post_turn_paused = true;
+                break;
+            }
+            if let Some(prompt) = bg_rec.follow_up_prompt {
+                if let Err(scope_err) =
+                    prepared
+                        .auto
+                        .authorize_final_executor_dispatch(&prompt, true, &run_cancel)
+                {
                     post_turn_paused = true;
-                    eprintln!("auto: paused — {reason}");
+                    eprintln!("auto: paused — {scope_err}");
                     break;
                 }
-                _ => {}
+                prepared.sync_extensions()?;
+                pending_dispatch_id = bg_rec.dispatch_id;
+                let mut msg =
+                    llm::UserMessage::text(prompt, now_millis()).with_internal_auto_continuation();
+                if bg_rec.follow_up_is_ralph {
+                    msg = msg.with_internal_ralph_dispatch();
+                }
+                next_message = Some(llm::Message::User(msg));
             }
         } else if !st_after.phase.is_audit()
             && let Some(first) = agent.pop_next_follow_up()
@@ -1877,10 +1888,12 @@ fn line_interactive_loop(
             if let Err(err) = prepared.sync_extensions() {
                 eprintln!("error: failed to sync extensions before startup continuation: {err}");
             } else {
-                let mut next_msg = Some(llm::Message::User(
-                    llm::UserMessage::text(prompt_text, now_millis())
-                        .with_internal_auto_continuation(),
-                ));
+                let mut first_user = llm::UserMessage::text(prompt_text, now_millis())
+                    .with_internal_auto_continuation();
+                if rec.follow_up_is_ralph {
+                    first_user = first_user.with_internal_ralph_dispatch();
+                }
+                let mut next_msg = Some(llm::Message::User(first_user));
                 while let Some(msg) = next_msg.take() {
                     let current_dispatch_id = pending_dispatch_id.take();
                     let msg =
@@ -2580,19 +2593,21 @@ fn line_interactive_loop(
                         break;
                     }
                     pending_dispatch_id = post_outcome.dispatch_id;
-                    next_message = Some(llm::Message::User(
-                        llm::UserMessage::text(prompt_text, now_millis())
-                            .with_internal_auto_continuation(),
-                    ));
+                    let mut msg = llm::UserMessage::text(prompt_text, now_millis())
+                        .with_internal_auto_continuation();
+                    if post_outcome.follow_up_is_ralph {
+                        msg = msg.with_internal_ralph_dispatch();
+                    }
+                    next_message = Some(llm::Message::User(msg));
                 } else if post_outcome.waiting_for_background {
                     eprintln!(
                         "{}",
                         dim(
-                            "auto: waiting for active background verification job(s) to finish…",
+                            "auto: waiting for active monitored background verification job(s) to finish…",
                             color_enabled()
                         )
                     );
-                    while prepared.background.has_running() {
+                    while !prepared.background.waitable_running_jobs().is_empty() {
                         if termination::requested().is_some() {
                             break;
                         }
@@ -2611,20 +2626,31 @@ fn line_interactive_loop(
                                     color_enabled()
                                 )
                             );
-                            break;
                         }
                     }
                     if termination::requested().is_some() {
                         break;
                     }
-                    if let auto_lifecycle::ContinuationAction::ContinuePhase { prompt, reason } =
-                        prepared.auto.plan_phase_continuation(
-                            &prepared.runtime,
-                            &prepared.advisor,
-                            prepared.ralph.as_ref(),
-                            true,
-                        )
-                    {
+                    let sync = || {
+                        prepared.sync_auto_runtime();
+                    };
+                    let bg_rec = prepared.auto.reconcile_lifecycle(
+                        auto_runtime::ReconcileSource::BackgroundJobCompleted,
+                        "",
+                        true,
+                        &prepared.runtime,
+                        &prepared.advisor,
+                        prepared.ralph.as_ref(),
+                        &sync,
+                        &line_cancel,
+                    );
+                    for notice in &bg_rec.notices {
+                        eprintln!("{}", dim(&format!("auto: {notice}"), color_enabled()));
+                    }
+                    if bg_rec.paused {
+                        break;
+                    }
+                    if let Some(prompt) = bg_rec.follow_up_prompt {
                         if let Err(scope_err) = prepared.auto.authorize_final_executor_dispatch(
                             &prompt,
                             true,
@@ -2633,12 +2659,14 @@ fn line_interactive_loop(
                             eprintln!("auto: paused — {scope_err}");
                             break;
                         }
-                        eprintln!("{}", dim(&format!("auto: {reason}"), color_enabled()));
                         let _ = prepared.sync_extensions();
-                        next_message = Some(llm::Message::User(
-                            llm::UserMessage::text(prompt, now_millis())
-                                .with_internal_auto_continuation(),
-                        ));
+                        pending_dispatch_id = bg_rec.dispatch_id;
+                        let mut msg = llm::UserMessage::text(prompt, now_millis())
+                            .with_internal_auto_continuation();
+                        if bg_rec.follow_up_is_ralph {
+                            msg = msg.with_internal_ralph_dispatch();
+                        }
+                        next_message = Some(llm::Message::User(msg));
                     }
                 } else if !st_after.phase.is_audit()
                     && let Some(first) = prepared.runtime.agent().pop_next_follow_up()
@@ -3585,6 +3613,11 @@ fn format_background_event(
         background::BackgroundJobStatus::Cancelled => {
             format!("Background job `{label}` cancelled.")
         }
+        background::BackgroundJobStatus::Unverifiable => {
+            format!(
+                "Background job `{label}` marked unverifiable (no running process detected; fresh verification required)."
+            )
+        }
     }
 }
 
@@ -3606,11 +3639,101 @@ fn drain_background_job_events(
             MessageRole::Notice,
             format_background_event(prepared, ev),
         );
+        if let Some(rec) = prepared.background.get(&ev.job_id) {
+            let is_monitored = rec.provider == "goshcoder-monitored";
+            let is_external_watched = rec
+                .evidence_source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("external-watcher:"));
+            if (is_monitored || is_external_watched)
+                && rec.status.is_terminal()
+                && prepared.background.mark_advisor_synced(&rec.id)
+            {
+                let launch_epoch = prepared.background.launch_epoch(&rec.id);
+                match (rec.status, rec.verification_status, rec.exit_code) {
+                    (
+                        background::BackgroundJobStatus::Completed,
+                        background::BackgroundVerificationStatus::Passed,
+                        Some(0),
+                    ) => {
+                        if is_external_watched {
+                            prepared.advisor.reconcile_background_job_at_epoch(
+                                rec.tool_call_id.as_deref(),
+                                &rec.command,
+                                advisor_policy::BackgroundReconcileOutcome::Passed {
+                                    reliable: true,
+                                },
+                                launch_epoch,
+                            );
+                        } else {
+                            prepared
+                                .advisor
+                                .record_monitored_verification_result_at_epoch(
+                                    &rec.command,
+                                    true,
+                                    true,
+                                    launch_epoch,
+                                );
+                        }
+                    }
+                    (background::BackgroundJobStatus::Failed, _, _) => {
+                        if is_external_watched {
+                            prepared.advisor.reconcile_background_job_at_epoch(
+                                rec.tool_call_id.as_deref(),
+                                &rec.command,
+                                advisor_policy::BackgroundReconcileOutcome::Failed,
+                                launch_epoch,
+                            );
+                        } else {
+                            prepared
+                                .advisor
+                                .record_monitored_verification_result_at_epoch(
+                                    &rec.command,
+                                    false,
+                                    true,
+                                    launch_epoch,
+                                );
+                        }
+                    }
+                    (background::BackgroundJobStatus::Cancelled, _, _) => {
+                        prepared.advisor.reconcile_background_job_at_epoch(
+                            rec.tool_call_id.as_deref(),
+                            &rec.command,
+                            advisor_policy::BackgroundReconcileOutcome::Cancelled,
+                            launch_epoch,
+                        );
+                    }
+                    (background::BackgroundJobStatus::Unverifiable, _, _) => {
+                        prepared.advisor.reconcile_background_job_at_epoch(
+                            rec.tool_call_id.as_deref(),
+                            &rec.command,
+                            advisor_policy::BackgroundReconcileOutcome::Unverifiable,
+                            launch_epoch,
+                        );
+                    }
+                    (
+                        background::BackgroundJobStatus::Completed,
+                        background::BackgroundVerificationStatus::Unconfirmed,
+                        _,
+                    ) => {
+                        prepared.advisor.reconcile_background_job_at_epoch(
+                            rec.tool_call_id.as_deref(),
+                            &rec.command,
+                            advisor_policy::BackgroundReconcileOutcome::Passed { reliable: false },
+                            launch_epoch,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         if matches!(
             ev.status,
             background::BackgroundJobStatus::Completed
                 | background::BackgroundJobStatus::Failed
+                | background::BackgroundJobStatus::Cancelled
                 | background::BackgroundJobStatus::TimedOut
+                | background::BackgroundJobStatus::Unverifiable
         ) {
             completed_any = true;
         }
@@ -5565,6 +5688,7 @@ fn start_auto_job(
                         recovered_by_failover: rec.recovered_by_failover,
                         notices: rec.notices,
                         follow_up_prompt: rec.follow_up_prompt,
+                        follow_up_is_ralph: rec.follow_up_is_ralph,
                         dispatch_id: rec.dispatch_id,
                         waiting_for_background: rec.waiting_for_background,
                     },
@@ -5589,6 +5713,7 @@ fn start_auto_job(
                         recovered_by_failover: rec.recovered_by_failover,
                         notices: rec.notices,
                         follow_up_prompt: rec.follow_up_prompt,
+                        follow_up_is_ralph: rec.follow_up_is_ralph,
                         dispatch_id: rec.dispatch_id,
                         waiting_for_background: rec.waiting_for_background,
                     },
@@ -6447,15 +6572,17 @@ fn finish_auto_job(
                             );
                         } else {
                             let ack = outcome.dispatch_id.map(|did| (Arc::clone(prepared), did));
+                            let mut msg = llm::UserMessage::text(prompt_text, now_millis())
+                                .with_internal_auto_continuation();
+                            if outcome.follow_up_is_ralph {
+                                msg = msg.with_internal_ralph_dispatch();
+                            }
                             begin_interactive_message_with_dispatch(
                                 view,
                                 prepared.runtime.agent().clone(),
                                 prepared.runtime.notice_sender(),
                                 turn_sender.clone(),
-                                llm::Message::User(
-                                    llm::UserMessage::text(prompt_text, now_millis())
-                                        .with_internal_auto_continuation(),
-                                ),
+                                llm::Message::User(msg),
                                 "Auto Mode continuing lifecycle step",
                                 ack,
                             );
@@ -6900,6 +7027,7 @@ struct AutoPostTurnOutcome {
     recovered_by_failover: bool,
     notices: Vec<String>,
     follow_up_prompt: Option<String>,
+    follow_up_is_ralph: bool,
     dispatch_id: Option<String>,
     waiting_for_background: bool,
 }
@@ -6916,37 +7044,50 @@ fn run_auto_post_turn(
         return AutoPostTurnOutcome::default();
     }
     let adv_ov = prepared.advisor.overview();
-    let latest_turn_executed_tools = {
+    let latest_turn_executed_productive_tools = {
         let msgs = prepared.runtime.agent().state().messages;
-        let mut saw_tool = false;
+        let mut saw_productive_tool = false;
+        let mut saw_non_advisor_tool_call = false;
         for msg in msgs.iter().rev() {
             match msg {
                 llm::Message::User(_) => break,
-                llm::Message::ToolResult(_) => {
-                    saw_tool = true;
-                    break;
+                llm::Message::ToolResult(tr) => {
+                    let lower_name = tr.tool_name.to_ascii_lowercase();
+                    let is_refused_advisor_gate = tr.is_error
+                        && (lower_name.ends_with("consult_advisor")
+                            || lower_name.ends_with("respond_to_advisor"));
+                    if !is_refused_advisor_gate {
+                        saw_productive_tool = true;
+                        break;
+                    }
                 }
                 llm::Message::Assistant(a) => {
-                    if a.content
-                        .iter()
-                        .any(|b| matches!(b, llm::ContentBlock::ToolCall(_)))
-                    {
-                        saw_tool = true;
-                        break;
+                    for b in &a.content {
+                        if let llm::ContentBlock::ToolCall(tc) = b {
+                            let lower_name = tc.name.to_ascii_lowercase();
+                            if !lower_name.ends_with("consult_advisor")
+                                && !lower_name.ends_with("respond_to_advisor")
+                            {
+                                saw_non_advisor_tool_call = true;
+                            }
+                        }
                     }
                 }
             }
         }
-        saw_tool
+        saw_productive_tool || saw_non_advisor_tool_call
     };
     let made_file_or_test_progress =
-        !turn_failed && (adv_ov.snapshot.changes > 0 || latest_turn_executed_tools);
+        !turn_failed && (adv_ov.snapshot.changes > 0 || latest_turn_executed_productive_tools);
     let (assistant_failed, last_assistant_text) = prepared
         .auto
         .observe_turn_usage_from_agent(&prepared.runtime, made_file_or_test_progress);
     let failed = turn_failed || assistant_failed;
-    let made_progress =
-        !failed && (latest_turn_executed_tools || prepared.background.has_running());
+    // Only genuinely monitored or live-watched running jobs (NOT unwatchable
+    // unmonitored external jobs) and productive non-refused tool invocations count as turn progress.
+    let made_progress = !failed
+        && (latest_turn_executed_productive_tools
+            || !prepared.background.waitable_running_jobs().is_empty());
 
     let sync = || {
         prepared.sync_auto_runtime();
@@ -6969,6 +7110,7 @@ fn run_auto_post_turn(
         recovered_by_failover: rec.recovered_by_failover,
         notices: rec.notices,
         follow_up_prompt: rec.follow_up_prompt,
+        follow_up_is_ralph: rec.follow_up_is_ralph,
         dispatch_id: rec.dispatch_id,
         waiting_for_background: rec.waiting_for_background,
     }
@@ -7016,6 +7158,18 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         || lower_trimmed.starts_with("reapply");
     let is_resume_or_approve =
         lower_trimmed.starts_with("resume") || lower_trimmed.eq_ignore_ascii_case("approve");
+    let is_jobs_read_only = matches!(
+        lower_trimmed.as_str(),
+        "jobs"
+            | "jobs status"
+            | "jobs list"
+            | "job"
+            | "job status"
+            | "job list"
+            | "bg"
+            | "bg status"
+            | "bg list"
+    );
     let needs_persisted_session = is_shadow || is_reapply || is_resume_or_approve;
     let is_status = trimmed.eq_ignore_ascii_case("status");
     let config = runtime::SessionConfig {
@@ -7026,7 +7180,7 @@ fn auto_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         enable_ralph: is_resume_or_approve || is_reapply,
         quiet: true,
         auto_cli_management: true,
-        auto_read_only: is_status || trimmed.is_empty(),
+        auto_read_only: is_status || is_jobs_read_only || trimmed.is_empty(),
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
@@ -14889,6 +15043,11 @@ fn build_team_sidebar(
                 background::BackgroundJobStatus::Cancelled => {
                     ("Cancelled".to_owned(), false, false)
                 }
+                background::BackgroundJobStatus::Unverifiable => (
+                    "Unverifiable · fresh verification required".to_owned(),
+                    false,
+                    true,
+                ),
             };
             let mut details = vec![
                 (

@@ -5,21 +5,50 @@ For detailed technical handoff notes and earlier release history back to `0.7.0`
 
 ## Summary
 
-GoshCoder 2.4.1 is the current maintenance release. It fixes the 2.4.0
-workspace-state size regression that prevented legitimate long-running
-missions from resuming. GoshCoder 2.4.0 introduced the configuration wizard,
-portable configuration bundles, deterministic Git automation, provider
-failover, and mission scope authorization. Detailed user-facing behavior is in
-the [user guide](docs/guide.md), [Auto Mode guide](docs/auto-mode-guide.md), and
-[reference](docs/reference.md).
+GoshCoder 2.4.2 is the current maintenance release. It resolves the 2.4.1
+production lifecycle deadlock caused by unmonitored external background jobs
+(such as Claude Code `run_in_background` tasks) remaining recorded as active
+and blocking mandatory advisor review, hardening exit, and Ralph continuation.
+GoshCoder 2.4.1 fixed the 2.4.0 workspace-state size regression, and GoshCoder
+2.4.0 introduced the configuration wizard, portable configuration bundles,
+deterministic Git automation, provider failover, and mission scope
+authorization. Detailed user-facing behavior is in the [user guide](docs/guide.md),
+[Auto Mode guide](docs/auto-mode-guide.md), and [reference](docs/reference.md).
 
 ## Known issues
 
-The 2.4.0 64 KiB state-write refusal and destructive pre-write trimming are
+The 2.4.1 unmonitored external background job deadlock is fixed in 2.4.2, and
+the 2.4.0 64 KiB state-write refusal and destructive pre-write trimming are
 fixed in 2.4.1. Normal collection bounds and the 4 MiB mandatory safety limit
 still apply. Current functional, platform, data-safety, and verification
 limitations are maintained in [docs/limitations/index.md](docs/limitations/index.md)
 rather than repeated in every release entry.
+
+## [2.4.2] - 2026-12-20
+
+Targeted maintenance hotfix resolving the `2.4.1` production lifecycle deadlock during unattended development where external Claude Code background jobs remained recorded as permanently active (`unmonitored-external`), blocking mandatory independent advisor review, hardening completion, and Ralph continuation until hardening continuation turns were exhausted.
+
+### Fixed
+
+- **Shell Command-Substitution Parser & Phantom `"="` Job Fix (`src/advisor_policy.rs`):**
+  - Fixed unquoted `$(...)` command-substitution lexing in `segments_at()` and added a stray comparison-operator guard in `simple()`, eliminating phantom `"="` verification jobs caused by shell wait loops such as `[ $(find xms.log -mmin -1 | wc -l) = 0 ]` while continuing to analyze inner commands for destructive/high-risk patterns.
+  - Recognized explicit `set -o pipefail` (and `set -euo pipefail`) as preserving reliable pipeline exit status while keeping unguarded pipelines strictly unreliable.
+  - Added script-invocation signature equivalence (`same_check_signature`) so reliable foreground passes such as `bash scripts/f02-regress.sh --check ...` (including `&&`-chained reliable passes and `python`/`python3 -m`) clear prior failing direct-script entries (`f02-regress.sh`) without clearing unrelated failing checks.
+- **Trustworthy Reconciliation & Lifecycle States for Unmonitored External Background Jobs (`src/background.rs`, `src/agents_claude.rs`, `src/runtime.rs`, `src/advisor_runtime.rs`, `src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/main.rs`):**
+  - Added explicit `unverifiable` job state (`BackgroundJobStatus::Unverifiable`) distinguishing `running`, `unmonitored-external`, `completed`, `cancelled`, `failed`, `timed-out`, and `unverifiable` jobs alongside persisted `externalTaskId`, `toolCallId`, `evidenceSource`, and `supersededBy` metadata.
+  - Handled Claude Code `system` `task_started` / `task_notification` stream events (failing closed on non-completed/unknown statuses and scanning unterminated output tails for failure/cancel markers), observed `TaskStop` / `KillShell` tool completions, and implemented read-only reconciliation against session JSONL transcripts, provider task output files, and cross-platform Windows + WSL process conflict checks (`Get-CimInstance Win32_Process` + `wsl -e ps` / `ps`) — never fabricating `completed`/`passed` from executor prose claims.
+  - Added live external job watching (`watch_live_external_job`) so confirmed-running WSL/external verification processes are awaited cleanly without wasted continuation turns, and automatic GoshCoder-monitored verification reruns (`spawn_monitored_verification`) for safe, idempotent, conflict-free unverifiable jobs in Full Auto mode, preserving launch epochs and post-launch edit staleness.
+  - Marked prior terminal `unverifiable`, `cancelled`, `timed-out`, `completed (unconfirmed)`, and signature-matched `failed` background jobs `supersededBy` only after fresh non-stale reliable non-failing verification passes, preserving their original honest status, exit code, and evidence source.
+- **Hardening Verification Discipline, Anti-Spin Guard, Automatic Advisor Dispatch & Operator Recovery (`src/advisor_runtime.rs`, `src/auto_runtime.rs`, `src/auto_ui.rs`, `src/summarizer.rs`, `docs/`):**
+  - Added foreground/monitored unpiped verification guidance to the Hardening system prompt layer and kickoff prompt when the active provider lacks monitored background tracking.
+  - Added a deterministic 2-turn unchanged-evidence anti-spin breaker (`lastHardeningContinuationFingerprint`) preventing repeated continuation turns from retrying unsuccessful reconciliation without new evidence, while granting a bounded recovery continuation window once stale deadlocked jobs are reconciled.
+  - Refreshed advisor gate inputs immediately after automatic `review_hardening_phase` approval so hardening exits automatically to the configured return profile (`sustained`) and resumes the suspended Ralph mission without losing iteration progress.
+  - Added documented operator inspection and recovery commands (`/auto jobs status|reconcile|recover <job-id> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]` and `goshcoder auto jobs ...`) that enforce process conflict checks and strictly refuse fabricating `completed`/`passed`.
+
+### Verification
+
+- **Exact `v2.4.1` Deadlock Reproduction & Native Windows Production-State Acceptance:** Reproduced the exact `2.4.1` deadlock on an isolated, sanitized copy of the actual production GoshDOS workspace state and session transcript (`bg-18`, `bg-19`, `bg-20` stuck `unmonitored-external / pending`, exhausting `32/32` hardening continuations). Verified `v2.4.2` with real native Windows Claude Code, WSL QEMU verification commands, independent Codex CLI (`codex-cli/default`) advisor review, and Muse Code (`muse-code/muse-ember-1.1`) sustained execution: read-only `auto jobs status` inspection, automatic recovery of `bg-18`/`bg-19` (`completed/unconfirmed`) and `bg-20` (`cancelled/cancelled` via `claude_TaskStop:banlggms7`) with zero phantom `"="`, live WSL job watching and fresh unpiped foreground verification (`f02-verify.sh --check`, `f02-regress.sh --check`, `python -m unittest discover -s tests/unit`), honest supersession of stale and previously failed background jobs without altering historical statuses, automatic independent Codex advisor approval (`#83 -> proceed`), automatic `Hardening -> Implementation | profile sustained` transition, automatic Ralph resumption (`auto-task-1` at `iteration 2/100`), and unattended sustained engineering continuation — preserving all uncommitted GoshDOS changes, accounting, approvals, and audit records while leaving the production workspace, `~/.goshcoder`, and installed binary byte-for-byte untouched.
+- **Automated Regression, Bounded Independent Review & Cross-Platform CI:** Added targeted `v242_` regressions across `src/advisor_policy.rs`, `src/agents_claude.rs`, `src/background.rs`, and `src/v240_tests.rs`, completed bounded independent code review (resolving all 5 verification-integrity findings), and verified with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit`, full unit and all 12 integration test suites under both standard and 4-var AWS hermeticity probes, installer validation (`shellcheck install.sh` + PowerShell AST check on `install.ps1`), and cross-platform GitHub Actions CI.
 
 ## [2.4.1] - 2026-12-19
 

@@ -5607,6 +5607,8 @@ impl AutoRuntime {
             || st
                 .detect_mismatched_profile_phase_recovery(&settings)
                 .is_some()
+            || (st.phase == LifecyclePhase::Hardening
+                && !self.background.unmonitored_external_jobs().is_empty())
     }
 
     /// R37-P1-03 + R38-P1-04: Durably cancels an exact undelivered staged continuation
@@ -9909,7 +9911,8 @@ impl AutoRuntime {
                 Ok(v) => v,
                 Err(early) => return early,
             };
-        self.reconcile_unmonitored_external_jobs_if_verified(advisor);
+        let (bg_reconcile_notices, bg_reconciled_any) =
+            self.reconcile_external_background_jobs(session, advisor);
 
         if cancel.is_cancelled() {
             return ReconcileOutcome::default();
@@ -10930,6 +10933,7 @@ impl AutoRuntime {
         };
 
         let mut notices = pre_notices;
+        notices.extend(bg_reconcile_notices);
 
         // -------------------------------------------------------------------
         // Phase 1: Independent Audit Stage 1
@@ -11562,7 +11566,8 @@ impl AutoRuntime {
 
         // -------------------------------------------------------------------
         // Phase 3: Hardening
-        let mut made_progress = made_progress_hint || hardening_proceed_arrived;
+        let mut made_progress =
+            made_progress_hint || hardening_proceed_arrived || bg_reconciled_any;
         if st_snap.phase == LifecyclePhase::Hardening {
             if matches!(source, ReconcileSource::PostTurn { turn_failed: false }) {
                 let open_before = st_snap.open_audit_findings_count();
@@ -11706,6 +11711,11 @@ impl AutoRuntime {
                         notices.push(format!(
                             "Reused existing valid Hardening advisor approval (#{cid}) for audit `{audit_id_lookup}`."
                         ));
+                        let adv_ov_after = advisor.overview();
+                        input.has_unresolved_objections = adv_ov_after.snapshot.objection.is_some()
+                            || adv_ov_after.snapshot.standoff;
+                        input.advisor_review_pending = advisor.has_pending_review();
+                        input.advisor_paused = adv_ov_after.snapshot.paused.is_some();
                         acceptance = evaluate_hardening_acceptance(
                             &st_snap,
                             &settings,
@@ -11836,6 +11846,14 @@ impl AutoRuntime {
                                     notices.push(format!(
                                         "{label} (#{consultation_id}) independently approved: {summary}"
                                     ));
+                                    let adv_ov_after = advisor.overview();
+                                    input.has_unresolved_objections = adv_ov_after
+                                        .snapshot
+                                        .objection
+                                        .is_some()
+                                        || adv_ov_after.snapshot.standoff;
+                                    input.advisor_review_pending = advisor.has_pending_review();
+                                    input.advisor_paused = adv_ov_after.snapshot.paused.is_some();
                                     acceptance = evaluate_hardening_acceptance(
                                         &st_snap,
                                         &settings,
@@ -17429,6 +17447,7 @@ impl AutoRuntime {
                 st.clear_pause(None);
                 st.consecutive_no_progress_continuations = 0;
                 st.hardening_continuation_turns = 0;
+                st.last_hardening_continuation_fingerprint = None;
                 match st.phase {
                     LifecyclePhase::Paused | LifecyclePhase::Blocked => {
                         st.phase = st.pre_pause_phase.take().unwrap_or_else(|| {
@@ -18374,7 +18393,7 @@ impl AutoRuntime {
                 ContinuationAction::WaitForBackground {
                     job_ids: self
                         .background
-                        .monitored_running_jobs()
+                        .waitable_running_jobs()
                         .into_iter()
                         .map(|j| j.id)
                         .collect(),
@@ -18822,7 +18841,7 @@ impl AutoRuntime {
             ContinuationAction::WaitForBackground {
                 job_ids: self
                     .background
-                    .monitored_running_jobs()
+                    .waitable_running_jobs()
                     .into_iter()
                     .map(|j| j.id)
                     .collect(),
@@ -18946,9 +18965,9 @@ impl AutoRuntime {
             };
         }
 
-        // 2. If monitored background jobs are still running, wait efficiently without
-        //    spawning duplicate jobs or silently dropping to Ready!
-        let monitored = self.background.monitored_running_jobs();
+        // 2. If monitored or confirmed-live watched background jobs are still running,
+        //    wait efficiently without spawning duplicate jobs or tripping premature pauses!
+        let monitored = self.background.waitable_running_jobs();
         if !monitored.is_empty() {
             let ids: Vec<String> = monitored.iter().map(|j| j.id.clone()).collect();
             let first_label = monitored[0].display_label();
@@ -19024,20 +19043,93 @@ impl AutoRuntime {
                 return ContinuationAction::PauseWithReason { reason };
             }
 
-            // Check unmonitored external agent background jobs explicitly (Section 10).
-            let unmonitored = self.background.unmonitored_external_jobs();
-            let (turns_now, no_progress_now) = {
+            // Requirement 5: When completion of an external verification job could not be
+            // established and no conflicting process is running, arrange fresh GoshCoder-monitored
+            // verification automatically where safe (direct, idempotent, non-mutating check in Full mode).
+            if !input.has_fresh_passing_checks
+                && let Some(wait_action) = self
+                    .maybe_arrange_monitored_verification_for_unverifiable(
+                        &st_snap, &settings, session, advisor,
+                    )
+            {
+                return wait_action;
+            }
+
+            // Check unmonitored external agent background jobs and recently reconciled jobs.
+            let all_jobs = self.background.list();
+            let unmonitored: Vec<_> = all_jobs
+                .iter()
+                .filter(|j| j.status == crate::background::BackgroundJobStatus::UnmonitoredExternal)
+                .cloned()
+                .collect();
+            let current_cycle_reconciled: Vec<_> = all_jobs
+                .iter()
+                .filter(|j| {
+                    j.status.is_terminal()
+                        && !j.is_superseded()
+                        && (st_snap.hardening_started_at_ms == 0
+                            || j.started_at_ms >= st_snap.hardening_started_at_ms)
+                        && matches!(
+                            j.status,
+                            crate::background::BackgroundJobStatus::Unverifiable
+                                | crate::background::BackgroundJobStatus::Cancelled
+                                | crate::background::BackgroundJobStatus::Failed
+                                | crate::background::BackgroundJobStatus::TimedOut
+                                | crate::background::BackgroundJobStatus::Completed
+                        )
+                        && (j.status != crate::background::BackgroundJobStatus::Completed
+                            || j.verification_status
+                                != crate::background::BackgroundVerificationStatus::Passed)
+                })
+                .cloned()
+                .collect();
+
+            // Requirement 8: Deterministic evidence fingerprint prevents repeated continuation
+            // turns from retrying the exact same unsuccessful reconciliation with zero new evidence.
+            let jobs_sig: Vec<String> = all_jobs
+                .iter()
+                .filter(|j| {
+                    j.status.is_active()
+                        || st_snap.hardening_started_at_ms == 0
+                        || j.started_at_ms >= st_snap.hardening_started_at_ms
+                })
+                .map(|j| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        j.id,
+                        j.status.as_str(),
+                        j.verification_status.as_str(),
+                        j.superseded_by.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            let continuation_fp = format!(
+                "ob={}|hr={}|ha={}|adv={}|jobs={}|miss={}",
+                st_snap.open_blocking_findings_count(),
+                u8::from(st_snap.hardening_resolution_submitted),
+                u8::from(st_snap.hardening_advisor_reviewed),
+                advisor.evidence_progress_fingerprint(),
+                jobs_sig.join(","),
+                acceptance.missing_requirements.join("|"),
+            );
+
+            let (turns_now, no_progress_now, unchanged_evidence) = {
                 let mut st = lock(&self.state);
+                let unchanged = st.last_hardening_continuation_fingerprint.as_deref()
+                    == Some(continuation_fp.as_str());
+                let effective_progress = last_turn_made_progress && !unchanged;
                 st.hardening_continuation_turns = st.hardening_continuation_turns.saturating_add(1);
-                if last_turn_made_progress {
+                if effective_progress {
                     st.consecutive_no_progress_continuations = 0;
                 } else {
                     st.consecutive_no_progress_continuations =
                         st.consecutive_no_progress_continuations.saturating_add(1);
                 }
+                st.last_hardening_continuation_fingerprint = Some(continuation_fp);
                 let out = (
                     st.hardening_continuation_turns,
                     st.consecutive_no_progress_continuations,
+                    unchanged,
                 );
                 let _ = self.save_state(&mut st);
                 out
@@ -19045,7 +19137,7 @@ impl AutoRuntime {
 
             if turns_now > settings.max_hardening_continuation_turns {
                 let reason = format!(
-                    "Hardening reached autonomous continuation limit ({}/{}); remaining requirements: {}",
+                    "Hardening reached autonomous continuation limit ({}/{}); remaining requirements: {}. Inspect background jobs with `/auto jobs status` (or recover stuck external jobs with `/auto jobs recover <id>`).",
                     turns_now.saturating_sub(1),
                     settings.max_hardening_continuation_turns,
                     acceptance.missing_requirements.join("; ")
@@ -19054,18 +19146,21 @@ impl AutoRuntime {
                 self.sync_session_label(session);
                 return ContinuationAction::PauseWithReason { reason };
             }
-            if no_progress_now >= 3 {
+            let no_progress_limit = if unchanged_evidence { 2 } else { 3 };
+            if no_progress_now >= no_progress_limit {
                 let reason = if !unmonitored.is_empty() {
-                    let labels: Vec<String> =
-                        unmonitored.iter().map(|j| j.display_label()).collect();
+                    let ids: Vec<String> = unmonitored
+                        .iter()
+                        .map(|j| format!("{} (`{}`)", j.id, j.display_label()))
+                        .collect();
                     format!(
-                        "Hardening paused after {no_progress_now} check-ins with no observable progress while unmonitored external background job(s) ({}) remain open (external provider does not expose PID or exit notifications). Remaining requirements: {}",
-                        labels.join(", "),
+                        "Hardening paused after {no_progress_now} check-ins with no new evidence while unmonitored external background job(s) ({}) remain unresolved. Run `/auto jobs status`, `/auto jobs reconcile`, or `/auto jobs recover <job-id>` (never assumes pass). Remaining requirements: {}",
+                        ids.join(", "),
                         acceptance.missing_requirements.join("; ")
                     )
                 } else {
                     format!(
-                        "Hardening paused after {no_progress_now} consecutive continuation turns with no observable file, test, or finding progress. Remaining requirements: {}",
+                        "Hardening paused after {no_progress_now} consecutive continuation turns with no new verification, file, or finding evidence (stopping repeated unsuccessful retries). Remaining requirements: {}",
                         acceptance.missing_requirements.join("; ")
                     )
                 };
@@ -19088,9 +19183,11 @@ impl AutoRuntime {
                     .iter()
                     .map(|j| {
                         format!(
-                            "- `{}` ({}): {}",
+                            "- `{}` (`{}` / {}): {} ({})",
+                            j.id,
                             j.display_label(),
                             j.provider,
+                            j.last_activity_note,
                             j.monitoring_limitation.as_deref().unwrap_or(
                                 "provider does not expose PID or out-of-turn exit notifications"
                             )
@@ -19098,9 +19195,48 @@ impl AutoRuntime {
                     })
                     .collect();
                 format!(
-                    "\nUnmonitored external background task(s):\n{}\nCheck their status/output explicitly before assuming completion.\n",
+                    "\nUnmonitored external background task(s) still open:\n{}\nCheck their live process/output explicitly before assuming completion; operators may inspect/recover with `/auto jobs status` or `/auto jobs recover <job-id>`.\n",
                     items.join("\n")
                 )
+            };
+            let reconciled_note = if current_cycle_reconciled.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = current_cycle_reconciled
+                    .iter()
+                    .take(8)
+                    .map(|j| {
+                        format!(
+                            "- `{}` (`{}`): status=`{}`, verification=`{}`{}",
+                            j.id,
+                            j.display_label(),
+                            j.status.as_str(),
+                            j.verification_status.as_str(),
+                            j.evidence_source
+                                .as_deref()
+                                .map(|s| format!(" ({s})"))
+                                .unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                format!(
+                    "\nReconciled prior background job(s) in this hardening cycle (no longer blocking as running; conflicting processes confirmed absent):\n{}\n",
+                    items.join("\n")
+                )
+            };
+            let (active_model, _, _, _) = session.agent().model_and_streaming_meta();
+            let foreground_verif_guidance = if provider_lacks_monitored_background(
+                &active_model.provider,
+            ) {
+                format!(
+                    "\nVerification Execution Requirement (provider `{}`):\n\
+                         - Run mandatory verification commands in the **FOREGROUND** (do NOT set `run_in_background: true`).\n\
+                         - Do NOT mask exit codes through unguarded shell pipes (avoid `| tail`, `| grep`, `| tr` unless `set -o pipefail` is active at the start of the command) so GoshCoder can record a trustworthy exit-0 verification check.\n\
+                         - Once fresh passing verification completes cleanly, GoshCoder will automatically dispatch the mandatory independent advisor review.\n",
+                    active_model.provider
+                )
+            } else {
+                String::new()
             };
             let findings_section = if open_findings_list.is_empty() {
                 "All blocking findings are marked resolved; complete the remaining verification/review requirements below.".to_owned()
@@ -19115,11 +19251,11 @@ impl AutoRuntime {
                 "[GoshCoder Hardening Continuation {turns_now}/{}]\n\
                  Hardening phase remains active and incomplete (Ralph is suspended until hardening exit criteria pass).\n\n\
                  Missing exit requirements:\n- {}\n\n\
-                 {findings_section}{unmonitored_note}\n\
+                 {findings_section}{unmonitored_note}{reconciled_note}{foreground_verif_guidance}\n\
                  Instructions:\n\
-                 1. Continue directly from current commits and working tree — do NOT restart already-completed passing tests or duplicate running background jobs.\n\
-                 2. Finish remaining fixes and verification checks with real command evidence.\n\
-                 3. Once all blocking findings are fixed and verified, call `{}` with concrete resolution and verification evidence.",
+                 1. Continue directly from current commits and working tree — do NOT duplicate still-running background jobs.\n\
+                 2. Establish fresh, trustworthy passing verification evidence for the current working tree using direct foreground commands (or `set -o pipefail`).\n\
+                 3. Once all blocking findings are fixed and verified, ensure `{}` has been called with concrete resolution and verification evidence; GoshCoder will then dispatch the mandatory independent advisor review automatically.",
                 settings.max_hardening_continuation_turns,
                 acceptance.missing_requirements.join("\n- "),
                 HARDENING_RESOLUTION_TOOL_NAME
@@ -19137,27 +19273,622 @@ impl AutoRuntime {
         ContinuationAction::Idle
     }
 
-    /// Marks any unmonitored external jobs from `session_id` resolved when the
-    /// executor has subsequently recorded fresh passing checks.
-    pub fn reconcile_unmonitored_external_jobs_if_verified(&self, advisor: &AdvisorRuntime) {
-        if !advisor.has_fresh_passing_checks() {
-            return;
+    /// Arranges a GoshCoder-owned monitored verification rerun automatically when
+    /// safe (Full mode, trusted workspace, direct non-mutating idempotent command,
+    /// zero conflicting processes) for an unsuperseded unverifiable/unconfirmed
+    /// hardening verification job.
+    fn maybe_arrange_monitored_verification_for_unverifiable(
+        &self,
+        st_snap: &PersistedAutoState,
+        settings: &AutoSettings,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+    ) -> Option<ContinuationAction> {
+        if settings.mode != OperatingMode::Full
+            || self.auto_read_only
+            || !self.background.active_jobs().is_empty()
+        {
+            return None;
         }
-        let unmonitored = self.background.unmonitored_external_jobs();
-        if unmonitored.is_empty() {
-            return;
+        let jobs = self.background.list();
+        let candidate = jobs.iter().rev().find(|j| {
+            matches!(
+                j.status,
+                crate::background::BackgroundJobStatus::Unverifiable
+                    | crate::background::BackgroundJobStatus::Completed
+            ) && j.verification_status
+                == crate::background::BackgroundVerificationStatus::Unconfirmed
+                && !j.is_superseded()
+                && j.is_verification_job()
+                && (st_snap.hardening_started_at_ms == 0
+                    || j.started_at_ms >= st_snap.hardening_started_at_ms)
+                && crate::background::is_safe_for_automatic_monitored_rerun(&j.command)
+        })?;
+        // Never loop automatic reruns for a command that already ran as a monitored
+        // verification job in this hardening cycle.
+        let already_rerun = jobs.iter().any(|j| {
+            j.provider == "goshcoder-monitored"
+                && j.command.trim() == candidate.command.trim()
+                && (st_snap.hardening_started_at_ms == 0
+                    || j.started_at_ms >= st_snap.hardening_started_at_ms)
+        });
+        if already_rerun {
+            return None;
         }
-        for job in unmonitored {
-            let _ = self.background.complete(
-                &job.id,
-                crate::background::BackgroundJobStatus::Completed,
-                Some(0),
-                crate::background::BackgroundVerificationStatus::Passed,
-                "Confirmed complete via subsequent fresh passing verification checks.",
+        if crate::background::check_conflicting_processes(&candidate.command)
+            != crate::background::ProcessConflictCheck::NoConflict
+        {
+            return None;
+        }
+        let sid = session.agent().session_id();
+        let (model, _, _, _) = session.agent().model_and_streaming_meta();
+        let launch_epoch = advisor.current_epoch();
+        let spawned = self
+            .background
+            .spawn_monitored_verification(
+                &self.workspace_root,
+                &self.agent_dir,
+                &candidate.command,
+                Some(format!("Fresh verify — {}", candidate.display_label())),
+                sid,
+                st_snap.phase.as_str(),
+                format!("{}/{}", model.provider, model.id),
+                settings.background_max_wait_seconds,
+            )
+            .ok()?;
+        self.background.set_launch_epoch(&spawned.id, launch_epoch);
+        let _ = self.background.mark_superseded(&candidate.id, &spawned.id);
+        self.persist_background_jobs();
+        let reason = format!(
+            "Running fresh monitored verification `{}` (`{}`) to replace unverifiable job `{}`",
+            spawned.display_label(),
+            spawned.id,
+            candidate.id
+        );
+        self.activity.set_role(
+            RoleId::BackgroundJobs,
+            ActivityState::WaitingForBackgroundProcess,
+            spawned.display_label(),
+            "Running fresh monitored verification",
+            Some(reason.clone()),
+            Some(spawned.timeout_seconds),
+        );
+        Some(ContinuationAction::WaitForBackground {
+            job_ids: vec![spawned.id],
+            reason,
+        })
+    }
+
+    /// Reconciles `UnmonitoredExternal` background jobs using trustworthy,
+    /// job-specific evidence (session transcript `TaskStop`/tool-result metadata,
+    /// provider output files, and read-only OS/WSL process conflict checks),
+    /// syncs terminal outcomes into `advisor`, and records supersession when
+    /// fresh passing verification has been established — NEVER fabricating
+    /// `Completed/Passed` from executor prose claims.
+    pub fn reconcile_external_background_jobs(
+        &self,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+    ) -> (Vec<String>, bool) {
+        let mut notices = Vec::new();
+        let mut changed_any = false;
+        let hardening_floor = lock(&self.state).hardening_started_at_ms;
+
+        // 1. Sync completed GoshCoder-monitored verification children AND
+        //    external-watcher completions into the advisor tracker at most ONCE
+        //    per job, preserving launch/pending epochs so post-edit runs stay stale.
+        for job in self.background.list() {
+            let is_monitored = job.provider == "goshcoder-monitored";
+            let is_external_watched = job
+                .evidence_source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("external-watcher:"));
+            if (is_monitored || is_external_watched)
+                && job.status.is_terminal()
+                && !job.continuation_notified
+                && (hardening_floor == 0 || job.started_at_ms >= hardening_floor)
+                && self.background.mark_advisor_synced(&job.id)
+            {
+                let launch_epoch = self.background.launch_epoch(&job.id);
+                match (job.status, job.verification_status, job.exit_code) {
+                    (
+                        crate::background::BackgroundJobStatus::Completed,
+                        crate::background::BackgroundVerificationStatus::Passed,
+                        Some(0),
+                    ) => {
+                        if is_external_watched {
+                            advisor.reconcile_background_job_at_epoch(
+                                job.tool_call_id.as_deref(),
+                                &job.command,
+                                crate::advisor_policy::BackgroundReconcileOutcome::Passed {
+                                    reliable: true,
+                                },
+                                launch_epoch,
+                            );
+                        } else {
+                            advisor.record_monitored_verification_result_at_epoch(
+                                &job.command,
+                                true,
+                                true,
+                                launch_epoch,
+                            );
+                        }
+                        changed_any = true;
+                    }
+                    (crate::background::BackgroundJobStatus::Failed, _, _) => {
+                        if is_external_watched {
+                            advisor.reconcile_background_job_at_epoch(
+                                job.tool_call_id.as_deref(),
+                                &job.command,
+                                crate::advisor_policy::BackgroundReconcileOutcome::Failed,
+                                launch_epoch,
+                            );
+                        } else {
+                            advisor.record_monitored_verification_result_at_epoch(
+                                &job.command,
+                                false,
+                                true,
+                                launch_epoch,
+                            );
+                        }
+                        changed_any = true;
+                    }
+                    (crate::background::BackgroundJobStatus::Cancelled, _, _) => {
+                        advisor.reconcile_background_job_at_epoch(
+                            job.tool_call_id.as_deref(),
+                            &job.command,
+                            crate::advisor_policy::BackgroundReconcileOutcome::Cancelled,
+                            launch_epoch,
+                        );
+                        changed_any = true;
+                    }
+                    (crate::background::BackgroundJobStatus::Unverifiable, _, _) => {
+                        advisor.reconcile_background_job_at_epoch(
+                            job.tool_call_id.as_deref(),
+                            &job.command,
+                            crate::advisor_policy::BackgroundReconcileOutcome::Unverifiable,
+                            launch_epoch,
+                        );
+                        changed_any = true;
+                    }
+                    (
+                        crate::background::BackgroundJobStatus::Completed,
+                        crate::background::BackgroundVerificationStatus::Unconfirmed,
+                        _,
+                    ) => {
+                        advisor.reconcile_background_job_at_epoch(
+                            job.tool_call_id.as_deref(),
+                            &job.command,
+                            crate::advisor_policy::BackgroundReconcileOutcome::Passed {
+                                reliable: false,
+                            },
+                            launch_epoch,
+                        );
+                        changed_any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Reconcile any active `UnmonitoredExternal` jobs individually from trustworthy evidence,
+        //    grouping by originating `session_id` so each transcript is read at most once.
+        let unmonitored_jobs = self.background.unmonitored_external_jobs();
+        let mut by_session: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for job in unmonitored_jobs {
+            by_session
+                .entry(job.session_id.trim().to_owned())
+                .or_default()
+                .push(job.id);
+        }
+        let mut results = Vec::new();
+        if by_session.len() == 1 {
+            let sid = by_session
+                .keys()
+                .next()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let session_path = self.resolve_session_transcript_path(session, sid);
+            results.extend(
+                self.background
+                    .reconcile_external_jobs(session_path.as_deref(), None),
             );
-            self.background.mark_notified(std::slice::from_ref(&job.id));
+        } else {
+            for (sid_key, job_ids) in by_session {
+                let sid = (!sid_key.is_empty()).then_some(sid_key.as_str());
+                let session_path = self.resolve_session_transcript_path(session, sid);
+                for jid in job_ids {
+                    results.extend(
+                        self.background
+                            .reconcile_external_jobs(session_path.as_deref(), Some(&jid)),
+                    );
+                }
+            }
+        }
+        for res in results {
+            if let Some(outcome) = res.advisor_outcome {
+                advisor.reconcile_background_job(
+                    res.job.tool_call_id.as_deref(),
+                    &res.job.command,
+                    outcome,
+                );
+            }
+            if res.changed {
+                changed_any = true;
+                notices.push(format!(
+                    "Background job `{}` (`{}`) reconciled: {} -> {} ({}).",
+                    res.job.id,
+                    res.job.display_label(),
+                    res.previous_status.as_str(),
+                    res.job.status.as_str(),
+                    res.job.evidence_source.as_deref().unwrap_or(&res.note)
+                ));
+            } else if res.confirmed_live_running {
+                self.background
+                    .set_launch_epoch(&res.job.id, advisor.current_epoch());
+                self.background.watch_live_external_job(res.job.id.clone());
+            }
+        }
+
+        // 3. When fresh trustworthy verification has passed with no remaining failed
+        //    or stale checks, mark prior current-cycle `Unverifiable` / `Cancelled` /
+        //    `Completed(Unconfirmed)` / `TimedOut` jobs as superseded, and mark prior
+        //    `Failed` jobs as superseded ONLY when a fresh reliable pass covers the
+        //    same check signature (preserving original honest status and exit code).
+        let live_jobs = self.background.list();
+        let active_now = live_jobs.iter().filter(|j| j.status.is_active()).count();
+        let checks_stale = advisor.overview().snapshot.checks_stale;
+        let has_fresh_advisor_pass = advisor.has_fresh_passing_checks();
+        let passing_monitored_jobs: Vec<&crate::background::BackgroundJobRecord> = live_jobs
+            .iter()
+            .filter(|j| {
+                j.status == crate::background::BackgroundJobStatus::Completed
+                    && j.verification_status
+                        == crate::background::BackgroundVerificationStatus::Passed
+                    && j.exit_code == Some(0)
+                    && (hardening_floor == 0 || j.started_at_ms >= hardening_floor)
+            })
+            .collect();
+        let has_monitored_pass = !passing_monitored_jobs.is_empty();
+        if active_now == 0
+            && !checks_stale
+            && !advisor.has_failed_checks()
+            && (has_fresh_advisor_pass || has_monitored_pass)
+        {
+            for job in &live_jobs {
+                if !job.status.is_terminal()
+                    || job.is_superseded()
+                    || (hardening_floor > 0 && job.started_at_ms < hardening_floor)
+                {
+                    continue;
+                }
+                let newer_monitored_superseder = passing_monitored_jobs
+                    .iter()
+                    .rev()
+                    .find(|other| other.id != job.id && other.started_at_ms >= job.started_at_ms)
+                    .map(|other| other.id.clone());
+                if !has_fresh_advisor_pass && newer_monitored_superseder.is_none() {
+                    // Never allow an older pre-edit passing job to supersede a newer job.
+                    continue;
+                }
+                let superseder =
+                    newer_monitored_superseder.unwrap_or_else(|| "verified-followup".to_owned());
+                let is_failed_job = job.status == crate::background::BackgroundJobStatus::Failed
+                    || (job.status == crate::background::BackgroundJobStatus::Completed
+                        && job.verification_status
+                            == crate::background::BackgroundVerificationStatus::Failed);
+                let eligible = if is_failed_job {
+                    let failed_sig = crate::advisor_policy::analyze_shell(&job.command).signature;
+                    let covered_by_monitored = failed_sig.as_deref().is_some_and(|fsig| {
+                        passing_monitored_jobs.iter().any(|other| {
+                            other.id != job.id
+                                && other.started_at_ms >= job.started_at_ms
+                                && crate::advisor_policy::analyze_shell(&other.command)
+                                    .signature
+                                    .as_deref()
+                                    .is_some_and(|osig| {
+                                        crate::advisor_policy::same_check_signature(osig, fsig)
+                                    })
+                        })
+                    });
+                    advisor.has_fresh_passing_check_matching(&job.command)
+                        || covered_by_monitored
+                        || (!job.is_verification_job() && failed_sig.is_none())
+                } else {
+                    matches!(
+                        job.status,
+                        crate::background::BackgroundJobStatus::Unverifiable
+                            | crate::background::BackgroundJobStatus::Cancelled
+                            | crate::background::BackgroundJobStatus::TimedOut
+                    ) || (job.status == crate::background::BackgroundJobStatus::Completed
+                        && job.verification_status
+                            == crate::background::BackgroundVerificationStatus::Unconfirmed)
+                };
+                if eligible && self.background.mark_superseded(&job.id, &superseder) {
+                    changed_any = true;
+                }
+            }
+        }
+
+        if changed_any {
+            let max_turns = self.settings().max_hardening_continuation_turns;
+            let mut st = lock(&self.state);
+            st.consecutive_no_progress_continuations = 0;
+            st.last_hardening_continuation_fingerprint = None;
+            // If a prior 2.4.1 deadlock already exhausted the continuation ceiling,
+            // grant a clean bounded recovery window after stale jobs are reconciled.
+            if st.hardening_continuation_turns >= max_turns {
+                st.hardening_continuation_turns = max_turns.saturating_sub(4);
+            }
+            let _ = self.save_state(&mut st);
+        }
+        if self.background.active_jobs().is_empty() {
+            self.activity.clear_role(
+                RoleId::BackgroundJobs,
+                ActivityState::Idle,
+                "No active background jobs",
+            );
         }
         self.persist_background_jobs();
+        (notices, changed_any)
+    }
+
+    /// Backwards-compatible wrapper used by tests/callers that have no session
+    /// handle; runs trustworthy evidence-based reconciliation without fabricating
+    /// passed status for unrelated unmonitored jobs.
+    pub fn reconcile_unmonitored_external_jobs_if_verified(&self, advisor: &AdvisorRuntime) {
+        let results = self.background.reconcile_external_jobs(None, None);
+        for res in results {
+            if let Some(outcome) = res.advisor_outcome {
+                advisor.reconcile_background_job(
+                    res.job.tool_call_id.as_deref(),
+                    &res.job.command,
+                    outcome,
+                );
+            }
+        }
+        if self.background.active_jobs().is_empty()
+            && !advisor.overview().snapshot.checks_stale
+            && !advisor.has_failed_checks()
+            && advisor.has_fresh_passing_checks()
+        {
+            for job in self.background.list() {
+                if !job.status.is_terminal() || job.is_superseded() {
+                    continue;
+                }
+                let is_failed_job = job.status == crate::background::BackgroundJobStatus::Failed
+                    || (job.status == crate::background::BackgroundJobStatus::Completed
+                        && job.verification_status
+                            == crate::background::BackgroundVerificationStatus::Failed);
+                let eligible = if is_failed_job {
+                    advisor.has_fresh_passing_check_matching(&job.command)
+                } else {
+                    matches!(
+                        job.status,
+                        crate::background::BackgroundJobStatus::Unverifiable
+                            | crate::background::BackgroundJobStatus::Cancelled
+                            | crate::background::BackgroundJobStatus::TimedOut
+                    ) || (job.status == crate::background::BackgroundJobStatus::Completed
+                        && job.verification_status
+                            == crate::background::BackgroundVerificationStatus::Unconfirmed)
+                };
+                if eligible {
+                    let _ = self
+                        .background
+                        .mark_superseded(&job.id, "verified-followup");
+                }
+            }
+        }
+        self.persist_background_jobs();
+    }
+
+    /// Resolves the read-only JSONL transcript path for `session_id` (checking
+    /// the attached session first, then `<agent_dir>/sessions/<dir_name>/`).
+    pub fn resolve_session_transcript_path(
+        &self,
+        session: &SessionRuntime,
+        session_id: Option<&str>,
+    ) -> Option<PathBuf> {
+        if let Some(p) = session.path()
+            && session_id.is_none_or(|sid| {
+                sid.trim().is_empty()
+                    || p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains(sid.trim()))
+            })
+        {
+            return Some(p);
+        }
+        let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let dir = self
+            .agent_dir
+            .join("sessions")
+            .join(crate::sessionlog::Store::dir_name(&self.workspace_root));
+        let entries = std::fs::read_dir(&dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(sid))
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Operator-invoked trustworthy reconciliation (`/auto jobs reconcile [id|--all]`).
+    pub fn reconcile_background_jobs_command(
+        &self,
+        only_job_id: Option<&str>,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> Result<String, String> {
+        if self.background.list().is_empty() {
+            let persisted = lock(&self.state).background_jobs.clone();
+            if !persisted.is_empty() {
+                self.background.restore_records(&persisted);
+            }
+        }
+        if let Some(id) = only_job_id {
+            let rec = self
+                .background
+                .get(id)
+                .ok_or_else(|| format!("unknown background job {id:?}"))?;
+            if rec.status != crate::background::BackgroundJobStatus::UnmonitoredExternal {
+                return Ok(format!(
+                    "Background job `{id}` is `{}` (verification={}); no external reconciliation needed.",
+                    rec.status.as_str(),
+                    rec.verification_status.as_str()
+                ));
+            }
+        }
+        let target_sid = only_job_id
+            .and_then(|id| self.background.get(id))
+            .map(|j| j.session_id)
+            .or_else(|| {
+                self.background
+                    .unmonitored_external_jobs()
+                    .into_iter()
+                    .next()
+                    .map(|j| j.session_id)
+            });
+        let session_path = self.resolve_session_transcript_path(session, target_sid.as_deref());
+        let results = self
+            .background
+            .reconcile_external_jobs(session_path.as_deref(), only_job_id);
+        if results.is_empty() {
+            return Ok("No active unmonitored external background jobs to reconcile.".to_owned());
+        }
+        let mut lines = Vec::new();
+        let mut changed_any = false;
+        for res in results {
+            if let Some(outcome) = res.advisor_outcome {
+                advisor.reconcile_background_job(
+                    res.job.tool_call_id.as_deref(),
+                    &res.job.command,
+                    outcome,
+                );
+            }
+            if res.changed {
+                changed_any = true;
+            }
+            lines.push(format!(
+                "- [{}] `{}`: {} -> {} (verification={}) — {}",
+                res.job.id,
+                res.job.display_label(),
+                res.previous_status.as_str(),
+                res.job.status.as_str(),
+                res.job.verification_status.as_str(),
+                res.note
+            ));
+        }
+        if changed_any {
+            let mut st = lock(&self.state);
+            st.consecutive_no_progress_continuations = 0;
+            st.last_hardening_continuation_fingerprint = None;
+            let _ = self.save_state(&mut st);
+        }
+        if self.background.active_jobs().is_empty() {
+            self.activity.clear_role(
+                RoleId::BackgroundJobs,
+                ActivityState::Idle,
+                "No active background jobs",
+            );
+        }
+        self.persist_background_jobs();
+        self.sync_live_snapshot(session, advisor, ralph);
+        Ok(format!(
+            "Background job reconciliation complete:\n{}",
+            lines.join("\n")
+        ))
+    }
+
+    /// Documented operator recovery command (`/auto jobs recover <id|--all> ...`)
+    /// for exceptional unmonitored/orphaned jobs that cannot be resolved
+    /// automatically. Refuses to fabricate `completed`/`passed`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_background_jobs_command(
+        &self,
+        job_id_or_all: &str,
+        target_status: crate::background::BackgroundJobStatus,
+        reason: &str,
+        force: bool,
+        session: &SessionRuntime,
+        advisor: &AdvisorRuntime,
+        ralph: Option<&RalphRuntime>,
+    ) -> Result<String, String> {
+        if self.background.list().is_empty() {
+            let persisted = lock(&self.state).background_jobs.clone();
+            if !persisted.is_empty() {
+                self.background.restore_records(&persisted);
+            }
+        }
+        let targets: Vec<String> = if job_id_or_all == "--all" || job_id_or_all == "all" {
+            self.background
+                .active_jobs()
+                .into_iter()
+                .map(|j| j.id)
+                .collect()
+        } else {
+            vec![job_id_or_all.to_owned()]
+        };
+        if targets.is_empty() {
+            return Ok("No active background jobs require recovery.".to_owned());
+        }
+        let adv_outcome = match target_status {
+            crate::background::BackgroundJobStatus::Cancelled => {
+                crate::advisor_policy::BackgroundReconcileOutcome::Cancelled
+            }
+            crate::background::BackgroundJobStatus::Failed => {
+                crate::advisor_policy::BackgroundReconcileOutcome::Failed
+            }
+            _ => crate::advisor_policy::BackgroundReconcileOutcome::Unverifiable,
+        };
+        let mut lines = Vec::new();
+        for id in targets {
+            let rec = self
+                .background
+                .recover_job(&id, target_status, reason, force)?;
+            advisor.reconcile_background_job(
+                rec.tool_call_id.as_deref(),
+                &rec.command,
+                adv_outcome,
+            );
+            lines.push(format!(
+                "- [{}] `{}` -> {} (verification={}, evidence={})",
+                rec.id,
+                rec.display_label(),
+                rec.status.as_str(),
+                rec.verification_status.as_str(),
+                rec.evidence_source
+                    .as_deref()
+                    .unwrap_or("operator-recovery")
+            ));
+        }
+        {
+            let mut st = lock(&self.state);
+            st.consecutive_no_progress_continuations = 0;
+            st.last_hardening_continuation_fingerprint = None;
+            let _ = self.save_state(&mut st);
+        }
+        if self.background.active_jobs().is_empty() {
+            self.activity.clear_role(
+                RoleId::BackgroundJobs,
+                ActivityState::Idle,
+                "No active background jobs",
+            );
+        }
+        self.persist_background_jobs();
+        self.sync_live_snapshot(session, advisor, ralph);
+        Ok(format!(
+            "Recovered background job(s) (verification integrity preserved — never marked passed):\n{}\nNext: run fresh foreground/monitored verification or `/auto resume`.",
+            lines.join("\n")
+        ))
     }
 
     /// Sets or clears explicit user profile or phase overrides.
@@ -31994,6 +32725,12 @@ impl AutoRuntime {
         for n in pre_prompt_notices {
             self.notices.push(NOTICE_KIND, n);
         }
+        if !self.background.unmonitored_external_jobs().is_empty() {
+            let (bg_notices, _) = self.reconcile_external_background_jobs(session, advisor);
+            for n in bg_notices {
+                self.notices.push(NOTICE_KIND, n);
+            }
+        }
         let st_snapshot = Box::new(lock(&self.state).clone());
 
         // Deterministic lifecycle invariant (Section 6 & 7): if a completed
@@ -32242,6 +32979,7 @@ impl AutoRuntime {
                     st.hardening_cycles_in_task = 0;
                     st.hardening_continuation_turns = 0;
                     st.consecutive_no_progress_continuations = 0;
+                    st.last_hardening_continuation_fingerprint = None;
                     st.hardening_resolution_submitted = false;
                     st.hardening_advisor_reviewed = false;
                     st.hardening_advisor_consultation_id = None;
@@ -32615,6 +33353,7 @@ impl AutoRuntime {
                 st.hardening_cycles_in_task = 0;
                 st.hardening_continuation_turns = 0;
                 st.consecutive_no_progress_continuations = 0;
+                st.last_hardening_continuation_fingerprint = None;
                 st.hardening_resolution_submitted = false;
                 st.hardening_advisor_reviewed = false;
                 st.hardening_advisor_consultation_id = None;
@@ -45212,8 +45951,8 @@ impl AutoRuntime {
     ) -> ClassificationInput {
         let ralph_cur = ralph.and_then(|r| r.current_owned_readonly().ok().flatten());
         let adv_ov = advisor.overview();
-        let (has_failed_checks, bg_pending, _, _) = advisor.verification_signals();
-        let has_fresh_passing_checks = advisor.has_fresh_passing_checks();
+        let (raw_failed_checks, bg_pending, _, _) = advisor.verification_signals();
+        let raw_fresh_passing_checks = advisor.has_fresh_passing_checks();
         let project_type = detect_project_type(&self.workspace_root);
         let changed_files_count = cached_changed_files.unwrap_or_else(|| {
             let (_, _, dirty) = read_git_snapshot_cancellable(&self.workspace_root, cancel);
@@ -45226,8 +45965,42 @@ impl AutoRuntime {
         };
         let (model, _, _, _) = session.agent().model_and_streaming_meta();
         let active_ctx_pct = self.compute_active_context_percent(session);
-        let active_bg_jobs = self.background.active_jobs().len();
-        let bg_busy = bg_pending || active_bg_jobs > 0;
+        let live_bg_jobs = self.background.list();
+        let active_bg_jobs = live_bg_jobs.iter().filter(|j| j.status.is_active()).count();
+        let (has_failed_checks, has_fresh_passing_checks, bg_busy) =
+            if st.phase == LifecyclePhase::Hardening {
+                let live_sid = session.agent().session_id();
+                let mut expected_sids: Vec<&str> = Vec::new();
+                if !live_sid.trim().is_empty() {
+                    expected_sids.push(live_sid.as_str());
+                }
+                let obs = advisor.hardening_gate_observation_for_hardening(
+                    &live_bg_jobs,
+                    false,
+                    &expected_sids,
+                    st.hardening_started_at_ms,
+                );
+                let has_actual_failed_bg = live_bg_jobs.iter().any(|j| {
+                    !j.status.is_active()
+                        && (st.hardening_started_at_ms == 0
+                            || j.started_at_ms >= st.hardening_started_at_ms)
+                        && (j.status == crate::background::BackgroundJobStatus::Failed
+                            || j.verification_status
+                                == crate::background::BackgroundVerificationStatus::Failed)
+                        && !(j.is_superseded() && obs.has_fresh_passing_checks)
+                });
+                (
+                    obs.has_failed_checks || has_actual_failed_bg,
+                    obs.has_fresh_passing_checks,
+                    bg_pending || obs.active_background_jobs > 0,
+                )
+            } else {
+                (
+                    raw_failed_checks,
+                    raw_fresh_passing_checks,
+                    bg_pending || active_bg_jobs > 0,
+                )
+            };
         let audit_rec = st.active_audit.as_ref();
         let open_audit_findings_count = st.open_audit_findings_count();
         let blocking_audit_findings_count = st
@@ -45649,6 +46422,14 @@ impl AutoRuntime {
             },
         )
     }
+}
+
+/// Returns true when `provider` is a driven external coding-agent provider that
+/// does not expose monitored OS PID or guaranteed out-of-turn background exit
+/// notifications (so mandatory verification should run in the foreground or via
+/// GoshCoder's own monitored child runner).
+pub fn provider_lacks_monitored_background(provider: &str) -> bool {
+    crate::agents::is_agent_provider(provider) && !provider.eq_ignore_ascii_case("muse-code")
 }
 
 /// Formats a compact readable model label for live activity displays (e.g.

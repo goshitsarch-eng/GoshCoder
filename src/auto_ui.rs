@@ -2902,6 +2902,13 @@ pub fn subcommand_suggestions() -> Vec<Suggestion> {
             execute: true,
         },
         Suggestion {
+            label: "/auto jobs".to_owned(),
+            description: "Inspect, reconcile, or recover tracked background verification jobs"
+                .to_owned(),
+            value: "/auto jobs".to_owned(),
+            execute: true,
+        },
+        Suggestion {
             label: "/auto audit recover".to_owned(),
             description: "Recover an unvalidated 2.3.1 audit transition back to Audit Stage 2"
                 .to_owned(),
@@ -3040,6 +3047,7 @@ pub fn dispatch_command(session: &PreparedSession, rest: &str, fullscreen: bool)
         },
         "override" => dispatch_override_subcommand(session, args),
         "audit" => dispatch_audit_subcommand(session, args),
+        "jobs" | "job" | "bg" => dispatch_jobs_subcommand(session, args),
         "dispatch" => {
             let mut parts = args.split_whitespace();
             let action = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -3287,6 +3295,162 @@ fn dispatch_audit_subcommand(session: &PreparedSession, args: &str) -> CommandOu
             "unknown `/auto audit` action {other:?}; try `/auto audit`, `/auto audit status`, `/auto audit recover`, or `/auto audit submit <file.json>`"
         )),
     }
+}
+
+fn dispatch_jobs_subcommand(session: &PreparedSession, args: &str) -> CommandOutcome {
+    let trimmed = args.trim();
+    let (sub, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(a, b)| (a, b.trim()));
+    match sub.to_ascii_lowercase().as_str() {
+        "" | "status" | "list" => CommandOutcome::Message(format_background_jobs_status(session)),
+        "reconcile" => {
+            let target = if rest.is_empty() || rest == "--all" || rest == "all" {
+                None
+            } else {
+                Some(rest)
+            };
+            match session.auto.reconcile_background_jobs_command(
+                target,
+                &session.runtime,
+                &session.advisor,
+                session.ralph.as_ref(),
+            ) {
+                Ok(msg) => CommandOutcome::Message(msg),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        "recover" => {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            if tokens.is_empty() {
+                return CommandOutcome::Error(
+                    "usage: /auto jobs recover <job-id|--all> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]"
+                        .to_owned(),
+                );
+            }
+            let target = tokens[0];
+            let mut status = crate::background::BackgroundJobStatus::Unverifiable;
+            let mut force = false;
+            let mut reason_parts: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    "--status" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return CommandOutcome::Error(
+                                "--status requires one of: unverifiable, cancelled, failed"
+                                    .to_owned(),
+                            );
+                        };
+                        status = match val.to_ascii_lowercase().as_str() {
+                            "unverifiable" => crate::background::BackgroundJobStatus::Unverifiable,
+                            "cancelled" | "canceled" => {
+                                crate::background::BackgroundJobStatus::Cancelled
+                            }
+                            "failed" => crate::background::BackgroundJobStatus::Failed,
+                            other => {
+                                return CommandOutcome::Error(format!(
+                                    "unsupported recovery status {other:?}; only `unverifiable`, `cancelled`, or `failed` are permitted (never mark a job `completed`/`passed` without real verification)"
+                                ));
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--reason" => {
+                        reason_parts.extend_from_slice(&tokens[i + 1..]);
+                        break;
+                    }
+                    other if other.starts_with("--") => {
+                        return CommandOutcome::Error(format!(
+                            "unknown flag {other:?}; usage: /auto jobs recover <job-id|--all> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]"
+                        ));
+                    }
+                    other => {
+                        reason_parts.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            let reason = reason_parts.join(" ");
+            match session.auto.recover_background_jobs_command(
+                target,
+                status,
+                &reason,
+                force,
+                &session.runtime,
+                &session.advisor,
+                session.ralph.as_ref(),
+            ) {
+                Ok(msg) => CommandOutcome::Message(msg),
+                Err(err) => CommandOutcome::Error(err),
+            }
+        }
+        other => CommandOutcome::Error(format!(
+            "unknown `/auto jobs` action {other:?}; try `/auto jobs status`, `/auto jobs reconcile [job-id|--all]`, or `/auto jobs recover <job-id|--all> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]`"
+        )),
+    }
+}
+
+fn format_background_jobs_status(session: &PreparedSession) -> String {
+    let mut jobs = session.background.snapshot_records();
+    if jobs.is_empty() {
+        jobs = session.auto.state_snapshot().background_jobs;
+    }
+    if jobs.is_empty() {
+        return "No background verification jobs recorded for this workspace.".to_owned();
+    }
+    let now_ms = crate::activity::now_ms();
+    let active = jobs.iter().filter(|j| j.status.is_active()).count();
+    let mut lines = vec![format!(
+        "Background jobs ({} total · {} active · {} terminal):",
+        jobs.len(),
+        active,
+        jobs.len().saturating_sub(active)
+    )];
+    for j in &jobs {
+        let el = crate::activity::format_elapsed_ms(j.elapsed_ms(now_ms));
+        let ext = j
+            .external_task_id
+            .as_deref()
+            .map(|id| format!(" ext={id}"))
+            .unwrap_or_default();
+        let exit = j
+            .exit_code
+            .map(|c| format!(" exit={c}"))
+            .unwrap_or_default();
+        let sup = j
+            .superseded_by
+            .as_deref()
+            .map(|s| format!(" superseded-by={s}"))
+            .unwrap_or_default();
+        let ev = j
+            .evidence_source
+            .as_deref()
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  [{}] {} | status={} | verif={}{}{}{} ({el}) — {}{ev}",
+            j.id,
+            j.display_label(),
+            j.status.as_str(),
+            j.verification_status.as_str(),
+            exit,
+            ext,
+            sup,
+            j.provider
+        ));
+    }
+    if active > 0 {
+        lines.push(
+            "Recovery: `/auto jobs reconcile` checks trustworthy job evidence and running processes; `/auto jobs recover <job-id> [--status unverifiable|cancelled|failed] [--force]` clears exceptional stuck jobs without assuming pass."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
 }
 
 fn dispatch_profiles_subcommand(
@@ -5253,6 +5417,8 @@ const AUTO_HELP: &str = r#"Auto Mode commands:
                               Pin explicit user profile/phase override over Jev
   /auto audit [status|recover|submit <file.json>]
                               Trigger an audit, inspect audit status/schedule, recover 2.3.1 state, or submit results
+  /auto jobs [status|reconcile [id|--all]|recover <id|--all> [--status unverifiable|cancelled|failed] [--reason <text>] [--force]]
+                              Inspect, reconcile, or recover stuck external background jobs (never assumes pass)
   /auto set <key> <value>     Set a global Auto Mode dotted setting
   /auto unset <key>           Remove a global Auto Mode dotted setting
   /auto reset [state|config]  Reset workspace lifecycle state or clear saved settings"#;

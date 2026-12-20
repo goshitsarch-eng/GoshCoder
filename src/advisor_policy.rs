@@ -1161,6 +1161,74 @@ fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
                 lexer.flush_segment(Join::Then);
                 index += 1;
             }
+            // Unquoted `$(…)` command substitution (POSIX shell and PowerShell
+            // subexpression): keep the substitution attached to the enclosing
+            // segment/word (e.g. `[ $(find ... | wc -l) = 0 ]`) so trailing
+            // test/comparison tokens (`= 0 ]`) are never orphaned into a
+            // separate command segment, while still analyzing the inner script
+            // via `embedded`.
+            '$' if at(index + 1) == Some('(') => {
+                lexer.begin_word(false);
+                index += 2;
+                let arithmetic = at(index) == Some('(');
+                let mut paren_depth = 1_usize;
+                let mut sub = String::new();
+                let mut in_single = false;
+                let mut in_double = false;
+                while let Some(ch) = at(index) {
+                    index += 1;
+                    if in_single {
+                        if ch == '\'' {
+                            in_single = false;
+                        }
+                        sub.push(ch);
+                        continue;
+                    }
+                    if ch == '\\'
+                        && let Some(next) = at(index)
+                    {
+                        sub.push(ch);
+                        sub.push(next);
+                        index += 1;
+                        continue;
+                    }
+                    if in_double {
+                        if ch == '"' {
+                            in_double = false;
+                        }
+                        sub.push(ch);
+                        continue;
+                    }
+                    match ch {
+                        '\'' => {
+                            in_single = true;
+                            sub.push(ch);
+                        }
+                        '"' => {
+                            in_double = true;
+                            sub.push(ch);
+                        }
+                        '(' => {
+                            paren_depth += 1;
+                            sub.push(ch);
+                        }
+                        ')' => {
+                            paren_depth -= 1;
+                            if paren_depth == 0 {
+                                break;
+                            }
+                            sub.push(ch);
+                        }
+                        _ => sub.push(ch),
+                    }
+                }
+                lexer.word.push_str("$(");
+                lexer.word.push_str(&sub);
+                lexer.word.push(')');
+                if !arithmetic || sub.contains("$(") || sub.contains('`') {
+                    lexer.embedded.push(sub);
+                }
+            }
             '(' => {
                 // `$_.Delete()` / `[File]::Delete(...)`: a word directly
                 // before `(` (other than `$(`) invokes a method or function.
@@ -1375,6 +1443,16 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
         {
             skip!(1);
             continue;
+        }
+        // Stray comparison/test operators or closing test brackets (for example
+        // `= 0 ]` or `-eq 0 ]`) can never be a standalone command to track.
+        if !literal
+            && matches!(
+                first.as_str(),
+                "=" | "==" | "!=" | "]" | "]]" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            )
+        {
+            return None;
         }
         let options = |rest: &[String]| {
             rest.iter()
@@ -2365,6 +2443,115 @@ pub fn analyze_shell(command: &str) -> Shell {
     analyze_shell_at(command, 0)
 }
 
+/// Whether `command` invokes at least one substantive build/test/verification
+/// command rather than only routine readers, sleep/wait loops, or file helpers.
+pub fn has_substantive_check_signature(command: &str) -> bool {
+    analyze_shell(command).signature.is_some()
+}
+
+const SCRIPT_CHECK_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "py", "ps1", "bat", "cmd", "rb", "pl", "js", "mjs", "cjs", "ts", "mts",
+    "cts", "lua", "php",
+];
+
+fn parse_script_signature(sig: &str) -> Option<(Option<String>, String)> {
+    let mut parts = sig.split_whitespace();
+    let first = parts.next()?;
+    let candidate = match (parts.next(), parts.next()) {
+        (None, None) => first,
+        (Some(second), None)
+            if INTERPRETERS.contains(&first) || matches!(first, "pwsh" | "powershell" | "cmd") =>
+        {
+            second
+        }
+        _ => return None,
+    };
+    let normalized = candidate.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    let (dir, base) = match trimmed.rsplit_once('/') {
+        Some((d, b)) => (Some(d.trim_end_matches('/').to_owned()), b),
+        None => (None, trimmed),
+    };
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty()
+        || !SCRIPT_CHECK_EXTENSIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+    {
+        return None;
+    }
+    Some((dir.filter(|d| !d.is_empty()), base.to_ascii_lowercase()))
+}
+
+fn same_atomic_check_signature(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if let (Some(mod_a), Some(mod_b)) = (
+        a.strip_prefix("python -m ")
+            .or_else(|| a.strip_prefix("python3 -m ")),
+        b.strip_prefix("python -m ")
+            .or_else(|| b.strip_prefix("python3 -m ")),
+    ) {
+        return mod_a.trim() == mod_b.trim();
+    }
+    if let (Some((dir_a, base_a)), Some((dir_b, base_b))) =
+        (parse_script_signature(a), parse_script_signature(b))
+    {
+        if base_a != base_b {
+            return false;
+        }
+        return match (dir_a, dir_b) {
+            (None, _) | (_, None) => true,
+            (Some(da), Some(db)) => {
+                da.eq_ignore_ascii_case(&db)
+                    || (da.starts_with('/')
+                        && da
+                            .to_ascii_lowercase()
+                            .ends_with(&format!("/{}", db.to_ascii_lowercase())))
+                    || (db.starts_with('/')
+                        && db
+                            .to_ascii_lowercase()
+                            .ends_with(&format!("/{}", da.to_ascii_lowercase())))
+            }
+        };
+    }
+    false
+}
+
+/// Whether a reliable passing check signature `passed_sig` covers every atomic
+/// check component in `prior_sig` (accounting for direct-script vs
+/// interpreter-prefixed invocations such as `f02-regress.sh` and
+/// `bash scripts/f02-regress.sh`, as well as `&&`-chained reliable passes).
+pub fn same_check_signature(passed_sig: &str, prior_sig: &str) -> bool {
+    if passed_sig == prior_sig {
+        return true;
+    }
+    let passed_parts: Vec<&str> = passed_sig
+        .split(" && ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let prior_parts: Vec<&str> = prior_sig
+        .split(" && ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if passed_parts.is_empty() || prior_parts.is_empty() {
+        return false;
+    }
+    prior_parts.iter().all(|prior| {
+        passed_parts
+            .iter()
+            .any(|passed| same_atomic_check_signature(passed, prior))
+    })
+}
+
 fn analyze_shell_at(command: &str, depth: usize) -> Shell {
     let lowered = command.to_ascii_lowercase();
     let segments = segments(command);
@@ -2390,13 +2577,28 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
             })
     };
     // `set -e` at the head of a script: a command that fails ends it.
-    let errexit = segments.first().is_some_and(|first| {
-        first.words.first().is_some_and(|word| word == "set")
-            && first.words[1..].iter().any(|word| {
+    // `set -o pipefail` (or `set -euo pipefail`) propagates pipeline failures.
+    let errexit = segments
+        .iter()
+        .take_while(|seg| seg.words.first().is_some_and(|word| word == "set"))
+        .any(|seg| {
+            seg.words[1..].iter().any(|word| {
                 word == "errexit"
                     || (word.starts_with('-') && !word.starts_with("--") && word.contains('e'))
             })
-    });
+        });
+    let pipefail = segments
+        .iter()
+        .take_while(|seg| seg.words.first().is_some_and(|word| word == "set"))
+        .any(|seg| {
+            seg.words[1..].windows(2).any(|pair| {
+                (pair[0] == "-o"
+                    || (pair[0].starts_with('-')
+                        && !pair[0].starts_with("--")
+                        && pair[0].ends_with('o')))
+                    && pair[1] == "pipefail"
+            })
+        });
     for (index, segment) in segments.iter().enumerate() {
         let in_job = job_depth > 0;
         if in_job {
@@ -2412,9 +2614,11 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
         // Whether a zero exit status of the line says this command
         // succeeded: it is the line's last, or everything after it runs
         // only if it did (`&&`, or any way at all under `set -e`), or
-        // hands its status on.
-        let reports =
-            !command.unreliable_exit && !segment.piped && reports_exit(&segments[index..], errexit);
+        // hands its status on. Under `set -o pipefail`, a non-zero exit
+        // from an upstream pipe stage propagates through the pipeline.
+        let reports = !command.unreliable_exit
+            && (!segment.piped || pipefail)
+            && reports_exit(&segments[index..], errexit, pipefail);
         let detached = segment.detached || in_job;
         // `bash -c '…'`, `cmd /c …`, `powershell -Command …` and `eval '…'`
         // are read as the command they run; so is what `Start-Process`
@@ -2937,7 +3141,7 @@ fn nested_script(command: &Simple<'_>) -> Option<String> {
 /// nothing follows it, or what follows runs only when it succeeded (`&&`,
 /// or anything under `set -e`), or hands its status on (`; exit $?`,
 /// `|| exit 1`, PowerShell's `if ($LASTEXITCODE -ne 0) { exit … }`).
-fn reports_exit(from: &[Segment], errexit: bool) -> bool {
+fn reports_exit(from: &[Segment], errexit: bool, pipefail: bool) -> bool {
     let Some((first, rest)) = from.split_first() else {
         return true;
     };
@@ -2962,8 +3166,9 @@ fn reports_exit(from: &[Segment], errexit: bool) -> bool {
     };
     match (first.join, rest) {
         (Join::End, _) | (_, []) => true,
-        (Join::And, _) => reports_exit(rest, errexit),
-        (Join::Then, _) if errexit => reports_exit(rest, errexit),
+        (Join::And, _) => reports_exit(rest, errexit, pipefail),
+        (Join::Pipe, _) if pipefail => reports_exit(rest, errexit, pipefail),
+        (Join::Then, _) if errexit => reports_exit(rest, errexit, pipefail),
         // `check || exit 1`: a failure leaves with one, a success goes on.
         (Join::Or, [next]) => leaves(next),
         // `check; exit $?`.
@@ -3723,6 +3928,24 @@ pub struct Unready {
     pub reason: String,
     /// A check is still running: the thing to do is wait for it.
     pub running: bool,
+}
+
+/// Authoritative terminal outcome used when reconciling an unmonitored
+/// external background job into [`Tracker`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackgroundReconcileOutcome {
+    /// Trustworthy job-specific evidence confirmed the command exited 0.
+    /// `reliable` is true only when the command's own exit code was not masked
+    /// by an unguarded pipeline or trailing commands and no source edits
+    /// happened after launch.
+    Passed { reliable: bool },
+    /// Trustworthy job-specific evidence confirmed the command failed.
+    Failed,
+    /// Authoritative stop/kill evidence confirmed the job was cancelled.
+    Cancelled,
+    /// Process inspection confirmed the job is no longer running, but its
+    /// completion status could not be established; fresh verification is needed.
+    Unverifiable,
 }
 
 /// A check that was started and is still running.
@@ -4602,6 +4825,162 @@ impl Tracker {
         !self.task.pending.is_empty()
     }
 
+    /// Reconciles a previously started background job once trustworthy external
+    /// evidence establishes its terminal state (or confirms it is no longer
+    /// running and unverifiable).
+    ///
+    /// Never fabricates a passing verification check when `outcome` is
+    /// `Cancelled`, `Unverifiable`, or `Passed { reliable: false }`.
+    pub fn reconcile_background_job(
+        &mut self,
+        tool_call_id: Option<&str>,
+        command: &str,
+        outcome: BackgroundReconcileOutcome,
+    ) -> bool {
+        self.reconcile_background_job_at_epoch(tool_call_id, command, outcome, None)
+    }
+
+    /// Reconciles a previously started background job while honoring an
+    /// explicit launch `fallback_epoch` when no in-memory `Pending` entry
+    /// exists (for example after a process restart), so edits made after job
+    /// launch keep the check stale rather than fabricating a fresh pass.
+    pub fn reconcile_background_job_at_epoch(
+        &mut self,
+        tool_call_id: Option<&str>,
+        command: &str,
+        outcome: BackgroundReconcileOutcome,
+        fallback_epoch: Option<u64>,
+    ) -> bool {
+        let shell = analyze_shell(command);
+        let target_sig = shell.signature.clone();
+        let mut removed = Vec::new();
+        if let Some(id) = tool_call_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(p) = self.task.pending.remove(id)
+        {
+            removed.push(p);
+        }
+        if removed.is_empty()
+            && let Some(ref sig) = target_sig
+        {
+            let matching_ids: Vec<String> = self
+                .task
+                .pending
+                .iter()
+                .filter(|(_, p)| p.signature == *sig)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in matching_ids {
+                if let Some(p) = self.task.pending.remove(&id) {
+                    removed.push(p);
+                }
+            }
+        }
+        let changed = !removed.is_empty();
+        if self.task.pending.is_empty()
+            && self
+                .task
+                .reverify
+                .as_ref()
+                .is_some_and(|reverify| reverify.running)
+        {
+            self.task.reverify = None;
+        }
+        let first_pending = removed.into_iter().next();
+        let sig = first_pending
+            .as_ref()
+            .map(|p| p.signature.clone())
+            .or(target_sig);
+        let epoch = first_pending.as_ref().map_or_else(
+            || {
+                fallback_epoch
+                    .unwrap_or(self.task.epoch)
+                    .min(self.task.epoch)
+            },
+            |p| p.epoch,
+        );
+        let verifies = first_pending
+            .as_ref()
+            .map_or(!shell.mutating, |p| p.verifies);
+        match outcome {
+            BackgroundReconcileOutcome::Cancelled => {
+                // Cancelled job is no longer running; do not mark passed or failed.
+                changed
+            }
+            BackgroundReconcileOutcome::Unverifiable => {
+                if let Some(s) = sig
+                    && !self.task.unconfirmed.contains(&s)
+                {
+                    self.task.unconfirmed.push(s);
+                }
+                changed
+            }
+            BackgroundReconcileOutcome::Failed => {
+                if let Some(s) = sig {
+                    self.task.unconfirmed.retain(|u| *u != s);
+                    self.record_check(s, true, true, epoch, verifies);
+                    return true;
+                }
+                changed
+            }
+            BackgroundReconcileOutcome::Passed { reliable } => {
+                if let Some(s) = sig {
+                    self.task.unconfirmed.retain(|u| *u != s);
+                    if reliable {
+                        self.record_check(s, false, true, epoch, verifies);
+                        return true;
+                    }
+                    // Piped/unreliable exit 0: job finished, NOT a reliable pass.
+                    if !self.task.unconfirmed.contains(&s) {
+                        self.task.unconfirmed.push(s);
+                    }
+                }
+                changed
+            }
+        }
+    }
+
+    /// Records the result of a fresh GoshCoder-monitored verification process
+    /// (with directly observed OS exit status) at the current workspace epoch.
+    pub fn record_monitored_verification_result(
+        &mut self,
+        command: &str,
+        passed: bool,
+        exit_reliable: bool,
+    ) {
+        self.record_monitored_verification_result_at_epoch(command, passed, exit_reliable, None);
+    }
+
+    /// Records the result of a GoshCoder-monitored verification process at its
+    /// captured `launch_epoch` (clamped to `self.task.epoch`) so edits made
+    /// after launch preserve staleness instead of fabricating a fresh pass.
+    pub fn record_monitored_verification_result_at_epoch(
+        &mut self,
+        command: &str,
+        passed: bool,
+        exit_reliable: bool,
+        launch_epoch: Option<u64>,
+    ) {
+        let shell = analyze_shell(command);
+        let signature = shell
+            .signature
+            .unwrap_or_else(|| command.trim().chars().take(64).collect());
+        self.task.unconfirmed.retain(|u| *u != signature);
+        self.task
+            .pending
+            .retain(|_, pending| pending.signature != signature);
+        if self.task.pending.is_empty()
+            && self
+                .task
+                .reverify
+                .as_ref()
+                .is_some_and(|reverify| reverify.running)
+        {
+            self.task.reverify = None;
+        }
+        let epoch = launch_epoch.map_or(self.task.epoch, |e| e.min(self.task.epoch));
+        self.record_check(signature, !passed, exit_reliable, epoch, true);
+    }
+
     /// Descriptions of currently running background verification workloads.
     pub fn pending_check_descriptions(&self) -> Vec<String> {
         self.task
@@ -4609,6 +4988,21 @@ impl Tracker {
             .values()
             .map(|p| format!("background check running: {}", p.signature))
             .collect()
+    }
+
+    /// Whether the tracker holds a fresh (current workspace epoch), reliable,
+    /// verifying passing check whose signature covers `command`.
+    pub fn has_fresh_passing_check_matching(&self, command: &str) -> bool {
+        let Some(target_sig) = analyze_shell(command).signature else {
+            return false;
+        };
+        self.task.checks.iter().any(|(sig, check)| {
+            check.verifies
+                && check.passed
+                && check.reliable
+                && self.task.epoch.saturating_sub(check.epoch) == 0
+                && same_check_signature(sig, &target_sig)
+        })
     }
 
     fn record_check(
@@ -4625,6 +5019,29 @@ impl Tracker {
         } else {
             0
         };
+        if !failed && verifies && exit_reliable {
+            let matching_prior: Vec<String> = self
+                .task
+                .checks
+                .iter()
+                .filter(|(old_sig, check)| {
+                    *old_sig != &signature
+                        && !check.passed
+                        && same_check_signature(&signature, old_sig)
+                })
+                .map(|(old_sig, _)| old_sig.clone())
+                .collect();
+            for old_sig in matching_prior {
+                self.task.checks.remove(&old_sig);
+                self.task.failures.remove(&old_sig);
+                if self.task.regression.as_deref() == Some(old_sig.as_str()) {
+                    self.task.regression = None;
+                }
+            }
+            self.task
+                .unconfirmed
+                .retain(|unconfirmed| !same_check_signature(&signature, unconfirmed));
+        }
         if self.task.checks.len() >= MAX_TRACKED_KEYS
             && !self.task.checks.contains_key(&signature)
             && let Some(oldest) = self
@@ -9129,5 +9546,204 @@ mod tests {
                 .is_ok(),
             "independent arbitrator must be allowed to arbitrate primary-only dispute"
         );
+    }
+
+    #[test]
+    fn v242_command_substitution_in_test_bracket_does_not_create_phantom_equals_job() {
+        let prod_bg20 = r#"cd /c/Users/Gosh/goshdos/build/f02-regress1; until [ -f xms.log ] && ! pgrep -f "e1000xms.py" >/dev/null 2>&1 && [ -s xms.log ] && grep -qE "Traceback|^\{|cases|PASS" xms.log && [ $(find xms.log -mmin -1 | wc -l) = 0 ]; do sleep 20; done; for f in mmio open xchg ping link nd pkt exit brk xms; do echo "$f: $(grep -cE '^PASS' $f.log) pass, fail-lines $(grep -cE '^FAIL|Traceback' $f.log)"; done"#;
+        let shell = analyze_shell(prod_bg20);
+        assert_eq!(
+            shell.signature, None,
+            "wait/poll loop with $(...) inside [ ... = 0 ] must NEVER produce phantom `=` signature"
+        );
+        assert!(!has_substantive_check_signature(prod_bg20));
+
+        let mut tracker = Tracker::new(
+            crate::advisor::Settings::default().rules(),
+            Limits::default(),
+        );
+        tracker.user_spoke();
+        tracker.observe_background_start(
+            "call-bg20",
+            "bash",
+            &BTreeMap::from([("command".to_owned(), json!(prod_bg20))]),
+        );
+        assert!(
+            !tracker.background_pending(),
+            "non-verification wait loop must not leave a pending check blocking advisor consultations"
+        );
+
+        // Security invariant: destructive command inside unquoted $(...) must STILL be flagged!
+        let risky = r#"[ $(rm -rf src/prod-data) = 0 ]"#;
+        let risky_shell = analyze_shell(risky);
+        assert!(
+            risky_shell.mutating,
+            "mutating command inside unquoted $(...) must still be detected"
+        );
+        assert!(
+            risky_shell.risk.is_some(),
+            "destructive rm -rf inside unquoted $(...) must still be flagged as high risk"
+        );
+    }
+
+    #[test]
+    fn v242_pipefail_makes_piped_verification_exit_reliable_while_unguarded_pipes_stay_unreliable()
+    {
+        let unguarded_pipe = r#"cd /c/Users/Gosh/goshdos; wsl -e bash -c 'cd /mnt/c/Users/Gosh/goshdos && bash scripts/f02-verify.sh build/f02-run1' 2>&1 | tr -d '\0' | tail -60"#;
+        let sh_unguarded = analyze_shell(unguarded_pipe);
+        assert_eq!(
+            sh_unguarded.signature.as_deref(),
+            Some("bash scripts/f02-verify.sh")
+        );
+        assert!(
+            !sh_unguarded.exit_reliable,
+            "unguarded pipe masks exit status and must remain unreliable"
+        );
+
+        let inner_pipefail = r#"wsl -e bash -c 'set -o pipefail; cd /mnt/c/Users/Gosh/goshdos && bash scripts/f02-verify.sh --check build/f02-run1 2>&1 | tr -d "\0"'"#;
+        let sh_pipefail = analyze_shell(inner_pipefail);
+        assert_eq!(
+            sh_pipefail.signature.as_deref(),
+            Some("bash scripts/f02-verify.sh")
+        );
+        assert!(
+            sh_pipefail.exit_reliable,
+            "explicit `set -o pipefail` propagates pipeline exit failure"
+        );
+
+        let direct_fg = r#"wsl -e bash -c 'cd /mnt/c/Users/Gosh/goshdos && bash scripts/f02-verify.sh --check build/f02-run1'"#;
+        let sh_fg = analyze_shell(direct_fg);
+        assert_eq!(
+            sh_fg.signature.as_deref(),
+            Some("bash scripts/f02-verify.sh")
+        );
+        assert!(sh_fg.exit_reliable);
+    }
+
+    #[test]
+    fn v242_reconcile_background_job_and_monitored_verification_preserve_integrity() {
+        let mut tracker = Tracker::new(
+            crate::advisor::Settings::default().rules(),
+            Limits::default(),
+        );
+        tracker.user_spoke();
+
+        let cmd = "bash scripts/f02-verify.sh build/f02-run1";
+        let args = BTreeMap::from([("command".to_owned(), json!(cmd))]);
+        tracker.observe_background_start("call-1", "bash", &args);
+        assert!(tracker.background_pending());
+
+        // Cancelled clears pending WITHOUT fabricating a fresh passing check.
+        assert!(tracker.reconcile_background_job(
+            Some("call-1"),
+            cmd,
+            BackgroundReconcileOutcome::Cancelled,
+        ));
+        assert!(!tracker.background_pending());
+        assert!(!tracker.has_fresh_passing_check());
+
+        // Unverifiable clears pending and records unconfirmed WITHOUT passing.
+        tracker.observe_background_start("call-2", "bash", &args);
+        assert!(tracker.reconcile_background_job(
+            Some("call-2"),
+            cmd,
+            BackgroundReconcileOutcome::Unverifiable,
+        ));
+        assert!(!tracker.background_pending());
+        assert!(!tracker.has_fresh_passing_check());
+
+        // Unreliable piped exit 0 clears pending WITHOUT counting as a fresh reliable pass.
+        tracker.observe_background_start("call-3", "bash", &args);
+        assert!(tracker.reconcile_background_job(
+            Some("call-3"),
+            cmd,
+            BackgroundReconcileOutcome::Passed { reliable: false },
+        ));
+        assert!(!tracker.background_pending());
+        assert!(!tracker.has_fresh_passing_check());
+
+        // Direct monitored OS exit 0 DOES establish a fresh reliable passing check!
+        tracker.record_monitored_verification_result(
+            "bash scripts/f02-verify.sh --check build/f02-run1",
+            true,
+            true,
+        );
+        assert!(tracker.has_fresh_passing_check());
+        assert!(!tracker.has_failed_checks());
+    }
+
+    #[test]
+    fn v242_same_script_check_clears_interpreter_alias_failure_without_hiding_unrelated_failures() {
+        assert!(same_check_signature(
+            "bash scripts/f02-regress.sh",
+            "f02-regress.sh"
+        ));
+        assert!(same_check_signature(
+            "bash scripts/f02-verify.sh && bash scripts/f02-regress.sh",
+            "f02-regress.sh"
+        ));
+        assert!(same_check_signature(
+            "python3 -m unittest",
+            "python -m unittest"
+        ));
+        assert!(!same_check_signature(
+            "bash scripts/f02-verify.sh",
+            "f02-regress.sh"
+        ));
+        assert!(!same_check_signature(
+            "bash scripts/a/test.sh",
+            "bash scripts/b/test.sh"
+        ));
+
+        let mut tracker = Tracker::new(
+            crate::advisor::Settings::default().rules(),
+            Limits::default(),
+        );
+        tracker.user_spoke();
+
+        // Direct script invocation fails (`f02-regress.sh`), plus an unrelated check fails.
+        tracker.record_monitored_verification_result(
+            "wsl -e bash -c 'cd /mnt/c/ws && scripts/f02-regress.sh build/f02-regress2'",
+            false,
+            true,
+        );
+        tracker.record_monitored_verification_result("cargo test", false, true);
+        assert!(tracker.has_failed_checks());
+
+        // Passing an unrelated check does NOT clear either failure.
+        let py_args = BTreeMap::from([(
+            "command".to_owned(),
+            json!("python -m unittest discover -s tests/unit"),
+        )]);
+        assert!(tracker.after_tool("bash", &py_args, false, "OK"));
+        assert!(tracker.has_failed_checks());
+        assert!(
+            !tracker.has_fresh_passing_check_matching("scripts/f02-regress.sh build/f02-regress2")
+        );
+
+        // Passing `bash scripts/f02-regress.sh --check` clears `f02-regress.sh`
+        // while keeping the unrelated `cargo test` failure active!
+        let regress_args = BTreeMap::from([(
+            "command".to_owned(),
+            json!(
+                "wsl -e bash -c 'cd /mnt/c/ws && bash scripts/f02-regress.sh --check build/f02-regress4'"
+            ),
+        )]);
+        assert!(tracker.after_tool("bash", &regress_args, false, "PASS"));
+        assert!(
+            tracker.has_fresh_passing_check_matching(
+                "wsl -e bash -c 'cd /mnt/c/ws && scripts/f02-regress.sh build/f02-regress2'"
+            ),
+            "fresh reliable `bash scripts/f02-regress.sh` must cover prior `scripts/f02-regress.sh`"
+        );
+        assert!(
+            tracker.has_failed_checks(),
+            "unrelated `cargo test` failure must remain active"
+        );
+
+        // Once `cargo test` also passes, zero failed checks remain.
+        let cargo_args = BTreeMap::from([("command".to_owned(), json!("cargo test"))]);
+        assert!(tracker.after_tool("bash", &cargo_args, false, "ok"));
+        assert!(!tracker.has_failed_checks());
     }
 }

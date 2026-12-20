@@ -2181,6 +2181,7 @@ pub fn prepare_session_with_advisor(
         let act = activity.clone();
         let bg = background.clone();
         let auto_ref = auto.clone();
+        let adv_bg_reconcile = advisor.background_reconciler();
         let agent_ref = runtime.agent().clone();
         let git_turn_before: std::sync::Arc<
             std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -2267,6 +2268,48 @@ pub fn prepare_session_with_advisor(
                             }
                         }
                     }
+                    let tool_result_text = event
+                        .result
+                        .as_ref()
+                        .map(|r| {
+                            r.content
+                                .iter()
+                                .filter_map(llm::ContentBlock::plain_text)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    let lower_tool = event.tool_name.to_ascii_lowercase();
+                    if !event.is_error
+                        && (lower_tool.ends_with("taskstop") || lower_tool.ends_with("killshell"))
+                        && let Some(ext_tid) = event
+                            .arguments
+                            .get("task_id")
+                            .or_else(|| event.arguments.get("shell_id"))
+                            .or_else(|| event.arguments.get("id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        && let Some(cancelled) = bg.cancel_by_external_task_id(
+                            ext_tid,
+                            format!("Stopped via {} ({ext_tid}).", event.tool_name),
+                            format!("{}:{ext_tid}", event.tool_name),
+                        )
+                    {
+                        adv_bg_reconcile(
+                            cancelled.tool_call_id.as_deref(),
+                            &cancelled.command,
+                            crate::advisor_policy::BackgroundReconcileOutcome::Cancelled,
+                        );
+                        if bg.active_jobs().is_empty() {
+                            act.clear_role(
+                                RoleId::BackgroundJobs,
+                                ActivityState::Idle,
+                                "No active background jobs",
+                            );
+                        }
+                        auto_ref.persist_background_jobs();
+                    }
                     match crate::agents::background_of(&event.arguments, event.result.as_ref()) {
                         crate::agents::Background::Started if !event.is_error => {
                             let details = event.result.as_ref().and_then(|r| r.details.as_ref());
@@ -2289,6 +2332,10 @@ pub fn prepare_session_with_advisor(
                                 .and_then(|d| d.get("backgroundPgid"))
                                 .and_then(serde_json::Value::as_u64)
                                 .and_then(|v| u32::try_from(v).ok());
+                            let (ext_task_id, parsed_log_path) =
+                                crate::background::parse_claude_background_launch(
+                                    &tool_result_text,
+                                );
                             let (model, _, _, _) = agent_ref.model_and_streaming_meta();
                             let sid = agent_ref.session_id();
                             let phase = auto_ref.state_snapshot().phase.as_str().to_owned();
@@ -2312,9 +2359,16 @@ pub fn prepare_session_with_advisor(
                                 pid,
                                 pgid,
                                 owned,
-                                None,
+                                parsed_log_path.clone(),
                                 Some(timeout),
                                 limitation,
+                            );
+                            bg.set_external_metadata(
+                                &rec.id,
+                                (!event.tool_call_id.is_empty())
+                                    .then(|| event.tool_call_id.clone()),
+                                ext_task_id,
+                                parsed_log_path,
                             );
                             if let Some(watch_target) = pid.or(pgid) {
                                 bg.watch_pid(rec.id.clone(), watch_target, pgid, rec.timeout_seconds);
@@ -2335,34 +2389,27 @@ pub fn prepare_session_with_advisor(
                             );
                             auto_ref.persist_background_jobs();
                         }
-                        crate::agents::Background::Ended { confirmed, .. } => {
+                        crate::agents::Background::Ended { call, confirmed } => {
                             let command = event
                                 .arguments
                                 .get("command")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or(&event.tool_name);
-                            let output = event
-                                .result
-                                .as_ref()
-                                .map(|r| {
-                                    r.content
-                                        .iter()
-                                        .filter_map(llm::ContentBlock::plain_text)
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default();
-                            let exit_code = if confirmed && !event.is_error {
+                            let exit_code = if confirmed
+                                && !event.is_error
+                                && !crate::background::is_cancelled_output_marker(&tool_result_text)
+                            {
                                 Some(0)
                             } else {
                                 None
                             };
-                            let _ = bg.complete_by_command(
+                            let _ = bg.complete_by_call_or_command(
+                                Some(&call),
                                 command,
                                 event.is_error,
                                 exit_code,
                                 confirmed,
-                                &output,
+                                &tool_result_text,
                             );
                             if bg.active_jobs().is_empty() {
                                 act.clear_role(

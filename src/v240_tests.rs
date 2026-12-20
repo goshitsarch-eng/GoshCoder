@@ -88416,3 +88416,896 @@ fn v241_mandatory_4mib_safety_limit_git_overflow_and_refusal() {
         "refused > 4 MiB write MUST leave prior committed disk state completely untouched"
     );
 }
+
+#[test]
+fn v242_goshdos_hardening_deadlock_recovery_end_to_end() {
+    let env = TempEnv::new("v242-goshdos-deadlock-e2e");
+    let catalog = multi_provider_catalog();
+    let mut settings = build_taie_settings(&catalog);
+    settings.mode = OperatingMode::Full;
+    settings.summarizer.enabled = false;
+    settings.max_hardening_continuation_turns = 32;
+    for (name, p) in &mut settings.profiles {
+        p.arbitrator_enabled = false;
+        p.arbitrator = None;
+        p.verification_required = name == "hardening";
+        p.advisor_enabled = matches!(name.as_str(), "audit" | "hardening");
+        p.ralph_enabled = name == "sustained";
+    }
+    let mut store = AutoStore::load(&env.agent_dir, Some(&env.workspace), true);
+    store
+        .save_settings(Scope::Global, &settings)
+        .expect("save global auto settings");
+
+    // Preserve uncommitted workspace work throughout recovery!
+    fs::create_dir_all(env.workspace.join("sdk")).unwrap();
+    fs::write(
+        env.workspace.join("sdk/gde1000.c"),
+        "/* uncommitted F-01/F-02 NIC driver fix */\nint e1000_ok(void) { return 0; }\n",
+    )
+    .unwrap();
+
+    // Create provider output files & session JSONL transcript matching production bg-18/19/20.
+    let out_18 = env.agent_dir.join("bk6vajw7t.output");
+    fs::write(&out_18, "F02_VERIFY_DONE fail=0\n[exited with code 0]\n").unwrap();
+    let out_19 = env.agent_dir.join("bsmf1u253.output");
+    fs::write(&out_19, "REGRESS_DONE fail=0\n[exited with code 0]\n").unwrap();
+    let out_20 = env.agent_dir.join("banlggms7.output");
+    fs::write(&out_20, "waiting...\n[killed]\n").unwrap();
+
+    let cmd_18 = "cd /c/goshdos; wsl -e bash -c 'cd /mnt/c/goshdos && bash scripts/v242-e2e-verify.sh build/v242-run1' 2>&1 | tr -d '\\0' | tail -60";
+    let cmd_19 = "cd /c/goshdos; wsl -e bash -c 'cd /mnt/c/goshdos && bash scripts/v242-e2e-regress.sh build/v242-regress1' 2>&1 | tr -d '\\0' | grep -v \"LF\"";
+    let cmd_20 = r#"cd /c/goshdos/build/f02-regress1; until [ -f xms.log ] && ! pgrep -f "e1000xms.py" >/dev/null 2>&1 && [ -s xms.log ] && grep -qE "Traceback|^\{|cases|PASS" xms.log && [ $(find xms.log -mmin -1 | wc -l) = 0 ]; do sleep 20; done; for f in mmio xms; do echo "$f: $(grep -cE '^PASS' $f.log)"; done"#;
+
+    let deadlocked_sid = "01a291e5-772f-74e5-b209-244a7b47b6a6";
+    let sess_dir = env
+        .agent_dir
+        .join("sessions")
+        .join(crate::sessionlog::Store::dir_name(&env.workspace));
+    fs::create_dir_all(&sess_dir).unwrap();
+    let tx_path = sess_dir.join(format!("2026-12-20T05-21-04-304Z_{deadlocked_sid}.jsonl"));
+    let tx_lines = [
+        serde_json::json!({"message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "tc18", "name": "claude_bash", "arguments": {"command": cmd_18, "run_in_background": true}}
+        ]}}),
+        serde_json::json!({"message": {"role": "toolResult", "toolCallId": "tc18", "isError": false, "content": [
+            {"type": "text", "text": format!("Command running in background with ID: bk6vajw7t. Output is being written to: {}. You will be notified.", out_18.display())}
+        ]}}),
+        serde_json::json!({"message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "tc19", "name": "claude_bash", "arguments": {"command": cmd_19, "run_in_background": true}}
+        ]}}),
+        serde_json::json!({"message": {"role": "toolResult", "toolCallId": "tc19", "isError": false, "content": [
+            {"type": "text", "text": format!("Command running in background with ID: bsmf1u253. Output is being written to: {}. You will be notified.", out_19.display())}
+        ]}}),
+        serde_json::json!({"message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "tc20", "name": "claude_bash", "arguments": {"command": cmd_20, "run_in_background": true}}
+        ]}}),
+        serde_json::json!({"message": {"role": "toolResult", "toolCallId": "tc20", "isError": false, "content": [
+            {"type": "text", "text": format!("Command running in background with ID: banlggms7. Output is being written to: {}. You will be notified.", out_20.display())}
+        ]}}),
+        serde_json::json!({"message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "tcstop", "name": "claude_TaskStop", "arguments": {"task_id": "banlggms7"}}
+        ]}}),
+        serde_json::json!({"message": {"role": "toolResult", "toolCallId": "tcstop", "isError": false, "content": [
+            {"type": "text", "text": "{\"message\":\"Successfully stopped task: banlggms7\"}"}
+        ]}}),
+        serde_json::json!({"message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "tcedit", "name": "claude_edit", "arguments": {"file_path": "scripts/f02-verify.sh"}}
+        ]}}),
+    ];
+    fs::write(
+        &tx_path,
+        tx_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    // Seed an active-then-suspended Ralph mission (`auto-task-1`, iteration 2/100).
+    let advisor_calls = Arc::new(AtomicUsize::new(0));
+    let adv_calls_ref = Arc::clone(&advisor_calls);
+    let responder: crate::agent::AssistantResponder = Arc::new(move |model, _ctx, _| {
+        adv_calls_ref.fetch_add(1, Ordering::SeqCst);
+        let mut reply = crate::advisor::test_support::reply(crate::advisor::test_support::SOUND);
+        reply.provider = model.provider.clone();
+        reply.model = model.id.clone();
+        reply.api = model.api.clone();
+        Ok(reply)
+    });
+    let cfg = SessionConfig {
+        workdir: env.workspace.clone(),
+        agent_dir: Some(env.agent_dir.clone()),
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: true,
+        quiet: true,
+        ..SessionConfig::default()
+    };
+    let sess = prepare_session(&catalog, cfg, Some(responder), Vec::new()).unwrap();
+    let ralph = sess.ralph.as_ref().expect("ralph enabled");
+    ralph
+        .execute(RalphCommand::Start {
+            name: "auto-task-1".to_owned(),
+            task_content: "# GoshDOS NIC Mission\n- Complete F-01/F-02 verification and continue\n"
+                .to_owned(),
+            options: LoopOptions {
+                max_iterations: 100,
+                reflect_every: 5,
+                items_per_iteration: 1,
+            },
+        })
+        .expect("start ralph loop");
+    let mut rloop = ralph.store().named("auto-task-1").unwrap();
+    rloop.iteration = 2;
+    rloop.status = crate::ralph::LoopStatus::Paused;
+    ralph
+        .store()
+        .save(&mut rloop, false)
+        .expect("save paused ralph iter 2");
+
+    // Seed the exact production-shaped deadlocked hardening state (32/32 continuations exhausted,
+    // bg-18/19/20 stuck as UnmonitoredExternal, resolution submitted, advisor not yet reviewed).
+    let now = crate::activity::now_ms();
+    let mut audit =
+        AuditResultRecord::new_in_progress("audit-1-7".to_owned(), 2, "a8de357".to_owned());
+    audit.confirmed_findings.push(StructuredAuditFinding {
+        finding_id: "F-01".to_owned(),
+        severity: FindingSeverity::High,
+        summary: "MMIO ordering in e1000".to_owned(),
+        affected_components: vec!["sdk/gde1000.c".to_owned()],
+        evidence: "Verified fix".to_owned(),
+        required_corrective_work: "Add barrier".to_owned(),
+        verification_requirements: vec!["bash scripts/f02-verify.sh".to_owned()],
+        confirmed: true,
+        blocking: true,
+        resolved: true,
+        resolution_evidence: "Fixed in sdk/gde1000.c".to_owned(),
+    });
+    audit.content_hash = audit.compute_content_hash();
+    let f01 = crate::auto_lifecycle::AuditFinding {
+        id: 1,
+        finding_id: "F-01".to_owned(),
+        audit_id: "audit-1-7".to_owned(),
+        severity: "high".to_owned(),
+        summary: "MMIO ordering in e1000".to_owned(),
+        evidence: "Verified fix".to_owned(),
+        affected_components: vec!["sdk/gde1000.c".to_owned()],
+        required_corrective_work: "Add barrier".to_owned(),
+        verification_requirements: vec!["bash scripts/f02-verify.sh".to_owned()],
+        blocking: true,
+        resolved: true,
+        resolution_evidence: "Fixed in sdk/gde1000.c".to_owned(),
+    };
+
+    let bg_records = vec![
+        crate::background::BackgroundJobRecord {
+            id: "bg-18".to_owned(),
+            label: "f02-verify".to_owned(),
+            command: cmd_18.to_owned(),
+            session_id: deadlocked_sid.to_owned(),
+            lifecycle_phase: "hardening".to_owned(),
+            executor: "claude-code/opus".to_owned(),
+            provider: "claude-code".to_owned(),
+            status: crate::background::BackgroundJobStatus::UnmonitoredExternal,
+            started_at_ms: now - 60_000,
+            last_activity_at_ms: now - 60_000,
+            timeout_seconds: 1800,
+            verification_status: crate::background::BackgroundVerificationStatus::Pending,
+            last_activity_note: "Launched externally".to_owned(),
+            monitoring_limitation: Some("provider does not expose PID".to_owned()),
+            ..Default::default()
+        },
+        crate::background::BackgroundJobRecord {
+            id: "bg-19".to_owned(),
+            label: "f02-regress".to_owned(),
+            command: cmd_19.to_owned(),
+            session_id: deadlocked_sid.to_owned(),
+            lifecycle_phase: "hardening".to_owned(),
+            executor: "claude-code/opus".to_owned(),
+            provider: "claude-code".to_owned(),
+            status: crate::background::BackgroundJobStatus::UnmonitoredExternal,
+            started_at_ms: now - 50_000,
+            last_activity_at_ms: now - 50_000,
+            timeout_seconds: 1800,
+            verification_status: crate::background::BackgroundVerificationStatus::Pending,
+            last_activity_note: "Launched externally".to_owned(),
+            monitoring_limitation: Some("provider does not expose PID".to_owned()),
+            ..Default::default()
+        },
+        crate::background::BackgroundJobRecord {
+            id: "bg-20".to_owned(),
+            label: "wait-loop".to_owned(),
+            command: cmd_20.to_owned(),
+            session_id: deadlocked_sid.to_owned(),
+            lifecycle_phase: "hardening".to_owned(),
+            executor: "claude-code/opus".to_owned(),
+            provider: "claude-code".to_owned(),
+            status: crate::background::BackgroundJobStatus::UnmonitoredExternal,
+            started_at_ms: now - 40_000,
+            last_activity_at_ms: now - 40_000,
+            timeout_seconds: 1800,
+            verification_status: crate::background::BackgroundVerificationStatus::Pending,
+            last_activity_note: "Launched externally".to_owned(),
+            monitoring_limitation: Some("provider does not expose PID".to_owned()),
+            ..Default::default()
+        },
+    ];
+    sess.background.restore_records(&bg_records);
+    sess.auto.mutate_state_for_test(|st| {
+        st.task_id = 1;
+        st.phase = LifecyclePhase::Hardening;
+        st.active_profile = "hardening".to_owned();
+        st.return_profile = Some("sustained".to_owned());
+        st.original_objective = "Continue GoshDOS NIC implementation".to_owned();
+        st.hardening_started_at_ms = now - 120_000;
+        st.hardening_cycles_in_task = 1;
+        st.hardening_continuation_turns = 32; // Exhausted under 2.4.1!
+        st.hardening_resolution_submitted = true;
+        st.hardening_advisor_reviewed = false;
+        st.hardening_advisor_approval = None;
+        st.suspended_ralph_loop = Some("auto-task-1".to_owned());
+        st.suspended_ralph_loop_instance_id = rloop.loop_instance_id.clone();
+        st.suspended_ralph_loop_owner_session_id = Some(rloop.owner_session_id.clone());
+        st.active_audit = Some(audit.clone());
+        st.audit_findings = vec![f01.clone()];
+        st.budgets.executor.metered_cost_usd = 4.25;
+        st.background_jobs = bg_records.clone();
+    });
+    sess.advisor.set_phase_context(LifecyclePhase::Hardening);
+    sess.advisor
+        .apply_profile_override(&settings.profiles["hardening"]);
+
+    // Step 1: First reconciliation recovers stale bg-18/19/20 honestly WITHOUT fabricating pass!
+    let cancel = CancellationToken::default();
+    let rec1 = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::PostTurn { turn_failed: false },
+        "All checks done (executor prose claim only)",
+        false,
+        &sess.runtime,
+        &sess.advisor,
+        sess.ralph.as_ref(),
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    assert!(
+        !rec1.paused,
+        "stale job recovery should grant bounded continuation window instead of staying deadlocked: {rec1:?}"
+    );
+    assert!(
+        rec1.follow_up_prompt.is_some(),
+        "must ask for fresh trustworthy verification instead of exiting on unconfirmed piped jobs"
+    );
+    assert_eq!(sess.background.active_jobs().len(), 0);
+    assert_eq!(
+        sess.background.get("bg-20").unwrap().status,
+        crate::background::BackgroundJobStatus::Cancelled
+    );
+    assert_eq!(
+        sess.background.get("bg-18").unwrap().verification_status,
+        crate::background::BackgroundVerificationStatus::Unconfirmed
+    );
+    assert_eq!(
+        sess.background.get("bg-19").unwrap().verification_status,
+        crate::background::BackgroundVerificationStatus::Unconfirmed
+    );
+    assert_eq!(
+        advisor_calls.load(Ordering::SeqCst),
+        0,
+        "must NOT dispatch hardening advisor before fresh passing verification exists"
+    );
+
+    // Step 2 (Requirement 8): Repeated continuation turns with NO new evidence MUST pause promptly!
+    let rec_spin1 = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::PostTurn { turn_failed: false },
+        "Still nothing new",
+        false,
+        &sess.runtime,
+        &sess.advisor,
+        sess.ralph.as_ref(),
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    let rec_spin2 = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::PostTurn { turn_failed: false },
+        "Still nothing new again",
+        false,
+        &sess.runtime,
+        &sess.advisor,
+        sess.ralph.as_ref(),
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    assert!(
+        rec_spin1.paused || rec_spin2.paused,
+        "anti-spin breaker MUST pause promptly on unchanged evidence instead of burning 32 turns"
+    );
+
+    // Step 3: Resume, establish REAL fresh passing verification, and reconcile ->
+    // MUST supersede prior unconfirmed jobs honestly, auto-dispatch mandatory advisor review,
+    // exit Hardening -> Implementation (sustained), and resume Ralph `auto-task-1` at iter 2/100!
+    sess.auto.resume();
+    sess.advisor.record_monitored_verification_result(
+        "wsl -e bash -c 'set -o pipefail; cd /mnt/c/goshdos && bash scripts/f02-verify.sh --check build/f02-run1'",
+        true,
+        true,
+    );
+    let rec_final = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::PostTurn { turn_failed: false },
+        "Fresh unpiped foreground verification passed (fail=0).",
+        true,
+        &sess.runtime,
+        &sess.advisor,
+        sess.ralph.as_ref(),
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    assert!(
+        !rec_final.paused,
+        "hardening exit must not pause once verification + advisor succeed: {rec_final:?}"
+    );
+    assert!(
+        advisor_calls.load(Ordering::SeqCst) >= 1,
+        "mandatory independent hardening advisor review MUST be automatically dispatched"
+    );
+    assert!(
+        rec_final.transitioned_to_implementation,
+        "hardening MUST exit automatically into Implementation: {rec_final:?}"
+    );
+    assert!(
+        rec_final.follow_up_is_ralph && rec_final.follow_up_prompt.is_some(),
+        "Ralph continuation prompt MUST be dispatched automatically after hardening exit"
+    );
+    let st_after = sess.auto.state_snapshot();
+    assert_eq!(st_after.phase, LifecyclePhase::Implementation);
+    assert_eq!(st_after.active_profile, "sustained");
+    assert!((st_after.budgets.executor.metered_cost_usd - 4.25).abs() < 1e-6);
+
+    // Original bg-18/19 records keep honest `Unconfirmed` verification status while superseded!
+    assert_eq!(
+        sess.background.get("bg-18").unwrap().verification_status,
+        crate::background::BackgroundVerificationStatus::Unconfirmed
+    );
+    assert!(sess.background.get("bg-18").unwrap().is_superseded());
+    assert_eq!(
+        sess.background.get("bg-20").unwrap().status,
+        crate::background::BackgroundJobStatus::Cancelled
+    );
+
+    // Ralph loop `auto-task-1` resumed Active without losing iteration 2/100!
+    let rloop_after = ralph.store().named("auto-task-1").unwrap();
+    assert_eq!(rloop_after.status, crate::ralph::LoopStatus::Active);
+    assert_eq!(rloop_after.iteration, 2);
+    assert_eq!(rloop_after.max_iterations, 100);
+
+    // Uncommitted workspace changes preserved untouched!
+    assert!(
+        fs::read_to_string(env.workspace.join("sdk/gde1000.c"))
+            .unwrap()
+            .contains("uncommitted F-01/F-02 NIC driver fix")
+    );
+}
+
+#[test]
+fn v242_auto_jobs_cli_and_automatic_monitored_verification_arrangement() {
+    let env = TempEnv::new("v242-auto-jobs-and-monitored");
+    let catalog = multi_provider_catalog();
+    let mut settings = build_taie_settings(&catalog);
+    settings.mode = OperatingMode::Full;
+    settings.summarizer.enabled = false;
+    for (name, p) in &mut settings.profiles {
+        p.arbitrator_enabled = false;
+        p.arbitrator = None;
+        p.verification_required = name == "hardening";
+        p.advisor_enabled = false;
+    }
+    let mut store = AutoStore::load(&env.agent_dir, Some(&env.workspace), true);
+    store
+        .save_settings(Scope::Global, &settings)
+        .expect("save settings");
+
+    fs::write(
+        env.workspace.join("test_safe_verify.py"),
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+    )
+    .unwrap();
+    let py = if std::process::Command::new("python3")
+        .arg("--version")
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "python3"
+    } else {
+        "python"
+    };
+
+    let cfg = SessionConfig {
+        workdir: env.workspace.clone(),
+        agent_dir: Some(env.agent_dir.clone()),
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        ..SessionConfig::default()
+    };
+    let sess = prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+
+    // Register a safe, idempotent, direct verification job as UnmonitoredExternal (missing log).
+    let job = sess.background.register(
+        format!("{py} -m unittest test_safe_verify.py"),
+        Some("Safe unit verification".to_owned()),
+        "sess-v242",
+        "hardening",
+        "claude-code/opus",
+        "claude-code",
+        None,
+        None,
+        false,
+        None,
+        Some(60),
+        Some("provider does not expose PID".to_owned()),
+    );
+    let manual_job = sess.background.register(
+        "wsl -e bash -c 'bash scripts/non_idempotent.sh'",
+        Some("Manual script".to_owned()),
+        "sess-v242",
+        "hardening",
+        "claude-code/opus",
+        "claude-code",
+        None,
+        None,
+        false,
+        None,
+        Some(60),
+        Some("provider does not expose PID".to_owned()),
+    );
+
+    // 1. `/auto jobs status` lists both active unmonitored jobs (and works in read-only CLI mode too!).
+    sess.auto.persist_background_jobs();
+    match crate::auto_ui::dispatch_command(&sess, "jobs status", false) {
+        crate::auto_ui::CommandOutcome::Message(msg) => {
+            assert!(msg.contains(&job.id), "{msg}");
+            assert!(msg.contains(&manual_job.id), "{msg}");
+            assert!(msg.contains("unmonitored-external"), "{msg}");
+        }
+        other => panic!("expected jobs status output, got {other:?}"),
+    }
+    let ro_sess = prepare_session(
+        &catalog,
+        SessionConfig {
+            workdir: env.workspace.clone(),
+            agent_dir: Some(env.agent_dir.clone()),
+            allow_unselected_model: true,
+            no_session: true,
+            enable_tools: false,
+            enable_ralph: false,
+            auto_read_only: true,
+            quiet: true,
+            ..SessionConfig::default()
+        },
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    match crate::auto_ui::dispatch_command(&ro_sess, "jobs status", false) {
+        crate::auto_ui::CommandOutcome::Message(msg) => {
+            assert!(
+                msg.contains(&job.id),
+                "read-only CLI jobs status must list persisted jobs: {msg}"
+            );
+            assert!(msg.contains(&manual_job.id), "{msg}");
+        }
+        other => panic!("expected read-only jobs status output, got {other:?}"),
+    }
+
+    // 2. `/auto jobs recover` strictly REFUSES fabricating `completed` / `passed`.
+    match crate::auto_ui::dispatch_command(
+        &sess,
+        &format!("jobs recover {} --status completed", manual_job.id),
+        false,
+    ) {
+        crate::auto_ui::CommandOutcome::Error(err) => {
+            assert!(
+                err.contains("unverifiable") || err.contains("never fabricate"),
+                "expected refusal of completed status, got: {err}"
+            );
+        }
+        other => panic!("expected error refusing completed recovery, got {other:?}"),
+    }
+
+    // 3. `/auto jobs recover` marks `manual_job` cleanly as `cancelled` (with --force or NoConflict).
+    match crate::auto_ui::dispatch_command(
+        &sess,
+        &format!(
+            "jobs recover {} --status cancelled --reason stopped_externally --force",
+            manual_job.id
+        ),
+        false,
+    ) {
+        crate::auto_ui::CommandOutcome::Message(msg) => {
+            assert!(
+                msg.contains(&manual_job.id) && msg.contains("cancelled"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected successful operator recovery, got {other:?}"),
+    }
+    assert_eq!(
+        sess.background.get(&manual_job.id).unwrap().status,
+        crate::background::BackgroundJobStatus::Cancelled
+    );
+
+    // 4. Requirement 5: Reconcile `job` to `Unverifiable`, then let `reconcile_lifecycle`
+    //    AUTOMATICALLY arrange fresh GoshCoder-monitored verification for the safe unittest!
+    sess.auto.mutate_state_for_test(|st| {
+        st.task_id = 1;
+        st.phase = LifecyclePhase::Hardening;
+        st.active_profile = "hardening".to_owned();
+        st.return_profile = Some("sustained".to_owned());
+        st.hardening_started_at_ms = job.started_at_ms.saturating_sub(1_000);
+        st.hardening_cycles_in_task = 1;
+        st.hardening_resolution_submitted = true;
+    });
+    let cancel = CancellationToken::default();
+    let rec_wait = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::PostTurn { turn_failed: false },
+        "Checking verification",
+        false,
+        &sess.runtime,
+        &sess.advisor,
+        None,
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    assert!(
+        rec_wait.waiting_for_background,
+        "Full mode should automatically arrange monitored verification for safe unverifiable job: {rec_wait:?}"
+    );
+    assert_eq!(
+        sess.background.get(&job.id).unwrap().status,
+        crate::background::BackgroundJobStatus::Unverifiable
+    );
+
+    // Wait for the spawned GoshCoder-monitored child process to complete cleanly!
+    let spawned = loop {
+        let ev = sess
+            .background
+            .wait_next_event(Duration::from_secs(20))
+            .expect("spawned monitored verification must finish and emit event");
+        let rec = sess.background.get(&ev.job_id).unwrap();
+        if rec.provider == "goshcoder-monitored" {
+            break rec;
+        }
+    };
+    assert_eq!(spawned.provider, "goshcoder-monitored");
+    assert_eq!(
+        spawned.status,
+        crate::background::BackgroundJobStatus::Completed
+    );
+    assert_eq!(
+        spawned.verification_status,
+        crate::background::BackgroundVerificationStatus::Passed
+    );
+    assert_eq!(spawned.exit_code, Some(0));
+
+    // Reconcile on BackgroundJobCompleted -> syncs monitored pass to advisor & exits hardening!
+    let rec_done = sess.auto.reconcile_lifecycle(
+        crate::auto_runtime::ReconcileSource::BackgroundJobCompleted,
+        "Monitored verification completed",
+        true,
+        &sess.runtime,
+        &sess.advisor,
+        None,
+        &|| sess.sync_auto_runtime(),
+        &cancel,
+    );
+    assert!(
+        rec_done.transitioned_to_implementation,
+        "monitored verification pass MUST satisfy hardening gate and return to Implementation: {rec_done:?}"
+    );
+    assert_eq!(
+        sess.auto.state_snapshot().phase,
+        LifecyclePhase::Implementation
+    );
+}
+
+#[test]
+fn v242_failed_background_job_superseded_only_by_matching_fresh_pass() {
+    let env = TempEnv::new("v242-failed-bg-supersede");
+    let catalog = multi_provider_catalog();
+    let mut settings = build_taie_settings(&catalog);
+    settings.mode = OperatingMode::Full;
+    settings.summarizer.enabled = false;
+    let mut store = AutoStore::load(&env.agent_dir, Some(&env.workspace), true);
+    store
+        .save_settings(Scope::Global, &settings)
+        .expect("save settings");
+
+    let cfg = SessionConfig {
+        workdir: env.workspace.clone(),
+        agent_dir: Some(env.agent_dir.clone()),
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        ..SessionConfig::default()
+    };
+    let sess = prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+    let sid = sess.runtime.agent().session_id();
+    let now = crate::now_millis();
+
+    // Seed a failed background job invoked via direct script path (`scripts/f02-regress.sh`).
+    let mut failed_bg = crate::background::BackgroundJobRecord {
+        id: "bg-22".to_owned(),
+        label: "scripts/f02-regress.sh".to_owned(),
+        command: "wsl -e bash -c 'cd /mnt/c/ws && scripts/f02-regress.sh build/f02-regress2'"
+            .to_owned(),
+        session_id: sid.clone(),
+        lifecycle_phase: "hardening".to_owned(),
+        executor: "claude-code/opus".to_owned(),
+        provider: "claude-code".to_owned(),
+        pid: None,
+        pgid: None,
+        started_at_ms: now.saturating_sub(10_000),
+        completed_at_ms: Some(now.saturating_sub(5_000)),
+        status: crate::background::BackgroundJobStatus::Failed,
+        last_activity_at_ms: now.saturating_sub(5_000),
+        last_activity_note: "Failed (exit 1)".to_owned(),
+        log_path: None,
+        timeout_seconds: 14_400,
+        exit_code: Some(1),
+        completion_result: Some("REGRESS_DONE fail=1".to_owned()),
+        verification_status: crate::background::BackgroundVerificationStatus::Failed,
+        monitoring_limitation: None,
+        continuation_notified: true,
+        external_task_id: Some("bs8p3ns9x".to_owned()),
+        tool_call_id: Some("call-bg-22".to_owned()),
+        evidence_source: Some("external-watcher:failed".to_owned()),
+        superseded_by: None,
+    };
+    sess.background
+        .restore_records(std::slice::from_ref(&failed_bg));
+    sess.auto.mutate_state_for_test(|st| {
+        st.task_id = 1;
+        st.phase = LifecyclePhase::Hardening;
+        st.active_profile = "hardening".to_owned();
+        st.return_profile = Some("sustained".to_owned());
+        st.hardening_started_at_ms = now.saturating_sub(20_000);
+        st.hardening_cycles_in_task = 1;
+        st.hardening_resolution_submitted = true;
+    });
+
+    // 1. An UNRELATED passing check (`python -m unittest`) MUST NOT supersede `bg-22`!
+    sess.advisor.observe_tool_for_test(
+        "bash",
+        &BTreeMap::from([(
+            "command".to_owned(),
+            json!("python -m unittest discover -s tests/unit"),
+        )]),
+        false,
+        "Ran 268 tests OK",
+    );
+    let (_, changed_unrelated) = sess
+        .auto
+        .reconcile_external_background_jobs(&sess.runtime, &sess.advisor);
+    assert!(
+        !changed_unrelated,
+        "unrelated unittest must NOT supersede a failed f02-regress.sh job"
+    );
+    let bg22_after_unrelated = sess.background.get("bg-22").unwrap();
+    assert!(
+        !bg22_after_unrelated.is_superseded(),
+        "bg-22 must remain unsuperseded after unrelated check: {bg22_after_unrelated:?}"
+    );
+    let obs_blocked = sess.advisor.hardening_gate_observation_for_hardening(
+        &sess.background.list(),
+        false,
+        &[sid.as_str()],
+        now.saturating_sub(20_000),
+    );
+    assert!(
+        obs_blocked.has_failed_or_unconfirmed_verification_jobs,
+        "unsuperseded failed background job must keep hardening gate blocked"
+    );
+
+    // 2. Also record the failed check directly in advisor tracker (`f02-regress.sh`) as happens
+    //    within the same process, then run the MATCHING foreground script via interpreter alias
+    //    (`bash scripts/f02-regress.sh --check`).
+    sess.advisor
+        .record_monitored_verification_result(&failed_bg.command, false, true);
+    assert!(sess.advisor.has_failed_checks());
+    sess.advisor.observe_tool_for_test(
+        "bash",
+        &BTreeMap::from([(
+            "command".to_owned(),
+            json!("wsl -e bash -c 'cd /mnt/c/ws && bash scripts/f02-regress.sh --check build/f02-regress4'"),
+        )]),
+        false,
+        "REGRESS_DONE fail=0",
+    );
+    assert!(
+        !sess.advisor.has_failed_checks(),
+        "reliable `bash scripts/f02-regress.sh` pass must clear prior `f02-regress.sh` failure"
+    );
+    let (_, changed_matching) = sess
+        .auto
+        .reconcile_external_background_jobs(&sess.runtime, &sess.advisor);
+    assert!(
+        changed_matching,
+        "matching fresh reliable pass must supersede bg-22"
+    );
+
+    // Honest historical status is preserved while `superseded_by` is recorded.
+    failed_bg = sess.background.get("bg-22").unwrap();
+    assert_eq!(
+        failed_bg.status,
+        crate::background::BackgroundJobStatus::Failed
+    );
+    assert_eq!(
+        failed_bg.verification_status,
+        crate::background::BackgroundVerificationStatus::Failed
+    );
+    assert_eq!(failed_bg.exit_code, Some(1));
+    assert!(
+        failed_bg.is_superseded(),
+        "bg-22 must now be marked superseded: {failed_bg:?}"
+    );
+
+    let obs_clean = sess.advisor.hardening_gate_observation_for_hardening(
+        &sess.background.list(),
+        false,
+        &[sid.as_str()],
+        now.saturating_sub(20_000),
+    );
+    assert!(!obs_clean.has_failed_checks);
+    assert!(!obs_clean.has_failed_or_unconfirmed_verification_jobs);
+    assert!(obs_clean.has_fresh_passing_checks);
+}
+
+#[test]
+fn v242_stale_monitored_or_pre_edit_passing_jobs_never_fabricate_post_edit_freshness_or_supersede_newer_jobs()
+ {
+    let env = TempEnv::new("v242-stale-monitored-integrity");
+    let catalog = multi_provider_catalog();
+    let mut settings = build_taie_settings(&catalog);
+    settings.mode = OperatingMode::Full;
+    settings.summarizer.enabled = false;
+    let mut store = AutoStore::load(&env.agent_dir, Some(&env.workspace), true);
+    store
+        .save_settings(Scope::Global, &settings)
+        .expect("save settings");
+
+    let cfg = SessionConfig {
+        workdir: env.workspace.clone(),
+        agent_dir: Some(env.agent_dir.clone()),
+        allow_unselected_model: true,
+        no_session: true,
+        enable_tools: false,
+        enable_ralph: false,
+        quiet: true,
+        ..SessionConfig::default()
+    };
+    let sess = prepare_session(&catalog, cfg, None, Vec::new()).unwrap();
+    let sid = sess.runtime.agent().session_id();
+    let now = crate::now_millis();
+
+    // 1. Seed a completed monitored passing job (`bg-1`, continuation_notified = false)
+    //    recorded at epoch 0, and sync it once into advisor.
+    let old_pass = crate::background::BackgroundJobRecord {
+        id: "bg-1".to_owned(),
+        label: "cargo test".to_owned(),
+        command: "cargo test".to_owned(),
+        session_id: sid.clone(),
+        lifecycle_phase: "hardening".to_owned(),
+        executor: "claude-code/opus".to_owned(),
+        provider: "goshcoder-monitored".to_owned(),
+        pid: None,
+        pgid: None,
+        started_at_ms: now.saturating_sub(20_000),
+        completed_at_ms: Some(now.saturating_sub(15_000)),
+        status: crate::background::BackgroundJobStatus::Completed,
+        last_activity_at_ms: now.saturating_sub(15_000),
+        last_activity_note: "Passed (exit 0)".to_owned(),
+        log_path: None,
+        timeout_seconds: 600,
+        exit_code: Some(0),
+        completion_result: Some("ok".to_owned()),
+        verification_status: crate::background::BackgroundVerificationStatus::Passed,
+        monitoring_limitation: None,
+        continuation_notified: false,
+        external_task_id: None,
+        tool_call_id: None,
+        evidence_source: Some("goshcoder-monitored:exit-0".to_owned()),
+        superseded_by: None,
+    };
+    sess.background
+        .restore_records(std::slice::from_ref(&old_pass));
+    sess.background
+        .set_launch_epoch("bg-1", sess.advisor.current_epoch());
+    sess.auto.mutate_state_for_test(|st| {
+        st.task_id = 1;
+        st.phase = LifecyclePhase::Hardening;
+        st.active_profile = "hardening".to_owned();
+        st.return_profile = Some("sustained".to_owned());
+        st.hardening_started_at_ms = now.saturating_sub(30_000);
+        st.hardening_cycles_in_task = 1;
+        st.hardening_resolution_submitted = true;
+    });
+
+    let (_, changed_first) = sess
+        .auto
+        .reconcile_external_background_jobs(&sess.runtime, &sess.advisor);
+    assert!(changed_first);
+    assert!(sess.advisor.has_fresh_passing_checks());
+
+    // 2. Now edit a source file (advancing workspace epoch so checks become STALE),
+    //    and add a NEWER post-edit `Unverifiable` job (`bg-2`).
+    sess.advisor.observe_tool_for_test(
+        "write",
+        &BTreeMap::from([
+            ("path".to_owned(), json!("src/lib.rs")),
+            ("content".to_owned(), json!("pub fn x() -> u32 { 2 }\n")),
+        ]),
+        false,
+        "wrote src/lib.rs",
+    );
+    assert!(
+        sess.advisor.overview().snapshot.checks_stale,
+        "source edit must mark prior verification stale"
+    );
+    assert!(!sess.advisor.has_fresh_passing_checks());
+
+    let newer_unverifiable = crate::background::BackgroundJobRecord {
+        id: "bg-2".to_owned(),
+        label: "pytest".to_owned(),
+        command: "pytest".to_owned(),
+        session_id: sid.clone(),
+        lifecycle_phase: "hardening".to_owned(),
+        executor: "claude-code/opus".to_owned(),
+        provider: "claude-code".to_owned(),
+        pid: None,
+        pgid: None,
+        started_at_ms: now.saturating_sub(5_000),
+        completed_at_ms: Some(now.saturating_sub(2_000)),
+        status: crate::background::BackgroundJobStatus::Unverifiable,
+        last_activity_at_ms: now.saturating_sub(2_000),
+        last_activity_note: "Unverifiable".to_owned(),
+        log_path: None,
+        timeout_seconds: 600,
+        exit_code: None,
+        completion_result: None,
+        verification_status: crate::background::BackgroundVerificationStatus::Unconfirmed,
+        monitoring_limitation: None,
+        continuation_notified: false,
+        external_task_id: None,
+        tool_call_id: None,
+        evidence_source: Some("external-watcher:process-exited-unverifiable".to_owned()),
+        superseded_by: None,
+    };
+    sess.background
+        .restore_records(&[old_pass, newer_unverifiable]);
+
+    // Calling `reconcile_external_background_jobs` again MUST NOT:
+    // (a) re-stamp `bg-1` as fresh at the post-edit epoch, OR
+    // (b) let older pre-edit `bg-1` supersede newer post-edit `bg-2`!
+    let _ = sess
+        .auto
+        .reconcile_external_background_jobs(&sess.runtime, &sess.advisor);
+    assert!(
+        sess.advisor.overview().snapshot.checks_stale,
+        "old completed monitored job must NEVER clear checks_stale on subsequent turns"
+    );
+    assert!(
+        !sess.advisor.has_fresh_passing_checks(),
+        "stale pre-edit monitored job must NEVER fabricate fresh passing verification"
+    );
+    let bg2 = sess.background.get("bg-2").unwrap();
+    assert!(
+        !bg2.is_superseded(),
+        "older pre-edit bg-1 must NEVER supersede newer post-edit bg-2: {bg2:?}"
+    );
+}

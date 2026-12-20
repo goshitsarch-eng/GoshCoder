@@ -123,6 +123,7 @@ goshcoder models [provider]          # models for configured providers
 goshcoder chat -continue             # resume this workspace's latest session
 goshcoder chat -resume               # choose a session to resume
 goshcoder auto test                  # check Auto Mode decision and summarizer connectivity
+goshcoder auto jobs status           # inspect, reconcile, or recover background verification jobs
 goshcoder config validate --json     # validate merged global and project configuration
 ```
 

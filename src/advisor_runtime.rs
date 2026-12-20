@@ -1036,6 +1036,13 @@ struct State {
 /// Workspace boundary guard invoked before file-mutating tool execution (R6-04).
 pub type MissionBoundaryGuard = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
+/// Thread-safe callback used to reconcile tracked background jobs into the advisor policy tracker.
+pub type BackgroundReconciler = Arc<
+    dyn Fn(Option<&str>, &str, crate::advisor_policy::BackgroundReconcileOutcome) -> bool
+        + Send
+        + Sync,
+>;
+
 /// Callback invoked outside all `AdvisorRuntime` locks when durable advisor accounting
 /// journal append fails so `AutoRuntime` can durably persist the unpersisted fallback
 /// event alongside `accounting_recovery_blocker` (R11-02 Round 17).
@@ -4323,6 +4330,21 @@ impl AdvisorRuntime {
             && !snap.checks_stale
     }
 
+    /// Whether the advisor tracker currently holds any unresolved failing check.
+    pub fn has_failed_checks(&self) -> bool {
+        lock(&self.core.state).tracker.has_failed_checks()
+    }
+
+    /// Whether the advisor tracker holds a fresh (current workspace epoch),
+    /// reliable, verifying passing check whose signature covers `command`.
+    pub fn has_fresh_passing_check_matching(&self, command: &str) -> bool {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        !snap.checks_stale
+            && !state.tracker.has_failed_checks()
+            && state.tracker.has_fresh_passing_check_matching(command)
+    }
+
     /// Computes a deterministic SHA-256 fingerprint binding the currently confirmed,
     /// non-stale passing verification checks so Git publication gates can verify
     /// that the committed tree's verification evidence is current and unaltered (B03).
@@ -4357,6 +4379,100 @@ impl AdvisorRuntime {
     /// Active background verification workload descriptions currently tracked.
     pub fn active_background_descriptions(&self) -> Vec<String> {
         lock(&self.core.state).tracker.pending_check_descriptions()
+    }
+
+    /// Returns the tracker's current workspace edit epoch so background
+    /// verification launches can bind their completion check to the tree
+    /// state that was actually tested.
+    pub fn current_epoch(&self) -> u64 {
+        lock(&self.core.state).tracker.epoch()
+    }
+
+    /// Reconciles an externally tracked background job into the advisor's policy
+    /// tracker so stopped, cancelled, completed, failed, or unverifiable external
+    /// jobs never remain wedged in `tracker.task.pending`.
+    pub fn reconcile_background_job(
+        &self,
+        tool_call_id: Option<&str>,
+        command: &str,
+        outcome: crate::advisor_policy::BackgroundReconcileOutcome,
+    ) -> bool {
+        lock(&self.core.state)
+            .tracker
+            .reconcile_background_job(tool_call_id, command, outcome)
+    }
+
+    /// Reconciles an externally tracked background job while preserving an
+    /// explicit launch `fallback_epoch` when no in-memory pending record exists.
+    pub fn reconcile_background_job_at_epoch(
+        &self,
+        tool_call_id: Option<&str>,
+        command: &str,
+        outcome: crate::advisor_policy::BackgroundReconcileOutcome,
+        fallback_epoch: Option<u64>,
+    ) -> bool {
+        lock(&self.core.state)
+            .tracker
+            .reconcile_background_job_at_epoch(tool_call_id, command, outcome, fallback_epoch)
+    }
+
+    /// Returns a lightweight thread-safe callback handle for reconciling
+    /// background jobs into this advisor's tracker from runtime event listeners.
+    pub fn background_reconciler(&self) -> BackgroundReconciler {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |tool_call_id, command, outcome| {
+            lock(&core.state)
+                .tracker
+                .reconcile_background_job(tool_call_id, command, outcome)
+        })
+    }
+
+    /// Records the directly observed outcome of a fresh GoshCoder-monitored
+    /// verification child process into the advisor policy tracker.
+    pub fn record_monitored_verification_result(
+        &self,
+        command: &str,
+        passed: bool,
+        exit_reliable: bool,
+    ) {
+        lock(&self.core.state)
+            .tracker
+            .record_monitored_verification_result(command, passed, exit_reliable);
+    }
+
+    /// Records the outcome of a GoshCoder-monitored verification process at its
+    /// captured `launch_epoch` so post-launch edits keep verification stale.
+    pub fn record_monitored_verification_result_at_epoch(
+        &self,
+        command: &str,
+        passed: bool,
+        exit_reliable: bool,
+        launch_epoch: Option<u64>,
+    ) {
+        lock(&self.core.state)
+            .tracker
+            .record_monitored_verification_result_at_epoch(
+                command,
+                passed,
+                exit_reliable,
+                launch_epoch,
+            );
+    }
+
+    /// Returns a compact deterministic fingerprint of the advisor tracker's
+    /// current evidence state (workspace epoch, check runs, pending/unconfirmed
+    /// background checks, and failed checks) to detect continuation turns that
+    /// produced no new verification evidence.
+    pub fn evidence_progress_fingerprint(&self) -> String {
+        let state = lock(&self.core.state);
+        let snap = state.tracker.snapshot();
+        format!(
+            "{}|f={}|c={}|r={}",
+            state.tracker.evidence_stamp(),
+            u8::from(state.tracker.has_failed_checks()),
+            snap.changes,
+            snap.task_requests
+        )
     }
 
     #[cfg(test)]
@@ -5417,6 +5533,21 @@ fn layer(state: &State) -> String {
     if !instructions.is_empty() {
         parts.push(instructions);
     }
+    let primary_provider = state
+        .primary_model
+        .split_once('/')
+        .map_or(state.primary_model.as_str(), |(p, _)| p);
+    if state.lifecycle_phase == crate::auto_lifecycle::LifecyclePhase::Hardening
+        && crate::auto_runtime::provider_lacks_monitored_background(primary_provider)
+    {
+        parts.push(
+            "### Mandatory Verification Execution Discipline\n\
+             - Run mandatory verification commands in the **foreground** whenever feasible (avoid `run_in_background: true`) so GoshCoder directly observes real exit codes.\n\
+             - Do NOT mask verification exit codes through unguarded shell or PowerShell pipes (avoid `| tail`, `| grep`, `| tr`, `| Select-Object`) unless `set -o pipefail` is active at the start of the command.\n\
+             - Finish verification cleanly before calling `consult_advisor` or `resolve_audit_findings`."
+                .to_owned(),
+        );
+    }
     let carried = state
         .history
         .iter()
@@ -6373,9 +6504,26 @@ impl Core {
                                 .observe_background_start(&event.tool_call_id, &name, &arguments),
                             // How a command left running ended, or that the
                             // wait for it was given up.
-                            crate::agents::Background::Ended { call, confirmed } => state
-                                .tracker
-                                .observe_background_end(&call, confirmed, event.is_error, &output),
+                            crate::agents::Background::Ended { call, confirmed } => {
+                                if crate::background::is_cancelled_output_marker(&output) {
+                                    let cmd = arguments
+                                        .get("command")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    state.tracker.reconcile_background_job(
+                                        Some(&call),
+                                        cmd,
+                                        crate::advisor_policy::BackgroundReconcileOutcome::Cancelled,
+                                    );
+                                } else {
+                                    state.tracker.observe_background_end(
+                                        &call,
+                                        confirmed,
+                                        event.is_error,
+                                        &output,
+                                    );
+                                }
+                            }
                             _ => {
                                 state.tracker.observe_call(
                                     &name,
